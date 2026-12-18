@@ -11,3 +11,14 @@
   one test reads a store back through, and `secantusd-mdb`, which the
   cross-protocol hand-offs need. It stays weekly and on demand: no PR builds
   Windows (Joe, 2026-11-25).
+- The step clears the `PG*` variables the Windows runner image sets for its
+  own PostgreSQL (`PGPASSWORD` among them). libpq offered them to every
+  server the tests start, and six login tests then saw a wrong password
+  where they had sent none. It also installs the pinned `sqlglot` the
+  Python `secantus` package imports.
+- The slice tests' `_mongo_server` stops `secantusd-mdb` with CTRL_BREAK
+  on Windows, as `_Server` stops `secantusd-pg`. `terminate()` there is
+  `TerminateProcess`, a kill. The kill showed a real fault, filed as
+  RP-2125 with a gap test that kills the server on purpose: a row
+  `secantusd-mdb` wrote just before a crash comes back with the tuple header
+  it had lost.

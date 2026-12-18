@@ -1207,6 +1207,24 @@ one beside it.
 
 ## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
 
+- [ ] **A row `secantusd-mdb` wrote just before a crash comes back with the
+      tuple header it had lost.** RP-1074 keeps a SQL row's `xmin` and
+      `ctid` beside its record, and a row the MongoDB server writes loses
+      them, so SQL reads it with neither. If `secantusd-mdb` is killed after
+      an acknowledged (`j: true`) update, the next open rolls the store back
+      to its stable timestamp, which restores the header, and then replays
+      the oplog entry. The replay writes the whole row with the header's
+      four `__sys_*` fields in it, because an entry does not say which
+      server wrote it (`tuple_headers.rs`, `Replaying`). The row then reads
+      as `(1, 11, '(0,1)', '724')` where a clean stop gives
+      `(1, 11, NULL, NULL)`. The data is right; the header names a version
+      the row no longer is. Found on Windows, where the slice test stopped
+      `secantusd-mdb` with `terminate()`, which is a kill there; the test
+      now stops it gracefully, and this test kills it on purpose on every
+      platform.
+      Verify: tests/backlog/test_rp_storage_model.py::test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header
+      Backlog-ID: RP-2125
+
 - [ ] **A server that creates and drops tables all day slows down until its
       drop-pending tables go.** One long-running `secantusd-pg` (a debug
       build, Windows 11, 2026-12-18) ran batches of 100 sessions, each

@@ -252,7 +252,8 @@ jobs:
           uv venv .slice-venv
           uv pip install --python .slice-venv "$whl" \
             "psycopg[binary]==3.3.4" pymongo pytest pytest-xdist pytest-timeout \
-            pytest-asyncio python-dateutil trustme cryptography shapely sqlalchemy anyio
+            pytest-asyncio python-dateutil trustme cryptography shapely sqlalchemy anyio \
+            "sqlglot==30.12.0"
           mdb=$(.slice-venv/Scripts/python -c "import pathlib,sys; p=pathlib.Path(sys.prefix,'Scripts','secantusd-mdb.exe'); print(p) if p.exists() else sys.exit(1)") \
             || { echo "::error::secantusd-mdb not in the storage wheel's Scripts"; exit 1; }
           files="tests/test_rust_pgserver_slice.py"
@@ -264,6 +265,14 @@ jobs:
           files="$files tests/test_rust_pg_set_op_positions.py"
           files="$files tests/test_rust_pg_client_min_messages.py"
           files="$files tests/test_rust_pgserver_viewdef_domains.py"
+          # The runner image sets PGPASSWORD, PGUSER and others for its own
+          # PostgreSQL, and libpq would offer them to every server the tests
+          # start: the login tests then see a wrong password where they sent
+          # none (2026-12-18, the first run).
+          for v in $(env | sed -n 's/^\(PG[A-Z]*\)=.*/\1/p'); do
+            echo "unset $v (set by the runner image)"
+            unset "$v"
+          done
           # -o addopts= : the repo's addopts assume the full dev venv.
           SECANTUSDB_BIN="$mdb" PYTHONPATH=tests .slice-venv/Scripts/python -m pytest $files \
             -q -n 4 -o addopts= -p no:cacheprovider --timeout 900 -rfE

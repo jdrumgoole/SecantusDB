@@ -11533,6 +11533,7 @@ def _mongo_server(home: Path) -> Iterator[tuple[str, int]]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        **_SPAWN_KWARGS,
     )
     try:
         assert proc.stdout is not None
@@ -11547,7 +11548,11 @@ def _mongo_server(home: Path) -> Iterator[tuple[str, int]]:
         drain(proc)
         yield m.group(1), int(m.group(2))
     finally:
-        proc.terminate()
+        # Gracefully, as `_Server.__exit__` stops secantusd-pg and for its
+        # reason: `terminate()` is `TerminateProcess` on Windows, a kill, and
+        # the next server then recovers the store rather than opening it.
+        with contextlib.suppress(Exception):
+            proc.send_signal(_STOP_SIGNAL)
         try:
             proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
