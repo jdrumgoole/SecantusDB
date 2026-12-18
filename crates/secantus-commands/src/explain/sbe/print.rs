@@ -1355,7 +1355,13 @@ fn add_spec_fields(
     let mut text: Vec<Option<String>> = vec![None; fields.len()];
     for (i, f) in fields.iter().enumerate() {
         if let Some(sub) = &f.sub {
-            let inner = add_spec_fields(sub, added, &format!("{}.", path(&f.name)), next);
+            let below = format!("{}.", path(&f.name));
+            // A level that adds nothing is a kept path as `obj_spec` prints it.
+            if !added.iter().any(|a| a.starts_with(&below)) {
+                text[i] = Some(spec_field(f, false));
+                continue;
+            }
+            let inner = add_spec_fields(sub, added, &below, next);
             text[i] = Some(format!("{} = MakeObj([{inner}], Closed)", f.name));
         }
     }
