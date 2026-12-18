@@ -308,11 +308,10 @@ fn tuplesort_run(
 ) -> Option<SortRun> {
     use std::cmp::Ordering;
     let allowed = work_mem_kb.max(64) as i64 * 1024;
-    let array = |n: usize| ((n * SORT_TUPLE + 7) & !7) as i64 + ALLOC_CHUNKHDRSZ as i64;
     let mut avail = allowed;
     let mut memtupsize = INITIAL_MEMTUPSIZE;
     let mut grow = true;
-    avail -= array(memtupsize);
+    avail -= memtuples_space(memtupsize);
     // The tuples held, as input positions: the unsorted array, then the
     // bounded heap (largest first, `reversedirection`).
     let mut held: Vec<usize> = Vec::new();
@@ -333,35 +332,7 @@ fn tuplesort_run(
         }
         let count = held.len();
         if count >= memtupsize - 1 && grow {
-            // `grow_memtuples`.
-            let used = allowed - avail;
-            let mut new = if used <= avail {
-                if memtupsize < (i32::MAX as usize) / 2 {
-                    memtupsize * 2
-                } else {
-                    grow = false;
-                    i32::MAX as usize
-                }
-            } else {
-                grow = false;
-                let ratio = allowed as f64 / used as f64;
-                ((memtupsize as f64 * ratio).min(i32::MAX as f64)) as usize
-            };
-            if new <= memtupsize {
-                grow = false;
-            } else {
-                if new >= MAX_ALLOC_HUGE / SORT_TUPLE {
-                    new = MAX_ALLOC_HUGE / SORT_TUPLE;
-                    grow = false;
-                }
-                if avail < ((new - memtupsize) * SORT_TUPLE) as i64 {
-                    grow = false;
-                } else {
-                    avail += array(memtupsize);
-                    memtupsize = new;
-                    avail -= array(memtupsize);
-                }
-            }
+            grow_memtuples(&mut memtupsize, &mut grow, allowed, &mut avail);
         }
         held.push(i);
         let count = held.len();
@@ -392,6 +363,136 @@ fn tuplesort_run(
         space: usize::try_from(allowed - avail).ok()?,
         top_n: heap.is_some(),
     })
+}
+
+/// `GetMemoryChunkSpace` of a memtuples array of `n` SortTuples: an aset.c
+/// chunk of its own, past `allocChunkLimit`.
+fn memtuples_space(n: usize) -> i64 {
+    ((n * SORT_TUPLE + 7) & !7) as i64 + ALLOC_CHUNKHDRSZ as i64
+}
+
+/// `grow_memtuples`, called with one slot left: the array doubled while
+/// the memory used is no more than what is left, else grown once by the
+/// ratio of the two and then no more; `grow` cleared where it may not grow
+/// (`noalloc`).
+fn grow_memtuples(memtupsize: &mut usize, grow: &mut bool, allowed: i64, avail: &mut i64) {
+    let used = allowed - *avail;
+    let mut new = if used <= *avail {
+        if *memtupsize < (i32::MAX as usize) / 2 {
+            *memtupsize * 2
+        } else {
+            *grow = false;
+            i32::MAX as usize
+        }
+    } else {
+        *grow = false;
+        let ratio = allowed as f64 / used as f64;
+        ((*memtupsize as f64 * ratio).min(i32::MAX as f64)) as usize
+    };
+    if new <= *memtupsize {
+        *grow = false;
+        return;
+    }
+    if new >= MAX_ALLOC_HUGE / SORT_TUPLE {
+        new = MAX_ALLOC_HUGE / SORT_TUPLE;
+        *grow = false;
+    }
+    if *avail < ((new - *memtupsize) * SORT_TUPLE) as i64 {
+        *grow = false;
+    } else {
+        *avail += memtuples_space(*memtupsize);
+        *memtupsize = new;
+        *avail -= memtuples_space(*memtupsize);
+    }
+}
+
+/// `BLCKSZ`: a tape's buffer (`TAPE_BUFFER_OVERHEAD`), and a thirty-second
+/// of an input tape's merge workspace (`MERGE_BUFFER_SIZE`).
+const BLCKSZ: usize = 8192;
+/// `MINORDER` and `MAXORDER`: the bounds of a merge's order.
+const MINORDER: usize = 6;
+const MAXORDER: usize = 500;
+
+/// An unbounded tuplesort's memory as it takes its tuples, in PostgreSQL
+/// 15's order (`copytup_heap`'s `USEMEM`, `puttuple_common`,
+/// `grow_memtuples`, `inittapes`, `dumptuples`): it says where each run
+/// it writes to tape ends. A tuple's space is its chunk's
+/// ([`TupleSortMem::tuple_space`]), or 0 for a pass-by-value datum.
+pub(crate) struct TupleSortMem {
+    allowed: i64,
+    avail: i64,
+    memtupsize: usize,
+    grow: bool,
+    /// `memtupcount`, and the space of the tuples it counts.
+    count: usize,
+    run_space: i64,
+    /// `maxTapes`, once the sort has gone to tape (`TSS_BUILDRUNS`).
+    max_tapes: Option<usize>,
+}
+
+impl TupleSortMem {
+    /// A sort of `work_mem_kb` (`tuplesort_begin_common`: 64 kB at least).
+    pub(crate) fn new(work_mem_kb: usize) -> Self {
+        let allowed = work_mem_kb.max(64) as i64 * 1024;
+        TupleSortMem {
+            allowed,
+            avail: allowed - memtuples_space(INITIAL_MEMTUPSIZE),
+            memtupsize: INITIAL_MEMTUPSIZE,
+            grow: true,
+            count: 0,
+            run_space: 0,
+            max_tapes: None,
+        }
+    }
+
+    /// `GetMemoryChunkSpace` of a tuple of `t_len` bytes in an unbounded
+    /// sort's generation.c context.
+    pub(crate) fn tuple_space(t_len: usize) -> usize {
+        chunk_space(t_len, TupleContext::Generation)
+    }
+
+    /// Take one tuple of `space` bytes. True when the tuples taken since the
+    /// last run (this one included) are now a run, which the caller sorts
+    /// and writes to tape; their memory is then free again.
+    pub(crate) fn put(&mut self, space: usize) -> bool {
+        self.avail -= space as i64;
+        // Only `TSS_INITIAL` grows the array.
+        if self.max_tapes.is_none() && self.count >= self.memtupsize - 1 && self.grow {
+            grow_memtuples(
+                &mut self.memtupsize,
+                &mut self.grow,
+                self.allowed,
+                &mut self.avail,
+            );
+        }
+        self.count += 1;
+        self.run_space += space as i64;
+        if self.count < self.memtupsize && self.avail >= 0 {
+            return false;
+        }
+        if self.max_tapes.is_none() {
+            // `inittapes`: `tuplesort_merge_order`, and `inittapestate`'s
+            // tape buffers, where they leave room for the tuples.
+            let order = usize::try_from(self.allowed / (2 * BLCKSZ + 32 * BLCKSZ) as i64)
+                .unwrap_or(0)
+                .clamp(MINORDER, MAXORDER);
+            let tape_space = (order * BLCKSZ) as i64;
+            if tape_space + memtuples_space(self.memtupsize) < self.allowed {
+                self.avail -= tape_space;
+            }
+            self.max_tapes = Some(order);
+        }
+        // `dumptuples`: `writetup_heap` frees each tuple it writes.
+        self.avail += self.run_space;
+        self.run_space = 0;
+        self.count = 0;
+        true
+    }
+
+    /// `maxTapes`, once the sort has gone to tape.
+    pub(crate) fn max_tapes(&self) -> Option<usize> {
+        self.max_tapes
+    }
 }
 
 /// `tuplesort_heap_insert`: sift the new entry up.

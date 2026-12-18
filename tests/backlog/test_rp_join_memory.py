@@ -28,6 +28,7 @@ streamed join's (its right side plus a batch).
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 import threading
@@ -323,17 +324,42 @@ def test_a_select_over_four_searched_tables_does_not_hold_its_rows(own_pg: Any) 
     _assert_bounded(before, rise, "returning 208,980 joined rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_a_sorted_select_over_a_join_does_not_hold_its_rows(own_pg: Any) -> None:
-    """An ORDER BY's run is 16 MB of rows counted ENCODED, which holds all
+    """An ORDER BY's run was 16 MB of rows counted ENCODED, which held all
     194,950 decoded (+224 MB, 2026-11-30). PostgreSQL 15.20 sorts them on
-    disk ("external merge  Disk: 3448kB")."""
+    disk ("external merge  Disk: 3448kB"), and so does this server now:
+    tuplesort's runs, each the Sort's tuple alone."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select e.a, f.a from e join f on e.a > f.a order by e.a, f.a"
     )
     assert len(rows) == 194950
     assert rows[:3] == [(2, 1), (3, 1), (3, 2)]
     _assert_bounded(before, rise, "sorting 194,950 joined rows")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+def test_a_sorted_select_over_a_searched_chain_does_not_hold_its_rows(own_pg: Any) -> None:
+    """A searched three-table chain under ORDER BY was read whole and sorted
+    in memory (+236 MB, 2026-11-30; +246 MB on Windows, 2026-12-18). Its
+    198,835 rows come out of tuplesort's external merge, each tied row
+    where PostgreSQL 15.20's comes (a private cluster: the SHA-256 of
+    every row's `repr`, joined by `|`, its first 16 hex digits)."""
+    with psycopg.connect(_dsn(own_pg) + " dbname=postgres", autocommit=True) as c:
+        c.execute("create table e2 (a int, b text)")
+        c.execute("insert into e2 select g, 'v' || (g % 10) from generate_series(1, 200) g")
+        c.execute("create table zs (a int)")
+        c.execute("insert into zs select g from generate_series(1, 10) g")
+        c.execute("analyze e2")
+        c.execute("analyze zs")
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select e2.a, e3.a, zs.a from e2 join e2 e3 on e2.a < e3.a"
+        " join zs on e3.a > zs.a order by e2.a",
+    )
+    digest = hashlib.sha256("|".join(map(repr, rows)).encode()).hexdigest()[:16]
+    assert (len(rows), digest) == (198835, "876b0be1567eb18c")
+    _assert_bounded(before, rise, "sorting a searched chain's 198,835 rows")
 
 
 @pytest.mark.backlog("RP-1227")
