@@ -1241,11 +1241,16 @@ one beside it.
       one's catalog row again and its state relation twice, where their
       catalog rows alone name them (the same INSERT, 18.0 ms to 6.6, with
       3.6 for one table; a long-lived session's first INSERT after another
-      session's DDL, 21.1 ms to 10.3, with 4.4 for one table). What
+      session's DDL, 21.1 ms to 10.3, with 4.4 for one table); and the
+      index relations, listed for every publication so that a relation
+      name could be looked up among them, are listed at the first lookup
+      that reaches them, which one naming a table never does (the same
+      fresh-session INSERT at 400 `serial` tables, 6.5 ms to 5.1, with
+      3.6 for one table; after another session's DDL, 10.5 to 9.8). What
       remains (2026-12-18, the same measures): a fresh session's first
-      INSERT at 400 tables is 4.0 ms with no key, 5.7 with an `int`
-      primary key and 6.6 with a `serial` one, against 3.6 for one table;
-      the rest of the user relations block, and the thread-local memos
+      INSERT at 400 `serial` tables is 5.1 ms against 3.6 for one table,
+      and a long-lived session's first INSERT after another session's DDL
+      9.8 against 4.1; the rest of the user relations block, and the thread-local memos
       (`try_index_relations`, `views_shared`) that a new session starts
       empty, are what grow with them. PostgreSQL's catalog caches (`catcache`,
       `relcache`) are keyed and filled one entry at a time on first use,
@@ -1701,8 +1706,9 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 per query.
 
 - [ ] **A sort over a join, and an aggregate's collected values, still hold
-      far more memory than PostgreSQL does.** No aggregate but `sum(money)`
-      holds an input row: each has a transition state (`agg_state.rs`), one
+      far more memory than PostgreSQL does.** No aggregate holds an input
+      row: each has a transition state (`agg_state.rs`; `sum(money)`'s, its
+      cents, since 2026-12-18), one
       with DISTINCT or an ORDER BY sorts its arguments alone, on disk past
       32 MB, and a join of three to eight tables whose order is searched
       streams its last join to a select with no LIMIT or ORDER BY and to an
@@ -1725,7 +1731,6 @@ per query.
         `string_agg` +120 MB, `json_agg` +162 MB). PostgreSQL's
         `array_agg` keeps a Datum of 8 bytes for each, and the other two
         their text.
-      - `sum(money)`, the one aggregate with no state (+119 MB).
       - A searched join's inputs: every join below its last is held, as is
         all of a full merge or a merge right join, whose rows are placed
         once all are made, and all of a nested loop over a parameterized
@@ -1739,7 +1744,7 @@ per query.
       inner side, collecting every joined row before handing any on;
       PR #3494 hands them on as the loop makes them, and five runs on CI's
       runner then rose 31 to 32 MB.
-      Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values, tests/backlog/test_rp_join_memory.py::test_a_money_sum_over_a_join_does_not_hold_its_rows
+      Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values
       Backlog-ID: RP-1227
 
 - [ ] **A user aggregate has no schema.** `create aggregate s.agg(int)

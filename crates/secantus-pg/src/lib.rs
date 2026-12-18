@@ -327,7 +327,13 @@ struct RelationSources {
     /// The temporary tables' names (`SpecialTables::temp`), not every
     /// definition (RP-1073).
     temps: std::collections::HashSet<String>,
-    indexes: Vec<IndexRelation>,
+    /// The index relations, listed at the first lookup that reaches them:
+    /// a name found among the composites (every table's) never does, as
+    /// PostgreSQL's backend reads one relation's index list only when a
+    /// statement needs it (RP-2124). Through `handler` when it is not
+    /// filled at once.
+    indexes: std::cell::OnceCell<Vec<IndexRelation>>,
+    handler: Option<std::sync::Weak<PgHandler>>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
 }
@@ -348,6 +354,16 @@ impl RelationSources {
         self.temps.contains(table)
     }
 
+    fn indexes(&self) -> &[IndexRelation] {
+        self.indexes.get_or_init(|| {
+            self.handler
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|h| h.index_relations())
+                .unwrap_or_default()
+        })
+    }
+
     /// Does [`Self::list`] hold a name that starts with `prefix`? Asked
     /// without listing every relation.
     fn any_starting(&self, prefix: &str) -> bool {
@@ -363,7 +379,7 @@ impl RelationSources {
         });
         in_docs
             || self
-                .indexes
+                .indexes()
                 .iter()
                 .any(|ix| Self::index_key(ix).starts_with(prefix))
             || self.views.iter().any(|(n, _)| n.starts_with(prefix))
@@ -385,7 +401,7 @@ impl RelationSources {
                 let oid = PgHandler::composite_relid(d)?;
                 Some((name.to_string(), oid, temps.contains(name)))
             })
-            .chain(self.indexes.iter().map(|ix| {
+            .chain(self.indexes().iter().map(|ix| {
                 let temp = temps.contains(ix.table.name.as_str());
                 (Self::index_key(ix), ix.oid, temp)
             }))
@@ -418,7 +434,7 @@ impl RelationSources {
                 return Some(oid);
             }
         }
-        self.indexes
+        self.indexes()
             .iter()
             .find(|ix| Self::index_key(ix) == name && wanted(&|| self.is_temp(&ix.table.name)))
             .map(|ix| ix.oid)
@@ -15949,7 +15965,14 @@ impl PgHandler {
             .iter()
             .map(|d| d.name.clone())
             .collect();
-        let indexes = self.index_relations();
+        // Listed now only where a later lookup could not read them as this
+        // does: an open block's own indexes come through its transaction,
+        // which a lookup outside a statement does not hold.
+        let handler = self.this.get().cloned();
+        let indexes = std::cell::OnceCell::new();
+        if handler.is_none() || self.block_wrote_catalog() {
+            let _ = indexes.set(self.index_relations());
+        }
         let views: Vec<(String, i64)> = self
             .views()
             .unwrap_or_default()
@@ -15978,6 +16001,7 @@ impl PgHandler {
             docs,
             temps,
             indexes,
+            handler,
             views,
             sequences,
         });
@@ -63316,6 +63340,26 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
         AggFunc::Sum => {
             if values.is_empty() {
                 return Bson::Null;
+            }
+            // `sum(money)` is `cash_pl` over the cents: 22003 past `int8`,
+            // as `TransState::Money` adds them.
+            if item.source_type.as_deref() == Some("money") {
+                let mut total: i64 = 0;
+                for v in &values {
+                    let added =
+                        secantus_pgplan::money::cents_of(v).and_then(|c| total.checked_add(c));
+                    match added {
+                        Some(t) => total = t,
+                        None => {
+                            ARRAY_AGG_ERROR.with(|slot| {
+                                *slot.borrow_mut() =
+                                    Some(PlanError::NumericOutOfRange("money out of range".into()))
+                            });
+                            return Bson::Null;
+                        }
+                    }
+                }
+                return secantus_pgplan::money::to_bson(total);
             }
             // Intervals add component by component. They are documents,
             // which the numeric paths below read as zero.
