@@ -36,18 +36,81 @@ iteration.
 
 from __future__ import annotations
 
+import json
+import os
+import time
+import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 
-from tests.backlog.opdebug import logged
+from tests.backlog import opdebug
 
 from .conftest import same
 
 _PARAMETER = "internalQueryExecYieldIterations"
 _PERIOD = "internalQueryExecYieldPeriodMS"
 _NEVER = 86_400_000
+
+
+def logged(client: Any, is_mongod: bool, *args: Any, **kwargs: Any) -> Any:
+    """`opdebug.logged`, printing what a failure of a yield-count comparison
+    needs (RM-10082: mongod counted one yield more than this server on Linux
+    CI, twice, and what moved it is not known): each `Slow query` line of the
+    operation whole (`writeConflicts`, `storage`, `durationMillis`), every
+    other line mongod logged meanwhile (a background DDL moves the catalog
+    under a lock-free reader's snapshot, which `SnapshotAttempt` counts as a
+    yield), and the load. pytest shows it only for a test that fails."""
+    t0 = time.time()
+    before = client.admin.command("getLog", "global")["log"] if is_mongod else []
+    result = opdebug.logged(client, is_mongod, *args, **kwargs)
+    who = "mongod" if is_mongod else "rust"
+    for comp, attr in result[0]:
+        keep = {
+            k: attr[k]
+            for k in (
+                "numYields",
+                "numInterruptChecks",
+                "writeConflicts",
+                "durationMillis",
+                "storage",
+                "locks",
+                "queues",
+                "totalOplogSlotDurationMicros",
+                "planningTimeMicros",
+                "queryFramework",
+            )
+            if k in attr
+        }
+        print(f"RM-10082 {who} {comp} {_first_key(attr)} {json.dumps(keep, default=str)[:1200]}")
+        if is_mongod and attr.get("writeConflicts"):
+            # Not a failure: a passing run's warning summary names the draw.
+            warnings.warn(f"RM-10082 mongod retried a write conflict: {keep}", stacklevel=2)
+    if is_mongod:
+        after = client.admin.command("getLog", "global")["log"]
+        window = after[len(before) :] if after[: len(before)] == before else after
+        for raw in window:
+            entry = json.loads(raw)
+            attr = entry.get("attr") or {}
+            ns = str(attr.get("ns", ""))
+            if entry.get("msg") == "Slow query" and ".yieldopen_" in "." + ns:
+                continue
+            stamp = entry.get("t", {}).get("$date", "")
+            print(
+                f"RM-10082 mongod other {stamp} {entry.get('c')} {entry.get('msg')!r} "
+                f"ns={ns!r} cmd={_first_key(attr)!r} ms={attr.get('durationMillis')}"
+            )
+    print(
+        f"RM-10082 {who} elapsed={time.time() - t0:.3f}s loadavg={os.getloadavg()} "
+        f"cpus={os.cpu_count()}"
+    )
+    return result
+
+
+def _first_key(attr: dict) -> str:
+    command = attr.get("command")
+    return next(iter(command), "") if isinstance(command, dict) else ""
 
 
 @pytest.fixture
