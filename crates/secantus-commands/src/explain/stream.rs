@@ -5028,6 +5028,7 @@ mod sbe_pings_tests {
                 lo_incl: true,
                 hi: Bson::Int32(9),
                 hi_incl: false,
+                lo_min: false,
             }]
         };
         let all = || vec![Interval::all()];

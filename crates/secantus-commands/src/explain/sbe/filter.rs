@@ -36,6 +36,7 @@
 //! Anything else returns `None` and the pipeline is explained classically.
 
 use super::expr::{code_mask, BinOp, Expr, PcreRegex, Slot};
+use super::gen_expression::{pred_of, Cmp, Gen, Node, Pred, Val};
 use bson::{Bson, Document};
 use secantus_core::collation::Collation;
 use std::collections::BTreeSet;
@@ -73,6 +74,10 @@ enum Test {
     /// { <tests of l joined by &&> }, false)) ?: false)` (measured 8.2.11,
     /// 2026-12-07; the local is moved only when read once).
     ElemMatch(Vec<(BinOp, Bson)>),
+    /// `{$expr: {<cmp>: ["$field", <constant>]}}`: the aggregation
+    /// expression's comparison of the field's slot, with no traversal
+    /// (`ExpressionCompare`, `gen_expression.rs`).
+    Expr(Cmp, Bson),
 }
 
 /// `getBSONTypeMask(Array)`.
@@ -92,7 +97,8 @@ impl Test {
             | Test::Null
             | Test::Mod(..)
             | Test::Regex(..)
-            | Test::ElemMatch(_) => false,
+            | Test::ElemMatch(_)
+            | Test::Expr(..) => false,
         }
     }
 }
@@ -172,7 +178,9 @@ impl Leaf {
     /// its local key from `l3`, over `{"q.x": ...}` from `l5`).
     fn used(&self) -> u32 {
         let n = self.path.len() as u32;
-        if self.dotted_null() {
+        if matches!(self.test, Test::Expr(..)) {
+            0
+        } else if self.dotted_null() {
             2 * n - 2
         } else if self.test.reads_leaf_whole() {
             n - 1
@@ -229,6 +237,45 @@ fn group(clause: &Document) -> Option<(Logic, &Vec<Bson>)> {
         _ => return None,
     };
     Some((logic, value.as_array()?))
+}
+
+/// The leaf of a filter that is one `$expr` comparison of a top-level field
+/// to a constant: the `parsedQuery`'s `{$and: [{$expr: ...}, {f:
+/// {$_internalExprEq: c}}]}` (the second clause only bounds an index scan, and
+/// the collection scan's filter holds the first alone), the same `$and` of the
+/// `$expr` alone, or the bare clause.
+fn expr_leaf(parsed: &Document) -> Option<Leaf> {
+    let clauses: Vec<&Document> = match parsed.get("$and") {
+        Some(Bson::Array(a)) if parsed.len() == 1 => {
+            a.iter().map(Bson::as_document).collect::<Option<_>>()?
+        }
+        _ => vec![parsed],
+    };
+    let (first, rest) = clauses.split_first()?;
+    if rest.len() > 1 || first.len() != 1 {
+        return None;
+    }
+    if let [only] = rest {
+        let (_, cond) = only.iter().next().filter(|_| only.len() == 1)?;
+        let (op, _) = cond.as_document()?.iter().next()?;
+        if !op.starts_with("$_internalExpr") {
+            return None;
+        }
+    }
+    let Some(Bson::Document(e)) = first.get("$expr") else {
+        return None;
+    };
+    let Pred::Compare(cmp, operand, constant) = pred_of(&Bson::Document(e.clone()))? else {
+        return None;
+    };
+    let Node::Field(field) = *operand else {
+        return None;
+    };
+    comparable(&constant).then_some(Leaf {
+        path: vec![field],
+        test: Test::Expr(cmp, constant),
+        negated: false,
+    })
 }
 
 /// The children of `clauses` as shapes, pushing their leaves onto `leaves`
@@ -353,11 +400,9 @@ fn comparable(v: &Bson) -> bool {
     match v {
         Bson::Double(d) => !d.is_nan(),
         Bson::Int32(_) | Bson::Int64(_) | Bson::Boolean(_) => true,
-        Bson::String(s) => {
-            !s.contains(['"', '\\'])
-                && !s.chars().any(char::is_control)
-                && super::print::prints_as_text(s)
-        }
+        // A quote or a backslash prints as written (measured 8.2.11,
+        // RM-10072).
+        Bson::String(s) => !s.chars().any(char::is_control) && super::print::prints_as_text(s),
         _ => false,
     }
 }
@@ -555,21 +600,42 @@ fn leaf(clause: &Document, raw: Option<&Document>) -> Option<Leaf> {
 /// operator into the other, so it is the values that say which list it is.
 /// `None` when no list holds them, or lists of different orders do.
 fn raw_in(raw: &Document, path: &str, parsed: &[Bson]) -> Option<Vec<Bson>> {
-    fn lists<'a>(cond: &'a Document, found: &mut Vec<&'a Vec<Bson>>) {
+    fn lists(cond: &Document, found: &mut Vec<Vec<Bson>>) {
         for (op, v) in cond {
             match (op.as_str(), v) {
-                ("$in" | "$nin", Bson::Array(values)) => found.push(values),
+                ("$in" | "$nin", Bson::Array(values)) => found.push(values.clone()),
                 ("$not", Bson::Document(inner)) => lists(inner, found),
                 _ => {}
             }
         }
     }
-    fn walk<'a>(d: &'a Document, path: &str, found: &mut Vec<&'a Vec<Bson>>) {
+    /// The values of an `$or` whose every child is an equality on `path`,
+    /// which the optimizer merges into one `$in` (`{$or: [{a: 1}, {a: 2}]}`),
+    /// in the order the command gave them.
+    fn merged(clauses: &[Bson], path: &str) -> Option<Vec<Bson>> {
+        clauses
+            .iter()
+            .map(|c| {
+                let c = c.as_document().filter(|c| c.len() == 1)?;
+                match c.get(path)? {
+                    Bson::Document(d) if d.len() == 1 && d.contains_key("$eq") => {
+                        d.get("$eq").cloned()
+                    }
+                    Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) => None,
+                    other => Some(other.clone()),
+                }
+            })
+            .collect()
+    }
+    fn walk(d: &Document, path: &str, found: &mut Vec<Vec<Bson>>) {
         if let Some(Bson::Document(cond)) = d.get(path) {
             lists(cond, found);
         }
         for key in ["$and", "$or", "$nor"] {
             if let Some(Bson::Array(clauses)) = d.get(key) {
+                if key == "$or" {
+                    found.extend(merged(clauses, path));
+                }
                 for c in clauses.iter().filter_map(Bson::as_document) {
                     walk(c, path, found);
                 }
@@ -583,8 +649,8 @@ fn raw_in(raw: &Document, path: &str, parsed: &[Bson]) -> Option<Vec<Bson>> {
     let mut found = Vec::new();
     walk(raw, path, &mut found);
     found.retain(|values| within(values, parsed) && within(parsed, values));
-    let first = *found.first()?;
-    found.iter().all(|v| *v == first).then(|| first.clone())
+    let first = found.first()?.clone();
+    found.iter().all(|v| *v == first).then_some(first)
 }
 
 impl Filter {
@@ -602,6 +668,14 @@ impl Filter {
     }
 
     fn parse_with(parsed: &Document, raw: Option<&Document>) -> Option<Filter> {
+        if let Some(leaf) = expr_leaf(parsed) {
+            return Some(Filter {
+                leaves: vec![leaf],
+                logic: Logic::And,
+                shape: vec![Shape::Leaf],
+                collated: false,
+            });
+        }
         let top = group(parsed);
         let mut leaves = Vec::new();
         let mut lists = Vec::new();
@@ -762,6 +836,17 @@ impl Filter {
             } else {
                 Expr::Slot(slot_of(&l.path[0])?)
             };
+            if let Test::Expr(cmp, constant) = &l.test {
+                let gen = Gen::new(&|_| None);
+                let coll = match constant {
+                    Bson::String(_) if self.collated => {
+                        Some(*collator.get_or_insert_with(&mut *slots))
+                    }
+                    _ => None,
+                };
+                built.push(gen.compare_under(*cmp, Val::slot(top), constant, coll));
+                continue;
+            }
             if l.test.reads_leaf_whole() {
                 let leaf_test = |v: Expr| match &l.test {
                     Test::Type(mask) => type_test(v, *mask),
@@ -871,7 +956,7 @@ impl Filter {
                     let (written, compiled) = (written.clone(), compiled.clone());
                     Box::new(move |v| regex_match(v, &written, &compiled))
                 }
-                Test::Exists | Test::Size(_) | Test::ElemMatch(_) => {
+                Test::Exists | Test::Size(_) | Test::ElemMatch(_) | Test::Expr(..) => {
                     unreachable!("built above")
                 }
                 Test::Compare(op, value) => {
@@ -1483,6 +1568,43 @@ mod tests {
             let f = Filter::parse(&doc! { path: { "$exists": true } }).expect("built");
             assert_eq!(f.frames(), frames, "{path}");
         }
+    }
+
+    /// An `$expr` comparison of a field to a constant is the aggregation
+    /// expression's three-way comparison, with no traversal and no frame
+    /// of its own beside the filter's one; its `$_internalExpr*` twin only
+    /// bounds an index (measured mongod 8.2.11, 2026-12-18, RM-10072).
+    #[test]
+    fn an_expr_comparison_is_built_without_its_twin() {
+        let parsed = doc! { "$and": [
+            { "$expr": { "$gt": ["$a", { "$const": 1 }] } },
+            { "a": { "$_internalExprGt": 1 } },
+        ] };
+        let f = Filter::parse(&parsed).expect("built");
+        assert_eq!(f.frames(), 1);
+        let slot = |n: &str| (n == "a").then_some(3);
+        assert_eq!(
+            expression(&f.program(Some(1), &slot, &mut || 4).unwrap()),
+            "(((s3 <=> 1) > 0) ?: ((exists(s3) && typeMatch(s3, -65)) > true))"
+        );
+        // Another clause beside it, or a twin on its own, is not built.
+        assert!(Filter::parse(&doc! { "$and": [
+            { "$expr": { "$eq": ["$a", 1] } },
+            { "b": 1 },
+        ] })
+        .is_none());
+        assert!(Filter::parse(&doc! { "$expr": { "$eq": ["$a", null] } }).is_none());
+    }
+
+    /// An `$or` of one field's equalities, merged into an `$in` in the
+    /// `parsedQuery`, gives the list as the command's `$or` ordered it.
+    #[test]
+    fn an_or_merged_into_an_in_is_built() {
+        let parsed = doc! { "a": { "$in": [1, 3] } };
+        let raw = doc! { "$or": [{ "a": 3 }, { "a": { "$eq": 1 } }] };
+        assert!(Filter::parse_find(&parsed, &raw).is_some());
+        let raw = doc! { "$or": [{ "a": 3 }, { "b": 1 }] };
+        assert!(Filter::parse_find(&parsed, &raw).is_none());
     }
 
     /// An `$in` in a top-level `$or` reads its values from the command's

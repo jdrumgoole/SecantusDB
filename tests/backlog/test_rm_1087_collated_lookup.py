@@ -404,6 +404,13 @@ def _empty_bounds(client: Any) -> dict:
     for name, filt in {
         "less than the empty string": {"s": {"$lt": ""}},
         "at most the empty string": {"s": {"$lte": ""}},
+        "at least the empty string": {"s": {"$gte": ""}},
+        "above the empty string": {"s": {"$gt": ""}},
+        "above the empty string, below a letter": {"s": {"$gt": "", "$lt": "a"}},
+        "from the empty string, below a letter": {"s": {"$gte": "", "$lt": "a"}},
+        "at most a letter": {"s": {"$lte": "a"}},
+        "the empty string and nothing below it": {"s": {"$gte": "", "$lt": ""}},
+        "at most the empty string, and below it": {"s": {"$lte": "", "$lt": ""}},
     }.items():
         client.drop_database("rm1087")
         db = client.rm1087
@@ -423,7 +430,7 @@ def _empty_bounds(client: Any) -> dict:
     return out
 
 
-@pytest.mark.backlog("RM-10071")
+@pytest.mark.backlog_fixed("RM-10071")
 def test_a_collated_index_bounds_the_empty_string_as_the_empty_collation_key(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
@@ -440,22 +447,72 @@ def _unbuilt_fronts(client: Any) -> dict:
     fronts = {
         "an $expr equality": {"$expr": {"$eq": ["$s", "X1"]}},
         "an $expr comparison": {"$expr": {"$gt": ["$a", 1]}},
+        "an $expr not equal": {"$expr": {"$ne": ["$a", 1]}},
+        "an $expr at most, a string": {"$expr": {"$lte": ["$s", "X2"]}},
+        "an $expr less than, a double": {"$expr": {"$lt": ["$a", 2.5]}},
+        "an $expr equal to a literal": {"$expr": {"$eq": ["$a", {"$literal": 1}]}},
+        "an $expr equal to a quoted string": {"$expr": {"$eq": ["$s", 'a"b']}},
         "an $or of one field's points": {"$or": [{"a": 1}, {"a": 2}]},
+        "an $or of points, unsorted": {"$or": [{"a": 3}, {"a": 1}]},
+        "an $or of strings": {"$or": [{"s": "X3"}, {"s": "X1"}, {"s": "b"}]},
+        "an $or of points, one a $eq": {"$or": [{"a": 3}, {"a": {"$eq": 1}}]},
+        "an $or of points, one repeated": {"$or": [{"a": 1}, {"a": 2}, {"a": 1}]},
+        "an $or of two fields": {"$or": [{"a": 1}, {"b": 2}]},
         "a string holding a quote": {"s": 'a"b'},
         "a string holding a backslash": {"s": "a\\b"},
+        "an in list of quoted strings": {"s": {"$in": ['a"b', "c\\d"]}},
+        "a document holding a quote": {"b": {"c": 'a"b'}},
     }
-    return _lookup_shapes(client, {k: ([{"$match": m}], {}, None) for k, m in fronts.items()})
+    shapes = {f"{k} / plain": ([{"$match": m}], {}, None) for k, m in fronts.items()}
+    for k in ("an $expr equality", "an $expr comparison", "an $expr at most, a string"):
+        shapes[f"{k} / en"] = ([{"$match": fronts[k]}], _EN, None)
+    shapes["a quoted string / en"] = ([{"$match": fronts["a string holding a quote"]}], _EN, None)
+    shapes["an $expr, then a limit"] = (
+        [{"$match": fronts["an $expr comparison"]}, {"$limit": 2}],
+        {},
+        None,
+    )
+    shapes["an $expr, then a skip"] = (
+        [{"$match": {"$expr": {"$lt": ["$a", 2]}}}, {"$skip": 1}],
+        {},
+        None,
+    )
+    shapes["an $expr, then a projection"] = (
+        [{"$match": {"$expr": {"$gte": ["$a", 2]}}}, {"$project": {"a": 1}}],
+        {},
+        None,
+    )
+    shapes["an $expr, a plain index"] = (
+        [{"$match": fronts["an $expr comparison"]}],
+        {},
+        ([("a", 1)], {}),
+    )
+    shapes["an $expr and a sort the index serves"] = (
+        [{"$match": {"$expr": {"$lte": ["$a", 2]}}}, {"$sort": {"a": -1}}],
+        {},
+        ([("a", 1)], {}),
+    )
+    shapes["an $or of points, a plain index"] = (
+        [{"$match": fronts["an $or of one field's points"]}],
+        {},
+        ([("a", 1)], {}),
+    )
+    return _lookup_shapes(client, shapes)
 
 
-@pytest.mark.backlog("RM-10072")
+@pytest.mark.backlog_fixed("RM-10072")
 def test_a_lookup_behind_an_expr_or_merged_or_quoted_match_is_explained_as_sbe(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 explains a `$lookup` behind a `$match` of an `$expr`,
-    of an `$or` its optimizer merges into an `$in`, or of a string holding a
-    quote or a backslash (printed as written) as SBE; this server leaves
-    them a classic `$cursor` and `$lookup`."""
+    """mongod 8.2.11 explains a `$lookup` behind a `$match` of an `$expr`
+    comparing a field to a constant (the collection scan's filter is the
+    `$expr` alone, without the `$_internalExpr*` twin that only bounds an
+    index; its program is the aggregation expression's three-way comparison,
+    under the collator's slot when the constant is a string), of an `$or` its
+    optimizer merges into an `$in`, or of a string holding a quote or a
+    backslash (printed as written) as SBE; this server left them a classic
+    `$cursor` and `$lookup`."""
     assert _unbuilt_fronts(rust_mongo) == _unbuilt_fronts(mongod_rs)
 
 
@@ -465,6 +522,29 @@ def _sorted_seeks(client: Any) -> dict:
         "a sort the index does not serve": ([gt, {"$sort": {"s": 1}}], {}, _BARE),
         "the same, then a limit": ([gt, {"$sort": {"s": 1}}, {"$limit": 2}], {}, _BARE),
         "a dotted sort the index does not serve": ([gt, {"$sort": {"b.c": 1}}], {}, _BARE),
+        "a sort the index does not serve, collated": (
+            [gt, {"$sort": {"s": 1}}],
+            _EN,
+            ([("a", 1)], _EN),
+        ),
+    }
+    return _lookup_shapes(client, shapes)
+
+
+@pytest.mark.backlog_fixed("RM-10073")
+def test_a_lookup_behind_an_index_seek_and_a_sort_is_explained_as_sbe(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 explains a `$lookup` behind a query an index serves and
+    a `$sort` on another key (or on a dotted one) as SBE, the sort over the
+    fetch, and under the command's collation too; this server builds these."""
+    assert _sorted_seeks(rust_mongo) == _sorted_seeks(mongod_rs)
+
+
+def _collated_index_sorts(client: Any) -> dict:
+    gt = {"$match": {"a": {"$gt": 1}}}
+    shapes = {
         "a sort the index serves, collated index": (
             [gt, {"$sort": {"a": -1}}],
             {},
@@ -475,22 +555,45 @@ def _sorted_seeks(client: Any) -> dict:
             {},
             ([("a", 1), ("s", 1)], _EN),
         ),
-        "a sort the index does not serve, collated": (
-            [gt, {"$sort": {"s": 1}}],
-            _EN,
-            ([("a", 1)], _EN),
-        ),
     }
     return _lookup_shapes(client, shapes)
 
 
 @pytest.mark.backlog("RM-10073")
-def test_a_lookup_behind_an_index_seek_and_a_sort_is_explained_as_sbe(
+def test_a_collated_index_serves_a_sort_on_numbers_for_a_query_with_no_collation(
     rust_mongo: Any,
     mongod_rs: Any,  # noqa: F811
 ) -> None:
-    """mongod 8.2.11 explains a `$lookup` behind a query an index serves and
-    a `$sort` on another key (or on a dotted one) as SBE, the sort over the
-    fetch, and one over a collated index when the query has no collation;
-    this server leaves these classic."""
-    assert _sorted_seeks(rust_mongo) == _sorted_seeks(mongod_rs)
+    """mongod 8.2.11 (`computeSortsForScan`): where the index's collation is
+    not the query's, only the fields whose bounds can hold a string provide
+    no sort, so `{a: {$gt: 1}}` sorted by `{a: -1}` reads the collated index
+    `{a: 1}` backward with no `SORT`, while `{a: 1}` sorted by `{s: 1}` over
+    a collated `{a: 1, s: 1}` is a `SORT` (`simple`) over the `FETCH`; this
+    server treats any collation that differs as serving no sort, so its
+    plan (a `SORT` over the index keys) and a `$lookup` behind it differ."""
+    assert _collated_index_sorts(rust_mongo) == _collated_index_sorts(mongod_rs)
+
+
+def _expr_over_collated_index(client: Any) -> dict:
+    index = ([("s", 1)], _EN)
+    en = _EN["collation"]
+    return {
+        op: _find(
+            client,
+            {"find": "c", "filter": {"$expr": {op: ["$s", "X1"]}}, "collation": en},
+            index,
+        )
+        for op in ("$gt", "$eq")
+    }
+
+
+@pytest.mark.backlog("RM-10083")
+def test_an_expr_comparison_of_a_string_bounds_a_collated_index(
+    rust_mongo: Any,
+    mongod_rs: Any,  # noqa: F811
+) -> None:
+    """mongod 8.2.11 reads a collated index for an `$expr` comparison of a
+    string under the index's own collation, its `$_internalExpr*` twin
+    giving the bounds (`(CollationKey(0x57140106), MaxKey]`), the `$expr`
+    left as the `FETCH`'s filter; this server scans the collection."""
+    assert _expr_over_collated_index(rust_mongo) == _expr_over_collated_index(mongod_rs)
