@@ -1970,36 +1970,37 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       RM-1087.
       Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_in_list_is_sorted_and_deduplicated_by_the_collator, tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_a_collated_in_list_of_strings_is_explained_as_sbe
       Backlog-ID: RM-10070
-- [ ] **A collated index's bounds for `$lt: ""` and `$lte: ""`.** mongod
-      8.2.11 scans `{s: {$lt: ""}}` over a collated index from the string
-      bracket's start, the empty collation key
-      (`[CollationKey(0x), CollationKey(0x01))`), and `$lte: ""` to the
-      key of the empty string, `0x01`; `$gte: ""` starts at `0x01`. This
-      server bounds `$lt: ""` by nothing and prints `$lte: ""` as the one
-      point, because a bound of the empty string does not say whether it is
-      the bracket's start or a value. Found 2026-12-17 working RM-1087.
-      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_index_bounds_the_empty_string_as_the_empty_collation_key
-      Backlog-ID: RM-10071
-- [ ] **A `$lookup` behind an `$expr`, a merged `$or` or a quoted string is
-      explained as a classic stage.** mongod 8.2.11 runs a `$lookup` in
-      SBE behind a `$match` of an `$expr` (`{$eq: ["$s", "X1"]}`,
-      `{$gt: ["$a", 1]}`), of an `$or` its optimizer merges into one
-      field's `$in`, or of a string holding a quote or a backslash, which
-      the plan prints as written; this server's filter builder takes none of
-      them, with or without a collation. Found 2026-12-17 working RM-1087.
-      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_an_expr_or_merged_or_quoted_match_is_explained_as_sbe
-      Backlog-ID: RM-10072
-- [ ] **A `$lookup` behind an index seek and a `$sort` is explained as a
-      classic stage.** mongod 8.2.11 runs a `$lookup` in SBE behind a query
-      an index serves and a sort on another key, on a dotted key, or on a
-      collated index's key when the query has no collation (and, under the
-      command's collation, a sort the collated index does not serve); this
-      server builds the sort over a collection scan and over an index scan
-      that serves it, and leaves these classic (`find.rs`'s `sorted_for`
-      declines a seek that does not carry the sort's fields). Found
+- [ ] **A collated index serves no sort on numbers for a query with no
+      collation, and a `$lookup` behind one is explained as a classic stage.**
+      mongod 8.2.11 (`computeSortsForScan`, `getFieldsWithStringBounds`):
+      where the index's collation is not the query's, only the fields whose
+      bounds can hold a string provide no sort (a point on one is ignored and
+      the sort goes on past it). `{a: {$gt: 1}}` sorted by `{a: -1}` over a
+      collated `{a: 1}` is a backward `IXSCAN` under a `FETCH` with no
+      `SORT`; `{a: 1}` sorted by `{s: 1}` over a collated `{a: 1, s: 1}` is a
+      `SORT` (`simple`) over the `FETCH`. This server's planner treats any
+      collation that differs as serving no sort (`collation_differs` gates
+      `serves_sort` in `plan.rs`), so its plan for both is another one (a
+      `SORT` below the `FETCH`, forward), a `find`'s as well as a `$lookup`'s,
+      and the `$lookup` behind them is left classic. The planner would need
+      the field-by-field rule (and the matching `FieldAvailability` check
+      for a covered projection), then a sweep of `find_order.py`. Found
       2026-12-17 working RM-1087.
-      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_lookup_behind_an_index_seek_and_a_sort_is_explained_as_sbe
+      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_a_collated_index_serves_a_sort_on_numbers_for_a_query_with_no_collation
       Backlog-ID: RM-10073
+- [ ] **An `$expr` comparison of a string does not bound a collated index.**
+      mongod 8.2.11 plans `{$expr: {$gt: ["$s", "X1"]}}` under a collation
+      over an index of the same collation as a `FETCH` (filter: the `$expr`)
+      over an `IXSCAN` bounded by the `$_internalExprGt` twin
+      (`(CollationKey(0x57140106), MaxKey]`, and `$eq` the point
+      `[CollationKey(0x57140106), CollationKey(0x57140106)]`). This server
+      scans the collection, in a `find` and in the `$lookup` plan behind such
+      a `$match`. Not diagnosed beyond that: `internal_expr_bounds` in
+      `bounds.rs` is where the twin's bounds are built, and a collated
+      index is the case it was not measured for.
+      Found 2026-12-18 working RM-10072.
+      Verify: tests/backlog/test_rm_1087_collated_lookup.py::test_an_expr_comparison_of_a_string_bounds_a_collated_index
+      Backlog-ID: RM-10083
 - [ ] **A `$lookup` beside some other pushed stages is explained as a classic
       stage.** mongod 8.2.11 runs a `$lookup` in SBE beside stages this
       server still explains as a classic `$cursor` and `$lookup`. Built since

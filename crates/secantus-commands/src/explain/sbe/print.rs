@@ -410,7 +410,7 @@ pub(super) fn list_value(v: &Bson) -> Option<String> {
                 format!("{text}.0")
             }
         }
-        Bson::String(s) if !s.contains(['"', '\\']) && !s.chars().any(char::is_control) => {
+        Bson::String(s) if !s.chars().any(char::is_control) => {
             // 160 bytes or more print as the first 150 and `...` (measured
             // 8.2.11, 2026-11-30).
             if s.len() < 160 {

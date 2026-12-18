@@ -433,6 +433,27 @@ pub(super) struct Scanned {
     pub collator: Option<Slot>,
 }
 
+/// The filter a collection scan holds: the `parsedQuery` without the
+/// `$_internalExpr*` twins the optimizer derives from an `$expr`, which only
+/// bound an index scan.
+fn scan_filter(parsed: &Document) -> Document {
+    let Some(Bson::Array(clauses)) = parsed.get("$and").filter(|_| parsed.len() == 1) else {
+        return parsed.clone();
+    };
+    let twin = |c: &Bson| {
+        c.as_document()
+            .and_then(|d| d.iter().next().filter(|_| d.len() == 1))
+            .and_then(|(_, cond)| cond.as_document())
+            .and_then(|cond| cond.keys().next())
+            .is_some_and(|op| op.starts_with("$_internalExpr"))
+    };
+    if !clauses.iter().any(twin) {
+        return parsed.clone();
+    }
+    let kept: Vec<Bson> = clauses.iter().filter(|c| !twin(c)).cloned().collect();
+    doc! { "$and": kept }
+}
+
 /// The collection scan of the collection whose UUID is `uuid`, reading
 /// `fields` and then the filter's, with the filter, skip and limit of
 /// `front`. Slots come from `slots` in the builder's order: a skip's
@@ -604,7 +625,7 @@ pub(super) fn scan(
     let mut query_plan = doc! {
         "stage": if bounded.is_some() { "CLUSTERED_IXSCAN" } else { "COLLSCAN" },
         "planNodeId": 1,
-        "filter": front.parsed.clone(),
+        "filter": scan_filter(&front.parsed),
         "direction": "forward",
     };
     if let Some((_, _, r)) = bounded {

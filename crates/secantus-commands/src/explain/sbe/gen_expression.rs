@@ -18,7 +18,7 @@
 //! `ExpressionCompare`. An expression with another operator is not
 //! lowered (`None`), and the caller explains the plan classic.
 
-use super::expr::{BinOp, Expr, NULLISH_MASK};
+use super::expr::{BinOp, Expr, Slot, NULLISH_MASK};
 use bson::Bson;
 use std::cell::Cell;
 
@@ -232,7 +232,7 @@ fn cond_of(args: &Bson) -> Option<Node> {
     ))
 }
 
-fn pred_of(v: &Bson) -> Option<Pred> {
+pub(super) fn pred_of(v: &Bson) -> Option<Pred> {
     if let Bson::String(s) = v {
         let f = s
             .strip_prefix('$')
@@ -529,6 +529,11 @@ impl<'a> Gen<'a> {
     /// comparison is Nothing) to whether it exists and is not undefined
     /// against `true`; `$eq` falls back to that test alone.
     pub fn compare(&self, cmp: Cmp, x: Val, constant: &Bson) -> Expr {
+        self.compare_under(cmp, x, constant, None)
+    }
+
+    /// [`Gen::compare`] under the query's collator, whose slot is `collator`.
+    pub fn compare_under(&self, cmp: Cmp, x: Val, constant: &Bson, collator: Option<Slot>) -> Expr {
         let mut binds = Vec::new();
         let x = self.bind(x, &mut binds);
         let op = match cmp {
@@ -539,13 +544,13 @@ impl<'a> Gen<'a> {
             Cmp::Lt => BinOp::Lt,
             Cmp::Lte => BinOp::Lte,
         };
+        let three_way = |l: Expr, r: Expr| match collator {
+            Some(c) => Expr::Collated(BinOp::Cmp3w, c, Box::new(l), Box::new(r)),
+            None => Expr::bin(BinOp::Cmp3w, l, r),
+        };
         let compared = Expr::bin(
             op,
-            Expr::bin(
-                BinOp::Cmp3w,
-                x.expr.clone(),
-                Expr::Const(Some(constant.clone())),
-            ),
+            three_way(x.expr.clone(), Expr::Const(Some(constant.clone()))),
             int(0),
         );
         let body = if x.sig.nothing {

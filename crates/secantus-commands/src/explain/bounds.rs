@@ -17,6 +17,13 @@ pub(crate) struct Interval {
     pub lo_incl: bool,
     pub hi: Bson,
     pub hi_incl: bool,
+    /// The low end is the empty string that starts the string bracket
+    /// (`appendMinForType`, a `$lt` / `$lte` of a string), which a collated
+    /// index scans from the empty KEY, `CollationKey(0x)`, below the key of
+    /// the empty string, `0x01` (`buildBoundsForQueryElementForLT`; r8.2.11).
+    /// It orders below `lo`'s own key under a collation and is the same
+    /// value without one.
+    pub lo_min: bool,
 }
 
 /// How much of the predicate the bounds already decide.
@@ -95,6 +102,7 @@ impl Interval {
             lo_incl: true,
             hi: v,
             hi_incl: true,
+            lo_min: false,
         }
     }
 
@@ -104,7 +112,36 @@ impl Interval {
             lo_incl,
             hi,
             hi_incl,
+            lo_min: false,
         }
+    }
+
+    /// `[ "", hi)` from the start of the string bracket (see `lo_min`).
+    pub fn from_min_string(hi: Bson, hi_incl: bool) -> Self {
+        Interval {
+            lo_min: true,
+            ..Interval::new(Bson::String(String::new()), true, hi, hi_incl)
+        }
+    }
+
+    /// Whether the empty-string start sits below the other end's value: it
+    /// does under an index collation, whose keys the raw empty string
+    /// precedes.
+    fn min_below(&self, other_lo_min: bool) -> bool {
+        self.lo_min && !other_lo_min && INDEX_COLLATION.with(|c| c.borrow().is_some())
+    }
+
+    /// Order of two low ends, the empty-string start first among equals.
+    fn cmp_lo(&self, other: &Interval) -> Ordering {
+        cmp(&self.lo, &other.lo).then_with(|| {
+            if self.min_below(other.lo_min) {
+                Ordering::Less
+            } else if other.min_below(self.lo_min) {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
     }
 
     pub fn all() -> Self {
@@ -116,29 +153,36 @@ impl Interval {
     }
 
     pub fn is_point(&self) -> bool {
-        self.lo_incl && self.hi_incl && cmp(&self.lo, &self.hi) == Ordering::Equal
+        self.lo_incl
+            && self.hi_incl
+            && cmp(&self.lo, &self.hi) == Ordering::Equal
+            && !self.min_below(false)
     }
 
     fn is_empty(&self) -> bool {
         match cmp(&self.lo, &self.hi) {
             Ordering::Greater => true,
+            Ordering::Equal if self.min_below(false) => false,
             Ordering::Equal => !(self.lo_incl && self.hi_incl),
             Ordering::Less => false,
         }
     }
 
     fn intersect(&self, other: &Interval) -> Option<Interval> {
-        let (lo, lo_incl) = match cmp(&self.lo, &other.lo) {
-            Ordering::Greater => (self.lo.clone(), self.lo_incl),
-            Ordering::Less => (other.lo.clone(), other.lo_incl),
-            Ordering::Equal => (self.lo.clone(), self.lo_incl && other.lo_incl),
+        let (lo, lo_incl, lo_min) = match self.cmp_lo(other) {
+            Ordering::Greater => (self.lo.clone(), self.lo_incl, self.lo_min),
+            Ordering::Less => (other.lo.clone(), other.lo_incl, other.lo_min),
+            Ordering::Equal => (self.lo.clone(), self.lo_incl && other.lo_incl, self.lo_min),
         };
         let (hi, hi_incl) = match cmp(&self.hi, &other.hi) {
             Ordering::Less => (self.hi.clone(), self.hi_incl),
             Ordering::Greater => (other.hi.clone(), other.hi_incl),
             Ordering::Equal => (self.hi.clone(), self.hi_incl && other.hi_incl),
         };
-        let out = Interval::new(lo, lo_incl, hi, hi_incl);
+        let out = Interval {
+            lo_min,
+            ..Interval::new(lo, lo_incl, hi, hi_incl)
+        };
         (!out.is_empty()).then_some(out)
     }
 }
@@ -159,7 +203,7 @@ pub(crate) fn intersect(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
 /// Sort ascending and merge what overlaps.
 pub(crate) fn union(mut list: Vec<Interval>) -> Vec<Interval> {
     list.retain(|i| !i.is_empty());
-    list.sort_by(|a, b| cmp(&a.lo, &b.lo).then(b.lo_incl.cmp(&a.lo_incl)));
+    list.sort_by(|a, b| a.cmp_lo(b).then(b.lo_incl.cmp(&a.lo_incl)));
     let mut out: Vec<Interval> = Vec::new();
     for i in list {
         if let Some(last) = out.last_mut() {
@@ -359,6 +403,8 @@ fn range_bounds(op: &str, v: &Bson, ctx: Ctx) -> Option<(Vec<Interval>, Tight)> 
             let (lo, lo_incl, hi, hi_incl) = bracket(v)?;
             one(if lower {
                 Interval::new(v.clone(), incl, hi, hi_incl)
+            } else if matches!(v, Bson::String(_)) {
+                Interval::from_min_string(v.clone(), incl)
             } else {
                 Interval::new(lo, lo_incl, v.clone(), incl)
             })
@@ -992,8 +1038,7 @@ pub(crate) fn render_bounds_under(
         // A range's low end; a point is its own.
         // that is the string bracket's start, `$lt` / `$lte`'s, when the
         // range ends inside the bracket, and not `$gte: ""`'s own bound.
-        let low =
-            |v: &Bson| std::ptr::eq(v, &i.lo) && matches!(&i.hi, Bson::String(_)) && !i.is_point();
+        let low = |v: &Bson| std::ptr::eq(v, &i.lo) && i.lo_min;
         let mut s = vec![open];
         s.extend(render_collated(a, low(a), collation));
         s.extend_from_slice(b", ");
