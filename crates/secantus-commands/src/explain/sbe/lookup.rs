@@ -592,6 +592,7 @@ pub(super) fn build(
                     projects: vec![rec],
                     correlated: vec![rec],
                     outer: Box::new(Stage::Scan {
+                        forward: true,
                         range: None,
                         node,
                         record: rec,

@@ -3592,6 +3592,19 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     ..
                 }
             );
+            // A `$natural: -1` hint reads the collection backward: the
+            // same plan with the scan's direction flag off (RM-543,
+            // measured 8.2.11).
+            let backward = own_read
+                && matches!(
+                    plan.without_paging(),
+                    Node::CollScan {
+                        backward: true,
+                        range: None,
+                        ..
+                    }
+                );
+            let scan = scan || backward;
             // A sort on top-level fields over a forward collection scan,
             // a simple projection under or over it (RM-543): `sort` over a
             // `project` of its keys.
@@ -3610,9 +3623,16 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         ..
                     } if matches!(
                         input.without_paging(),
-                        Node::CollScan { backward: false, .. }
+                        Node::CollScan { .. }
                     )
                 );
+            let backward = backward
+                || (sort_scan
+                    && matches!(
+                        plan.without_paging(),
+                        Node::Sort { input, .. }
+                            if matches!(input.without_paging(), Node::CollScan { backward: true, .. })
+                    ));
             let scan = scan || sort_scan;
             // An index-served `find` (RM-543): the `nlj` of a `FETCH` over
             // an `IXSCAN`, its filter what the index left of the query,
@@ -3737,7 +3757,15 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 [] => sbe::find_plan(&uuid, &on, None),
                 adds => sbe::added_plan(&uuid, &on, adds),
             };
-            (scan && simple && filtered).then_some(()).and_then(built)
+            (scan && simple && filtered)
+                .then_some(())
+                .and_then(built)
+                .map(|mut plan| {
+                    if backward {
+                        plan.read_backward();
+                    }
+                    plan
+                })
         };
         if let Some(built) = built {
             let is_cached = cache.as_ref().is_some_and(|c| c.cached(&plan));
@@ -4100,6 +4128,13 @@ fn fetchable(ix: &node::IxScan) -> bool {
 /// `find`'s or `$lookup`'s `ixseek` over it takes its seek keys from the
 /// collation's keys (RM-1087).
 fn fetchable_under(ix: &node::IxScan, collated: bool) -> bool {
+    fetchable_on(ix, collated, false)
+}
+
+/// [`fetchable_under`], also an index on a path when `dotted`: a `find`'s
+/// `ixseek` reads a path's keys as a top-level field's (measured 8.2.11,
+/// RM-543).
+fn fetchable_on(ix: &node::IxScan, collated: bool, dotted: bool) -> bool {
     let index = &ix.index;
     !(ix.filter.is_some()
         || ix.no_bounds
@@ -4107,7 +4142,7 @@ fn fetchable_under(ix: &node::IxScan, collated: bool) -> bool {
         || index.sparse
         || index.partial.is_some()
         || (index.collation.is_some() && !collated)
-        || index.fields().iter().any(|(f, _)| f.contains('.')))
+        || (!dotted && index.fields().iter().any(|(f, _)| f.contains('.'))))
 }
 
 /// The most intervals mongod 8.2.11 seeks one by one; past it, the scan
@@ -4204,8 +4239,22 @@ fn generic_seek(
     // `indexBounds` lists them.
     let shown_bounds = described.get_document("indexBounds").ok()?;
     let mut parts = Vec::with_capacity(fields.len());
-    for (at, (field, _)) in fields.iter().enumerate() {
-        let shown = shown_bounds.get_array(field).ok()?;
+    for (at, (field, dir)) in fields.iter().enumerate() {
+        // A plain index's string bounds are their key bytes in this text,
+        // not the quoted strings of the plan's `indexBounds` (measured
+        // 8.2.11, RM-543).
+        let keyed = if ix.index.collation.is_none() {
+            Some(bounds::render_bounds_keyed(
+                &ix.bounds[at],
+                (*dir < 0) != ix.backward,
+            ))
+        } else {
+            None
+        };
+        let shown = match &keyed {
+            Some(list) => list,
+            None => shown_bounds.get_array(field).ok()?,
+        };
         let shown: Vec<&str> = shown.iter().filter_map(Bson::as_str).collect();
         parts.push(format!("field #{at}['{field}']: {}", shown.join(", ")));
     }
@@ -4383,7 +4432,7 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         },
         _ => return None,
     };
-    if !fetchable_under(ix, true) {
+    if !fetchable_on(ix, true, true) {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
@@ -4433,7 +4482,7 @@ fn covered_ix_seek(ix: &node::IxScan) -> Option<sbe::Seek> {
         filter: None,
         ..ix.clone()
     };
-    if !fetchable(&unfiltered) || ix.index.is_multikey() {
+    if !fetchable_on(&unfiltered, false, true) || ix.index.is_multikey() {
         return None;
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);

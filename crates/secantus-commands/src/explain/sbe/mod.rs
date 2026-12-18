@@ -182,6 +182,7 @@ pub(crate) fn group_reads(group: &Document) -> Option<std::collections::BTreeSet
 pub(crate) fn eof_plan() -> Plan {
     Plan {
         root: Stage::Scan {
+            forward: true,
             range: None,
             node: 1,
             record: 1,
@@ -247,6 +248,22 @@ pub(crate) fn batches(n: i64, demand: Option<i64>) -> (i64, i64, bool) {
 }
 
 impl Plan {
+    /// The plan of a `$natural: -1` find: every collection scan backward.
+    pub fn read_backward(&mut self) {
+        self.root.read_backward();
+        fn flip(d: &mut Document) {
+            if d.get_str("stage") == Ok("COLLSCAN") {
+                d.insert("direction", "backward");
+            }
+            for (_, v) in d.iter_mut() {
+                if let Bson::Document(inner) = v {
+                    flip(inner);
+                }
+            }
+        }
+        flip(&mut self.query_plan);
+    }
+
     /// `winningPlan`'s `queryPlan` and `slotBasedPlan`.
     pub fn winning_plan(&self, is_cached: bool) -> Document {
         let (slots, stages) = if self.eof {
