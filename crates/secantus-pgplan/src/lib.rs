@@ -18170,6 +18170,8 @@ pub fn coerce_min_max_input(value: &Bson, target: &str) -> Result<Bson> {
 /// Windows, so there it is 2147483647 and `FETCH 2147483647` is `FETCH ALL`
 /// too, as on PostgreSQL for Windows. A count is an `int` literal, so
 /// nothing else reaches `LONG_MAX`.
+// `c_long` is `i64` on LP64 and `i32` on Windows: a conversion there only.
+#[allow(clippy::useless_conversion)]
 fn fetch_count(how_many: i64) -> i64 {
     if how_many == i64::from(std::os::raw::c_long::MAX) {
         i64::MAX
