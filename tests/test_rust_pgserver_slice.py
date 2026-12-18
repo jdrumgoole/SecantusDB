@@ -11533,6 +11533,7 @@ def _mongo_server(home: Path) -> Iterator[tuple[str, int]]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        **_SPAWN_KWARGS,
     )
     try:
         assert proc.stdout is not None
@@ -11547,7 +11548,11 @@ def _mongo_server(home: Path) -> Iterator[tuple[str, int]]:
         drain(proc)
         yield m.group(1), int(m.group(2))
     finally:
-        proc.terminate()
+        # Gracefully, as `_Server.__exit__` stops secantusd-pg and for its
+        # reason: `terminate()` is `TerminateProcess` on Windows, a kill, and
+        # the next server then recovers the store rather than opening it.
+        with contextlib.suppress(Exception):
+            proc.send_signal(_STOP_SIGNAL)
         try:
             proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
@@ -21809,6 +21814,17 @@ def test_create_table_records_its_constraint_indexes_as_built(home: Path) -> Non
 def _working_set_kb(pid: int) -> int:
     """A Windows process's resident memory, as `ps -o rss=` gives it
     elsewhere: its working set (`GetProcessMemoryInfo`), in kilobytes."""
+    return _memory_counters(pid)[0]
+
+
+def _private_kb(pid: int) -> int:
+    """A Windows process's private memory (`PagefileUsage`), in kilobytes:
+    what it has allocated, whether resident or not."""
+    return _memory_counters(pid)[1]
+
+
+def _memory_counters(pid: int) -> tuple[int, int]:
+    """A Windows process's working set and private memory, in kilobytes."""
     import ctypes
     from ctypes import wintypes
 
@@ -21843,7 +21859,7 @@ def _working_set_kb(pid: int) -> int:
         counters.cb = ctypes.sizeof(Counters)
         ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
         assert ok, f"GetProcessMemoryInfo({pid}): {ctypes.get_last_error()}"
-        return counters.WorkingSetSize // 1024
+        return counters.WorkingSetSize // 1024, counters.PagefileUsage // 1024
     finally:
         kernel32.CloseHandle(handle)
 

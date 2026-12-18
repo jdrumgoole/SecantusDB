@@ -1194,8 +1194,62 @@ one beside it.
       The next step is the server's log from a failing Windows run: since
       batch 81 the gauge keeps it
       (`.validation/psycopg-raw-rust.server.log`, in the job's artifact).
+      It has not recurred since: the weekly Windows gauge passed on
+      2026-11-29 and 2026-12-13, and its two red runs between failed
+      building the wheel, before psycopg ran. Nor did it reproduce on
+      Windows 11 (2026-12-18): psycopg's `test_copy.py` and
+      `test_copy_async.py`, 224 tests a round, 25 rounds under 25
+      random orders against one debug `secantusd-pg` (5,600 tests, none
+      failed, no panic), and 500 rounds of the test's shape (two open
+      transactions, 20 random columns, COPY across) on a fresh store.
       Backlog-ID: RP-268
       Verify: none -- not reproduced outside one Windows CI run; no test fails on demand
+
+## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
+
+- [ ] **A row `secantusd-mdb` wrote just before a crash comes back with the
+      tuple header it had lost.** RP-1074 keeps a SQL row's `xmin` and
+      `ctid` beside its record, and a row the MongoDB server writes loses
+      them, so SQL reads it with neither. If `secantusd-mdb` is killed after
+      an acknowledged (`j: true`) update, the next open rolls the store back
+      to its stable timestamp, which restores the header, and then replays
+      the oplog entry. The replay writes the whole row with the header's
+      four `__sys_*` fields in it, because an entry does not say which
+      server wrote it (`tuple_headers.rs`, `Replaying`). The row then reads
+      as `(1, 11, '(0,1)', '724')` where a clean stop gives
+      `(1, 11, NULL, NULL)`. The data is right; the header names a version
+      the row no longer is. Found on Windows, where the slice test stopped
+      `secantusd-mdb` with `terminate()`, which is a kill there; the test
+      now stops it gracefully, and this test kills it on purpose on every
+      platform.
+      Verify: tests/backlog/test_rp_storage_model.py::test_a_row_mongodb_wrote_before_a_crash_comes_back_without_its_header
+      Backlog-ID: RP-2125
+
+- [ ] **A server that creates and drops tables all day slows down until its
+      drop-pending tables go.** One long-running `secantusd-pg` (a debug
+      build, Windows 11, 2026-12-18) ran batches of 100 sessions, each
+      `create table` / `insert` / `drop table`. Batches took 7.7 s at first
+      and 12-18 s after about 800 cycles, with private memory rising from
+      200 MB to about 400 MB and then rising and falling. psycopg's copy
+      tests, looped 25 times on one server, went from 102 s a round to
+      138 s, and a fresh server on the same store ran the round in 99 s. So
+      the cause is the running server's state, not the store. It is not
+      the dropped tables alone. Every statement slows, and most of all an
+      INSERT into a table created once and never dropped: 6.2 ms to 19 ms
+      over 800 create/drop cycles, and a second INSERT straight after it
+      slows as much. No catalog or statistics view grows: `pg_class`,
+      `pg_attribute`, `pg_depend`, `pg_type`, `pg_statistic`,
+      `pg_stat_all_tables` and eleven more held the same counts after 300
+      cycles. Idling 90 s, which lets the drop-pending reaper and a
+      checkpoint run, recovered only part of it (13.4 s a batch to 10.0 s).
+      The leading suspicion is WiredTiger's in-memory delete tombstones in
+      the catalog tables: a cursor steps over them until the page is
+      reconciled, and a fresh server reads clean checkpointed pages.
+      Not yet confirmed. The next step is a profile on Linux (`perf`) of a
+      release build running the same loop, with WiredTiger's cursor
+      statistics (entries skipped by next and prev).
+      Verify: none -- a performance budget, not a wrong answer
+      Backlog-ID: RP-2124
 
 ## Found by a CI run (2026-11-01)
 
