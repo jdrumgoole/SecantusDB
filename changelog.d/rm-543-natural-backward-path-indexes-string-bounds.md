@@ -23,5 +23,5 @@ mongod 8.2.11's slot-based plans, each measured against it.
 #### Changed
 
 - The shapes of RM-543 mongod runs in SBE and this server does not yet
-  build are filed with gap tests: RM-10074 to RM-10079
+  build are filed with gap tests: RM-10074 to RM-10080
   (tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py).

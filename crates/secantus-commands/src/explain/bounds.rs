@@ -1022,12 +1022,19 @@ pub(crate) fn render_bounds_under(
 /// 8.2.11, RM-543).
 pub(crate) fn render_bounds_keyed(list: &[Interval], reversed: bool) -> Vec<Bson> {
     let keyed = |v: &Bson| -> Vec<u8> {
+        // `Interval::toString(true)`: a string bound is
+        // `hexblob::encodeLower` of its bytes, any other value as
+        // `BSONElement::toString` writes it (r8.2.11, `interval.h`).
+        let hex = |bytes: &[u8]| {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("CollationKey(0x{hex})").into_bytes()
+        };
         match v {
-            Bson::String(s) if crate::bsondoc::as_invalid_utf8(v).is_none() => {
-                let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
-                format!("CollationKey(0x{hex})").into_bytes()
-            }
-            other => render_bytes(other),
+            Bson::String(s) => hex(s.as_bytes()),
+            other => match crate::bsondoc::as_invalid_utf8(other) {
+                Some(bytes) => hex(bytes),
+                None => render_bytes(other),
+            },
         }
     };
     let one = |i: &Interval| {

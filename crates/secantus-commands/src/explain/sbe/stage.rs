@@ -1516,6 +1516,7 @@ mod tests {
             record_id: 2,
             fields: vec![("a".into(), 3)],
             uuid: String::new(),
+            forward: true,
         };
         let predicate = Expr::fill_empty(
             Expr::bin(BinOp::Gt, Expr::Slot(3), Expr::Const(Some(Bson::Int32(1)))),

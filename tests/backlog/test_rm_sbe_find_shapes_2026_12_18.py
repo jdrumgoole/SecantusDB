@@ -141,3 +141,21 @@ def test_a_regex_without_a_prefix_over_an_index(rust_mongo: Any, mongod_rs_no_yi
         assert _plan(rust_mongo, cmd, _XY, _STRINGS) == _plan(
             mongod_rs_no_yield, cmd, _XY, _STRINGS
         ), cmd
+
+
+@pytest.mark.backlog("RM-10080")
+def test_a_bounds_string_is_written_as_bson_element_to_string_writes_it(
+    rust_mongo: Any, mongod_rs_no_yield: Any
+) -> None:
+    def bounds(client: Any, value: Any) -> Any:
+        e = _explained(
+            client,
+            {"find": "a", "filter": {"y": value}},
+            None,
+            [("y", 1)],
+            docs=[{"y": "a"}],
+        )
+        return e["queryPlanner"]["winningPlan"]["inputStage"]["indexBounds"]
+
+    for value in ('a"b', "a\\b", "a\nb", "x" * 159, "x" * 160, "x" * 400, ['a"b']):
+        assert bounds(rust_mongo, value) == bounds(mongod_rs_no_yield, value), value

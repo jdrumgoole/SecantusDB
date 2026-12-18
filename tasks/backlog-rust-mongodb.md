@@ -2229,7 +2229,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       projection of a path (RM-10076), a computed field under a sort that
       orders by it (RM-10077), a key filter on an unread key field
       (RM-10078), a regex with no prefix or with options over an
-      `ixscan_generic` (RM-10079); the skip-with-limit slot order mongod
+      `ixscan_generic` (RM-10079), a bound string written escaped and uncut (RM-10080); the skip-with-limit slot order mongod
       numbers by platform stays declined (Linux x86-64 is the exemplar and
       is not measurable here). For an `aggregate` (RM-542) the `$addFields`
       after its query are built when they set new top-level fields to
@@ -2296,6 +2296,17 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       own interval, `/^1/i` for an option); this server declines them.
       Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_a_regex_without_a_prefix_over_an_index
       Backlog-ID: RM-10079
+- [ ] **A bound's string is written escaped, and is never cut short, in
+      `explain`'s `indexBounds`.** mongod 8.2.11 writes it as
+      `BSONElement::toString(false)` does (`Interval::toString`): the bytes
+      between two quotes as they are, so `y: 'a"b'` is `["a"b", "a"b"]`, and
+      one of 160 bytes or more is its first 150 followed by `...`; this
+      server escapes `"`, `\` and the control characters
+      (`bounds.rs::render_string`) and never cuts it. The same text is in
+      the classic `IXSCAN` and under an `ixscan_generic`'s non-string
+      bounds (a string inside an array or document).
+      Verify: tests/backlog/test_rm_sbe_find_shapes_2026_12_18.py::test_a_bounds_string_is_written_as_bson_element_to_string_writes_it
+      Backlog-ID: RM-10080
 
 ### 7.085 The shared Rust storage, audited -- 2026-10-20
 
