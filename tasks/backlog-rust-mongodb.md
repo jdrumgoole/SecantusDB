@@ -3756,3 +3756,30 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       order of the dropped groups) says what the exemplar's answers are.
       Backlog-ID: RM-10035
 
+- [ ] **A `$lookup` ping-count comparison failed once on Linux CI: mongod
+      logged one yield more than this server.** `test_yield_iterations.py::
+      test_a_lookup_mongod_runs_in_the_classic_engine_pings_for_each_sub_pipeline_executor
+      [lookup_unwind_match-1]` (landed in #3819, 2026-12-18) compared, over 4
+      local rows and 6 foreign, the line `("command", numYields,
+      numInterruptChecks, nreturned)` and the profile entry's `numYield`:
+      this server gave `35, 83, 6` and `35`, mongod 8.2.11 on Linux `36, 83,
+      6` and `36` (run 50228416198, job 154912393276, PR #3828). Rerun on
+      the same commit the test passed (run 50228416198, rerun, job
+      154936414189; another test failed there, see the `killOp` build test
+      fixed in this PR), so mongod's count moves from run to run on a
+      runner, or this server's does; the 83 interrupt checks agreed both
+      times. 25 runs of the test on macOS arm64 under six busy loops
+      (mongod 8.2.11) gave one answer every time, so the move is not
+      reproduced here. The yield period is out of reach on both servers
+      (`internalQueryExecYieldPeriodMS` 86400000), so a yield comes from the
+      iteration count, `PlanYieldPolicy::_forceYield` (a write conflict in
+      a trial, `MultiPlanStage` / `CachedPlanStage`), or
+      `MultiPlanStage::rateLimit` yielding to wait for a multi-planning
+      ticket (r8.2.11); which of them gave mongod its extra yield is not
+      shown. Next: a CI run that logs `numYields` for both servers over
+      several draws of this shape, then say whether ours may differ or the
+      test needs a comparison that holds for every count mongod gives
+      (RM-10035 is the same kind of item).
+      Verify: none -- a Linux-only run-to-run variance of mongod's yield count, not reproduced on macOS (25 of 25 runs under load); no gap test can fail while it cannot be drawn
+      Backlog-ID: RM-10082
+
