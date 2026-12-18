@@ -232,3 +232,38 @@ jobs:
             .validation/psycopg-raw-rust.json
             .validation/psycopg-raw-rust.server.log
           if-no-files-found: warn
+
+      - name: The PostgreSQL slice suites, on Windows
+        # CI's `pg-oracle (server)` shard runs these on Linux only, so a
+        # Windows build of secantusd-pg had never run them until 2026-12-18,
+        # when they found five faults that show only there (RP-2118..2122):
+        # empty built-in catalogs from CRLF checkouts, a lost TLS alert,
+        # ALTER SYSTEM, file paths, MOVE BACKWARD ALL. Weekly, beside the
+        # gauge and against the same debug binary, since no PR builds Windows
+        # (Joe, 2026-11-25). Keep the file list in step with test.yml's
+        # `pg-oracle` server shard. The storage wheel built above supplies
+        # `secantus` (one test reads its store back through the Python
+        # Storage) and secantusd-mdb (the cross-protocol hand-offs).
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          whl=$(ls dist-storage/*.whl)
+          uv venv .slice-venv
+          uv pip install --python .slice-venv "$whl" \
+            "psycopg[binary]==3.3.4" pymongo pytest pytest-xdist pytest-timeout \
+            pytest-asyncio python-dateutil trustme cryptography shapely sqlalchemy anyio
+          mdb=$(.slice-venv/Scripts/python -c "import pathlib,sys; p=pathlib.Path(sys.prefix,'Scripts','secantusd-mdb.exe'); print(p) if p.exists() else sys.exit(1)") \
+            || { echo "::error::secantusd-mdb not in the storage wheel's Scripts"; exit 1; }
+          files="tests/test_rust_pgserver_slice.py"
+          files="$files tests/test_rust_pg_catalog_key_log.py"
+          files="$files tests/test_rust_pgserver_relation_names.py"
+          files="$files tests/test_rust_pg_type_keyed.py"
+          files="$files tests/test_rust_pg_bpchar_key.py"
+          files="$files tests/test_rust_pgserver_case_colname.py"
+          files="$files tests/test_rust_pg_set_op_positions.py"
+          files="$files tests/test_rust_pg_client_min_messages.py"
+          files="$files tests/test_rust_pgserver_viewdef_domains.py"
+          # -o addopts= : the repo's addopts assume the full dev venv.
+          SECANTUSDB_BIN="$mdb" PYTHONPATH=tests .slice-venv/Scripts/python -m pytest $files \
+            -q -n 4 -o addopts= -p no:cacheprovider --timeout 900 -rfE
