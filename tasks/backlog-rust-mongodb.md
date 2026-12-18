@@ -3560,6 +3560,27 @@ touched:
   Verify: none -- one failure on a Linux runner, not reproduced; rerun the test in a loop on Linux
   Backlog-ID: RM-1095
 
+## The yield-iteration counts differ by one now and then in CI (2026-12-18)
+
+- [ ] **`tests/mongod_live/test_yield_iterations.py` compares interrupt
+      checks that move between runs.** On PR #3826 (which changes neither
+      path), CI's `mdb-binary (live)` failed two of its tests on one run:
+      `test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker[update-1]`,
+      this server 177 and mongod 176 over 30 documents, and
+      `test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_the_loads_it_asked_for[2-10]`,
+      this server 4 and mongod 5. Locally (Windows, mongod 8.2.11) the PR's
+      binary passed all 710 tests of the file, and the binary before it
+      failed another one
+      (`test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings[unwind_limit-1000-1]`).
+      The misses go both ways, which fits a yield taken by time: the tests
+      set `internalQueryExecYieldIterations` but leave
+      `internalQueryExecYieldPeriodMS` at its 10 ms default on both servers,
+      so a slow moment on a loaded runner adds a yield on either side. Not
+      verified: pin the period on both servers and see whether the counts
+      hold still, or find the count that moves.
+      Verify: none -- a count that changes between runs; reproduce by running the file repeatedly on a loaded machine
+      Backlog-ID: RM-10081
+
 ## The macOS `test` lane wedges for its whole 30-minute cap, rarely (2026-09-18)
 
 `test (macos-14, 3.12, 4)` on PR #1468 ran 35 minutes and was killed by the
