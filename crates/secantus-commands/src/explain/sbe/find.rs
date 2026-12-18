@@ -34,6 +34,40 @@ use super::Plan;
 use bson::{doc, Bson, Document};
 use std::collections::BTreeSet;
 
+/// The dotted paths of the leaves of a spec tree, each level's own below
+/// the levels under it first, as `buildMakeObjSpecImpl` numbers a spec's
+/// args (RM-10076).
+fn numbered_leaves(fields: &[SpecField]) -> Vec<String> {
+    fn walk(fields: &[SpecField], prefix: &str, out: &mut Vec<String>) {
+        for f in fields {
+            if let Some(sub) = &f.sub {
+                walk(sub, &format!("{prefix}{}.", f.name), out);
+            }
+        }
+        for f in fields.iter().filter(|f| f.sub.is_none()) {
+            out.push(format!("{prefix}{}", f.name));
+        }
+    }
+    let mut out = Vec::new();
+    walk(fields, "", &mut out);
+    out
+}
+
+/// The dotted paths of the leaves of a spec tree, in the spec's order.
+fn leaf_paths(fields: &[SpecField]) -> Vec<String> {
+    fn walk(fields: &[SpecField], prefix: &str, out: &mut Vec<String>) {
+        for f in fields {
+            match &f.sub {
+                Some(sub) => walk(sub, &format!("{prefix}{}.", f.name), out),
+                None => out.push(format!("{prefix}{}", f.name)),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(fields, "", &mut out);
+    out
+}
+
 /// A projection of fields and paths, as the planner keeps it.
 struct Projection {
     /// The top-level fields kept (an inclusion) or dropped (an exclusion),
@@ -175,8 +209,28 @@ impl Projection {
 
     /// Whether every one of `keys` survives the projection.
     fn keeps(&self, keys: &[(String, bool)]) -> bool {
+        // A path projection keeps a key exactly when one of its leaves is
+        // the key or a prefix of it: `{d.e: 1}` keeps `d.e`, not `d`
+        // (`isFieldRetainedExactly`, RM-10076).
+        if self.inclusion && self.nested() {
+            let leaves = leaf_paths(&self.fields);
+            return keys.iter().all(|(k, _)| {
+                leaves
+                    .iter()
+                    .any(|l| k == l || k.starts_with(&format!("{l}.")))
+            });
+        }
         keys.iter()
             .all(|(k, _)| self.fields.iter().any(|f| f.name == path_root(k)) == self.inclusion)
+    }
+
+    /// The top-level fields the projection builds a level for (`d = MakeObj`).
+    fn nested_roots(&self) -> BTreeSet<&str> {
+        self.fields
+            .iter()
+            .filter(|f| f.sub.is_some())
+            .map(|f| f.name.as_str())
+            .collect()
     }
 
     /// The `project` stage(s) of node `node` over `input` and the slot of
@@ -842,10 +896,12 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     // The projection: what it keeps (by name) and computes (name, field).
     let (kept, made, transform_by, plain) = match projection(spec) {
         Some(p) => {
-            if !p.inclusion || p.nested() {
+            if !p.inclusion {
                 return None;
             }
-            let names: Vec<String> = p.fields.iter().map(|f| f.name.clone()).collect();
+            // A path's leaves are the key fields it reads, by their dotted
+            // names (RM-10076).
+            let names = leaf_paths(&p.fields);
             (names, Vec::new(), p.transform_by, Some(p.fields))
         }
         None => {
@@ -867,9 +923,10 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     let mut slots = Slots(0);
     let several = interval_slots(seek, &mut slots);
     let record_id = slots.next();
-    let mut fields = Vec::new();
+    let mut fields: Vec<SpecField> = Vec::new();
     let mut columns = Vec::new();
     let mut by_key: Vec<(&str, Slot)> = Vec::new();
+    let mut kept_keys = 0;
     for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
         let is_kept = kept.iter().any(|k| k == name);
         if is_kept || made.iter().any(|(_, f)| f == name) {
@@ -877,14 +934,15 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
             columns.push((at, s));
             by_key.push((name.as_str(), s));
             if is_kept {
-                fields.push(SpecField {
-                    name: name.clone(),
-                    sub: None,
-                });
+                // The spec's fields are in the index's key order, a path's
+                // levels under its first component.
+                let parts: Vec<&str> = name.split('.').collect();
+                insert(&mut fields, &parts)?;
+                kept_keys += 1;
             }
         }
     }
-    if fields.len() != kept.len() {
+    if kept_keys != kept.len() {
         return None;
     }
     let slot_of = |f: &str| by_key.iter().find(|(n, _)| *n == f).map(|(_, s)| *s);
@@ -892,7 +950,10 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     for (name, f) in &made {
         made_slots.push((name.clone(), slot_of(f)?));
     }
-    let values: Vec<Slot> = fields.iter().filter_map(|f| slot_of(&f.name)).collect();
+    // The values in the order `buildMakeObjSpecImpl` numbers them: a
+    // path's levels before the fields beside it.
+    let leaves = numbered_leaves(&fields);
+    let values: Vec<Slot> = leaves.iter().filter_map(|l| slot_of(l)).collect();
     // What the index left of the query is checked on the keys' slots, a
     // `filter` of the `IXSCAN`'s own node; one on a field the projection
     // does not read is unmeasured.
@@ -934,12 +995,19 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     let result = slots.next();
     let (object, stage) = if plain.is_some() {
         let spec = Expr::AddSpec {
-            added: fields.iter().map(|f| f.name.clone()).collect(),
+            added: leaves,
             fields,
         };
         let mut args = vec![spec, Expr::Const(Some(Bson::Null))];
         args.extend(values.into_iter().map(Expr::Slot));
-        (Expr::func("makeBsonObj", args), "PROJECTION_COVERED")
+        (
+            Expr::func("makeBsonObj", args),
+            if kept.iter().any(|k| k.contains('.')) {
+                "PROJECTION_DEFAULT"
+            } else {
+                "PROJECTION_COVERED"
+            },
+        )
     } else {
         let named = fields
             .iter()
@@ -1088,13 +1156,22 @@ pub(super) fn sorted_for(
     }
     let before = p.as_ref().filter(|p| front.limit <= 0 && p.keeps(keys));
     let after = p.as_ref().filter(|_| before.is_none());
-    // A path's inclusion with a sort: measured only over the sort, keeping
-    // no key, and keeping more than one field. An exclusion of one is
-    // placed as any other (measured 8.2.11, 2026-11-30, RM-827).
-    if p.as_ref()
-        .is_some_and(|p| p.inclusion && p.nested() && (p.single().is_some() || p.keeps(keys)))
-    {
+    // Under the sort, a path projection builds the keys' first levels anew:
+    // a key under one of them is read back from the projection's object
+    // (`getField`), not from the scan, which then does not read it. A
+    // projection of one path under the sort is not measured.
+    let rebuilt: BTreeSet<&str> = match before {
+        Some(p) if p.nested() => p.nested_roots(),
+        _ => BTreeSet::new(),
+    };
+    if !rebuilt.is_empty() && (before.is_some_and(|p| p.single().is_some())) {
         return None;
+    }
+    for root in &rebuilt {
+        if keys.iter().all(|(k, _)| path_root(k) != *root) {
+            continue;
+        }
+        read.remove(*root);
     }
     if let Some(field) = p.as_ref().and_then(Projection::single) {
         read.insert(field.name.clone());
@@ -1117,12 +1194,6 @@ pub(super) fn sorted_for(
     // (measured 8.2.11, RM-1062: `[s3 = a, s4 = b]`, then `s5`).
     // A string comparison in the filter took it already (RM-1087).
     let collator = collated.then(|| filter_collator.unwrap_or_else(|| slots.next()));
-    let mut sources = Vec::new();
-    if !generated {
-        for (field, _) in keys {
-            sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
-        }
-    }
     let mut node = under.nodes() + 1;
     // A group's dependency projection under an unpaged sort that keeps the
     // sort's keys: a node of the plan, no stage of the slot plan (the scan
@@ -1162,6 +1233,44 @@ pub(super) fn sorted_for(
             (root, carried, query_plan)
         }
     };
+    let mut root = root;
+    let mut sources = Vec::new();
+    if !generated {
+        // The slot each key is read from: the scan's, or for a first level
+        // the projection rebuilt, a `getField` of its object, the
+        // projection's own node's `project` (measured 8.2.11, 2026-12-18).
+        let mut again: Vec<(&str, Slot)> = Vec::new();
+        let mut binds = Vec::new();
+        for (field, _) in keys {
+            let top = path_root(field);
+            if rebuilt.contains(top) {
+                if !again.iter().any(|(n, _)| *n == top) {
+                    let slot = slots.next();
+                    binds.push((
+                        slot,
+                        Expr::func(
+                            "getField",
+                            vec![
+                                Expr::Slot(carried),
+                                Expr::Const(Some(Bson::String(top.to_string()))),
+                            ],
+                        ),
+                    ));
+                    again.push((top, slot));
+                }
+                sources.push(again.iter().find(|(n, _)| *n == top)?.1);
+            } else {
+                sources.push(fields.iter().find(|(n, _)| n == top)?.1);
+            }
+        }
+        if !binds.is_empty() {
+            root = Stage::Project {
+                node: node - 1,
+                binds,
+                input: Box::new(root),
+            };
+        }
+    }
     // The frames after the filter's. mongod spends some on each path key
     // before the ones it prints: two per level below the root, and, with
     // two keys or more, two per path less one; and one after them

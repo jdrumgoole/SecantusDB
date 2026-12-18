@@ -481,7 +481,7 @@ fn add_fields(fields: &[SpecField], added: &[String], args: &[Expr], env: &mut E
         Some(Some(Bson::Document(mut d))) => {
             // A computed field replaces the root's own of its name.
             for name in added {
-                d.remove(name);
+                d.remove(name.split('.').next().unwrap_or(name));
             }
             make_obj(fields, false, d)
         }
@@ -489,7 +489,7 @@ fn add_fields(fields: &[SpecField], added: &[String], args: &[Expr], env: &mut E
     };
     for (name, value) in added.iter().zip(args.iter().skip(2)) {
         if let Some(v) = value.eval(env) {
-            out.insert(name.clone(), v);
+            set_path(&mut out, name, v);
         }
     }
     Some(Bson::Document(out))
