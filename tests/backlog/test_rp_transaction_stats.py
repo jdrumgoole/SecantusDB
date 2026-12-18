@@ -17,8 +17,6 @@ autovacuum off), without a function and with one.
 from __future__ import annotations
 
 import contextlib
-import os
-import socket
 import struct
 import time
 from collections.abc import Callable
@@ -26,6 +24,8 @@ from typing import Any
 
 import psycopg
 import pytest
+
+from tests.backlog.conftest import borrowed_socket
 
 Run = Callable[[psycopg.Connection], object]
 
@@ -77,7 +77,7 @@ def fastpath(oid: int, arg: int) -> Run:
 
     def run(conn: psycopg.Connection) -> None:
         body = struct.pack("!IHHHiiH", oid, 1, 1, 1, 4, arg, 1)
-        with socket.socket(fileno=os.dup(conn.fileno())) as sock:
+        with borrowed_socket(conn) as sock:
             sock.settimeout(10)
             sock.sendall(b"F" + struct.pack("!I", len(body) + 4) + body)
             got = b""

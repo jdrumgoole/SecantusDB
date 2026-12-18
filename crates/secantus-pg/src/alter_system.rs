@@ -105,6 +105,26 @@ pub(crate) fn data_directory(storage: &Storage) -> PathBuf {
     std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
 }
 
+/// A file's or directory's path as PostgreSQL shows it in a setting, a
+/// catalog row or a message: `make_absolute_path` builds it from the
+/// working directory, so never in Windows' `\\?\` verbatim form that
+/// `canonicalize` gives, and `canonicalize_path` writes `/` for every `\`
+/// on Windows (`C:/Users/x/data/postgresql.conf`).
+pub(crate) fn shown_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    if !cfg!(windows) {
+        return s;
+    }
+    let s = if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(local) = s.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        s
+    };
+    s.replace('\\', "/")
+}
+
 /// The auto file's path.
 pub(crate) fn path(storage: &Storage) -> PathBuf {
     data_directory(storage).join(AUTO_CONF)
@@ -148,7 +168,7 @@ fn read_file(
     seq: &mut usize,
     out: &mut (Vec<FileEntry>, Vec<FileError>),
 ) -> std::io::Result<()> {
-    let shown: Arc<str> = Arc::from(file.display().to_string());
+    let shown: Arc<str> = Arc::from(shown_path(file));
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing_ok => return Ok(()),
@@ -191,7 +211,7 @@ fn read_file(
                 fail(
                     format!(
                         "could not open configuration file \"{}\": maximum nesting depth exceeded",
-                        target.display()
+                        shown_path(&target)
                     ),
                     seq,
                     out,
@@ -214,7 +234,7 @@ fn read_file(
                             fail(
                                 format!(
                                     "could not open configuration directory \"{}\": {err}",
-                                    target.display()
+                                    shown_path(&target)
                                 ),
                                 seq,
                                 out,
@@ -233,7 +253,7 @@ fn read_file(
                         fail(
                             format!(
                                 "could not open configuration file \"{}\": {err}",
-                                target.display()
+                                shown_path(&target)
                             ),
                             seq,
                             out,
@@ -511,6 +531,10 @@ fn write(storage: &Storage, entries: &[FileEntry]) -> std::io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &target)?;
+    // `fsync_fname(..., true)`: on Windows a directory cannot be opened as a
+    // file ("Access is denied"), and PostgreSQL ignores exactly that error
+    // there (`fsync_fname_ext`); NTFS journals the rename itself.
+    #[cfg(unix)]
     if let Some(dir) = target.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
@@ -617,7 +641,7 @@ impl PgHandler {
             "58030",
             format!(
                 "could not write file \"{}\": {e}",
-                path(&self.storage).display()
+                shown_path(&path(&self.storage))
             ),
         )
     }

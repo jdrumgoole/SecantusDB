@@ -216,7 +216,7 @@ def _split_params(line: str) -> tuple[str, list | None]:
 
 def _directive(path: str, name: str) -> str | None:
     """The value of a corpus's `# <name>: <value>` line, if it has one."""
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         for ln in fh:
             head, _, value = ln.strip().partition(f"{name}:")
             if head.strip() == "#" and value.strip():
@@ -259,7 +259,7 @@ def _reference_locale(path: str) -> str | None:
     comparison is like with like rather than a report of the reference's
     configuration.
     """
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         for ln in fh:
             head, _, value = ln.strip().partition("reference-locale:")
             if head.strip() == "#" and value.strip():
@@ -288,7 +288,7 @@ def _reference_in_locale(
 
 
 def _read(path: str) -> list[str]:
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         return [ln.rstrip() for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
 
 
@@ -417,7 +417,7 @@ def main(
         version = ref.execute("SHOW server_version").fetchone()[0]
         # One check to a line, so a re-recording diffs statement by statement.
         lines = ",\n".join(json.dumps(check, ensure_ascii=False) for check in recorded)
-        with open(record, "w") as fh:
+        with open(record, "w", encoding="utf-8") as fh:
             fh.write(f'{{"reference": {json.dumps(version)}, "checks": [\n{lines}\n]}}\n')
         print(f"recorded PostgreSQL {version}'s {len(recorded)} answers in {record}")
     sec.close()

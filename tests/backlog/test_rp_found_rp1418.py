@@ -8,12 +8,12 @@ objects and drops them first.
 
 from __future__ import annotations
 
-import os
-import socket
 from typing import Any
 
 import psycopg
 import pytest
+
+from tests.backlog.conftest import borrowed_socket
 
 ASSIGNED = "select txid_current_if_assigned() is not null"
 XID_LOCKS = (
@@ -305,7 +305,7 @@ def test_a_session_knows_itself_on_every_thread(rust_pg: Any) -> None:
     try:
         want = []
         for c in conns:
-            with socket.socket(fileno=os.dup(c.fileno())) as s:
+            with borrowed_socket(c) as s:
                 want.append((c.info.backend_pid, s.getsockname()[1]))
         for _ in range(10):
             got = []

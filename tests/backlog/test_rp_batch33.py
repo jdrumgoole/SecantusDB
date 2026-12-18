@@ -994,7 +994,19 @@ EXPECTED: dict[str, Any] = {
 )
 def test_scenario(name: str, rust_pg: Any) -> None:
     got = run_scenario(_dsn(rust_pg) + " dbname=postgres", SCENARIOS[name][2])
-    assert got == EXPECTED[name]
+    expected = list(EXPECTED[name])
+    if sys.platform == "win32":
+        for at, answer in _WINDOWS_ANSWERS.get(name, {}).items():
+            expected[at] = answer
+    assert got == expected
+
+
+#: The answers PostgreSQL gives differently on Windows, by statement index:
+#: its data directory starts with a drive (`C:/Users/x/data`, 14.24 on
+#: Windows 11, 2026-12-18), so `like '/%'` is false there.
+_WINDOWS_ANSWERS: dict[str, dict[int, Any]] = {
+    "every parameter answers SHOW": {3: [("False",)]},
+}
 
 
 if __name__ == "__main__":

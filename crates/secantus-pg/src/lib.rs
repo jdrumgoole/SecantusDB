@@ -33794,7 +33794,7 @@ impl PgHandler {
             ("hba_file", hba),
             ("ident_file", ident),
         ] {
-            settings.set_from(key, value.display().to_string(), GucSource::Override);
+            settings.set_from(key, alter_system::shown_path(&value), GucSource::Override);
         }
         if let Some(port) = port {
             settings.set_from("port", port.to_string(), GucSource::CommandLine);
