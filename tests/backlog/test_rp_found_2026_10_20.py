@@ -283,7 +283,8 @@ def catalog_relations(conn: Any, dsn: Dsn) -> list:
 
 def _pg15_bin() -> pathlib.Path:
     for candidate in (os.environ.get("SECANTUS_PG15_BIN"), "/opt/homebrew/opt/postgresql@15/bin"):
-        if candidate and (pathlib.Path(candidate) / "pg_dump").exists():
+        # `which`, not `/ "pg_dump"`: on Windows the file is pg_dump.exe.
+        if candidate and shutil.which("pg_dump", path=candidate):
             return pathlib.Path(candidate)
     raise RuntimeError("PostgreSQL 15 client tools not found (set SECANTUS_PG15_BIN)")
 

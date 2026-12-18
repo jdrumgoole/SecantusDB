@@ -18,7 +18,8 @@ filled a chunk and were all held. Each row now advances the aggregates'
 transition states instead (`agg_state.rs`), grouped or not, and no row is
 held; the shapes still open are each their own test below.
 
-The server's peak RSS is sampled with `ps` (Linux and macOS) while the
+The server's peak RSS is the kernel's own on Linux (`VmHWM`) and Windows
+(`PeakWorkingSetSize`), and is sampled with `ps` on macOS, while the
 statement runs, on a server of the test's own: a freed heap is reused, not
 returned, so a server that ran one join reads near zero for the next. The
 bound, 64 MB, is under a third of what the join held and far above a
@@ -28,6 +29,7 @@ streamed join's (its right side plus a batch).
 from __future__ import annotations
 
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -66,8 +68,27 @@ def own_pg(tmp_path: Path) -> Iterator[Any]:
 
 
 def _rss_mb(pid: int) -> int:
+    if sys.platform == "win32":
+        # The working set is Windows' resident memory; `ps` there is not
+        # the procps one, and its empty answer read as 0 MB -- no rise at
+        # all, so every test passed without measuring anything.
+        from tests.test_rust_pgserver_slice import _working_set_kb
+
+        return _working_set_kb(pid) // 1024
     out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
-    return int(out.stdout.strip() or 0) // 1024
+    rss = int(out.stdout.strip() or 0) // 1024
+    assert rss > 0, f"no RSS reading for {pid}: {out.stdout!r} {out.stderr!r}"
+    return rss
+
+
+def _windows_peak_mb(pid: int) -> int | None:
+    """The peak working set Windows keeps for `pid`, which, unlike Linux's,
+    cannot be reset: a query that rises past it is measured exactly."""
+    if sys.platform != "win32":
+        return None
+    from tests.test_rust_pgserver_slice import _memory_counters
+
+    return _memory_counters(pid)[2] // 1024
 
 
 def _reset_peak(pid: int) -> bool:
@@ -104,6 +125,7 @@ def _rows_and_rise(server: Any, query: str) -> tuple[list[tuple[Any, ...]], int,
             rows = c.execute(query).fetchall()
             return rows, before, _peak_mb(pid) - before
         peak = [before]
+        peak_before = _windows_peak_mb(pid)
         done = threading.Event()
 
         def sample() -> None:
@@ -119,6 +141,10 @@ def _rows_and_rise(server: Any, query: str) -> tuple[list[tuple[Any, ...]], int,
             done.set()
             t.join()
         peak[0] = max(peak[0], _rss_mb(pid))
+        peak_after = _windows_peak_mb(pid)
+        if peak_before is not None and peak_after is not None and peak_after > peak_before:
+            # The high-water mark moved during the query: the query set it.
+            peak[0] = max(peak[0], peak_after)
     return rows, before, peak[0] - before
 
 
