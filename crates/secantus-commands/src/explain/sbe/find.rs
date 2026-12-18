@@ -1075,8 +1075,16 @@ pub(super) fn sorted_for(
         seek: front.seek.clone(),
     };
     let mut read: BTreeSet<String> = keys.iter().map(|(f, _)| path_root(f).to_string()).collect();
-    if read.len() != keys.len() {
-        return None;
+    // Two keys under one root field (`d.e`, `d.f`): `makeSortKeysPlan`
+    // calls `generateSortKey` (or, under a limit, `generateCheapSortKey`)
+    // on the whole object instead of traversing the fields, and the scan
+    // reads none of the keys' fields (RM-10075).
+    let generated = read.len() != keys.len();
+    if generated {
+        if collated || group.is_some() || (front.skip > 0 && front.limited()) {
+            return None;
+        }
+        read.clear();
     }
     let before = p.as_ref().filter(|p| front.limit <= 0 && p.keeps(keys));
     let after = p.as_ref().filter(|_| before.is_none());
@@ -1110,8 +1118,10 @@ pub(super) fn sorted_for(
     // A string comparison in the filter took it already (RM-1087).
     let collator = collated.then(|| filter_collator.unwrap_or_else(|| slots.next()));
     let mut sources = Vec::new();
-    for (field, _) in keys {
-        sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
+    if !generated {
+        for (field, _) in keys {
+            sources.push(fields.iter().find(|(n, _)| n == path_root(field))?.1);
+        }
     }
     let mut node = under.nodes() + 1;
     // A group's dependency projection under an unpaged sort that keeps the
@@ -1169,6 +1179,43 @@ pub(super) fn sorted_for(
     }
     let mut binds = Vec::new();
     let mut sort_keys = Vec::new();
+    let mut root = root;
+    if generated {
+        // The object the key is read from: the projection's under the
+        // sort, else the record.
+        let object = if before.is_some() { carried } else { record };
+        let spec = || Expr::SortSpec(keys.to_vec());
+        let full = slots.next();
+        if front.limited() {
+            // The cheap key, an array, and a slot for each component.
+            root = Stage::Project {
+                node,
+                binds: vec![(
+                    full,
+                    Expr::func("generateCheapSortKey", vec![spec(), Expr::Slot(object)]),
+                )],
+                input: Box::new(root),
+            };
+            for (at, (_, desc)) in keys.iter().enumerate() {
+                let key = slots.next();
+                binds.push((
+                    key,
+                    Expr::func(
+                        "sortKeyComponentVectorGetElement",
+                        vec![Expr::Slot(full), Expr::Const(Some(Bson::Int32(at as i32)))],
+                    ),
+                ));
+                sort_keys.push((key, *desc));
+            }
+        } else {
+            // The whole key, a KeyString that carries the directions.
+            binds.push((
+                full,
+                Expr::func("generateSortKey", vec![spec(), Expr::Slot(object)]),
+            ));
+            sort_keys.push((full, false));
+        }
+    }
     for ((field, desc), source) in keys.iter().zip(&sources) {
         let key = slots.next();
         let get = if *desc {

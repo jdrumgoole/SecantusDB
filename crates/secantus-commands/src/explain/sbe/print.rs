@@ -347,6 +347,13 @@ fn expr(e: &Expr, out: &mut Out) {
                 names.join(", ")
             ));
         }
+        Expr::SortSpec(keys) => {
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|(f, desc)| format!("\"{f}\" : {}", if *desc { -1 } else { 1 }))
+                .collect();
+            out.push(&format!("SortSpec({{{}}})", parts.join(", ")));
+        }
         Expr::SetSpec(names) => {
             // A dotted name is an object per component (measured 8.2.11,
             // RM-827): `z.y` is `z = MakeObj([y = Set(0)], Open, NewObj, 0)`.

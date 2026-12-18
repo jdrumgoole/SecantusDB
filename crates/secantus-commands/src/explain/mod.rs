@@ -3805,7 +3805,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 [] => sbe::find_plan(&uuid, &on, None),
                 adds => sbe::added_plan(&uuid, &on, adds),
             };
-            (scan && simple && filtered)
+            (scan && simple && filtered && !s.sort.as_ref().is_some_and(sort_has_numeric_component))
                 .then_some(())
                 .and_then(built)
                 .map(|mut plan| {
@@ -6423,9 +6423,26 @@ fn listed_local_sessions(spec: &Document, caller: &[(String, String)]) -> Docume
     doc! { "allUsers": false, "users": users }
 }
 
+/// Whether a sort has a path with a numeric component (`d.0`): such a sort
+/// is not SBE-compatible (`isSortSbeCompatible`, `FieldRef::
+/// isNumericPathComponentStrict`: all digits and no leading zero), and the
+/// query runs classic (measured 8.2.11, RM-10075).
+fn sort_has_numeric_component(sort: &Document) -> bool {
+    sort.keys().any(|path| {
+        path.split('.').any(|c| {
+            !c.is_empty()
+                && c.bytes().all(|b| b.is_ascii_digit())
+                && !(c.len() > 1 && c.starts_with('0'))
+        })
+    })
+}
+
 /// A sort's keys, each `true` when descending; `None` for a key that is
 /// not 1 or -1.
 fn sort_keys(d: &Document) -> Option<Vec<(String, bool)>> {
+    if sort_has_numeric_component(d) {
+        return None;
+    }
     d.iter()
         .map(|(k, v)| match v {
             Bson::Int32(1) | Bson::Int64(1) => Some((k.to_string(), false)),

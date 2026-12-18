@@ -725,12 +725,16 @@ impl Stage {
                     );
                 }
                 let n = rows.len() as i64;
+                // What failed under it fails it too: a stage over a
+                // projection that failed reads no row.
+                let failed = below.failed.clone();
                 (
                     rows,
                     Counted {
                         returned: n,
                         eof: below.eof,
                         input: Some(Box::new(below)),
+                        failed,
                         ..Counted::default()
                     },
                 )
@@ -741,6 +745,9 @@ impl Stage {
                 // A blocking stage: it reads everything under it, then
                 // returns its rows in key order (ties in input order).
                 let (mut rows, below) = input.run(docs, None);
+                // A sort whose input failed was never drained: it is not at
+                // EOF (measured 8.2.11, a parallel-arrays refusal, RM-10075).
+                let drained = below.failed.is_none();
                 rows.sort_by(|a, b| {
                     for (slot, desc) in keys {
                         let x = a.get(slot).cloned().flatten();
@@ -760,7 +767,7 @@ impl Stage {
                     rows,
                     Counted {
                         returned: n,
-                        eof: true,
+                        eof: drained,
                         input: Some(Box::new(below)),
                         ..Counted::default()
                     },

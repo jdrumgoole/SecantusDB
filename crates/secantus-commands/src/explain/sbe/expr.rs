@@ -129,6 +129,10 @@ pub(crate) enum Expr {
         fields: Vec<SpecField>,
         added: Vec<String>,
     },
+    /// The `SortSpec` constant `generateSortKey` and `generateCheapSortKey`
+    /// read the sort pattern from: `SortSpec({"d.e" : 1, "d.f" : -1})`
+    /// (RM-10075).
+    SortSpec(Vec<(String, bool)>),
     /// `ELocalBind`: `let [lF.0 = bind] in body`.
     Let {
         frame: u32,
@@ -178,6 +182,7 @@ impl Expr {
             | Expr::Pcre(_)
             | Expr::ObjSpec { .. }
             | Expr::SetSpec(_)
+            | Expr::SortSpec(_)
             | Expr::AddSpec { .. } => {}
         }
     }
@@ -610,7 +615,9 @@ impl Expr {
             Expr::InList(_, values) => Some(Bson::Array(values.clone())),
             Expr::Pcre(_) => None,
             // Read only by the `makeBsonObj` it is the spec of.
-            Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::AddSpec { .. } => None,
+            Expr::ObjSpec { .. } | Expr::SetSpec(_) | Expr::SortSpec(_) | Expr::AddSpec { .. } => {
+                None
+            }
             // Not run here: the collator is not modelled.
             Expr::Collated(..) => None,
             Expr::Func(name, args) => self.call(name, args, env),
@@ -750,6 +757,43 @@ impl Expr {
                     }
                     other => other,
                 }
+            }
+            // `generateSortKey(spec, object)` and `generateCheapSortKey`: the
+            // sort key of the object, which `SortKeyGenerator` builds with
+            // the B-tree key generator, so it refuses what that does: two
+            // paths that meet two arrays (171) and an ambiguous array index
+            // (16746). The key itself is not modelled: no row's place in a
+            // sort shows in an `explain` (RM-10075).
+            "generateSortKey" | "generateCheapSortKey" => {
+                let (Some(Expr::SortSpec(keys)), Some(Bson::Document(d))) =
+                    (args.first(), args.get(1).and_then(|a| a.eval(env)))
+                else {
+                    return None;
+                };
+                let paths: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
+                let refusal = match secantus_core::key_walk_refusal(&d, &paths) {
+                    // The cheap key goes through `computeSortKeyFromDocument`,
+                    // which words the refusal as a sort's (code 2); the whole
+                    // key is the key generator's own (171).
+                    Some(secantus_core::KeyWalkRefusal::Parallel { .. })
+                        if name == "generateCheapSortKey" =>
+                    {
+                        Some((2, secantus_core::PARALLEL_ARRAYS_MESSAGE.to_string()))
+                    }
+                    Some(secantus_core::KeyWalkRefusal::Parallel { found, first }) => {
+                        Some((171, secantus_core::parallel_arrays_message(found, first)))
+                    }
+                    Some(secantus_core::KeyWalkRefusal::Ambiguous(part, items)) => {
+                        Some((16746, secantus_core::ambiguous_sort_message(part, items)))
+                    }
+                    None => None,
+                };
+                if let Some(refused) = refusal {
+                    if env.failed.is_none() {
+                        env.failed = Some(refused);
+                    }
+                }
+                None
             }
             // `fail(code, message)`: the error is the command's to raise
             // (a `find` on parallel arrays fails with code 2 on both
