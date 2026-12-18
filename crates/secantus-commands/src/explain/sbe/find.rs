@@ -927,9 +927,16 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
     let mut columns = Vec::new();
     let mut by_key: Vec<(&str, Slot)> = Vec::new();
     let mut kept_keys = 0;
+    // The fields the key filter reads: the `ixseek` reads their columns
+    // beside the projection's, in key order, though the projection keeps
+    // none of them (RM-10078).
+    let filtered: Vec<String> = match (&seek.fetch_filter, &front.filter) {
+        (Some(_), Some(filter)) => filter.fields().into_iter().collect(),
+        _ => Vec::new(),
+    };
     for (at, (name, _)) in seek.keys.fields.iter().enumerate() {
         let is_kept = kept.iter().any(|k| k == name);
-        if is_kept || made.iter().any(|(_, f)| f == name) {
+        if is_kept || made.iter().any(|(_, f)| f == name) || filtered.contains(name) {
             let s = slots.next();
             columns.push((at, s));
             by_key.push((name.as_str(), s));
