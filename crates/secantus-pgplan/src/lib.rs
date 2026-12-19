@@ -4364,6 +4364,14 @@ pub struct ExplainOptions {
     /// Under VERBOSE, an aggregate over one relation: its Agg's target
     /// list and keys, and its scan (RP-1152).
     pub verbose_agg: Option<ruleutils::VerboseAgg>,
+    /// Under VERBOSE, a FROM-less aggregate's Agg target list, deparsed
+    /// (`show_plan_tlist`, RP-2140): its Aggregate reads the statement's
+    /// own one-row Result, which has no columns.
+    pub from_less_agg_output: Option<Vec<String>>,
+    /// A FROM-less aggregate's input (RP-2140): the one-row Result of
+    /// `select where <its WHERE>`, its `One-Time Filter` and cost
+    /// (`create_result_path`), which the Aggregate reads.
+    pub from_less_agg_input: Option<Box<SelectConstant>>,
     /// Under VERBOSE, a two-relation join's lists as its nodes print them
     /// (RP-966).
     pub verbose_join: Option<ruleutils::VerboseJoin>,
@@ -14407,6 +14415,8 @@ fn plan_explain_statement_options(
         verbose: false,
         verbose_scan: None,
         verbose_agg: None,
+        from_less_agg_output: None,
+        from_less_agg_input: None,
         verbose_join: None,
         verbose_chain: None,
         verbose_nested: None,
@@ -14943,6 +14953,15 @@ fn plan_explain_statement_options(
     // debug build 1.3 s, in which no cancel was seen (RP-303). An InitPlan
     // is planned through an EXPLAIN without options, and prints its Output
     // under the VERBOSE of the statement it belongs to.
+    let from_less_where = match &query {
+        N::SelectStmt(s)
+            if s.from_clause.is_empty()
+                && s.op == pg_query::protobuf::SetOperation::SetopNone as i32 =>
+        {
+            Some(s.where_clause.clone())
+        }
+        _ => None,
+    };
     let result_tlist = match &query {
         N::SelectStmt(s)
             if explain_verbose()
@@ -14960,8 +14979,23 @@ fn plan_explain_statement_options(
     } else {
         planning_without_running(|| plan_node(query, lookup, params))?
     };
-    if let (Statement::SelectConstant(sc), Some(tlist)) = (&mut inner, &result_tlist) {
-        sc.output = result_output(tlist, sc);
+    match (&mut inner, &result_tlist) {
+        (Statement::SelectConstant(sc), Some(tlist)) => sc.output = result_output(tlist, sc),
+        (Statement::Aggregate(_), Some(tlist)) => {
+            options.from_less_agg_output = ruleutils::explain_result_tlist(tlist);
+        }
+        _ => {}
+    }
+    // A FROM-less aggregate reads the one-row Result its WHERE gates
+    // (RP-2140), planned as the FROM-less select of no columns it is.
+    if let (Statement::Aggregate(_), Some(where_clause)) = (&inner, from_less_where) {
+        let gate = pg_query::protobuf::SelectStmt {
+            where_clause,
+            ..Default::default()
+        };
+        if let Ok(Statement::SelectConstant(sc)) = plan_select_constant(&gate, params) {
+            options.from_less_agg_input = Some(Box::new(sc));
+        }
     }
     options.scan_quals = scan_quals;
     options.scan_or_arms = scan_or_arms;

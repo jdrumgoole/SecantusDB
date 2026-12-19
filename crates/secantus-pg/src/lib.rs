@@ -55529,6 +55529,31 @@ impl PgHandler {
                 }
                 explain::attach_series_scan(&mut tree, &options.series_scan);
                 explain::attach_function_scan(&mut tree, &options.function_scan);
+                // A FROM-less aggregate's Aggregate reads the Result itself
+                // (RP-2140), `cost_agg`'s AGG_PLAIN over its one row.
+                if let (Statement::Aggregate(agg), Some(input)) =
+                    (inner.as_ref(), options.from_less_agg_input.as_deref())
+                {
+                    if let Some(result) = explain::pull_up_one_row(&mut tree, input) {
+                        let plain = agg.group_by.is_empty()
+                            && agg.grouping_sets.is_none()
+                            && agg.groupings.is_empty()
+                            && agg.having.is_none();
+                        if let (true, "Aggregate", Some(clause)) = (
+                            plain,
+                            tree.name.as_str(),
+                            scan_estimate::agg_clause_costs_of(&agg.items),
+                        ) {
+                            tree.estimate =
+                                Some(scan_estimate::plain_agg_estimate_of(result, &clause));
+                        }
+                        if let (Some(out), "Aggregate") =
+                            (&options.from_less_agg_output, tree.name.as_str())
+                        {
+                            tree.details.insert(0, ("Output".into(), out.join(", ")));
+                        }
+                    }
+                }
                 if let (Some(shown), Some(call)) =
                     (&options.function_scan, &options.function_scan_call)
                 {

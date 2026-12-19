@@ -441,7 +441,7 @@ def test_a_function_column_equated_with_a_constant_sorts_nothing(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2140")
+@pytest.mark.backlog_fixed("RP-2140")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -454,6 +454,46 @@ def test_a_function_column_equated_with_a_constant_sorts_nothing(
             ],
         ),
         (
+            "explain select sum(1), max(2)",
+            [
+                "Aggregate  (cost=0.01..0.03 rows=1 width=12)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain verbose select count(*)",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "  Output: count(*)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select count(*) where 1 = 2",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+                "        One-Time Filter: false",
+            ],
+        ),
+        (
+            "explain select count(*) where null",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+                "        One-Time Filter: NULL::boolean",
+            ],
+        ),
+        (
+            "explain verbose select count(*) where current_setting('nope', true) <> ''",
+            [
+                "Aggregate  (cost=0.02..0.03 rows=1 width=8)",
+                "  Output: count(*)",
+                "  ->  Result  (cost=0.01..0.01 rows=1 width=0)",
+                "        One-Time Filter: (current_setting('nope'::text, true) <> ''::text)",
+            ],
+        ),
+        (
             "explain (costs off) select exists (select count(*))",
             [
                 "Result",
@@ -462,13 +502,125 @@ def test_a_function_column_equated_with_a_constant_sorts_nothing(
                 "          ->  Result",
             ],
         ),
+        (
+            "explain (verbose, costs off) select (select count(*))",
+            [
+                "Result",
+                "  Output: $0",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Aggregate",
+                "          Output: count(*)",
+                "          ->  Result",
+            ],
+        ),
     ],
 )
 def test_a_from_less_aggregate_reads_a_result(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The Aggregate reads a `Subquery Scan on *one*` over the Result,
-    priced at zeros (RP-2140)."""
+    """The Aggregate read a `Subquery Scan on *one*` over the Result, priced
+    at zeros (RP-2140): `over_one_row`'s derived table, which PostgreSQL
+    never has. Its Result is `select where <the WHERE>`'s, gated and priced
+    as `create_result_path` makes it, and the Agg's `Output` is its target
+    list."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-1566")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain select count(*) having count(*) > 0",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "  Filter: (count(*) > 0)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select 1 having count(*) > 0",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=4)",
+                "  Filter: (count(*) > 0)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select count(*) having false",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "  Filter: false",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+                "        One-Time Filter: false",
+            ],
+        ),
+    ],
+)
+def test_a_from_less_having_is_the_aggregates_filter(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The HAVING prints no `Filter` and the Aggregate is unpriced, under a
+    `Subquery Scan on __grp` (or `*grp*`) where its select list does not
+    name the aggregate (RP-1566)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2142")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain select count(*) limit 1",
+            [
+                "Limit  (cost=0.01..0.02 rows=1 width=8)",
+                "  ->  Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "        ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select count(*) from generate_series(1,3) limit 1",
+            [
+                "Limit  (cost=0.04..0.05 rows=1 width=8)",
+                "  ->  Aggregate  (cost=0.04..0.05 rows=1 width=8)",
+                "        ->  Function Scan on generate_series  (cost=0.00..0.03 rows=3 width=0)",
+            ],
+        ),
+        (
+            "explain select count(*) order by 1",
+            [
+                "Sort  (cost=0.03..0.04 rows=1 width=8)",
+                "  Sort Key: (count(*))",
+                "  ->  Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "        ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+    ],
+)
+def test_a_plain_aggregate_under_a_limit_or_order_by_is_priced(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """Every node is priced at zeros, and an ORDER BY reads the Aggregate
+    through a `Subquery Scan on __agg` (RP-2142)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2143")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain select string_agg('a', ',')",
+            [
+                "Aggregate  (cost=0.02..0.03 rows=1 width=32)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+    ],
+)
+def test_a_two_argument_aggregate_is_priced(query: str, expected: list[str], rust_pg: Any) -> None:
+    """The Aggregate is priced at zeros (RP-2143): `agg_clause_costs_of`
+    resolves no aggregate of two arguments."""
     assert _plan(rust_pg, query) == expected
 
 
