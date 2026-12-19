@@ -48420,7 +48420,7 @@ impl PgHandler {
         };
         let computed: Vec<String> = (0..fields.len()).map(sort_input_key).collect();
         let rows = source.map(move |d| {
-            let d = d?;
+            let mut d = d?;
             if let Some(ids) = &ids {
                 if let Some(buf) = ids.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     buf.push(row_id(&d));
@@ -48462,8 +48462,17 @@ impl PgHandler {
                     let v = secantus_pgplan::cancel::with_cancel_hook(&stop, || {
                         if matches!(expr, secantus_pgplan::ColumnExpr::Row { .. }) {
                             // An expression over the row sees every
-                            // column, not just the one it is filed under.
-                            secantus_pgplan::apply_row_expr(expr, &d)
+                            // column, not just the one it is filed under,
+                            // reading each where it lies: a subquery's
+                            // `array_agg` is held once however many
+                            // columns read it, as a Var reads its slot
+                            // (RP-1227).
+                            secantus_pgplan::apply_row_expr_in_place(expr, &mut d)
+                        } else if let Some(out) = d
+                            .get(f)
+                            .and_then(|v| secantus_pgplan::apply_column_expr_borrowed(expr, v))
+                        {
+                            out
                         } else {
                             let v = secantus_pgplan::field_value(&d, f);
                             secantus_pgplan::apply_column_expr(expr, v, &tz)
