@@ -576,6 +576,24 @@ impl PgHandler {
 
     /// `sel`'s rows read and sorted on this thread (outside a block), then
     /// handed out of the merge a batch at a time.
+    /// `work_mem` and `sel`'s Sort tuple, for its unbounded ORDER BY over
+    /// its table: the sort then spills and merges as PostgreSQL's
+    /// tuplesort does, and leaves tied rows where it does (RP-2127).
+    /// `None` with a LIMIT, which bounds the sort, or no ORDER BY.
+    fn sort_tuple(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> Option<(usize, crate::join_analyze::SortTuple)> {
+        if sel.order.is_empty() || sel.limit.is_some() {
+            return None;
+        }
+        let def = self.lookup(&sel.table)?;
+        Some((
+            self.kb_setting("work_mem", 4096),
+            crate::join_analyze::SortTuple::of(sel, &def, false),
+        ))
+    }
+
     fn sorted_here(
         &self,
         sel: &secantus_pgplan::Select,
@@ -592,24 +610,33 @@ impl PgHandler {
         let scan_stat = self.scan_stat(&sel.table, &sel.filter);
         self.ssi_scan(&sel.table, &sel.filter)?;
         let mut scanned_rows = 0i64;
+        let heap_order = self.heap_scan_disordered(&sel.table);
         let sorted = crate::external_sort::sort_runs_with(
             |sink| {
-                self.storage
-                    .scan_routed_batches(self.db(), &sel.table, &sel.filter, BATCH, |blobs| {
-                        if let Err(e) = self.check_cancel() {
-                            stopped = Some(e);
-                            return false;
-                        }
-                        scanned_rows += blobs.len() as i64;
-                        sink(blobs)
-                    })
-                    .map_err(|e| e.to_string())
+                let mut scan = |sink: &mut dyn FnMut(Vec<Vec<u8>>) -> bool| {
+                    self.storage
+                        .scan_routed_batches(self.db(), &sel.table, &sel.filter, BATCH, |blobs| {
+                            if let Err(e) = self.check_cancel() {
+                                stopped = Some(e);
+                                return false;
+                            }
+                            scanned_rows += blobs.len() as i64;
+                            sink(blobs)
+                        })
+                        .map_err(|e| e.to_string())
+                };
+                if heap_order {
+                    crate::external_sort::in_heap_order(scan, sink, BATCH)
+                } else {
+                    scan(sink)
+                }
             },
             &order,
             skip,
             left,
             BATCH,
             dedup,
+            self.sort_tuple(sel),
             &mut |d| compute_order_keys(&keys, d, &mut failed),
         );
         if let Some(s) = scan_stat {
@@ -673,6 +700,8 @@ impl PgHandler {
             .map(|l| usize::try_from(l.max(0)).unwrap_or(usize::MAX));
         let backend = self.backend.clone();
         let scan_stat = self.scan_stat(&table, &filter);
+        let sort_tuple = self.sort_tuple(sel);
+        let heap_order = self.heap_scan_disordered(&sel.table);
         self.ssi_scan(&table, &filter)?;
         // `statement_timeout` counts the time the statement WORKS, not the
         // time the client takes between two Executes of a suspended portal
@@ -729,18 +758,26 @@ impl PgHandler {
                 let mut stopped_at: Option<i64> = None;
                 let sorted = crate::external_sort::sort_runs_with(
                     |sink| {
-                        storage
-                            .scan_routed_batches(&db, &table, &filter, BATCH, |blobs| {
-                                scanned_rows.set(scanned_rows.get() + blobs.len() as i64);
-                                tick() && sink(blobs)
-                            })
-                            .map_err(|e| e.to_string())
+                        let scan = |sink: &mut dyn FnMut(Vec<Vec<u8>>) -> bool| {
+                            storage
+                                .scan_routed_batches(&db, &table, &filter, BATCH, |blobs| {
+                                    scanned_rows.set(scanned_rows.get() + blobs.len() as i64);
+                                    tick() && sink(blobs)
+                                })
+                                .map_err(|e| e.to_string())
+                        };
+                        if heap_order {
+                            crate::external_sort::in_heap_order(scan, sink, BATCH)
+                        } else {
+                            scan(sink)
+                        }
                     },
                     &order,
                     skip,
                     left,
                     BATCH,
                     dedup,
+                    sort_tuple,
                     &mut |_| Ok(()),
                 )
                 .and_then(|mut sorted| loop {
@@ -865,6 +902,11 @@ pub(crate) struct BlockScan {
     sorted: Option<Arc<Mutex<crate::external_sort::Sorted>>>,
     /// A DISTINCT's fields (`stream_order`).
     dedup: Option<Vec<String>>,
+    /// `work_mem` and the Sort's tuple, for an unbounded sort (RP-2127).
+    sort_tuple: Option<(usize, crate::join_analyze::SortTuple)>,
+    /// The heap's rows are out of insertion order: a sort reads them in
+    /// ctid order, as its Seq Scan does (`external_sort::in_heap_order`).
+    heap_order: bool,
     /// A portal's scan, counted once it ends (cursors' are not set).
     stat: Option<crate::pgstat_sql::ScanStat>,
     /// The stored rows read, and the ctid of the row that completed the
@@ -1042,22 +1084,30 @@ impl BlockScan {
             let mut stopped: Option<PgWireError> = None;
             let mut failed: Option<PgWireError> = None;
             let order = self.order.clone();
+            let heap_order = self.heap_order;
             let sorted = crate::external_sort::sort_runs_with(
                 |sink| {
-                    let mut after = None;
-                    loop {
-                        if let Err(e) = check() {
-                            stopped = Some(e);
-                            return Ok(());
+                    let mut scan = |sink: &mut dyn FnMut(Vec<Vec<u8>>) -> bool| {
+                        let mut after = None;
+                        loop {
+                            if let Err(e) = check() {
+                                stopped = Some(e);
+                                return Ok(());
+                            }
+                            let (blobs, next) = storage
+                                .scan_batch_after(&self.db, &self.table, &self.filter, after, BATCH)
+                                .map_err(|e| e.to_string())?;
+                            self.scanned += blobs.len() as i64;
+                            if !sink(blobs) || next.is_none() {
+                                return Ok(());
+                            }
+                            after = next;
                         }
-                        let (blobs, next) = storage
-                            .scan_batch_after(&self.db, &self.table, &self.filter, after, BATCH)
-                            .map_err(|e| e.to_string())?;
-                        self.scanned += blobs.len() as i64;
-                        if !sink(blobs) || next.is_none() {
-                            return Ok(());
-                        }
-                        after = next;
+                    };
+                    if heap_order {
+                        crate::external_sort::in_heap_order(scan, sink, BATCH)
+                    } else {
+                        scan(sink)
                     }
                 },
                 &self.order,
@@ -1065,6 +1115,7 @@ impl BlockScan {
                 self.left,
                 BATCH,
                 self.dedup.clone(),
+                self.sort_tuple.clone(),
                 &mut |d| compute_order_keys(&order, d, &mut failed),
             );
             if let Some(e) = stopped.or(failed) {
@@ -1100,6 +1151,8 @@ impl BlockScan {
             order,
             sorted: None,
             dedup,
+            sort_tuple: None,
+            heap_order: false,
             stat: None,
             scanned: 0,
             stopped_at: None,
@@ -2267,6 +2320,8 @@ impl PgHandler {
             return Ok(None);
         };
         let mut start = BlockScan::of(self.db(), sel, order, dedup);
+        start.sort_tuple = self.sort_tuple(sel);
+        start.heap_order = !start.order.is_empty() && self.heap_scan_disordered(&sel.table);
         // An ORDER BY expression is evaluated with this session's state,
         // which only a statement's own thread has installed: sorted now.
         // (A re-read from the start happens in a FETCH or a statement too.)
@@ -2455,6 +2510,8 @@ impl PgHandler {
     ) -> PgWireResult<futures::stream::BoxStream<'static, PgWireResult<Vec<Document>>>> {
         let primed = order.iter().any(|k| k.expr.is_some());
         let mut first = BlockScan::of(self.db(), sel, order, dedup);
+        first.sort_tuple = self.sort_tuple(sel);
+        first.heap_order = !first.order.is_empty() && self.heap_scan_disordered(&sel.table);
         if !first.done {
             first.stat = self.scan_stat(&sel.table, &sel.filter);
             self.ssi_scan(&sel.table, &sel.filter)?;

@@ -414,6 +414,7 @@ impl PgHandler {
                 None,
                 JOIN_BATCH,
                 None,
+                None,
                 &mut |_| Ok(()),
             );
             if let Some(e) = failed {
@@ -1304,7 +1305,10 @@ impl PgHandler {
             && sel.series.is_none()
             && sel.casts.iter().all(Option::is_none)
             && sel.distinct == secantus_pgplan::Distinct::None
-            && sel.order.iter().all(|k| k.expr.is_none())
+            // An expression key is computed per joined row, as the join's
+            // projection computes it under PostgreSQL's Sort; only for an
+            // unbounded sort, which reads every row (RP-2127).
+            && (sel.order.iter().all(|k| k.expr.is_none()) || sel.limit.is_none())
             && sel.offset >= 0
             // WITH TIES reads past the LIMIT the top-k keeps.
             && !sel.with_ties
@@ -1385,36 +1389,23 @@ impl PgHandler {
         }
         // An ORDER BY with no LIMIT is PostgreSQL's unbounded Sort over the
         // join: its tuple is the select list, then each key it does not
-        // name (`prepare_sort_from_pathkeys`), and it spills and merges as
-        // tuplesort does with `work_mem` (RP-1227). One pass-by-value
-        // column on one key is a datum sort, which keeps no tuples.
-        let sort_fields: Option<(Vec<String>, bool)> = (!sel.order.is_empty() && limit.is_none())
-            .then(|| {
-                let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
-                for k in &sel.order {
-                    if !fields.contains(&k.field) {
-                        fields.push(k.field.clone());
-                    }
-                }
-                let datum = match fields.as_slice() {
-                    [f] => def
-                        .columns
-                        .iter()
-                        .find(|c| c.field() == *f)
-                        .is_some_and(|c| crate::heap::type_byval(&c.pg_type)),
-                    _ => false,
-                } && sel.order.len() == 1;
-                (fields, datum)
-            });
+        // name (`prepare_sort_from_pathkeys`) -- a column, or an
+        // expression's value as a column of its type, after which a
+        // column is laid out as a computed one too, keeping the target
+        // list's order -- and it spills and merges as tuplesort does with
+        // `work_mem` (RP-1227, RP-2127). One pass-by-value column on one
+        // key is a datum sort, which keeps no tuples.
+        let sort_tuple = (!sel.order.is_empty() && limit.is_none())
+            .then(|| crate::join_analyze::SortTuple::of(sel, &def, true));
         // The fields such a sort keeps of each row, as PostgreSQL's keeps
         // only its tuple: those, a timestamp's hidden remainder beside it,
         // and the row id a cursor reads.
-        let keep: Option<std::collections::HashSet<String>> = sort_fields.as_ref().map(|(f, _)| {
-            f.iter()
+        let keep: Option<std::collections::HashSet<String>> = sort_tuple.as_ref().map(|t| {
+            t.fields()
                 .flat_map(|f| [f.clone(), secantus_pgplan::companion_field(f)])
                 .collect()
         });
-        if sort_fields.is_some() {
+        if sort_tuple.is_some() {
             runs = runs.with_tuplesort(self.kb_setting("work_mem", 4096));
         }
         let mut pushed = 0usize;
@@ -1423,7 +1414,7 @@ impl PgHandler {
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         let mut sink = |docs: Vec<Document>| -> PgWireResult<bool> {
             self.check_cancel()?;
-            for d in docs {
+            for mut d in docs {
                 if !sel.filter.is_empty()
                     && !secantus_core::query::matches(&d, &sel.filter, &empty, None)
                         .unwrap_or(false)
@@ -1437,20 +1428,27 @@ impl PgHandler {
                         continue;
                     }
                 }
+                // Each expression key, computed into the row the sort keeps
+                // (`materialise_order_exprs`).
+                for k in &sel.order {
+                    if let Some(expr) = k.expr.as_ref() {
+                        let v =
+                            secantus_pgplan::sort_key_value(expr, &d).map_err(|e| Self::err(&e))?;
+                        d.insert(k.field.clone(), v);
+                    }
+                }
                 // With no ORDER BY the runs are only a queue, bounded by the
                 // memory its rows take. An unbounded sort counts each row's
                 // tuple as tuplesort does: the projected datums laid out
                 // whole, where a value the table toasts would be a pointer
                 // (not modelled). A bounded one past the top-k counts a run
                 // encoded.
-                let bytes = match &sort_fields {
+                let bytes = match &sort_tuple {
                     None if sel.order.is_empty() => document_mem_bytes(&d),
                     None => bson::to_vec(&d).map_or(0, |b| b.len()),
-                    Some((_, true)) => 0,
-                    Some((fields, false)) => crate::join_analyze::TupleSortMem::tuple_space(
-                        crate::heap::minimal_tuple_len_projected(&def, &d, fields)
-                            .unwrap_or_else(|| bson::to_vec(&d).map_or(0, |b| b.len())),
-                    ),
+                    Some(t) => t
+                        .space(&d)
+                        .unwrap_or_else(|| bson::to_vec(&d).map_or(0, |b| b.len())),
                 };
                 let d = match &keep {
                     Some(keep) => d

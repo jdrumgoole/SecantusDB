@@ -244,6 +244,103 @@ const MAX_ALLOC_HUGE: usize = usize::MAX / 2;
 /// `ALLOC_CHUNK_LIMIT`: an aset.c palloc past it is a block of its own.
 const ALLOC_CHUNK_LIMIT: usize = 8192;
 
+/// A single-table Sort's tuple (`prepare_sort_from_pathkeys`): the select
+/// list's columns, then each ORDER BY key it does not name, in key order
+/// -- a stored column, or an expression's value as a column of the
+/// expression's type. Once a computed column is laid out, a stored one
+/// after it is laid out as a computed one too, so the order stays the
+/// target list's. The Sort asks its scan for these columns alone
+/// (`CP_SMALL_TLIST`). Over a join (`projected`) the tuple is the join's
+/// projection, its datums laid out whole where a table would toast them.
+#[derive(Clone)]
+pub(crate) struct SortTuple {
+    def: TableDef,
+    fields: Vec<String>,
+    /// Each later column, read from the row by its field.
+    junk: Vec<(secantus_pgcatalog::Column, String)>,
+    /// One pass-by-value column on one key is a datum sort
+    /// (`ExecInitSort`): no tuple memory.
+    pub(crate) datum: bool,
+    projected: bool,
+}
+
+impl SortTuple {
+    /// `sel`'s Sort tuple over `def`: a table's, or with `projected` a
+    /// join's output columns.
+    pub(crate) fn of(sel: &secantus_pgplan::Select, def: &TableDef, projected: bool) -> SortTuple {
+        let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
+        let mut junk: Vec<(secantus_pgcatalog::Column, String)> = Vec::new();
+        for k in &sel.order {
+            if let Some(e) = &k.expr {
+                let ty = secantus_pgplan::column_expr_type(e);
+                junk.push((
+                    secantus_pgcatalog::Column::new("", ty, false),
+                    k.field.clone(),
+                ));
+            } else if !fields.contains(&k.field) && !junk.iter().any(|(_, f)| *f == k.field) {
+                // A key `def` lacks leaves the tuple unsized (`len`).
+                match def.columns.iter().find(|c| c.field() == k.field) {
+                    Some(c) if !junk.is_empty() => junk.push((c.clone(), k.field.clone())),
+                    _ => fields.push(k.field.clone()),
+                }
+            }
+        }
+        let datum = match (fields.as_slice(), junk.as_slice()) {
+            ([f], []) => def
+                .columns
+                .iter()
+                .find(|c| c.field() == *f)
+                .is_some_and(|c| heap::type_byval(&c.pg_type)),
+            ([], [(c, _)]) => heap::type_byval(&c.pg_type),
+            _ => false,
+        } && sel.order.len() == 1;
+        SortTuple {
+            def: def.clone(),
+            fields,
+            junk,
+            datum,
+            projected,
+        }
+    }
+
+    /// The fields of a row the tuple reads.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = &String> {
+        self.fields.iter().chain(self.junk.iter().map(|(_, f)| f))
+    }
+
+    /// The tuple's length for row `d` (`heap::minimal_tuple_len_with`),
+    /// its computed keys already in it; `None` for one the table would
+    /// toast (not modelled), or a field `def` lacks.
+    pub(crate) fn len(&self, d: &Document) -> Option<usize> {
+        if self.projected {
+            return heap::minimal_tuple_len_projected(&self.def, d, &self.fields, &self.junk);
+        }
+        let computed: Vec<(secantus_pgcatalog::Column, Option<Bson>)> = self
+            .junk
+            .iter()
+            .map(|(c, field)| (c.clone(), d.get(field.as_str()).cloned()))
+            .collect();
+        heap::minimal_tuple_len_with(&self.def, d, &self.fields, &computed)
+    }
+
+    /// The memory tuplesort charges for row `d` in an unbounded sort
+    /// (`copytup_heap`'s USEMEM of a generation.c chunk), or `None` where
+    /// [`Self::len`] is.
+    pub(crate) fn space(&self, d: &Document) -> Option<usize> {
+        if self.datum {
+            return Some(0);
+        }
+        self.len(d)
+            .map(|l| chunk_space(l, TupleContext::Generation))
+    }
+}
+
+/// Whether an unbounded tuplesort of tuples of these chunk spaces, in
+/// this order, goes to tape with `work_mem_kb` (`tuplesort_run`).
+pub(crate) fn tuplesort_spills(spaces: &[usize], work_mem_kb: usize) -> bool {
+    tuplesort_run(spaces, work_mem_kb, None).is_none()
+}
+
 /// The memory context a tuplesort keeps its tuples in
 /// (`tuplesort_begin_common`): an aset.c one where the sort may be bounded
 /// (`TUPLESORT_ALLOWBOUNDED`, a Sort under a LIMIT), a generation.c one
@@ -417,7 +514,7 @@ const MAXORDER: usize = 500;
 /// 15's order (`copytup_heap`'s `USEMEM`, `puttuple_common`,
 /// `grow_memtuples`, `inittapes`, `dumptuples`): it says where each run
 /// it writes to tape ends. A tuple's space is its chunk's
-/// ([`TupleSortMem::tuple_space`]), or 0 for a pass-by-value datum.
+/// ([`SortTuple::space`]), or 0 for a pass-by-value datum.
 pub(crate) struct TupleSortMem {
     allowed: i64,
     avail: i64,
@@ -443,12 +540,6 @@ impl TupleSortMem {
             run_space: 0,
             max_tapes: None,
         }
-    }
-
-    /// `GetMemoryChunkSpace` of a tuple of `t_len` bytes in an unbounded
-    /// sort's generation.c context.
-    pub(crate) fn tuple_space(t_len: usize) -> usize {
-        chunk_space(t_len, TupleContext::Generation)
     }
 
     /// Take one tuple of `space` bytes. True when the tuples taken since the
@@ -1297,46 +1388,15 @@ impl PgHandler {
         } else {
             TupleContext::Generation
         };
-        // The Sort's tuple: the select list's columns, then each ORDER BY
-        // key it does not name, in key order -- a stored column, or an
-        // expression's value as a column of the expression's type. Once a
-        // computed column is laid out, a stored one after it is laid out
-        // as a computed one too, so the order stays the target list's.
-        let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
-        // Each later column is read from the row by `field`.
-        let mut junk: Vec<(secantus_pgcatalog::Column, &String)> = Vec::new();
-        for k in &sel.order {
-            if let Some(e) = &k.expr {
-                let ty = secantus_pgplan::column_expr_type(e);
-                junk.push((secantus_pgcatalog::Column::new("", ty, false), &k.field));
-            } else if !fields.contains(&k.field) && !junk.iter().any(|(_, f)| **f == k.field) {
-                if junk.is_empty() {
-                    fields.push(k.field.clone());
-                } else {
-                    let c = def.columns.iter().find(|c| c.field() == k.field)?;
-                    junk.push((c.clone(), &k.field));
-                }
-            }
-        }
-        // One pass-by-value column on one key is a datum sort
-        // (`ExecInitSort`): no tuple memory.
-        let datum = match (fields.as_slice(), junk.as_slice()) {
-            ([f], []) => def
-                .columns
-                .iter()
-                .find(|c| c.field() == *f)
-                .is_some_and(|c| heap::type_byval(&c.pg_type)),
-            ([], [(c, _)]) => heap::type_byval(&c.pg_type),
-            _ => false,
-        } && sel.order.len() == 1;
+        let tuple = SortTuple::of(sel, &def, false);
         let mut spaces = Vec::with_capacity(n);
         for d in &docs {
-            let computed: Vec<(secantus_pgcatalog::Column, Option<Bson>)> = junk
-                .iter()
-                .map(|(c, field)| (c.clone(), d.get(field.as_str()).cloned()))
-                .collect();
-            let len = heap::minimal_tuple_len_with(&def, d, &fields, &computed)?;
-            spaces.push(if datum { 0 } else { chunk_space(len, ctx) });
+            let len = tuple.len(d)?;
+            spaces.push(if tuple.datum {
+                0
+            } else {
+                chunk_space(len, ctx)
+            });
         }
         let work_mem = self.kb_setting("work_mem", 4096);
         let mut cmp = |a: usize, b: usize| compare_rows(&docs[a], &docs[b], &sel.order);

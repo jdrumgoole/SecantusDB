@@ -65,7 +65,7 @@ pub(crate) fn sort_runs(
     limit: Option<usize>,
     batch: usize,
 ) -> Result<Sorted, String> {
-    sort_runs_with(scan, order, skip, limit, batch, None, &mut |_| Ok(()))
+    sort_runs_with(scan, order, skip, limit, batch, None, None, &mut |_| Ok(()))
 }
 
 /// `sort_runs`, with each row first passed through `prepare` (an ORDER BY
@@ -74,6 +74,11 @@ pub(crate) fn sort_runs(
 /// equal rows `order` must make ADJACENT -- the first of each run of rows
 /// equal on them (by `group_key_ident`, the materialised path's identity)
 /// is kept, before OFFSET and LIMIT count.
+///
+/// `tuple`: `work_mem` and the Sort's tuple, for a sort of a table's rows.
+/// An unbounded sort with no de-duplication then spills and merges as
+/// PostgreSQL's tuplesort does ([`RunBuilder::with_sort_tuple`], RP-2127).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sort_runs_with(
     scan: impl FnOnce(&mut dyn FnMut(Vec<Vec<u8>>) -> bool) -> Result<(), String>,
     order: &[OrderKey],
@@ -81,12 +86,16 @@ pub(crate) fn sort_runs_with(
     limit: Option<usize>,
     batch: usize,
     dedup: Option<Vec<String>>,
+    tuple: Option<(usize, crate::join_analyze::SortTuple)>,
     prepare: &mut dyn FnMut(&mut Document) -> Result<(), String>,
 ) -> Result<Sorted, String> {
     let cap = limit.map(|l| l.saturating_add(skip));
     // A top-k would drop rows the de-duplication has not yet seen.
     let top_k = cap.filter(|c| *c <= TOP_K_MAX && dedup.is_none());
     let mut runs = RunBuilder::new(order, top_k, batch);
+    if let Some((work_mem_kb, tuple)) = tuple.filter(|_| cap.is_none() && dedup.is_none()) {
+        runs = runs.with_sort_tuple(work_mem_kb, tuple);
+    }
     // The de-duplication keeps the first row of each equal run: sorted
     // stably, that is the first in scan order, which the materialised
     // DISTINCT / DISTINCT ON keep too (what a HashAggregate keeps).
@@ -110,6 +119,71 @@ pub(crate) fn sort_runs_with(
     runs.finish(skip, limit, dedup)
 }
 
+/// `docs`, read whole, sorted as PostgreSQL 15's unbounded tuplesort sorts
+/// them with `work_mem_kb`: each row's tuple space is `tuple`'s, and past
+/// `work_mem` they go to tapes and merge, so tied rows land where
+/// PostgreSQL's do (RP-2127).
+pub(crate) fn tuplesorted(
+    docs: Vec<Document>,
+    order: &[OrderKey],
+    work_mem_kb: usize,
+    tuple: &crate::join_analyze::SortTuple,
+) -> Result<Vec<Document>, String> {
+    let n = docs.len();
+    let mut runs = RunBuilder::new(order, None, 1000).with_tuplesort(work_mem_kb);
+    for d in docs {
+        let bytes = match tuple.space(&d) {
+            Some(space) => space,
+            None => bson::to_vec(&d)
+                .map_err(|e| format!("could not write a sort run: {e}"))?
+                .len(),
+        };
+        runs.push(d, bytes)?;
+    }
+    let mut sorted = runs.finish(0, None, None)?;
+    let mut out = Vec::with_capacity(n);
+    while let Some(d) = sorted.next_row()? {
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// `scan`'s stored rows handed to `sink` in heap (ctid) order, as a
+/// sequential scan reads a heap whose rows the free space map placed out
+/// of insertion order (RP-192): put in that order by a sort of their own,
+/// in bounded memory. A Sort over the scan reads its rows in this order,
+/// and its ties fall by it, in memory or on tape.
+pub(crate) fn in_heap_order(
+    scan: impl FnOnce(&mut dyn FnMut(Vec<Vec<u8>>) -> bool) -> Result<(), String>,
+    sink: &mut dyn FnMut(Vec<Vec<u8>>) -> bool,
+    batch: usize,
+) -> Result<(), String> {
+    let mut sorted = sort_runs_with(
+        scan,
+        &[crate::heap::ctid_order_key()],
+        0,
+        None,
+        batch,
+        None,
+        None,
+        &mut |_| Ok(()),
+    )?;
+    loop {
+        let docs = sorted.next_batch()?;
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let blobs = docs
+            .iter()
+            .map(bson::to_vec)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("could not write a sort run: {e}"))?;
+        if !sink(blobs) {
+            return Ok(());
+        }
+    }
+}
+
 /// Rows gathered into sorted runs, spilled past `RUN_BYTES` (see
 /// `sort_runs_with`), for a caller that drives its own scan.
 pub(crate) struct RunBuilder {
@@ -128,6 +202,9 @@ pub(crate) struct RunBuilder {
     /// PostgreSQL's external sort, where the caller gives each row's
     /// tuple space: its memory, and its tapes.
     tape: Option<TapeRuns>,
+    /// The Sort's tuple, which sizes each stored row [`Self::push_blobs`]
+    /// adds in such a sort.
+    tuple: Option<crate::join_analyze::SortTuple>,
 }
 
 /// The runs of a [`RunBuilder::with_tuplesort`] sort: the tapes, each a
@@ -151,6 +228,7 @@ impl RunBuilder {
             stable: false,
             run_bytes: RUN_BYTES,
             tape: None,
+            tuple: None,
         }
     }
 
@@ -168,6 +246,19 @@ impl RunBuilder {
         self
     }
 
+    /// [`Self::with_tuplesort`] over a table's rows, each of which
+    /// [`Self::push_blobs`] sizes as `tuple` (its encoded length where the
+    /// table would toast it, which is not modelled).
+    pub(crate) fn with_sort_tuple(
+        self,
+        work_mem_kb: usize,
+        tuple: crate::join_analyze::SortTuple,
+    ) -> Self {
+        let mut runs = self.with_tuplesort(work_mem_kb);
+        runs.tuple = Some(tuple);
+        runs
+    }
+
     /// Runs of `bytes` of rows, as the caller of `push` counts them.
     pub(crate) fn with_run_bytes(mut self, bytes: usize) -> Self {
         self.run_bytes = bytes;
@@ -183,7 +274,11 @@ impl RunBuilder {
         for blob in blobs {
             let mut d = decode_doc(&blob).map_err(|e| format!("could not decode a row: {e}"))?;
             prepare(&mut d)?;
-            self.push(d, blob.len())?;
+            let bytes = match &self.tuple {
+                Some(tuple) => tuple.space(&d).unwrap_or(blob.len()),
+                None => blob.len(),
+            };
+            self.push(d, bytes)?;
         }
         Ok(())
     }
@@ -788,6 +883,7 @@ mod tests {
                 limit,
                 64,
                 Some(vec!["k".into()]),
+                None,
                 &mut |d| {
                     let k = d.get_i32("k").unwrap();
                     d.insert("k2", k * 2);
