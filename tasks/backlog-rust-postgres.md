@@ -3509,19 +3509,46 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_column_equated_with_a_constant_sorts_nothing
       Backlog-ID: RP-2139
 
-- [ ] **EXPLAIN of a plain aggregate under a LIMIT or an ORDER BY is
-      unpriced.** `explain select count(*) from generate_series(1,3) limit
-      1` prints every node `(cost=0.00..0.00 rows=0 width=0)`, as does
-      `select max(a) from n limit 2` and `select count(*) limit 1`;
-      PostgreSQL 15.20 prices the `Limit` as the `Aggregate` under it
-      (`Limit (cost=0.04..0.05 rows=1 width=8)`). `explain select count(*)
-      order by 1` (or `from n order by 1`) draws the Sort over a `Subquery
-      Scan on __agg`, every node zeros, where PostgreSQL prints `Sort
-      (cost=0.03..0.04 rows=1 width=8)` straight over the Aggregate; the
-      `__agg` scan of a GROUP BY is RP-1992. Found while working
-      RP-2140.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_plain_aggregate_under_a_limit_or_order_by_is_priced
+- [ ] **EXPLAIN of a plain aggregate under an ORDER BY reads it through a
+      Subquery Scan, unpriced.** `explain select count(*) order by 1` (or
+      `from n order by 1`) draws the `Sort` over a `Subquery Scan on
+      __agg`, every node zeros; PostgreSQL 15.20 prints `Sort
+      (cost=0.03..0.04 rows=1 width=8)` with `Sort Key: (count(*))`
+      straight over the `Aggregate`, `cost_sort` of its one row. The
+      executor runs the ORDER BY over the aggregate as a FROM subquery; the
+      `__agg` scan of a GROUP BY is RP-1992. A plain aggregate under a
+      LIMIT or an OFFSET is priced since this item's first part. Found
+      while working RP-2140.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_plain_aggregate_under_an_order_by_is_priced
       Backlog-ID: RP-2142
+
+- [ ] **EXPLAIN VERBOSE of a plain aggregate other than `count` is
+      unpriced.** `explain verbose select max(a) from n` prints the
+      `Aggregate` and its `Seq Scan on public.n` at zeros, as does
+      `count(*), max(a)`; PostgreSQL 15.20 prints `Aggregate
+      (cost=1.50..1.51 rows=1 width=4)` over `Seq Scan on public.n
+      (cost=0.00..1.40 rows=40 width=4)`. Without VERBOSE the same plan is
+      priced, and `explain verbose select count(*) from n` is too: the
+      pricing of a plain aggregate other than a count reads the tree
+      before, or without, VERBOSE's `Output` lines. Found while working
+      RP-2142.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a plain max is priced under verbose]
+      Backlog-ID: RP-2145
+
+- [ ] **EXPLAIN of an aggregate over a FROM function is unpriced.**
+      `explain select sum(g) from generate_series(1,3) g` draws the
+      `Aggregate` over a `Subquery Scan on g` over `Function Scan on
+      generate_series g_1`, every node zeros, and `select count(*) from
+      unnest(array[1,2])` its Function Scan at zeros; PostgreSQL 15.20
+      prints `Aggregate (cost=0.04..0.05 rows=1 width=8)` straight over
+      `Function Scan on generate_series g (cost=0.00..0.03 rows=3
+      width=4)`, and `(cost=0.03..0.04 ...)` over `Function Scan on unnest
+      (cost=0.00..0.02 rows=2 width=0)`. The series is read as a FROM
+      subquery under an aggregate (RP-847's `attach_series_scan` names the
+      scan, not the wrapper), and a function answered at plan time is
+      RP-2137's VALUES list. Found while working RP-2142.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_an_aggregate_over_a_function_reads_its_scan
+      Backlog-ID: RP-2144
 
 - [ ] **EXPLAIN of an aggregate of two arguments is unpriced.** `explain
       select string_agg('a', ',')` prints the `Aggregate` at zeros, as

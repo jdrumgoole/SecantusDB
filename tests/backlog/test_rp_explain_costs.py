@@ -13098,6 +13098,139 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "    ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=0)",
         ],
     ),
+    # A plain aggregate's one row under a LIMIT or an OFFSET: the Limit is
+    # `adjust_limit_rows_costs` over the Aggregate, which every node priced
+    # at zeros (RP-2142).
+    "a plain aggregate's limit is priced as its one row": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select max(a) from n limit 2",
+        [
+            "Limit  (cost=1.50..1.51 rows=1 width=4)",
+            "  ->  Aggregate  (cost=1.50..1.51 rows=1 width=4)",
+            "        ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=4)",
+        ],
+    ),
+    "a plain aggregate's limit 0 counts one row": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select count(*) from n limit 0",
+        [
+            "Limit  (cost=1.50..1.51 rows=1 width=8)",
+            "  ->  Aggregate  (cost=1.50..1.51 rows=1 width=8)",
+            "        ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=0)",
+        ],
+    ),
+    "a plain aggregate's offset moves its limit's startup": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select count(*) from n limit 1 offset 1",
+        [
+            "Limit  (cost=1.51..1.52 rows=1 width=8)",
+            "  ->  Aggregate  (cost=1.50..1.51 rows=1 width=8)",
+            "        ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=0)",
+        ],
+    ),
+    "a plain aggregate's offset alone is a limit": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select count(*) from n offset 2",
+        [
+            "Limit  (cost=1.51..1.51 rows=1 width=8)",
+            "  ->  Aggregate  (cost=1.50..1.51 rows=1 width=8)",
+            "        ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=0)",
+        ],
+    ),
+    "a plain aggregate's limit outputs its entries": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain (verbose, costs off) select count(*) + 1 as c, max(a) from n limit 1",
+        [
+            "Limit",
+            "  Output: ((count(*) + 1)), (max(a))",
+            "  ->  Aggregate",
+            "        Output: (count(*) + 1), max(a)",
+            "        ->  Seq Scan on public.n",
+            "              Output: a, b",
+        ],
+    ),
+    "a plain count's limit is priced under verbose": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain verbose select count(*) from n limit 1",
+        [
+            "Limit  (cost=1.50..1.51 rows=1 width=8)",
+            "  Output: (count(*))",
+            "  ->  Aggregate  (cost=1.50..1.51 rows=1 width=8)",
+            "        Output: count(*)",
+            "        ->  Seq Scan on public.n  (cost=0.00..1.40 rows=40 width=0)",
+            "              Output: a, b",
+        ],
+    ),
+    # Under VERBOSE a plain aggregate other than `count` is unpriced
+    # (RP-2145); without it the same plan is priced.
+    "a plain max is priced under verbose": (
+        "RP-2145",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain verbose select max(a) from n",
+        [
+            "Aggregate  (cost=1.50..1.51 rows=1 width=4)",
+            "  Output: max(a)",
+            "  ->  Seq Scan on public.n  (cost=0.00..1.40 rows=40 width=4)",
+            "        Output: a, b",
+        ],
+    ),
+    "a filtered plain aggregate's limit is priced": (
+        "RP-2142:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select count(*) from n where a = 3 limit 1",
+        [
+            "Limit  (cost=1.51..1.52 rows=1 width=8)",
+            "  ->  Aggregate  (cost=1.51..1.52 rows=1 width=8)",
+            "        ->  Seq Scan on n  (cost=0.00..1.50 rows=4 width=0)",
+            "              Filter: (a = 3)",
+        ],
+    ),
     "an aggregate over an analysed hash join with a join filter reads its plan's rows": (
         "RP-2027:fixed",
         _ANALYSED

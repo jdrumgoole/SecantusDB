@@ -1115,6 +1115,101 @@ thread_local! {
     /// it, when another EXPLAIN asked for a CTE's plan (RP-1330).
     static CAPTURED_TREE: std::cell::RefCell<Option<Option<PlanNode>>> =
         const { std::cell::RefCell::new(None) };
+    /// The plain aggregate about to be drawn had a LIMIT or an OFFSET,
+    /// `(offset, count)`, drawn as a `Limit` over it (RP-2142).
+    static LIMIT_OVER: std::cell::Cell<Option<(i64, Option<i64>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Draw the next EXPLAIN's plan under a `Limit` of `offset` and `count`
+/// (RP-2142).
+pub(crate) fn set_limit_over(offset: i64, count: Option<i64>) {
+    LIMIT_OVER.with(|c| c.set(Some((offset, count))));
+}
+
+/// The `Limit` this EXPLAIN's plan goes under; asked once, first.
+pub(crate) fn take_limit_over() -> Option<(i64, Option<i64>)> {
+    LIMIT_OVER.with(|c| c.take())
+}
+
+/// A plain aggregate's plan under its `Limit` (RP-2142), priced by
+/// `adjust_limit_rows_costs`: an OFFSET moves the startup by its share of
+/// the input's run cost, and a count (a LIMIT 0 counts as one,
+/// `preprocess_limit`) ends the total at its share, the rows clamped to
+/// one. Under VERBOSE the Limit's `Output` reads its input's: each entry
+/// but a constant in parentheses, as `ruleutils` prints a reference to a
+/// lower node's expression.
+pub(crate) fn limit_over(tree: PlanNode, offset: i64, count: Option<i64>) -> PlanNode {
+    let estimate = tree.estimate.map(|(in_startup, in_total, in_rows, width)| {
+        let run = in_total - in_startup;
+        let (mut startup, mut total, mut rows) = (in_startup, in_total, in_rows);
+        if offset > 0 {
+            let offset_rows = (offset as f64).min(rows);
+            if in_rows > 0.0 {
+                startup += run * offset_rows / in_rows;
+            }
+            rows = (rows - offset_rows).max(1.0);
+        }
+        if let Some(count) = count {
+            let count_rows = (count.max(1) as f64).min(rows);
+            if in_rows > 0.0 {
+                total = startup + run * count_rows / in_rows;
+            }
+            rows = count_rows.max(1.0);
+        }
+        (startup, total, rows, width)
+    });
+    let output = tree
+        .details
+        .iter()
+        .find(|(k, _)| k == "Output")
+        .map(|(_, v)| v.clone());
+    let mut limit = PlanNode::over("Limit", tree);
+    limit.estimate = estimate;
+    if let Some(out) = output {
+        let entries: Vec<String> = split_output(&out)
+            .into_iter()
+            .map(|e| match is_constant_text(&e) {
+                true => e,
+                false => format!("({e})"),
+            })
+            .collect();
+        limit.details.push(("Output".into(), entries.join(", ")));
+    }
+    limit
+}
+
+/// An `Output` line's entries, split at the commas outside parentheses
+/// and quotes.
+fn split_output(out: &str) -> Vec<String> {
+    let (mut parts, mut cur, mut depth, mut quoted) = (Vec::new(), String::new(), 0i32, false);
+    let mut chars = out.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 && chars.peek() == Some(&' ') => {
+                chars.next();
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    parts.push(cur);
+    parts
+}
+
+/// Whether an `Output` entry is a constant as `get_const_expr` prints one:
+/// a number, a quoted literal with its cast, `true`, `false` or `NULL`.
+fn is_constant_text(e: &str) -> bool {
+    let body = e.strip_prefix('-').unwrap_or(e);
+    (!body.is_empty() && body.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        || (e.starts_with('\'') && (e.ends_with('\'') || e.contains("'::")))
+        || matches!(e, "true" | "false")
+        || e.starts_with("NULL")
 }
 
 /// A CTE drawn as the InitPlan `CTE <name>`: its `CteScan::id`, its plan,
