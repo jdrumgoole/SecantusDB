@@ -369,6 +369,10 @@ pub struct TargetInitPlan {
     pub base: usize,
     /// How many InitPlans of its own its plan holds, numbered before it.
     pub nested: usize,
+    /// An EXISTS sublink's (RP-2131): its plan is the subquery
+    /// `simplify_EXISTS_query` leaves, and it is charged for its first row
+    /// alone (`cost_subplan`).
+    pub exists: bool,
 }
 
 impl TargetInitPlan {
@@ -417,20 +421,77 @@ pub(crate) fn target_init_plans(
     Ok(plans)
 }
 
-/// An uncorrelated-looking scalar subquery: an EXPR sublink over a SELECT.
+/// An uncorrelated-looking scalar subquery: an EXPR sublink over a SELECT,
+/// or an EXISTS one (RP-2131).
 fn scalar_sub(n: &pg_query::protobuf::Node) -> Option<&SubLink> {
     match n.node.as_ref() {
         Some(N::SubLink(sl))
-            if SubLinkType::try_from(sl.sub_link_type) == Ok(SubLinkType::ExprSublink)
-                && matches!(
-                    sl.subselect.as_deref().and_then(|n| n.node.as_ref()),
-                    Some(N::SelectStmt(_))
-                ) =>
+            if matches!(
+                SubLinkType::try_from(sl.sub_link_type),
+                Ok(SubLinkType::ExprSublink | SubLinkType::ExistsSublink)
+            ) && matches!(
+                sl.subselect.as_deref().and_then(|n| n.node.as_ref()),
+                Some(N::SelectStmt(_))
+            ) =>
         {
             Some(sl.as_ref())
         }
         _ => None,
     }
+}
+
+/// The subquery of an EXISTS as `simplify_EXISTS_query` leaves it: no
+/// target list, ORDER BY, DISTINCT or constant positive LIMIT, none of
+/// which changes whether a row exists. `None` where it keeps the query
+/// whole (an aggregate, GROUP BY, HAVING, a set operation, a window, an
+/// OFFSET, a set-returning target, a locking clause, a LIMIT that is not
+/// a positive constant), which is not modelled.
+fn simplified_exists(s: &pg_query::protobuf::SelectStmt) -> Option<pg_query::protobuf::SelectStmt> {
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32
+        || !s.group_clause.is_empty()
+        || s.having_clause.is_some()
+        || !s.window_clause.is_empty()
+        || s.limit_offset.is_some()
+        || !s.locking_clause.is_empty()
+        || s.with_clause.is_some()
+        || !s.values_lists.is_empty()
+        || s.into_clause.is_some()
+    {
+        return None;
+    }
+    let mut targets = N::SelectStmt(Box::new(s.clone()));
+    if let N::SelectStmt(t) = &mut targets {
+        t.from_clause.clear();
+        t.where_clause = None;
+    }
+    // An aggregate, a window function or a set-returning function among
+    // the targets keeps the query whole.
+    let mut computed = false;
+    for (n, _, _, _) in targets.nodes() {
+        if let pg_query::NodeRef::FuncCall(f) = n {
+            computed |=
+                f.over.is_some() || crate::is_aggregate_call(f) || crate::srf_place::is_srf(f);
+        }
+    }
+    if computed {
+        return None;
+    }
+    if let Some(l) = s.limit_count.as_deref() {
+        match l.node.as_ref() {
+            Some(N::AConst(c)) => match &c.val {
+                Some(pg_query::protobuf::a_const::Val::Ival(i)) if i.ival > 0 => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    let mut out = s.clone();
+    out.target_list.clear();
+    out.sort_clause.clear();
+    out.distinct_clause.clear();
+    out.limit_count = None;
+    out.limit_option = pg_query::protobuf::LimitOption::Default as i32;
+    Some(out)
 }
 
 /// The InitPlan `sl` is, its subplans numbered from `base`: its plan and
@@ -442,7 +503,20 @@ fn lifted(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Option<(TargetInitPlan, String)> {
-    let query = sl.subselect.as_deref()?.node.as_ref()?;
+    let exists = SubLinkType::try_from(sl.sub_link_type) == Ok(SubLinkType::ExistsSublink);
+    let simplified;
+    let subselect = if exists {
+        let Some(N::SelectStmt(s)) = sl.subselect.as_deref()?.node.as_ref() else {
+            return None;
+        };
+        simplified = Box::new(pg_query::protobuf::Node {
+            node: Some(N::SelectStmt(Box::new(simplified_exists(s)?))),
+        });
+        Some(simplified)
+    } else {
+        sl.subselect.clone()
+    };
+    let query = subselect.as_deref()?.node.as_ref()?;
     let mut sublinks = 0;
     for (n, _, _, _) in query.nodes() {
         match n {
@@ -454,7 +528,7 @@ fn lifted(
         }
     }
     let e = ExplainStmt {
-        query: sl.subselect.clone(),
+        query: subselect.clone(),
         options: Vec::new(),
     };
     let planned = ruleutils::with_subplan_base(base, || plan_explain(&e, lookup, params)).ok()?;
@@ -468,6 +542,7 @@ fn lifted(
         return None;
     }
     let ty = match inner.as_ref() {
+        _ if exists => "bool".to_string(),
         Statement::SelectConstant(sc) => match sc.columns.as_slice() {
             [(_, _, ty, _)] => ty.clone(),
             _ => return None,
@@ -483,6 +558,7 @@ fn lifted(
         explain: (!constant).then(|| Box::new(planned.clone())),
         base,
         nested,
+        exists,
     };
     Some((plan, ty))
 }
@@ -536,7 +612,8 @@ fn lift_targets(
             let Some((plan, ty)) = lifted(sl, base, lookup, params) else {
                 return Ok(());
             };
-            if analyze && plan.explain.is_some() {
+            // Under ANALYZE an EXISTS's actual counts are not modelled.
+            if analyze && (plan.explain.is_some() || plan.exists) {
                 return Ok(());
             }
             let Ok(n) = i32::try_from(plan.id()) else {

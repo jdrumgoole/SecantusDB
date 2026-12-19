@@ -3455,18 +3455,35 @@ a regression test.
       Backlog-ID: RP-2059
 
 - [ ] **EXPLAIN draws no InitPlan for a FROM-less statement's WHERE
-      subquery, a select-list EXISTS, or a function scan's qual.**
-      `explain (costs off) select 1 where 1 = (select 1)` and `explain
-      (costs off) select exists (select 1)` answer 0A000 `SubLink is not
-      supported yet`, and `explain (costs off) select * from
-      generate_series(1,3) g where g = (select 2)` prints `Filter: (g = (
-      SELECT 2))` with no InitPlan. PostgreSQL 15.20 draws `Result` with
-      `One-Time Filter: (1 = $0)`, a bare `Result`, and `Filter: (g = $0)`
-      on the Function Scan, each over `InitPlan 1 (returns $0)` and its
-      `Result`. The statements themselves return PostgreSQL's rows; only
-      their EXPLAIN differs. Found while working RP-303.
+      subquery or a function scan's qual.** `explain (costs off) select 1
+      where 1 = (select 1)` answers 0A000 `SubLink is not supported yet`,
+      and `explain (costs off) select * from generate_series(1,3) g where g
+      = (select 2)` prints `Filter: (g = ( SELECT 2))` with no InitPlan.
+      PostgreSQL 15.20 draws `Result` with `One-Time Filter: (1 = $0)`, and
+      `Filter: (g = $0)` on the Function Scan, each over `InitPlan 1
+      (returns $0)` and its `Result`; `select 1 where exists (select 1 from
+      n where a = 3)` is `One-Time Filter: $0` over the InitPlan's `Seq
+      Scan`. RP-440's `init_plans_of` lifts a WHERE's sublinks over one
+      plain table only. A select list's EXISTS is an InitPlan since this
+      item's first part (`initplan::lift_targets`); one whose subquery
+      `simplify_EXISTS_query` keeps whole (an aggregate, GROUP BY, a LIMIT
+      0) still answers 0A000, as does any EXISTS under ANALYZE. The
+      statements themselves return PostgreSQL's rows; only their EXPLAIN
+      differs. Found while working RP-303.
       Verify: tests/backlog/test_rp_found_rp303.py::test_an_initplan_over_a_from_less_or_function_scan_is_drawn
       Backlog-ID: RP-2131
+
+- [ ] **EXPLAIN VERBOSE prints a select list's expression over an
+      InitPlan's parameter as a folded NULL.** `explain (verbose, costs
+      off) select 1 + (select 2)` prints `Output: NULL::integer`, and
+      `select not (select true)` `Output: NULL::boolean`; PostgreSQL 15.20
+      prints `Output: (1 + $0)` and `Output: (NOT $0)`. The lifted sublink
+      is a typed NULL marking the parameter (`initplan::lift_targets`),
+      which `ruleutils` prints as `$0` when it is the whole target, but a
+      FROM-less select list is folded to its constant before VERBOSE prints
+      it. Found while working RP-2131.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_select_list_initplan_is_drawn_verbose
+      Backlog-ID: RP-2136
 
 - [ ] **EXPLAIN draws a FROM-less subquery alone in FROM as a Subquery
       Scan unless it is a list of named, typed constants.** RP-2132 pulls

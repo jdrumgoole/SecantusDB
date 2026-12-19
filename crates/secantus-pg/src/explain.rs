@@ -3294,6 +3294,10 @@ pub(crate) fn render_text(
         let unique_at = (options.verbose && n.inner_unique && join_type_of(&n.name).is_some())
             .then(|| usize::from(n.details.first().is_some_and(|(k, _)| k == "Output")));
         for (i, (label, value)) in n.details.iter().enumerate() {
+            // An empty target list prints nothing (`show_plan_tlist`).
+            if label == "Output" && value.is_empty() {
+                continue;
+            }
             if unique_at == Some(i) {
                 out.push(format!(
                     "{}Inner Unique: true",
@@ -3506,7 +3510,8 @@ fn structured(
         // quals; the text format only under VERBOSE (`ExplainNode`).
         // Under VERBOSE the target list comes first (`show_plan_tlist`).
         let tlist = n.details.first().filter(|(k, _)| k == "Output");
-        if let Some((k, v)) = tlist {
+        // An empty one prints nothing (`show_plan_tlist`).
+        if let Some((k, v)) = tlist.filter(|(_, v)| !v.is_empty()) {
             let items = v.split(", ").map(|s| Value::Str(s.to_string())).collect();
             fields.push((k.clone(), Value::Arr(items)));
         }

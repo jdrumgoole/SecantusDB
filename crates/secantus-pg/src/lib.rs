@@ -56090,7 +56090,18 @@ impl PgHandler {
                             n
                         })
                         .collect();
-                    let cost: Option<f64> = inits.iter().map(|n| n.estimate.map(|e| e.1)).sum();
+                    // An EXISTS's plan is charged for its first row
+                    // alone (`cost_subplan`, RP-2131).
+                    let cost: Option<f64> = inits
+                        .iter()
+                        .zip(&options.target_init_plans)
+                        .map(|(n, t)| {
+                            n.estimate.map(|e| match t.exists {
+                                true => e.0 + (e.1 - e.0) / e.2.round().max(1.0),
+                                false => e.1,
+                            })
+                        })
+                        .sum();
                     match (cost, tree.estimate.as_mut()) {
                         (Some(cost), Some(e)) => {
                             e.0 += cost;
