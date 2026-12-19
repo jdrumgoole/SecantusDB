@@ -725,9 +725,42 @@ mod tests {
         );
     }
 
-    /// One read bare, in a key clause or a sublink, with a WHERE that is
-    /// not of constants or a non-literal target, under a star it cannot be
-    /// written into, or alone in the FROM, is not.
+    /// Alone in the FROM it leaves a FROM-less query, a bare name of one
+    /// of its columns that column's constant too (RP-2132).
+    #[test]
+    fn a_constant_subquery_alone_is_pulled_up() {
+        assert_eq!(
+            pulled("select x.c from (select 1 c) x").as_deref(),
+            Some("SELECT 1 AS c")
+        );
+        assert_eq!(
+            pulled("select * from (select 1 as a, 2 as b) s").as_deref(),
+            Some("SELECT 1 AS a, 2 AS b")
+        );
+        assert_eq!(
+            pulled("select c + 1 from (select 1 c) x where c = 2").as_deref(),
+            Some("SELECT 1 + 1 WHERE 1 = 2")
+        );
+    }
+
+    /// Alone, one read as a whole row, with a WHERE of its own, or beside
+    /// another such subquery, is not.
+    #[test]
+    fn a_constant_subquery_alone_read_otherwise_is_left_as_written() {
+        for sql in [
+            "select x from (select 1 c) x",
+            "select * from (select 1 c where false) x",
+            "select * from (select 1 a) s, (select 2 b) t",
+            "select d from (select 1 c) x",
+            "select c from (select 1 c) x order by c",
+        ] {
+            assert_eq!(pulled(sql), None, "{sql}");
+        }
+    }
+
+    /// One read bare beside another item, in a key clause or a sublink,
+    /// with a WHERE that is not of constants or a non-literal target, or
+    /// under a star it cannot be written into, is not.
     #[test]
     fn a_constant_subquery_read_otherwise_is_left_as_written() {
         for sql in [
@@ -741,7 +774,6 @@ mod tests {
             "select * from e join k using (a), (select 1 c) x",
             "select e.b, x.* from e left join (select 1 c) x on true",
             "select e.b from e, (select 1 + 1 c) x",
-            "select x.c from (select 1 c) x",
             "select e.b from e left join (select 1 c) x on true",
             "select e.b from e, (select 1 c) x, lateral (select x.c) y",
             "select x.c, count(*) from e, (select 1 c) x group by e.b",
