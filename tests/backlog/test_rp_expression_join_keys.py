@@ -2,10 +2,11 @@
 
 PostgreSQL hashes or merges a join on any expression of one side's columns
 equal to an expression of the other's: the key is computed once for each
-row, then the rows are hashed or merged on it. This server's planner does
-not take an expression over two relations as a hash clause (RP-2129). Its
-streamed join on expression keys compared every pair of rows until
-RP-2130.
+row, then the rows are hashed or merged on it. This server's streamed join
+on expression keys compared every pair of rows until RP-2130, and its
+EXPLAIN drew one over a joined side as a nested loop's Join Filter until
+part of RP-2129. The rest of that item stays open: the join order search
+does not weigh such a clause, and such a chain is not priced.
 
 Measured on a private PostgreSQL 15.20 cluster (`initdb --locale=C`), whose
 tables are made as these tests make them.
@@ -60,13 +61,11 @@ def keyed(tmp_path_factory: pytest.TempPathFactory) -> Iterator[psycopg.Connecti
         yield c
 
 
-@pytest.mark.backlog("RP-2129")
+@pytest.mark.backlog_fixed("RP-2129")
 def test_an_expression_over_two_relations_is_a_hash_clause(keyed: Any) -> None:
     """`zs.a = (e.a + g2.a) % 1000` is a hash clause once `e` and `g2` are
-    joined (`hash_inner_and_outer`): PostgreSQL 15.20 hashes `zs` on it.
-    This server keeps it as a nested loop's Join Filter, comparing all
-    400,000 rows of the lower join with every row of `zs` (212 s in a
-    debug build)."""
+    joined (`hash_inner_and_outer`): PostgreSQL 15.20 hashes `zs` on it,
+    as this server runs it."""
     plan = [
         r[0]
         for r in keyed.execute(
@@ -85,6 +84,79 @@ def test_an_expression_over_two_relations_is_a_hash_clause(keyed: Any) -> None:
         "                    ->  Seq Scan on g2",
         "        ->  Hash",
         "              ->  Seq Scan on zs",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-2129")
+def test_a_left_join_on_an_expression_over_two_relations_is_hashed(keyed: Any) -> None:
+    """A LEFT join on the same clause is a Hash Left Join on it."""
+    plan = [
+        r[0]
+        for r in keyed.execute(
+            "explain (costs off) select e.a from e join g2 on e.b = g2.b"
+            " left join zs on zs.a = (e.a + g2.a) % 1000"
+        )
+    ]
+    assert plan == [
+        "Hash Left Join",
+        "  Hash Cond: (((e.a + g2.a) % 1000) = zs.a)",
+        "  ->  Hash Join",
+        "        Hash Cond: (e.b = g2.b)",
+        "        ->  Seq Scan on e",
+        "        ->  Hash",
+        "              ->  Seq Scan on g2",
+        "  ->  Hash",
+        "        ->  Seq Scan on zs",
+    ]
+
+
+@pytest.mark.backlog("RP-2129")
+def test_a_clause_on_an_expression_of_one_relation_reorders_the_chain(keyed: Any) -> None:
+    """`zs.b = g2.b || 'x'` reads `g2` alone: PostgreSQL 15.20's join search
+    joins `zs` and `g2` on it first (100 rows estimated), then `e`. This
+    server keeps the written order, `e` and `g2` (400,000 rows) first."""
+    plan = [
+        r[0]
+        for r in keyed.execute(
+            "explain (costs off) select count(*) from e join g2 on e.b = g2.b"
+            " join zs on zs.b = g2.b || 'x'"
+        )
+    ]
+    assert plan == [
+        "Aggregate",
+        "  ->  Hash Join",
+        "        Hash Cond: (e.b = g2.b)",
+        "        ->  Seq Scan on e",
+        "        ->  Hash",
+        "              ->  Hash Join",
+        "                    Hash Cond: (zs.b = (g2.b || 'x'::text))",
+        "                    ->  Seq Scan on zs",
+        "                    ->  Hash",
+        "                          ->  Seq Scan on g2",
+    ]
+
+
+@pytest.mark.backlog("RP-2129")
+def test_a_hash_join_on_an_expression_over_a_join_is_priced(keyed: Any) -> None:
+    """PostgreSQL 15.20's costs; this server prints every one as zero."""
+    plan = [
+        r[0]
+        for r in keyed.execute(
+            "explain select count(*) from e join g2 on e.b = g2.b"
+            " join zs on zs.a = (e.a + g2.a) % 1000"
+        )
+    ]
+    assert plan == [
+        "Aggregate  (cost=7339.23..7339.24 rows=1 width=8)",
+        "  ->  Hash Join  (cost=55.23..7289.23 rows=20000 width=0)",
+        "        Hash Cond: (((e.a + g2.a) % 1000) = zs.a)",
+        "        ->  Hash Join  (cost=54.00..4588.00 rows=400000 width=8)",
+        "              Hash Cond: (e.b = g2.b)",
+        "              ->  Seq Scan on e  (cost=0.00..29.00 rows=2000 width=7)",
+        "              ->  Hash  (cost=29.00..29.00 rows=2000 width=7)",
+        "                    ->  Seq Scan on g2  (cost=0.00..29.00 rows=2000 width=7)",
+        "        ->  Hash  (cost=1.10..1.10 rows=10 width=4)",
+        "              ->  Seq Scan on zs  (cost=0.00..1.10 rows=10 width=4)",
     ]
 
 
