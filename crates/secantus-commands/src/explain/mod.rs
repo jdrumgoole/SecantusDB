@@ -3508,8 +3508,6 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     // the only join: the projection does not keep it and
                     // is asked for it all the same.
                     let (reads, nothing) = match &front.group {
-                        // A seek under the join is not measured with a group.
-                        Some(_) if sought => return None,
                         Some(g) => {
                             let reads = sbe::group_reads(g)?;
                             let locals: Vec<&str> = front
@@ -4888,6 +4886,18 @@ fn sbe_front(
             })
     };
     let after = &s.rest[pushed..];
+    let unwinds_unjoined = |st: &Document| {
+        let path = match st.get("$unwind") {
+            Some(Bson::String(p)) => Some(p.as_str()),
+            Some(Bson::Document(d)) => d.get_str("path").ok(),
+            _ => None,
+        };
+        path.and_then(|p| p.strip_prefix('$')).is_some_and(|p| {
+            !joined.iter().any(|j| {
+                p == *j || p.starts_with(&format!("{j}.")) || j.starts_with(&format!("{p}."))
+            })
+        })
+    };
     // A `$sort` on a joined array that a `$limit` makes a top-k sort
     // counts its bytes after the comparisons have grown the cache of each
     // key document (measured 8.2.11: 128 bytes more for each document kept,
@@ -4905,7 +4915,15 @@ fn sbe_front(
         .iter()
         .position(|st| st.contains_key("$sort"))
         .is_none_or(|at| at == 0 && s.sort.is_none());
-    let whole = deps::takes_exclusion(after) == Some(true)
+    // A projection in front that keeps or computes fields is the query's
+    // whole projection, whatever the stages after the join read: they stay
+    // classic behind the `$cursor` (measured 8.2.11, RM-827).
+    let front_keeps = s
+        .projection_stage
+        .as_ref()
+        .is_some_and(|st| !shape::is_exclusion_stage(st));
+    let takes = deps::takes_exclusion(after);
+    let whole = (takes == Some(true) || (front_keeps && takes.is_some()))
         && !sorts_joined_whole
         && sort_modelled
         && after
@@ -4915,8 +4933,12 @@ fn sbe_front(
                     "$addFields" | "$set" | "$facet" | "$redact" | "$unionWith" | "$sort" | "$skip"
                     | "$limit",
                 ) => true,
-                Some("$project" | "$unset") => shape::is_exclusion_stage(st),
+                Some("$project" | "$unset") => front_keeps || shape::is_exclusion_stage(st),
                 Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
+                // An `$unwind` of a path no join wrote stays a classic
+                // stage behind the `$cursor`; one of a joined array is
+                // absorbed into the `$lookup` (RM-827).
+                Some("$unwind") => unwinds_unjoined(st),
                 _ => false,
             });
     // A `$project` after that keeps or computes fields: mongod puts a
@@ -4947,7 +4969,7 @@ fn sbe_front(
         && after
             .iter()
             .all(|st| st.contains_key("$limit") || st.contains_key("$sort"))
-        && s.projection_stage.is_none()
+        && (s.projection_stage.is_none() || front_keeps)
         && s.sort.is_none()
         && collation.is_none()
         && s.projection.as_ref().is_some_and(|p| !p.is_empty());
