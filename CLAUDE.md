@@ -92,8 +92,6 @@ something `pip install` provides: the in-process `MongoServer` is exactly
 that. `RustServer` itself, and `PgServer`, are still documented only for
 source builds.
 
-Internal references to `fongo` or `fongodb` (earlier names, dropped to avoid brand clashes) are stale -- flag and rename to `secantus` (or `SecantusDB` for the brand form).
-
 **In scope:** the subset of the MongoDB wire protocol that `pymongo` actually emits — connection handshake, CRUD, cursors, aggregation, findAndModify, and **change streams** (single-node, oplog-backed; collection / db / cluster scope; resume tokens; `fullDocument: "updateLookup"`; `fullDocumentBeforeChange` pre-images; `awaitData` blocking; `$changeStreamSplitLargeEvent` — an event over the BSON limit is split into fragments; on the Rust server a smaller one carries no `splitEvent`, as on `mongod` 8.2.11, while the Python server stamps `{fragment: 1, of: 1}` on every event).
 
 **In scope on the SQL side:** the subset of the PostgreSQL wire protocol real
@@ -120,9 +118,8 @@ throughput / concurrency work to `crates/`.
 ## Design constraints
 
 - **mongod 8.x is the only version we target.** Not just the error surface —
-  every behaviour. 6.0 was the reference until 2026-08-29 and is now history:
-  when 8.x and 6.0 disagree, **8.x is right by definition** and matching 6.0 is
-  a bug, however long-standing. Probed against 8.2.1 and 8.2.11. Do not add
+  every behaviour. When 8.x and 6.0 disagree, **8.x is right by definition**
+  and matching 6.0 is a bug. Probed against 8.2.1 and 8.2.11. Do not add
   6.0-compatibility branches, and do not "fix" a difference that only appears
   on 6.0.
 
@@ -456,7 +453,7 @@ The same arithmetic is why `invoke validate-all --jobs` stays at 4 or fewer
   - run the **full suite once** at the end, before the batch's commit;
   - one PR, one CI watch, one merge, one teardown per batch. An incidental
     discovery is folded into the batch or written down, never its own cycle.
-- **Major features and non-trivial updates go in a git worktree on a feature branch — never directly on `main`.** New CRUD operators, aggregation stages, storage-layer changes, wire-protocol additions, indexing work, and similar multi-file changes all qualify. Trivial one-file tweaks (typo fixes, single-line config edits) can stay on `main`. Create a worktree alongside the repo: `git worktree add ../SecantusDB-<branch> -b <branch>`. Develop and run the full test suite (and `./inv rust-gate` for Rust-server work) there.
+- **Major features and non-trivial updates go in a git worktree on a feature branch — never directly on `main`.** New CRUD operators, aggregation stages, storage-layer changes, wire-protocol additions, indexing work, and similar multi-file changes all qualify. Trivial one-file tweaks (typo fixes, single-line config edits) skip the worktree but still land on a short branch and PR. Create a worktree alongside the repo: `git worktree add ../SecantusDB-<branch> -b <branch>`. Develop and run the full test suite (and `./inv rust-gate` for Rust-server work) there.
 - **Pin a detached worktree to a commit for any timing measurement** (`measuring`).
 - **Land via branch push + PR, not `git push HEAD:main`.** Push the feature branch (`git push -u origin <branch>`) and open a PR (`gh pr create --base main`); let CI run on the PR, then merge when green. **Never push straight to `main`**: CI concurrency is per-ref, so sessions sharing `main` cancel each other's runs.
 - **Cleaning up is part of finishing the work.** Tear down the branch and
