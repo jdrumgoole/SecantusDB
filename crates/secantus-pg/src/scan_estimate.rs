@@ -4280,6 +4280,7 @@ impl PgHandler {
             lock: None,
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
+            order_targets: Vec::new(),
         }
     }
 

@@ -590,7 +590,7 @@ impl PgHandler {
         let def = self.lookup(&sel.table)?;
         Some((
             self.kb_setting("work_mem", 4096),
-            crate::join_analyze::SortTuple::of(sel, &def, false),
+            crate::join_analyze::SortTuple::of(sel, &def, false)?,
         ))
     }
 

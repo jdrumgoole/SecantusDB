@@ -14343,6 +14343,7 @@ impl PgHandler {
             lock: None,
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
+            order_targets: Vec::new(),
         };
         // The outer side's estimate first, then the inner's: under a right
         // join the inner is the preserved side.
@@ -46784,12 +46785,11 @@ impl PgHandler {
             && sel.windows.is_empty()
             && sel.lock.is_none()
             && sel.lock_clauses.is_empty()
-            && sel.distinct == secantus_pgplan::Distinct::None
-            && sel.casts.iter().all(Option::is_none);
+            && sel.distinct == secantus_pgplan::Distinct::None;
         if !plain {
             return None;
         }
-        let tuple = join_analyze::SortTuple::of(sel, def, join);
+        let tuple = join_analyze::SortTuple::of(sel, def, join)?;
         let spaces: Vec<usize> = docs.iter().map(|d| tuple.space(d)).collect::<Option<_>>()?;
         let work_mem = self.kb_setting("work_mem", 4096);
         join_analyze::tuplesort_spills(&spaces, work_mem).then_some((work_mem, tuple))

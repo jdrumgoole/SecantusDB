@@ -1396,7 +1396,8 @@ impl PgHandler {
         // `work_mem` (RP-1227, RP-2127). One pass-by-value column on one
         // key is a datum sort, which keeps no tuples.
         let sort_tuple = (!sel.order.is_empty() && limit.is_none())
-            .then(|| crate::join_analyze::SortTuple::of(sel, &def, true));
+            .then(|| crate::join_analyze::SortTuple::of(sel, &def, true))
+            .flatten();
         // The fields such a sort keeps of each row, as PostgreSQL's keeps
         // only its tuple: those, a timestamp's hidden remainder beside it,
         // and the row id a cursor reads.

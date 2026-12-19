@@ -153,15 +153,28 @@ def test_a_cursor_over_a_spilled_join_sort_leaves_ties_where_postgres_does(
     assert (len(rows), got) == (146799, digest)
 
 
-@pytest.mark.backlog("RP-2127")
+@pytest.mark.backlog_fixed("RP-2127")
+@pytest.mark.parametrize(
+    ("sql", "count", "digest"),
+    [
+        # The key is the computed column (`findTargetlistEntrySQL99`).
+        (
+            "select e.a + 0, e.b from e join f on e.a > f.a order by e.a + 0",
+            146799,
+            "dbeb8ef262b769c1",
+        ),
+        # `Output: b, ((a + 0)), a`, `external merge  Disk: 4320kB`: the key
+        # `a` is a column of its own beside the computed one.
+        ("select b, a + 0 from w order by a", 200000, "61d0b4163ba47947"),
+    ],
+)
 def test_a_spilled_sort_of_a_computed_column_leaves_ties_where_postgres_does(
-    tables: Any,
+    w_table: Any, sql: str, count: int, digest: str
 ) -> None:
     """A computed select-list column is computed under the Sort
-    (`make_sort_input_target`), into its tuple, and the key that names it
-    reuses it: `external merge` at 4MB."""
-    sql = "select e.a + 0, e.b from e join f on e.a > f.a order by e.a + 0"
-    assert _digest(tables, "4MB", sql) == (146799, "dbeb8ef262b769c1")
+    (`make_sort_input_target`), into its tuple; a key written as it reuses
+    it."""
+    assert _digest(w_table, "4MB", sql) == (count, digest)
 
 
 @pytest.mark.backlog("RP-2128")
