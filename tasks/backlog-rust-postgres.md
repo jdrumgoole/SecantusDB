@@ -1717,24 +1717,23 @@ per query.
       (206 s). Found 2026-12-18 while measuring RP-1227.
       Verify: tests/backlog/test_rp_expression_join_keys.py::test_an_expression_over_two_relations_is_a_hash_clause
       Backlog-ID: RP-2129
-- [ ] **A sort past `work_mem`, other than an unbounded ORDER BY over a
-      streamed join, leaves tied rows where one in-memory quicksort puts
-      them, not where PostgreSQL's external merge does.** PostgreSQL 15.20
-      (a private cluster, `work_mem` 4MB): `select a, b from w order by a`
-      over 200,000 rows of `(g % 7, g)` is `external merge  Disk: 3536kB`
-      and begins `(0, 54684), (0, 24962), (0, 16646)`; this server begins
-      `(0, 104209), (0, 10423), (0, 104202)`. A join's sort on an
-      expression (`order by e.a + 0`), which the materialised path sorts
-      in memory, differs the same way. Since 2026-12-18 the streamed join
-      select's unbounded ORDER BY is tuplesort's external sort
-      (`external_sort::RunBuilder::with_tuplesort`: runs where
-      `TupleSortMem` ends them, tapes round robin, the balanced merge and
-      its heap) and matches row for row; the single-table streamed sort
-      (16 MB runs counted encoded, ties to the earlier run) and the
-      materialised sorts (one `sort_rows`) need the same, each with its
-      Sort's tuple sized (`heap::minimal_tuple_len_with`). Found while
-      working RP-1227.
-      Verify: tests/backlog/test_rp_sort_ties.py::test_a_spilled_sort_leaves_ties_where_postgres_does
+- [ ] **A sort past `work_mem` with a computed select-list column leaves
+      tied rows where one in-memory quicksort puts them, not where
+      PostgreSQL's external merge does.** PostgreSQL 15.20 (a private
+      cluster, `work_mem` 4MB): `select e.a + 0, e.b from e join f on e.a
+      > f.a order by e.a + 0` (146,799 rows) is an `external merge`; the
+      select keeps its rows materialised (its `casts`), and
+      `select_docs`'s `spilled_sort` declines a select with a computed
+      column, so it sorts them in memory (`tuplesort::sort`). Its Sort
+      tuple is the computed column, of the expression's type, beside `e.b`
+      (`make_sort_input_target` computes it under the Sort), and the key
+      reuses that target-list entry rather than adding one: sized so
+      (`join_analyze::SortTuple`, with `sel.sort_input`), the rows go
+      through `external_sort::tuplesorted` as a plain join's do. Since
+      2026-12-19 a single table's and a join's unbounded ORDER BY, streamed
+      or materialised, cursor or not, plain keys or expressions, match row
+      for row. Found while working RP-1227.
+      Verify: tests/backlog/test_rp_sort_ties.py::test_a_spilled_sort_of_a_computed_column_leaves_ties_where_postgres_does
       Backlog-ID: RP-2127
 - [ ] **A Nested Loop whose inner table an ON-clause restriction filters
       keeps the unfiltered table outer, where PostgreSQL puts the filtered

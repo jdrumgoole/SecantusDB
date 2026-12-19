@@ -46616,7 +46616,19 @@ impl PgHandler {
                 );
             } else {
                 let bound = sort_bound(sel).filter(|_| row_lock.is_none());
-                docs = tuplesort::sort(docs, bound, &mut |a, b| compare_rows(a, b, &sel.order));
+                match self.spilled_sort(sel, &def, &docs, bound) {
+                    Some((work_mem, tuple)) => {
+                        docs = external_sort::tuplesorted(docs, &sel.order, work_mem, &tuple)
+                            .map_err(|e| {
+                                Self::user_error("XX000", format!("could not sort: {e}"))
+                            })?;
+                    }
+                    None => {
+                        docs = tuplesort::sort(docs, bound, &mut |a, b| {
+                            compare_rows(a, b, &sel.order)
+                        });
+                    }
+                }
             }
         }
         // `DISTINCT ON (keys)` keeps one row per key, the FIRST in the sort
@@ -46747,6 +46759,42 @@ impl PgHandler {
     /// The columns ride the row under `sort_input_key`; a postponed one
     /// (volatile, or expensive under a LIMIT) is left to the projection
     /// after the Sort.
+    /// `work_mem` and the Sort tuple of `sel`'s unbounded sort of `docs`,
+    /// a single table's rows, where PostgreSQL's tuplesort would go to
+    /// tape with them -- which leaves ties elsewhere than its quicksort
+    /// (RP-2127); `None` for a sort that stays in memory, or one this
+    /// does not size.
+    fn spilled_sort(
+        &self,
+        sel: &secantus_pgplan::Select,
+        def: &TableDef,
+        docs: &[Document],
+        bound: Option<usize>,
+    ) -> Option<(usize, join_analyze::SortTuple)> {
+        // A join's rows (a narrow join, or one planned as joined rows) are
+        // its projection; a subquery's other than a join's are not sized.
+        let join = sel.join.is_some()
+            || sel
+                .sub
+                .as_ref()
+                .is_some_and(|s| matches!(s.plan.as_ref(), Statement::JoinRows(_)));
+        let plain = bound.is_none()
+            && (sel.sub.is_none() || join)
+            && sel.series.is_none()
+            && sel.windows.is_empty()
+            && sel.lock.is_none()
+            && sel.lock_clauses.is_empty()
+            && sel.distinct == secantus_pgplan::Distinct::None
+            && sel.casts.iter().all(Option::is_none);
+        if !plain {
+            return None;
+        }
+        let tuple = join_analyze::SortTuple::of(sel, def, join);
+        let spaces: Vec<usize> = docs.iter().map(|d| tuple.space(d)).collect::<Option<_>>()?;
+        let work_mem = self.kb_setting("work_mem", 4096);
+        join_analyze::tuplesort_spills(&spaces, work_mem).then_some((work_mem, tuple))
+    }
+
     fn materialise_sort_input(
         &self,
         docs: &mut [Document],
