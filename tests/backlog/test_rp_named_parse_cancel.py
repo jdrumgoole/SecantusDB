@@ -128,3 +128,52 @@ def test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014(
         (target.decode(),),
     ).fetchone()
     assert row == (0,)
+
+
+@pytest.mark.backlog_fixed("RP-303")
+def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any) -> None:
+    """PostgreSQL 15.19 answers a cancelled Parse about 0.015 s after the
+    cancel is sent, wherever in the Parse it lands. Here the named record's
+    describe of a FROM-less EXPLAIN deparsed the select list for a VERBOSE
+    `Output` that was not asked for, past the planner's last cancellation
+    point: a cancel landing in it waited up to 1.16 s (a debug build, 400,000
+    items, measured 2026-12-19), and the test above, which aims at the middle
+    of its window, met it on a CI runner (0.61 s). Each cancel here lands
+    deeper into the named Parse."""
+    pgconn = pg.pgconn
+    size = 400_000
+    n = 1_000
+    t0 = time.monotonic()
+    calibrate = pgconn.prepare(b"rp303_late_calibrate", _sql(n, size))
+    named = time.monotonic() - t0
+    assert calibrate.status == pq.ExecStatus.COMMAND_OK, calibrate.error_message
+    late = []
+    sent: dict[str, float] = {}
+
+    def cancel() -> None:
+        sent["at"] = time.monotonic()
+        pg.cancel()
+
+    for i, depth in enumerate((0.6, 0.8, 0.92)):
+        sent.clear()
+        timer = threading.Timer(named * depth, cancel)
+        timer.start()
+        result = pgconn.prepare(b"rp303_late_%d" % i, _sql(n := n + 1, size))
+        answered = time.monotonic()
+        timer.join()
+        took = answered - sent["at"]
+        if result.status == pq.ExecStatus.FATAL_ERROR:
+            assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014"
+            if took >= 0.5:
+                late.append(f"{depth:.0%} of {named:.2f}s: honoured {took:.2f}s after it was sent")
+        else:
+            # The Parse answered first, which only a cancel that left too
+            # late to reach it may let it do.
+            assert took < _ARRIVAL, (
+                f"a cancel {depth:.0%} into the Parse was lost: the Parse "
+                f"answered {pq.ExecStatus(result.status).name} {took:.2f}s after it"
+            )
+        # A cancel that met no statement must not cancel the next trial's.
+        time.sleep(0.5)
+        pgconn.exec_(b"select 1")
+    assert not late, late

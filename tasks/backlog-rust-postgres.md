@@ -3465,6 +3465,32 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_quals_initplan
       Backlog-ID: RP-2059
 
+- [ ] **EXPLAIN draws no InitPlan for a FROM-less statement's WHERE
+      subquery, a select-list EXISTS, or a function scan's qual.**
+      `explain (costs off) select 1 where 1 = (select 1)` and `explain
+      (costs off) select exists (select 1)` answer 0A000 `SubLink is not
+      supported yet`, and `explain (costs off) select * from
+      generate_series(1,3) g where g = (select 2)` prints `Filter: (g = (
+      SELECT 2))` with no InitPlan. PostgreSQL 15.20 draws `Result` with
+      `One-Time Filter: (1 = $0)`, a bare `Result`, and `Filter: (g = $0)`
+      on the Function Scan, each over `InitPlan 1 (returns $0)` and its
+      `Result`. The statements themselves return PostgreSQL's rows; only
+      their EXPLAIN differs. Found while working RP-303.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_an_initplan_over_a_from_less_or_function_scan_is_drawn
+      Backlog-ID: RP-2131
+
+- [ ] **EXPLAIN draws a FROM-less subquery alone in FROM as a Subquery
+      Scan.** `explain (costs off) select * from (select 1 as a, 2 as b) s`,
+      and `with c as (select 1 as a) select * from c`, whose CTE is
+      inlined, print `Subquery Scan` over the subquery's `Result`;
+      PostgreSQL 15.20 pulls the subquery up (`pull_up_simple_subquery`)
+      and prints the `Result` alone, under VERBOSE with `Output: 1, 2`.
+      RP-1107 and RP-1161 pull up such a subquery only beside another FROM
+      item (`dml_pullup.rs`). The rows already match. Found while working
+      RP-303.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_from_less_subquery_alone_is_pulled_up
+      Backlog-ID: RP-2132
+
 - [ ] **EXPLAIN draws no InitPlan for a scalar subquery in a write, a
       VALUES list or a UNION's arm.** `explain (costs off) select (select
       1) union select 2`, `values ((select 1))`, `insert into e select 1,
