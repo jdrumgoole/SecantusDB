@@ -1722,24 +1722,6 @@ per query.
       RP-1227.
       Verify: tests/backlog/test_rp_expression_join_keys.py::test_a_clause_on_an_expression_of_one_relation_reorders_the_chain, tests/backlog/test_rp_expression_join_keys.py::test_a_hash_join_on_an_expression_over_a_join_is_priced
       Backlog-ID: RP-2129
-- [ ] **A sort past `work_mem` with a computed select-list column leaves
-      tied rows where one in-memory quicksort puts them, not where
-      PostgreSQL's external merge does.** PostgreSQL 15.20 (a private
-      cluster, `work_mem` 4MB): `select e.a + 0, e.b from e join f on e.a
-      > f.a order by e.a + 0` (146,799 rows) is an `external merge`; the
-      select keeps its rows materialised (its `casts`), and
-      `select_docs`'s `spilled_sort` declines a select with a computed
-      column, so it sorts them in memory (`tuplesort::sort`). Its Sort
-      tuple is the computed column, of the expression's type, beside `e.b`
-      (`make_sort_input_target` computes it under the Sort), and the key
-      reuses that target-list entry rather than adding one: sized so
-      (`join_analyze::SortTuple`, with `sel.sort_input`), the rows go
-      through `external_sort::tuplesorted` as a plain join's do. Since
-      2026-12-19 a single table's and a join's unbounded ORDER BY, streamed
-      or materialised, cursor or not, plain keys or expressions, match row
-      for row. Found while working RP-1227.
-      Verify: tests/backlog/test_rp_sort_ties.py::test_a_spilled_sort_of_a_computed_column_leaves_ties_where_postgres_does
-      Backlog-ID: RP-2127
 - [ ] **A join of two tables with no equality runs its loop in the
       written order, not the plan's.** EXPLAIN draws the Nested Loop the
       cost model picks: `select f.c, e.b from f join e on e.a > f.a`

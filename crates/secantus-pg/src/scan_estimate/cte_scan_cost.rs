@@ -494,6 +494,7 @@ impl PgHandler {
             lock: None,
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
+            order_targets: Vec::new(),
         };
         let (a, _, _, pick, _) = self.cte_join_select_estimate(&sel)?;
         let method = picked_method(pick, join.left_join)?;
