@@ -9476,7 +9476,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     ),
     # Found while working RP-1302, each measured likewise.
     "a cross join beside an expression qual is priced": (
-        "RP-1565",
+        "RP-1565:fixed",
         _ANALYSED,
         "explain select e.b from e cross join k where length(e.b) > 1",
         [
@@ -9488,7 +9488,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a not-equal join beside an expression qual is priced": (
-        "RP-1565",
+        "RP-1565:fixed",
         _ANALYSED,
         "explain select e.b from e join k on e.a <> k.a where length(e.b) > 1",
         [
@@ -9501,7 +9501,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an inequality join beside an expression qual reads the index": (
-        "RP-1565",
+        "RP-1565:fixed",
         _ANALYSED,
         "explain select e.b from e join k on e.a < k.a where length(e.b) > 1",
         [
@@ -9510,6 +9510,19 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "        Filter: (length(b) > 1)",
             "  ->  Index Only Scan using k_pkey on k  (cost=0.28..6.22 rows=333 width=4)",
             "        Index Cond: (a > e.a)",
+        ],
+    ),
+    "an aggregate over a cross join beside an expression qual is priced": (
+        "RP-1565:fixed",
+        _ANALYSED,
+        "explain select count(*) from e cross join k where length(e.b) > 1",
+        [
+            "Aggregate  (cost=5030.83..5030.84 rows=1 width=8)",
+            "  ->  Nested Loop  (cost=0.00..4198.33 rows=333000 width=0)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=0)",
+            "        ->  Materialize  (cost=0.00..21.66 rows=333 width=0)",
+            "              ->  Seq Scan on e  (cost=0.00..20.00 rows=333 width=0)",
+            "                    Filter: (length(b) > 1)",
         ],
     ),
     "a join of an index range beside an expression qual is priced": (
