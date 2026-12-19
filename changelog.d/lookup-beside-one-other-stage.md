@@ -2,9 +2,10 @@
 
 `explain` of a `$lookup` beside a `$project`, `$addFields`, `$unwind`,
 `$group`, `$sort`, `$limit` or `$skip`, over a collection scan, an index scan
-and a covered projection, now matches `mongod` for 175 of the 230 shapes
-RM-827's matrix measures (169 differed before, 28 shapes still do and are
-named by the gap tests of RM-827, RM-10084 and RM-10085).
+and a covered projection, now matches `mongod` in 304 of the 360 explains
+(180 pipelines, two verbosities) RM-827's matrix measures; 169 differed
+before. The 56 that still differ are named by the gap tests of RM-827,
+RM-10084 and RM-10085.
 
 #### Fixed
 
