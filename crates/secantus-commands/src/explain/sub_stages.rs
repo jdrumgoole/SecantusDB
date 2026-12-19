@@ -211,8 +211,12 @@ fn lookup(
     spec: &Document,
     listed: &mut Document,
 ) {
-    let Ok(pipeline) = spec.get_array("pipeline") else {
-        return;
+    // The equality form has no pipeline: the join's `$match` is all it runs.
+    let no_pipeline = Vec::new();
+    let pipeline = match spec.get_array("pipeline") {
+        Ok(p) => p,
+        Err(_) if spec.contains_key("localField") => &no_pipeline,
+        Err(_) => return,
     };
     let documents = pipeline
         .first()

@@ -194,6 +194,16 @@ case(
 
 def explained(client: Any, name: str, verbosity: str) -> str:
     pipeline, local_indexes, foreign_indexes = CASES[name]
+    return explained_over(client, pipeline, local_indexes, verbosity, foreign_indexes)
+
+
+def explained_over(
+    client: Any,
+    pipeline: list[dict],
+    local_indexes: Any,
+    verbosity: str,
+    foreign_indexes: Any = (),
+) -> str:
     client.drop_database(_DB)
     db = client[_DB]
     db.c.insert_many(_LOCAL)

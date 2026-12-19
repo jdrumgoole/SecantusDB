@@ -2005,41 +2005,68 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       after puts `newBsonObj` of the fields it reads, from scan field
       slots, under the join and reads its keys with `getField` over the
       joined object. Found 2026-11-26 working RM-683.
+      Built since 2026-12-19 (`tests/mongod_live/test_lookup_pushed_matrix.py`,
+      every one of `$project`, `$addFields`, `$set`, `$unwind`, `$group`,
+      `$sort`, `$limit` and `$skip` before, after and both sides of a join
+      over a scan, an index scan, a range and a covered front): an
+      `$unwind` of a path no join wrote behind the join (the `$lookup` in
+      SBE, the `$unwind` a classic stage); a `$project` after the join
+      behind a front `$project` that keeps or computes fields (the front is
+      the query's whole projection); a `$sort` moved ahead of the join
+      beside the `$sort` it overrides (`hoist.rs` erases the first); a
+      `$group` after the join over an index scan, a range, and a covered
+      projection (the seek under the join is measured now); and the
+      executionStats of a classic `$lookup` that has no pipeline
+      (`totalDocsExamined`, `totalKeysExamined`, `collectionScans`,
+      `indexesUsed`, from the join's `$match` over the foreign collection).
       Still classic here, each measured against mongod 8.2.11 on
-      2026-12-17 (the join's plan text for them is built; what is missing
-      is named):
+      2026-12-19 (the gap test names them:
+      `tests/backlog/test_rm_827_lookup_shapes.py`):
       - a `$sort` on the `as` field under a `$limit`: mongod's top-k sorter
         counts its bytes after comparing the keys, which grows the cache of
         each key document it keeps (128 bytes each, descending; an
         ascending sort kept the empty arrays, which has none), so
         `totalDataSizeSortedBytesEstimate` is not the sum at insertion;
       - a `$sort` behind an `$addFields` or `$set`, or behind a `$sort` in
-        front, or a second `$sort`: the streaming stage between splits the
-        run, so the carried storage of the join's documents
-        (`run_segmented`) is lost and the sort's bytes come out of a plain
-        document (270 bytes against 958 for forty documents); a `$sort`
-        behind a `$sort` in front is 85 bytes a document short for a reason
-        not found;
+        front: the streaming stage between splits the run, so the carried
+        storage of the join's documents (`run_segmented`) is lost and the
+        sort's bytes come out of a plain document (270 bytes against 958
+        for forty documents; 85 bytes a document short behind a `$sort` in
+        front, for a reason not found);
       - a blocking `SORT` over a `FETCH` in front paged with both a skip
         and a limit: mongod's slot order and one line's spacing differ
         from this server's on arm64 and on Linux alike;
       - a `$project` of a path behind a `$sort` (a `PROJECTION_DEFAULT` over
         the `SORT` in mongod; `shape.rs` leaves it to the pipeline);
-      - a covered projection in front with a skip, a limit or a stage
-        after the join (`$limit`, `$group`), and a `$group` after a blocking
-        sort over a `FETCH`, a `$group` of expressions in front of the join
+      - a covered projection in front with a skip, a limit or a `$limit`
+        after the join, and a `$group` after a blocking sort over a
+        `FETCH`, a `$group` of expressions in front of the join
         (`{$sum: {$add: ...}}`), and a `$group` after a `$sort` after the
-        join: not built;
-      - the executionStats of a classic `$lookup` stage behind a stage that
-        is not pushed (`$unwind` absorbed into it, `$addFields` or `$sample`
-        before it): mongod reports `collectionScans`, `indexesUsed`,
-        `totalDocsExamined` (outer documents times foreign ones) and
-        `totalKeysExamined`, which this server's stage leaves out.
-      Verify: none -- the shapes left are listed above with what each
-      lacks: a gap test for one needs the model of mongod's sort memory
-      (the cache a key comparison grows) or of a storage carried across a
-      streaming stage first
+        join: not built.
+      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_lookup_beside_the_shapes_rm_827_names_is_explained_as_mongod_does
       Backlog-ID: RM-827
+- [ ] **A `$group` beside a `$lookup` over an index scan or a covered front,
+      and a `$group`, the join and a `$group`, are explained as classic
+      stages.** mongod 8.2.11 pushes `[$match, $group, $lookup]` (an index
+      scan or range, or a covered `$project`, in front), the same with a
+      `$group` after the join too, and `[$group, $lookup, $group]` over a
+      collection scan, into one SBE plan (`GROUP`, `EQ_LOOKUP`, `GROUP`);
+      this server builds the `$group` in front only over an unfiltered
+      collection scan and the `$group` after only with no `$group` in front,
+      so these are a classic `$cursor`, `$group` and `$lookup`. Found
+      2026-12-19 working RM-827 (the matrix in
+      `tests/mongod_live/test_lookup_pushed_matrix.py`).
+      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_beside_a_lookup_over_an_index_front_is_explained_as_mongod_does
+      Backlog-ID: RM-10084
+- [ ] **A `$group` after a `$lookup` on a field a covered `$project` in front
+      drops is explained as a classic stage.** `[$match {a: 3}, $project
+      {a: 1, _id: 0}, $lookup on a, $group {_id: "$k"}]` over an index on `a`
+      is SBE in mongod 8.2.11, whose plan carries a `Nothing` environment
+      slot for the field the projection dropped; this server builds the
+      covered join and the group over fields the projection keeps. Found
+      2026-12-19 working RM-827.
+      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_after_a_lookup_on_a_field_a_covered_projection_drops
+      Backlog-ID: RM-10085
 - [ ] **`currentOp` lists no internal threads, a transaction's `snapshot` read timestamp, or a running `find`'s yields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
