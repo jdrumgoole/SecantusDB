@@ -4607,6 +4607,12 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
     // (operators, reads a column, the bare column's index, a float constant)
     type Operand = (u32, bool, Option<usize>, bool);
     fn operand(n: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Option<Operand> {
+        // An InitPlan's parameter (RP-2131) is a pseudo-constant: with no
+        // statistics `var_eq_non_const` and `scalarineqsel` give it the
+        // defaults a constant gets.
+        if init_plan_param(n).is_some() {
+            return Some((0, false, None, false));
+        }
         match n.node.as_ref()? {
             N::AConst(c) => Some((
                 0,
@@ -14383,7 +14389,9 @@ fn plan_explain_statement_options(
     if let Some(mut lifted) = analysed.clone() {
         let targets =
             initplan::target_init_plans(&mut lifted, lookup, params, explain_analyzes(e))?;
-        if !targets.is_empty() {
+        // Or a FROM-less WHERE folded to `false` with its sublinks
+        // (RP-2131).
+        if !targets.is_empty() || Some(&lifted) != analysed.as_ref() {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(lifted) }));
             let subplans = initplan::subplans(&targets);
@@ -38561,6 +38569,39 @@ fn values_as_subquery(s: &pg_query::protobuf::SelectStmt) -> pg_query::protobuf:
     }
 }
 
+/// A FROM-less WHERE that does not fold whole, its constant conjuncts
+/// folded first (`eval_const_expressions`): a true one goes, and a false
+/// or NULL one beside the rest makes the whole qual `false` -- `None`
+/// here. `select 1 where null::boolean and now() is not null` is
+/// `One-Time Filter: false` (found working RP-2131).
+fn gating_qual(w: &pg_query::protobuf::Node, params: &[Bson]) -> Option<pg_query::protobuf::Node> {
+    let mut args = Vec::new();
+    subquery_pullup::and_args(w.clone(), &mut args);
+    let mut kept = Vec::new();
+    for a in args {
+        if !initplan::reads_init_plan(&a) && folds_to_constant(&a) {
+            match constant_where(&a, params) {
+                Ok(true) => continue,
+                Ok(false) => return None,
+                Err(_) => {}
+            }
+        }
+        kept.push(a);
+    }
+    Some(match kept.len() {
+        0 => w.clone(),
+        1 => kept.pop().expect("one"),
+        _ => pg_query::protobuf::Node {
+            node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                xpr: None,
+                boolop: pg_query::protobuf::BoolExprType::AndExpr as i32,
+                args: kept,
+                location: -1,
+            }))),
+        },
+    })
+}
+
 fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> Result<Statement> {
     // A bare `VALUES (...), (...)` -- a multi-row literal source with no target
     // list at all. `SelectConstant` below is the single-row case; a multi-row
@@ -38587,7 +38628,7 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
         Some(w) => constant_where(w, params)?,
     };
     let (one_time_filter, one_time_cost) = match s.where_clause.as_deref() {
-        Some(w) if folds_to_constant(w) => (
+        Some(w) if folds_to_constant(w) && !initplan::reads_init_plan(w) => (
             match where_true {
                 true => None,
                 false => Some(match const_value(w, params)? {
@@ -38597,12 +38638,19 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
             },
             0.0,
         ),
-        // A WHERE that calls a stable function is not folded: PostgreSQL
-        // keeps it as the gating qual, deparsed, and charges its
-        // evaluation once (RP-342).
-        Some(w) => match (one_time_qual_cost(w), ruleutils::explain_one_time_qual(w)) {
-            (Some(cost), Some(text)) => (Some(text), cost),
-            _ => (None, 0.0),
+        // A WHERE that calls a stable function, or reads an InitPlan's
+        // parameter (RP-2131), is not folded: PostgreSQL keeps it as the
+        // gating qual, deparsed, and charges its evaluation once (RP-342).
+        Some(w) => match gating_qual(w, params) {
+            None => (Some("false".to_string()), 0.0),
+            Some(qual) => match (
+                one_time_qual_cost(&qual),
+                ruleutils::explain_one_time_qual(&qual),
+            ) {
+                (Some(cost), Some(text)) => (Some(text), cost),
+                (None, Some(text)) if initplan::reads_init_plan(&qual) => (Some(text), 0.0),
+                _ => (None, 0.0),
+            },
         },
         None => (None, 0.0),
     };

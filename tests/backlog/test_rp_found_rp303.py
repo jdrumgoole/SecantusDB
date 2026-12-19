@@ -79,7 +79,10 @@ def test_a_from_less_subquery_of_another_shape_is_pulled_up(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2131")
+_ANALYZE = "explain (costs off, analyze, timing off, summary off)"
+
+
+@pytest.mark.backlog_fixed("RP-2131")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -93,6 +96,74 @@ def test_a_from_less_subquery_of_another_shape_is_pulled_up(
             ],
         ),
         (
+            "explain select 1 where 1 = (select 1)",
+            [
+                "Result  (cost=0.01..0.02 rows=1 width=4)",
+                "  One-Time Filter: (1 = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain (costs off) select 1 where not exists (select 1)",
+            [
+                "Result",
+                "  One-Time Filter: (NOT $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+            ],
+        ),
+        (
+            "explain select 1 where (select 1) is null",
+            [
+                "Result  (cost=0.01..0.02 rows=1 width=4)",
+                "  One-Time Filter: ($0 IS NULL)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select (select 5) where 1 < (select 2)",
+            [
+                "Result  (cost=0.02..0.03 rows=1 width=4)",
+                "  One-Time Filter: (1 < $1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain verbose select 1 as x where (select 2) > 1",
+            [
+                "Result  (cost=0.01..0.02 rows=1 width=4)",
+                "  Output: 1",
+                "  One-Time Filter: ($0 > 1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "          Output: 2",
+            ],
+        ),
+        (
+            "explain (costs off) select 1 where 1 = (select 1) and 2 > 1 and (select 3) > 0",
+            [
+                "Result",
+                "  One-Time Filter: ((1 = $0) AND ($1 > 0))",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result",
+            ],
+        ),
+        (
+            "explain (costs off) select 1 where 1 = (select 1) and 1 = 2",
+            ["Result", "  One-Time Filter: false"],
+        ),
+        (
+            "explain (costs off) select 1 where 1 = (select 1) and null",
+            ["Result", "  One-Time Filter: false"],
+        ),
+        (
             "explain (costs off) select * from generate_series(1,3) g where g = (select 2)",
             [
                 "Function Scan on generate_series g",
@@ -101,13 +172,303 @@ def test_a_from_less_subquery_of_another_shape_is_pulled_up(
                 "    ->  Result",
             ],
         ),
+        (
+            "explain select * from generate_series(1,3) g where g = (select 2)",
+            [
+                "Function Scan on generate_series g  (cost=0.01..0.05 rows=1 width=4)",
+                "  Filter: (g = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select * from generate_series(1,3) g where g > (select 1) and g < 3",
+            [
+                "Function Scan on generate_series g  (cost=0.01..0.06 rows=1 width=4)",
+                "  Filter: ((g > $0) AND (g < 3))",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
     ],
 )
 def test_an_initplan_over_a_from_less_or_function_scan_is_drawn(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The first answers 0A000 `SubLink is not supported yet`; the second
-    prints `Filter: (g = ( SELECT 2))` with no InitPlan (RP-2131)."""
+    """A FROM-less WHERE's sublink answered 0A000 `SubLink is not supported
+    yet`, and a Function Scan printed `Filter: (g = ( SELECT 2))` with no
+    InitPlan (RP-2131). The WHERE's constant conjuncts fold first
+    (`eval_const_expressions`): a false or NULL one is the whole qual, its
+    sublinks never planned."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2131")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            f"{_ANALYZE} select 1 where 1 = (select 1)",
+            [
+                "Result (actual rows=1 loops=1)",
+                "  One-Time Filter: (1 = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            f"{_ANALYZE} select 1 where 1 = (select 2)",
+            [
+                "Result (actual rows=0 loops=1)",
+                "  One-Time Filter: (1 = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            f"{_ANALYZE} select (select 3) where 1 = (select 2)",
+            [
+                "Result (actual rows=0 loops=1)",
+                "  One-Time Filter: (1 = $1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (never executed)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            f"{_ANALYZE} select 1 where exists (select 1)",
+            [
+                "Result (actual rows=1 loops=1)",
+                "  One-Time Filter: $0",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            f"{_ANALYZE} select exists (select 1)",
+            [
+                "Result (actual rows=1 loops=1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+        (
+            f"{_ANALYZE} select exists (select 1 where false)",
+            [
+                "Result (actual rows=1 loops=1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=0 loops=1)",
+                "          One-Time Filter: false",
+            ],
+        ),
+    ],
+)
+def test_a_from_less_initplan_under_analyze(query: str, expected: list[str], rust_pg: Any) -> None:
+    """Each answered 0A000 `SubLink is not supported yet` (RP-2131). A
+    FROM-less WHERE's InitPlan runs once for its `One-Time Filter`, and a
+    select list's not at all where the filter removed the row."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2131")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select exists (select 1 group by 1)",
+            ["Result", "  InitPlan 1 (returns $0)", "    ->  Result"],
+        ),
+        (
+            "explain (costs off) select exists (select 1 limit all)",
+            ["Result", "  InitPlan 1 (returns $0)", "    ->  Result"],
+        ),
+        (
+            "explain (costs off) select exists (select 1 group by grouping sets ((1)))",
+            ["Result", "  InitPlan 1 (returns $0)", "    ->  Result"],
+        ),
+    ],
+)
+def test_an_exists_kept_whole_or_simplified_is_an_initplan(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """Each answered 0A000 `SubLink is not supported yet` (RP-2131):
+    `simplify_EXISTS_query` drops a plain GROUP BY and a NULL LIMIT, and a
+    query it keeps whole is planned as written."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2141")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain select 1 where null::boolean and now() is not null",
+            ["Result  (cost=0.00..0.01 rows=1 width=4)", "  One-Time Filter: false"],
+        ),
+        (
+            "explain select 1 where 1 = 2 and now() is not null",
+            ["Result  (cost=0.00..0.01 rows=1 width=4)", "  One-Time Filter: false"],
+        ),
+    ],
+)
+def test_a_false_conjunct_beside_a_stable_call_is_false(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The Result printed no `One-Time Filter` (RP-2141): the qual was
+    priced whole, and the stable call left it unpriced. Its constant
+    conjuncts fold first (`eval_const_expressions`), and a false or NULL
+    one beside the rest is the whole qual."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2131")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            f"{_ANALYZE} select * from generate_series(1,3) g where g = (select 2)",
+            [
+                "Function Scan on generate_series g (actual rows=1 loops=1)",
+                "  Filter: (g = $0)",
+                "  Rows Removed by Filter: 2",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result (actual rows=1 loops=1)",
+            ],
+        ),
+    ],
+)
+def test_a_function_scan_initplan_under_analyze(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """It answers 0A000 `SubLink is not supported yet` (RP-2131): when a
+    Function Scan's filter first runs its InitPlan is not modelled."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2137")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select * from unnest(array[1,2]) u where u = 2",
+            ["Function Scan on unnest u", "  Filter: (u = 2)"],
+        ),
+        (
+            "explain (costs off) select * from jsonb_array_elements('[1,2]') j where j::text = '1'",
+            [
+                "Function Scan on jsonb_array_elements j",
+                "  Filter: ((value)::text = '1'::text)",
+            ],
+        ),
+        (
+            "explain select * from unnest(array[1,2]) u",
+            ["Function Scan on unnest u  (cost=0.00..0.02 rows=2 width=4)"],
+        ),
+    ],
+)
+def test_a_function_answered_at_plan_time_draws_its_filter(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The scan prints no Filter and is priced at zeros (RP-2137)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2138")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select * from generate_series(1,3) g where now() is not null",
+            [
+                "Result",
+                "  One-Time Filter: (now() IS NOT NULL)",
+                "  ->  Function Scan on generate_series g",
+            ],
+        ),
+        (
+            "explain select * from generate_series(1,3) g where exists (select 1)",
+            [
+                "Result  (cost=0.01..0.04 rows=3 width=4)",
+                "  One-Time Filter: $0",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+                "  ->  Function Scan on generate_series g  (cost=0.01..0.04 rows=3 width=4)",
+            ],
+        ),
+        (
+            "explain select 1 where now() is not null",
+            [
+                "Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  One-Time Filter: (now() IS NOT NULL)",
+            ],
+        ),
+    ],
+)
+def test_a_qual_reading_no_column_gates_the_scan(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The qual is the scan's `Filter`, or with no FROM is dropped
+    (RP-2138); `create_gating_plan` puts a pseudo-constant qual in a
+    `Result` over the scan, or keeps it as the Result's."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2139")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select * from generate_series(1,3) g where g = 2 order by g desc",
+            ["Function Scan on generate_series g", "  Filter: (g = 2)"],
+        ),
+        (
+            "explain select * from generate_series(1,3) g where g = (select 2) order by g desc",
+            [
+                "Function Scan on generate_series g  (cost=0.01..0.05 rows=1 width=4)",
+                "  Filter: (g = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+    ],
+)
+def test_a_function_column_equated_with_a_constant_sorts_nothing(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """A `Sort` by `g` is drawn over the scan (RP-2139); the pathkey is
+    redundant (`pathkey_is_redundant`)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2140")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("explain (costs off) select count(*)", ["Aggregate", "  ->  Result"]),
+        (
+            "explain select count(*)",
+            [
+                "Aggregate  (cost=0.01..0.02 rows=1 width=8)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain (costs off) select exists (select count(*))",
+            [
+                "Result",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Aggregate",
+                "          ->  Result",
+            ],
+        ),
+    ],
+)
+def test_a_from_less_aggregate_reads_a_result(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The Aggregate reads a `Subquery Scan on *one*` over the Result,
+    priced at zeros (RP-2140)."""
     assert _plan(rust_pg, query) == expected
 
 

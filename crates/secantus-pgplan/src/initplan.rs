@@ -373,6 +373,9 @@ pub struct TargetInitPlan {
     /// `simplify_EXISTS_query` leaves, and it is charged for its first row
     /// alone (`cost_subplan`).
     pub exists: bool,
+    /// A FROM-less WHERE's (RP-2131): its `One-Time Filter` evaluates it
+    /// once, whether or not the row is returned.
+    pub in_where: bool,
 }
 
 impl TargetInitPlan {
@@ -441,16 +444,22 @@ fn scalar_sub(n: &pg_query::protobuf::Node) -> Option<&SubLink> {
 }
 
 /// The subquery of an EXISTS as `simplify_EXISTS_query` leaves it: no
-/// target list, ORDER BY, DISTINCT or constant positive LIMIT, none of
-/// which changes whether a row exists. `None` where it keeps the query
-/// whole (an aggregate, GROUP BY, HAVING, a set operation, a window, an
-/// OFFSET, a set-returning target, a locking clause, a LIMIT that is not
-/// a positive constant), which is not modelled.
+/// target list, GROUP BY, WINDOW clause, ORDER BY, DISTINCT or constant
+/// positive (or NULL) LIMIT, none of which changes whether a row exists.
+/// `None` where it keeps the query whole (an aggregate, grouping sets,
+/// HAVING, a set operation, an OFFSET, a window or set-returning target, a
+/// locking clause, a LIMIT that is not a positive constant); [`lifted`]
+/// then plans it as written.
 fn simplified_exists(s: &pg_query::protobuf::SelectStmt) -> Option<pg_query::protobuf::SelectStmt> {
+    // A plain GROUP BY, or a WINDOW clause no function uses, is dropped
+    // with the target list; grouping sets keep it whole.
+    let grouping_sets = s
+        .group_clause
+        .iter()
+        .any(|g| matches!(g.node, Some(N::GroupingSet(_))));
     if s.op != pg_query::protobuf::SetOperation::SetopNone as i32
-        || !s.group_clause.is_empty()
+        || grouping_sets
         || s.having_clause.is_some()
-        || !s.window_clause.is_empty()
         || s.limit_offset.is_some()
         || !s.locking_clause.is_empty()
         || s.with_clause.is_some()
@@ -476,8 +485,10 @@ fn simplified_exists(s: &pg_query::protobuf::SelectStmt) -> Option<pg_query::pro
     if computed {
         return None;
     }
+    // A constant LIMIT goes when it is positive or NULL (`LIMIT ALL`).
     if let Some(l) = s.limit_count.as_deref() {
         match l.node.as_ref() {
+            Some(N::AConst(c)) if c.isnull => {}
             Some(N::AConst(c)) => match &c.val {
                 Some(pg_query::protobuf::a_const::Val::Ival(i)) if i.ival > 0 => {}
                 _ => return None,
@@ -487,6 +498,8 @@ fn simplified_exists(s: &pg_query::protobuf::SelectStmt) -> Option<pg_query::pro
     }
     let mut out = s.clone();
     out.target_list.clear();
+    out.group_clause.clear();
+    out.window_clause.clear();
     out.sort_clause.clear();
     out.distinct_clause.clear();
     out.limit_count = None;
@@ -509,8 +522,12 @@ fn lifted(
         let Some(N::SelectStmt(s)) = sl.subselect.as_deref()?.node.as_ref() else {
             return None;
         };
+        // One `simplify_EXISTS_query` keeps whole (an aggregate, GROUP
+        // BY, LIMIT 0) is planned as written.
         simplified = Box::new(pg_query::protobuf::Node {
-            node: Some(N::SelectStmt(Box::new(simplified_exists(s)?))),
+            node: Some(N::SelectStmt(Box::new(
+                simplified_exists(s).unwrap_or_else(|| (**s).clone()),
+            ))),
         });
         Some(simplified)
     } else {
@@ -559,6 +576,7 @@ fn lifted(
         base,
         nested,
         exists,
+        in_where: false,
     };
     Some((plan, ty))
 }
@@ -604,42 +622,119 @@ fn lift_targets(
         // The column keeps the name the subquery gave it.
         let written = rt.name.is_empty().then(|| expression_column_name(v));
         let before = plans.len();
-        walk_expr(v, &mut |node| {
-            let Some(sl) = scalar_sub(node) else {
-                return Ok(());
-            };
-            let base = ruleutils::subplan_base() + subplans(plans);
-            let Some((plan, ty)) = lifted(sl, base, lookup, params) else {
-                return Ok(());
-            };
-            // Under ANALYZE an EXISTS's actual counts are not modelled.
-            if analyze && (plan.explain.is_some() || plan.exists) {
-                return Ok(());
-            }
-            let Ok(n) = i32::try_from(plan.id()) else {
-                return Ok(());
-            };
-            *node = pg_query::protobuf::Node {
-                node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
-                    arg: Some(Box::new(pg_query::protobuf::Node {
-                        node: Some(N::AConst(pg_query::protobuf::AConst {
-                            isnull: true,
-                            location: -1,
-                            val: None,
-                        })),
-                    })),
-                    type_name: Some(type_name_node(&ty)),
-                    location: PARAM_LOCATION - n,
-                }))),
-            };
-            plans.push(plan);
-            Ok(())
-        })?;
+        lift_sublinks(v, lookup, params, analyze, plans)?;
         if let (Some(name), true) = (written, plans.len() > before) {
             rt.name = name;
         }
     }
+    // A FROM-less statement's WHERE is its Result's gating qual, its
+    // sublinks InitPlans numbered after the select list's (RP-2131):
+    // `select 1 where 1 = (select 1)` is `One-Time Filter: (1 = $0)`. Over
+    // one function in FROM it is the Function Scan's `Filter: (g = $0)`.
+    // (A table's WHERE is RP-440's [`init_plans_of`].) Under ANALYZE a
+    // function's runs as written: when its InitPlan runs is not modelled.
+    let over_function = matches!(
+        s.from_clause.as_slice(),
+        [f] if matches!(f.node, Some(N::RangeFunction(_)))
+    );
+    if (s.from_clause.is_empty() || (over_function && !analyze))
+        && s.op == pg_query::protobuf::SetOperation::SetopNone as i32
+    {
+        // A WHERE with no sublink is `plan_select_constant`'s alone (a
+        // lone NULL prints as `NULL::boolean`, RP-341).
+        let has_sublink = s.where_clause.as_deref().is_some_and(|w| {
+            w.node.as_ref().is_some_and(|n| {
+                n.nodes()
+                    .iter()
+                    .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
+            })
+        });
+        if let Some(w) = s.where_clause.as_deref_mut().filter(|_| has_sublink) {
+            // `eval_const_expressions` runs first: a conjunct that folds to
+            // false or NULL beside it makes the qual `false`, and its
+            // sublinks go with it, never planned.
+            let mut args = Vec::new();
+            subquery_pullup::and_args(w.clone(), &mut args);
+            let gated_off = args.iter().any(|a| {
+                !reads_init_plan(a)
+                    && crate::folds_to_constant(a)
+                    && matches!(crate::constant_where(a, params), Ok(false))
+            });
+            if gated_off {
+                *w = pg_query::protobuf::Node {
+                    node: Some(N::AConst(pg_query::protobuf::AConst {
+                        isnull: false,
+                        location: -1,
+                        val: Some(pg_query::protobuf::a_const::Val::Boolval(
+                            pg_query::protobuf::Boolean { boolval: false },
+                        )),
+                    })),
+                };
+            } else {
+                let before = plans.len();
+                lift_sublinks(w, lookup, params, analyze, plans)?;
+                plans[before..].iter_mut().for_each(|p| p.in_where = true);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether `n` reads an InitPlan's output parameter anywhere: not a
+/// constant, however it folds (RP-2131).
+pub(crate) fn reads_init_plan(n: &pg_query::protobuf::Node) -> bool {
+    let mut n = n.clone();
+    let mut found = false;
+    let _ = walk_expr(&mut n, &mut |x| {
+        found |= init_plan_param(x).is_some();
+        Ok(())
+    });
+    found
+}
+
+/// Replace each uncorrelated scalar or EXISTS sublink in `v` that plans on
+/// its own with a NULL of its type marked as its InitPlan's parameter
+/// ([`init_plan_param`]), pushing the InitPlan to `plans`.
+fn lift_sublinks(
+    v: &mut pg_query::protobuf::Node,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+    analyze: bool,
+    plans: &mut Vec<TargetInitPlan>,
+) -> Result<()> {
+    walk_expr(v, &mut |node| {
+        let Some(sl) = scalar_sub(node) else {
+            return Ok(());
+        };
+        let base = ruleutils::subplan_base() + subplans(plans);
+        let Some((plan, ty)) = lifted(sl, base, lookup, params) else {
+            return Ok(());
+        };
+        // Under ANALYZE only a constant's actual counts are modelled: its
+        // Result returns its row, or none (RP-1742), which an EXISTS reads
+        // too.
+        if analyze && plan.explain.is_some() {
+            return Ok(());
+        }
+        let Ok(n) = i32::try_from(plan.id()) else {
+            return Ok(());
+        };
+        *node = pg_query::protobuf::Node {
+            node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                arg: Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(N::AConst(pg_query::protobuf::AConst {
+                        isnull: true,
+                        location: -1,
+                        val: None,
+                    })),
+                })),
+                type_name: Some(type_name_node(&ty)),
+                location: PARAM_LOCATION - n,
+            }))),
+        };
+        plans.push(plan);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

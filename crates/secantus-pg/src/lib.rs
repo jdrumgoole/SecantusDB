@@ -56078,9 +56078,10 @@ impl PgHandler {
                             let i = t.id() + ctes;
                             n.subplan_name = Some(format!("InitPlan {} (returns ${i})", i + 1));
                             // Under ANALYZE, run once where the select list
-                            // was computed, never where no row was (RP-1742).
+                            // was computed, never where no row was (RP-1742);
+                            // a FROM-less WHERE's once (RP-2131).
                             if let Some(rows) = actual {
-                                let ran = explain::select_list_computed(&tree, rows);
+                                let ran = t.in_where || explain::select_list_computed(&tree, rows);
                                 n.actual_loops = Some(usize::from(ran));
                                 n.actual_rows = Some(match &t.plan {
                                     Statement::SelectConstant(sc) => usize::from(sc.where_true),

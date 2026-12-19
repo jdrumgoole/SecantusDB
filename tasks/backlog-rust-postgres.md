@@ -3454,24 +3454,72 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_quals_initplan
       Backlog-ID: RP-2059
 
-- [ ] **EXPLAIN draws no InitPlan for a FROM-less statement's WHERE
-      subquery or a function scan's qual.** `explain (costs off) select 1
-      where 1 = (select 1)` answers 0A000 `SubLink is not supported yet`,
-      and `explain (costs off) select * from generate_series(1,3) g where g
-      = (select 2)` prints `Filter: (g = ( SELECT 2))` with no InitPlan.
-      PostgreSQL 15.20 draws `Result` with `One-Time Filter: (1 = $0)`, and
-      `Filter: (g = $0)` on the Function Scan, each over `InitPlan 1
-      (returns $0)` and its `Result`; `select 1 where exists (select 1 from
-      n where a = 3)` is `One-Time Filter: $0` over the InitPlan's `Seq
-      Scan`. RP-440's `init_plans_of` lifts a WHERE's sublinks over one
-      plain table only. A select list's EXISTS is an InitPlan since this
-      item's first part (`initplan::lift_targets`); one whose subquery
-      `simplify_EXISTS_query` keeps whole (an aggregate, GROUP BY, a LIMIT
-      0) still answers 0A000, as does any EXISTS under ANALYZE. The
-      statements themselves return PostgreSQL's rows; only their EXPLAIN
-      differs. Found while working RP-303.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_an_initplan_over_a_from_less_or_function_scan_is_drawn
+- [ ] **EXPLAIN ANALYZE of a function scan whose WHERE reads a subquery
+      answers 0A000.** `explain (costs off, analyze, timing off, summary
+      off) select * from generate_series(1,3) g where g = (select 2)`
+      answers `SubLink is not supported yet`; PostgreSQL 15.20 draws the
+      `Function Scan` with `Filter: (g = $0)`, `Rows Removed by Filter: 2`
+      and `InitPlan 1 (returns $0)` over a `Result (actual rows=1
+      loops=1)`. Without ANALYZE it is drawn (`initplan::lift_targets`);
+      under ANALYZE when the InitPlan first runs -- at the scan's first
+      row, never for an empty one -- is not modelled, so the lift is
+      declined there. Found while working RP-303.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_scan_initplan_under_analyze
       Backlog-ID: RP-2131
+
+- [ ] **EXPLAIN of a FROM function answered at plan time prints no
+      Filter, priced at zeros.** `explain (costs off) select * from
+      unnest(array[1,2]) u where u = 2` prints `Function Scan on unnest u`
+      alone, and `jsonb_array_elements('[1,2]') j where j::text = '1'`
+      likewise; PostgreSQL 15.20 prints `Filter: (u = 2)` and `Filter:
+      ((value)::text = '1'::text)`. Even with no WHERE, `explain select *
+      from unnest(array[1,2]) u` is `(cost=0.00..0.00 rows=0 width=0)`
+      where PostgreSQL prints `(cost=0.00..0.02 rows=2 width=4)`: the
+      function's rows are a VALUES list under a Subquery Scan renamed to
+      the Function Scan (RP-475, `explain::attach_function_scan`), whose
+      filter and estimate are not carried over. Found while working
+      RP-2131.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_answered_at_plan_time_draws_its_filter
+      Backlog-ID: RP-2137
+
+- [ ] **EXPLAIN puts a WHERE that reads no column in the scan's Filter,
+      not a gating Result.** `explain (costs off) select * from
+      generate_series(1,3) g where now() is not null` prints `Filter:
+      (now() IS NOT NULL)` on the Function Scan, and `where exists (select
+      1)` `Filter: $0`; PostgreSQL 15.20 draws a `Result` with `One-Time
+      Filter:` over the scan (`create_gating_plan` for a pseudo-constant
+      qual), the InitPlan under the Result. The same holds over a table:
+      `select * from n where now() is not null` is `Result` over `Seq Scan
+      on n` there. With no FROM, `explain select 1 where now() is not null`
+      prints the `Result` with no `One-Time Filter` at all, where
+      PostgreSQL prints `One-Time Filter: (now() IS NOT NULL)`:
+      `one_time_qual_cost` has no price for it, and an unpriced qual is
+      dropped. Found while working RP-2131.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_qual_reading_no_column_gates_the_scan
+      Backlog-ID: RP-2138
+
+- [ ] **EXPLAIN sorts a function scan by a column its WHERE equates with a
+      constant.** `explain (costs off) select * from generate_series(1,3) g
+      where g = 2 order by g desc` prints a `Sort` over the scan, as does
+      `g = (select 2)`; PostgreSQL 15.20 prints the scan alone: the
+      constant (or the InitPlan's Param) is in `g`'s equivalence class, so
+      the pathkey is redundant (`pathkey_is_redundant`). RP-1747 made a
+      table's constant key redundant, and RP-2094 is a table's InitPlan.
+      Found while working RP-2131.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_column_equated_with_a_constant_sorts_nothing
+      Backlog-ID: RP-2139
+
+- [ ] **EXPLAIN of a FROM-less aggregate reads a `Subquery Scan on
+      *one*`, priced at zeros.** `explain (costs off) select count(*)`
+      prints `Aggregate` over `Subquery Scan on *one*` over `Result`, and
+      `explain select count(*)` every node `(cost=0.00..0.00 rows=0
+      width=0)`; PostgreSQL 15.20 prints `Aggregate (cost=0.01..0.02 rows=1
+      width=8)` over `Result (cost=0.00..0.01 rows=1 width=0)`. The
+      planner reads a FROM-less aggregate from a one-row derived table
+      (`over_one_row`), which EXPLAIN draws as written. An EXISTS or
+      scalar subquery of one shows it too. Found while working RP-2131.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_from_less_aggregate_reads_a_result
+      Backlog-ID: RP-2140
 
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs

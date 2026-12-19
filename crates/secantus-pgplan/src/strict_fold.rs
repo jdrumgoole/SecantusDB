@@ -23,7 +23,12 @@ const COMPARISON: &[&str] = &["=", "<>", "!=", "<", "<=", ">", ">="];
 pub(crate) fn is_null_constant(n: &pg_query::protobuf::Node) -> bool {
     match n.node.as_ref() {
         Some(N::AConst(c)) => c.isnull,
-        Some(N::TypeCast(tc)) => tc.arg.as_deref().is_some_and(is_null_constant),
+        // An InitPlan's output parameter is not a constant
+        // (`eval_const_expressions` leaves a Param), though it stands as a
+        // typed NULL (RP-2131).
+        Some(N::TypeCast(tc)) => {
+            crate::init_plan_param(n).is_none() && tc.arg.as_deref().is_some_and(is_null_constant)
+        }
         _ => false,
     }
 }
