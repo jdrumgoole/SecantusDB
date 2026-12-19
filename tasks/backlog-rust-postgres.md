@@ -1705,17 +1705,22 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **A join on an expression over two relations is a nested loop's
-      Join Filter, where PostgreSQL hashes on it.** `select count(*) from e
-      join g2 on e.b = g2.b join zs on zs.a = (e.a + g2.a) % 1000`, with
-      2,000 rows in `e` and `g2` and 10 in `zs`: PostgreSQL 15.20 joins `e`
-      and `g2`, then hashes `zs` on `(((e.a + g2.a) % 1000) = zs.a)`
-      (`hash_inner_and_outer` takes any clause whose sides reference
-      disjoint relation sets). This server keeps the clause as a Nested
-      Loop's Join Filter over the 400,000 rows of the lower join and every
-      row of `zs`: 212 s in a debug build. `zs.b = g2.b || 'x'` is the same
-      (206 s). Found 2026-12-18 while measuring RP-1227.
-      Verify: tests/backlog/test_rp_expression_join_keys.py::test_an_expression_over_two_relations_is_a_hash_clause
+- [ ] **A three-table join with a clause on an expression keeps its
+      written order, unpriced.** With 2,000 rows in `e` and `g2` and 10 in
+      `zs`, `select count(*) from e join g2 on e.b = g2.b join zs on zs.b =
+      g2.b || 'x'` is in PostgreSQL 15.20 a Hash Join of `zs` and `g2` on
+      `(zs.b = (g2.b || 'x'::text))` first (100 rows estimated), hashed
+      under the join to `e`: the join search weighs the clause, which
+      reads `g2` alone. This server keeps the written order, joining `e`
+      and `g2` (400,000 rows) first: 9.3 s in a debug build. And `... join
+      zs on zs.a = (e.a + g2.a) % 1000`, a Hash Join on the expression
+      over the lower join as PostgreSQL draws it and this server runs it
+      (14.9 s in a debug build for the lower join's 400,000 rows), prints
+      every cost as zero where PostgreSQL prints `Aggregate
+      (cost=7339.23..7339.24 rows=1 width=8)`. `three_table_plan` declines
+      a chain with an expression clause. Found 2026-12-18 while measuring
+      RP-1227.
+      Verify: tests/backlog/test_rp_expression_join_keys.py::test_a_clause_on_an_expression_of_one_relation_reorders_the_chain, tests/backlog/test_rp_expression_join_keys.py::test_a_hash_join_on_an_expression_over_a_join_is_priced
       Backlog-ID: RP-2129
 - [ ] **A sort past `work_mem` with a computed select-list column leaves
       tied rows where one in-memory quicksort puts them, not where
