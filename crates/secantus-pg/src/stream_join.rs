@@ -1020,6 +1020,9 @@ impl PgHandler {
         };
         if !matches!(join.tree, secantus_pgplan::joins::JoinNode::Join { .. })
             || !self.join_may_stream()
+            // An inner join hashing its left side swaps them, read whole
+            // (RP-2027).
+            || crate::general_join_hashed().is_some_and(|h| h.left)
         {
             return Ok(None);
         }
@@ -1105,13 +1108,16 @@ impl PgHandler {
         let table_or_sub = |sub: &Option<Box<Statement>>, table: &str| {
             sub.is_some() || self.stream_table(table).is_some()
         };
+        use secantus_pgplan::joincost::JoinMethod;
+        let method = self.narrow_join_method(join, None).map(|(m, _, _, _)| m);
+        // A hash join hashing the right side, as written, holds it newest
+        // first, the order its bucket returns a key's rows in (RP-2027).
+        let newest_first = method == Some(JoinMethod::HashOuterA);
         if join.order.is_some()
             || !self.join_may_stream()
             // A join whose plan reorders its sides is read whole (RP-028),
             // a merge right join's too (RP-1617).
-            || self
-                .narrow_join_method(join, None)
-                .is_some_and(|(m, _, _, _)| m != secantus_pgplan::joincost::JoinMethod::Other)
+            || method.is_some_and(|m| m != JoinMethod::Other && m != JoinMethod::HashOuterA)
             || !table_or_sub(&join.left_sub, &join.left.0)
             || !table_or_sub(&join.right_sub, &join.right.0)
         {
@@ -1119,7 +1125,10 @@ impl PgHandler {
         }
         let mut budget = join_inner_bytes();
         if let Some(stmt) = join.right_sub.as_ref() {
-            let rows = self.sub_plan_rows(stmt)?;
+            let mut rows = self.sub_plan_rows(stmt)?;
+            if newest_first {
+                rows.reverse();
+            }
             let bytes: usize = rows.iter().map(doc_bytes).sum();
             return Ok((bytes <= budget).then_some(NarrowRight::Held(rows)));
         }
@@ -1144,6 +1153,9 @@ impl PgHandler {
             Ok(true)
         })?;
         if !over {
+            if newest_first {
+                held.reverse();
+            }
             return Ok(Some(NarrowRight::Held(held)));
         }
         let Some(right_key) = right_key else {
