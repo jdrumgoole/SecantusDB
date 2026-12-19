@@ -13010,6 +13010,52 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "v10:v40",
         ],
     ),
+    # Measured as above (RP-2027): the same plan over the two columns
+    # themselves, a narrow join, came out as written too (`v1` first) until
+    # its join method took the pick of EXPLAIN's estimator over an analysed
+    # table; and so did the inputs of an aggregate over it, a filtered one
+    # and one beside a further ON clause, planned as joined rows.
+    "rows of an analysed narrow inner hash join follow its plan": (
+        "RP-2027:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "select n.b, n2.b from n join n n2 on n.a = n2.a where n.a < 2",
+        ["v31", "v21", "v11", "v1", "v40", "v30", "v20", "v10"] * 4,
+    ),
+    "an aggregate over an analysed hash join hashing its left side reads its plan's rows": (
+        "RP-2027:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "select string_agg(n.b || ':' || n2.b, ',') from n join n n2 on n.a = n2.a where n.a < 2",
+        [
+            "v31:v1,v21:v1,v11:v1,v1:v1,v40:v10,v30:v10,v20:v10,v10:v10,"
+            "v31:v11,v21:v11,v11:v11,v1:v11,v40:v20,v30:v20,v20:v20,v10:v20,"
+            "v31:v21,v21:v21,v11:v21,v1:v21,v40:v30,v30:v30,v20:v30,v10:v30,"
+            "v31:v31,v21:v31,v11:v31,v1:v31,v40:v40,v30:v40,v20:v40,v10:v40"
+        ],
+    ),
+    "an aggregate over an analysed hash join with a join filter reads its plan's rows": (
+        "RP-2027:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "select array_agg(n2.b) from n join n n2 on n.a = n2.a and n.b < n2.b where n.a < 3",
+        [
+            "['v2', 'v11', 'v20', 'v21', 'v21', 'v22', 'v22', 'v30', 'v30', 'v31', 'v31',"
+            " 'v31', 'v32', 'v32', 'v32', 'v40', 'v40', 'v40']"
+        ],
+    ),
     # Measured as above (RP-2028, found while working RP-1598): the three
     # preserved rows hashed, `m2` probing them; here the preserved side
     # outer, `{v973:v983,v973:v993,v983:v993,v993:-}`.

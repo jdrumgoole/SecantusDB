@@ -2927,26 +2927,22 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a nested pair's column equality carries its on's constant], tests/backlog/test_rp_explain_costs.py::test_plan[a nested pair contradicted through its column equality is dummy]
       Backlog-ID: RP-2024
 
-- [ ] **A join of one column equality and nothing else in its ON, over an
-      analysed table, returns its rows as written, not in its plan's
-      order.** With `n` analysed (40 rows, `g % 10` keys), `select n2.b
-      from n join n n2 on n.a = n2.a where n.a < 2` is a `Hash Join` with
-      `n2` outer and `n` hashed on a private PostgreSQL 15.20 cluster, so
-      each `n2` row comes with its matches newest first (`v1`, then `v1`,
-      `v1`, `v1` for `v31`, `v21`, `v11`, `v1`); here the rows of `n` lead,
-      as written. RP-1598 put a join planned as joined rows (any further
-      ON clause or join filter, and every aggregate over a join) in the
-      order of the Hash Join EXPLAIN's estimator picks, through
-      `hashed_inner_of`; a join of one equality alone is a narrow join
-      (`JoinSelect`), executed by `join_docs_with` and streamed by
-      `prepared_narrow`, which consult only `narrow_join_method`, and that
-      declines over an analysed table (`join_side`). EXPLAIN prices the
-      same join through `join_select_hash_estimate`; since RP-1617
-      `narrow_analysed_right_join` asks it for a LEFT join's Hash or Merge
-      Right Join, but an inner join's picks, and a LEFT join's hash join
-      hashing the nullable side, are not applied: neither the hashed
-      side's order, nor a hash join with the right side hashed (the swap,
-      `HashOuterB`), nor a merge join's sort. Found while working RP-1598.
+- [ ] **A join under a computed select list, over an analysed table,
+      returns its rows as written, not in its plan's order, and EXPLAIN
+      leaves it unpriced.** With `n` analysed (40 rows, `g % 10` keys),
+      `select n.b || ':' || n2.b from n join n n2 on n.a = n2.a where n.a <
+      2` is a `Hash Join` with `n2` outer and `n` hashed on a private
+      PostgreSQL 15.20 cluster (`cost=1.60..3.78 rows=32 width=32`), so
+      each `n2` row comes with its matches newest first (`v31:v1`, `v21:v1`,
+      `v11:v1`, `v1:v1`, ...); here the rows of `n` lead, as written
+      (`v1:v1`, `v1:v11`, ...), and EXPLAIN draws the hash join the other
+      way round with every cost zero. Such a select is planned as joined
+      rows, and `hash_join_estimate` declines a computed select-list
+      entry, so `hashed_inner_of` has no pick to apply. Over the two
+      columns themselves (a narrow join, through `narrow_analysed_join`),
+      and for an aggregate over the join (through `hashed_inner_of`, the
+      left side hashed too), the rows follow the plan. Found while working
+      RP-1598.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[rows of an analysed narrow hash join follow its plan]
       Backlog-ID: RP-2027
 

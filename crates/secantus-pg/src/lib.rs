@@ -627,15 +627,18 @@ thread_local! {
 }
 
 /// The hashed (inner) side of a join EXPLAIN's estimator plans as a hash
-/// join with the left side outer (RP-1598): its estimated rows and width,
-/// which size the hash table (`ExecChooseHashTableSize`), and the constant
-/// the WHERE fixes the outer key to, if it does, so that its scan keeps
-/// only the rows equal to it (`reconsider_outer_join_clauses`).
+/// join (RP-1598): its estimated rows and width, which size the hash table
+/// (`ExecChooseHashTableSize`), and the constant the WHERE fixes the outer
+/// key to, if it does, so that its scan keeps only the rows equal to it
+/// (`reconsider_outer_join_clauses`). The right side, the left one outer;
+/// or, for an inner join, the left side (`left`), the right one outer
+/// (RP-2027).
 #[derive(Debug, Clone)]
 pub(crate) struct HashedInner {
     rows: f64,
     width: i64,
     constant: Option<Bson>,
+    pub(crate) left: bool,
 }
 
 /// Set [`GENERAL_JOIN_HASHED`] to `hashed` while `f` runs.
@@ -13882,7 +13885,13 @@ impl PgHandler {
             if joincost_outer_is_b(method) {
                 return GeneralOrder::Swap;
             }
-        } else if let (Some(hashed), false, [(_, rk)]) = (hashed, expr, column_equi) {
+        } else if let (Some(hashed), false, [(lk, rk)]) = (hashed, expr, column_equi) {
+            // An inner join hashing its left side: those rows in the hash
+            // table's order, probed by the right side's (RP-2027).
+            if hashed.left {
+                order_hashed_inner(&hashed, lk, lrows, self.hash_mem_bytes());
+                return GeneralOrder::Swap;
+            }
             order_hashed_inner(&hashed, rk, rrows, self.hash_mem_bytes());
         }
         GeneralOrder::Keep
@@ -14265,9 +14274,9 @@ impl PgHandler {
             self.join_side(&join.left.0, JoinKey::Column(&lc), &lfilter, 0),
             self.join_side(&join.right.0, JoinKey::Column(&rc), &rfilter, 0),
         ) else {
-            // Over an analysed table: the right join EXPLAIN's estimator
-            // picks, if it does (RP-1617).
-            let (method, a_rows) = self.narrow_analysed_right_join(written, limit)?;
+            // Over an analysed table: the join EXPLAIN's estimator picks
+            // (RP-1617, RP-2027).
+            let (method, a_rows) = self.narrow_analysed_join(written, limit)?;
             return Some((method, lf, rf, a_rows));
         };
         let limit = limit.map(|n| n as f64);
@@ -14281,25 +14290,26 @@ impl PgHandler {
         Some((method, lf, rf, a.rows))
     }
 
-    /// The right join EXPLAIN's estimator picks for the narrow LEFT join
-    /// `join` over an analysed table, which [`PgHandler::join_side`] does
-    /// not price (RP-1617): its Hash Right Join, hashing the preserved side,
-    /// or its Merge Right Join, reading that side as the merge's inner; and
-    /// the preserved side's estimated rows, which size the hash table. The
-    /// estimate is the one `EXPLAIN` draws for the same join
+    /// The join EXPLAIN's estimator picks for the narrow join `join` over an
+    /// analysed table, which [`PgHandler::join_side`] does not price: a hash
+    /// join, hashing either side of an inner join (RP-2027) and either side
+    /// of a LEFT join -- the nullable one, or the preserved one as its Hash
+    /// Right Join (RP-1617) -- or a merge join with either side outer, a
+    /// LEFT join's preserved side as a Merge Right Join's inner; and the
+    /// preserved side's estimated rows, which size a Hash Right Join's
+    /// table. The estimate is the one `EXPLAIN` draws for the same join
     /// ([`PgHandler::join_select_hash_estimate`]), over a select of the join
     /// alone. `None` under a LIMIT, where no table is analysed, for a join
-    /// PostgreSQL removes, and for any other pick: a hash join hashing the
-    /// nullable side or a nested loop keeps the preserved side outer, and
-    /// its rows come as RP-2027 says.
-    fn narrow_analysed_right_join(
+    /// PostgreSQL removes, and for a nested loop, whose rows come in both
+    /// scans' order as written.
+    fn narrow_analysed_join(
         &self,
         join: &secantus_pgplan::JoinSelect,
         limit: Option<usize>,
     ) -> Option<(secantus_pgplan::joincost::JoinMethod, f64)> {
         use crate::scan_estimate::JoinPick;
         use secantus_pgplan::joincost::JoinMethod;
-        if limit.is_some() || !join.left_join {
+        if limit.is_some() {
             return None;
         }
         let analysed = |table: &str| {
@@ -14322,7 +14332,8 @@ impl PgHandler {
                 .order
                 .as_ref()
                 .is_some_and(|(alias, _, _)| alias == nullable);
-        if !reads_nullable
+        if join.left_join
+            && !reads_nullable
             && nullable_key.is_some_and(|(alias, col)| {
                 alias == nullable
                     && self.unique_index_fixed(&join.right.0, std::slice::from_ref(col))
@@ -14352,21 +14363,48 @@ impl PgHandler {
         // The outer side's estimate first, then the inner's: under a right
         // join the inner is the preserved side.
         let (_, inner, _, pick, _) = self.join_select_hash_estimate(&sel)?;
-        match pick {
-            JoinPick::Hash { swap: true } => Some((JoinMethod::HashRightB, inner.2)),
-            JoinPick::Merge {
-                b_outer: true,
-                plan,
-                ..
-            } => Some((
-                JoinMethod::MergeRightB {
-                    a_by_index: plan.presorted.1,
-                    b_by_index: plan.presorted.0,
+        let method = match (join.left_join, pick) {
+            (true, JoinPick::Hash { swap: true }) => JoinMethod::HashRightB,
+            (
+                true,
+                JoinPick::Merge {
+                    b_outer: true,
+                    plan,
+                    ..
                 },
-                inner.2,
-            )),
-            _ => None,
-        }
+            ) => JoinMethod::MergeRightB {
+                a_by_index: plan.presorted.1,
+                b_by_index: plan.presorted.0,
+            },
+            // The left side outer, the right one hashed: each left row's
+            // matches newest first, from its hash bucket.
+            (_, JoinPick::Hash { swap: false }) => JoinMethod::HashOuterA,
+            (false, JoinPick::Hash { swap: true }) => JoinMethod::HashOuterB,
+            (
+                _,
+                JoinPick::Merge {
+                    b_outer: false,
+                    plan,
+                    ..
+                },
+            ) => JoinMethod::MergeOuterA {
+                a_by_index: plan.presorted.0,
+                b_by_index: plan.presorted.1,
+            },
+            (
+                false,
+                JoinPick::Merge {
+                    b_outer: true,
+                    plan,
+                    ..
+                },
+            ) => JoinMethod::MergeOuterB {
+                a_by_index: plan.presorted.1,
+                b_by_index: plan.presorted.0,
+            },
+            _ => return None,
+        };
+        Some((method, inner.2))
     }
 
     /// A narrow join with the equalities its WHERE implies through the ON

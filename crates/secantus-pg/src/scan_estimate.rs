@@ -3197,9 +3197,26 @@ impl PgHandler {
             return None;
         }
         let (_, inner, _, pick, _) = self.hash_join_estimate(sel)?;
-        if !matches!(pick, JoinPick::Hash { swap: false }) {
-            return None;
-        }
+        // An inner join hashing its left side runs with the sides swapped,
+        // each held whole (RP-2027), as a narrow join whose plan reorders
+        // its sides is (RP-028).
+        let left = match pick {
+            JoinPick::Hash { swap: false } => false,
+            JoinPick::Hash { swap: true }
+                if matches!(
+                    j.tree,
+                    JoinNode::Join {
+                        kind: JoinKind::Inner,
+                        ..
+                    }
+                ) && [left, right].iter().all(|n| {
+                    plain_leaf_table(n).is_some_and(|(t, _)| self.join_small_enough(&t))
+                }) =>
+            {
+                true
+            }
+            _ => return None,
+        };
         // Under a fixed outer key, the constant its one clause is fixed to.
         let constant = if self.joined_left_implied(sel).is_empty() {
             None
@@ -3211,6 +3228,7 @@ impl PgHandler {
             rows: inner.2,
             width: inner.3,
             constant,
+            left,
         })
     }
 
