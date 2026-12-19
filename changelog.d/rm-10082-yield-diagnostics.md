@@ -10,3 +10,11 @@ reader. The test's expectations are unchanged.
 #### Changed
 
 - `tests/mongod_live/test_yield_iterations.py`: diagnostics only (RM-10082).
+
+#### Fixed
+
+- `tests/backlog/test_rm_040_split.py::test_top_lists_the_other_startup_namespaces` (RM-1082)
+  asserted mongod's `top` before its query-analysis sampler had listed
+  `config.sampledQueriesDiff` (about 0.1 s after the set has a primary), so run
+  alone it failed 5 times in 6. It now waits for mongod's own listing, then
+  compares exactly.
