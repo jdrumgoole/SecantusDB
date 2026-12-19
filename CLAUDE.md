@@ -92,8 +92,6 @@ something `pip install` provides: the in-process `MongoServer` is exactly
 that. `RustServer` itself, and `PgServer`, are still documented only for
 source builds.
 
-Internal references to `fongo` or `fongodb` (earlier names, dropped to avoid brand clashes) are stale -- flag and rename to `secantus` (or `SecantusDB` for the brand form).
-
 **In scope:** the subset of the MongoDB wire protocol that `pymongo` actually emits — connection handshake, CRUD, cursors, aggregation, findAndModify, and **change streams** (single-node, oplog-backed; collection / db / cluster scope; resume tokens; `fullDocument: "updateLookup"`; `fullDocumentBeforeChange` pre-images; `awaitData` blocking; `$changeStreamSplitLargeEvent` — an event over the BSON limit is split into fragments; on the Rust server a smaller one carries no `splitEvent`, as on `mongod` 8.2.11, while the Python server stamps `{fragment: 1, of: 1}` on every event).
 
 **In scope on the SQL side:** the subset of the PostgreSQL wire protocol real
@@ -120,9 +118,8 @@ throughput / concurrency work to `crates/`.
 ## Design constraints
 
 - **mongod 8.x is the only version we target.** Not just the error surface —
-  every behaviour. 6.0 was the reference until 2026-08-29 and is now history:
-  when 8.x and 6.0 disagree, **8.x is right by definition** and matching 6.0 is
-  a bug, however long-standing. Probed against 8.2.1 and 8.2.11. Do not add
+  every behaviour. When 8.x and 6.0 disagree, **8.x is right by definition**
+  and matching 6.0 is a bug. Probed against 8.2.1 and 8.2.11. Do not add
   6.0-compatibility branches, and do not "fix" a difference that only appears
   on 6.0.
 
