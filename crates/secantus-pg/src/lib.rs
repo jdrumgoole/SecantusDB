@@ -14359,6 +14359,7 @@ impl PgHandler {
             lock: None,
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
+            order_targets: Vec::new(),
         };
         // The outer side's estimate first, then the inner's: under a right
         // join the inner is the preserved side.
@@ -46827,12 +46828,11 @@ impl PgHandler {
             && sel.windows.is_empty()
             && sel.lock.is_none()
             && sel.lock_clauses.is_empty()
-            && sel.distinct == secantus_pgplan::Distinct::None
-            && sel.casts.iter().all(Option::is_none);
+            && sel.distinct == secantus_pgplan::Distinct::None;
         if !plain {
             return None;
         }
-        let tuple = join_analyze::SortTuple::of(sel, def, join);
+        let tuple = join_analyze::SortTuple::of(sel, def, join)?;
         let spaces: Vec<usize> = docs.iter().map(|d| tuple.space(d)).collect::<Option<_>>()?;
         let work_mem = self.kb_setting("work_mem", 4096);
         join_analyze::tuplesort_spills(&spaces, work_mem).then_some((work_mem, tuple))
@@ -48458,7 +48458,7 @@ impl PgHandler {
         };
         let computed: Vec<String> = (0..fields.len()).map(sort_input_key).collect();
         let rows = source.map(move |d| {
-            let d = d?;
+            let mut d = d?;
             if let Some(ids) = &ids {
                 if let Some(buf) = ids.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     buf.push(row_id(&d));
@@ -48500,8 +48500,17 @@ impl PgHandler {
                     let v = secantus_pgplan::cancel::with_cancel_hook(&stop, || {
                         if matches!(expr, secantus_pgplan::ColumnExpr::Row { .. }) {
                             // An expression over the row sees every
-                            // column, not just the one it is filed under.
-                            secantus_pgplan::apply_row_expr(expr, &d)
+                            // column, not just the one it is filed under,
+                            // reading each where it lies: a subquery's
+                            // `array_agg` is held once however many
+                            // columns read it, as a Var reads its slot
+                            // (RP-1227).
+                            secantus_pgplan::apply_row_expr_in_place(expr, &mut d)
+                        } else if let Some(out) = d
+                            .get(f)
+                            .and_then(|v| secantus_pgplan::apply_column_expr_borrowed(expr, v))
+                        {
+                            out
                         } else {
                             let v = secantus_pgplan::field_value(&d, f);
                             secantus_pgplan::apply_column_expr(expr, v, &tz)

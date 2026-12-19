@@ -1864,6 +1864,12 @@ pub struct Select {
     /// there is no ORDER BY, which leaves every computed column to the
     /// projection as the rows are sent.
     pub sort_input: Vec<bool>,
+    /// Per ORDER BY key, parallel to `order`: the output column a computed
+    /// key is written exactly as, which PostgreSQL's parser makes that
+    /// target-list entry (`findTargetlistEntrySQL99` matches by `equal()`)
+    /// rather than a resjunk one of its own -- so the Sort's tuple carries
+    /// no second copy of it. Empty, or `None`, for every other key.
+    pub order_targets: Vec<Option<usize>>,
 }
 
 /// How a `SELECT ... FOR UPDATE` treats a row another transaction holds.
@@ -21693,6 +21699,7 @@ fn plan_series_select(
         lock: None,
         lock_clauses: Vec::new(),
         sort_input,
+        order_targets: Vec::new(),
     }))
 }
 
@@ -23342,12 +23349,19 @@ pub fn apply_row_expr_in_place(expr: &ColumnExpr, row: &mut Document) -> Result<
     let ColumnExpr::Row { fields, widths, .. } = expr else {
         return Err(Error::Unsupported("not a row expression".into()));
     };
+    // A field two slots read is lent to neither: each copies it, where a
+    // second would read the NULL lending leaves in the row.
+    let lendable: Vec<bool> = fields
+        .iter()
+        .map(|(_, f, _)| fields.iter().filter(|(_, g, _)| g == f).count() == 1)
+        .collect();
     let mut lent: Vec<Option<Bson>> = fields
         .iter()
         .enumerate()
         .map(|(i, (_, f, _))| match row.get_mut(f) {
             Some(v)
-                if widths.get(i).copied().flatten().is_none()
+                if lendable[i]
+                    && widths.get(i).copied().flatten().is_none()
                     && !matches!(v, Bson::DateTime(_)) =>
             {
                 Some(std::mem::replace(v, Bson::Null))
@@ -33747,6 +33761,9 @@ fn plan_select_rest(
     // Row expressions behind any computed sort keys, indexed by the
     // `__orderN` synthetic field names that reference them.
     let mut order_exprs: Vec<ColumnExpr> = Vec::new();
+    // Each computed key's field and the output column it is written as
+    // (`Select::order_targets`).
+    let mut key_targets: Vec<(String, usize)> = Vec::new();
     // A key that IS a constant of the select list (`select 1 as x ... order
     // by x`, `order by 2` over `select a, 1`) is a pseudoconstant pathkey,
     // which `make_pathkeys_for_sortclauses` drops (`pathkey_is_redundant`,
@@ -33878,7 +33895,21 @@ fn plan_select_rest(
                 // Named by POSITION so two expression keys in one ORDER BY
                 // cannot collide, and prefixed so no real column can.
                 order_exprs.push(expr);
-                format!("__order{}", order_exprs.len() - 1)
+                let field = format!("__order{}", order_exprs.len() - 1);
+                let targets: Vec<&pg_query::protobuf::Node> = s
+                    .target_list
+                    .iter()
+                    .filter_map(|t| match t.node.as_ref() {
+                        Some(N::ResTarget(rt)) => rt.val.as_deref(),
+                        _ => None,
+                    })
+                    .collect();
+                if targets.len() == columns.len() {
+                    if let Some(i) = targets.iter().position(|v| same_expression(v, node)) {
+                        key_targets.push((field.clone(), i));
+                    }
+                }
+                field
             }
             None => return Err(Error::Unsupported("an empty ORDER BY key".into())),
         };
@@ -33929,6 +33960,15 @@ fn plan_select_rest(
         Vec::new()
     };
     let sort_input = sort_input::sort_input_columns(s, &columns);
+    let order_targets = order
+        .iter()
+        .map(|k| {
+            key_targets
+                .iter()
+                .find(|(f, _)| *f == k.field)
+                .map(|(_, i)| *i)
+        })
+        .collect();
 
     Ok(Statement::Select(Select {
         series: None,
@@ -33948,6 +33988,7 @@ fn plan_select_rest(
         lock,
         lock_clauses,
         sort_input,
+        order_targets,
     }))
 }
 
@@ -34501,6 +34542,7 @@ fn plan_join_plain_select(
         lock: None,
         lock_clauses: Vec::new(),
         sort_input: Vec::new(),
+        order_targets: Vec::new(),
     }))
 }
 
@@ -38234,6 +38276,7 @@ fn plan_select_srf(
         lock: None,
         lock_clauses: Vec::new(),
         sort_input: Vec::new(),
+        order_targets: Vec::new(),
     })))
 }
 
@@ -43438,6 +43481,24 @@ fn regexp_replace(args: &[Bson]) -> Result<Bson> {
         replacement.as_str(),
         flags.contains('g'),
     )?))
+}
+
+/// [`apply_column_expr`] over a value it reads where it lies: a function
+/// that only reads its array's shape (`cardinality(x)`), called on a plain
+/// array, which can be an `array_agg` of every input row (RP-2133). `None`
+/// for any other expression, which owns its value.
+pub fn apply_column_expr_borrowed(expr: &ColumnExpr, value: &Bson) -> Option<Result<Bson>> {
+    let ColumnExpr::Call { name, args, .. } = expr else {
+        return None;
+    };
+    if !arrays::is_shape_reader(name) || !matches!(value, Bson::Array(_)) {
+        return None;
+    }
+    let (None, rest) = args.split_first()? else {
+        return None;
+    };
+    let rest = rest.iter().cloned().collect::<Option<Vec<Bson>>>()?;
+    Some(arrays::shape_call(name, value, &rest))
 }
 
 /// Apply one computed-column expression to a row's stored value. The wire

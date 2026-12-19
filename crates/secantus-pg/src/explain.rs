@@ -1409,6 +1409,7 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
             merged,
             expr_keys,
             on,
+            on_other,
             ..
         } => {
             let side = match kind {
@@ -1417,7 +1418,22 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
                 JoinKind::Right => " Right",
                 JoinKind::Full => " Full",
             };
-            let name = if equi.is_empty() {
+            // A join whose ON is one equality of expressions over its two
+            // sides is hashed on it (`hash_inner_and_outer` takes any
+            // clause whose sides read disjoint relations), each row's
+            // value computed once, as the server runs it (RP-2130): drawn
+            // so where a side is itself a join, which the two-table
+            // pricing does not redraw (RP-2129).
+            let expr_hashed = equi.is_empty()
+                && merged.is_empty()
+                && expr_keys.len() == 1
+                && !*on_other
+                && matches!(kind, JoinKind::Inner | JoinKind::Left)
+                && [left, right]
+                    .iter()
+                    .any(|s| matches!(s.as_ref(), JoinNode::Join { .. }));
+            let equi_or_expr = !equi.is_empty() || expr_hashed;
+            let name = if !equi_or_expr {
                 format!("Nested Loop{side} Join").replace("Nested Loop Join", "Nested Loop")
             } else {
                 format!("Hash{side} Join")
@@ -1447,7 +1463,7 @@ fn join_tree(node: &JoinNode, scan: &ScanChooser<'_>) -> PlanNode {
                 side_uniqueness(left, &left_keys, on.is_some());
             n.children.push(join_tree(left, scan));
             let right = join_tree(right, scan);
-            n.children.push(if equi.is_empty() {
+            n.children.push(if !equi_or_expr {
                 right
             } else {
                 PlanNode::over("Hash", right)
