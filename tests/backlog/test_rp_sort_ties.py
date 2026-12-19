@@ -92,29 +92,76 @@ def test_a_spilled_join_sort_leaves_ties_where_postgres_does(
     assert _digest(tables, work_mem, sql) == (count, digest)
 
 
-@pytest.mark.backlog("RP-2127")
-@pytest.mark.parametrize(
-    ("setup", "sql", "count", "digest"),
-    [
-        # `external merge  Disk: 3536kB`; begins (0, 54684), (0, 24962).
-        (W_SETUP, "select a, b from w order by a", 200000, "64e6b3c539359ae9"),
-        # An expression key: `external merge  Disk: 17408kB`.
-        (
-            [],
-            "select e.b, e.t from e join f on e.a > f.a order by e.a + 0",
-            146799,
-            "6ea648c31ccd07f7",
-        ),
-    ],
-)
-def test_a_spilled_sort_leaves_ties_where_postgres_does(
-    tables: Any, setup: list[str], sql: str, count: int, digest: str
-) -> None:
+@pytest.fixture(scope="module")
+def w_table(tables: Any) -> Any:
     with tables.connect() as conn:
         conn.autocommit = True
-        for s in setup:
-            conn.execute(s)
-    assert _digest(tables, "4MB", sql) == (count, digest)
+        for sql in W_SETUP:
+            conn.execute(sql)
+    return tables
+
+
+@pytest.mark.backlog_fixed("RP-2127")
+@pytest.mark.parametrize(
+    ("sql", "count", "digest"),
+    [
+        # Streamed: `external merge  Disk: 3536kB`; begins (0, 54684),
+        # (0, 24962), (0, 16646).
+        ("select a, b from w order by a", 200000, "64e6b3c539359ae9"),
+        # A filter the scan computes keeps the rows materialised:
+        # `external merge  Disk: 2360kB`; begins (0, 45773), (0, 74900).
+        ("select a, b from w where b % 3 <> 0 order by a", 133334, "d1aaa998a7cada03"),
+    ],
+)
+def test_a_spilled_table_sort_leaves_ties_where_postgres_does(
+    w_table: Any, sql: str, count: int, digest: str
+) -> None:
+    """A single table's unbounded ORDER BY is tuplesort's external sort
+    over the Sort's own tuple (the select list and the keys it does not
+    name), fed in heap order."""
+    assert _digest(w_table, "4MB", sql) == (count, digest)
+
+
+@pytest.mark.backlog_fixed("RP-2127")
+def test_a_spilled_expression_sort_leaves_ties_where_postgres_does(tables: Any) -> None:
+    """A join's sort on an expression, computed per joined row under the
+    Sort: `external merge  Disk: 17408kB`."""
+    sql = "select e.b, e.t from e join f on e.a > f.a order by e.a + 0"
+    assert _digest(tables, "4MB", sql) == (146799, "6ea648c31ccd07f7")
+
+
+@pytest.mark.backlog_fixed("RP-2127")
+@pytest.mark.parametrize(
+    ("sql", "digest"),
+    [
+        ("select e.b, e.t from e join f on e.a > f.a order by e.a", "6ea648c31ccd07f7"),
+        ("select e.b from e join f on e.a > f.a order by e.a % 5, f.c", "39857da12c1455e4"),
+    ],
+)
+def test_a_cursor_over_a_spilled_join_sort_leaves_ties_where_postgres_does(
+    tables: Any, sql: str, digest: str
+) -> None:
+    """A cursor reads a join's sorted rows materialised; PostgreSQL 15.20's
+    cursor plan is the same Sort over a Nested Loop, an external merge."""
+    with tables.connect() as conn:
+        conn.execute("set work_mem = '4MB'")
+        with conn.transaction(), conn.cursor(name="c") as cur:
+            cur.itersize = 5000
+            cur.execute(sql)
+            rows = cur.fetchall()
+    got = hashlib.sha256("|".join(map(repr, rows)).encode()).hexdigest()[:16]
+    assert (len(rows), got) == (146799, digest)
+
+
+@pytest.mark.backlog("RP-2127")
+def test_a_spilled_sort_of_a_computed_column_leaves_ties_where_postgres_does(
+    tables: Any,
+) -> None:
+    """A computed select-list column is computed under the Sort
+    (`make_sort_input_target`), into its tuple, and the key that names it
+    reuses it: `external merge` at 4MB."""
+    sql = "select e.a + 0, e.b from e join f on e.a > f.a order by e.a + 0"
+    assert _digest(tables, "4MB", sql) == (146799, "dbeb8ef262b769c1")
 
 
 @pytest.mark.backlog("RP-2128")

@@ -414,19 +414,29 @@ pub(crate) fn minimal_tuple_len(
 
 /// [`minimal_tuple_len`] of a row no table stored as one -- a join's,
 /// projected -- so with no check of whether a table would toast it: each
-/// datum is laid out whole. `None` for a field `def` does not have.
+/// datum is laid out whole. `fields` are followed by computed columns,
+/// each a column of its own type read from the row by its field: a
+/// join's Sort tuple, whose expression key the join's projection computes
+/// after the columns it names (`prepare_sort_from_pathkeys`). `None` for
+/// a field `def` does not have.
 pub(crate) fn minimal_tuple_len_projected(
     def: &TableDef,
     doc: &Document,
     fields: &[String],
+    computed: &[(secantus_pgcatalog::Column, String)],
 ) -> Option<usize> {
-    let values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
+    let mut values: Vec<(&secantus_pgcatalog::Column, Option<&Bson>)> = fields
         .iter()
         .map(|f| {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
             Some((c, doc.get(f).filter(|v| !matches!(v, Bson::Null))))
         })
         .collect::<Option<_>>()?;
+    values.extend(
+        computed
+            .iter()
+            .map(|(c, f)| (c, doc.get(f.as_str()).filter(|v| !matches!(v, Bson::Null)))),
+    );
     let bitmap = if values.iter().any(|(_, v)| v.is_none()) {
         values.len().div_ceil(8)
     } else {
