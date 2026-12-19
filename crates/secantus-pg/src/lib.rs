@@ -52409,6 +52409,33 @@ impl PgHandler {
                 "a join or CTE source reached execution on its own".into(),
             ))),
             Statement::Explain { inner, options } => {
+                let limit_over = explain::take_limit_over();
+                // A plain aggregate returns one row: under a LIMIT or an
+                // OFFSET it is drawn and priced as without them, under a
+                // `Limit` (RP-2142).
+                if let Statement::Aggregate(agg) = inner.as_ref() {
+                    if !options.analyze
+                        && (agg.limit.is_some_and(|n| n >= 0) || agg.offset > 0)
+                        && agg.offset >= 0
+                        && !agg.with_ties
+                        && agg.order.is_empty()
+                        && agg.group_by.is_empty()
+                        && agg.grouping_sets.is_none()
+                        && agg.groupings.is_empty()
+                    {
+                        let mut unlimited = agg.clone();
+                        unlimited.limit = None;
+                        unlimited.offset = 0;
+                        explain::set_limit_over(agg.offset, agg.limit);
+                        return self.execute_statement(
+                            Statement::Explain {
+                                inner: Box::new(Statement::Aggregate(unlimited)),
+                                options,
+                            },
+                            max_rows,
+                        );
+                    }
+                }
                 // `ExplainQuery` parse-analyses the query before planning
                 // it: a set operation's sides that do not match are refused
                 // with or without ANALYZE (RP-1089).
@@ -56164,6 +56191,9 @@ impl PgHandler {
                 // (RP-1744).
                 if options.verbose {
                     explain::result_output(&mut tree, &inner);
+                }
+                if let Some((offset, count)) = limit_over {
+                    tree = explain::limit_over(tree, offset, count);
                 }
                 // Another EXPLAIN asked for this plan (RP-1330).
                 if explain::capture_tree(&tree) {
