@@ -1705,26 +1705,20 @@ PostgreSQL 15.20 cluster, each table `(a int, b text)` filled from
 `generate_series` and analysed; RSS sampled with `ps` on a fresh server
 per query.
 
-- [ ] **A sort over a join, and an aggregate's collected values, still hold
-      far more memory than PostgreSQL does.** No aggregate holds an input
-      row: each has a transition state (`agg_state.rs`; `sum(money)`'s, its
-      cents, since 2026-12-18), one
-      with DISTINCT or an ORDER BY sorts its arguments alone, on disk past
-      32 MB, and a join of three to eight tables whose order is searched
-      streams its last join to a select with no LIMIT or ORDER BY and to an
-      aggregate. Still held, each measured on a fresh debug server
+- [ ] **An aggregate's collected values, and a searched join's inputs,
+      still hold far more memory than PostgreSQL does.** No aggregate holds
+      an input row: each has a transition state (`agg_state.rs`;
+      `sum(money)`'s, its cents, since 2026-12-18), one with DISTINCT or an
+      ORDER BY sorts its arguments alone, on disk past 32 MB, and a join of
+      three to eight tables whose order is searched streams its last join to
+      a select with no LIMIT or ORDER BY and to an aggregate. A select's
+      ORDER BY over a join with no LIMIT is tuplesort's external sort
+      (2026-12-18, `RunBuilder::with_tuplesort`): each run holds the Sort's
+      tuple alone, as many as `work_mem` holds, and the merge leaves tied
+      rows where PostgreSQL's does (194,950 rows of `e.a > f.a`, +224 MB
+      to under 64; a searched three-table chain under `ORDER BY e.a`, 246
+      MB to 38). Still held, each measured on a fresh debug server
       (2026-11-30):
-      - A select's ORDER BY over a join. A run is 16 MB of rows counted
-        ENCODED (`RunBuilder`, `try_stream_join_select`), about fifteen
-        times that decoded: the 194,950 rows of `e.a > f.a` (2,000 x 100)
-        sorted in memory rose 224 MB. PostgreSQL sorts them on disk
-        (`external merge`, 3,448 kB). A run counted decoded must still hold
-        as many rows as PostgreSQL's `work_mem` does (about 47,000 narrow
-        ones), or ties it leaves where its quicksort does would move.
-      - A select over a searched join with an ORDER BY or a LIMIT, read
-        whole: the chain `e join e e3 on e.a < e3.a join zs on e3.a > zs.a`
-        over 200 and 10 rows rose 236 MB under `ORDER BY e.a`. Its LIMIT is
-        planned apart (`GENERAL_JOIN_LIMIT`).
       - The values `array_agg`, `string_agg`, `json_agg` and the other
         aggregates of `TransState::Values` collect, decoded, and copied by
         the function over them (`array_length(array_agg(e.a), 1)` +110 MB,
@@ -1744,8 +1738,38 @@ per query.
       inner side, collecting every joined row before handing any on;
       PR #3494 hands them on as the loop makes them, and five runs on CI's
       runner then rose 31 to 32 MB.
-      Verify: tests/backlog/test_rp_join_memory.py::test_a_sorted_select_over_a_join_does_not_hold_its_rows, tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values
+      Verify: tests/backlog/test_rp_join_memory.py::test_array_agg_over_a_join_holds_only_its_values
       Backlog-ID: RP-1227
+- [ ] **A sort past `work_mem`, other than an unbounded ORDER BY over a
+      streamed join, leaves tied rows where one in-memory quicksort puts
+      them, not where PostgreSQL's external merge does.** PostgreSQL 15.20
+      (a private cluster, `work_mem` 4MB): `select a, b from w order by a`
+      over 200,000 rows of `(g % 7, g)` is `external merge  Disk: 3536kB`
+      and begins `(0, 54684), (0, 24962), (0, 16646)`; this server begins
+      `(0, 104209), (0, 10423), (0, 104202)`. A join's sort on an
+      expression (`order by e.a + 0`), which the materialised path sorts
+      in memory, differs the same way. Since 2026-12-18 the streamed join
+      select's unbounded ORDER BY is tuplesort's external sort
+      (`external_sort::RunBuilder::with_tuplesort`: runs where
+      `TupleSortMem` ends them, tapes round robin, the balanced merge and
+      its heap) and matches row for row; the single-table streamed sort
+      (16 MB runs counted encoded, ties to the earlier run) and the
+      materialised sorts (one `sort_rows`) need the same, each with its
+      Sort's tuple sized (`heap::minimal_tuple_len_with`). Found while
+      working RP-1227.
+      Verify: tests/backlog/test_rp_sort_ties.py::test_a_spilled_sort_leaves_ties_where_postgres_does
+      Backlog-ID: RP-2127
+- [ ] **A Nested Loop whose inner table an ON-clause restriction filters
+      keeps the unfiltered table outer, where PostgreSQL puts the filtered
+      one there.** `select f.c, e.t from e join f on e.a > f.a and f.c % 2
+      = 0 order by f.a desc` (3,000 and 60 rows, analysed) is in
+      PostgreSQL 15.20 a Nested Loop over `Seq Scan on f` (its Filter)
+      outer and `Seq Scan on e` inner, with no Materialize; this server
+      draws `e` outer and the filtered `f` inner, and its rows reach the
+      Sort in that other order, so its tied rows differ too. Found while
+      working RP-1227.
+      Verify: tests/backlog/test_rp_sort_ties.py::test_a_filtered_side_is_the_nested_loops_outer
+      Backlog-ID: RP-2128
 
 - [ ] **A user aggregate has no schema.** `create aggregate s.agg(int)
       (sfunc = int4pl, stype = int, initcond = '0')` stores the aggregate
