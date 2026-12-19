@@ -13062,6 +13062,42 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "          Filter: (a = 3)",
         ],
     ),
+    # A FROM-less WHERE's EXISTS gates the Result, its InitPlan charged
+    # for one row as the select list's is (RP-2131); it answered 0A000.
+    "a from-less where's exists is a one-time filter": (
+        "RP-2131:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select 1 where exists (select b from n where a = 3)",
+        [
+            "Result  (cost=0.38..0.39 rows=1 width=4)",
+            "  One-Time Filter: $0",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Seq Scan on n  (cost=0.00..1.50 rows=4 width=0)",
+            "          Filter: (a = 3)",
+        ],
+    ),
+    # `simplify_EXISTS_query` drops a plain GROUP BY with the target list
+    # (RP-2131): the InitPlan is the bare scan, charged for one row.
+    "an exists drops its group by": (
+        "RP-2131:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select exists (select b from n group by b)",
+        [
+            "Result  (cost=0.03..0.04 rows=1 width=1)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=0)",
+        ],
+    ),
     "an aggregate over an analysed hash join with a join filter reads its plan's rows": (
         "RP-2027:fixed",
         _ANALYSED
