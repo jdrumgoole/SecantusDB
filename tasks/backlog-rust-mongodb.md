@@ -3712,8 +3712,8 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       order of the dropped groups) says what the exemplar's answers are.
       Backlog-ID: RM-10035
 
-- [ ] **A `$lookup` ping-count comparison failed once on Linux CI: mongod
-      logged one yield more than this server.** `test_yield_iterations.py::
+- [ ] **A ping-count comparison failed twice on Linux CI: mongod logged
+      one yield more than this server.** `test_yield_iterations.py::
       test_a_lookup_mongod_runs_in_the_classic_engine_pings_for_each_sub_pipeline_executor
       [lookup_unwind_match-1]` (landed in #3819, 2026-12-18) compared, over 4
       local rows and 6 foreign, the line `("command", numYields,
@@ -3732,7 +3732,33 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       a trial, `MultiPlanStage` / `CachedPlanStage`), or
       `MultiPlanStage::rateLimit` yielding to wait for a multi-planning
       ticket (r8.2.11); which of them gave mongod its extra yield is not
-      shown. Next: a CI run that logs `numYields` for both servers over
+      shown.
+
+      Second sighting (main's run 50377506495, job 155420372092, commit
+      5d5ca31f4, 2026-12-18): `test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings[unwind-7-3]`
+      (`[{$group: {_id: '$x', a: {$push: '$y'}}}, {$unwind: '$a'}]` over 100
+      documents, `internalQueryExecYieldIterations` 3, `batchSize` 7): the
+      `command` line gave `44, 94, 7` on this server and `45, 94, 7` on
+      mongod 8.2.11; every `getMore` line (0, 3 / 21, 47) was equal. Both
+      sightings are the first line of the operation, mongod one yield above
+      this server, and the interrupt checks equal (83 and 94). Read from
+      r8.2.11: a yield is counted by `YieldPolicyCallbacksImpl::duringYield`
+      (every pass of `PlanYieldPolicy::yieldOrInterrupt`'s retry loop, so a
+      `StorageUnavailableException` thrown while restoring after a yield,
+      which `logAndRecordWriteConflictAndBackoff`s and retries, counts the
+      yield again) and by `~SnapshotAttempt` (a lock-free reader whose
+      `CollectionCatalog` changed between its two reads, retried: counted as
+      a yield with no lock released). The yield-period route is closed
+      (`ElapsedTracker::intervalHasElapsed` against 86400000 ms, and a
+      fast-clock gate that is `-1` while an iteration count is set), so
+      the iteration count is deterministic: the extra yield comes from one
+      of those two. A hammer of create/drop DDL on another database (150
+      draws, macOS arm64, mongod 8.2.11) did not move the count (44 every
+      time, 94 checks), so a catalog change under the reader is not
+      reproduced either. The test now prints, for a failure, each line's
+      `locks` (a yield that released the global lock is one more `r`),
+      `writeConflicts`, `queues.execution.admissions` and every other line
+      mongod logged in the window. Next: a CI run that logs `numYields` for both servers over
       several draws of this shape, then say whether ours may differ or the
       test needs a comparison that holds for every count mongod gives
       (RM-10035 is the same kind of item).

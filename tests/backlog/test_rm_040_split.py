@@ -439,6 +439,15 @@ def test_top_lists_the_other_startup_namespaces(rust_mongo: Any, mongod_rs: Any)
         totals = client.admin.command("top")["totals"]
         return [ns for ns in names if ns in totals]
 
+    # mongod lists `config.sampledQueriesDiff` (and the rest) when its
+    # query-analysis sampler comes up with the set's primary, about 0.1 s
+    # after the set reports a primary (measured 8.2.11, 2026-12-19: the
+    # first `top` of a set just initiated lacks it, the next, 0.1 s on,
+    # lists all six; run alone this test failed 5 times in 6). The state
+    # mongod defines is its own listing, so wait for that and compare it.
+    deadline = time.monotonic() + 30
+    while run(mongod_rs) != list(names) and time.monotonic() < deadline:
+        time.sleep(0.1)
     assert run(mongod_rs) == list(names)
     assert run(rust_mongo) == list(names)
 
