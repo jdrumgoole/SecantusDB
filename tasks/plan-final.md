@@ -1,0 +1,431 @@
+# Plan: close out everything that is open
+
+Written 2026-12-19 at `8e91ed162`, from the two Rust backlogs, the platform
+plans (`plan-windows-mdb.md`, `plan-linux-postgres.md`, `plan-cloud-lanes.md`)
+and the last four days of CI. **Status: proposed. Nothing here has been
+started.** Section 7 lists what Joe has to decide before it can be.
+
+This plan replaces "work the backlog one item at a time" with a fixed
+sequence that ends. Its one rule change is Joe's (2026-12-19): **an issue
+found while executing this plan is resolved where it is found. No new backlog
+items are filed.**
+
+## 1. Where things stand (measured 2026-12-19)
+
+### The backlogs
+
+| | open | with a failing gap test | no gap test |
+| --- | --- | --- | --- |
+| Rust MongoDB (`RM-`) | 57 | 6 | 51 |
+| Rust PostgreSQL (`RP-`) | 384 | 350 | 34 |
+
+Open items by date (`Backlog-ID:` lines on `main`):
+
+| date | RM | RP |
+| --- | --- | --- |
+| 2026-11-27 | 115 | 71 |
+| 2026-12-01 | 150 | 306 |
+| 2026-12-07 | 73 | 378 |
+| 2026-12-13 | 59 | 379 |
+| 2026-12-19 | 58 | 385 |
+
+- **Working the PostgreSQL backlog made it longer.** From 2026-11-25 to
+  12-06 the lanes closed 318 items and filed 623 (day-end snapshots of
+  `main`, so an item filed and closed the same day is in neither count):
+  about 29 closed and 57 filed per working day, and the open count went from
+  76 to 377. The lanes then stopped (12 commits named an `RP-` item between
+  12-07 and 12-18, while the work was MongoDB and Windows) and resumed on
+  12-19. Of the 366 items open on 12-05, **353 are still open**.
+- **The MongoDB backlog has converged onto what a gap test cannot show.**
+  110 open on 12-05, 57 now; 65 closed, 12 filed. Of the 57, 51 have
+  `Verify: none`: run-to-run variance, measurements, things that need an
+  outside binary, and four structural projects.
+- **About 60% of the PostgreSQL items are planner shapes**: a join EXPLAIN
+  leaves unpriced, a plan drawn another way, a missing InitPlan, a missing
+  `Output` list. 132 headlines match on planner keywords alone, and a read
+  of the first 190 puts the share higher. Each fix of one shape files the
+  neighbouring shapes, which is where two filed for each one closed comes
+  from: the sections are titled "Found while working RP-nnnn".
+
+### CI
+
+- **`main` is red about one run in five.** `Tests` on push to `main`: 11
+  failures in the last 60 runs (2026-12-16 to 12-19).
+
+  | failures | job | test | error |
+  | --- | --- | --- | --- |
+  | 4 | `pg-oracle (backlog)` | `test_rp_named_parse_cancel.py::test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014` | cancel honoured 0.51 to 0.61 s after it was sent; bound 0.5 |
+  | 2 | `pg-oracle (backlog)` | `test_rp_join_memory.py::test_a_subscript_of_array_agg_over_a_join_holds_only_its_values` | RSS rose 72 and 74 MB; bound 64 |
+  | 1 | `pg-oracle (backlog)` | `test_rp_windows_build.py::test_a_finished_session_leaves_no_memory_behind` | grew 30,156 KB over 1,500 sessions; bound 10,240 |
+  | 2 | `mdb-binary (live)` | `mongod_live/test_yield_iterations.py`, two parametrisations | one yield fewer than mongod (8 against 9; 325 against 326): RM-10081, RM-10082 |
+  | 1 | `mdb-binary (backlog)` | `test_rm_305_initiate_lines`, `test_rm_found_2026_10_16` (query-stats metrics), `test_rm_690_unix_socket` | three tests in one run, not seen again |
+  | 1 | nine jobs | none ran | `github.com:443` unreachable at checkout |
+  | 1 | four `pg-oracle` jobs | none ran | Docker Hub refused the `postgres:14.13` pull ("authentication required") |
+
+  No `WT_PANIC`, `Bad address` or panic in any of those logs.
+- **The weekly driver validation has been red three weeks running**
+  (2026-11-30, 12-07, 12-14), the same way each time: `c-rust-server` and
+  `cxx-rust-server` fail to configure, before any test runs. `CMake Error:
+  The warning category "error -DCMAKE_CXX_LINK_EXECUTABLE=..." is not known`,
+  at mongo-c-driver's `src/libmongoc/CMakeLists.txt:453` (`TRY_COMPILE`).
+  Read from the log, not reproduced: the runner's CMake no longer accepts
+  what the driver's build passes. So the C and C++ gauges have reported
+  nothing for three weeks.
+- **The weekly three-platform run is green** (49227818105, 2026-12-14):
+  `storage-engine` on `ubuntu-latest`, `macos-15` and `windows-latest`, and
+  `store-portability` on all three. The Windows compile gate and the Windows
+  psycopg gauge are green as of 2026-12-18/19.
+- **Windows and macOS are checked weekly, Linux on every push.** The only
+  Windows job on a PR is `cargo check`. No lane runs a crate's own tests on
+  Windows (RM-10041) or on macOS.
+
+### Releases
+
+- **Nothing has been released since 2026-11-20** (`secantusdb-v0.5.3-beta.199`,
+  `secantusd-pg-v0.1.0-beta.21`). `main` is 2,281 commits ahead: the store
+  format went from 10 to 15, WiredTiger from 11.2 to 12.0, and the whole
+  Windows port landed.
+- **The Windows release has never been built by Actions.** The PGO Windows
+  binary and the `win_amd64` wheels were built and smoked by hand on the
+  Windows machine. `secantusd-pg` has no Windows release target at all
+  (`release-pg-binaries.yml` lists it as a follow-on), which is why the PG
+  half of the weekly Windows lane skips.
+
+### Leftovers
+
+- Nine `Refresh validation reports` PRs are open, the oldest from
+  2026-10-19, and a dependabot Actions bump from 2026-11-23.
+- 18 one-off workflows are registered that `main` does not have
+  (`rp1100-diag`, `rp1765-prof`, `rp-conflict-diag`, ...), and ten
+  `rp-*-diag*` branches are on the remote.
+- The main checkout on the 12-core Mac is detached at `20ab47c18`
+  (2026-12-10), 160 merges behind, with a moved `vendor/wiredtiger`
+  pointer and two untracked logs from 2026-11-27.
+
+## 2. The rules of this plan
+
+1. **No new backlog items.** What you find while working is fixed in the
+   branch that found it, before that branch lands. An item is not done while
+   something it uncovered is open.
+2. **The id ranges are frozen at RM-10085 and RP-2136**, and a test enforces
+   it: `tests/test_backlog_markers.py` fails on a higher id, and on an open
+   count above the last recorded one. The `backlog` and `fix-one` skills and
+   the `fix_many.sh` prompt change to say so. Without the test the rule is a
+   wish; with it, a PR that files an item is red.
+3. **The only place a finding may be written down instead of fixed is a
+   hand-off line in section 6**, and only when the fix has to happen on
+   another platform or on the other server (one server a session still
+   holds). A hand-off names the platform, the reproduction and the session
+   that found it. It is worked next on that platform, ahead of that
+   platform's own queue. The hand-off list is expected to be empty at the
+   end of every phase.
+4. **Work by mechanism, not by shape.** A batch is one function or file of
+   the real product, ported whole (section 5), and it closes every item that
+   function decides. This is what makes rule 1 affordable: the neighbouring
+   shapes are fixed by construction, not found one PR later.
+5. **Correctness and durability go first, on every platform.** A wrong
+   answer, a lost write, a WiredTiger panic or a privilege hole is worked
+   before any plan-shape or timing item.
+6. Everything in CLAUDE.md still holds: the real product is the exemplar,
+   the most faithful implementation, no skipped or hidden failure, one
+   server a session, branch and PR, the machine budgets.
+
+## 3. What "done" means
+
+- Both backlog files hold only `Scope decision` lines: no `Backlog-ID:`.
+- `Tests` on `main` green for 50 consecutive pushes, with no test left out
+  to get there.
+- The weekly runs green on all three platforms for two consecutive weeks,
+  with every started test accounted for, and every gauge reporting a number.
+- A release of both servers, built by Actions, installed and smoked on
+  Linux x86_64, macOS arm64 and Windows x86_64 from the published artifacts.
+- No open PR older than a week, no diagnostic workflow or branch left.
+
+## 4. Phases
+
+Each phase runs on all platforms at once; section 6 says what each platform
+does in it. A phase ends on its exit line, not on a date.
+
+### Phase 0 -- stop the growth, make `main` trustworthy
+
+1. Land rule 2's test and the skill and script changes. One PR.
+2. **Fix the five recurring CI failures** (table above). Each is treated as
+   a bug until measured otherwise:
+   - the named-parse cancel: time the cancel's path on `ubuntu-latest` by a
+     dispatch with `SECANTUS_PG_CANCEL_TRACE`. PostgreSQL honours a cancel
+     at its next `CHECK_FOR_INTERRUPTS`; if this server is holding CPU in an
+     abandoned parse thread (RP-571's lead), that is the fix. The bound moves
+     only if the trace shows the server answered on time;
+   - the two memory tests: measure RSS growth per round on Linux at 1x, 4x
+     and 16x the rounds. Growth that scales is a leak and is fixed; growth
+     that does not is allocator retention, and the test is rewritten to
+     measure the slope;
+   - the yield counts (RM-10081, RM-10082): section 6, Linux L2;
+   - the Docker Hub pull: authenticate it, or mirror `postgres:14.13` and
+     `15.x` to `ghcr.io`, so four jobs do not depend on an anonymous pull;
+   - the C and C++ gauges: pin the CMake the gauge runs, or pass the driver's
+     build what the new CMake needs. The submodule stays unmodified.
+3. Clear the leftovers: close the nine validation-report PRs (the reports
+   are regenerated at release), settle the dependabot bump, delete the
+   diagnostic workflows and branches whose items are closed, and move the
+   Mac's main checkout to `origin/main`.
+4. Record the baseline: `python tools/backlog.py verify` on each platform
+   that can run it, so a later "it passes on macOS, fails on Linux" is
+   visible from the start.
+
+Exit: rule 2 enforced; 20 consecutive green `Tests` runs on `main`; the
+weekly validation green on a dispatch.
+
+### Phase 1 -- correctness, durability, security
+
+The items where data or access may be wrong. Platform in brackets.
+
+| item | what | approach |
+| --- | --- | --- |
+| RP-1655 | any role may drop or alter a table it does not own | port the ownership checks of `aclchk.c` / `tablecmds.c` (`ATSimplePermissions`, `RangeVarCallbackOwnsRelation`) for every statement kind at once [macOS] |
+| RP-1729 | `WT_DUPLICATE_KEY` on an INSERT after a SIGKILL restart | force both leads through `secantus_storage::set_test_hook`, not by more kill loops (1,640 cycles found nothing) [Linux] |
+| RP-1344, RM-099 | WiredTiger panics, once each (a live gate; `wiredtiger_open` in macOS CI) | [macOS] M2 |
+| RP-499 | a catalog function answered NULL with no error, twice | force the autovacuum launcher's catalog view against a connection's caches [Linux] |
+| RP-848, RP-1652 | false SSI conflicts on GIN predicate locks | one cause is likely; `autovacuum_naptime = 1` under `stress-ng` [Linux] |
+| RP-1081, RP-1775, RP-2001, RP-495 | visibility: a new table not there for the next statement; a REPEATABLE READ write missing from a later index; the move's write window | forced interleavings, any platform; Linux first, where two of them were seen |
+| RP-1579 | a failed ALTER TABLE leaves its rows rewritten | [macOS] |
+| RM-843 | a write does not yield and re-read as mongod's does | finish `plan-rm843-write-yield.md` from slice 1 [macOS, M1] |
+| RM-318 | `--repair` leaves a resurrected duplicate | [macOS, M1] |
+| RM-004 | `--sync-on-commit` on Linux never hard-reboot tested through `secantusd-mdb` | droplet [Linux] L4 |
+| RM-10042 | the Windows service's answer to PRESHUTDOWN | a Windows VM that can be shut down and powered off on demand [Windows] W3 |
+
+Exit: each item fixed with its regression test, or (the not-reproduced
+ones) disposed of under decision D2.
+
+### Phase 2 -- the deterministic stock, by mechanism
+
+The 356 items with a failing gap test, and the structural projects. Section
+5 has the families. Two PostgreSQL lanes on the 12-core Mac and two MongoDB
+lanes on the M1 work families, not items (about 29 items a day was the
+PostgreSQL lanes' measured rate when nothing else was in the way; the rate
+that matters now is the open count's, which rule 2 holds downward). Linux
+and Windows run the
+platform-bound work of section 6 beside them and take hand-offs.
+
+Exit: no item with a gap test is open.
+
+### Phase 3 -- measurements and budgets
+
+One Linux droplet campaign covers the items that are numbers, not answers:
+RM-005, RM-015, RM-022, RM-129 to RM-132 and RP-007 (throughput, writer
+scaling, compressors, write volume), with RM-056, RP-2124, RP-336, RP-1020,
+RP-1529, RP-131, RP-1756, RP-1876 and RP-1100 (latency budgets) measured
+locally on Linux with `perf`. Each ends in a fix, or in a number on the
+performance page with a written reason it stands. RP-2124, RP-336 and
+RP-1100 share one fix, the keyed catalog caches of section 5 family 7, and
+are done there.
+
+Exit: no measurement item is open; the site's numbers are regenerated.
+
+### Phase 4 -- release on three platforms
+
+1. Add `x86_64-pc-windows-msvc` to `release-pg-binaries.yml` (decision D5).
+2. A dry-run dispatch of both release workflows and `publish-pypi.yml`
+   before any tag: the Windows wheel path has never run on Actions.
+3. Release both servers. Install from the published artifacts on each
+   platform (binary, crate, wheel; in-process `MongoServer` and the child
+   process) and run the smoke there.
+4. Site, blog post, generated numbers and screenshots (`secantusdb-release`).
+
+Releasing is Joe's go-ahead each time. Section 7, D6 proposes one release at
+the end of Phase 0 as well, so the pipeline is proven before Phase 4 depends
+on it.
+
+Exit: section 3.
+
+## 5. The families (Phase 2)
+
+Counts are from a headline classification and are approximate; the first
+job of each family is to list its items exactly and reproduce them.
+
+### PostgreSQL
+
+| # | family | about | port, whole, from PostgreSQL 15 |
+| --- | --- | --- | --- |
+| 1 | join paths, join order, pricing ("unpriced", Hash / Nested Loop / Merge choice, three-table order, LIMIT over a join) | 90 | `joinpath.c`, `joinrels.c`, `costsize.c` (`final_cost_*`), `pathkeys.c`, `equivclass.c` |
+| 2 | outer-join reduction and sublinks (a LEFT JOIN that should be an anti join, InitPlan, SubPlan, semi joins, CTE Scans) | 45 | `prepjointree.c` (`reduce_outer_joins`, `pull_up_sublinks`), `subselect.c`, `initsplan.c` |
+| 3 | what EXPLAIN prints (VERBOSE `Output`, ANALYZE counts, `Sort Key` names, constants) | 35 | `explain.c`, `setrefs.c`, `ruleutils.c` |
+| 4 | the upper planner (GROUP BY, DISTINCT, set operations, Limit, ProjectSet, LockRows) | 30 | `planner.c` (`grouping_planner`), `prepunion.c` |
+| 5 | index paths (expression indexes, collations, hash, DESC, `= ANY`) | 25 | `indxpath.c`, `selfuncs.c`, `plancat.c` |
+| 6 | names, DDL errors and privileges (which relation an error names, where it points, IF EXISTS notices, ownership) | 45 | `namespace.c`, `parse_relation.c`, `tablecmds.c`, `aclchk.c` |
+| 7 | the catalog model (RP-1075 a relation per catalog, RP-2124 keyed caches, RP-290, RP-291, RP-1546, oids) | 20 | `catcache.c`, `relcache.c`, `inval.c`; `plan-rp1075-catalog-relations.md` |
+| 8 | keys and constraints (unique over arrays and intervals, `bpchar` keys, 23505's fields, cascades) | 20 | `nbtcompare.c`, `ri_triggers.c`, `execIndexing.c` |
+| 9 | types (domains, arrays, collations, jsonpath, text search, regex) | 30 | the type's own file |
+| 10 | locks and sequences (ALTER TABLE lock levels, FOR UPDATE cursors, sequence CACHE, temp sequences) | 20 | `AlterTableGetLockLevel`, `sequence.c` |
+| 11 | the rest (RP-287 GIN / GiST page models, RP-049 `PgHandler` state, RP-013's outside services) | 24 | per item |
+
+Families 1 to 5 are one planner. RP-028 already says the plan choices that
+decide row order are only partly PostgreSQL's. The MongoDB side met the same
+wall and ported mongod's `PlanEnumerator` as one project
+(`plan-plan-enumerator-port.md`). The same decision is asked here as D1:
+`secantus-pgplan` builds paths the way `allpaths.c` does (`add_path`, cost
+comparison, pathkeys), and EXPLAIN prints the plan that was chosen, in place
+of per-shape recognisers. Family 1 is first because 2, 4 and 5 hang their
+paths on it.
+
+Order: 6 (it holds RP-1655) and 1 start together, one per lane; then 2 and
+7; then 3, 4, 5; then 8, 9, 10, 11.
+
+### MongoDB
+
+| group | items | approach |
+| --- | --- | --- |
+| failing gap tests | RM-305, RM-827, RM-10084, RM-10085, RM-170, RM-10048 | first; ordinary fixes |
+| structural | RM-843 (write yield), RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, mongod's mechanism from the r8.2.11 source |
+| mongod's own answer varies | RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, RM-1082 | decision D3 |
+| needs an outside binary | RM-008 (mongocryptd), RM-358 (mongot) | decision D4 |
+| measurements | section 4, Phase 3 | |
+| platform-bound | section 6 | |
+
+## 6. Platform subplans
+
+One session works one server (CLAUDE.md). The budgets are the machines':
+
+| platform | machines | budget | first server |
+| --- | --- | --- | --- |
+| macOS | the 12-core Mac; the M1 | Mac: 10 cores, two sessions x two lanes x `CARGO_BUILD_JOBS=3`, `SECANTUS_LOAD_CEILING=7`. M1: six cores, two lanes | Mac: PostgreSQL. M1: MongoDB |
+| Linux | Ubuntu 24.04 on WSL2; `ubuntu-latest` by dispatch; droplets for Phase 3 and RM-004 | two builders x `CARGO_BUILD_JOBS=4`, `SECANTUS_LOAD_CEILING=12` | PostgreSQL, then MongoDB |
+| Windows | the Windows 11 machine; `windows-latest` by dispatch; one VM for W3 | to be set (D7): the WSL2 box and the Windows machine are, as far as the plans say, the same 16 cores | MongoDB, then PostgreSQL |
+
+A platform's CI runner is used to confirm, by `workflow_dispatch`, what the
+local machine shows; a local non-reproduction alone closes nothing
+(`plan-linux-postgres.md`, decision 4).
+
+### macOS
+
+The development platform: the bulk of Phase 2 runs here. What has to happen
+on a Mac specifically:
+
+- **M1. The deterministic stock.** Section 5, PostgreSQL families on the
+  12-core Mac against PostgreSQL 15.20 on port 5415, MongoDB groups on the
+  M1 against mongod 8.2.11. Where macOS arm64 and Linux mongod differ, Linux
+  is right, and the PR's `mdb-binary` lanes are the check.
+- **M2. The WiredTiger panics seen on macOS** (RM-099 in `test-durable`,
+  RP-1344 in a live gate): stage each with `invoke rust-stress` and the
+  storage test hook at the open and at the close of a store under two
+  concurrent gates. A panic is found and fixed, or D2 applies.
+- **M3. The Mac's own harness faults:** RM-815 (mbuf exhaustion with two
+  gates, `netstat -m`), RM-018 and RM-019 (nested pytest), RM-116, RP-1334
+  and RP-1136 (a server start past 30 s under load), RP-1132, and the
+  `test` lane's 30-minute wedge. Each is reproduced under the two-lane load
+  that showed it, and the cause is fixed: these are what make a lane's gate
+  lie.
+- **M4. The gauges this Mac cannot run cleanly:** RM-115 (.NET, a local gpg
+  lock), RM-011 (.NET teardown), RM-020 (C gauge, one test inside the full
+  run), RM-118 (Go gauge runs a fifth of its set in CI).
+- **M5. A macOS lane that is not weekly.** `storage-engine (macos-15)` is
+  the only macOS job and it runs on the cron. Add the crates' own
+  `cargo test` to it, as RM-10041 does for Windows.
+- **M6. Release check:** the arm64 binaries, the `macosx` wheels and the
+  launchd service (`secantusd-mdb service install`), from the published
+  artifacts.
+
+### Linux
+
+What CI runs on, and where every "Linux only, not reproduced on macOS" item
+lives.
+
+- **L1. Phase 0's CI failures**, all of which are Linux runs: the cancel
+  bound, the two memory tests, the Docker Hub pull, the C and C++ gauges.
+- **L2. MongoDB's Linux-only variances:** RM-10081 and RM-10082 (a yield
+  count one off, two red `main` runs this week), RM-1081, RM-1095, RM-10035,
+  and RM-543's platform-numbered slot order. Run each file in a loop on WSL2
+  beside a load, with the line that moved the count printed (already in
+  RM-10082's test). If mongod's own count moves between runs, the comparison
+  is wrong and is rewritten to compare what is stable (D3); if ours moves,
+  it is a yield-model bug.
+- **L3. PostgreSQL's Linux-only items** from `plan-linux-postgres.md`:
+  RP-1729, RP-499, RP-848, RP-1652, RP-571, RP-1530, RP-1081 (Phase 1,
+  forced, not looped); RP-014 and RP-006 (psycopg timing); RP-1546's oid
+  renumbering on `rp-1546-initdb-oid-shift`, which needs the three scope
+  answers that branch is waiting for; RP-312 (CI disk) and RP-380.
+- **L4. Durability on Linux under `--sync-on-commit` through
+  `secantusd-mdb`** (RM-004): a droplet that can be hard-reset, as the
+  PostgreSQL server's test did. WSL2 cannot stand in for a power cut.
+- **L5. The Phase 3 campaign:** droplets for the published numbers, `perf`
+  on WSL2 for the budgets.
+- **L6. Release check:** the x86_64 binaries (glibc 2.35), the `manylinux`
+  wheels, the crates, a systemd service install, on a clean Ubuntu.
+
+### Windows
+
+The newest platform. The MongoDB port is done and green weekly; this is what
+it left, and the PostgreSQL server's turn.
+
+- **W1. RM-10052: 23 regression tests cannot pass on Windows.** Two are the
+  server's (`getDiagnosticData`'s process name, the `diagnostic.data` path
+  separator) and are fixed against mongod for Windows. The rest are the
+  tests': one helper that stops a server cleanly on each platform, and an
+  `only_on` with a written reason for the signal tests.
+- **W2. RM-10041:** `cargo test` for the WiredTiger-linked crates in the
+  weekly Windows cell. Whatever fails there is fixed in the same PR.
+- **W3. RM-10042, and power loss.** A Windows VM (Hyper-V on the machine, or
+  a cloud one) with the service installed, scripted to shut down and to be
+  powered off while writing. It checks PRESHUTDOWN (`mongod.lock` released,
+  no journal recovery at boot) and, since the VM exists, that an
+  acknowledged `j: true` write survives a power-off: crash durability on
+  Windows has so far been `TerminateProcess` only.
+- **W4. `secantusd-pg` on Windows as a shipped binary:** the release target
+  (D5), then the weekly lane's PG half stops skipping, the wheel carries it,
+  and the PostgreSQL backlog's regression tests run there (#3835 started
+  this). What fails is fixed as it is met.
+- **W5. RP-2116:** ordering under a libc collation is refused on Windows
+  (Joe, 2026-12-11: refuse now, build the comparator later). This is later.
+  PostgreSQL compares with `_wcscoll_l`, which is
+  `CompareStringEx(SORT_STRINGSORT)` tie-broken by the bytes, and no Windows
+  sort key matches it, so these collations get a comparator path beside the
+  byte keys, as the item says.
+- **W6. RP-268:** a COPY between two connections, seen once on a Windows
+  runner. Loop it on the machine under load with the wire logged.
+- **W7. RM-137:** the WiredTiger build cache does not cover Windows, which
+  keeps the full lane weekly. Cache the built WiredTiger by its submodule
+  sha and patch list. If the lane then fits a PR, Decision 6 of the Windows
+  plan can be asked again.
+- **W8. Release check:** the first Actions build of the PGO binary and the
+  `win_amd64` wheels (dry run first), `pip install`, the in-process
+  `MongoServer`, `service install` as an SCM service, on a clean Windows.
+
+### Hand-offs
+
+Empty. A line here is a finding one platform or server session cannot fix
+itself (rule 3): platform, reproduction, who found it.
+
+## 7. Decisions for Joe
+
+The faithful option is first in each, and is the recommendation unless said.
+
+- **D1. The PostgreSQL planner as one port** (families 1 to 5): build paths
+  and costs as `allpaths.c` / `joinpath.c` / `costsize.c` do, and print the
+  chosen plan. The alternative, more per-shape recognisers, is what
+  2026-11-25 to 12-06 measured: 318 closed, 623 filed.
+- **D2. What closes an item nobody can reproduce** (about 25: RP-1729,
+  RP-499, RP-848, RP-1652, RP-571, RP-1530, RP-1344, RM-099, RM-022,
+  RM-765, RM-1095, ...). Today a non-reproduction never closes one, so the
+  backlog can never empty. Proposed: (a) a data-integrity item (a panic, a
+  duplicate key, a wrong answer) closes only on a found cause; (b) any other
+  closes when every interleaving its entry suspects has been forced without
+  a failure, its test prints full diagnostics on a miss, and it has run
+  clean on its platform's CI runner by dispatch. Its entry then moves to a
+  comment on that test. Recommended: (a) and (b) as written.
+- **D3. Comparisons where mongod's own answer changes between runs**
+  (RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, the yield counts if L2
+  shows it): compare what is stable and record the rest as a `Scope
+  decision` line. There is no mongod answer to match.
+- **D4. Items that need a binary we do not have:** RM-008 (mongocryptd, in
+  MongoDB Enterprise), RM-358 (mongot), RP-013's remainder (LDAP, GSS, PAM,
+  RADIUS). Obtain and test, or a `Scope decision` line. Recommended: obtain
+  mongocryptd and mongot once and close both; scope out RP-013's outside
+  services by name.
+- **D5. Ship `secantusd-pg` for Windows** (W4). Recommended: yes; it builds
+  and its psycopg gauge is green there.
+- **D6. A release at the end of Phase 0**, to prove the three-platform
+  pipeline a month and 2,281 commits after the last one, as well as the one
+  that ends the plan.
+- **D7. The Windows machine's budget** when the WSL2 lanes are running on
+  the same hardware, and confirmation that they are the same hardware.
+- **D8. Droplet spend** for Phase 3 and RM-004.
