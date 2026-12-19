@@ -119,8 +119,15 @@ fn constant_qual(n: &Node) -> bool {
 }
 
 /// Substitute the subquery's columns in `nodes`; false when a reference
-/// to it is not one of them (or a star, or inside a subquery).
-fn substitute(nodes: &mut [&mut Node], alias: &str, cols: &[(String, Node)]) -> Result<bool> {
+/// to it is not one of them (or a star, or inside a subquery). With
+/// `bare`, the subquery is the query's only FROM item, so a bare name of
+/// one of its columns is that column too (RP-2132).
+fn substitute(
+    nodes: &mut [&mut Node],
+    alias: &str,
+    cols: &[(String, Node)],
+    bare: bool,
+) -> Result<bool> {
     let mut ok = true;
     for n in nodes.iter_mut() {
         walk_expr(n, &mut |x| {
@@ -145,7 +152,12 @@ fn substitute(nodes: &mut [&mut Node], alias: &str, cols: &[(String, Node)]) -> 
                             }
                         }
                         // A bare name one of its columns has.
-                        [Some(col)] if cols.iter().any(|(c, _)| c == col) => ok = false,
+                        [Some(col)] if cols.iter().any(|(c, _)| c == col) => {
+                            match cols.iter().find(|(c, _)| bare && !c.is_empty() && c == col) {
+                                Some((_, v)) => *x = v.clone(),
+                                None => ok = false,
+                            }
+                        }
                         // `*`: the subquery's columns are in it.
                         [None] => ok = false,
                         _ => {}
@@ -182,7 +194,7 @@ pub(crate) fn pull_up_constant_subqueries(query: &mut N) -> Result<()> {
             if let Some(w) = u.where_clause.as_deref_mut() {
                 nodes.push(w);
             }
-            let ok = substitute(&mut nodes, &alias, &cols)?;
+            let ok = substitute(&mut nodes, &alias, &cols, false)?;
             u.from_clause.clear();
             ok
         }
@@ -191,7 +203,7 @@ pub(crate) fn pull_up_constant_subqueries(query: &mut N) -> Result<()> {
             if let Some(w) = d.where_clause.as_deref_mut() {
                 nodes.push(w);
             }
-            let ok = substitute(&mut nodes, &alias, &cols)?;
+            let ok = substitute(&mut nodes, &alias, &cols, false)?;
             d.using_clause.clear();
             ok
         }
@@ -271,8 +283,10 @@ fn strip_constant_items(
 /// columns outside GROUP BY, ORDER BY and DISTINCT ON (where a constant
 /// would read as a column position), or a `*` written as its constants
 /// beside the other items' stars, and at least one other FROM item is
-/// left. A WHERE of constants in it is the parent's (RP-1161). `None`
-/// leaves the statement as written.
+/// left -- or it is the only one (RP-2132): `select * from (select 1 as
+/// a, 2 as b) s` is `select 1 as a, 2 as b`, a `Result`, its bare column
+/// names its constants too. A WHERE of constants in it is the parent's
+/// (RP-1161). `None` leaves the statement as written.
 pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
     let N::SelectStmt(s) = query else {
         return None;
@@ -292,7 +306,11 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
         .iter()
         .filter_map(|item| strip_constant_items(item, &mut removed, &mut quals))
         .collect();
-    if removed.is_empty() || from.is_empty() {
+    // Alone in the FROM, it leaves no FROM item (RP-2132). A WHERE of its
+    // own that folds to false makes the relation dummy (`rows=0`), where a
+    // FROM-less query's is a one-time filter over its one row: as written.
+    let alone = from.is_empty();
+    if removed.is_empty() || (alone && (removed.len() != 1 || !quals.is_empty())) {
         return None;
     }
     let mut copy = s.clone();
@@ -341,7 +359,7 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
         }
         let before = keyed.clone();
         let mut nodes: Vec<&mut Node> = keyed.iter_mut().collect();
-        if !substitute(&mut nodes, alias, cols).ok()? || keyed != before {
+        if !substitute(&mut nodes, alias, cols, alone).ok()? || keyed != before {
             return None;
         }
         // A grouped query that reads it outside an aggregate is refused
@@ -365,7 +383,7 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
             }
             let before = outside.clone();
             let mut nodes: Vec<&mut Node> = outside.iter_mut().collect();
-            if !substitute(&mut nodes, alias, cols).ok()? || outside != before {
+            if !substitute(&mut nodes, alias, cols, alone).ok()? || outside != before {
                 return None;
             }
         }
@@ -376,8 +394,26 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
         if let Some(h) = copy.having_clause.as_deref_mut() {
             nodes.push(h);
         }
-        if !substitute(&mut nodes, alias, cols).ok()? {
+        if !substitute(&mut nodes, alias, cols, alone).ok()? {
             return None;
+        }
+        // With no FROM item left, a column reference still there names
+        // nothing (a whole-row `s`, a name it has not): as written.
+        if alone {
+            let mut column = false;
+            let mut rest: Vec<Node> = copy.target_list.clone();
+            rest.extend(copy.where_clause.as_deref().cloned());
+            rest.extend(copy.having_clause.as_deref().cloned());
+            for n in &mut rest {
+                walk_expr(n, &mut |x| {
+                    column |= matches!(x.node.as_ref(), Some(N::ColumnRef(_)));
+                    Ok(())
+                })
+                .ok()?;
+            }
+            if column {
+                return None;
+            }
         }
         // A reference in a node the walk does not descend into would be
         // left naming a relation no longer in the FROM: anything still
@@ -393,6 +429,40 @@ pub(crate) fn pull_up_select_constant_subqueries(query: &N) -> Option<N> {
         }
     }
     Some(N::SelectStmt(copy))
+}
+
+/// [`pull_up_select_constant_subqueries`] of a statement whose one CTE,
+/// read once and inlined (`inline_cte`), is its only FROM item (RP-2132):
+/// `with c as (select 1 as a) select * from c` is the subquery the CTE
+/// becomes, pulled up, a `Result`. `None` for any other.
+pub(crate) fn pull_up_lone_inlined_cte(query: &N) -> Option<N> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    let with = s.with_clause.as_ref()?;
+    let [Node {
+        node: Some(N::RangeVar(rv)),
+    }] = s.from_clause.as_slice()
+    else {
+        return None;
+    };
+    if with.ctes.len() != 1 || !rv.schemaname.is_empty() || rv.alias.is_some() {
+        return None;
+    }
+    let ctes = join_removal::statement_ctes(s);
+    let [(cte, 1)] = ctes.as_slice() else {
+        return None;
+    };
+    if cte.ctename != rv.relname {
+        return None;
+    }
+    join_removal::inlined_cte(cte, 1, with.recursive)?;
+    let defs = cte_defs(with).ok()?;
+    let mut bare = (**s).clone();
+    bare.with_clause = None;
+    let flat = N::SelectStmt(Box::new(substitute_ctes(&bare, &defs)));
+    let pulled = pull_up_select_constant_subqueries(&flat)?;
+    matches!(&pulled, N::SelectStmt(p) if p.from_clause.is_empty()).then_some(pulled)
 }
 
 /// A star's or a qualified star's column reference, `None` for any other.
@@ -655,9 +725,42 @@ mod tests {
         );
     }
 
-    /// One read bare, in a key clause or a sublink, with a WHERE that is
-    /// not of constants or a non-literal target, under a star it cannot be
-    /// written into, or alone in the FROM, is not.
+    /// Alone in the FROM it leaves a FROM-less query, a bare name of one
+    /// of its columns that column's constant too (RP-2132).
+    #[test]
+    fn a_constant_subquery_alone_is_pulled_up() {
+        assert_eq!(
+            pulled("select x.c from (select 1 c) x").as_deref(),
+            Some("SELECT 1 AS c")
+        );
+        assert_eq!(
+            pulled("select * from (select 1 as a, 2 as b) s").as_deref(),
+            Some("SELECT 1 AS a, 2 AS b")
+        );
+        assert_eq!(
+            pulled("select c + 1 from (select 1 c) x where c = 2").as_deref(),
+            Some("SELECT 1 + 1 WHERE 1 = 2")
+        );
+    }
+
+    /// Alone, one read as a whole row, with a WHERE of its own, or beside
+    /// another such subquery, is not.
+    #[test]
+    fn a_constant_subquery_alone_read_otherwise_is_left_as_written() {
+        for sql in [
+            "select x from (select 1 c) x",
+            "select * from (select 1 c where false) x",
+            "select * from (select 1 a) s, (select 2 b) t",
+            "select d from (select 1 c) x",
+            "select c from (select 1 c) x order by c",
+        ] {
+            assert_eq!(pulled(sql), None, "{sql}");
+        }
+    }
+
+    /// One read bare beside another item, in a key clause or a sublink,
+    /// with a WHERE that is not of constants or a non-literal target, or
+    /// under a star it cannot be written into, is not.
     #[test]
     fn a_constant_subquery_read_otherwise_is_left_as_written() {
         for sql in [
@@ -671,7 +774,6 @@ mod tests {
             "select * from e join k using (a), (select 1 c) x",
             "select e.b, x.* from e left join (select 1 c) x on true",
             "select e.b from e, (select 1 + 1 c) x",
-            "select x.c from (select 1 c) x",
             "select e.b from e left join (select 1 c) x on true",
             "select e.b from e, (select 1 c) x, lateral (select x.c) y",
             "select x.c, count(*) from e, (select 1 c) x group by e.b",

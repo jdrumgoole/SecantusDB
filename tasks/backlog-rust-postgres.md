@@ -3469,16 +3469,33 @@ a regression test.
       Backlog-ID: RP-2131
 
 - [ ] **EXPLAIN draws a FROM-less subquery alone in FROM as a Subquery
-      Scan.** `explain (costs off) select * from (select 1 as a, 2 as b) s`,
-      and `with c as (select 1 as a) select * from c`, whose CTE is
-      inlined, print `Subquery Scan` over the subquery's `Result`;
-      PostgreSQL 15.20 pulls the subquery up (`pull_up_simple_subquery`)
-      and prints the `Result` alone, under VERBOSE with `Output: 1, 2`.
-      RP-1107 and RP-1161 pull up such a subquery only beside another FROM
-      item (`dml_pullup.rs`). The rows already match. Found while working
-      RP-303.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_from_less_subquery_alone_is_pulled_up
-      Backlog-ID: RP-2132
+      Scan unless it is a list of named, typed constants.** RP-2132 pulls
+      up `(select 1 as a, 2 as b) s`, and a CTE read once that is one, as
+      PostgreSQL's `pull_up_simple_subquery` does: a `Result`. Every other
+      shape is a `Subquery Scan` over the subquery's plan, unpriced. On a
+      private PostgreSQL 15.20 cluster, with costs off:
+      - a LIMIT in it: `Limit` over `Result`;
+      - `order by a`, a bare name of it: `Result`, the sort of one row
+        dropped;
+      - a set-returning function: `ProjectSet` over `Result`;
+      - `(values (1,2)) s(a,b)`: `Result`;
+      - the whole row, `select s`: `Result`;
+      - `count(*)` over it: `Aggregate` over `Result` (here over `Subquery
+        Scan on *one*`);
+      - `group by a`: `GroupAggregate`, `Group Key: 1`, over `Result`;
+      - a CTE with column aliases, `with c(x) as (select 1)`: `Result`;
+      - two of them, `(select 1 as a) s, (select 2 as b) t`: `Result`
+        (here a `Nested Loop` of two Subquery Scans);
+      - an untyped string literal, `(select 'x' as a) s`: `Result`.
+      A WHERE of its own that folds to false makes the relation dummy:
+      `Result (cost=0.00..0.00 rows=0 width=4)` with `One-Time Filter:
+      false`, where a FROM-less query's own `where false` keeps `rows=1`;
+      so RP-2132 leaves such a subquery as written. Beside
+      `generate_series(1,2) g` PostgreSQL draws the same dummy `Result`;
+      here `Function Scan` with `Filter: false`. A UNION ALL subquery is
+      RP-2087's. The rows already match. Found while working RP-2132.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_from_less_subquery_of_another_shape_is_pulled_up
+      Backlog-ID: RP-2134
 
 - [ ] **EXPLAIN draws no InitPlan for a scalar subquery in a write, a
       VALUES list or a UNION's arm.** `explain (costs off) select (select
