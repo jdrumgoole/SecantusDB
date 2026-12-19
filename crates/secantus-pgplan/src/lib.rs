@@ -1864,6 +1864,12 @@ pub struct Select {
     /// there is no ORDER BY, which leaves every computed column to the
     /// projection as the rows are sent.
     pub sort_input: Vec<bool>,
+    /// Per ORDER BY key, parallel to `order`: the output column a computed
+    /// key is written exactly as, which PostgreSQL's parser makes that
+    /// target-list entry (`findTargetlistEntrySQL99` matches by `equal()`)
+    /// rather than a resjunk one of its own -- so the Sort's tuple carries
+    /// no second copy of it. Empty, or `None`, for every other key.
+    pub order_targets: Vec<Option<usize>>,
 }
 
 /// How a `SELECT ... FOR UPDATE` treats a row another transaction holds.
@@ -21693,6 +21699,7 @@ fn plan_series_select(
         lock: None,
         lock_clauses: Vec::new(),
         sort_input,
+        order_targets: Vec::new(),
     }))
 }
 
@@ -33747,6 +33754,9 @@ fn plan_select_rest(
     // Row expressions behind any computed sort keys, indexed by the
     // `__orderN` synthetic field names that reference them.
     let mut order_exprs: Vec<ColumnExpr> = Vec::new();
+    // Each computed key's field and the output column it is written as
+    // (`Select::order_targets`).
+    let mut key_targets: Vec<(String, usize)> = Vec::new();
     // A key that IS a constant of the select list (`select 1 as x ... order
     // by x`, `order by 2` over `select a, 1`) is a pseudoconstant pathkey,
     // which `make_pathkeys_for_sortclauses` drops (`pathkey_is_redundant`,
@@ -33878,7 +33888,21 @@ fn plan_select_rest(
                 // Named by POSITION so two expression keys in one ORDER BY
                 // cannot collide, and prefixed so no real column can.
                 order_exprs.push(expr);
-                format!("__order{}", order_exprs.len() - 1)
+                let field = format!("__order{}", order_exprs.len() - 1);
+                let targets: Vec<&pg_query::protobuf::Node> = s
+                    .target_list
+                    .iter()
+                    .filter_map(|t| match t.node.as_ref() {
+                        Some(N::ResTarget(rt)) => rt.val.as_deref(),
+                        _ => None,
+                    })
+                    .collect();
+                if targets.len() == columns.len() {
+                    if let Some(i) = targets.iter().position(|v| same_expression(v, node)) {
+                        key_targets.push((field.clone(), i));
+                    }
+                }
+                field
             }
             None => return Err(Error::Unsupported("an empty ORDER BY key".into())),
         };
@@ -33929,6 +33953,15 @@ fn plan_select_rest(
         Vec::new()
     };
     let sort_input = sort_input::sort_input_columns(s, &columns);
+    let order_targets = order
+        .iter()
+        .map(|k| {
+            key_targets
+                .iter()
+                .find(|(f, _)| *f == k.field)
+                .map(|(_, i)| *i)
+        })
+        .collect();
 
     Ok(Statement::Select(Select {
         series: None,
@@ -33948,6 +33981,7 @@ fn plan_select_rest(
         lock,
         lock_clauses,
         sort_input,
+        order_targets,
     }))
 }
 
@@ -34501,6 +34535,7 @@ fn plan_join_plain_select(
         lock: None,
         lock_clauses: Vec::new(),
         sort_input: Vec::new(),
+        order_targets: Vec::new(),
     }))
 }
 
@@ -38234,6 +38269,7 @@ fn plan_select_srf(
         lock: None,
         lock_clauses: Vec::new(),
         sort_input: Vec::new(),
+        order_targets: Vec::new(),
     })))
 }
 

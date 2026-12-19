@@ -266,23 +266,66 @@ pub(crate) struct SortTuple {
 
 impl SortTuple {
     /// `sel`'s Sort tuple over `def`: a table's, or with `projected` a
-    /// join's output columns.
-    pub(crate) fn of(sel: &secantus_pgplan::Select, def: &TableDef, projected: bool) -> SortTuple {
-        let mut fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
+    /// join's output columns. A computed column of the select list is a
+    /// column of its expression's type, computed below the Sort
+    /// (`sel.sort_input`, `materialise_sort_input`); `None` where one is
+    /// postponed above it, whose tuple holds the columns it reads instead
+    /// (not modelled).
+    pub(crate) fn of(
+        sel: &secantus_pgplan::Select,
+        def: &TableDef,
+        projected: bool,
+    ) -> Option<SortTuple> {
+        let mut fields: Vec<String> = Vec::new();
         let mut junk: Vec<(secantus_pgcatalog::Column, String)> = Vec::new();
-        for k in &sel.order {
+        // The stored columns in the tuple, which a plain key naming one
+        // matches. A computed column's field is not its own (it names a
+        // column the expression reads): a key is that column only through
+        // `sel.order_targets`.
+        let mut names: Vec<&String> = Vec::new();
+        // A stored column: laid out as a computed one once one is, so the
+        // order stays the target list's. A key `def` lacks leaves the
+        // tuple unsized (`len`).
+        let stored = |field: &String,
+                      fields: &mut Vec<String>,
+                      junk: &mut Vec<(secantus_pgcatalog::Column, String)>| {
+            match def.columns.iter().find(|c| c.field() == *field) {
+                Some(c) if !junk.is_empty() => junk.push((c.clone(), field.clone())),
+                _ => fields.push(field.clone()),
+            }
+        };
+        for (i, (_, f)) in sel.columns.iter().enumerate() {
+            match sel.casts.get(i).and_then(Option::as_ref) {
+                None => {
+                    stored(f, &mut fields, &mut junk);
+                    names.push(f);
+                }
+                Some(e) if sel.sort_input.get(i) == Some(&true) => junk.push((
+                    secantus_pgcatalog::Column::new(
+                        "",
+                        secantus_pgplan::column_expr_type(e),
+                        false,
+                    ),
+                    crate::sort_input_key(i),
+                )),
+                Some(_) => return None,
+            }
+        }
+        for (j, k) in sel.order.iter().enumerate() {
+            // A key written as an output column is that column.
+            if sel.order_targets.get(j).copied().flatten().is_some() {
+                continue;
+            }
             if let Some(e) = &k.expr {
                 let ty = secantus_pgplan::column_expr_type(e);
                 junk.push((
                     secantus_pgcatalog::Column::new("", ty, false),
                     k.field.clone(),
                 ));
-            } else if !fields.contains(&k.field) && !junk.iter().any(|(_, f)| *f == k.field) {
-                // A key `def` lacks leaves the tuple unsized (`len`).
-                match def.columns.iter().find(|c| c.field() == k.field) {
-                    Some(c) if !junk.is_empty() => junk.push((c.clone(), k.field.clone())),
-                    _ => fields.push(k.field.clone()),
-                }
+                names.push(&k.field);
+            } else if !names.contains(&&k.field) {
+                stored(&k.field, &mut fields, &mut junk);
+                names.push(&k.field);
             }
         }
         let datum = match (fields.as_slice(), junk.as_slice()) {
@@ -294,13 +337,13 @@ impl SortTuple {
             ([], [(c, _)]) => heap::type_byval(&c.pg_type),
             _ => false,
         } && sel.order.len() == 1;
-        SortTuple {
+        Some(SortTuple {
             def: def.clone(),
             fields,
             junk,
             datum,
             projected,
-        }
+        })
     }
 
     /// The fields of a row the tuple reads.
@@ -1388,7 +1431,7 @@ impl PgHandler {
         } else {
             TupleContext::Generation
         };
-        let tuple = SortTuple::of(sel, &def, false);
+        let tuple = SortTuple::of(sel, &def, false)?;
         let mut spaces = Vec::with_capacity(n);
         for d in &docs {
             let len = tuple.len(d)?;
