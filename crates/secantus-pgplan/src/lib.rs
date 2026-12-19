@@ -14220,6 +14220,7 @@ fn plan_explain_analysed(
     if matches!(&planned, Err(err) if raised_by_analysis(err)) {
         return planned;
     }
+    cancel::check()?;
     let Some(query) = e.query.as_deref().and_then(|q| q.node.as_ref()) else {
         return planned;
     };
@@ -14228,6 +14229,7 @@ fn plan_explain_analysed(
         .iter()
         .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
     {
+        cancel::check()?;
         return planned;
     }
     // The explain planner's error, if it raised one, keeps its position.
@@ -14263,6 +14265,7 @@ fn plan_explain(
 ) -> Result<Statement> {
     let (planned, bounds) = noting_bpchar_bounds(|| plan_explain_statement(e, lookup, params));
     let mut planned = planned?;
+    cancel::check()?;
     // A statement planned in this one's place has its own bounds already.
     if let Statement::Explain { options, .. } = &mut planned {
         for b in bounds {
@@ -14277,15 +14280,21 @@ fn plan_explain(
 /// Whether an EXPLAIN's options ask for ANALYZE, as far as they can be
 /// read: one `ExplainQuery` refuses is refused where they are parsed.
 fn explain_analyzes(e: &pg_query::protobuf::ExplainStmt) -> bool {
-    let mut analyze = false;
+    explain_option(e, "analyze")
+}
+
+/// Whether an EXPLAIN's options set the boolean option `name`, as far as
+/// they can be read: the last setting wins, as in `ExplainQuery`.
+fn explain_option(e: &pg_query::protobuf::ExplainStmt, name: &str) -> bool {
+    let mut set = false;
     for o in &e.options {
         let Some(N::DefElem(d)) = o.node.as_ref() else {
             continue;
         };
-        if d.defname != "analyze" {
+        if d.defname != name {
             continue;
         }
-        analyze = match d.arg.as_deref().and_then(|a| a.node.as_ref()) {
+        set = match d.arg.as_deref().and_then(|a| a.node.as_ref()) {
             None => true,
             Some(N::String(s)) => {
                 matches!(s.sval.to_ascii_lowercase().as_str(), "true" | "on" | "1")
@@ -14295,7 +14304,35 @@ fn explain_analyzes(e: &pg_query::protobuf::ExplainStmt) -> bool {
             _ => false,
         };
     }
-    analyze
+    set
+}
+
+thread_local! {
+    /// The EXPLAIN being planned is VERBOSE, or is a sub-plan of one
+    /// ([`explain_verbose`]).
+    static EXPLAIN_VERBOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the EXPLAIN being planned prints VERBOSE: its own option, or
+/// that of the EXPLAIN whose sub-plan (an InitPlan, a semi join's inner
+/// join, a plan without a removed join) it is, which is planned through
+/// an EXPLAIN of its own without options.
+fn explain_verbose() -> bool {
+    EXPLAIN_VERBOSE.with(std::cell::Cell::get)
+}
+
+/// [`plan_explain_statement_options`], with [`explain_verbose`] set for it
+/// and for every sub-plan planned within it.
+fn plan_explain_statement(
+    e: &pg_query::protobuf::ExplainStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Result<Statement> {
+    let verbose = explain_verbose() || explain_option(e, "verbose");
+    let was = EXPLAIN_VERBOSE.with(|v| v.replace(verbose));
+    let planned = plan_explain_statement_options(e, lookup, params);
+    EXPLAIN_VERBOSE.with(|v| v.set(was));
+    planned
 }
 
 /// The select list's InitPlans `targets` on an EXPLAIN, and on each
@@ -14325,7 +14362,7 @@ fn with_target_init_plans(planned: &mut Statement, targets: &[initplan::TargetIn
 }
 
 /// [`plan_explain`], its `char(n)` range bounds not yet in its options.
-fn plan_explain_statement(
+fn plan_explain_statement_options(
     e: &pg_query::protobuf::ExplainStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
@@ -14486,10 +14523,12 @@ fn plan_explain_statement(
     parsed.map_err(option_error)?;
     options.timing = options.analyze && timing.unwrap_or(true);
     options.summary = summary.unwrap_or(options.analyze);
+    cancel::check()?;
     let mut query = analysed.ok_or_else(|| Error::Parse("EXPLAIN without a statement".into()))?;
     // A one-member IN list is its comparison from parse analysis on
     // (`transformAExprIn`, RP-1242).
     in_single::compare_single_members(&mut query)?;
+    cancel::check()?;
     // A one-row constant FROM / USING subquery is pulled up (RP-435).
     dml_pullup::pull_up_constant_subqueries(&mut query)?;
     // So is one in a SELECT's FROM beside another item, which leaves the
@@ -14508,6 +14547,7 @@ fn plan_explain_statement(
     if !options.analyze {
         options.modify_table = dml_pullup::dml_join_as_select(&mut query);
     }
+    cancel::check()?;
     // A join alias's columns are its sides' own (RP-471).
     join_alias::flatten_join_aliases(&mut query, lookup)?;
     // A simple FROM-subquery is merged into its parent (RP-422), and so
@@ -14516,6 +14556,7 @@ fn plan_explain_statement(
     if !options.analyze {
         subquery_pullup::pull_up_lone_view(&mut query, lookup)?;
     }
+    cancel::check()?;
     subquery_pullup::pull_up_simple_subquery(&mut query, lookup)?;
     // So is a view, a CTE or a subquery that is a JOIN's side, before any
     // join is planned or removed (RP-1157). Under ANALYZE the statement
@@ -14523,12 +14564,14 @@ fn plan_explain_statement(
     if !options.analyze {
         subquery_pullup::pull_up_join_sides(&mut query, lookup);
     }
+    cancel::check()?;
     // A NOT EXISTS sublink is pulled up into an anti join (RP-980).
     if !options.analyze {
         if let Some(anti) = sublink_join::anti_join_of(&query, lookup) {
             query = anti;
         }
     }
+    cancel::check()?;
     // An IN / EXISTS sublink is pulled up into a semi join (RP-411).
     if !options.analyze {
         options.semi_join = sublink_join::semi_join_of(&query, lookup);
@@ -14540,6 +14583,7 @@ fn plan_explain_statement(
             }
         }
     }
+    cancel::check()?;
     // A LEFT JOIN nothing above it reads, to a table unique on its ON's
     // columns, is removed (`remove_useless_joins`, RP-1060). Each is
     // planned without the join; the server, which knows the unique
@@ -14617,6 +14661,7 @@ fn plan_explain_statement(
             }));
         }
     }
+    cancel::check()?;
     // The WHERE's constants are simplified before anything is planned
     // (`eval_const_expressions`, `canonicalize_qual`; RP-409).
     options.dummy_relation = const_quals::simplify_statement(&mut query, lookup)?;
@@ -14634,6 +14679,7 @@ fn plan_explain_statement(
         }
         options.nullable_gate = reduce_left_join_on_classes(&mut query, lookup);
     }
+    cancel::check()?;
     // An uncorrelated scalar subquery a qual compares with is an
     // InitPlan, printed as its parameter (RP-440).
     let init_sublinks = if options.analyze {
@@ -14643,9 +14689,11 @@ fn plan_explain_statement(
         options.init_plans = plans;
         sublinks
     };
+    cancel::check()?;
     let scan_quals = ruleutils::with_init_plans(&init_sublinks, || {
         explain_scan_quals(&query, lookup).unwrap_or_default()
     });
+    cancel::check()?;
     options.scan_alias = scan_alias(&query);
     options.cte_scan_qual = explain_cte_scan_qual(&query, lookup);
     (options.series_scan, options.series_qual) = match &query {
@@ -14757,21 +14805,26 @@ fn plan_explain_statement(
         N::SelectStmt(s) if options.verbose => ruleutils::explain_verbose_nested_join(s, lookup),
         _ => None,
     };
+    cancel::check()?;
     let scan_or_arms = explain_scan_or_arms(&query, lookup).unwrap_or_default();
     options.scan_in_lengths = explain_scan_in_lengths(&query, lookup).unwrap_or_default();
     options.scan_array_quals = explain_scan_array_quals(&query, lookup);
+    cancel::check()?;
     options.scan_patterns = explain_scan_patterns(&query, lookup).unwrap_or_default();
     options.scan_array_cmp_filter = explain_scan_array_cmp_filter(&query, lookup);
+    cancel::check()?;
     // A comparison of an array column with a constant is estimated from
     // `scan_array_cmp_filter`, so it is not an expression's conjunct here.
     options.scan_expr_quals = {
         let _filters = ArrayCompareAsFilter::set();
         explain_scan_expr_quals(&query, lookup)
     };
+    cancel::check()?;
     options.join_expr_quals = explain_join_expr_quals(&query, lookup).unwrap_or_default();
     options.join_on_expr_quals = explain_join_on_expr_quals(&query, lookup).unwrap_or_default();
     let setop_quals = explain_setop_quals(&query, lookup).unwrap_or_default();
     options.subquery_quals = explain_subquery_quals(&query, lookup).unwrap_or_default();
+    cancel::check()?;
     let mut join_cond_splits = Vec::new();
     // An InitPlan's parameter in an ON conjunct is placed and printed as
     // the WHERE's is (RP-440).
@@ -14869,18 +14922,26 @@ fn plan_explain_statement(
             _ => Vec::new(),
         })
     })?;
+    cancel::check()?;
     let join_conds = barrier_view::in_from_order(&query, join_conds, &mut join_cond_splits);
     // A FROM-less SELECT's target list, as VERBOSE prints its `Result`'s
     // Output (RP-1744); an InitPlan's too, which is planned here on its own.
+    // Deparsed only under VERBOSE, as `ExplainNode` calls `show_plan_tlist`
+    // only then: over a 400,000-item `IN` list the deparse alone took a
+    // debug build 1.3 s, in which no cancel was seen (RP-303). An InitPlan
+    // is planned through an EXPLAIN without options, and prints its Output
+    // under the VERBOSE of the statement it belongs to.
     let result_tlist = match &query {
         N::SelectStmt(s)
-            if s.from_clause.is_empty()
+            if explain_verbose()
+                && s.from_clause.is_empty()
                 && s.op == pg_query::protobuf::SetOperation::SetopNone as i32 =>
         {
             Some(s.target_list.clone())
         }
         _ => None,
     };
+    cancel::check()?;
     // Without ANALYZE the statement is planned and not run.
     let mut inner = if options.analyze {
         plan_node(query, lookup, params)?
@@ -38544,6 +38605,7 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
     let where_true = where_true && limit != Some(0) && offset < 1;
     let mut columns: Vec<(String, ConstCol, String, i32)> = Vec::new();
     for t in &s.target_list {
+        cancel::check()?;
         let before = columns.len();
         match plan_const_target(t, params, &mut columns) {
             // Parse analysis evaluates nothing: an error only evaluating
@@ -38574,6 +38636,7 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
             r => r?,
         }
     }
+    cancel::check()?;
     let untyped: Vec<bool> = s
         .target_list
         .iter()

@@ -1717,16 +1717,22 @@ per query.
       (206 s). Found 2026-12-18 while measuring RP-1227.
       Verify: tests/backlog/test_rp_expression_join_keys.py::test_an_expression_over_two_relations_is_a_hash_clause
       Backlog-ID: RP-2129
-- [ ] **A Nested Loop whose inner table an ON-clause restriction filters
-      keeps the unfiltered table outer, where PostgreSQL puts the filtered
-      one there.** `select f.c, e.t from e join f on e.a > f.a and f.c % 2
-      = 0 order by f.a desc` (3,000 and 60 rows, analysed) is in
-      PostgreSQL 15.20 a Nested Loop over `Seq Scan on f` (its Filter)
-      outer and `Seq Scan on e` inner, with no Materialize; this server
-      draws `e` outer and the filtered `f` inner, and its rows reach the
-      Sort in that other order, so its tied rows differ too. Found while
-      working RP-1227.
-      Verify: tests/backlog/test_rp_sort_ties.py::test_a_filtered_side_is_the_nested_loops_outer
+- [ ] **A join of two tables with no equality runs its loop in the
+      written order, not the plan's.** EXPLAIN draws the Nested Loop the
+      cost model picks: `select f.c, e.b from f join e on e.a > f.a`
+      (`e` 3,000 rows, `f` 60, analysed) is `e` outer over a Materialize
+      of `f`, and `e join f on e.a > f.a and f.c % 2 = 0` the filtered `f`
+      (one row estimated) outer, both as PostgreSQL 15.20 plans them. The
+      rows still come out of the written order's loop (`f` outer in the
+      first, `e` in the second), so their sequence differs, and under a
+      Sort (`... order by f.a desc`) so do the tied rows.
+      `general_join_method`, which puts a two-table join's inputs in the
+      plan's order at execution, declines a join with no equality key, and
+      `plain_leaf_table` a side filtered by an expression comparison, whose
+      quals only EXPLAIN carries (`join_expr_quals`). Found while working
+      RP-1227; the plan EXPLAIN draws is fixed, and pinned by
+      `test_a_filtered_side_is_the_nested_loops_outer`.
+      Verify: tests/backlog/test_rp_sort_ties.py::test_a_join_of_no_equality_runs_in_the_plans_order
       Backlog-ID: RP-2128
 
 - [ ] **A user aggregate has no schema.** `create aggregate s.agg(int)
@@ -3446,6 +3452,32 @@ a regression test.
       while working RP-1742.
       Verify: tests/backlog/test_rp_target_initplans.py::test_analyze_draws_a_quals_initplan
       Backlog-ID: RP-2059
+
+- [ ] **EXPLAIN draws no InitPlan for a FROM-less statement's WHERE
+      subquery, a select-list EXISTS, or a function scan's qual.**
+      `explain (costs off) select 1 where 1 = (select 1)` and `explain
+      (costs off) select exists (select 1)` answer 0A000 `SubLink is not
+      supported yet`, and `explain (costs off) select * from
+      generate_series(1,3) g where g = (select 2)` prints `Filter: (g = (
+      SELECT 2))` with no InitPlan. PostgreSQL 15.20 draws `Result` with
+      `One-Time Filter: (1 = $0)`, a bare `Result`, and `Filter: (g = $0)`
+      on the Function Scan, each over `InitPlan 1 (returns $0)` and its
+      `Result`. The statements themselves return PostgreSQL's rows; only
+      their EXPLAIN differs. Found while working RP-303.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_an_initplan_over_a_from_less_or_function_scan_is_drawn
+      Backlog-ID: RP-2131
+
+- [ ] **EXPLAIN draws a FROM-less subquery alone in FROM as a Subquery
+      Scan.** `explain (costs off) select * from (select 1 as a, 2 as b) s`,
+      and `with c as (select 1 as a) select * from c`, whose CTE is
+      inlined, print `Subquery Scan` over the subquery's `Result`;
+      PostgreSQL 15.20 pulls the subquery up (`pull_up_simple_subquery`)
+      and prints the `Result` alone, under VERBOSE with `Output: 1, 2`.
+      RP-1107 and RP-1161 pull up such a subquery only beside another FROM
+      item (`dml_pullup.rs`). The rows already match. Found while working
+      RP-303.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_from_less_subquery_alone_is_pulled_up
+      Backlog-ID: RP-2132
 
 - [ ] **EXPLAIN draws no InitPlan for a scalar subquery in a write, a
       VALUES list or a UNION's arm.** `explain (costs off) select (select
@@ -7596,19 +7628,15 @@ analysed tables.
 All measured on a private PostgreSQL 15.20 cluster (`e`, `k` analysed, 1000
 rows each, `k.a` the primary key).
 
-- [ ] **A join beside an expression comparison is unpriced as a nested
-      loop, over an index range, and as a LEFT JOIN with an `IS NULL`
-      filter.** `explain select e.b from e cross join k where length(e.b) >
-      1` prints every cost zero; PostgreSQL prints `Nested Loop
-      (cost=0.00..4198.33 rows=333000 width=3)` over `k` and a Materialize
-      of `e`. `e join k on e.a <> k.a` is the same with its Join Filter;
-      `on e.a < k.a` reads `k` by `Index Only Scan using k_pkey`, `Index
-      Cond: (a > e.a)`; and `e left join k on e.a = k.a where
-      length(e.b) > 1 and k.b is null` is a Hash Right Join. Each is an
-      unpriced join in its written order here, under an aggregate too.
-      (`on e.a = k.a where e.b || 'x' = 'v1x' and k.a < 50`, a Merge
-      Join, is priced since RP-1714.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cross join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a not-equal join beside an expression qual is priced], tests/backlog/test_rp_explain_costs.py::test_plan[an inequality join beside an expression qual reads the index], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
+- [ ] **A LEFT JOIN with an `IS NULL` filter beside an expression
+      comparison is unpriced.** `explain select e.b from e left join k on
+      e.a = k.a where length(e.b) > 1 and k.b is null` is a Hash Right
+      Join on PostgreSQL, `cost=24.16..46.24 rows=1`; here it is an
+      unpriced join in its written order. (A cross join, a `<>` join and
+      a `<` join beside such a comparison are priced since RP-2128, and
+      `on e.a = k.a where e.b || 'x' = 'v1x' and k.a < 50`, a Merge Join,
+      since RP-1714.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
       Backlog-ID: RP-1565
 
 - [ ] **A HAVING prints no `Filter`.** `explain (costs off) select count(*)

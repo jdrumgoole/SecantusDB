@@ -177,8 +177,11 @@ def test_a_spilled_sort_of_a_computed_column_leaves_ties_where_postgres_does(
     assert _digest(w_table, "4MB", sql) == (count, digest)
 
 
-@pytest.mark.backlog("RP-2128")
+@pytest.mark.backlog_fixed("RP-2128")
 def test_a_filtered_side_is_the_nested_loops_outer(tables: Any) -> None:
+    """EXPLAIN puts the filtered side outer, as the cost model picks it:
+    the Sort lifted off a join of no equality, and a side's expression
+    comparison priced in its scan."""
     with tables.connect() as conn:
         conn.autocommit = True
         plan = [
@@ -197,3 +200,29 @@ def test_a_filtered_side_is_the_nested_loops_outer(tables: Any) -> None:
         "              Filter: ((c % 2) = 0)",
         "        ->  Seq Scan on e",
     ]
+
+
+@pytest.mark.backlog("RP-2128")
+@pytest.mark.parametrize(
+    ("sql", "count", "digest"),
+    [
+        # `e` outer, `f` materialized, as PostgreSQL plans it: the written
+        # order puts `f` first.
+        ("select f.c, e.b from f join e on e.a > f.a", 146799, "2fa3645670b3119b"),
+        # The filtered `f` outer.
+        ("select f.c, e.b from e join f on e.a > f.a and f.c % 2 = 0", 73237, "226db4f1fbfd2fd6"),
+        # The same join under a Sort: its tied rows in the order the loop
+        # gave them.
+        (
+            "select f.c, e.t from e join f on e.a > f.a and f.c % 2 = 0 order by f.a desc",
+            73237,
+            "3df42484d5555ae1",
+        ),
+    ],
+)
+def test_a_join_of_no_equality_runs_in_the_plans_order(
+    tables: Any, sql: str, count: int, digest: str
+) -> None:
+    """The loop's outer side is the one the plan reads first, not the one
+    written first."""
+    assert _digest(tables, "4MB", sql) == (count, digest)

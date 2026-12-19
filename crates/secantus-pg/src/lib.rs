@@ -8761,21 +8761,26 @@ impl PgHandler {
             .iter()
             .map(|t| secantus_pgplan::display_type(t))
             .collect();
-        let result_types = self
-            .describe_fields(&sql, declared.len(), &declared)
-            .ok()
-            .flatten()
-            .map(|fields| {
-                fields
-                    .iter()
-                    .map(|f| {
-                        let ty = f.datatype();
-                        internal_type_name(ty)
-                            .map(|n| secantus_pgplan::display_type(&n))
-                            .unwrap_or_else(|| ty.name().to_string())
-                    })
-                    .collect()
-            });
+        // The expression walks are cancellation points here too, as in
+        // `analyse_at_parse`'s describe: an EXPLAIN is analysed at Execute,
+        // so this describe is most of its named Parse, and the Parse's own
+        // check after the record takes what a walk saw (RP-303).
+        let result_types = secantus_pgplan::cancel::with_walk_checks(|| {
+            self.describe_fields(&sql, declared.len(), &declared)
+        })
+        .ok()
+        .flatten()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|f| {
+                    let ty = f.datatype();
+                    internal_type_name(ty)
+                        .map(|n| secantus_pgplan::display_type(&n))
+                        .unwrap_or_else(|| ty.name().to_string())
+                })
+                .collect()
+        });
         PreparedRecord {
             name: stmt.id.clone(),
             query: sql.clone(),
@@ -53793,6 +53798,10 @@ impl PgHandler {
                         .iter()
                         .all(|c| c.name.starts_with("Seq Scan on "));
                     if let Statement::Select(sel) = stmt {
+                        // Under a Sort lifted off it, the join is its
+                        // cheapest path unordered, the Sort priced over
+                        // it below (RP-1056), as the hash join is.
+                        let sel = joined_sort.as_ref().unwrap_or(sel);
                         if let Some(est) = self.nest_loop_estimate(sel).or_else(|| {
                             self.join_select_nest_loop_estimate(sel)
                                 .filter(|_| seq_scans)

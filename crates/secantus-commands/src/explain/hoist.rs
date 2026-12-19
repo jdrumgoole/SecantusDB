@@ -1790,6 +1790,10 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
         break;
     }
     sorts_move_ahead(&mut out);
+    // A `$sort` that has moved ahead of a join now stands beside the one it
+    // overrides, and the optimizer erases the first (`DocumentSourceSort::
+    // doOptimizeAt`; measured 8.2.11, RM-827: `[$sort, $lookup, $sort]`).
+    out = drop_overridden_sorts(&out);
     // Listed as the second pass copies, ahead of the `$match`es it joins.
     list_matches_ahead_of_redacts(&mut out);
     join_matches(&mut out);

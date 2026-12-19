@@ -282,7 +282,6 @@ pub(super) fn build(
         && sort.is_none()
         && group.is_none()
         && collation.is_none()
-        && reads.is_none()
         && !nothing;
     if joins.is_empty() || (front.seek.as_ref().is_some_and(|s| !s.fetched) && !covered) {
         return None;
