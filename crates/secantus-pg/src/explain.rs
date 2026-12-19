@@ -3917,6 +3917,44 @@ pub(crate) fn draw_project_set_result(
     true
 }
 
+/// A FROM-less aggregate reads the one row of `over_one_row`'s derived
+/// table, `(select 1) "*one*"` -- under a WHERE, twice over -- which
+/// PostgreSQL never has: its Aggregate reads the statement's own `Result`
+/// (RP-2140). Draws that `Result` in place of the chain of Subquery
+/// Scans, with `input`'s `One-Time Filter` and estimate (`select where
+/// <the WHERE>`, no columns). Returns its estimate; `None` where the tree
+/// has no such scan.
+pub(crate) fn pull_up_one_row(
+    root: &mut PlanNode,
+    input: &secantus_pgplan::SelectConstant,
+) -> Option<crate::scan_estimate::Estimate> {
+    const ONE: &str = "Subquery Scan on *one*";
+    fn chain(n: &PlanNode) -> bool {
+        n.name == ONE
+            && n.details.is_empty()
+            && n.children.len() == 1
+            && (chain(&n.children[0])
+                || (n.children[0].name == "Result"
+                    && n.children[0].children.is_empty()
+                    && n.children[0].details.is_empty()))
+    }
+    fn find(n: &mut PlanNode) -> Option<&mut PlanNode> {
+        if chain(n) {
+            return Some(n);
+        }
+        n.children.iter_mut().find_map(find)
+    }
+    let scan = find(root)?;
+    let mut result = PlanNode::new("Result");
+    if let Some(f) = &input.one_time_filter {
+        result.details.push(("One-Time Filter".into(), f.clone()));
+    }
+    let estimate = crate::scan_estimate::result_estimate(input)?;
+    result.estimate = Some(estimate);
+    *scan = result;
+    Some(estimate)
+}
+
 /// A FROM function answered at plan time is planned as its rows' VALUES
 /// list under a Subquery Scan; PostgreSQL prints the `Function Scan` it
 /// runs (RP-475).
@@ -9650,6 +9688,8 @@ mod heap_fetches_tests {
             verbose: false,
             verbose_scan: None,
             verbose_agg: None,
+            from_less_agg_output: None,
+            from_less_agg_input: None,
             verbose_join: None,
             verbose_chain: None,
             verbose_nested: None,

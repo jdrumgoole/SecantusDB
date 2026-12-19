@@ -3509,17 +3509,30 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_column_equated_with_a_constant_sorts_nothing
       Backlog-ID: RP-2139
 
-- [ ] **EXPLAIN of a FROM-less aggregate reads a `Subquery Scan on
-      *one*`, priced at zeros.** `explain (costs off) select count(*)`
-      prints `Aggregate` over `Subquery Scan on *one*` over `Result`, and
-      `explain select count(*)` every node `(cost=0.00..0.00 rows=0
-      width=0)`; PostgreSQL 15.20 prints `Aggregate (cost=0.01..0.02 rows=1
-      width=8)` over `Result (cost=0.00..0.01 rows=1 width=0)`. The
-      planner reads a FROM-less aggregate from a one-row derived table
-      (`over_one_row`), which EXPLAIN draws as written. An EXISTS or
-      scalar subquery of one shows it too. Found while working RP-2131.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_from_less_aggregate_reads_a_result
-      Backlog-ID: RP-2140
+- [ ] **EXPLAIN of a plain aggregate under a LIMIT or an ORDER BY is
+      unpriced.** `explain select count(*) from generate_series(1,3) limit
+      1` prints every node `(cost=0.00..0.00 rows=0 width=0)`, as does
+      `select max(a) from n limit 2` and `select count(*) limit 1`;
+      PostgreSQL 15.20 prices the `Limit` as the `Aggregate` under it
+      (`Limit (cost=0.04..0.05 rows=1 width=8)`). `explain select count(*)
+      order by 1` (or `from n order by 1`) draws the Sort over a `Subquery
+      Scan on __agg`, every node zeros, where PostgreSQL prints `Sort
+      (cost=0.03..0.04 rows=1 width=8)` straight over the Aggregate; the
+      `__agg` scan of a GROUP BY is RP-1992. Found while working
+      RP-2140.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_plain_aggregate_under_a_limit_or_order_by_is_priced
+      Backlog-ID: RP-2142
+
+- [ ] **EXPLAIN of an aggregate of two arguments is unpriced.** `explain
+      select string_agg('a', ',')` prints the `Aggregate` at zeros, as
+      does `select string_agg(b, ',') from n`; PostgreSQL 15.20 prints
+      `(cost=0.02..0.03 rows=1 width=32)` and `(cost=1.50..1.51 rows=1
+      width=32)`: its transition and final functions, `procost` 1 each.
+      `scan_estimate::agg_clause_costs_of` resolves the `pg_aggregate` row
+      of a call of one argument only (and of none of `string_agg`'s
+      names). Found while working RP-2140.
+      Verify: tests/backlog/test_rp_found_rp303.py::test_a_two_argument_aggregate_is_priced
+      Backlog-ID: RP-2143
 
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs
@@ -7726,8 +7739,12 @@ rows each, `k.a` the primary key).
       from e having count(*) > 0` prints `Aggregate` over `Seq Scan on e`;
       PostgreSQL prints `Filter: (count(*) > 0)` under the Aggregate, and
       under a HashAggregate's `Group Key` for `group by e.b having count(*)
-      > 0`. With costs on, the plan is unpriced too.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a having prints its filter], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped having prints its filter]
+      > 0`. With costs on, the plan is unpriced too. With no FROM, `select
+      count(*) having count(*) > 0` prints no `Filter` either, and `select
+      1 having count(*) > 0` or `having false` reads the Aggregate through
+      a `Subquery Scan on *grp*` (`__grp`); PostgreSQL prints `Aggregate`
+      with `Filter:` straight over the `Result`.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a having prints its filter], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped having prints its filter], tests/backlog/test_rp_found_rp303.py::test_a_from_less_having_is_the_aggregates_filter
       Backlog-ID: RP-1566
 
 - [ ] **An aggregate over a subquery that joins prints a `Result`.**
