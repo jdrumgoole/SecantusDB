@@ -527,17 +527,33 @@ pub fn dims_text(v: &Bson) -> Option<String> {
     )
 }
 
-fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
-    let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
-    // The functions that only read an array's shape borrow it: the array
-    // can be an `array_agg` of every input row (RP-1227).
-    let borrowed = |i: usize| args.get(i).unwrap_or(&Bson::Null);
+/// Whether `name` only reads its array's shape, which [`shape_call`] reads
+/// from a borrowed array.
+pub fn is_shape_reader(name: &str) -> bool {
+    matches!(
+        name,
+        "array_length"
+            | "array_upper"
+            | "array_lower"
+            | "cardinality"
+            | "array_ndims"
+            | "array_dims"
+    )
+}
+
+/// A function that only reads an array's shape ([`is_shape_reader`]), over
+/// the array `a` and its other arguments `rest`: the array is borrowed, as
+/// it can be an `array_agg` of every input row (RP-1227), and a row's array
+/// is read where it lies (RP-2133). `a` is a plain array or NULL, never one
+/// with lower bounds.
+pub fn shape_call(name: &str, a: &Bson, rest: &[Bson]) -> Result<Bson> {
+    let arity = 1 + rest.len();
     match name {
         "array_length" | "array_upper" | "array_lower" => {
-            if args.len() != 2 {
+            if arity != 2 {
                 return Err(wrong_args(name));
             }
-            let (a, d) = (borrowed(0), borrowed(1));
+            let d = &rest[0];
             if *a == Bson::Null || *d == Bson::Null {
                 return Ok(Bson::Null);
             }
@@ -553,10 +569,9 @@ fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
             }))
         }
         "cardinality" => {
-            if args.len() != 1 {
+            if arity != 1 {
                 return Err(wrong_args(name));
             }
-            let a = borrowed(0);
             if *a == Bson::Null {
                 return Ok(Bson::Null);
             }
@@ -566,10 +581,9 @@ fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
             ))
         }
         "array_ndims" => {
-            if args.len() != 1 {
+            if arity != 1 {
                 return Err(wrong_args(name));
             }
-            let a = borrowed(0);
             if *a == Bson::Null {
                 return Ok(Bson::Null);
             }
@@ -587,10 +601,9 @@ fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
             })
         }
         "array_dims" => {
-            if args.len() != 1 {
+            if arity != 1 {
                 return Err(wrong_args(name));
             }
-            let a = borrowed(0);
             if *a == Bson::Null {
                 return Ok(Bson::Null);
             }
@@ -602,6 +615,19 @@ fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
                 Bson::String(dims.iter().map(|d| format!("[1:{d}]")).collect())
             })
         }
+        _ => Err(Error::Internal(format!(
+            "{name} does not read an array's shape"
+        ))),
+    }
+}
+
+fn call_plain(name: &str, args: &[Bson]) -> Result<Bson> {
+    let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
+    match name {
+        _ if is_shape_reader(name) => match args.split_first() {
+            Some((a, rest)) => shape_call(name, a, rest),
+            None => Err(wrong_args(name)),
+        },
         "array_to_string" => array_to_string(name, args),
         "string_to_array" => string_to_array(name, args),
         "array_position" | "array_positions" => array_position(name, args),

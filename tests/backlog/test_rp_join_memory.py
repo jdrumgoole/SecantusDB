@@ -388,6 +388,23 @@ def test_a_subscript_of_array_agg_over_a_join_holds_only_its_values(own_pg: Any)
     _assert_bounded(before, rise, "subscripting an array of 194,950 integers")
 
 
+@pytest.mark.backlog_fixed("RP-2133")
+def test_columns_over_a_subquerys_array_hold_it_once(own_pg: Any) -> None:
+    """Each select-list expression over a FROM subquery's column copied the
+    row's value to read it, and the copies of an `array_agg` of 194,950
+    integers were held together: +86 MB for three such columns, +65 MB for
+    the two `test_a_subscript_of_array_agg_over_a_join_holds_only_its_values`
+    reads (2026-12-19), PostgreSQL's Vars reading the row's slot in place.
+    PostgreSQL 15.20 answers (194950, True, 194950)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select cardinality(x), x[1] is not null, array_length(x, 1)"
+        " from (select array_agg(e.a) x from e join f on e.a > f.a) s",
+    )
+    assert rows == [(194950, True, 194950)]
+    _assert_bounded(before, rise, "reading an array of 194,950 integers in three columns")
+
+
 @pytest.mark.backlog_fixed("RP-1227")
 def test_string_agg_over_a_join_holds_only_its_text(own_pg: Any) -> None:
     """`string_agg` kept every value, and then a document of each (+120 MB,

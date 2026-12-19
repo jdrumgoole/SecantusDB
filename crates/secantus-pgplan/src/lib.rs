@@ -23342,12 +23342,19 @@ pub fn apply_row_expr_in_place(expr: &ColumnExpr, row: &mut Document) -> Result<
     let ColumnExpr::Row { fields, widths, .. } = expr else {
         return Err(Error::Unsupported("not a row expression".into()));
     };
+    // A field two slots read is lent to neither: each copies it, where a
+    // second would read the NULL lending leaves in the row.
+    let lendable: Vec<bool> = fields
+        .iter()
+        .map(|(_, f, _)| fields.iter().filter(|(_, g, _)| g == f).count() == 1)
+        .collect();
     let mut lent: Vec<Option<Bson>> = fields
         .iter()
         .enumerate()
         .map(|(i, (_, f, _))| match row.get_mut(f) {
             Some(v)
-                if widths.get(i).copied().flatten().is_none()
+                if lendable[i]
+                    && widths.get(i).copied().flatten().is_none()
                     && !matches!(v, Bson::DateTime(_)) =>
             {
                 Some(std::mem::replace(v, Bson::Null))
@@ -43438,6 +43445,24 @@ fn regexp_replace(args: &[Bson]) -> Result<Bson> {
         replacement.as_str(),
         flags.contains('g'),
     )?))
+}
+
+/// [`apply_column_expr`] over a value it reads where it lies: a function
+/// that only reads its array's shape (`cardinality(x)`), called on a plain
+/// array, which can be an `array_agg` of every input row (RP-2133). `None`
+/// for any other expression, which owns its value.
+pub fn apply_column_expr_borrowed(expr: &ColumnExpr, value: &Bson) -> Option<Result<Bson>> {
+    let ColumnExpr::Call { name, args, .. } = expr else {
+        return None;
+    };
+    if !arrays::is_shape_reader(name) || !matches!(value, Bson::Array(_)) {
+        return None;
+    }
+    let (None, rest) = args.split_first()? else {
+        return None;
+    };
+    let rest = rest.iter().cloned().collect::<Option<Vec<Bson>>>()?;
+    Some(arrays::shape_call(name, value, &rest))
 }
 
 /// Apply one computed-column expression to a row's stored value. The wire
