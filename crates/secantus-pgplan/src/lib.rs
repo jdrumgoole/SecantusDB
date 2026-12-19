@@ -14535,7 +14535,11 @@ fn plan_explain_statement_options(
     // join tree but not the range table (RP-1107). Under ANALYZE the
     // statement runs as written.
     if !options.analyze {
-        if let Some(pulled) = dml_pullup::pull_up_select_constant_subqueries(&query) {
+        // A WITH whose one CTE is the FROM is its inlined subquery
+        // (RP-2132).
+        if let Some(pulled) = dml_pullup::pull_up_select_constant_subqueries(&query)
+            .or_else(|| dml_pullup::pull_up_lone_inlined_cte(&query))
+        {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(pulled) }));
             return join_removal::with_joins_removed(&[], &[], || {
