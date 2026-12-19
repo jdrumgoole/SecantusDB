@@ -362,16 +362,60 @@ def test_a_sorted_select_over_a_searched_chain_does_not_hold_its_rows(own_pg: An
     _assert_bounded(before, rise, "sorting a searched chain's 198,835 rows")
 
 
-@pytest.mark.backlog("RP-1227")
+@pytest.mark.backlog_fixed("RP-1227")
 def test_array_agg_over_a_join_holds_only_its_values(own_pg: Any) -> None:
-    """`array_agg` keeps its values, as PostgreSQL does, but decoded, and
-    copies them for the function over it (+110 MB, 2026-11-30, for 194,950
-    integers); PostgreSQL's state keeps each as a Datum of 8 bytes."""
+    """`array_agg` kept its values decoded, and copied them for the function
+    over it (+110 MB, 2026-11-30, for 194,950 integers). Its state is now
+    each value's Datum, as PostgreSQL's `ArrayBuildState` keeps them, and
+    the expression over it reads the array where it lies."""
     rows, before, rise = _rows_and_rise(
         own_pg, "select array_length(array_agg(e.a), 1) from e join f on e.a > f.a"
     )
     assert rows == [(194950,)]
     _assert_bounded(before, rise, "collecting 194,950 integers")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+def test_a_subscript_of_array_agg_over_a_join_holds_only_its_values(own_pg: Any) -> None:
+    """A subscript copied the array it read, twice: the row's value, then
+    the array without its bounds (+86 MB, 2026-12-18). PostgreSQL 15.20
+    answers (2, 2000)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select (array_agg(e.a))[1], (array_agg(e.a))[194950] from e join f on e.a > f.a",
+    )
+    assert rows == [(2, 2000)]
+    _assert_bounded(before, rise, "subscripting an array of 194,950 integers")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+def test_string_agg_over_a_join_holds_only_its_text(own_pg: Any) -> None:
+    """`string_agg` kept every value, and then a document of each (+120 MB,
+    2026-11-30). Its state is now the text made so far, as
+    `string_agg_transfn` appends to its StringInfo. The length and MD5 are
+    PostgreSQL 15.20's (a private cluster)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        "select length(string_agg(e.a::text, ',')), md5(string_agg(e.a::text, ','))"
+        " from e join f on e.a > f.a",
+    )
+    assert rows == [(875012, "7d64793e634953b3a4a7c4a6b7a09722")]
+    _assert_bounded(before, rise, "joining 194,950 texts")
+
+
+@pytest.mark.backlog_fixed("RP-1227")
+@pytest.mark.parametrize("func", ["json_agg", "jsonb_agg"])
+def test_json_agg_over_a_join_holds_only_its_elements(own_pg: Any, func: str) -> None:
+    """`json_agg` and `jsonb_agg` kept every value, and then a document of
+    each (+162 MB, 2026-11-30). `json_agg`'s state is now the array's text,
+    as `json_agg_transfn` keeps it, and `jsonb_agg`'s the parsed elements.
+    The length and MD5 are PostgreSQL 15.20's (a private cluster)."""
+    rows, before, rise = _rows_and_rise(
+        own_pg,
+        f"select length({func}(e.a)::text), md5({func}(e.a)::text) from e join f on e.a > f.a",
+    )
+    assert rows == [(1069963, "ef25871e8146907d8dacca67ab4a9972")]
+    _assert_bounded(before, rise, f"collecting {func} of 194,950 integers")
 
 
 @pytest.mark.backlog_fixed("RP-1227")
