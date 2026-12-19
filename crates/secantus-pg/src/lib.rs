@@ -53798,6 +53798,10 @@ impl PgHandler {
                         .iter()
                         .all(|c| c.name.starts_with("Seq Scan on "));
                     if let Statement::Select(sel) = stmt {
+                        // Under a Sort lifted off it, the join is its
+                        // cheapest path unordered, the Sort priced over
+                        // it below (RP-1056), as the hash join is.
+                        let sel = joined_sort.as_ref().unwrap_or(sel);
                         if let Some(est) = self.nest_loop_estimate(sel).or_else(|| {
                             self.join_select_nest_loop_estimate(sel)
                                 .filter(|_| seq_scans)

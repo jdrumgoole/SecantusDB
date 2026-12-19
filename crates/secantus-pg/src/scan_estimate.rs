@@ -1076,8 +1076,19 @@ impl PgHandler {
                             .iter()
                             .any(|k| columns.iter().any(|(c, _)| c == k))
                 });
-            if leaf.residual.is_some()
-                || leaf.sub.is_some()
+            // A residual is priced where it is the expression comparisons
+            // the join's WHERE (or an inner join's ON) pushed to this scan
+            // (RP-423), as a hash join's side prices it (RP-2128): over a
+            // table with no index, whose one path is its Seq Scan, the
+            // comparisons its Filter.
+            let exprs = match &leaf.residual {
+                None => Vec::new(),
+                Some(_) if !indexes.iter().any(|ix| ix.table.name == leaf.table) => {
+                    join_exprs_of(leaf_alias(node)?)?
+                }
+                Some(_) => return None,
+            };
+            if leaf.sub.is_some()
                 || leaf.series.is_some()
                 || leaf.join.is_some()
                 || !leaf.windows.is_empty()
@@ -1136,7 +1147,11 @@ impl PgHandler {
             // A side's own cheapest path may be an index path though a
             // join clause could parameterize it too: `add_path` keeps both,
             // and the loop weighs each (RP-1124).
-            let (scan, index) = self.scan_estimate(&leaf.table, &leaf.filter, &read)?;
+            let (scan, index) = if exprs.is_empty() {
+                self.scan_estimate(&leaf.table, &leaf.filter, &read)?
+            } else {
+                self.residual_scan_path(&leaf.table, &leaf.filter, &exprs, &read, &[])?
+            };
             let (width, None) = self.scan_estimate(&leaf.table, &Document::new(), &above)? else {
                 return None;
             };
