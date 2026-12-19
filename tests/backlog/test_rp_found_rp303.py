@@ -93,10 +93,6 @@ def test_a_from_less_subquery_of_another_shape_is_pulled_up(
             ],
         ),
         (
-            "explain (costs off) select exists (select 1)",
-            ["Result", "  InitPlan 1 (returns $0)", "    ->  Result"],
-        ),
-        (
             "explain (costs off) select * from generate_series(1,3) g where g = (select 2)",
             [
                 "Function Scan on generate_series g",
@@ -110,6 +106,96 @@ def test_a_from_less_subquery_of_another_shape_is_pulled_up(
 def test_an_initplan_over_a_from_less_or_function_scan_is_drawn(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The first two answer 0A000 `SubLink is not supported yet`; the third
+    """The first answers 0A000 `SubLink is not supported yet`; the second
     prints `Filter: (g = ( SELECT 2))` with no InitPlan (RP-2131)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2131")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (costs off) select exists (select 1)",
+            ["Result", "  InitPlan 1 (returns $0)", "    ->  Result"],
+        ),
+        (
+            "explain (costs off) select not exists (select 1)",
+            ["Result", "  InitPlan 1 (returns $0)", "    ->  Result"],
+        ),
+        (
+            "explain verbose select exists (select 1)",
+            [
+                "Result  (cost=0.01..0.02 rows=1 width=1)",
+                "  Output: $0",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select exists (select 1), (select 2)",
+            [
+                "Result  (cost=0.02..0.03 rows=1 width=5)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+    ],
+)
+def test_a_select_list_exists_is_an_initplan(query: str, expected: list[str], rust_pg: Any) -> None:
+    """Each answered 0A000 `SubLink is not supported yet` (RP-2131): an
+    EXISTS in the select list is an InitPlan of the subquery
+    `simplify_EXISTS_query` leaves, its target list dropped (`width=0`)."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2135")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("explain verbose select", ["Result  (cost=0.00..0.01 rows=1 width=0)"]),
+    ],
+)
+def test_an_empty_target_list_prints_no_output(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """It printed an empty `Output:` line (RP-2135); `show_plan_tlist`
+    prints nothing for an empty target list."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2136")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "explain (verbose, costs off) select 1 + (select 2)",
+            [
+                "Result",
+                "  Output: (1 + $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          Output: 2",
+            ],
+        ),
+        (
+            "explain (verbose, costs off) select not (select true)",
+            [
+                "Result",
+                "  Output: (NOT $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result",
+                "          Output: true",
+            ],
+        ),
+    ],
+)
+def test_a_select_list_initplan_is_drawn_verbose(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """They print `Output: NULL::integer` / `NULL::boolean`: the select
+    list's constant, folded with the parameter's NULL stand-in, not the
+    expression over `$0` (RP-2136)."""
     assert _plan(rust_pg, query) == expected

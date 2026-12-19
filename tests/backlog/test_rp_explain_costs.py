@@ -13042,6 +13042,26 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "v31:v31,v21:v31,v11:v31,v1:v31,v40:v40,v30:v40,v20:v40,v10:v40"
         ],
     ),
+    # Measured as above (RP-2131): a select list's EXISTS is an InitPlan of
+    # its subquery with the target list dropped (`width=0`), the Result
+    # charged for its first row alone (1.50 / 4 rows, `cost_subplan`); it
+    # answered 0A000 `SubLink is not supported yet`.
+    "a select list's exists is an initplan charged for one row": (
+        "RP-2131:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select exists (select b from n where a = 3 order by b limit 5)",
+        [
+            "Result  (cost=0.38..0.39 rows=1 width=1)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Seq Scan on n  (cost=0.00..1.50 rows=4 width=0)",
+            "          Filter: (a = 3)",
+        ],
+    ),
     "an aggregate over an analysed hash join with a join filter reads its plan's rows": (
         "RP-2027:fixed",
         _ANALYSED
