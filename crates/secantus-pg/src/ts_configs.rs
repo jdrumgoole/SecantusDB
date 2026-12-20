@@ -622,6 +622,7 @@ impl PgHandler {
                             AlterTableAction::DropColumn {
                                 name: c.name.clone(),
                                 if_exists: true,
+                                cascade: true,
                             },
                         ),
                     ));

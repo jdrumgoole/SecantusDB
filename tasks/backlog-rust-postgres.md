@@ -7781,19 +7781,6 @@ C.UTF-8).
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1420.py`.
 
-- [ ] **ALTER TABLE DROP COLUMN drops a column a view reads.** `create
-      view v as select a from t; alter table t drop column a` is 2BP01
-      `cannot drop column a of table t because other objects depend on
-      it` on PostgreSQL 15.20, DETAIL `view v depends on column a of
-      table t`, and the view still answers. Here the column goes and
-      `select * from v` is 42703 from then on; with CASCADE PostgreSQL
-      drops the view (`drop cascades to view v`). `dependency.rs`' walk
-      (RP-1420) already finds the view from the column: the targets it
-      reaches by a normal dependency are the ones to refuse or cascade
-      to, as `reportDependentObjects` does.
-      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_column_a_view_reads_is_not_dropped_without_cascade
-      Backlog-ID: RP-1739
-
 - [ ] **A dropped column's UNIQUE index stays in `pg_index`.** `create
       table t (a int, c int unique); alter table t drop column c`: on
       PostgreSQL 15.20 the constraint and its index go with the column

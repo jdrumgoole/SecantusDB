@@ -2697,6 +2697,8 @@ pub enum AlterTableAction {
     DropColumn {
         name: String,
         if_exists: bool,
+        /// `DROP COLUMN ... CASCADE`: what reads the column goes too.
+        cascade: bool,
     },
     /// `SET DEFAULT <literal>`, or `DROP DEFAULT` as `None`.
     SetDefault {
@@ -11156,6 +11158,8 @@ fn plan_alter_action(
         Ok(AT::AtDropColumn) => Ok(AlterTableAction::DropColumn {
             name: cmd.name.clone(),
             if_exists: cmd.missing_ok,
+            cascade: pg_query::protobuf::DropBehavior::try_from(cmd.behavior)
+                == Ok(pg_query::protobuf::DropBehavior::DropCascade),
         }),
         Ok(AT::AtColumnDefault) => {
             // `DROP DEFAULT` of a column of a domain removes only the

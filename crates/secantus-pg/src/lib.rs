@@ -38128,7 +38128,11 @@ impl PgHandler {
                     ))));
                 }
             }
-            A::DropColumn { name, if_exists } => {
+            A::DropColumn {
+                name,
+                if_exists,
+                cascade,
+            } => {
                 let Some(at) = def.columns.iter().position(|c| c.name == *name) else {
                     if *if_exists {
                         return Ok(None);
@@ -38138,6 +38142,14 @@ impl PgHandler {
                 // `ATExecDropColumn`: a partition key's column stays.
                 Self::refuse_partition_key_change(def, name, "drop")?;
                 let column = i64::from(def.attnum(at));
+                // `reportDependentObjects`: what reads the column by a normal
+                // dependency (a view) refuses the drop under RESTRICT; under
+                // CASCADE it goes when the rows are rewritten (RP-1739).
+                self.normal_dependents_of(
+                    &format!("column {name} of table {table}"),
+                    &self.column_addresses(table, column),
+                    *cascade,
+                )?;
                 self.report_auto_cascades(|| self.column_addresses(table, column))?;
             }
             A::SetDefault { column, .. }
@@ -38448,7 +38460,10 @@ impl PgHandler {
                     Ok(())
                 })
             }
-            A::DropColumn { name, .. } => {
+            A::DropColumn { name, cascade, .. } => {
+                if *cascade {
+                    self.drop_column_dependents(table, before, name)?;
+                }
                 self.move_column_grants(table, name, None)?;
                 // The field goes with the column, so re-adding the name later
                 // starts empty rather than finding the old values.
@@ -57918,6 +57933,7 @@ impl PgHandler {
                                                 secantus_pgplan::AlterTableAction::DropColumn {
                                                     name,
                                                     if_exists: true,
+                                                    cascade: true,
                                                 }
                                             })
                                             .collect(),
