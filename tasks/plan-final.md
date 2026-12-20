@@ -435,6 +435,16 @@ A line here is a finding one platform or server session cannot fix itself
   `_id` 3, 4 and 5 where the driver's expectation is 4 and 5 (the skip is
   not applied); `/bulkwrite/many_namespaces` ran to the 600 s test timeout
   (`Condition 'bwr.res' failed`). Neither failed in the 2026-10-16 report.
+- MongoDB-server store mode, Linux CI (`rust-storage
+  (storage-nonlogged)`, run 50568239810 job 156033877742, 2026-12-20, on
+  PR #3868, which changes no Rust; found by the Mac's PostgreSQL session):
+  `secantus-storage/tests/txn_budget.rs::without_the_budget_wiredtiger_rolls_the_transaction_back`
+  "ended in the insert after 23 MB with WriteConflict" where it asserts
+  `TransactionTooLargeForCache`. The lane passed on `main` at 400969417.
+  `cache_pressure_error_for` answers WriteConflict when the transaction's
+  `txn_bytes_dirty` is at most 0.75 of `cache_bytes_dirty_leaf`, so dirty
+  bytes the transaction does not own (a non-logged oplog written on another
+  session is the first suspect) can decide it.
 
 ## 7. Decisions (Joe, 2026-12-20)
 
