@@ -24064,6 +24064,85 @@ impl PgHandler {
         )
     }
 
+    /// The `pg_class` oid of a system catalog named `name` or
+    /// `pg_catalog.name`, when no relation of ours takes the name.
+    fn builtin_catalog_relation_oid(&self, names: &[String]) -> Option<i64> {
+        // `pg_catalog.x` or a bare `x` no relation of ours takes.
+        match names {
+            [n] if self.lookup(n).is_some() && Self::virtual_table(n).is_none() => return None,
+            [n] | [_, n] => Self::virtual_table(n)?,
+            _ => return None,
+        };
+        self.builtin_catalog_object_oid("pg_class", "relname", "relnamespace", names)
+    }
+
+    /// The `attnum` of column `col` of the built-in relation `oid`.
+    fn builtin_catalog_attnum(&self, oid: i64, col: &str) -> Option<i64> {
+        let def = Self::virtual_table("pg_attribute")?;
+        let rows = self.catalog_rows("pg_attribute")?;
+        let f = |c: &str| def.field_of(c).unwrap_or_default();
+        let (frel, fname, fnum) = (f("attrelid"), f("attname"), f("attnum"));
+        let found = rows.iter().find_map(|r| {
+            (r.get(&frel).and_then(crate::bson_i64) == Some(oid)
+                && r.get_str(&fname).ok() == Some(col))
+            .then(|| r.get(&fnum).and_then(crate::bson_i64))
+            .flatten()
+        });
+        found
+    }
+
+    /// The oids of the system catalogs a COMMENT was stored for, whose
+    /// `pg_description` rows name `pg_class` (RP-1659).
+    pub(crate) fn commented_builtin_relations(&self) -> HashSet<i64> {
+        self.storage
+            .find_matching(
+                self.db(),
+                Self::BUILTIN_PROC_COMMENT_COLLECTION,
+                &bson::doc! {"classoid": 1259_i64},
+            )
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|b| decode_doc(b).ok())
+            .filter_map(|d| d.get("oid").and_then(bson_i64))
+            .collect()
+    }
+
+    /// `COMMENT ON TABLE` / `COLUMN` of a system catalog: the catalog's
+    /// owner, the bootstrap superuser, may comment on it, and the row of
+    /// `pg_description` is keyed by its oid and column number (RP-1659).
+    fn comment_on_builtin_column(
+        &self,
+        kind: &str,
+        names: &[String],
+        oid: i64,
+        subid: i64,
+        comment: Option<String>,
+    ) -> PgWireResult<()> {
+        let name = Self::comment_relation(names);
+        self.check_owns_relation(
+            &name,
+            Some(if kind == "table" { "table" } else { "relation" }),
+        )?;
+        // The relation's own row keeps a document with no comment, so
+        // IS NULL keeps a description deleted, as for other built-ins; a
+        // column has none from initdb. `classoid` names `pg_class`.
+        let id = if subid == 0 {
+            oid.to_string()
+        } else {
+            format!("{oid}.{subid}")
+        };
+        let doc = match comment {
+            Some(c) => Some(bson::doc! {
+                "_id": &id, "oid": oid, "subid": subid, "classoid": 1259_i64, "comment": c,
+            }),
+            None if subid == 0 => Some(bson::doc! {
+                "_id": &id, "oid": oid, "subid": subid, "classoid": 1259_i64,
+            }),
+            None => None,
+        };
+        self.put_comment_doc(Self::BUILTIN_PROC_COMMENT_COLLECTION, &id, doc)
+    }
+
     /// The oid of a built-in row of a catalog, by its name (and, where the
     /// catalog has one, its `pg_catalog` namespace): `name` or
     /// `pg_catalog.name`.
@@ -24140,6 +24219,13 @@ impl PgHandler {
                 } else {
                     drop_kind::RelKind::ForeignTable
                 };
+                // A system catalog: `pg_description` keys its comment by
+                // the catalog's `pg_class` oid (RP-1659).
+                if kind == "table" {
+                    if let Some(oid) = self.builtin_catalog_relation_oid(names) {
+                        return self.comment_on_builtin_column(kind, names, oid, 0, comment);
+                    }
+                }
                 check_kind(&Self::comment_relation(names), right)?;
                 let (name, mut def) = table_of(names)?;
                 // `check_object_ownership`, once the object is found (RP-1655).
@@ -24164,6 +24250,12 @@ impl PgHandler {
                     )
                 };
                 let name = Self::comment_relation(rel);
+                if let Some(oid) = self.builtin_catalog_relation_oid(rel) {
+                    let Some(attnum) = self.builtin_catalog_attnum(oid, col) else {
+                        return Err(missing_column(&name));
+                    };
+                    return self.comment_on_builtin_column(kind, rel, oid, attnum, comment);
+                }
                 if let Some(doc) = self.composite_type_doc(&name)? {
                     return self
                         .comment_on_attribute(&name, doc, col, comment)?
@@ -27026,9 +27118,13 @@ impl PgHandler {
             let Some(oid) = d.get("oid").and_then(bson_i64) else {
                 continue;
             };
-            commented.insert(oid);
+            // A catalog's column, by its number: initdb gives none.
+            let subid = d.get("subid").and_then(bson_i64).unwrap_or(0);
+            if subid == 0 {
+                commented.insert(oid);
+            }
             if let Ok(c) = d.get_str("comment") {
-                tail.push((oid, 0, c.to_string()));
+                tail.push((oid, subid as i32, c.to_string()));
             }
         }
         // `plpgsql`'s description, which initdb gives it, goes the same way.

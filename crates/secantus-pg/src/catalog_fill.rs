@@ -1045,6 +1045,7 @@ impl PgHandler {
             .collect();
         // A failed read is the statement's error (`virtual_rows_checked`),
         // never rows that silently lack its comments.
+        let builtin_relations = self.commented_builtin_relations();
         let comments = self.object_comments().unwrap_or_else(|e| {
             crate::note_catalog_fill_error(e);
             Vec::new()
@@ -1068,7 +1069,7 @@ impl PgHandler {
                         2606
                     } else if extensions.contains(&oid) {
                         3079
-                    } else if relations.contains(&oid) {
+                    } else if relations.contains(&oid) || builtin_relations.contains(&oid) {
                         1259
                     } else if functions.contains(&oid)
                         || crate::catalog_facts::builtin().procs.contains_key(&oid)

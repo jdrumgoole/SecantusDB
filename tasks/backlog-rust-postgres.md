@@ -5336,12 +5336,6 @@ rolls back.
       is `DROP RULE` there and 42704 here.
       Verify: tests/backlog/test_rp_found_rp1362.py::test_rule_on_postgresqls_own_relation
       Backlog-ID: RP-1658
-- [ ] **`COMMENT ON TABLE` of a system catalog is 42P01.** `comment on table
-      pg_class is 'x'` is `COMMENT` on PostgreSQL 15.20; here it is
-      `relation "pg_class" does not exist` at 18. `comment on column
-      pg_class.relname` is the same (not in the gap test).
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
-      Backlog-ID: RP-1659
 
 ## Found while working RP-1370 (2026-12-01)
 
