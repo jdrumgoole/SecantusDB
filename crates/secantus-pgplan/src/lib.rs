@@ -767,6 +767,9 @@ pub enum Statement {
     DropTrigger {
         name: String,
         table: String,
+        /// The table as written, schema included (`NameListToString`), for
+        /// the `IF EXISTS` notice.
+        written_table: String,
         if_exists: bool,
     },
     /// `CREATE [OR REPLACE] AGGREGATE name (args) (SFUNC = ..., STYPE = ...)`.
@@ -859,6 +862,9 @@ pub enum Statement {
     DropRule {
         table: String,
         name: String,
+        /// The table as written, schema included (`NameListToString`), for
+        /// the `IF EXISTS` notice.
+        written_table: String,
         if_exists: bool,
     },
     /// `DROP CAST [IF EXISTS] (source AS target)`.
@@ -1139,6 +1145,9 @@ pub enum Statement {
         names: Vec<String>,
         array: bool,
         comment: Option<String>,
+        /// A column's relation as the statement wrote it, before the
+        /// search path qualified it (`NameListToString`; RP-1694).
+        written: Option<String>,
     },
     /// `SET name = value`.
     Set {
@@ -31989,6 +31998,9 @@ pub enum PolicyChange {
     Drop {
         name: String,
         table: String,
+        /// The table as written, schema included (`NameListToString`), for
+        /// the `IF EXISTS` notice.
+        written_table: String,
         if_exists: bool,
     },
 }
@@ -32212,6 +32224,7 @@ fn plan_comment(c: &pg_query::protobuf::CommentStmt) -> Result<Statement> {
         names,
         array,
         comment: (!c.comment.is_empty()).then(|| c.comment.clone()),
+        written: schemas::take_comment_written(),
     })
 }
 
@@ -41173,6 +41186,12 @@ pub(crate) fn is_pg_catalog_relation(name: &str) -> bool {
         || CATALOG_RELATIONS.iter().any(|(n, _)| *n == name)
 }
 
+/// Is `name` known NOT to be a `pg_catalog` relation? Only once the server
+/// has installed PostgreSQL's own list: before that nothing is refused.
+pub(crate) fn not_a_pg_catalog_relation(name: &str) -> bool {
+    SYSTEM_RELATIONS.get().is_some() && !is_pg_catalog_relation(name)
+}
+
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
     SYSTEM_RELATIONS
         .get()?
@@ -50124,6 +50143,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
         return Ok(Statement::DropRule {
             table: table.clone(),
             name: name.clone(),
+            written_table: parts[..parts.len() - 1].join("."),
             if_exists: d.missing_ok,
         });
     }
@@ -50192,13 +50212,20 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
                 _ => None,
             })
             .unwrap_or_default();
-        let (name, table) = parts
+        let (name, table, written_table) = parts
             .split_last()
-            .map(|(n, t)| (n.clone(), t.last().cloned().unwrap_or_default()))
+            .map(|(n, t)| {
+                (
+                    n.clone(),
+                    t.last().cloned().unwrap_or_default(),
+                    t.join("."),
+                )
+            })
             .unwrap_or_default();
         return Ok(Statement::Policy(PolicyChange::Drop {
             name,
             table,
+            written_table,
             if_exists: d.missing_ok,
         }));
     }
@@ -50442,6 +50469,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
         return Ok(Statement::DropTrigger {
             name: name.clone(),
             table: table.clone(),
+            written_table: parts[..parts.len() - 1].join("."),
             if_exists: d.missing_ok,
         });
     }

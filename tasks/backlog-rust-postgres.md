@@ -5265,22 +5265,6 @@ rolls back.
       relation from `schema_refs::check`.
       Verify: tests/backlog/test_rp_found_rp1363.py::test_merge_three_part_reference
       Backlog-ID: RP-1664
-- [ ] **`ALTER TABLE | SEQUENCE IF EXISTS` of a missing relation sends no
-      notice.** `alter table if exists nosuch add column y int` (and
-      `rename to`, `rename column`, and each as `alter foreign table`)
-      and `alter sequence if exists nosuch restart` send `relation
-      "nosuch" does not exist, skipping` on PostgreSQL 15.20, the name
-      without its schema; here nothing.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
-      Backlog-ID: RP-1665
-- [ ] **A `DROP ... IF EXISTS` notice loses the schema its table was
-      written with.** `drop trigger if exists zz on s.w` sends `trigger
-      "zz" for relation "s.w" does not exist, skipping` on PostgreSQL
-      15.20 (`NameListToString`, so as written; `DROP RULE` and `DROP
-      POLICY` the same); here it is `relation "w"`. The plan carries only
-      the table's key, which a name the path resolved has too.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_drop_if_exists_notice_names_the_table_as_written
-      Backlog-ID: RP-1666
 - [ ] **Some statements accept a missing relation.** `alter sequence sq
       owned by nosuch.a`, `grant usage on sequence nosuch to public`,
       `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
@@ -5303,14 +5287,6 @@ rolls back.
       test).
       Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
       Backlog-ID: RP-1668
-- [ ] **A `pg_catalog.`-qualified missing relation loses its schema.**
-      `select * from pg_catalog.nosuch` is `relation "pg_catalog.nosuch"
-      does not exist` at 15 on PostgreSQL 15.20; here it is `relation
-      "nosuch"` at 26, the planner reading a catalog by its `relname`.
-      `missing_in_public` (`schemas.rs`) is the check `public` has; a
-      catalog's needs to know every catalog the server answers.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_pg_catalog_qualified_missing_relation
-      Backlog-ID: RP-1669
 - [ ] **A relation's error is placed at the wrong mention, or nowhere.**
       On PostgreSQL 15.20 `create table n as select * from n` is 42P01 at
       the second `n` (here the first), `create table c (a int references
@@ -5360,12 +5336,6 @@ rolls back.
       is `DROP RULE` there and 42704 here.
       Verify: tests/backlog/test_rp_found_rp1362.py::test_rule_on_postgresqls_own_relation
       Backlog-ID: RP-1658
-- [ ] **`COMMENT ON TABLE` of a system catalog is 42P01.** `comment on table
-      pg_class is 'x'` is `COMMENT` on PostgreSQL 15.20; here it is
-      `relation "pg_class" does not exist` at 18. `comment on column
-      pg_class.relname` is the same (not in the gap test).
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_comment_on_a_catalog
-      Backlog-ID: RP-1659
 
 ## Found while working RP-1370 (2026-12-01)
 
@@ -5383,15 +5353,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       there.
       Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
       Backlog-ID: RP-1693
-- [ ] **`COMMENT ON COLUMN`'s missing column does not name the relation as
-      written, and a system column is missing.** `comment on column s.t.z
-      is 'x'` is 42703 `column "z" of relation "s.t" does not exist` on
-      PostgreSQL 15.20 (`NameListToString`, so `public.t` too, and for a
-      composite type or a sequence); here it is `relation "t"`, by
-      `unqualify_error`. `comment on column t.ctid is 'x'` of a table is
-      `COMMENT` there and 42703 here.
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_comment_on_column_name_as_written
-      Backlog-ID: RP-1694
 - [ ] **A view's, materialized view's or sequence's comment is kept by its
       name.** After `comment on view v is 'old'`, `drop view v` and a new
       `create view v`, `obj_description('v'::regclass)` is `old` here and

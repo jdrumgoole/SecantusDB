@@ -323,23 +323,34 @@ ALTER_IF_EXISTS = {
     "alter table if exists public.nosuch rename to zz": "ALTER TABLE",
     "alter table if exists nosuch rename column a to b": "ALTER TABLE",
     "alter sequence if exists s1363.nosuch restart": "ALTER SEQUENCE",
+    "alter foreign table if exists nosuch add column y int": "ALTER FOREIGN TABLE",
+    "alter foreign table if exists s1363.nosuch rename to zz": "ALTER FOREIGN TABLE",
 }
 
 
-@pytest.mark.backlog("RP-1665")
+@pytest.mark.backlog_fixed("RP-1665")
 @pytest.mark.parametrize("query", list(ALTER_IF_EXISTS))
 def test_alter_if_exists_notice(dsn: str, query: str) -> None:
-    """The notice names the relation without its schema."""
+    """The notice named the relation without its schema; nothing was sent."""
     notice = 'relation "nosuch" does not exist, skipping'
     assert answer(dsn, query, notices=True) == (ALTER_IF_EXISTS[query], [notice])
 
 
-@pytest.mark.backlog("RP-1666")
+@pytest.mark.backlog_fixed("RP-1666")
 @pytest.mark.parametrize("kind", ["trigger", "rule", "policy"])
 def test_drop_if_exists_notice_names_the_table_as_written(dsn: str, kind: str) -> None:
-    """The notice names the table as the statement wrote it."""
+    """The notice named the table as the statement wrote it."""
     got = answer(dsn, f"drop {kind} if exists zz on s1363.w1363", notices=True)
     notice = f'{kind} "zz" for relation "s1363.w1363" does not exist, skipping'
+    assert got == (f"DROP {kind.upper()}", [notice])
+
+
+@pytest.mark.backlog_fixed("RP-1666")
+@pytest.mark.parametrize("kind", ["trigger", "rule", "policy"])
+def test_drop_if_exists_missing_relation_notice_as_written(dsn: str, kind: str) -> None:
+    """A missing table is named as written too (`owningrel_does_not_exist_skipping`)."""
+    got = answer(dsn, f"drop {kind} if exists zz on pg_catalog.nosuch", notices=True)
+    notice = 'relation "pg_catalog.nosuch" does not exist, skipping'
     assert got == (f"DROP {kind.upper()}", [notice])
 
 
@@ -381,9 +392,9 @@ def test_relation_of_another_kind(dsn: str, query: str) -> None:
     assert answer(dsn, query) == OTHER_KINDS[query]
 
 
-@pytest.mark.backlog("RP-1669")
+@pytest.mark.backlog_fixed("RP-1669")
 def test_pg_catalog_qualified_missing_relation(dsn: str) -> None:
-    """The name as written, where it starts."""
+    """The name was reported as written, where it starts."""
     got = answer(dsn, "select * from pg_catalog.nosuch")
     assert got == ("42P01", 'relation "pg_catalog.nosuch" does not exist', "15")
 

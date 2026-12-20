@@ -346,13 +346,14 @@ impl PgHandler {
         &self,
         name: &str,
         table: &str,
+        written_table: &str,
         if_exists: bool,
     ) -> PgWireResult<()> {
         if self.lookup(table).is_none() && !self.views()?.iter().any(|(n, _)| n == table) {
             if if_exists {
                 self.notice(
                     "00000",
-                    format!("relation \"{table}\" does not exist, skipping"),
+                    format!("relation \"{written_table}\" does not exist, skipping"),
                     None,
                 );
                 return Ok(());
@@ -370,9 +371,12 @@ impl PgHandler {
         if !exists {
             let table = secantus_pgplan::schemas::relname_of(table);
             if if_exists {
+                // `NameListToString`: the table as written, schema included.
                 self.notice(
                     "00000",
-                    format!("trigger \"{name}\" for relation \"{table}\" does not exist, skipping"),
+                    format!(
+                        "trigger \"{name}\" for relation \"{written_table}\" does not exist, skipping"
+                    ),
                     None,
                 );
                 return Ok(());

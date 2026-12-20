@@ -24064,6 +24064,85 @@ impl PgHandler {
         )
     }
 
+    /// The `pg_class` oid of a system catalog named `name` or
+    /// `pg_catalog.name`, when no relation of ours takes the name.
+    fn builtin_catalog_relation_oid(&self, names: &[String]) -> Option<i64> {
+        // `pg_catalog.x` or a bare `x` no relation of ours takes.
+        match names {
+            [n] if self.lookup(n).is_some() && Self::virtual_table(n).is_none() => return None,
+            [n] | [_, n] => Self::virtual_table(n)?,
+            _ => return None,
+        };
+        self.builtin_catalog_object_oid("pg_class", "relname", "relnamespace", names)
+    }
+
+    /// The `attnum` of column `col` of the built-in relation `oid`.
+    fn builtin_catalog_attnum(&self, oid: i64, col: &str) -> Option<i64> {
+        let def = Self::virtual_table("pg_attribute")?;
+        let rows = self.catalog_rows("pg_attribute")?;
+        let f = |c: &str| def.field_of(c).unwrap_or_default();
+        let (frel, fname, fnum) = (f("attrelid"), f("attname"), f("attnum"));
+        let found = rows.iter().find_map(|r| {
+            (r.get(&frel).and_then(crate::bson_i64) == Some(oid)
+                && r.get_str(&fname).ok() == Some(col))
+            .then(|| r.get(&fnum).and_then(crate::bson_i64))
+            .flatten()
+        });
+        found
+    }
+
+    /// The oids of the system catalogs a COMMENT was stored for, whose
+    /// `pg_description` rows name `pg_class` (RP-1659).
+    pub(crate) fn commented_builtin_relations(&self) -> HashSet<i64> {
+        self.storage
+            .find_matching(
+                self.db(),
+                Self::BUILTIN_PROC_COMMENT_COLLECTION,
+                &bson::doc! {"classoid": 1259_i64},
+            )
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|b| decode_doc(b).ok())
+            .filter_map(|d| d.get("oid").and_then(bson_i64))
+            .collect()
+    }
+
+    /// `COMMENT ON TABLE` / `COLUMN` of a system catalog: the catalog's
+    /// owner, the bootstrap superuser, may comment on it, and the row of
+    /// `pg_description` is keyed by its oid and column number (RP-1659).
+    fn comment_on_builtin_column(
+        &self,
+        kind: &str,
+        names: &[String],
+        oid: i64,
+        subid: i64,
+        comment: Option<String>,
+    ) -> PgWireResult<()> {
+        let name = Self::comment_relation(names);
+        self.check_owns_relation(
+            &name,
+            Some(if kind == "table" { "table" } else { "relation" }),
+        )?;
+        // The relation's own row keeps a document with no comment, so
+        // IS NULL keeps a description deleted, as for other built-ins; a
+        // column has none from initdb. `classoid` names `pg_class`.
+        let id = if subid == 0 {
+            oid.to_string()
+        } else {
+            format!("{oid}.{subid}")
+        };
+        let doc = match comment {
+            Some(c) => Some(bson::doc! {
+                "_id": &id, "oid": oid, "subid": subid, "classoid": 1259_i64, "comment": c,
+            }),
+            None if subid == 0 => Some(bson::doc! {
+                "_id": &id, "oid": oid, "subid": subid, "classoid": 1259_i64,
+            }),
+            None => None,
+        };
+        self.put_comment_doc(Self::BUILTIN_PROC_COMMENT_COLLECTION, &id, doc)
+    }
+
     /// The oid of a built-in row of a catalog, by its name (and, where the
     /// catalog has one, its `pg_catalog` namespace): `name` or
     /// `pg_catalog.name`.
@@ -24104,6 +24183,7 @@ impl PgHandler {
         names: &[String],
         array: bool,
         comment: Option<String>,
+        written: Option<&str>,
     ) -> PgWireResult<()> {
         let missing_relation = |name: &str| {
             PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -24140,6 +24220,13 @@ impl PgHandler {
                 } else {
                     drop_kind::RelKind::ForeignTable
                 };
+                // A system catalog: `pg_description` keys its comment by
+                // the catalog's `pg_class` oid (RP-1659).
+                if kind == "table" {
+                    if let Some(oid) = self.builtin_catalog_relation_oid(names) {
+                        return self.comment_on_builtin_column(kind, names, oid, 0, comment);
+                    }
+                }
                 check_kind(&Self::comment_relation(names), right)?;
                 let (name, mut def) = table_of(names)?;
                 // `check_object_ownership`, once the object is found (RP-1655).
@@ -24156,20 +24243,66 @@ impl PgHandler {
                 let (col, rel) = names.split_last().expect("a column name");
                 // `get_object_address_attribute` looks the column up by
                 // name, outside any expression: no position (RP-1692).
-                let missing_column = |name: &str| {
+                // ... and names the relation as written, by
+                // `NameListToString` (RP-1694): `unqualify_error` leaves it.
+                let written = written.map_or_else(|| rel.join("."), str::to_string);
+                let missing_column = |_: &str| {
                     secantus_pgplan::set_error_unpositioned();
+                    schema_rows::keep_error_qualified();
                     Self::user_error(
                         "42703",
-                        format!("column \"{col}\" of relation \"{name}\" does not exist"),
+                        format!("column \"{col}\" of relation \"{written}\" does not exist"),
                     )
                 };
                 let name = Self::comment_relation(rel);
+                if let Some(oid) = self.builtin_catalog_relation_oid(rel) {
+                    let Some(attnum) = self.builtin_catalog_attnum(oid, col) else {
+                        return Err(missing_column(&name));
+                    };
+                    return self.comment_on_builtin_column(kind, rel, oid, attnum, comment);
+                }
                 if let Some(doc) = self.composite_type_doc(&name)? {
                     return self
                         .comment_on_attribute(&name, doc, col, comment)?
                         .ok_or_else(|| missing_column(&name));
                 }
                 let (name, mut def) = table_of(rel)?;
+                // A system column takes a comment too, under its negative
+                // attnum (`heap.c`'s `SysAtt`; RP-1694).
+                if Self::system_attnum(col).is_some() && !def.columns.iter().any(|c| c.name == *col)
+                {
+                    self.check_owns_relation(&name, Some("relation"))?;
+                    if self.relation_kind(&name)? == Some(drop_kind::RelKind::Sequence) {
+                        let bare = secantus_pgplan::schemas::split_key(&name).1;
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "42809".into(),
+                            format!("cannot set comment on relation \"{bare}\""),
+                        );
+                        info.detail = Some(drop_kind::RelKind::Sequence.not_supported_detail());
+                        return Err(PgWireError::UserError(Box::new(info)));
+                    }
+                    let mut map = def
+                        .extra
+                        .get_document(SYSTEM_COLUMN_COMMENTS)
+                        .cloned()
+                        .unwrap_or_default();
+                    match comment {
+                        Some(text) => {
+                            map.insert(col.as_str(), text);
+                        }
+                        None if !map.contains_key(col) => return Ok(()),
+                        None => {
+                            map.remove(col);
+                        }
+                    }
+                    if map.is_empty() {
+                        def.extra.remove(SYSTEM_COLUMN_COMMENTS);
+                    } else {
+                        def.extra.insert(SYSTEM_COLUMN_COMMENTS, map);
+                    }
+                    return self.rewrite_catalog(&name, &def);
+                }
                 if !def.columns.iter().any(|c| c.name == *col) {
                     return Err(missing_column(&name));
                 }
@@ -26186,13 +26319,14 @@ impl PgHandler {
             P::Drop {
                 name,
                 table,
+                written_table,
                 if_exists,
             } => {
                 if self.rule_relation_kind(&table)?.is_none() {
                     if if_exists {
                         self.notice(
                             "00000",
-                            format!("relation \"{table}\" does not exist, skipping"),
+                            format!("relation \"{written_table}\" does not exist, skipping"),
                             None,
                         );
                         return Ok(());
@@ -26203,9 +26337,9 @@ impl PgHandler {
                     if if_exists {
                         self.notice(
                             "00000",
+                            // `NameListToString`: the table as written.
                             format!(
-                                "policy \"{name}\" for relation \"{}\" does not exist, skipping",
-                                secantus_pgplan::schemas::relname_of(&table)
+                                "policy \"{name}\" for relation \"{written_table}\" does not exist, skipping"
                             ),
                             None,
                         );
@@ -27025,9 +27159,13 @@ impl PgHandler {
             let Some(oid) = d.get("oid").and_then(bson_i64) else {
                 continue;
             };
-            commented.insert(oid);
+            // A catalog's column, by its number: initdb gives none.
+            let subid = d.get("subid").and_then(bson_i64).unwrap_or(0);
+            if subid == 0 {
+                commented.insert(oid);
+            }
             if let Ok(c) = d.get_str("comment") {
-                tail.push((oid, 0, c.to_string()));
+                tail.push((oid, subid as i32, c.to_string()));
             }
         }
         // `plpgsql`'s description, which initdb gives it, goes the same way.
@@ -27089,7 +27227,9 @@ impl PgHandler {
                 fn column_comment(c: &Column) -> Option<&str> {
                     c.extra.get_str("comment").ok()
                 }
+                let system = def.extra.get_document(SYSTEM_COLUMN_COMMENTS).ok();
                 if def.comment().is_none()
+                    && system.is_none()
                     && !def.columns.iter().any(|c| column_comment(c).is_some())
                 {
                     continue;
@@ -27103,6 +27243,11 @@ impl PgHandler {
                 for (i, col) in def.columns.iter().enumerate() {
                     if let Some(c) = column_comment(col) {
                         out.push((oid, i32::from(def.attnum(i)), c.to_string()));
+                    }
+                }
+                for (col, c) in system.into_iter().flatten() {
+                    if let (Some(attnum), Bson::String(c)) = (Self::system_attnum(col), c) {
+                        out.push((oid, attnum, c.clone()));
                     }
                 }
             }
@@ -34091,6 +34236,13 @@ impl PgHandler {
     /// modifier or default. The columns the fill derives from the type
     /// (`attlen`, `attbyval`, `attalign`, `attstorage`) come out as
     /// PostgreSQL's, and `attstattarget` is 0 for a negative attnum.
+    fn system_attnum(name: &str) -> Option<i32> {
+        ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"]
+            .iter()
+            .position(|c| *c == name)
+            .map(|i| -(i as i32) - 1)
+    }
+
     fn system_attribute_rows(def: &TableDef, relid: i64) -> Vec<Document> {
         const SYSTEM_COLUMNS: [(&str, i64, i32); 6] = [
             ("ctid", 27, -1),
@@ -49455,6 +49607,7 @@ impl PgHandler {
 
     fn execute_inner(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
         let _deletion = dependency::Deletion::enter(&stmt);
+        schema_rows::reset_keep_qualified();
         self.execute_inner_keys(stmt, max_rows)
             .map_err(|e| self.unqualify_error(e))
     }
@@ -51281,8 +51434,9 @@ impl PgHandler {
             Statement::DropRule {
                 table,
                 name,
+                written_table,
                 if_exists,
-            } => self.drop_rule(&table, &name, if_exists),
+            } => self.drop_rule(&table, &name, &written_table, if_exists),
             Statement::DropSkipped(tag) => Ok(vec![Response::Execution(Tag::new(tag))]),
             Statement::CreateEventTrigger {
                 name,
@@ -51965,6 +52119,16 @@ impl PgHandler {
                 }
                 let Some(mut def) = self.lookup(&table) else {
                     if missing_ok {
+                        // `RangeVarGetRelidExtended` names the relation
+                        // without its schema (15.20).
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -52097,6 +52261,16 @@ impl PgHandler {
             } => {
                 let Some(def) = self.lookup(&table) else {
                     if missing_ok {
+                        // `RangeVarGetRelidExtended` names the relation
+                        // without its schema (15.20).
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -52118,6 +52292,16 @@ impl PgHandler {
             } => {
                 let Some(mut def) = self.lookup(&table) else {
                     if missing_ok {
+                        // `RangeVarGetRelidExtended` names the relation
+                        // without its schema (15.20).
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -52309,6 +52493,14 @@ impl PgHandler {
                 self.ensure_collection(SEQUENCE_COLLECTION)?;
                 let Some(mut doc) = self.sequence_doc(&name)? else {
                     if missing_ok {
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&name)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -56231,9 +56423,10 @@ impl PgHandler {
             Statement::DropTrigger {
                 name,
                 table,
+                written_table,
                 if_exists,
             } => {
-                self.drop_trigger(&name, &table, if_exists)?;
+                self.drop_trigger(&name, &table, &written_table, if_exists)?;
                 Ok(vec![Response::Execution(Tag::new("DROP TRIGGER"))])
             }
             Statement::CreateIndex(ci) => {
@@ -57187,8 +57380,9 @@ impl PgHandler {
                 names,
                 array,
                 comment,
+                written,
             } => {
-                self.comment_on(&kind, &names, array, comment)?;
+                self.comment_on(&kind, &names, array, comment, written.as_deref())?;
                 Ok(vec![Response::Execution(Tag::new("COMMENT"))])
             }
             Statement::DropExtension {
@@ -71064,3 +71258,7 @@ pub(crate) fn save_oid_counter(storage: &Arc<Storage>) -> secantus_storage::Resu
         None => Ok(()),
     }
 }
+
+/// A table definition's key for its system columns' comments, by column
+/// name (`COMMENT ON COLUMN t.ctid`; RP-1694).
+const SYSTEM_COLUMN_COMMENTS: &str = "system_column_comments";

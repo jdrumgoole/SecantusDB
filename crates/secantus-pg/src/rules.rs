@@ -452,6 +452,7 @@ impl PgHandler {
         &self,
         table: &str,
         name: &str,
+        written_table: &str,
         if_exists: bool,
     ) -> PgWireResult<Vec<Response>> {
         let key = rule_key(table, name);
@@ -463,20 +464,25 @@ impl PgHandler {
             // `get_object_address_relobject` opens the relation first.
             if self.rule_relation_kind(table)?.is_none() {
                 if if_exists {
-                    let message = format!("relation \"{table}\" does not exist, skipping");
+                    let message = format!("relation \"{written_table}\" does not exist, skipping");
                     self.notice("00000", message, None);
                     return Ok(vec![Response::Execution(Tag::new("DROP RULE"))]);
                 }
                 return Err(Self::relation_missing(table));
             }
+            if if_exists {
+                // `NameListToString`: the table as written, schema included;
+                // the error names the relation it opened.
+                let message = format!(
+                    "rule \"{name}\" for relation \"{written_table}\" does not exist, skipping"
+                );
+                self.notice("00000", message, None);
+                return Ok(vec![Response::Execution(Tag::new("DROP RULE"))]);
+            }
             let message = format!(
                 "rule \"{name}\" for relation \"{}\" does not exist",
                 secantus_pgplan::schemas::relname_of(table)
             );
-            if if_exists {
-                self.notice("00000", format!("{message}, skipping"), None);
-                return Ok(vec![Response::Execution(Tag::new("DROP RULE"))]);
-            }
             return Err(Self::user_error("42704", message));
         }
         // `check_object_ownership(OBJECT_RULE)`, once the rule is found

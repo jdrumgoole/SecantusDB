@@ -2,11 +2,11 @@
 COLUMN` of a composite type's attribute was 42P01; fixed).
 
 Fixed with it: a comment on a sequence, as a table or as a column, made a
-table of its name (RP-1691), and a missing column's error had a position
-(RP-1692).
+table of its name (RP-1691), a missing column's error had a position
+(RP-1692), and it did not name the relation as written, nor take a system
+column's comment (RP-1694).
 
-Open: a composite type and its relation share one oid (RP-1693), the
-relation is not named as written (RP-1694), a view's, materialized view's
+Open: a composite type and its relation share one oid (RP-1693), a view's, materialized view's
 or sequence's comment is kept by its name (RP-1695), `pg_temp.c` of a
 composite is no `regclass` (RP-1696) and catalogs have no system columns
 (RP-1697).
@@ -221,7 +221,7 @@ def test_composite_relation_has_its_own_oid(dsn: str) -> None:
     assert got == ["CREATE TYPE", [(True, True)]]
 
 
-@pytest.mark.backlog("RP-1694")
+@pytest.mark.backlog_fixed("RP-1694")
 @pytest.mark.parametrize(
     "comment, answer",
     [
@@ -237,8 +237,9 @@ def test_composite_relation_has_its_own_oid(dsn: str) -> None:
     ],
 )
 def test_comment_on_column_name_as_written(dsn: str, comment: str, answer: Any) -> None:
-    """A missing column's error names the relation as written, and a
-    table's system column takes a comment."""
+    """A missing column's error named the relation as written, and a
+    table's system column took a comment. (The error named the bare
+    relation, and a system column was 42703.)"""
     got = answers(
         dsn,
         [
@@ -248,6 +249,24 @@ def test_comment_on_column_name_as_written(dsn: str, comment: str, answer: Any) 
         ],
     )
     assert got[2] == answer
+
+
+@pytest.mark.backlog_fixed("RP-1694")
+def test_system_column_comment_is_read_back(dsn: str) -> None:
+    """A system column's comment is kept under its negative attnum, and
+    removed by a NULL comment."""
+    got = answers(
+        dsn,
+        [
+            "create table t (a int)",
+            "comment on column t.ctid is 'x'",
+            "comment on column s1370.t.xmin is 'y'",
+            "select col_description('t'::regclass, -1), col_description('t'::regclass, -2)",
+            "comment on column t.xmin is null",
+            "select count(*) from pg_description where objoid = 't'::regclass",
+        ],
+    )
+    assert got == ["CREATE TABLE", "COMMENT", "COMMENT", [("x", "y")], "COMMENT", [(1,)]]
 
 
 @pytest.mark.backlog("RP-1695")

@@ -7,8 +7,8 @@ accepted (RP-1656); a role that did not own a table could change or drop
 it (RP-1655, fixed: `test_rp_owner_checks.py` holds the rest); `public`
 cannot hold a table of a catalog's name (RP-1657);
 `CREATE RULE` does not find every relation of PostgreSQL's own, nor its
-rules (RP-1658); and `COMMENT ON TABLE` of a catalog is a 42P01
-(RP-1659).
+rules (RP-1658); and `COMMENT ON TABLE` of a catalog was a 42P01
+(RP-1659, fixed).
 
 An answer is `(sqlstate, message, position, detail)` for an error, or the
 command tag. Each statement runs in a transaction that is rolled back,
@@ -257,7 +257,66 @@ def test_rule_on_postgresqls_own_relation(dsn: str, query: str) -> None:
     assert answer(dsn, query) == SYSTEM_RELATIONS[query]
 
 
-@pytest.mark.backlog("RP-1659")
+@pytest.mark.backlog_fixed("RP-1659")
 def test_comment_on_a_catalog(dsn: str) -> None:
-    """A catalog's owner may comment on it: no catalog check there."""
+    """A catalog's owner may comment on it: no catalog check there. It was
+    42P01."""
     assert answer(dsn, "comment on table pg_class is 'x'") == "COMMENT"
+
+
+def rows(dsn: str, query: str, *setup: str) -> list[tuple[Any, ...]]:
+    """`query`'s rows after `setup`, all rolled back."""
+    with psycopg.connect(dsn) as c:
+        try:
+            for s in setup:
+                c.execute(s)
+            return c.execute(query).fetchall()
+        finally:
+            c.rollback()
+
+
+@pytest.mark.backlog_fixed("RP-1659")
+def test_catalog_comment_reads_back(dsn: str) -> None:
+    """A catalog's and its column's comment are keyed by oid and attnum in
+    `pg_description`, as PostgreSQL 15.20 keeps them."""
+    setup = (
+        "comment on table pg_class is 'x'",
+        "comment on column pg_class.relname is 'y'",
+        "comment on table pg_catalog.pg_proc is 'z'",
+    )
+    assert rows(
+        dsn,
+        "select obj_description('pg_class'::regclass, 'pg_class'),"
+        " col_description('pg_class'::regclass, 2)",
+        *setup,
+    ) == [("x", "y")]
+    assert rows(
+        dsn,
+        "select classoid::regclass::text, objoid::int, objsubid, description"
+        " from pg_description where objoid in (1259, 1255) order by 2, 3",
+        *setup,
+    ) == [("pg_class", 1255, 0, "z"), ("pg_class", 1259, 0, "x"), ("pg_class", 1259, 2, "y")]
+    assert rows(
+        dsn,
+        "select obj_description('pg_class'::regclass, 'pg_class')",
+        "comment on table pg_class is 'x'",
+        "comment on table pg_class is null",
+    ) == [(None,)]
+
+
+@pytest.mark.backlog_fixed("RP-1659")
+def test_catalog_comment_errors(dsn: str) -> None:
+    """A missing column of a catalog is 42703; a role that does not own the
+    catalog is 42501, as on PostgreSQL 15.20."""
+    assert answer(dsn, "comment on column pg_class.nosuch is 'y'") == (
+        "42703",
+        'column "nosuch" of relation "pg_class" does not exist',
+        None,
+        None,
+    )
+    assert answer(
+        dsn,
+        "comment on table pg_class is 'x'",
+        "create role r1659",
+        "set role r1659",
+    ) == ("42501", "must be owner of table pg_class", None, None)
