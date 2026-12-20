@@ -4708,30 +4708,14 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
 Rust server over the same statements. The gap tests are in
 `tests/backlog/test_rp_found_rp1341.py`.
 
-- [ ] **ON UPDATE CASCADE into a column of the child's PRIMARY KEY is
-      XX000.** With `ch (x int references p on update cascade, n int,
-      primary key (x, n))`, updating the parent's key re-keys the child's
-      row on 15.20, and goes on to the tables that reference `ch`. Here it
-      is `Performing an update on the path '_id.x' would modify the
-      immutable field '_id'` and nothing changes (an int key, composite or
-      not, and a `bpchar` one). `apply_referential_action`'s `reset` writes
-      the key with `update_rows`; it needs `rekey_rows`, and then
-      `check_referencing_updates` on the child's old and new rows. The
-      action runs BEFORE the parent's row is written, so a key that
-      references itself, or two tables that reference each other, would
-      recurse without end: the order of the writes has to be PostgreSQL's
-      (the row first, then the triggers).
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_cascade_reaches_a_child_primary_key_column
-      Backlog-ID: RP-1580
-
 - [ ] **A parent key changed only in its trailing blanks fires no ON UPDATE
       action.** `update p set a = 'k    '` over a `bpchar` key holding
       `'k  '` cascades the new value to the child on 15.20, and under ON
       UPDATE RESTRICT is 23503: `ri_KeysEqual` compares the parent's key
       bytewise. Here `check_referencing_updates` compares the trimmed keys
       and stops. NO ACTION must still pass, as the new key still matches
-      the child (`ri_Check_Pk_Match`). Do the item above first: a cascade
-      into a child's key column would turn from a no-op into its XX000.
+      the child (`ri_Check_Pk_Match`). A cascade into a child's key
+      column re-keys its rows since RP-1580.
       Verify: tests/backlog/test_rp_found_rp1341.py::test_a_parent_key_changed_only_in_its_blanks_cascades, tests/backlog/test_rp_found_rp1341.py::test_a_restricted_key_changed_only_in_its_blanks_is_refused
       Backlog-ID: RP-1581
 

@@ -1759,6 +1759,18 @@ pub(crate) fn detail_value_text(column: Option<&Column>, v: Option<&Bson>) -> St
 }
 
 /// [`row_id`], `None` for a document that carries no key (a projected row).
+/// Write `v` at a row's field `k`: a `_id.<col>` field is that column of a
+/// composite key, which the stored row holds inside its `_id` document.
+fn set_row_field(row: &mut Document, k: &str, v: Bson) {
+    if let Some(inner) = k.strip_prefix("_id.") {
+        if let Some(Bson::Document(id)) = row.get_mut("_id") {
+            id.insert(inner.to_string(), v);
+            return;
+        }
+    }
+    row.insert(k.to_string(), v);
+}
+
 fn stored_row_id(d: &Document) -> Option<Bson> {
     match d.get("_id") {
         Some(id) => Some(id.clone()),
@@ -61164,17 +61176,30 @@ impl PgHandler {
         if dependants.is_empty() {
             return Ok(());
         }
+        let rekeying = fields.iter().any(|f| f == "_id" || f.starts_with("_id."));
         let reset = |value_of: &dyn Fn(&str) -> PgWireResult<Bson>| -> PgWireResult<()> {
             let mut set = Document::new();
             for (col, f) in fk.columns.iter().zip(fields) {
-                set.insert(f.clone(), value_of(col)?);
+                let v = value_of(col)?;
+                // A written-`bpchar` key column keeps its value as written
+                // in its own field, from which its key field is derived
+                // (RP-693): the re-keyed row needs both.
+                if rekeying {
+                    if let Some(c) = child.column(col).filter(|c| c.is_written_bpchar_key()) {
+                        set.insert(c.field(), v.clone());
+                    }
+                }
+                set.insert(f.clone(), v);
             }
             let mut after = Vec::new();
             for b in &dependants {
                 let mut r: Document =
                     decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
                 for (k, v) in &set {
-                    r.insert(k.clone(), v.clone());
+                    set_row_field(&mut r, k, v.clone());
+                }
+                if rekeying {
+                    child.derive_bpchar_keys(&mut r);
                 }
                 // Only the key columns the action assigns are coerced.
                 self.check_row_constraints_with(child, &r, DomainChecks::Only(fields))?;
@@ -61190,7 +61215,45 @@ impl PgHandler {
                     self.check_fk_child_side(child, other, &after)?;
                 }
             }
-            self.update_rows(&child.name, child_filter, &set, &[])?;
+            if !rekeying {
+                self.update_rows(&child.name, child_filter, &set, &[])?;
+                return Ok(());
+            }
+            // The action writes a column of the child's PRIMARY KEY: each
+            // row is re-keyed, as an UPDATE of the key re-keys it, and its
+            // own referencing rows take their ON UPDATE action from it
+            // (`RI_FKey_cascade_upd` runs an UPDATE, which fires the
+            // child's own RI triggers). A table cascading into itself is
+            // left to the one round: its old rows are still stored.
+            let mut pairs = Vec::with_capacity(after.len());
+            for (b, r) in dependants.iter().zip(after) {
+                let old: Document =
+                    decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
+                pairs.push((old, r));
+            }
+            self.check_rekeys(&child.name, child, &pairs)?;
+            if child.name != parent.name {
+                self.check_referencing_updates(child, &pairs)?;
+            }
+            let (rekeys, writes): (Vec<_>, Vec<_>) =
+                pairs.into_iter().partition(|(o, n)| row_id(o) != row_id(n));
+            self.rekey_rows(&child.name, child, &rekeys)?;
+            for (o, n) in writes {
+                let mut set = Document::new();
+                for (k, v) in &n {
+                    if k != "_id" && !k.starts_with("_id.") && o.get(k) != Some(v) {
+                        set.insert(k.clone(), v.clone());
+                    }
+                }
+                if !set.is_empty() {
+                    self.update_rows(
+                        &child.name,
+                        &bson::doc! {"_id": {"$eq": row_id(&o)}},
+                        &set,
+                        &[],
+                    )?;
+                }
+            }
             Ok(())
         };
         match action {
@@ -61255,8 +61318,7 @@ impl PgHandler {
     }
 
     /// The parent side of an UPDATE: a row whose REFERENCED key changes takes
-    /// the key's ON UPDATE action with it. Only a UNIQUE-key reference can
-    /// reach this -- a primary key is immutable here.
+    /// the key's ON UPDATE action with it.
     fn check_referencing_updates(
         &self,
         def: &TableDef,

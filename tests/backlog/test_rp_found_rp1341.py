@@ -285,10 +285,10 @@ def test_a_correlated_bpchar_text_equality_is_texteq(conn: psycopg.Connection) -
     assert got[4] == [(10, 1), (20, None)]
 
 
-@pytest.mark.backlog("RP-1580")
+@pytest.mark.backlog_fixed("RP-1580")
 def test_a_cascade_reaches_a_child_primary_key_column(conn: psycopg.Connection) -> None:
     """ON UPDATE CASCADE into a column of the child's PRIMARY KEY re-keys
-    the child's row on 15.20, and cascades on from it; here it is XX000."""
+    the child's row on 15.20, and cascades on from it; it was XX000."""
     got = _run(
         conn,
         "create table p (a int primary key)",
@@ -302,6 +302,46 @@ def test_a_cascade_reaches_a_child_primary_key_column(conn: psycopg.Connection) 
         "select * from s",
     )
     assert got[6:] == ["UPDATE 1", [(2, 1)], [(2, 1)]]
+
+
+@pytest.mark.backlog_fixed("RP-1580")
+def test_a_cascade_into_a_single_column_child_key_is_restricted_below(
+    conn: psycopg.Connection,
+) -> None:
+    """A cascade re-keying a child's one-column key meets the grandchild's
+    ON UPDATE RESTRICT, which refuses it, on 15.20; nothing moves."""
+    got = _run(
+        conn,
+        "create table p (a int primary key)",
+        "create table ch (x int primary key references p on update cascade)",
+        "create table s (x int references ch on update restrict)",
+        "insert into p values (1)",
+        "insert into ch values (1)",
+        "insert into s values (1)",
+        "update p set a = 2",
+        "select * from p",
+        "select * from ch",
+    )
+    assert got[6:] == [
+        ("23503", 'Key (x)=(1) is still referenced from table "s".'),
+        [(1,)],
+        [(1,)],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1580")
+def test_a_cascade_rekeys_a_bpchar_child_key(conn: psycopg.Connection) -> None:
+    """A `bpchar` child key takes the parent's new value as written."""
+    got = _run(
+        conn,
+        "create table p (a bpchar primary key)",
+        "create table ch (x bpchar references p on update cascade, n int, primary key (x, n))",
+        "insert into p values ('k')",
+        "insert into ch values ('k', 1)",
+        "update p set a = 'm  '",
+        "select x || '|', octet_length(x), n from ch",
+    )
+    assert got[4:] == ["UPDATE 1", [("m|", 3, 1)]]
 
 
 @pytest.mark.backlog("RP-1581")
