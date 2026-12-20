@@ -41181,6 +41181,12 @@ pub(crate) fn is_pg_catalog_relation(name: &str) -> bool {
         || CATALOG_RELATIONS.iter().any(|(n, _)| *n == name)
 }
 
+/// Is `name` known NOT to be a `pg_catalog` relation? Only once the server
+/// has installed PostgreSQL's own list: before that nothing is refused.
+pub(crate) fn not_a_pg_catalog_relation(name: &str) -> bool {
+    SYSTEM_RELATIONS.get().is_some() && !is_pg_catalog_relation(name)
+}
+
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
     SYSTEM_RELATIONS
         .get()?

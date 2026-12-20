@@ -390,9 +390,9 @@ def test_relation_of_another_kind(dsn: str, query: str) -> None:
     assert answer(dsn, query) == OTHER_KINDS[query]
 
 
-@pytest.mark.backlog("RP-1669")
+@pytest.mark.backlog_fixed("RP-1669")
 def test_pg_catalog_qualified_missing_relation(dsn: str) -> None:
-    """The name as written, where it starts."""
+    """The name was reported as written, where it starts."""
     got = answer(dsn, "select * from pg_catalog.nosuch")
     assert got == ("42P01", 'relation "pg_catalog.nosuch" does not exist', "15")
 

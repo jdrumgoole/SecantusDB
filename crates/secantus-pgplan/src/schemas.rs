@@ -511,8 +511,16 @@ pub fn user_in_information_schema(schema: &str, name: &str) -> bool {
 /// relation is stored under, so the lookup that misses reports it as
 /// `RangeVarGetRelidExtended` does (RP-1363). The bare key would also find
 /// a system catalog, which `public` does not hold either.
+/// So is a `pg_catalog` relation PostgreSQL does not have: its lookup by
+/// the bare name would report `relation "name"` where PostgreSQL reports
+/// `relation "pg_catalog.name"` (RP-1669).
 fn missing_in_public(schema: &str, name: &str) -> bool {
-    schema == "public" && AS_SENT.with(std::cell::Cell::get) && !relation_exists(name)
+    AS_SENT.with(std::cell::Cell::get)
+        && match schema {
+            "public" => !relation_exists(name),
+            "pg_catalog" => crate::not_a_pg_catalog_relation(name),
+            _ => false,
+        }
 }
 
 /// Resolve each bare call of a built-in's name that a user function of
@@ -1448,7 +1456,7 @@ fn qualify_reference(r: &mut RangeVar, ctes: &[String], trivial: bool) -> Option
     }
     if missing_in_public(&r.schemaname, &r.relname) {
         add_alias(r);
-        r.relname = format!("public.{}", r.relname);
+        r.relname = format!("{}.{}", r.schemaname, r.relname);
         r.schemaname.clear();
         r.catalogname.clear();
         return None;
@@ -1570,7 +1578,7 @@ fn qualify_name_list_as_written(l: &mut pg_query::protobuf::List, rest: usize, t
         let (rel, tail) = parts.split_at(parts.len().saturating_sub(rest));
         if let [schema, name] | [_, schema, name] = rel {
             if missing_in_public(schema, name) {
-                l.items = std::iter::once(format!("public.{name}"))
+                l.items = std::iter::once(format!("{schema}.{name}"))
                     .chain(tail.iter().cloned())
                     .map(string_node)
                     .collect();

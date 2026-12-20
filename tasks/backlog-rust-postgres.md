@@ -5295,14 +5295,6 @@ rolls back.
       test).
       Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
       Backlog-ID: RP-1668
-- [ ] **A `pg_catalog.`-qualified missing relation loses its schema.**
-      `select * from pg_catalog.nosuch` is `relation "pg_catalog.nosuch"
-      does not exist` at 15 on PostgreSQL 15.20; here it is `relation
-      "nosuch"` at 26, the planner reading a catalog by its `relname`.
-      `missing_in_public` (`schemas.rs`) is the check `public` has; a
-      catalog's needs to know every catalog the server answers.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_pg_catalog_qualified_missing_relation
-      Backlog-ID: RP-1669
 - [ ] **A relation's error is placed at the wrong mention, or nowhere.**
       On PostgreSQL 15.20 `create table n as select * from n` is 42P01 at
       the second `n` (here the first), `create table c (a int references
