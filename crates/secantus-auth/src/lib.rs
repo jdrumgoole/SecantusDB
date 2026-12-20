@@ -162,6 +162,24 @@ fn saslprep(password: &str) -> Result<Vec<u8>, AuthError> {
         .map_err(|e| err(&format!("SASLprep: {e}")))
 }
 
+/// SCRAM-SHA-256's `SaltedPassword` (RFC 5802 section 3):
+/// `PBKDF2(HMAC-SHA-256, SASLprep(password), salt, iterations)`. What both
+/// ends of a conversation derive their keys from: the server when it stores
+/// a user ([`derive_credentials`]), and a SCRAM client when it answers the
+/// server's challenge (the admin console's login, `secantus-admin`).
+///
+/// Errors only when the password fails RFC 4013 SASLprep.
+pub fn salted_password(
+    password: &str,
+    salt: &[u8],
+    iterations: u32,
+) -> Result<[u8; 32], AuthError> {
+    let prepped = saslprep(password)?;
+    let mut salted = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(&prepped, salt, iterations, &mut salted);
+    Ok(salted)
+}
+
 /// Derive SCRAM-SHA-256 credentials from a plaintext password.
 ///
 /// `SaltedPassword = PBKDF2(HMAC-SHA-256, SASLprep(password), salt, iterations)`,
@@ -178,14 +196,12 @@ pub fn derive_credentials(
     iterations: Option<u32>,
     salt: Option<Vec<u8>>,
 ) -> Result<StoredCredentials, AuthError> {
-    let prepped = saslprep(password)?;
     let iterations = iterations.unwrap_or(DEFAULT_ITERATIONS);
     let salt = salt.unwrap_or_else(|| {
         let bytes: [u8; SALT_BYTES] = rand::random();
         bytes.to_vec()
     });
-    let mut salted = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(&prepped, &salt, iterations, &mut salted);
+    let salted = salted_password(password, &salt, iterations)?;
     let client_key = hmac(&salted, b"Client Key");
     let stored_key = Sha256::digest(&client_key).to_vec();
     let server_key = hmac(&salted, b"Server Key");
@@ -315,7 +331,11 @@ fn begin(
         .ok_or_else(|| err("invalid SCRAM client-first: malformed GS2 header"))?;
     let bare = payload[gs2_end + 1..].to_vec();
     let attrs = parse_attrs(&bare);
-    let username = attrs.get("n").cloned().unwrap_or_default();
+    // An undecodable name is no user: the "missing user" refusal below.
+    let username = attrs
+        .get("n")
+        .and_then(|n| unescape_saslname(n))
+        .unwrap_or_default();
     let client_nonce = attrs.get("r").cloned().unwrap_or_default();
     if (username.is_empty() && !postgres) || client_nonce.is_empty() {
         return Err(err("invalid SCRAM client-first: missing user or nonce"));
@@ -443,7 +463,31 @@ pub fn peek_username(payload: &[u8]) -> Option<String> {
         .position(|&b| b == b',')
         .map(|i| i + 2)?;
     let bare = &payload[gs2_end + 1..];
-    parse_attrs(bare).get("n").cloned()
+    parse_attrs(bare)
+        .get("n")
+        .and_then(|n| unescape_saslname(n))
+}
+
+/// The user name a SCRAM client sent, decoded: RFC 5802's `saslname` writes
+/// `,` as `=2C` and `=` as `=3D`, since both are the message's own
+/// separators, and every other `=` is malformed (`None`). A user named
+/// `a,b` or `a=b` logs in on mongod 8.2.11; with the name left encoded the
+/// lookup here was for `a=2Cb`, and such a user could never authenticate
+/// (measured 2026-12-20).
+fn unescape_saslname(name: &str) -> Option<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('=') {
+        out.push_str(&rest[..at]);
+        match rest.get(at + 1..at + 3) {
+            Some("2C") => out.push(','),
+            Some("3D") => out.push('='),
+            _ => return None,
+        }
+        rest = &rest[at + 3..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Parse a SCRAM `key=value,key=value` payload into a map.
@@ -469,6 +513,16 @@ fn parse_attrs(payload: &[u8]) -> std::collections::HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saslname_is_decoded_and_a_stray_equals_refused() {
+        assert_eq!(unescape_saslname("plain").as_deref(), Some("plain"));
+        assert_eq!(unescape_saslname("a=2Cb=3Dc").as_deref(), Some("a,b=c"));
+        assert_eq!(unescape_saslname("=3D=2C").as_deref(), Some("=,"));
+        assert_eq!(unescape_saslname("a=b"), None);
+        assert_eq!(unescape_saslname("a=2"), None);
+        assert_eq!(unescape_saslname("a=2c"), None);
+    }
 
     /// A minimal SCRAM-SHA-256 *client*, to drive the server side end-to-end.
     fn client_final(password: &str, server_first: &[u8], client_first_bare: &[u8]) -> Vec<u8> {

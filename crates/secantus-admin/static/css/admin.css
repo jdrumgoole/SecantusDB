@@ -1,0 +1,1242 @@
+/* SecantusDB admin UI — palette lifted from the website theme.
+ *
+ * The marketing site lives in slate + cyan; the admin app keeps the
+ * same palette so jumping between them feels coherent. The layout
+ * is admin-tool-shaped (sidebar + content), not landing-page shaped.
+ */
+
+:root {
+  --slate-50:  #f8fafc;
+  --slate-100: #f1f5f9;
+  --slate-200: #e2e8f0;
+  --slate-300: #cbd5e1;
+  --slate-400: #94a3b8;
+  --slate-500: #64748b;
+  --slate-600: #475569;
+  --slate-700: #334155;
+  --slate-800: #1e293b;
+  --slate-900: #0f172a;
+  --slate-950: #020617;
+  --cyan-400:  #22d3ee;
+  --cyan-500:  #06b6d4;
+  --cyan-600:  #0891b2;
+
+  --bg: var(--slate-50);
+  --fg: var(--slate-900);
+  --muted: var(--slate-500);
+  --accent: var(--cyan-600);
+  --surface: #ffffff;
+  --border: var(--slate-200);
+  --error: #b91c1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: var(--slate-950);
+    --fg: var(--slate-100);
+    --muted: var(--slate-400);
+    --accent: var(--cyan-400);
+    --surface: var(--slate-900);
+    --border: var(--slate-800);
+    --error: #fca5a5;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+body {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  min-height: 100vh;
+}
+
+.sidebar {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 1.25rem 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0 1.25rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.brand-mark {
+  color: var(--accent);
+  font-size: 1.5rem;
+  line-height: 1;
+}
+
+.brand-name {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sidebar nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0.75rem 0;
+}
+
+.sidebar nav li a {
+  display: block;
+  padding: 0.5rem 1.25rem;
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 0.9rem;
+}
+
+.sidebar nav li a:hover {
+  background: var(--slate-100);
+}
+
+@media (prefers-color-scheme: dark) {
+  .sidebar nav li a:hover {
+    background: var(--slate-800);
+  }
+}
+
+.sidebar nav li a.nav-current {
+  border-left: 3px solid var(--accent);
+  padding-left: calc(1.25rem - 3px);
+  font-weight: 600;
+}
+
+/* Visual separator after the Server tab — it's the "global state"
+ * switcher, distinct from the per-target pages below it. */
+.sidebar nav li.nav-server {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
+/* Visual separator above the first item of the operational-state
+ * group (Change stream / Connections / Cursors / Profiler / Maintenance
+ * / Logs / Backup). Separates per-target data pages above from
+ * runtime / observability pages below. */
+.sidebar nav li.nav-ops-start {
+  border-top: 1px solid var(--border);
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+}
+
+/* Sub-nav indent for child pages reached via a parent (Roles under
+ * Users today). Keeps the parent/child relationship visible. */
+.sidebar nav li.nav-sub a {
+  padding-left: calc(1.25rem + 0.75rem);
+  font-size: 0.95em;
+}
+
+.content {
+  padding: 1.5rem 2rem 3rem;
+  overflow-x: hidden;
+}
+
+.page-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 1.5rem;
+}
+
+.page-header h1 {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.server-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-decoration: none;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.server-badge:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.server-badge-embedded {
+  background: var(--bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.server-badge-embedded span:not(.server-badge-dot) {
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+/* CSS-drawn status dot used by the server badge and the embedded-
+ * server "running" indicator. Drawn rather than typographic so it's
+ * visually distinct from the brand mark (which keeps the ``●`` glyph
+ * at 1.5rem). Empty span: the ``::before`` doesn't matter, the
+ * element itself is the dot. */
+.server-badge-dot {
+  display: inline-block;
+  width: 0.55em;
+  height: 0.55em;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 0.05em;
+}
+
+.server-badge code {
+  background: transparent;
+  padding: 0;
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.78rem;
+}
+
+/* Detected server-type pill next to the target badge — tells the user
+ * which backend they're driving (SecantusDB Python/Rust, or MongoDB)
+ * and hence which admin features are available. */
+.server-kind {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.5rem;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.server-kind-python {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.server-kind-rust {
+  border-color: #c9704a;
+  color: #c9704a;
+}
+
+.server-kind-mongodb {
+  border-color: #4a9b57;
+  color: #4a9b57;
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 1rem;
+}
+
+.tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+}
+
+.tile-label {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.tile-value {
+  margin-top: 0.4rem;
+  font-size: 1.6rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tile-hint {
+  margin-top: 0.4rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+/* Alpine.js ``x-cloak`` — hides elements until Alpine has bound them,
+ * so pre-init markup doesn't briefly flash on first paint. Used on
+ * spinner spans inside buttons that toggle via ``x-show``.
+ */
+[x-cloak] {
+  display: none !important;
+}
+
+/* HTMX request indicator. Pattern: drop a ``<span class="spinner
+ * htmx-indicator"></span>`` inside any button or next to any form that
+ * fires a request you want to signal. ``.htmx-indicator`` defaults to
+ * hidden; htmx flips ``opacity`` to 1 by toggling the ``htmx-request``
+ * class on the triggering element while the request is in flight.
+ *
+ * Co-locating the spinner inside the trigger means a button still
+ * works exactly the same (htmx auto-disables it during the request),
+ * but the user sees a moving dot rather than a frozen page.
+ */
+.spinner {
+  display: inline-block;
+  width: 0.9em;
+  height: 0.9em;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  vertical-align: -0.15em;
+  animation: spinner-rotate 0.8s linear infinite;
+}
+
+.htmx-indicator {
+  opacity: 0;
+  transition: opacity 120ms ease-in;
+}
+
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  opacity: 1;
+}
+
+@keyframes spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.error {
+  color: var(--error);
+  background: var(--surface);
+  border: 1px solid var(--error);
+  padding: 0.75rem 1rem;
+  border-radius: 6px;
+}
+
+/* Success counterpart to ``.error`` — confirms a DDL action landed. The
+   accent border (not green) keeps it inside the existing palette, which
+   already carries the light/dark variants. */
+.notice {
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  padding: 0.75rem 1rem;
+  border-radius: 6px;
+}
+
+/* Tables — used by databases / collections / docs viewer */
+
+.data-table {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table th,
+.data-table td {
+  padding: 0.55rem 0.9rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.data-table thead th {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  font-weight: 500;
+  background: var(--bg);
+}
+
+.data-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.data-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.data-table .empty {
+  color: var(--muted);
+  text-align: center;
+  padding: 1.25rem 0;
+}
+
+.data-table a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.data-table a:hover {
+  text-decoration: underline;
+}
+
+/* Breadcrumb above tables */
+
+.breadcrumb {
+  margin: -0.5rem 0 1rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.breadcrumb a {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.breadcrumb a:hover {
+  color: var(--fg);
+}
+
+.breadcrumb .sep {
+  margin: 0 0.5rem;
+  color: var(--border);
+}
+
+/* Inline badges */
+
+.badge {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  font-size: 0.72rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+}
+
+.badge-error {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* Collection viewer — filter form, docs table, pager */
+
+.filter-form {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 1rem;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.filter-form label,
+.filter-label {
+  display: block;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.filter-form textarea,
+.filter-form input,
+.filter-form select {
+  display: block;
+  margin-top: 0.3rem;
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.85rem;
+}
+
+.filter-controls {
+  display: flex;
+  gap: 1rem;
+  align-items: end;
+}
+
+.filter-controls label {
+  flex: 0 0 auto;
+}
+
+/* Opt-in growth for a control holding free-form text (a change-stream
+   pipeline, a resume token) rather than a short scalar. Without this the
+   flex row gives every control the same width and JSON is unreadable. */
+.filter-controls label.filter-wide {
+  flex: 1 1 22rem;
+}
+
+.filter-controls label.filter-wide input {
+  width: 100%;
+}
+
+/* The advanced-options row wraps: it carries more controls than the
+   scope row and must not force a horizontal scrollbar on narrow windows. */
+.filter-controls {
+  flex-wrap: wrap;
+  row-gap: 0.75rem;
+}
+
+.filter-controls input,
+.filter-controls select {
+  width: auto;
+  font-family: inherit;
+  font-size: 0.85rem;
+}
+
+.filter-form button {
+  padding: 0.45rem 1rem;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: white;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.filter-form button:hover {
+  filter: brightness(1.1);
+}
+
+.docs-table .doc-id {
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  vertical-align: top;
+  padding-top: 0.85rem;
+}
+
+/* Default <pre class="doc-body"> styling. Used inline by query results,
+   change-stream events, profiler entries, etc. The .docs-table descendant
+   block below tightens it for table cells. The explicit margin: 0 here
+   matters: without it, the browser default of ~1em top + bottom stacks
+   with the parent flex/grid gap and produces a visible blank line
+   between consecutive documents. */
+.doc-body {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.docs-table .doc-body {
+  /* Inherits everything from .doc-body; left here as a hook in case a
+     future tweak needs to override only the tabular variant. */
+}
+
+.pager {
+  margin-top: 1rem;
+  text-align: center;
+  display: flex;
+  justify-content: center;
+  gap: 0.75rem;
+}
+
+.pager a {
+  display: inline-block;
+  padding: 0.45rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.pager a:hover {
+  border-color: var(--accent);
+}
+
+.empty {
+  color: var(--muted);
+  text-align: center;
+  padding: 2rem 0;
+}
+
+/* Document row actions + modal */
+
+.doc-actions-col {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.doc-actions {
+  vertical-align: top;
+  padding-top: 0.6rem;
+  display: flex;
+  gap: 0.4rem;
+}
+
+.btn-secondary,
+.btn-danger {
+  padding: 0.35rem 0.8rem;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  cursor: pointer;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.btn-secondary:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn-danger {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.btn-danger:hover {
+  background: var(--error);
+  color: white;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 4rem 1rem;
+  z-index: 100;
+}
+
+.modal {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  width: 100%;
+  max-width: 800px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.85rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.modal-header h2 {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+.modal-close {
+  background: transparent;
+  border: none;
+  font-size: 1.4rem;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+}
+
+.modal form {
+  display: flex;
+  flex-direction: column;
+  padding: 1rem 1.25rem;
+  gap: 0.75rem;
+  overflow: auto;
+}
+
+.modal-meta {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.modal-meta code {
+  background: var(--bg);
+  padding: 0.05rem 0.35rem;
+  border-radius: 3px;
+  font-size: 0.78rem;
+}
+
+.modal textarea {
+  width: 100%;
+  min-height: 240px;
+  padding: 0.6rem 0.8rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.modal-actions button[type="submit"] {
+  padding: 0.45rem 1.2rem;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: white;
+  border-radius: 4px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.modal-actions button[type="submit"]:disabled,
+.filter-form button[type="submit"]:disabled {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.modal-narrow {
+  max-width: 540px;
+}
+
+.modal-body {
+  padding: 1rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  overflow: auto;
+}
+
+.modal-body code {
+  background: var(--bg);
+  padding: 0.05rem 0.35rem;
+  border-radius: 3px;
+  font-size: 0.85rem;
+}
+
+.confirm-input {
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.9rem;
+}
+
+.btn-danger:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  background: var(--surface);
+  color: var(--error);
+}
+
+.btn-danger:disabled:hover {
+  background: var(--surface);
+  color: var(--error);
+}
+
+/* Page action row (the strip of buttons under the breadcrumb) */
+
+.page-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.page-actions .btn-secondary {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Index create form (uses .filter-form scaffolding) */
+
+.create-form-shell {
+  margin-bottom: 1rem;
+}
+
+.create-form-shell summary {
+  cursor: pointer;
+  padding: 0.5rem 0.75rem;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.checkbox-label {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 0.4rem;
+  padding-bottom: 0.35rem;
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+  font-size: 0.85rem !important;
+  color: var(--fg) !important;
+}
+
+.checkbox-label input {
+  margin: 0;
+  width: auto !important;
+}
+
+/* Explain visualizer plan tree */
+
+.section-title {
+  margin-top: 1.5rem;
+  margin-bottom: 0.4rem;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.plan-tree {
+  list-style: none;
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.plan-row {
+  padding: 0.4rem 0;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  margin-left: calc(var(--depth, 0) * 1.5rem);
+  position: relative;
+}
+
+.plan-row::before {
+  content: "";
+  display: inline-block;
+  width: 1ch;
+  color: var(--muted);
+}
+
+.plan-row[style*="--depth: 0"]::before {
+  content: "";
+}
+
+.plan-row:not([style*="--depth: 0"])::before {
+  content: "└";
+  color: var(--muted);
+}
+
+.plan-stage {
+  display: inline-block;
+  padding: 0.15rem 0.6rem;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+
+.plan-stage-ixscan {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.plan-stage-collscan {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.plan-detail {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.plan-detail code {
+  background: var(--bg);
+  padding: 0.05rem 0.35rem;
+  border-radius: 3px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* Dashboard live-stream pieces */
+
+.connection-status {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-bottom: 0.6rem;
+}
+
+.tile-subvalue {
+  font-size: 0.95rem;
+  color: var(--muted);
+  font-weight: 500;
+  margin-left: 0.25rem;
+}
+
+.charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 1rem;
+}
+
+.chart-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+}
+
+/* The sparklines' size authority. Chart.js runs these with
+   ``maintainAspectRatio: false``, so it sizes each canvas to its nearest
+   positioned ancestor — this box. Without it the canvas sized itself
+   against the grid cell it was also defining, and the feedback loop grew
+   the chart to fill (and overflow) the viewport. */
+.chart-canvas {
+  position: relative;
+  height: 60px;
+}
+
+.chart-label {
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-bottom: 0.4rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.chart-label span {
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  font-weight: 500;
+}
+
+/* Users + roles screens */
+
+.inline-form {
+  display: inline-flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.inline-db-input {
+  width: 14ch;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.85rem;
+}
+
+.inline-form button {
+  padding: 0.2rem 0.6rem;
+  font-size: 0.8rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.roles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.4rem 1rem;
+  margin-top: 0.4rem;
+}
+
+.action-pill {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  margin: 0.1rem 0.2rem 0.1rem 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 0.78rem;
+  color: var(--fg);
+}
+
+/* Change-stream tail */
+
+.changestream-log {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.cs-event {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+}
+
+.cs-event-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.4rem;
+}
+
+.cs-op {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border-radius: 3px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  text-transform: lowercase;
+}
+
+.cs-ns {
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.85rem;
+  color: var(--muted);
+  flex: 1 1 auto;
+}
+
+/* Console tabs + history */
+
+.query-tabs {
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 1rem;
+}
+
+.query-tabs button {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.query-tabs button:hover {
+  color: var(--fg);
+}
+
+.query-tabs button.tab-active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+
+.history-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.history-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.4rem 0.6rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.history-summary {
+  flex: 1 1 auto;
+  font-family: ui-monospace, SFMono-Regular, "Consolas", monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-payload {
+  display: none;  /* Server-rendered, used by JS in the future */
+}
+
+/* Flash banner shown after a maintenance action */
+
+.flash {
+  padding: 0.6rem 1rem;
+  border-radius: 6px;
+  margin-bottom: 1rem;
+  font-size: 0.9rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.flash-ok {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.flash-err {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.flash-warn {
+  border-color: #b7791f;
+  color: #b7791f;
+}
+
+/* Embedded-server widget on the dashboard */
+
+.embedded-panel {
+  margin-bottom: 1.5rem;
+}
+
+.embedded-row {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.embedded-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.embedded-form {
+  margin-bottom: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: end;
+  gap: 0.6rem;
+}
+
+.embedded-form input {
+  width: 18rem;
+}
+
+.tile-value-quiet {
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* Geo viewer map */
+
+.geo-map {
+  height: 60vh;
+  min-height: 400px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+/* JSON pretty-printer tokens. Light by default, overridden in
+   prefers-color-scheme: dark (see :root override below). */
+:root {
+  --json-key: #0f766e;     /* teal-700 */
+  --json-string: #b45309;  /* amber-700 */
+  --json-number: #1d4ed8;  /* blue-700 */
+  --json-bool: #7c3aed;    /* violet-600 */
+  --json-null: var(--muted);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --json-key: #2dd4bf;     /* teal-400 */
+    --json-string: #fbbf24;  /* amber-400 */
+    --json-number: #60a5fa;  /* blue-400 */
+    --json-bool: #c4b5fd;    /* violet-300 */
+    --json-null: var(--muted);
+  }
+}
+.json-key    { color: var(--json-key); }
+.json-string { color: var(--json-string); }
+.json-number { color: var(--json-number); }
+.json-bool   { color: var(--json-bool); font-weight: 600; }
+.json-null   { color: var(--json-null); font-style: italic; }
+
+/* The built-in console (crates/secantus-admin) lists the pages of later
+   slices without linking them: a sidebar entry, or a page action, that is
+   shown and inert. Same box as the link it stands in for. */
+.sidebar nav li span.nav-disabled {
+  display: block;
+  padding: 0.5rem 1.25rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+  cursor: not-allowed;
+}
+.sidebar nav li.nav-sub span.nav-disabled {
+  padding-left: calc(1.25rem + 0.75rem);
+  font-size: 0.95em;
+}
+.btn-secondary.btn-disabled,
+.btn-secondary.btn-disabled:hover {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Who is logged in (a server with access control), and the log-out button */
+
+.session-user {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: 0.75rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.login-form {
+  max-width: 24rem;
+}

@@ -1,0 +1,52 @@
+//! `secantus-admin`: the admin console a SecantusDB server serves on a second
+//! port (`tasks/plan-rust-admin-ui.md`).
+//!
+//! A port of the Python console (`src/secantus/admin/`), page for page, with
+//! one change of shape: that one was a separate web application talking to
+//! any server as a driver does, and this one is part of the server it
+//! administers. It has no storage access of its own. Every page reaches the
+//! server through the [`Backend`] trait and the [`Connection`]s it opens
+//! (run a command document against a database, get the reply document),
+//! which `secantus-server` implements over its command dispatch. The
+//! console has no privileges of its own: a connection may do what the
+//! server's access control allows whoever logged in on it.
+//!
+//! The layers, outermost first:
+//!
+//! * [`http`]: the listener and its worker threads (`tiny_http`,
+//!   synchronous), and the plain [`Request`] / [`Response`] values the rest
+//!   is written against, so every page is testable without a socket.
+//! * [`gate`]: the per-launch token and the check every request but
+//!   `/healthz` and `/static/` passes.
+//! * [`session`]: on a server with access control, the login (the server's
+//!   own SCRAM, with [`scram`] as its client half) and the sessions of
+//!   those who logged in, each with a connection of its own.
+//! * [`App`]: gate, then login, then route, then the headers every reply
+//!   carries.
+//! * `pages`: one handler per route, over `client` (the commands a page
+//!   runs), `pagination` (the collection browser's page tokens) and `render`
+//!   (the templates, compiled in, auto-escaped).
+//!
+//! What is built so far is slice 1 of the plan: read-only pages. Nothing
+//! here writes to the server's data; logging in and out are the only
+//! requests that change anything.
+
+mod app;
+mod assets;
+mod backend;
+mod client;
+mod format;
+pub mod gate;
+pub mod http;
+mod pages;
+pub mod pagination;
+mod render;
+pub mod scram;
+pub mod session;
+
+pub use app::App;
+pub use backend::{Backend, BackendError, Connection, ServerInfo};
+pub use http::{AdminOptions, AdminServer, Request, Response};
+
+/// The crate's version: the Rust MongoDB server's lockstep line.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

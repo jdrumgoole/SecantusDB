@@ -24,6 +24,7 @@ CRATES = Path(__file__).resolve().parent.parent / "crates"
 #: (decided 2026-10-16, RM-058). The PostgreSQL crates have a check of
 #: their own.
 SERVER_CRATES = (
+    "secantus-admin",
     "secantus-auth",
     "secantus-core",
     "secantus-core-py",

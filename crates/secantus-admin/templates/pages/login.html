@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+{# Shown in place of every page until someone has logged in, on a server
+   started with --auth. The server checks the password itself (SCRAM); the
+   console never keeps it. #}
+<p class="muted">
+  This server has access control on. Log in as a database user: the pages
+  show what that user may see.
+</p>
+{% if message %}
+  <div class="error">{{ message }}</div>
+{% endif %}
+<form method="post" action="/login" class="filter-form login-form" autocomplete="off">
+  <input type="hidden" name="admin_token" value="{{ form_token }}" />
+  <label for="login-user">User name</label>
+  <input id="login-user" type="text" name="user" value="{{ user }}" required autofocus
+         autocapitalize="none" spellcheck="false" />
+  <label for="login-password">Password</label>
+  <input id="login-password" type="password" name="password" autocomplete="current-password" />
+  <label for="login-db">Authentication database</label>
+  <input id="login-db" type="text" name="db" value="{{ db }}" required
+         autocapitalize="none" spellcheck="false" />
+  <button type="submit">Log in</button>
+</form>
+<p class="muted">A session ends after {{ idle_minutes }} minutes without use, or when the server stops.</p>
+{% endblock %}

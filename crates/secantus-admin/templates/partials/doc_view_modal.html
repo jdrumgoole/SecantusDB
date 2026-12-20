@@ -1,0 +1,34 @@
+{# The read-only document view: the Python console's delete-confirmation
+   modal without its confirmation. htmx loads it into ``#modal``. #}
+<div
+  class="modal-overlay"
+  x-data
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Document</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <div class="modal-body">
+      <p class="modal-meta">
+        <code>{{ db_name }}.{{ coll_name }}</code> · _id: <code>{{ doc_id }}</code>
+      </p>
+      <pre class="doc-body">{{ doc_json }}</pre>
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Close</button>
+      </div>
+    </div>
+  </div>
+</div>

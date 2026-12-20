@@ -1,0 +1,20 @@
+<tr{% if row.id_token %} id="row-{{ row.id_token }}"{% endif %}>
+  <td class="doc-id">{{ row.id }}</td>
+  <td><pre class="doc-body">{{ row.json }}</pre></td>
+  <td class="doc-actions">
+    {# Read-only in this build: Edit and Delete are the next slice of
+       tasks/plan-rust-admin-ui.md. A document whose _id has no URL token
+       (a document or array _id, say) has no view of its own. #}
+    {% if row.id_token %}
+      <button
+        type="button"
+        class="btn-secondary"
+        hx-get="/db/{{ db_name | uri }}/{{ coll_name | uri }}/docs/{{ row.id_token | uri }}"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+      >View</button>
+    {% else %}
+      <span class="muted">—</span>
+    {% endif %}
+  </td>
+</tr>
