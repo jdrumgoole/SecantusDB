@@ -372,6 +372,18 @@ already take. That plan is made from the statement alone
 the way EXPLAIN's plan does: the whole-output baseline is unchanged
 (366 / 34 / 1 fix / 0 regressions).
 
+**PR 6 (2026-12-20).** The renderers take `RenderFlags` (`verbose`,
+`costs`, `timing`, `summary`), not `ExplainOptions`: the compiler now holds
+them to the flags, so no side channel reaches a routed tree's printing.
+No side channel is deleted in slice 1. `routes` declines a single-table
+statement by its shape alone (a residual, a computed column, DISTINCT, a
+window, a lock), and the analysis that fills `one_time_false`,
+`dummy_relation`, `scan_in_lengths`, `scan_alias`, `scan_quals`,
+`sort_keys` and `verbose_scan` runs before routing, so each channel the
+port reads is also filled for the same statement with a residual added,
+which the old planner still draws. The single-table aggregates read them
+too. A channel is deleted in the slice that routes its last reader.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

@@ -3350,9 +3350,32 @@ pub(crate) fn select_list_computed(tree: &PlanNode, rows: usize) -> bool {
     computed > 0
 }
 
+/// What the renderers read of an EXPLAIN's options: its flags, never the
+/// facts its analysis found. A tree the planner port draws is printed from
+/// these alone, which the compiler holds the renderers to
+/// (`tasks/plan-pg-planner-port.md`, the `RenderFlags` refactor).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RenderFlags {
+    pub verbose: bool,
+    pub costs: bool,
+    pub timing: bool,
+    pub summary: bool,
+}
+
+impl From<&ExplainOptions> for RenderFlags {
+    fn from(o: &ExplainOptions) -> Self {
+        RenderFlags {
+            verbose: o.verbose,
+            costs: o.costs,
+            timing: o.timing,
+            summary: o.summary,
+        }
+    }
+}
+
 pub(crate) fn render_text(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> Vec<String> {
     let mut out = Vec::new();
@@ -3362,7 +3385,7 @@ pub(crate) fn render_text(
         n: &PlanNode,
         depth: usize,
         pad: usize,
-        options: &ExplainOptions,
+        options: &RenderFlags,
         actual: Option<usize>,
         out: &mut Vec<String>,
     ) {
@@ -3511,13 +3534,13 @@ pub(crate) fn render_text(
 /// `[{"Plan": {...}}]` value tree, keys in PostgreSQL's order.
 fn structured(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> serde_json_lite::Value {
     use serde_json_lite::Value;
     fn node(
         n: &PlanNode,
-        options: &ExplainOptions,
+        options: &RenderFlags,
         actual: Option<usize>,
         relationship: Option<&str>,
     ) -> Value {
@@ -3762,7 +3785,7 @@ fn structured(
 /// `FORMAT JSON`.
 pub(crate) fn render_json(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> String {
     structured(root, options, actual_rows).pretty(0)
@@ -3773,7 +3796,7 @@ pub(crate) fn render_json(
 /// trailing blank), strings double-quoted, numbers and booleans bare.
 pub(crate) fn render_yaml(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> String {
     use serde_json_lite::Value;
@@ -3833,7 +3856,7 @@ pub(crate) fn render_yaml(
 /// blanks as hyphens, a list's items as `<Item>` (plans as `<Plan>`).
 pub(crate) fn render_xml(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> String {
     use serde_json_lite::Value;
@@ -9961,17 +9984,17 @@ mod heap_fetches_tests {
         // PostgreSQL 15.19 (RP-360).
         let n = index_only_scan();
         assert_eq!(
-            render_text(&n, &options("text"), Some(39)),
+            render_text(&n, &(&options("text")).into(), Some(39)),
             vec![
                 "Index Only Scan using i on pg_attribute (actual rows=39 loops=1)",
                 "  Index Cond: (attrelid = '1259'::oid)",
                 "  Heap Fetches: 0",
             ]
         );
-        assert_eq!(render_text(&n, &options("text"), None).len(), 2);
+        assert_eq!(render_text(&n, &(&options("text")).into(), None).len(), 2);
         // The structured formats: the actuals after the costs, then the
         // quals, the recheck count and the fetches.
-        let json = render_json(&n, &options("json"), Some(39));
+        let json = render_json(&n, &(&options("json")).into(), Some(39));
         let at = |k: &str| json.find(k).unwrap_or_else(|| panic!("{k} in {json}"));
         assert!(at("\"Actual Loops\"") < at("\"Index Cond\""));
         assert!(at("\"Index Cond\"") < at("\"Rows Removed by Index Recheck\": 0"));
@@ -9987,7 +10010,7 @@ mod heap_fetches_tests {
         n.details.push(("Filter".into(), "(b = 'v5'::text)".into()));
         n.removed_by_filter = Some(26);
         assert_eq!(
-            render_text(&n, &options("text"), Some(3)),
+            render_text(&n, &(&options("text")).into(), Some(3)),
             vec![
                 "Index Scan using k_pkey on k (actual rows=3 loops=1)",
                 "  Index Cond: (a < 30)",
@@ -9995,10 +10018,13 @@ mod heap_fetches_tests {
                 "  Rows Removed by Filter: 26",
             ]
         );
-        assert_eq!(render_text(&n, &options("text"), None).len(), 3);
+        assert_eq!(render_text(&n, &(&options("text")).into(), None).len(), 3);
         n.removed_by_filter = Some(0);
-        assert_eq!(render_text(&n, &options("text"), Some(3)).len(), 3);
-        let json = render_json(&n, &options("json"), Some(3));
+        assert_eq!(
+            render_text(&n, &(&options("text")).into(), Some(3)).len(),
+            3
+        );
+        let json = render_json(&n, &(&options("json")).into(), Some(3));
         let at = |k: &str| json.find(k).unwrap_or_else(|| panic!("{k} in {json}"));
         assert!(at("\"Index Cond\"") < at("\"Rows Removed by Index Recheck\": 0"));
         assert!(at("\"Rows Removed by Index Recheck\"") < at("\"Filter\""));
@@ -10016,7 +10042,7 @@ mod heap_fetches_tests {
                 "Index Only Scan",
             ),
         ] {
-            let json = render_json(&PlanNode::new(name), &options("json"), None);
+            let json = render_json(&PlanNode::new(name), &(&options("json")).into(), None);
             assert!(
                 json.contains(&format!("\"Node Type\": \"{kind}\"")),
                 "{json}"
@@ -10025,7 +10051,7 @@ mod heap_fetches_tests {
         }
         let json = render_json(
             &PlanNode::new("Index Scan using k_pkey on k"),
-            &options("json"),
+            &(&options("json")).into(),
             None,
         );
         assert!(json.contains("\"Scan Direction\": \"Forward\""), "{json}");
