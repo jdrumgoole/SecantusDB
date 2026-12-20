@@ -262,9 +262,9 @@ def test_drop_type_with_its_composite(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1702")
+@pytest.mark.backlog_fixed("RP-1702")
 def test_alter_of_a_missing_public_type(dsn: str) -> None:
-    """Each names the type as written, with no position."""
+    """Each lost the `public.` qualifier, and the COMMENT had a position."""
     got = answers(
         dsn,
         [

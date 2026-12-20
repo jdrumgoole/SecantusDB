@@ -1089,6 +1089,9 @@ pub enum Statement {
     /// `ALTER DOMAIN`.
     AlterDomain {
         name: String,
+        /// The name as written (`public.d` keeps its qualifier), for the
+        /// 42704 of a missing domain (`TypeNameToString`).
+        written: String,
         change: domains::DomainChange,
     },
     /// `DROP DOMAIN [IF EXISTS] names [CASCADE]`.
@@ -1193,6 +1196,8 @@ pub enum Statement {
     /// `ALTER TYPE t OWNER TO r` / `ALTER DOMAIN d OWNER TO r`.
     AlterTypeOwner {
         name: String,
+        /// The name as written, for the 42704 of a missing type.
+        written: String,
         owner: String,
         domain: bool,
     },
@@ -8236,12 +8241,14 @@ fn plan_node(
             if let Some(o) = a.object.as_deref() {
                 strings(o, &mut names);
             }
+            let written = names.join(".");
             let name = match names.as_slice() {
                 [schema, bare] if schema == "public" => bare.clone(),
-                _ => names.join("."),
+                _ => written.clone(),
             };
             Ok(Statement::AlterTypeOwner {
                 name,
+                written,
                 owner: a.newowner.as_ref().map(role_spec_name).unwrap_or_default(),
                 domain: ObjectType::try_from(a.object_type) == Ok(ObjectType::ObjectDomain),
             })

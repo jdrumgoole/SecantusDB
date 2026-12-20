@@ -24494,7 +24494,9 @@ impl PgHandler {
                 self.comment_on_builtin_object(kind, name, oid, comment)
             }
             "type" => self.comment_on_type(names, array, comment),
-            "domain" => self.comment_on_domain(&Self::comment_relation(names), comment),
+            "domain" => {
+                self.comment_on_domain(&Self::comment_relation(names), &names.join("."), comment)
+            }
             "text search configuration" => self.comment_on_ts_config(names, comment),
             "text search dictionary" => self.comment_on_ts_dict(names, comment),
             // A user conversion first, as the search path finds it; then
@@ -25484,6 +25486,7 @@ impl PgHandler {
     fn alter_domain(
         &self,
         name: &str,
+        written: &str,
         change: secantus_pgplan::domains::DomainChange,
     ) -> PgWireResult<()> {
         use secantus_pgplan::domains::DomainChange as C;
@@ -25491,7 +25494,7 @@ impl PgHandler {
             .domains()?
             .into_iter()
             .find(|x| x.name == name)
-            .ok_or_else(|| Self::undefined_domain(name))?;
+            .ok_or_else(|| Self::undefined_domain(written))?;
         match change {
             C::SetDefault(sql) => {
                 // A column that took the domain's default follows it.
@@ -25771,13 +25774,21 @@ impl PgHandler {
     /// `COMMENT ON DOMAIN`: kept on the domain's document as `comment`, the
     /// Python server's layout, read back by `obj_description(oid,
     /// 'pg_type')` (pgjdbc's getUDTs REMARKS).
-    fn comment_on_domain(&self, name: &str, comment: Option<String>) -> PgWireResult<()> {
+    /// A missing domain is 42704 naming it as written, with no position
+    /// (`get_object_address_type`, `TypeNameToString`).
+    fn comment_on_domain(
+        &self,
+        name: &str,
+        written: &str,
+        comment: Option<String>,
+    ) -> PgWireResult<()> {
         let Some(mut doc) = self.raw_domain_doc(name)? else {
+            secantus_pgplan::set_error_unpositioned();
             return Err(Self::user_error(
                 "42704",
                 format!(
                     "type \"{}\" does not exist",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(name)
+                    secantus_pgplan::pgtypes::user_type_catalog_name(written)
                 ),
             ));
         };
@@ -57294,8 +57305,12 @@ impl PgHandler {
                 self.create_domain(d)?;
                 Ok(vec![Response::Execution(Tag::new("CREATE DOMAIN"))])
             }
-            Statement::AlterDomain { name, change } => {
-                self.alter_domain(&name, change)?;
+            Statement::AlterDomain {
+                name,
+                written,
+                change,
+            } => {
+                self.alter_domain(&name, &written, change)?;
                 Ok(vec![Response::Execution(Tag::new("ALTER DOMAIN"))])
             }
             Statement::DropDomain {
@@ -58614,6 +58629,7 @@ impl PgHandler {
             }
             Statement::AlterTypeOwner {
                 name,
+                written,
                 owner,
                 domain,
             } => {
@@ -58625,7 +58641,7 @@ impl PgHandler {
                 if !is_type {
                     return Err(Self::user_error(
                         "42704",
-                        format!("type \"{name}\" does not exist"),
+                        format!("type \"{written}\" does not exist"),
                     ));
                 }
                 let owner = self.grantee_name(&owner)?;

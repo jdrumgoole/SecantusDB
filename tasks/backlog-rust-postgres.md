@@ -5408,17 +5408,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The tests are in
 `tests/backlog/test_rp_found_rp1365.py`.
 
-- [ ] **An `ALTER` or a `COMMENT` of a missing `public.` type loses the
-      qualifier.** `alter domain public.nosuchd set not null`, `alter type
-      public.nosucht owner to postgres` and `comment on domain
-      public.nosuchd is 'x'` are 42704 `type "public.nosuchd" does not
-      exist` (`"public.nosucht"` for the type) with no position on
-      PostgreSQL 15.20 (`TypeNameToString`); here the name is bare, and the
-      COMMENT's has position 19. A DROP's keeps it since RP-1365, whose
-      `TypeTarget` carries the name as written, and `comment on type`'s
-      since RP-1399.
-      Verify: tests/backlog/test_rp_found_rp1365.py::test_alter_of_a_missing_public_type
-      Backlog-ID: RP-1702
 
 ## Found while working RP-1048 (2026-11-25)
 
