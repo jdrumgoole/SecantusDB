@@ -26,6 +26,13 @@ from typing import Any
 import psycopg.pq as pq
 import pytest
 
+from tests.backlog.conftest import cancel_trace_window
+
+# The server's cancel trace, printed when a cancel misses its budget: the
+# bound below failed four `main` runs in 2026-12 at 0.51-0.61 s on Linux CI
+# only (tasks/plan-final.md, Phase 0).
+CANCEL_TRACE = True
+
 # The list's length sets the window. 200,000 items gave a debug build
 # 0.65 s locally but 0.19 s on a CI runner (PR #2395), so the test doubles it
 # until the window is wide enough to aim at.
@@ -45,7 +52,7 @@ def _sql(n: int, size: int) -> bytes:
 
 @pytest.mark.backlog_fixed("RP-303")
 def test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014(
-    pg: Any,
+    pg: Any, rust_pg: Any
 ) -> None:
     """Measured against PostgreSQL 15.19 (RP-215): a cancel during a Parse is
     that Parse's 57014, about 0.015 s after it is sent. Before the fix, a
@@ -91,6 +98,7 @@ def test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014(
         target = b"rp303_target_%d" % attempt
         timer = threading.Timer(delay, cancel)
         t0 = time.monotonic()
+        wall0 = time.time()
         timer.start()
         result = pgconn.prepare(target, _sql(n := n + 1, size))
         answered = time.monotonic()
@@ -117,7 +125,9 @@ def test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014(
     )
     assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014"
     assert answered - sent["at"] < 0.5, (
-        f"cancel honoured {answered - sent['at']:.2f}s after it was sent"
+        f"cancel honoured {answered - sent['at']:.2f}s after it was sent "
+        f"(sent {sent['at'] - t0:.3f}s into the Parse)"
+        + cancel_trace_window(rust_pg, wall0, wall0 + (answered - t0))
     )
     # The window's end is a measurement, not a deadline: a cancel honoured in
     # its last moments cannot be told from a Parse that finished.

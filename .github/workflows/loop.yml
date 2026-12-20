@@ -1,0 +1,228 @@
+name: loop
+
+# Runs chosen tests over and over on a CI runner, for the failures that come
+# from CI and do not happen on demand (tasks/plan-final.md: decision D2 asks
+# an item that nobody can reproduce to run clean "on its platform's CI
+# runner by dispatch"; Phase 0 times CI's recurring reds here). It replaces
+# the one-off diagnostic workflows (rp1100-diag, rp1765-prof, linux-pg-diag
+# and fifteen more) that each session wrote and nobody removed.
+#
+#   gh workflow run loop.yml --ref <branch> -f server=pg -f rounds=40 \
+#     -f tests="tests/backlog/test_x.py::test_y tests/backlog/test_z.py"
+#
+# Before this file is on main, a push to a `loop/**` branch runs it with the
+# request in that branch's `.github/loop-request.env` (TESTS, ROUNDS, SERVER,
+# EXTRA_ENV, the same meanings as the inputs).
+#
+# Every round runs every test once, serially (EXTRA_ENV="XDIST=auto" runs
+# each under xdist, the load CI's own lanes put on the runner; EXTRA_ENV="REPORT=P"
+# adds pytest's report of passed tests, so what a passing test prints is in
+# each round's log). A failed round prints its log and the job fails at the
+# end, after all rounds: the count is the result.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: "space-separated pytest node ids"
+        required: true
+        type: string
+      rounds:
+        description: "how many times to run each test"
+        default: "20"
+        type: string
+      server:
+        description: "pg: secantusd-pg + a PostgreSQL 15 reference; mdb: secantusd-mdb + mongod 8.2"
+        default: pg
+        type: choice
+        options: [pg, mdb]
+      extra_env:
+        description: "space-separated KEY=VALUE pairs exported for every run"
+        default: ""
+        type: string
+  push:
+    branches: ["loop/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Read the request
+        id: req
+        shell: bash
+        env:
+          IN_TESTS: ${{ inputs.tests }}
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SERVER: ${{ inputs.server }}
+          IN_ENV: ${{ inputs.extra_env }}
+        run: |
+          if [ "${{ github.event_name }}" = push ]; then
+            # shellcheck disable=SC1091
+            . .github/loop-request.env
+          else
+            TESTS=$IN_TESTS ROUNDS=$IN_ROUNDS SERVER=$IN_SERVER EXTRA_ENV=$IN_ENV
+          fi
+          case "$SERVER" in pg) py=3.10 ;; mdb) py=3.12 ;; *) echo "::error::server '$SERVER'"; exit 1 ;; esac
+          {
+            echo "tests=$TESTS"
+            echo "rounds=${ROUNDS:-20}"
+            echo "server=$SERVER"
+            echo "extra_env=${EXTRA_ENV:-}"
+            echo "py=$py"
+          } >> "$GITHUB_OUTPUT"
+          echo "server=$SERVER rounds=${ROUNDS:-20} tests=$TESTS env=${EXTRA_ENV:-}"
+      - name: Checkout the WiredTiger submodule
+        shell: bash
+        run: >-
+          git submodule update --init --depth 1 vendor/wiredtiger ||
+          git submodule update --init vendor/wiredtiger
+      - name: Register the MongoDB 8.2 apt repository
+        if: steps.req.outputs.server == 'mdb'
+        # The same repository and key as test.yml's mdb-binary job.
+        run: |
+          curl -fsSL --retry 3 --retry-all-errors --max-time 60 \
+            https://www.mongodb.org/static/pgp/server-8.0.asc \
+            | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server.gpg
+          echo "deb [signed-by=/usr/share/keyrings/mongodb-server.gpg] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.2 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.2.list
+      - name: Install toolchain (mdb)
+        if: steps.req.outputs.server == 'mdb'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: swig ninja-build liblz4-dev mongodb-org-server
+      - name: Install toolchain (pg)
+        if: steps.req.outputs.server == 'pg'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: swig liblz4-dev
+      - name: Point bindgen at the image's libclang
+        uses: ./.github/actions/image-libclang
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        with:
+          enable-cache: true
+      - name: Set up Python
+        uses: ./.github/actions/uv-python
+        with:
+          version: ${{ steps.req.outputs.py }}
+      - name: Pin the build interpreter so the cache can actually be reused
+        id: pybuild
+        shell: bash
+        run: |
+          p=$(uv python find ${{ steps.req.outputs.py }} 2>/dev/null || uv python find)
+          echo "SKBUILD_CMAKE_DEFINE=Python3_EXECUTABLE=$p" >> "$GITHUB_ENV"
+          echo "path=$p" >> "$GITHUB_OUTPUT"
+      - name: Compute WiredTiger build-cache key
+        id: wtkey
+        shell: bash
+        run: |
+          echo "wt=$(git rev-parse HEAD:vendor/wiredtiger)" >> "$GITHUB_OUTPUT"
+          echo "py=$(printf %s '${{ steps.pybuild.outputs.path }}' | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "cfg=$(cat CMakeLists.txt cmake/*.py cmake/*.cmake pyproject.toml | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "img=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore the WiredTiger build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build
+          # test.yml's key, so a loop reuses what its jobs built.
+          key: wtbuild-${{ runner.os }}-${{ steps.wtkey.outputs.img }}-py${{ steps.req.outputs.py }}-engineoff-wt${{ steps.wtkey.outputs.wt }}-cfg${{ steps.wtkey.outputs.cfg }}-py${{ steps.wtkey.outputs.py }}
+      - name: Sync dependencies
+        run: uv sync --extra dev
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          shared-key: ${{ steps.req.outputs.server == 'pg' && 'pg-oracle' || 'mdb-binary' }}
+          workspaces: ${{ steps.req.outputs.server == 'pg' && 'crates/secantus-pg' || 'crates/secantusdb -> target' }}
+          save-if: false
+      - name: Build the server
+        shell: bash
+        run: |
+          WT="$PWD/$(ls -d build/*/wt-build | head -1)"
+          export SECANTUS_WT_INCLUDE="$WT/include" SECANTUS_WT_LIB="$WT"
+          if [ "${{ steps.req.outputs.server }}" = pg ]; then
+            (cd crates/secantus-pg && cargo build --bin secantusd-pg)
+            test -x crates/secantus-pg/target/debug/secantusd-pg
+          else
+            cargo build --manifest-path crates/secantusdb/Cargo.toml
+            test -x crates/secantusdb/target/debug/secantusd-mdb
+            mongod --version | head -1
+          fi
+      - name: Add the PostgreSQL apt repository
+        if: steps.req.outputs.server == 'pg'
+        shell: bash
+        run: |
+          if ! grep -rqs apt.postgresql.org /etc/apt/sources.list /etc/apt/sources.list.d/; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+              --retry-delay 10 --max-time 60 \
+              -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+              https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            . /etc/os-release
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+              | sudo tee /etc/apt/sources.list.d/secantus-pgdg.list
+          fi
+          sudo mkdir -p /etc/postgresql-common
+          echo "create_main_cluster = false" | sudo tee -a /etc/postgresql-common/createcluster.conf
+      - name: Install PostgreSQL 15
+        if: steps.req.outputs.server == 'pg'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: postgresql-15
+      - name: Start a PostgreSQL 15 reference
+        if: steps.req.outputs.server == 'pg'
+        shell: bash
+        run: |
+          B=/usr/lib/postgresql/15/bin
+          D="$RUNNER_TEMP/pg15-reference"
+          "$B/initdb" -D "$D" -U postgres --locale=C.UTF-8 -E UTF8 -A trust > /dev/null
+          "$B/pg_ctl" -D "$D" -l "$D.log" -w \
+            -o "-p 5415 -k '' -c listen_addresses=127.0.0.1" start
+      - name: Loop the tests
+        shell: bash
+        env:
+          TESTS: ${{ steps.req.outputs.tests }}
+          ROUNDS: ${{ steps.req.outputs.rounds }}
+          EXTRA_ENV: ${{ steps.req.outputs.extra_env }}
+          SECANTUS_PG_ORACLE_DSN_15: "host=127.0.0.1 port=5415 dbname=postgres user=postgres"
+          SECANTUS_PG15_BIN: /usr/lib/postgresql/15/bin
+        run: |
+          for kv in $EXTRA_ENV; do export "${kv?}"; done
+          mkdir -p loop-logs
+          : > summary.txt
+          for t in $TESTS; do
+            ok=0 bad=0
+            for i in $(seq "$ROUNDS"); do
+              log="loop-logs/$(printf %s "$t" | tr -c 'A-Za-z0-9_.-' _)-$i.log"
+              if uv run python -m pytest -o addopts= \
+                  -m "backlog or backlog_fixed or mongod_live or not backlog" \
+                  -n "${XDIST:-0}" -q -r "s${REPORT:-}" -p no:cacheprovider "$t" > "$log" 2>&1; then
+                ok=$((ok + 1))
+                # A run that passed by skipping proves nothing.
+                if grep -qE '^SKIPPED|[0-9]+ skipped' "$log"; then
+                  echo "::warning::round $i of $t skipped"; grep -E 'SKIPPED' "$log" | head -3
+                fi
+              else
+                bad=$((bad + 1))
+                echo "::error::round $i of $t failed"
+                tail -80 "$log"
+              fi
+            done
+            echo "== $t: $ok passed, $bad failed of $ROUNDS" | tee -a summary.txt
+          done
+          echo; cat summary.txt
+          ! grep -q -E ', [1-9][0-9]* failed' summary.txt
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: loop-logs
+          path: |
+            loop-logs/
+            summary.txt
+          retention-days: 14

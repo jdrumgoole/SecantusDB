@@ -177,6 +177,37 @@ does in it. A phase ends on its exit line, not on a date.
 Exit: rule 2 enforced; 20 consecutive green `Tests` runs on `main`; the
 weekly validation green on a dispatch.
 
+**Progress (2026-12-20, the 12-core Mac's PostgreSQL session).**
+
+1. Done: #3865. Frozen at RM-10085 / RP-2145, 57 and 391 open; the open
+   counts only go down (`OPEN_CEILING` is lowered with each close).
+2. The five failures, measured on `ubuntu-latest` by the `loop.yml`
+   dispatch workflow (#3868; a push to `loop/**` runs it):
+   - named-parse cancel: 40 of 40 (run 50559186628), on the fix of #3852.
+     The test now prints the cancel's trace window when the bound is
+     missed, so a red run says where the time went;
+   - the two memory tests: 6 of 6 each (run 50559357470), on RP-2133's fix
+     (#3856). Retention, not a leak (run 50565065405, three rounds): the
+     server's growth over its start was 1.6-3.1 MB at 1,500 sessions and
+     4.6-5.8 MB at 24,000, flat from 4,500 on (16x the sessions, about 2x
+     the memory); `array_agg` rose 37-41 on the first rounds, then 0-2 a
+     round;
+   - the yield counts: the four sighted parametrisations 30 of 30 each
+     (run 50559421065) and the whole file 8 of 8 under xdist (run
+     50559424351), mongod 8.2.12. Not reproduced in 152 rounds; the MongoDB
+     session decides it under L2 / D3;
+   - Docker Hub: `postgres:14.13` mirrored to ghcr, pg-oracle pulls it from
+     there (#3866);
+   - C and C++ gauges: CMake pinned to 3.31.6 (#3866; CMake 4.2 read
+     mongo-c-driver 1.30.8's `TRY_COMPILE` flags as `-W<category>`).
+     Dispatch 50558949157: C 790 of 841, C++ 892 of 901, every test
+     reported. Two C failures are new since the 2026-10-16 report: see the
+     hand-offs.
+3. Leftovers: not started.
+4. Baseline, Linux (`main`'s CI verify at `79879c4ab`): RM 6 OPEN, 51
+   UNCHECKED; RP 354 OPEN, 34 UNCHECKED, 1 ELSEWHERE. macOS: to run.
+   Windows: not reachable from the Mac.
+
 ### Phase 1 -- correctness, durability, security
 
 The items where data or access may be wrong. Platform in brackets.
@@ -395,8 +426,25 @@ it left, and the PostgreSQL server's turn.
 
 ### Hand-offs
 
-Empty. A line here is a finding one platform or server session cannot fix
-itself (rule 3): platform, reproduction, who found it.
+A line here is a finding one platform or server session cannot fix itself
+(rule 3): platform, reproduction, who found it.
+
+- MongoDB, Linux, C gauge (validate dispatch 50558949157, 2026-12-20; found
+  by the Mac's PostgreSQL session): `/command_monitoring/legacy/find`, a
+  `find` with `sort`, `skip: 2`, `hint` and `max` on `_id`, returned
+  `_id` 3, 4 and 5 where the driver's expectation is 4 and 5 (the skip is
+  not applied); `/bulkwrite/many_namespaces` ran to the 600 s test timeout
+  (`Condition 'bwr.res' failed`). Neither failed in the 2026-10-16 report.
+- MongoDB-server store mode, Linux CI (`rust-storage
+  (storage-nonlogged)`, run 50568239810 job 156033877742, 2026-12-20, on
+  PR #3868, which changes no Rust; found by the Mac's PostgreSQL session):
+  `secantus-storage/tests/txn_budget.rs::without_the_budget_wiredtiger_rolls_the_transaction_back`
+  "ended in the insert after 23 MB with WriteConflict" where it asserts
+  `TransactionTooLargeForCache`. The lane passed on `main` at 400969417.
+  `cache_pressure_error_for` answers WriteConflict when the transaction's
+  `txn_bytes_dirty` is at most 0.75 of `cache_bytes_dirty_leaf`, so dirty
+  bytes the transaction does not own (a non-logged oplog written on another
+  session is the first suspect) can decide it.
 
 ## 7. Decisions (Joe, 2026-12-20)
 
