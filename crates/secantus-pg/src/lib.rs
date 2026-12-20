@@ -119,6 +119,7 @@ mod pgstat;
 mod pgstat_sql;
 mod plan_cache;
 mod planner_catalog;
+mod planner_diff;
 mod plpgsql_do;
 mod plpgsql_fn;
 mod plpgsql_portals;
@@ -52193,6 +52194,7 @@ impl PgHandler {
                 "a join or CTE source reached execution on its own".into(),
             ))),
             Statement::Explain { inner, options } => {
+                self.planner_diff(&inner, &options);
                 let limit_over = explain::take_limit_over();
                 // A plain aggregate returns one row: under a LIMIT or an
                 // OFFSET it is drawn and priced as without them, under a
