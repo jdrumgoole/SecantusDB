@@ -330,20 +330,22 @@ impl Chk<'_> {
                 Ctx::Except => Some("must not appear within EXCEPT"),
             };
             if let Some(m) = msg {
-                return pg_error(
+                return Err(AnalysisError::pg(
                     "42P19",
                     format!("recursive reference to query \"{}\" {m}", self.name),
-                );
+                )
+                .at(field_int(o, "location") as i32));
             }
             self.selfrefs += 1;
             if self.selfrefs > 1 {
-                return pg_error(
+                return Err(AnalysisError::pg(
                     "42P19",
                     format!(
                         "recursive reference to query \"{}\" must not appear more than once",
                         self.name
                     ),
-                );
+                )
+                .at(field_int(o, "location") as i32));
             }
         }
         Ok(())
@@ -452,18 +454,20 @@ pub(crate) fn check_well_formed_recursion(
         let name = c.ctename.as_str();
         let q = to_json(&c.ctequery)?;
         let Some(("SelectStmt", stmt)) = tagged(&q) else {
-            return pg_error(
+            return Err(AnalysisError::pg(
                 "42P19",
                 format!("recursive query \"{name}\" must not contain data-modifying statements"),
-            );
+            )
+            .at(c.location));
         };
         if field_int(stmt, "op") - 1 != 1 {
-            return pg_error(
+            return Err(AnalysisError::pg(
                 "42P19",
                 format!(
                     "recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term"
                 ),
-            );
+            )
+            .at(c.location));
         }
         let mut st = Chk {
             name,

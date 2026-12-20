@@ -7738,15 +7738,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       (`cte_walk::dependency_order`); the planner does not.
       Verify: tests/backlog/test_rp_found_rp1361.py::test_with_recursive_forward_reference
       Backlog-ID: RP-1646
-- [ ] **A recursive query's own errors have no position.** A recursive
-      term that changes a column's type (42804) or holds an aggregate
-      (42P19), and an item not of the recursive form (42P19), are
-      positioned on PostgreSQL (at the column, the aggregate and the item's
-      name); here they have none. `recursive_select_refusal` sends the
-      location an analysis error has, so what is missing is `.at(...)` in
-      `analyze_cte_target_list`, `agg_check.rs` and `cte_walk.rs`.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_recursive_query_errors_positioned
-      Backlog-ID: RP-1647
 - [ ] **An error in a PL/pgSQL block's own DDL may lack its internal
       query.** `do $$ begin create table t2(x nosuchtype); end $$` reports
       internal query `create table t2(x nosuchtype)` and internal position

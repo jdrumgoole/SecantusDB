@@ -1058,7 +1058,8 @@ impl<'a> Analyzer<'a> {
                             cat.format_type_with_typemod(ty, tm)
                         ),
                     )
-                    .with_hint("Cast the output of the non-recursive term to the correct type."));
+                    .with_hint("Cast the output of the non-recursive term to the correct type.")
+                    .at(super::nodefuncs::expr_location(&t.expr)));
                 }
                 let coll = expr_collation(cat, &t.expr);
                 if coll != cte.ctecolcollations[i] {
@@ -1072,7 +1073,8 @@ impl<'a> Analyzer<'a> {
                             cat.collation_name(coll)
                         ),
                     )
-                    .with_hint("Use the COLLATE clause to set the collation of the non-recursive term."));
+                    .with_hint("Use the COLLATE clause to set the collation of the non-recursive term.")
+                    .at(super::nodefuncs::expr_location(&t.expr)));
                 }
             }
         }

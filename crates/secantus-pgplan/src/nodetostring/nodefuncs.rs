@@ -890,3 +890,37 @@ pub(crate) fn agg_levels(
         agg_levels(c, sublevels, min_var, min_agg);
     }
 }
+
+/// `locate_agg_of_level`: the location of the first Aggref or GroupingFunc
+/// of `level` in a query, or -1.
+pub(crate) fn locate_agg_of_level(q: &Query, level: u32) -> i32 {
+    fn walk(n: &Node, sublevels: u32, loc: &mut i32) {
+        if *loc >= 0 {
+            return;
+        }
+        match n {
+            Node::Aggref(a) if a.agglevelsup == sublevels && a.location >= 0 => {
+                *loc = a.location;
+                return;
+            }
+            Node::GroupingFunc(g) if g.agglevelsup == sublevels && g.location >= 0 => {
+                *loc = g.location;
+                return;
+            }
+            Node::SubLink(s) => {
+                if let Some(t) = &s.testexpr {
+                    walk(t, sublevels, loc);
+                }
+                walk_query_exprs(&s.subselect, &mut |e| walk(e, sublevels + 1, loc));
+                return;
+            }
+            _ => {}
+        }
+        for c in children(n) {
+            walk(c, sublevels, loc);
+        }
+    }
+    let mut loc = -1;
+    walk_query_exprs(q, &mut |e| walk(e, level, &mut loc));
+    loc
+}

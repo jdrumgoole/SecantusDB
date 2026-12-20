@@ -796,11 +796,43 @@ OPEN_REC = {
 }
 
 
-@pytest.mark.backlog("RP-1647")
+@pytest.mark.backlog_fixed("RP-1647")
 @pytest.mark.parametrize("query", list(OPEN_REC))
 def test_recursive_query_errors_positioned(dsn: str, query: str) -> None:
-    """Each is positioned."""
+    """Each was unpositioned; each is positioned as on PostgreSQL."""
     assert answer(dsn, query, ()) == OPEN_REC[query]
+
+
+# Found while fixing RP-1647: the self-reference refusals of
+# `checkWellFormedRecursionWalker` (at the reference) and an explicit
+# collation conflict across a UNION (`merge_collation_state`, at the
+# second COLLATE) had no position either. Positions from PostgreSQL 15.20.
+REC_REFS = {
+    "with recursive r(n) as (select 1 union all select r.n from r, r r2) select * from r": (
+        'recursive reference to query "r" must not appear more than once',
+        "63",
+    ),
+    (
+        "with recursive r(n) as (select 1 union all select n from r"
+        " where n in (select n from r)) select * from r"
+    ): ('recursive reference to query "r" must not appear within a subquery', "86"),
+    (
+        "with recursive r(n) as (select 1 union all select 1 from (select 1) x"
+        " left join r on true) select * from r"
+    ): ('recursive reference to query "r" must not appear within an outer join', "81"),
+    (
+        'with recursive r(n) as (select 1::text collate "C" union all'
+        ' select n collate "POSIX" from r) select * from r'
+    ): ('collation mismatch between explicit collations "C" and "POSIX"', "71"),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1647")
+@pytest.mark.parametrize("query", list(REC_REFS))
+def test_recursive_reference_errors_positioned(dsn: str, query: str) -> None:
+    """Each is positioned as on PostgreSQL."""
+    got = answer(dsn, query, ())
+    assert (got[1], got[2]) == REC_REFS[query]
 
 
 @pytest.mark.backlog("RP-1648")

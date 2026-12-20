@@ -4,7 +4,7 @@ use super::catalog::*;
 use super::nodefuncs::{children_mut, expr_collation, expr_location, expr_type};
 use super::nodes::*;
 use super::parse::Analyzer;
-use super::{pg_error, R};
+use super::{pg_error, AnalysisError, R};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Strength {
@@ -491,14 +491,15 @@ fn merge(
             }
             Strength::Explicit => {
                 if collation != ctx.collation {
-                    return pg_error(
+                    return Err(AnalysisError::pg(
                         "42P21",
                         format!(
                             "collation mismatch between explicit collations \"{}\" and \"{}\"",
                             cat.collation_name(ctx.collation),
                             cat.collation_name(collation)
                         ),
-                    );
+                    )
+                    .at(location));
                 }
             }
             _ => {}
