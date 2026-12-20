@@ -10660,6 +10660,8 @@ fn plan_alter_table(
     // An ADD COLUMN of a name the table already holds, which the executor
     // refuses before it reaches any later command.
     let mut collided = false;
+    // IF NOT EXISTS columns the executor will skip, in order.
+    let mut skipped: Vec<String> = Vec::new();
     for cmd in &a.cmds {
         let Some(N::AlterTableCmd(cmd)) = cmd.node.as_ref() else {
             return Err(Error::Unsupported("this ALTER TABLE action".into()));
@@ -10674,9 +10676,26 @@ fn plan_alter_table(
                 let system = TableDef::is_system_column_name(&cd.colname);
                 if system || def.column(&cd.colname).is_some() {
                     collided |= system || !cmd.missing_ok;
+                    if !system && cmd.missing_ok {
+                        skipped.push(cd.colname.clone());
+                    }
                 } else if !collided {
                     if let Some(tn) = cd.type_name.as_ref() {
-                        refuse_shell_column_type(tn)?;
+                        if let Err(e) = refuse_shell_column_type(tn) {
+                            // The commands before this one ran first in
+                            // PostgreSQL: an IF NOT EXISTS skip among them
+                            // has raised its NOTICE before this error.
+                            for name in &skipped {
+                                crate::fts::planner_notice_code(
+                                    "42701",
+                                    &format!(
+                                        "column \"{name}\" of relation \"{}\" already exists, skipping",
+                                        schemas::split_key(&table).1
+                                    ),
+                                );
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }

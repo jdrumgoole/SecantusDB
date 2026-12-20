@@ -199,12 +199,12 @@ def test_like_expanded_in_place(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1872")
+@pytest.mark.backlog_fixed("RP-1872")
 def test_later_command_keeps_an_earlier_skip_notice(dsn: str) -> None:
     """ALTER TABLE's commands run in turn: an ADD COLUMN IF NOT EXISTS
-    that skips raises its notice before a later command fails. Here the
-    later command's error is raised while planning, before any command
-    runs, so the notice is lost."""
+    that skips raises its notice before a later command fails. The later
+    command's error was raised while planning, before any command ran, so
+    the notice was lost."""
     q = "alter table s1380.ex add column if not exists a s1380.sh, add column b s1380.sh"
     got, notices = answers(dsn, [q])
     shell_at = str(q.rindex("s1380.sh") + 1)

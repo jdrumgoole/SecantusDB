@@ -40628,9 +40628,9 @@ impl PgHandler {
         // The planner's own notices (a stop-word-only text-search query), one
         // per evaluation as PostgreSQL raises them; a Describe's plan has
         // already dropped its own (`on_describe`).
-        let planner: Vec<String> = secantus_pgplan::fts::take_notices();
-        for msg in planner {
-            notices.push(ErrorInfo::new("NOTICE".into(), "00000".into(), msg));
+        let planner = secantus_pgplan::fts::take_notices();
+        for (code, msg) in planner {
+            notices.push(ErrorInfo::new("NOTICE".into(), code.into(), msg));
         }
         for info in notices {
             client

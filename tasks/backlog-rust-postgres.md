@@ -7128,18 +7128,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       first, 42704 `type "s.sh" is only a shell`.
       Verify: tests/backlog/test_rp_found_rp1380.py::test_like_expanded_in_place
       Backlog-ID: RP-1871
-- [ ] **A later ALTER TABLE command's planning error loses an earlier
-      command's skip notice.** `alter table t add column if not exists a
-      s.sh, add column b s.sh` with `a` present: PostgreSQL 15.20 runs the
-      commands in turn, so the first raises its NOTICE 42701 `column "a"
-      of relation "t" already exists, skipping` and then the second fails,
-      42704 `type "s.sh" is only a shell`. Here the second's error is
-      raised while planning, before any command runs, so the notice is
-      never sent. The skip is decided in the executor
-      (`check_alter_action`); the planner's notices
-      (`fts::planner_notice`) carry no SQLSTATE.
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_later_command_keeps_an_earlier_skip_notice
-      Backlog-ID: RP-1872
 
 ## Found while working RP-1377 (2026-12-03)
 
