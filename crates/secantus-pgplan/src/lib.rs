@@ -15748,7 +15748,30 @@ fn expand_table_like(
             .as_ref()
             .ok_or_else(|| Error::Parse("LIKE without a relation".into()))?;
         let name = relation_name(rel);
-        let def = lookup(&name).ok_or_else(|| Error::UndefinedTable(name.clone()))?;
+        let Some(def) = lookup(&name) else {
+            // `transformTableLikeClause` takes a composite type's relation
+            // too: its attributes become columns, with nothing else to copy.
+            if is_standalone_composite(&name) {
+                if let Some(fields) = user_composite_fields(&name) {
+                    for (field, ty) in fields {
+                        let sql = format!("create table x ({} {ty})", q(&field));
+                        let tree =
+                            pg_query::parse(&sql).map_err(|e| Error::Parse(e.to_string()))?;
+                        if let Some(N::CreateStmt(cs)) = tree
+                            .protobuf
+                            .stmts
+                            .first()
+                            .and_then(|s| s.stmt.as_ref())
+                            .and_then(|s| s.node.as_ref())
+                        {
+                            elts.extend(cs.table_elts.iter().cloned());
+                        }
+                    }
+                    continue;
+                }
+            }
+            return Err(Error::UndefinedTable(name.clone()));
+        };
         let o = like.options;
         let mut parts: Vec<String> = Vec::new();
         for col in &def.columns {
@@ -51893,7 +51916,17 @@ fn plan_truncate(
         let Some(N::RangeVar(r)) = rel.node.as_ref() else {
             return Err(Error::Parse("TRUNCATE without a relation".into()));
         };
-        lookup(&r.relname).ok_or_else(|| Error::UndefinedTable(r.relname.clone()))?;
+        if lookup(&r.relname).is_none() {
+            // `truncate_check_rel`: a composite type is a relation, of the
+            // wrong kind.
+            if is_standalone_composite(&r.relname) {
+                return Err(Error::Sqlstate(
+                    "42809",
+                    format!("\"{}\" is not a table", r.relname),
+                ));
+            }
+            return Err(Error::UndefinedTable(r.relname.clone()));
+        }
         if !tables.contains(&r.relname) {
             tables.push(r.relname.clone());
         }

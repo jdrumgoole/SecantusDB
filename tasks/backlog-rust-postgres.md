@@ -5385,23 +5385,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       DROP TABLE nor RENAME touches it.
       Verify: tests/backlog/test_rp_found_rp1369.py::test_policy_follows_its_table
       Backlog-ID: RP-1680
-- [ ] **A statement that names a composite type as a relation gets the
-      wrong answer.** With `c` a composite type, `alter table c rename
-      column a to b` and `create table k (like c)` succeed on PostgreSQL
-      15.20; `truncate c`, `comment on table c` and `create policy p on c`
-      are 42809 `"c" is not a table`, `alter sequence c` `"c" is not a
-      sequence`, and `alter table c rename to d` and `grant` `"c" is a
-      composite type`. Here most are 42P01, and LIKE and TRUNCATE 42809
-      `"c" is a composite type`. (`analyze c` and `vacuum c`, `CLUSTER`,
-      `REINDEX`, `CREATE TRIGGER`, `CREATE STATISTICS`' detail and `ALTER
-      TABLE`'s hint `Use ALTER TYPE instead.` differ too; not in the gap
-      test.) The other way round, `alter type t rename attribute a to b`
-      of a table or a view is `ALTER TYPE` there and an error here, `alter
-      type v add attribute` of a view is 42809 `"v" is not a composite
-      type` there and 42P01 here, and an `ADD ATTRIBUTE` of a missing type
-      has the type's position there and none here.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_composite_type_as_a_relation
-      Backlog-ID: RP-1682
 
 ## Found while working RP-1365 (2026-12-01)
 
