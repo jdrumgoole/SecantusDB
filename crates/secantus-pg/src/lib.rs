@@ -55587,6 +55587,16 @@ impl PgHandler {
                         }
                     }
                 }
+                // A plain aggregate over a FROM `generate_series` reads its
+                // Function Scan (RP-2144): the executor's FROM subquery over
+                // the series is drawn as the scan PostgreSQL runs, priced by
+                // `cost_functionscan`, and the Aggregate by `cost_agg`'s
+                // AGG_PLAIN over it.
+                if let Statement::Aggregate(agg) = inner.as_ref() {
+                    if !options.verbose && !options.analyze {
+                        explain::series_aggregate(&mut tree, agg, options.series_qual.as_ref());
+                    }
+                }
                 if let (Some(shown), Some(call)) =
                     (&options.function_scan, &options.function_scan_call)
                 {

@@ -4050,6 +4050,110 @@ pub(crate) fn pull_up_one_row(
     Some(estimate)
 }
 
+/// A plain aggregate over a FROM `generate_series` (RP-2144): the
+/// executor reads the series as a FROM subquery, drawn as a `Subquery Scan
+/// on <alias>` over `Function Scan on generate_series <alias>_1`, both at
+/// zeros; PostgreSQL's Aggregate reads the Function Scan itself. Draws that
+/// scan, named by the alias and keeping its Filter, priced by
+/// `cost_functionscan` (the WHERE's quals and selectivity where
+/// `series_qual` gives them) and as wide as the series' column where an
+/// aggregate reads it, and the Aggregate over it. Leaves the tree as it is
+/// where any of that is not modelled.
+pub(crate) fn series_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    qual: Option<&secantus_pgplan::SeriesQual>,
+) {
+    use secantus_pgplan::OutputCol;
+    let Some(sub) = agg.sub.as_deref() else {
+        return;
+    };
+    let Statement::Select(sel) = sub.plan.as_ref() else {
+        return;
+    };
+    let Some(series) = &sel.series else {
+        return;
+    };
+    let plain = agg.group_by.is_empty()
+        && agg.grouping_sets.is_none()
+        && agg.groupings.is_empty()
+        && agg.having.is_none()
+        && agg.exprs.is_empty()
+        && agg.order.is_empty()
+        && agg.limit.is_none()
+        && agg.offset == 0
+        && !agg.distinct
+        && agg.join.is_none()
+        && agg.items.len() == agg.select.len()
+        && agg
+            .select
+            .iter()
+            .enumerate()
+            .all(|(i, (_, c))| *c == OutputCol::Agg(i))
+        && agg.items.iter().all(|it| it.expr.is_none());
+    let simple_sub = sel.sub.is_none()
+        && sel.join.is_none()
+        && sel.windows.is_empty()
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+        && sel.casts.iter().all(Option::is_none);
+    if !plain || !simple_sub || tree.name != "Aggregate" || !tree.details.is_empty() {
+        return;
+    }
+    let Some(clause) = crate::scan_estimate::agg_clause_costs_of(&agg.items) else {
+        return;
+    };
+    let [wrapper] = tree.children.as_slice() else {
+        return;
+    };
+    let [scan] = wrapper.children.as_slice() else {
+        return;
+    };
+    if !wrapper.name.starts_with("Subquery Scan on ")
+        || !wrapper.details.is_empty()
+        || !scan.children.is_empty()
+        || !scan.name.starts_with("Function Scan on generate_series")
+        || scan.details.iter().any(|(k, _)| k != "Filter")
+    {
+        return;
+    }
+    // The WHERE is the Aggregate's filter over the subquery's rows, which
+    // the scan's Filter prints.
+    let filtered = scan.details.iter().any(|(k, _)| k == "Filter");
+    if filtered != (!agg.filter.is_empty() || sel.residual.is_some() || !sel.filter.is_empty()) {
+        return;
+    }
+    // The scan returns the series' column only where an aggregate reads it.
+    let columns = usize::from(agg.items.iter().any(|it| it.field.is_some()));
+    let (_, _, _, width) = crate::scan_estimate::series_scan_estimate(series, columns);
+    let estimate = match (filtered, qual) {
+        (false, _) => crate::scan_estimate::series_scan_estimate(series, columns),
+        (true, Some(qual)) => {
+            let (startup, total, rows, _) =
+                crate::scan_estimate::filtered_series_scan_estimate(series, qual);
+            (startup, total, rows, width)
+        }
+        (true, None) => return,
+    };
+    let name = if sub.alias == "generate_series" {
+        "Function Scan on generate_series".to_string()
+    } else {
+        format!(
+            "Function Scan on generate_series {}",
+            secantus_pgplan::scalar::quote_identifier(&sub.alias)
+        )
+    };
+    let mut node = PlanNode::new(name);
+    node.details = scan.details.clone();
+    node.estimate = Some(estimate);
+    tree.children = vec![node];
+    tree.estimate = Some(crate::scan_estimate::plain_agg_estimate_of(
+        estimate, &clause,
+    ));
+}
+
 /// A FROM function answered at plan time is planned as its rows' VALUES
 /// list under a Subquery Scan; PostgreSQL prints the `Function Scan` it
 /// runs (RP-475).
