@@ -182,7 +182,7 @@ weekly validation green on a dispatch.
 1. Done: #3865. Frozen at RM-10085 / RP-2145, 57 and 391 open; the open
    counts only go down (`OPEN_CEILING` is lowered with each close).
 2. The five failures, measured on `ubuntu-latest` by the `loop.yml`
-   dispatch workflow (#3867's branch; a push to `loop/**` runs it):
+   dispatch workflow (#3868; a push to `loop/**` runs it):
    - named-parse cancel: 40 of 40 (run 50559186628), on the fix of #3852.
      The test now prints the cancel's trace window when the bound is
      missed, so a red run says where the time went;
