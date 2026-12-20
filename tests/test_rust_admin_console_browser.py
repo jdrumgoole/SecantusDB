@@ -45,6 +45,10 @@ except ImportError:  # pragma: no cover - depends on the environment
         raise
     sync_playwright = None
 
+if _REQUIRED and _BIN is None:
+    # The lane that must drive a browser must have the server to drive.
+    raise RuntimeError("SECANTUS_REQUIRE_BROWSER=1 and no secantusd-mdb binary is built")
+
 pytestmark = [
     pytest.mark.skipif(
         _BIN is None,

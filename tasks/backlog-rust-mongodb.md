@@ -3802,6 +3802,15 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       `Deferring table drop`, 377 index builds). That is the catalog
       changing under the reader, the `~SnapshotAttempt` route above, which
       the macOS hammer did not reproduce.
+      Fourth sighting (the same PR's third run, 2026-12-20):
+      `test_a_cursor_left_open_over_a_hash_join_reads_the_foreign_side_with_its_first_row[limit_lookup-3-3]`,
+      `5, 14, 2` here and `6, 14, 2` on mongod, whose line had `numYields`
+      6 with `locks.Global.r` 6. Two sightings in that PR's three runs, each
+      with a step before the comparison that installed Chromium's system
+      packages (apt, about three minutes); the PR's middle run, and main's
+      runs that day without the step, had none. The step now runs after
+      the comparison. If the sightings stop there, what the runner was doing
+      just before is part of the cause.
       Verify: none -- a Linux-only run-to-run variance of mongod's yield count, not reproduced on macOS (25 of 25 runs under load); no gap test can fail while it cannot be drawn
       Backlog-ID: RM-10082
 
