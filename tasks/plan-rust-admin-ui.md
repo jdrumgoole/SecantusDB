@@ -41,8 +41,10 @@ htmx, Alpine, Chart.js and Leaflet.
   and commands run as they do for any client of such a server. The PostgreSQL server will
   implement its own trait for its own pages; the HTTP layer, the gate and
   the page chrome are shared.
-- **Synchronous, one thread per request**, as the rest of the server is:
-  `tiny_http`. No async runtime enters the server.
+- **Synchronous, one thread per connection**, as the rest of the server is:
+  the console's own listener (`tiny_http` until 2026-12-20, dropped for a
+  race in its connection pool that stalled a browser's parallel
+  connections). No async runtime enters the server.
 - **`minijinja` renders the existing Jinja templates.** They use `extends`,
   `include`, `from ... import`, one macro and ten filters, all of which it
   supports; `humanize_bytes` is registered as a custom filter.

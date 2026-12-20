@@ -1812,6 +1812,29 @@ jobs:
             python -m pytest tests/mongod_live -m mongod_live -o addopts= -n auto \
             -p no:cacheprovider -q -rs
 
+      - name: The admin console in a browser (headless Chromium)
+        # tests/test_rust_admin_console.py asks for the console's pages with
+        # urllib, which cannot see what only a browser does. On 2026-12-20
+        # every form of the console answered 403 in Chromium (a no-referrer
+        # page submits with `Origin: null`) while that file passed in full.
+        # This step clicks through the forms and modals against the binary
+        # built above. SECANTUS_REQUIRE_BROWSER=1 makes a missing Playwright
+        # or Chromium a failure, never a skip. Playwright is the `screenshots`
+        # extra; `--inexact` keeps what the earlier sync installed.
+        # After the mongod comparison, not before it: installing Chromium's
+        # system packages first was followed by RM-10082's off-by-one yield
+        # count in two of three runs (2026-12-20), a count that moves with
+        # what else the runner is doing. And it runs whether or not that
+        # comparison passed: one says nothing about the other.
+        if: ${{ !cancelled() && matrix.shard == 'live' }}
+        env:
+          SECANTUS_REQUIRE_BROWSER: "1"
+        run: |
+          uv sync --inexact --extra dev --extra screenshots
+          uv run playwright install --with-deps chromium
+          uv run python -m pytest tests/test_rust_admin_console_browser.py \
+            -o addopts= -p no:cacheprovider -p no:randomly -q -rs
+
       - name: Memory pressure, if the mongod comparison failed
         # A step SIGTERMed by the runner (exit 143) prints no test summary;
         # the kernel log says whether memory ran out, and who it killed.

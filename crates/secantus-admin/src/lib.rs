@@ -13,7 +13,7 @@
 //!
 //! The layers, outermost first:
 //!
-//! * [`http`]: the listener and its worker threads (`tiny_http`,
+//! * [`http`]: the listener, a thread for each connection (its own,
 //!   synchronous), and the plain [`Request`] / [`Response`] values the rest
 //!   is written against, so every page is testable without a socket.
 //! * [`gate`]: the per-launch token and the check every request but

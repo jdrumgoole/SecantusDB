@@ -1794,6 +1794,183 @@ fn get(address: std::net::SocketAddr, url: &str, extra: &str) -> (u16, String) {
     )
 }
 
+/// A browser opens six connections at once and keeps them. With
+/// `tiny_http` 0.12 two connections arriving together could both be handed
+/// to one pool thread, and the second was answered only when some other
+/// connection closed: here, one of these answers took the whole hold
+/// (3.011 s of 3 s, measured 2026-12-20), and a page's script stalled in
+/// CI's Chromium. Every connection has a thread of its own now.
+#[test]
+fn connections_opened_together_and_kept_open_are_each_answered_at_once() {
+    let fake = Fake::with(&[]);
+    let mut server = AdminServer::start(&AdminOptions::default(), fake.clone()).unwrap();
+    let address = server.address();
+    for _round in 0..5 {
+        let started = std::time::Instant::now();
+        let waits: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let began = std::time::Instant::now();
+                    let mut stream = TcpStream::connect(address).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    stream
+                        .write_all(
+                            format!("GET /healthz HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes(),
+                        )
+                        .unwrap();
+                    let mut first = [0u8; 12];
+                    stream.read_exact(&mut first).unwrap();
+                    assert_eq!(&first, b"HTTP/1.1 200");
+                    let waited = began.elapsed();
+                    // Kept open, as a browser keeps one, well past the answer.
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    waited
+                })
+            })
+            .collect();
+        for wait in waits {
+            let waited = wait.join().unwrap();
+            assert!(
+                waited < std::time::Duration::from_millis(1000),
+                "an answer took {waited:?}: it waited for another connection to close"
+            );
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+    server.stop();
+}
+
+/// A connection that is opened and says nothing (a browser's spare one)
+/// holds no one else up, and does not hold `stop` up either.
+#[test]
+fn a_silent_connection_holds_up_neither_the_others_nor_the_stop() {
+    let fake = Fake::with(&[]);
+    let mut server = AdminServer::start(&AdminOptions::default(), fake.clone()).unwrap();
+    let address = server.address();
+    let silent: Vec<_> = (0..6)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    for _ in 0..3 {
+        assert_eq!(get(address, "/healthz", "").0, 200);
+    }
+    let began = std::time::Instant::now();
+    server.stop();
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    drop(silent);
+}
+
+#[test]
+fn a_request_the_listener_cannot_read_is_refused_and_never_reaches_a_page() {
+    let fake = Fake::with(&[]);
+    let mut server =
+        AdminServer::start_with_token(&AdminOptions::default(), fake.clone(), TOKEN.to_string())
+            .unwrap();
+    let address = server.address();
+    let host = format!("Host: {address}\r\n");
+    let auth = format!("X-Admin-Token: {TOKEN}\r\n");
+    let cases: Vec<(String, u16)> = vec![
+        ("nonsense\r\n\r\n".to_string(), 400),
+        (format!("GET /healthz HTTP/1.1 extra\r\n{host}\r\n"), 400),
+        (format!("GET healthz HTTP/1.1\r\n{host}\r\n"), 400),
+        (format!("GET /healthz HTTP/2.0\r\n{host}\r\n"), 505),
+        // A header with no colon, a folded one, a space before the colon.
+        (format!("GET /healthz HTTP/1.1\r\n{host}broken\r\n\r\n"), 400),
+        (format!("GET /healthz HTTP/1.1\r\n{host}X-A: 1\r\n folded\r\n\r\n"), 400),
+        (format!("GET /healthz HTTP/1.1\r\n{host}X-A : 1\r\n\r\n"), 400),
+        // Two readers of these would disagree about where the body ends.
+        (
+            format!("POST /insert HTTP/1.1\r\n{host}{auth}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+            501,
+        ),
+        (
+            format!("POST /insert HTTP/1.1\r\n{host}{auth}Content-Length: 1\r\nContent-Length: 2\r\n\r\nab"),
+            400,
+        ),
+        (
+            format!("POST /insert HTTP/1.1\r\n{host}{auth}Content-Length: +1\r\n\r\na"),
+            400,
+        ),
+        (
+            format!("POST /insert HTTP/1.1\r\n{host}{auth}Content-Length: 99999999999999999999999\r\n\r\n"),
+            413,
+        ),
+        (
+            format!("GET /healthz HTTP/1.1\r\n{host}X-Big: {}\r\n\r\n", "a".repeat(70 * 1024)),
+            431,
+        ),
+    ];
+    for (request, expected) in cases {
+        let (status, reply) = exchange(address, &request);
+        assert_eq!(
+            status,
+            expected,
+            "{:?} -> {reply:?}",
+            &request[..request.len().min(80)]
+        );
+        assert!(reply.contains("\r\nConnection: close\r\n"), "{reply:?}");
+    }
+    assert_eq!(stored(&fake, "shop", "big"), Vec::<Document>::new());
+    server.stop();
+}
+
+#[test]
+fn the_listener_answers_one_request_a_connection_and_a_head_without_a_body() {
+    let fake = Fake::with(&[]);
+    let mut server = AdminServer::start(&AdminOptions::default(), fake.clone()).unwrap();
+    let address = server.address();
+    // Two requests sent at once: the first is answered, and the reply says
+    // the connection is closing, so a client sends the second again.
+    let one = format!("GET /healthz HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    let (status, reply) = exchange(address, &format!("{one}{one}"));
+    assert_eq!(status, 200);
+    assert_eq!(reply.matches("HTTP/1.1 ").count(), 1, "{reply:?}");
+    assert!(reply.contains("\r\nConnection: close\r\n"));
+
+    let (_, whole) = get(address, "/healthz", "");
+    let body = whole.split_once("\r\n\r\n").unwrap().1;
+    assert!(!body.is_empty());
+    let (status, head) = exchange(
+        address,
+        &format!("HEAD /healthz HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+    );
+    assert_eq!(status, 200);
+    let (headers, nothing) = head.split_once("\r\n\r\n").unwrap();
+    assert_eq!(nothing, "");
+    assert!(
+        headers.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+        "{headers}"
+    );
+
+    // A client that waits to be told to send its body is told.
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST /login HTTP/1.1\r\nHost: {address}\r\nExpect: 100-continue\r\n\
+                 Content-Length: 3\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut go = [0u8; 25];
+    stream.read_exact(&mut go).unwrap();
+    assert_eq!(&go, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(b"a=b").unwrap();
+    let mut rest = String::new();
+    stream.read_to_string(&mut rest).unwrap();
+    assert!(rest.starts_with("HTTP/1.1 4"), "{rest:?}");
+    server.stop();
+}
+
 #[test]
 fn the_listener_serves_the_console_over_http_and_stops() {
     let fake = Fake::with(&[("shop", "orders", numbered(2))]);
