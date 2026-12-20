@@ -46,6 +46,12 @@ TLS pairing rules are enforced: setting one of `cert-file` / `key-file`
 without the other is a startup error, and the client-cert flags are only
 meaningful with server TLS configured. See [Security](security.md).
 
+This table has the flags used most. **Every flag**, with its
+`secantusd.toml` key, the environment variables and the exit codes, is in
+[Configuration](https://secantusdb.com/docs/configuration.html). The server
+also stops on the `shutdown` command, and `secantusd-mdb restore` is
+[point-in-time recovery](recovery.md).
+
 ## Running it as a service
 
 `secantusd-mdb service install` runs the server in the background for your
@@ -86,7 +92,9 @@ down where its log can be read. The service raises the open-file limit to
 server time to close cleanly before it is killed: 60 seconds under launchd
 (the most launchd allows; its default is 5) and 90 under systemd. `status` exits 0 when the service is running and
 3 when it is not. On Linux a user service stops at logout unless lingering
-is on (`loginctl enable-linger $USER`). Windows is not supported yet.
+is on (`loginctl enable-linger $USER`). On Windows the service is a Service
+Control Manager service, as `mongod --install` makes: see
+[Production](https://secantusdb.com/docs/production.html#windows-service).
 
 ## Slow operations
 
@@ -136,10 +144,9 @@ standalone = false
 min_retention_hours = 0.0
 # size_mb = 192            # a new store's oplog size (mongod's --oplogSize)
 noop_heartbeat_seconds = 0.0
-# archive_dir = "/var/lib/secantus/pitr-archive"
 
 [storage]
-cache_size = "1G"
+# cache_size = "4G"        # default: mongod's, half the memory after the first 1 GB
 session_max = 1000
 sync_on_commit = false
 # Storage modes:

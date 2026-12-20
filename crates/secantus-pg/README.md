@@ -49,7 +49,7 @@ cargo install secantus-pg --version 0.1.0-beta.21   # a pre-release: cargo needs
 secantusd-pg ./pg-data 127.0.0.1:5433   # storage path, bind address
 ```
 
-`--tls-cert-file server.crt --tls-key-file server.key` (PEM, no passphrase)
+`--tls-cert-file server.crt --tls-key-file server.key` (PEM)
 offers TLS: a client that asks for it gets it, and one that does not is still
 served in the clear. A password login over TLS is offered SCRAM channel
 binding (`SCRAM-SHA-256-PLUS`).
@@ -77,7 +77,8 @@ pg_ident.conf --tls-user-map NAME` (`map=NAME`) lets a certificate log in
 as the roles a user name map gives it. The files are read again on SIGHUP
 and on `select pg_reload_conf()`. From Rust these are
 `TlsConfig::crl_file`, `client_name` and `user_map`, and
-`PgServer::reload`. Not supported: a key with a passphrase.
+`PgServer::reload`. A key with a passphrase needs
+`--tls-key-passphrase-command CMD` (PostgreSQL's `ssl_passphrase_command`).
 
 `--hba-file pg_hba.conf` (`PgBuilder::hba_file`, since 0.1.0-beta.12) takes
 a `pg_hba.conf` in place of those options: the first line that matches a

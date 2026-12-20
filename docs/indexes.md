@@ -1,12 +1,29 @@
 # Indexes
 
-SecantusDB has a real query planner with index acceleration across most of
-the shapes `pymongo` produces. This page documents what's wired up and how
-to verify it.
+`secantusd-mdb` builds the index kinds `mongod` 8.2 builds, except text
+indexes, and its query planner uses them as `mongod`'s does. `explain` reports
+the plan in `mongod`'s format, so the way to check that a query uses an index
+is the one you already know. This page describes each index kind, what the
+planner does with it, and how to verify it.
+
+| Index | Supported |
+| --- | --- |
+| Single field, compound, mixed direction | yes |
+| Multikey (over an array field) | yes |
+| Unique | yes |
+| Sparse | yes |
+| Partial (`partialFilterExpression`) | yes |
+| TTL (`expireAfterSeconds`) | yes |
+| Hashed | yes |
+| Wildcard (`$**`, `wildcardProjection`) | yes |
+| `2d`, `2dsphere` | yes; see [Geospatial](geospatial.md) |
+| Hidden | yes |
+| Collation | yes |
+| Text | no: error 67, `text indexes (field "<f>") are not supported by the Rust storage engine yet` |
 
 ## Creating indexes
 
-Standard `pymongo` API:
+The standard `pymongo` API:
 
 ```python
 coll.create_index("email", unique=True)
@@ -15,205 +32,155 @@ coll.create_index("status", partialFilterExpression={"active": True})
 coll.create_index("createdAt", expireAfterSeconds=3600)
 ```
 
-The `_id` index always exists — a WiredTiger table of its own, as in
-`mongod`, mapping each `_id` to its document's RecordId. Documents themselves
-are in the collection's table, walked in RecordId (insertion) order.
+The storage layout is `mongod`'s. Each collection is a WiredTiger table of
+documents keyed by RecordId, and each index, the `_id` index included, is a
+WiredTiger table of its own that maps KeyString keys to RecordIds.
 
-## What `find()` accelerates
+## What a query can use
 
-`find()` routes through each index's own table for:
+The examples below show the winning plan's stages, read from
+`cursor.explain()["queryPlanner"]["winningPlan"]`.
 
-### Single-field filters
+### Single-field and compound indexes
 
-Bare equality (`{field: v}`), `$eq`, `$in`, and any combination of `$gt` /
-`$gte` / `$lt` / `$lte` against a single-field index.
+Equality, `$in` and range predicates (`$gt` / `$gte` / `$lt` / `$lte`) become
+index bounds. A compound index serves a filter on a leading prefix of its
+fields, and the order of the fields in the filter does not matter. Fields may
+have any mix of directions.
 
 ```python
-coll.create_index("score")
-coll.find({"score": {"$gte": 80, "$lt": 100}})  # IXSCAN on score
+coll.create_index("n")
+coll.create_index([("m", 1), ("n", -1)])
+
+coll.find({"n": {"$gte": 80, "$lt": 100}})   # FETCH <- IXSCAN n_1
+coll.find({"m": 1, "n": 5})                   # FETCH <- IXSCAN m_1_n_-1
 ```
 
-When no single-field index covers `field`, a compound index whose **leading
-field** is `field` is used instead. Equality lookups become prefix scans
-(`enc(v) + COMPOUND_SEP`); range bounds are evaluated with a
-leading-field-only scan that uses `startswith(esc_X + esc_compound_sep)` to
-identify boundary rows.
-
-### Multi-field bare-equality filters
-
-When the filter's fields are a leading prefix (set-wise) of an ASC compound
-index, an exact match (filter covers the whole index) or a prefix scan
-(strict leading prefix) runs.
-
-Filter field order doesn't matter — `{b: 20, a: 1}` finds the same
-`{a: 1, b: 1}` index as `{a: 1, b: 20}`.
-
-### Compound prefix + trailing operator
-
-`{a: 5, b: 10, c: {$gt: 20}}` walks a compound `{a, b, c}` index by pinning
-the prefix from the equalities and applying the operator's bounds to the
-next column. Supports `$eq` / `$in` / `$gt` / `$gte` / `$lt` / `$lte` on the
-trailing field.
-
-### Mixed-direction compound indexes
-
-Compound indexes accept any per-field direction (`{a: 1, b: -1}`,
-`{a: -1, b: -1}`, etc.). Each field is byte-encoded with
-`encode_value_directed(value, dir)` so the index's table sorts in the
-index's natural order. When the trailing field is DESC, the operator
-semantics flip (`$gt` becomes upper-exclusive in byte order).
+When more than one index could serve a query, the plans that lost are listed
+in `rejectedPlans`.
 
 ### Partial indexes
 
-`partialFilterExpression` is honoured at write time (only matching docs get
-entries) and at query time:
+Only documents that match `partialFilterExpression` get an index entry. The
+planner uses the index only when the query implies the filter:
 
 ```python
 coll.create_index("n", partialFilterExpression={"status": "active"})
 
-# Uses the index — query implies the partial filter.
-coll.find({"status": "active", "n": 5})
-
-# Falls back to scan — query doesn't imply the partial filter.
-coll.find({"n": 5})
+coll.find({"status": "active", "n": 5})   # IXSCAN: the query implies the filter
+coll.find({"n": 5})                        # COLLSCAN: it does not
 ```
 
-The picker requires every key/value in the partial filter to appear with the
-same bare value in the user filter. Partial-filter keys are stripped before
-matching against the index key spec, so a query like `{status: "active",
-n: 5}` against a partial `{n: 1}` index with filter `{status: "active"}`
-correctly uses the index.
-
-Conservative: operator-form clauses or document-level operators (`$or`,
-`$expr`, ...) in the partial filter aren't recognised as implied.
+Implication covers operators too: a query with `{n: {$gt: 20}}` implies a
+partial filter of `{n: {$gt: 10}}`.
 
 ### Sparse indexes and `$exists`
 
-`sparse=True` is honoured at write time: a doc that is **missing** the
-indexed field contributes no entry. A field that is present but `null`
-still gets one — sparse keys on field *presence*, not value, matching
-`mongod`.
-
-```python
-coll.create_index("phone", sparse=True)   # only docs with a `phone` get an entry
-```
-
-The semantics that matter at query time — and where the engines diverge:
-
-- **MongoDB** can serve `{field: {$exists: true}}` from a **sparse** index
-  (or, equivalently in modern MongoDB, a partial index whose filter is
-  `{field: {$exists: true}}`) at IXSCAN — the sparse index *is* exactly the
-  set of docs that have the field. A **non-sparse** index, or no index at
-  all, forces a COLLSCAN for `$exists: true`: a normal index carries an
-  entry for every doc, so it can't separate "has the field" from "doesn't".
-  `{field: {$exists: false}}` **never** uses a sparse index (the matching
-  docs are precisely the ones a sparse index omits) — always a COLLSCAN.
-- **Other DocumentDB-compatible engines** (Amazon DocumentDB and similar)
-  are stricter: a sparse index is the *only* way to get index acceleration
-  for `$exists: true`, and `$exists` belongs to a family of operators
-  (`$ne` / `$nin` / `$nor` / `$not` / `$exists` / `$elemMatch`) that
-  otherwise never use an index at all. Drop the `$exists` clause and the
-  sparse index goes unused even for queries on the same field.
-
-**SecantusDB:** a `{field: {$exists: true}}` query rides a sparse
-single-field index on `field` at IXSCAN when one exists — the planner walks
-the whole index (no value bound), since the sparse index holds an entry for
-exactly the docs where the field is present. A **non-sparse** index, or
-`{field: {$exists: false}}`, correctly stays on COLLSCAN, matching MongoDB.
-`explain` reports the `IXSCAN` accordingly.
+A sparse index has no entry for a document that lacks the indexed field. A
+field that is present with the value `null` still gets one.
 
 ```python
 coll.create_index("phone", sparse=True)
-coll.find({"phone": {"$exists": True}}).explain()  # IXSCAN on phone_1
+
+coll.find({"phone": {"$exists": True}})    # FETCH <- IXSCAN phone_1
+coll.find({"phone": {"$exists": False}})   # COLLSCAN
+coll.find().sort("phone", 1)               # SORT <- COLLSCAN
 ```
 
-> Background: Franck Pachot, ["`$exists` and non-sparse indexes in MongoDB
-> and in other DocumentDB"](https://dev.to/franckpachot/exists-and-non-sparse-indexes-in-mongodb-and-in-other-documentdb-19e3).
+`{$exists: false}` cannot use a sparse index, because the matching documents
+are the ones it leaves out. A sparse index cannot provide a sort order for a
+whole collection for the same reason. Both match `mongod`.
 
 ### Multikey indexes
 
-A document whose indexed field holds an array contributes several index
-entries: one per array element, plus one for the whole array. Element
-queries and whole-array equality therefore both run at IXSCAN:
+A document whose indexed field holds an array contributes one index entry per
+array element. The same applies to a dotted path into an array of
+subdocuments:
 
 ```python
-coll.insert_one({"tags": ["python", "go"]})
 coll.create_index("tags")
-coll.find({"tags": "python"})            # per-element entry
-coll.find({"tags": ["python", "go"]})    # whole-array entry
-```
+coll.insert_one({"tags": ["python", "go"]})
+coll.find({"tags": "python"})                 # IXSCAN tags_1, isMultiKey: true
 
-The same walk applies to a dotted path that descends *into* an array of
-subdocuments — the common ODM shape — where the keys are the leaf values
-of each element:
-
-```python
-coll.insert_one({"prices": [{"owner_id": a}, {"owner_id": b}]})
 coll.create_index("prices.owner_id")
-coll.find({"prices.owner_id": b})        # IXSCAN via b's element entry
+coll.insert_one({"prices": [{"owner_id": 1}, {"owner_id": 2}]})
+coll.find({"prices.owner_id": 2})             # IXSCAN prices.owner_id_1
 ```
 
-Such an index is flagged multikey (sticky — never cleared) at insert /
-update / `create_index` time, and `explain` reports `isMultiKey: true` on
-the IXSCAN stage. The flag doesn't disable the index for lookups; it only
-disqualifies it from sort acceleration, because one document mapping to
-many keys breaks the natural-order walk. It is not echoed by
-`listIndexes` — mongod keeps it in the durable catalog, and so do we.
+`explain` reports `isMultiKey: true` and `multiKeyPaths` on the `IXSCAN`
+stage. `listIndexes` does not show the flag, as on `mongod`.
 
-Uniqueness on a multikey index follows mongod's rule: two documents
-conflict as soon as they share *any* generated key, so `{tags: ["a","b"]}`
-and `{tags: ["b","c"]}` collide on `"b"`.
+A unique multikey index treats two documents as duplicates when they share
+any one key: `{tags: ["a", "b"]}` and `{tags: ["b", "c"]}` collide on `"b"`
+(error 11000).
 
-## Sort acceleration
-
-If the sort field matches an index's leading field, the post-sort step is
-skipped — `find()` walks the index in order:
+### Hashed indexes
 
 ```python
-coll.create_index([("createdAt", -1)])
-list(coll.find().sort("createdAt", -1))   # forward walk of DESC index
-list(coll.find().sort("createdAt", 1))    # backward walk of DESC index
+coll.create_index([("k", "hashed")])
+coll.find({"k": 5})              # FETCH <- IXSCAN k_hashed
+coll.find({"k": {"$gt": 5}})     # COLLSCAN: a hash has no range order
 ```
 
-Single-field sort can use any matching index — single-field or compound,
-ASC or DESC. Multi-field sort still falls back to in-memory `sort_docs`
-(today only single-field sort is index-accelerated).
+One hashed field may be part of a compound index. A hashed index cannot be
+unique (error 16764) and a document with an array under the hashed field is
+refused (error 16766), both as on `mongod`.
+
+### Wildcard indexes
+
+```python
+coll.create_index([("$**", 1)])
+coll.find({"a.b": 5})            # FETCH <- IXSCAN $**_1
+```
+
+`wildcardProjection` limits the fields the index covers.
+
+## Sort
+
+A sort is read from an index, with no `SORT` stage, when the sort pattern
+matches the index's key pattern or its exact reverse:
+
+```python
+coll.create_index("n")
+coll.create_index([("m", 1), ("n", -1)])
+
+coll.find().sort("n", -1)                    # IXSCAN n_1, direction: backward
+coll.find().sort([("m", 1), ("n", -1)])      # IXSCAN m_1_n_-1, forward
+coll.find().sort([("m", -1), ("n", 1)])      # IXSCAN m_1_n_-1, backward
+```
+
+Otherwise the plan has a `SORT` stage. A `SORT` followed by a limit is a
+top-k sort (`limitAmount` in `explain`).
 
 ## Hints
 
-`hint` is honoured on both `find` and `aggregate`:
+`hint` is accepted by `find`, `aggregate`, `count`, `distinct`, `update`,
+`delete` and `findAndModify`.
 
 | Hint value | Behaviour |
 | --- | --- |
-| Index name string | Walk that index |
-| Key-spec dict matching an index | Walk that index |
-| `{$natural: 1}` | Force collection scan (insertion order) |
-| `{$natural: -1}` | Force collection scan, reverse insertion order |
-| `"_id_"` / `{_id: 1}` | Walk doc table order |
+| An index name | Use that index |
+| A key pattern that matches an index | Use that index |
+| `{$natural: 1}` | Collection scan, in insertion order |
+| `{$natural: -1}` | Collection scan, in reverse insertion order |
 
-An unknown hint surfaces as a `BadValue` (code 2) error to the client. So does
-the **string** `"$natural"`: MongoDB accepts `$natural` only in the document
-form above, and SecantusDB matches it. Note that `pymongo`'s
-`.hint("$natural")` produces the string — use `.hint([("$natural", 1)])` or
-`hint={"$natural": 1}` instead, which is what a real server requires too.
-
-Every command that takes a `hint` resolves it, `distinct` included.
-The hint can also align with the sort spec to skip the post-sort step.
-
-`aggregate` lifts a leading `$match` stage into the initial fetch's filter
-so a pipeline starting with `[{$match: {...}}]` benefits from the same
-index acceleration as `find`.
+A hint that names no index is error 2 (`BadValue`), `hint provided does not
+correspond to an existing index`. So is the **string** `"$natural"`: MongoDB
+accepts `$natural` only as a document. `pymongo`'s `.hint("$natural")` sends
+the string; use `.hint([("$natural", 1)])`.
 
 ## TTL indexes
 
-`expireAfterSeconds` is honoured as on `mongod`: a background TTL monitor
-walks TTL-indexed collections, deletes documents whose indexed date field is
-older than `now - expireAfterSeconds`, and removes their index entries. Like
-`mongod`'s it runs every 60 seconds by default, `setParameter
-ttlMonitorSleepSecs` changes the interval without a restart, and
-`ttlMonitorEnabled` switches it off or on. `serverStatus().metrics.ttl.passes`
-counts completed passes, so a program that needs to see an expiry can wait for
-it to move instead of sleeping.
+`expireAfterSeconds` works as on `mongod`: a background TTL monitor deletes
+documents whose indexed date is older than `now - expireAfterSeconds`. It
+runs every 60 seconds by default.
+
+| Control | Effect |
+| --- | --- |
+| `setParameter ttlMonitorSleepSecs` | Changes the interval without a restart |
+| `setParameter ttlMonitorEnabled` | Switches the monitor off or on |
+| `serverStatus().metrics.ttl.passes` | Counts completed passes; `deletedDocuments` counts deletions |
+| `secantusAdmin.pruneTtl` (on `admin`) | Runs a pass immediately and replies `{pruned: <n>, ok: 1}` |
 
 ```python
 import datetime as dt
@@ -223,47 +190,38 @@ client = MongoClient("mongodb://127.0.0.1:27017")
 coll = client["db"]["events"]
 coll.create_index("createdAt", expireAfterSeconds=60)
 coll.insert_one({"createdAt": dt.datetime.now(dt.UTC)})
-# About a minute later (the monitor's next pass), the document is gone.
+# The document is deleted by the first monitor pass after it turns 60 seconds old.
+
+client.admin.command("secantusAdmin.pruneTtl")   # or force a pass now
 ```
 
-Docs without the TTL field, with non-date values, or with values inside the
-window are left untouched.
+A document without the indexed field, or with a value there that is not a
+date, never expires.
 
 ## explain
 
-`explain` reports `IXSCAN` when an index would be used and `COLLSCAN`
-otherwise:
+`explain` reports the plan `mongod` 8.2.11 reports:
 
 ```python
 plan = coll.find({"n": 5}).explain()["queryPlanner"]["winningPlan"]
-# IXSCAN: {"stage": "FETCH", "filter": ...,
-#          "inputStage": {"stage": "IXSCAN", "indexName": "n_1",
-#                         "keyPattern": {"n": 1}, "direction": "forward"}}
-# COLLSCAN: {"stage": "COLLSCAN", "filter": ...}
+# {"stage": "FETCH",
+#  "inputStage": {"stage": "IXSCAN", "keyPattern": {"n": 1}, "indexName": "n_1",
+#                 "isMultiKey": False, "direction": "forward",
+#                 "indexBounds": {"n": ["[5, 5]"]}, ...}}
+# With no usable index: {"stage": "COLLSCAN", "direction": "forward", ...}
 ```
 
-`Storage.explain_plan(...)` mirrors `find_matching`'s routing decisions
-without executing them and is exposed on the public storage API.
-
-The Rust MongoDB server (`secantusd-mdb`) goes further: its `explain` reports
-the plan `mongod` 8.2.11 reports, with `indexBounds`, the residual filter,
+The output has `indexBounds`, the residual filter, `rejectedPlans`,
 `EXPRESS_IXSCAN` for a point lookup through a unique index,
-`PROJECTION_COVERED`, and the stages `count`, `distinct`, `update`, `delete`
-and `findAndModify` have of their own. `executionStats` counts what that plan
-examines. `rejectedPlans` is always empty, and where several indexes could
-serve one query the server picks by a fixed order of preference where
-`mongod` picks by trial.
+`PROJECTION_COVERED` for a covered query, and the stages `count`, `distinct`,
+`update`, `delete` and `findAndModify` have of their own. `executionStats`
+counts the keys and documents the plan examines. An `aggregate` is explained
+the same way, including `EQ_LOOKUP` for a `$lookup`.
 
-## Geospatial — `2d` and `2dsphere`
+## Geospatial indexes
 
-Both index types ship and accelerate `$geoWithin` / `$geoIntersects`
-/ `$near` / `$nearSphere` plus the `$geoNear` aggregation stage.
-See the dedicated [Geospatial](geospatial.md) page for the
-operator-by-operator reference, doc-side shapes accepted,
-distance-unit conventions across the GeoJSON / legacy-planar /
-legacy-spherical spec forms, and the worked deployment example.
-
-Quick shapes:
+`2dsphere` and `2d` indexes serve `$geoWithin`, `$geoIntersects`, `$near`,
+`$nearSphere` and the `$geoNear` stage. See [Geospatial](geospatial.md).
 
 ```python
 coll.create_index([("loc", "2dsphere")])               # GeoJSON, spherical
@@ -271,144 +229,53 @@ coll.create_index([("loc", "2d")])                     # legacy [x, y] pairs, pl
 coll.create_index([("loc", "2dsphere"), ("cat", 1)])   # compound geo + scalar
 ```
 
-## Natural iteration order
+## Natural order
 
-Walking the doc table in WT-key order yields docs in MongoDB's natural
-sort order: numeric for int/float/Decimal128 (with cross-type collision
-preserved by the lexical-decimal encoding), chronological for `ObjectId`,
-lexical for strings, etc. `update_matching(multi=False)` and `find()`
-without `sort` walk in this order, matching `mongod`.
+A `find` with no sort that runs as a collection scan returns documents in
+RecordId order, which is insertion order. A query that runs through an index
+returns them in the index's order. Neither is a guarantee to rely on, on this
+server or on `mongod`: add a `sort` when the order matters.
 
-## Index acceleration paths summary
+## Collation
 
-| Filter shape | Path |
-| --- | --- |
-| `{f: v}` (bare-equality, single field) | Single-field index, prefix scan on compound, or partial-index match |
-| `{f: {$eq: v}}` / `{f: {$in: [...]}}` | Same as bare-equality |
-| `{f: {$gt/$gte/$lt/$lte: v}}` | Range scan |
-| `{f1: v1, f2: v2, ...}` (bare-eq) | Compound prefix exact / scan |
-| `{f1: v1, f2: {$gt: v}}` | Compound prefix + trailing operator |
-| `{f: array}` (whole-array equality) against a multikey index | Whole-array entry |
-| `{"arr.field": v}` into an array of subdocuments | Per-element entry |
-| `{partial_filter_keys, ...index_keys}` | Partial-index path |
-| Sort `{f: ±1}` aligned with an index leading field | B-tree walk in (reversed) order, no post-sort |
-| `hint` | Forces a specific index / `{$natural: ±1}` |
-
-## Acceleration summary across index types
-
-| Index type | Filter / sort shape | Path |
-|---|---|---|
-| Single-field B-tree | equality / `$in` / `$gt`/`$gte`/`$lt`/`$lte` / sort | IXSCAN |
-| Compound B-tree | bare-eq prefix; eq prefix + trailing operator on the next column; ASC/DESC mix; multi-field sort that matches or exactly inverts the key spec | IXSCAN, no post-sort |
-| Partial | when the user filter implies the partial expression | IXSCAN |
-| Multikey | equality / `$in` / range on the array column or on a dotted path into an array of subdocuments; whole-array equality goes through the whole-array entry | IXSCAN (sort-acceleration skipped — multikey doesn't preserve a single natural order) |
-| TTL | timestamp range + prune sweeper drives expiry | IXSCAN |
-| `2dsphere` | `$geoWithin` / `$geoIntersects` / `$near` / `$nearSphere` / `$geoNear` via S2 cell-covering scan | IXSCAN — see [Geospatial](geospatial.md) |
-| `2d` | same operators via quadtree-decomposed Z-order range scan over a bit-interleaved geohash | IXSCAN — see [Geospatial](geospatial.md) |
-| Compound geo + scalar | geo column drives the cell scan; trailing scalar(s) filtered at the verifier step | IXSCAN |
-
-## Per-index collation
-
-A collation set at `createIndexes` time normalises string entries
-before they're written to the index's table — strings that
-collation-equal each other land at the same byte key, so a query
-carrying a matching `collation` hits the same row. Strength 1/2/3
-and `caseLevel` are supported; `numericOrdering` is not (would
-need a length-prefixed digit-run encoding to stay byte-sortable —
-queries combining it with an index fall back to COLLSCAN).
-
-That support is for **matching**. Collation *ordering* is a separate
-three-level key (`collation.sort_levels`): base letters first, then
-each character's accents, then case. So accents sort beside their base
-letter, tertiary case order applies, and `caseFirst`, `backwards` and
-`numericOrdering` all take effect in a `sort`. Seventeen of nineteen
-cases in `tools/probes/collation_order.py` match mongod 8.2.11
-(measured 2026-09-01); the two that do not are **locale-specific** —
-Swedish sorts `ä` after `z` and Danish sorts `å` last, which is CLDR
-data rather than something character decomposition can derive, and
-needs an ICU dependency.
-
-One consequence worth knowing: **a collated sort is never served by an
-index walk.** The index's table stores one normalised byte string per
-value, which cannot express the three levels, so the index is still
-used to fetch (and `explain` still reports IXSCAN) but the ordering is
-applied afterwards. Before that rule, the same query returned a
-*different order* depending on whether a collated index existed.
+A collation given to `createIndexes` makes the index store collation keys for
+strings, so strings that are equal under the collation share a key. Collation
+uses ICU 57.1, the version `mongod` links, so locale tailoring, `strength`,
+`caseLevel`, `caseFirst`, `backwards` and `numericOrdering` behave as on
+`mongod`.
 
 ```python
-coll.create_index("name", collation={"locale": "en", "strength": 2})
+ci = {"locale": "en", "strength": 2}
+coll.create_index("name", collation=ci)
 
-# Case-insensitive equality lights up at IXSCAN.
-coll.find({"name": "alice"}, collation={"locale": "en", "strength": 2})
-# Same collation in both → IXSCAN; mismatch → COLLSCAN.
+coll.find({"name": "alice"}, collation=ci)   # IXSCAN; matches "alice" and "Alice"
+coll.find({"name": "alice"})                 # COLLSCAN
+coll.find(collation=ci).sort("name", 1)      # IXSCAN, no SORT stage
+coll.find().sort("name", 1)                  # SORT <- COLLSCAN
 ```
 
-Two collation rules:
+The rules are `mongod`'s:
 
-* **Indexes are gated by exact-match.** An index with
-  `collation: {strength: 2}` is only picked when the query's
-  collation parses to the same dataclass. A no-collation query
-  against a strength-2 index → COLLSCAN. A strength-3 query
-  against a strength-2 index → COLLSCAN. Mongod follows the same
-  rule.
-* **Multiple indexes on the same field, different collations** are
-  fine — the picker walks every index and uses the one whose
-  collation matches. Useful for collections that mix
-  case-sensitive and case-insensitive lookups against the same
-  column.
+- **A string comparison uses the index only when the query's collation is the
+  index's.** A query with no collation, or with a different one (strength 3
+  against a strength-2 index), does not use it for strings. Comparisons with
+  values that are not strings, such as numbers, do not depend on collation
+  and can still use the index.
+- **A sort on a string field** is read from the index only when the
+  collations match.
+- **Several indexes on one field with different collations** can coexist
+  (give them different names). The planner uses the one whose collation
+  matches the query.
+- **A unique index with a collation** enforces uniqueness under the
+  collation: `"Alice"` and `"alice"` collide in a strength-2 unique index
+  (error 11000).
 
-A `unique` index with a collation enforces uniqueness *under* the
-collation: two docs with `name: "Alice"` and `name: "alice"`
-collide against a `strength: 2` unique index.
+`numericOrdering` works in sorts and in indexes: with
+`{"locale": "en", "numericOrdering": True}`, `"a9"` sorts before `"a10"`.
 
-Both single-field and compound pickers thread collation through:
+## Not supported
 
-```python
-coll.create_index([("a", 1), ("b", 1)], collation={"locale": "en", "strength": 2})
-
-# Compound bare-equality on the full key (or any leading prefix).
-coll.find({"a": "alice", "b": "BOSTON"}, collation={"locale": "en", "strength": 2})
-
-# Compound prefix + trailing operator on the next field
-# ($gt / $gte / $lt / $lte / $in / $eq).
-coll.find({"a": "alice", "b": {"$gt": "k"}}, collation={"locale": "en", "strength": 2})
-```
-
-Same exact-collation-match gate as the single-field path — a
-no-collation query against a collation-having compound index, or a
-collation-mismatched query, falls back to COLLSCAN. Unique
-compound indexes with a collation enforce uniqueness under the
-collation (two compound keys that compare-equal under the
-collation collide on the second insert).
-
-Sort acceleration honours the same gate. A sort on a string field
-whose only matching index has a stored `collation` walks the index
-in order when the query carries a matching `collation`, and falls
-back to an in-memory sort otherwise (the index's byte order is
-collation-normalised, so walking it for a codepoint-sort query
-would give the wrong order). Both single-field sorts and
-multi-field sorts that exactly match (or fully invert) a compound
-collation index's key spec are accelerated:
-
-```python
-coll.create_index("name", collation={"locale": "en", "strength": 2})
-
-# Walks the index forward — explain reports IXSCAN, direction=forward.
-list(coll.find().sort("name", 1).collation({"locale": "en", "strength": 2}))
-
-# Walks the same index backward — direction=backward.
-list(coll.find().sort("name", -1).collation({"locale": "en", "strength": 2}))
-
-# Sort without a matching collation falls back to an in-memory sort.
-list(coll.find().sort("name", 1))   # COLLSCAN
-```
-
-## What's still missing
-
-- **TTL background sweeper** — `prune_ttl` is opt-in; no 60-second
-  cadence sweeper. Real mongod runs one; for an in-process
-  server the explicit-call ergonomics suit the audience better.
-- **Text indexes** — out of scope (no full-text engine). Hashed indexes
-  are built by the Rust server, as `mongod` builds them: equality and `$in`
-  read them, one hashed field may sit in a compound index, `unique` is
-  refused, and so is an array under a hashed field.
+- **Text indexes.** `createIndexes` with a `"text"` field is error 67, and
+  `$text` is error 27 (`text index required for $text query`).
+- **Atlas Search and Vector Search indexes.** The search-index commands
+  answer as a `mongod` without Atlas does.

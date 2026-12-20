@@ -54,9 +54,8 @@ Any other driver works the same way; `mongo-go-driver`, for instance (see the
 client, _ := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:27017"))
 ```
 
-Common flags (the full table, the `secantusd.toml` config file, TLS and
-authentication are in the [Rust server docs](https://secantusdb.com/docs/rust/running.html)
-and [Configuration](configuration.md)):
+Common flags (every flag, the `secantusd.toml` config file, TLS and
+authentication are in [Configuration](configuration.md)):
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -81,8 +80,13 @@ with psycopg.connect("postgresql://postgres@127.0.0.1:5432/postgres", autocommit
     print(conn.execute("SELECT name FROM users WHERE id = 1").fetchone())  # ('Joe',)
 ```
 
-`psql`, SQLAlchemy and the other PostgreSQL drivers connect the same way. See
-[SQL / PostgreSQL interface](sql.md) for the SQL surface.
+`psql`, SQLAlchemy and the other PostgreSQL drivers connect the same way. The
+user is `postgres`, with no password, and the database `postgres` exists; make
+another with `CREATE DATABASE` or start the server with `--database NAME`.
+With no arguments the server listens on `127.0.0.1:25434` and stores in
+`./secantus-pg-data`. See [The PostgreSQL server](postgres-server.md) for the
+command line, logins and TLS, and [SQL / PostgreSQL interface](sql.md) for the
+SQL it runs.
 
 ## Starting a server from your own code
 
@@ -90,8 +94,10 @@ Each server can be started from the program that uses it, on a free port, with
 its data in a temporary directory removed on stop (or in a directory you pass
 as `storage_path`).
 
-**From Python**, the `secantusdb` launcher that `pip install SecantusDB`
-provides starts the real server binary as a subprocess:
+**From Python**, the `secantusdb` package that `pip install SecantusDB`
+provides runs the MongoDB server inside your Python process, as SQLite runs,
+and the PostgreSQL server as a child process
+([Python launcher API](launcher-api.md)):
 
 ```python
 from pymongo import MongoClient
@@ -107,7 +113,8 @@ with PostgresServer(storage_path="./pg-data", port=5432) as server:
 
 **From Rust**, the crates are libraries as well: `secantus_mdb::Server` and
 `secantus_pg::PgServer` run the server in-process (see
-[Embedded in your application](https://secantusdb.com/docs/rust/embedded.html)).
+[Embedded in your application](https://secantusdb.com/docs/rust/embedded.html)
+and [The PostgreSQL server](postgres-server.md#embedding-in-a-rust-program)).
 
 ```rust
 let server = secantus_mdb::Server::start()?;        // temporary store, OS-assigned port
@@ -122,6 +129,10 @@ suite wants: start one per test or per session and point the driver at it.
 - [Installation](installation.md) — PyPI, crates.io and prebuilt binaries.
 - [Examples](examples.md) — connect, insert, index, query, drop.
 - [The servers](servers.md) — the two Rust servers and what each supports.
+- [Configuration](configuration.md) — every `secantusd-mdb` flag and config key.
+- [The PostgreSQL server](postgres-server.md) — `secantusd-pg`'s command line,
+  databases, logins and TLS.
+- [Python launcher API](launcher-api.md) — `MongoServer` and `PostgresServer`.
 - [Architecture](architecture.md) — what's running under the hood.
 - [Indexes](indexes.md) — index acceleration semantics, `explain`, hints.
 - [Aggregation](aggregation.md) — what pipeline stages and expression

@@ -10,7 +10,11 @@ page; the crates the MongoDB server is built from:
 | `secantus-core` | The pure-Rust operator engines: query matcher, update engine, aggregation pipeline + expression evaluator, projection, sort keys, geo, collation. No WiredTiger — pure functions over BSON. |
 | `secantus-storage` | The full WiredTiger-backed `Storage`: document/index/oplog tables, change-stream projection, transactions, backup/PITR archive + replay. |
 | `secantus-wt` | The WiredTiger FFI bindings (bindgen over the vendored C library). |
-| `secantus-server` | The server proper: wire protocol (`OP_MSG` / legacy handshake), command dispatch, cursors, auth (`secantus-auth`), TLS accept loop (rustls), CLI argument/config parsing. |
+| `secantus-wire` | The MongoDB wire protocol: `OP_MSG` and the legacy handshake framing. |
+| `secantus-commands` | Command dispatch and every command handler, cursors, `explain` and the plan cache. |
+| `secantus-server` | The server proper: the accept loop, TLS (rustls), CLI argument and config parsing, the service installer. |
+| `secantus-storage-adapter` | The bridge between the command layer and `secantus-storage`. |
+| `secantus-icu` | The ICU 57.1 `mongod` links, for collation. |
 | `secantus-auth` | SCRAM-SHA-1/256 mechanics, X509 DN matching, RBAC role resolution. |
 | `secantusdb` | The standalone binary crate — `secantusd-mdb`. Its own workspace (it links WiredTiger); builds the vendored WT and statically links it. |
 | `secantus-core-py`, `secantus-server-py`, `secantus-storage-py` | Thin PyO3 binding crates (`_secantus_core`, `_secantus_server`, `_secantus_storage`) used by the repository's own tests in a source build. They are not shipped by `pip install SecantusDB`, and Python is never in the request path. |
@@ -28,7 +32,7 @@ with a clean error rather than return a subtly different answer.
 
 ## Storage
 
-The store is `mongod` 8.2's own layout on WiredTiger (store format 11), so
+The store is `mongod` 8.2's own layout on WiredTiger (store format 15), so
 `mongod` opens a store this server wrote and this server opens one `mongod`
 wrote, as a hand-off and never at once. `_mdb_catalog` lists every collection
 and index with its ident; each collection is a table of its own, holding its

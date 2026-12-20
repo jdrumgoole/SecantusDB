@@ -12,6 +12,11 @@ point a *new* server at (`secantusd-mdb --storage-path <dir>`). Hot in-place res
 WiredTiger connection isn't supported — real `mongod` restores work the same way
 (stop, swap the data directory, start).
 
+```{note}
+This page is about `secantusd-mdb`. For the PostgreSQL server, use `pg_dump`:
+see [Backup and restore](postgres-server.md#backup-and-restore).
+```
+
 ## The interface
 
 The MongoDB server, `secantusd-mdb` ([see the servers](servers.md)),
@@ -103,8 +108,13 @@ wall-clock time. With neither, the whole oplog is replayed ("latest").
 ### CLI
 
 ```bash
+# restore reads a store directory, not a .tar.gz. To recover from a backup
+# archive, extract it and open it once (see the note below):
+mkdir /restore/extracted && tar xzf /backups/db.tar.gz -C /restore/extracted
+secantusd-mdb --storage-path /restore/extracted --port 27099   # wait for "listening on", then Ctrl-C
+
 # Recover to a cluster timestamp (seconds[,ordinal]); here 2026-06-17T14:30:00Z:
-secantusd-mdb restore --source /backups/db.tar.gz \
+secantusd-mdb restore --source /restore/extracted \
                      --target-dir /restore/at-1430 \
                      --to-timestamp 1781706600
 
@@ -118,9 +128,18 @@ secantusd-mdb restore --source /path/to/stopped-data-dir \
 secantusd-mdb --storage-path /restore/at-1430
 ```
 
-`--source` is a backup `.tar.gz`, a stopped server's data directory, **or** a PITR
+`--source` is a stopped server's data directory, an extracted backup that a
+server has opened once, **or** a PITR
 archive directory (see [Arbitrary window](pitr-arbitrary-window)
 below — auto-detected). `--target-dir` must be a fresh path.
+
+```{note}
+`restore` refuses a backup archive itself, and a backup that was extracted
+but never opened, with `source has no oplog to replay: <path> holds no
+store` (exit 2). Starting a server on the extracted directory once, and
+stopping it, makes it a store `restore` accepts. Measured on
+0.5.3-beta.199.
+```
 
 ```{note}
 The `restore` subcommand is `secantusd-mdb restore`. Its options are
@@ -231,7 +250,7 @@ present.
 
 - Restore is **offline**: it writes a fresh data directory you then start a new
   server on. There is no in-place / hot restore (neither does `mongod`).
-- The source must be a **stopped** server's data directory or a backup archive —
+- The source must be a **stopped** server's data directory (an extracted backup archive becomes one once a server has opened it) —
   WiredTiger's single-writer lock forbids opening a live one. Take a
   `backupArchive` from the live server instead, then restore from that.
 - Base snapshots are taken on demand: the operator runs `archiveBaseSnapshot`

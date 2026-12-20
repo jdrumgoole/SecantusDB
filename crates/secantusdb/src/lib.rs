@@ -1,9 +1,9 @@
-//! A surrogate MongoDB server you can start from a test.
+//! A single-node MongoDB server you can run inside your own process.
 //!
 //! SecantusDB speaks the real MongoDB wire protocol on a real TCP socket, over
 //! the same WiredTiger storage engine MongoDB ships, scoped to a single node.
-//! [`Server`] runs one in-process: an application's tests connect to it with
-//! the official `mongodb` driver instead of standing up a `mongod`.
+//! [`Server`] runs one in-process: a program, or its tests, connects to it
+//! with the official `mongodb` driver, with no `mongod` to install or manage.
 //!
 //! ```
 //! let server = secantus_mdb::Server::start()?;
@@ -25,8 +25,8 @@
 //!
 //! Like the embedded Python handle, `start()` advertises a single-node replica
 //! set named `secantus` (so drivers accept change streams and transactions)
-//! and enables test commands (`configureFailPoint`), because a server started
-//! in-process is a test's server. The `secantusd-mdb` binary keeps `mongod`'s
+//! and enables test commands (`configureFailPoint`); turn them off with
+//! [`Builder::test_commands`]. The `secantusd-mdb` binary keeps `mongod`'s
 //! defaults instead.
 //!
 //! Building this crate compiles WiredTiger from bundled source, which needs

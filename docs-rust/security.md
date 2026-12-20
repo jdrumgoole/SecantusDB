@@ -8,8 +8,9 @@ page.
 
 ## Authentication
 
-- **SCRAM-SHA-256** (MongoDB's default since 4.0) and **SCRAM-SHA-1**
-  (per-user opt-in via the `mechanisms` array).
+- **SCRAM-SHA-256** (MongoDB's default since 4.0) and **SCRAM-SHA-1**.
+  `createUser` makes credentials for both unless its `mechanisms` array
+  names one, as on `mongod` 8.2.
 - **MONGODB-X509** — certificate-subject-DN-as-username over mTLS, via the
   standard `authenticate` command path every driver uses.
 
@@ -20,8 +21,11 @@ exchange then run unauthenticated, everything else returns `Unauthorized`
 
 User management is the standard command set: `createUser` / `updateUser` /
 `dropUser` / `dropAllUsersFromDatabase` / `usersInfo`. User records persist
-in storage, so the bootstrap pattern is: start without `--auth`, provision
-users, restart with `--auth` on the same `--storage-path`.
+in storage, so one bootstrap pattern is: start without `--auth`, provision
+users, restart with `--auth` on the same `--storage-path`. The other is
+`mongod`'s localhost exception: while a server started with `--auth` has no
+users at all, a connection from a loopback address may run `createUser` on
+the `admin` database to create the first one.
 
 ## Authorization (RBAC)
 

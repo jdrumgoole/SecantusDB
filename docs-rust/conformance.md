@@ -7,7 +7,9 @@ maintainers run them against a real `mongod`.
   [Rust-server validation report](https://secantusdb.com/docs/validation-report-rust-server.html)
   regenerates weekly with the exact failing-test list.
 - **mongo-java-driver**: 99.6% of the gauged suite; the two failures are
-  the `mapReduce` tests (the Rust server does not implement `mapReduce`).
+  the `mapReduce` tests (`mapReduce` needs a JavaScript engine, which the
+  server does not have: it answers as a `mongod` started with `--noscripting`
+  does, error 31264).
   See the
   [Java Rust-server report](https://secantusdb.com/docs/validation-report-java-rust-server.html).
 - The C, C++, C#, Kotlin, Node, and Rust driver gauges were audited against
@@ -23,15 +25,15 @@ Rust server does **not** have:
 
 - `secantusAdmin.restoreToTimestamp` over the wire (use
   [`secantusd-mdb restore`](recovery.md) instead),
-- session-lifecycle commands beyond `startSession` are acknowledged no-ops,
 - a handful of operator edge cases the Rust engine deliberately rejects
   rather than risk diverging from `mongod` (some
   `$dateFromString` / `$dateToString` format directives, Decimal128
   arithmetic edges, mixed-type sort orderings).
 
 Everything else — CRUD, aggregation, change streams with pre-images and
-resume, multi-document transactions, indexes (compound, partial, TTL,
-geo), auth/RBAC/TLS, backup/PITR — is covered by the gauges above.
+resume, multi-document transactions, indexes (compound, unique, partial,
+sparse, TTL, hashed, wildcard, geo), auth/RBAC/TLS, backup/PITR — is covered
+by the gauges above.
 
 How much of the server's own source those gauges and the project's test
 suites execute is measured separately, in [Test coverage](coverage.md).

@@ -179,7 +179,7 @@ What that means per target:
 |---|---|:--:|:--:|
 | Native checkpoint backup (`/backup`) | `secantusAdmin.backupArchive` | offered | — |
 | Native archive restore (`/backup`) | `secantusAdmin.restoreArchive` | offered | — |
-| Point-in-time recovery (`/backup`) | `secantusAdmin.archiveBaseSnapshot` / `.restoreToTimestamp` | offered | — |
+| Base snapshot for point-in-time recovery (`/backup`) | `secantusAdmin.archiveBaseSnapshot` | offered | — |
 | Prune oplog / TTL (`/maintenance`) | `secantusAdmin.pruneOplog` / `.pruneTtl` | offered | — |
 | Edit user roles (`/users`) | `grantRolesToUser` / `revokeRolesFromUser` | offered | ✅ |
 | Kill connection (`/connections`) | `killOp` | offered | ✅ |
@@ -563,7 +563,10 @@ actions then work against that same directory:
   **no background scheduler**: something has to call this periodically,
   whether that's you clicking the button or a cron job. Recovery can only
   reach back as far as the oldest base snapshot still present.
-* **Recover** — issues `secantusAdmin.restoreToTimestamp`. The *source*
+* **Recover** — issues `secantusAdmin.restoreToTimestamp`, a command of the
+  deprecated Python server. `secantusd-mdb` does not have it and answers
+  `CommandNotFound` (59): recover with the
+  [`secantusd-mdb restore`](recovery.md) subcommand instead. The *source*
   can be a PITR archive directory, a `.tar.gz` from a native checkpoint
   backup, or a stopped server's data directory. Leave **Recover to**
   blank to replay the whole oplog, or give an ISO-8601 wall-clock time to

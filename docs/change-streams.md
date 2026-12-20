@@ -1,11 +1,15 @@
 # Change streams
 
-SecantusDB implements MongoDB-compatible change streams against a
-single-node, durable oplog. `pymongo`'s `Collection.watch()`,
-`Database.watch()`, and `MongoClient.watch()` all work end-to-end —
-clients see `insert` / `update` / `delete` events, get back resume
-tokens, and can resume by token, `startAfter` token, or
-`startAtOperationTime`.
+`secantusd-mdb` serves MongoDB change streams from a durable, single-node
+oplog, as `mongod` 8.2 does. `pymongo`'s `Collection.watch()`,
+`Database.watch()` and `MongoClient.watch()` all work: clients receive
+`insert`, `update`, `replace` and `delete` events (and `drop`, `rename`,
+`dropDatabase` and `invalidate`), get resume tokens, and can resume with
+`resumeAfter`, `startAfter` or `startAtOperationTime`.
+
+Change streams need the default replica-set persona. The server answers
+`hello` as the primary of a one-member replica set named `secantus` unless it
+is started with `--standalone`.
 
 ## Watch a collection
 
@@ -27,10 +31,13 @@ with MongoServer() as srv:
     client.close()
 ```
 
-`db.watch(...)` watches every collection in the database; `client.watch(...)`
-(against the `admin` DB) watches the whole server. Subsequent pipeline
-stages (`$match`, `$project`, etc.) after `$changeStream` filter the
-events stream as they would on real `mongod`.
+`db.watch(...)` watches every collection in the database and
+`client.watch(...)` watches the whole server. A pipeline passed to `watch`
+(`$match`, `$project` and so on) filters and reshapes the events as it does on
+`mongod`.
+
+A change stream cursor waits for events. Give it `max_await_time_ms`, as
+above, or use `try_next()`, so a quiet stream returns control to your program.
 
 ## Resume tokens
 
@@ -47,11 +54,10 @@ cs.close()
 cs2 = db["orders"].watch(resume_after=token)
 ```
 
-Tokens carry the oplog seq, cluster timestamp, namespace, and
-`documentKey._id` in their internal payload. The format is **not
-wire-compatible** with real `mongod`'s keystring tokens, so a token
-issued by SecantusDB cannot be presented to a real `mongod` and vice
-versa — but `pymongo` round-trips them faithfully.
+A token is `mongod` 8.2's own: `{"_data": "<hex string>"}`, the KeyString
+encoding of the event's cluster time, collection UUID, operation type and
+document key. The server resumes from a token `mongod` made. Treat a token as
+opaque, as with `mongod`.
 
 `startAtOperationTime` is honoured too: pass the `Timestamp` from a
 previous `hello` reply's `lastWrite.opTime.ts`, or any cluster time
@@ -69,10 +75,15 @@ event = next(cs)
 assert event["fullDocument"] == {"_id": 1, "total": 19.99}
 ```
 
-`updateLookup` re-fetches the current document at projection time. If
-the doc has since been deleted, `fullDocument` is `None` for
-`updateLookup` / `whenAvailable`; `required` raises
-`ChangeStreamFatalError` (code 280).
+`updateLookup` reads the document as it is when the event is returned, which
+can be later than the update. If the document has been deleted since,
+`fullDocument` is `None`.
+
+`whenAvailable` and `required` return the stored post-image, which needs
+`changeStreamPreAndPostImages` enabled on the collection (next section).
+Without a stored post-image, `whenAvailable` gives `None` and `required` fails
+with error 47 (`NoMatchingDocument`): `Change stream was configured to require
+a post-image for all update events, but the post-image was not found`.
 
 ## Pre-images via `fullDocumentBeforeChange`
 
@@ -96,16 +107,17 @@ assert update_ev["fullDocumentBeforeChange"]["n"] == 1
 assert delete_ev["fullDocumentBeforeChange"]["n"] == 2
 ```
 
-When pre-images are not enabled on the collection, the field is omitted
-(`whenAvailable`) or the lookup raises `ChangeStreamFatalError`
-(`required`).
+When pre-images are not enabled on the collection, `whenAvailable` gives
+`fullDocumentBeforeChange: None` and `required` fails with error 47
+(`NoMatchingDocument`): `Change stream was configured to require a pre-image
+for all update, delete and replace events, but the pre-image was not found`.
 
 ## Retention and durability
 
-The oplog is a real WiredTiger table. With a persistent store
-(`secantusd-mdb --storage-path /path/to/wt-home`, or
-`MongoServer(storage_path=...)`), oplog rows survive process restart and
-resume tokens minted before a restart can be presented after.
+The oplog is a WiredTiger table in the store. With a store that is kept
+(`secantusd-mdb --storage-path /path/to/store`, or
+`MongoServer(storage_path=...)`), oplog entries survive a restart, and a
+resume token made before the restart works after it.
 
 The oplog is held to its **size in bytes** as mongod holds it
 (`--oplog-size-mb`; 192 MB on macOS, else 5% of the free disk), and to nothing
@@ -119,29 +131,25 @@ that floor while the server runs. Tune with daemon flags (or the matching
 secantusd-mdb --oplog-size-mb 64 --oplogMinRetentionHours 24
 ```
 
-The storage engine prunes as it writes, and the `secantusAdmin.pruneOplog`
-command runs a sweep immediately and replies `{pruned, ok}`.
+The server prunes as it writes, and the `secantusAdmin.pruneOplog` command
+(on `admin`) prunes immediately and replies `{pruned: <n>, ok: 1}`.
 
-A resume token whose seq has been pruned surfaces
-`ChangeStreamHistoryLost` (code 286), wrapped by `pymongo` as
-`OperationFailure` so the standard "resume failure" handling on the
-client side works as written.
+Resuming from a token whose oplog entry has been pruned fails with
+`ChangeStreamHistoryLost` (code 286), which `pymongo` raises as
+`OperationFailure`, so a client's usual handling of a failed resume applies.
 
 ## Querying the oplog directly
 
-For the same reason real `mongod` does, SecantusDB exposes the oplog
-as a queryable collection at `local.oplog.rs`. It's a read-only
-synthetic view over the WiredTiger oplog table — `find` / `count` /
-`listCollections` route to the persisted oplog rows; writes
-(`insert` / `update` / `delete` / `drop` / `createIndexes` / `create`)
-are refused with code 13 (Unauthorized), matching mongod.
+As on `mongod`, the oplog is a collection you can query:
+`local.oplog.rs`. `find`, `count` and `aggregate` read the stored entries.
+It is read-only to clients: `insert`, `update` and `delete` on it are refused
+with error 13 (`Unauthorized`).
 
-This is the right surface for debugging a change-stream pipeline,
-auditing what just got written, or building dashboards on top of the
-operation log. The entries are the mongod oplog shape — `ts`, `op`
-(`"i"` / `"u"` / `"d"` / `"c"` / `"n"`), `ns`, `ui` (collection UUID),
-`o` (the operation payload), `o2` (the update predicate for `op:"u"`),
-`wall` (datetime).
+Use it to debug a change-stream pipeline or to see what was just written.
+The entries have `mongod`'s oplog format: `ts`, `t`, `v`, `op` (`"i"`, `"u"`,
+`"d"`, `"c"`, `"n"`), `ns`, `ui` (the collection's UUID), `o` (the
+operation; for an update, a `$v: 2` diff), `o2` (the `_id` of the updated
+document, for `op: "u"`) and `wall`.
 
 ```python
 from pymongo import MongoClient
@@ -163,16 +171,13 @@ newest = oplog.find().sort("ts", -1).limit(1)[0]["ts"]
 print(f"oplog covers {oldest} → {newest}")
 ```
 
-The collection appears in `client.list_database_names()` (under
-`local`) and `client.local.list_collection_names()` as long as the
-oplog is enabled. Capped-collection metadata (`size`, `max`) reads back
-through `listCollections.options` so admin tools that probe the shape
-see what they expect.
+`local` appears in `client.list_database_names()`, and `listCollections` on
+it reports `oplog.rs` as a capped collection with its `size`.
 
-Starting `secantusd-mdb` with the `SECANTUS_DISABLE_OPLOG` environment
-variable set turns the oplog off, which hides the entire surface — no
-`local` database, no `oplog.rs` collection, no oplog rows. It is on by
-default since change streams depend on it.
+Starting `secantusd-mdb` with the environment variable
+`SECANTUS_DISABLE_OPLOG` set turns the oplog off. No oplog entries are then
+written, so change streams and point-in-time recovery have nothing to read.
+The oplog is on by default.
 
 ## Invalidation
 
@@ -180,28 +185,28 @@ A change stream ends with a final `invalidate` event when the watched
 scope is destroyed:
 
 - Collection-level watch: dropping or renaming the watched collection.
-- DB-level watch: `dropDatabase` on the watched DB.
+- Database-level watch: `dropDatabase` on the watched database.
 
-The invalidate event is the last delivery; the next `getMore` returns
-cursor id `0`, signalling end-of-stream to the client.
+A collection-level stream delivers the `drop` (or `rename`) event and then
+`invalidate`; a database-level stream delivers `dropDatabase` and then
+`invalidate`. The `invalidate` event is the last one: the cursor is then
+closed (`cs.alive` is `False` in `pymongo`). To continue after an
+invalidate, open a new stream with `startAfter` and the invalidate event's
+token.
 
-## Limitations
+## Details
 
-See [`tasks/backlog-rust-mongodb.md`](https://github.com/jdrumgoole/SecantusDB/blob/main/tasks/backlog-rust-mongodb.md)
-for the canonical list of open gaps. Highlights:
-
-- Transactional writes DO carry `txnNumber` / `lsid` on their events
-  (all events from one transaction share the commit `clusterTime`).
+- Events written in a transaction carry `txnNumber` and `lsid`, and all events
+  from one transaction share the commit's `clusterTime`.
 - `$changeStreamSplitLargeEvent` is supported: the server adds `splitEvent`
   only to an event it split, as `mongod` 8.2.11 does.
 - `noop` heartbeats are off by default, so resume tokens advance only on real
-  ops; `--noop-heartbeat-seconds N` turns them on.
-- DDL "expanded" events (`createIndexes` / `dropIndexes`) are
-  emitted only when the caller passes `show_expanded_events=True`
-  to `coll.watch()` (mongod-faithful default-off). Without the
-  opt-in, the v1 spec's stable event set
-  (insert / update / delete / replace / drop / dropDatabase /
-  rename / invalidate) is what surfaces.
-- The Rust MongoDB server's resume tokens are `mongod` 8.2's own KeyString
-  tokens, and it resumes from a token `mongod` made. (The deprecated Python
-  server keeps a private layout.)
+  operations; `--noop-heartbeat-seconds N` turns them on.
+- The expanded events (`createIndexes`, `dropIndexes` and the other DDL
+  events) are delivered only when the stream is opened with
+  `show_expanded_events=True`, as on `mongod`. Without it the events are
+  `insert`, `update`, `replace`, `delete`, `drop`, `rename`, `dropDatabase`
+  and `invalidate`.
+
+Open gaps are listed in
+[`tasks/backlog-rust-mongodb.md`](https://github.com/jdrumgoole/SecantusDB/blob/main/tasks/backlog-rust-mongodb.md).

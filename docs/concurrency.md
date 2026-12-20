@@ -1,21 +1,16 @@
 # Concurrency: what scales, what doesn't
 
-SecantusDB is a single-process embeddable MongoDB server. This page is
-about what that means for **concurrent writers** — many client
-connections issuing inserts/updates/deletes at the same time.
+`secantusd-mdb` is a single-node server: one process and one WiredTiger
+store. This page is about what that means for **concurrent writers**, many
+client connections issuing inserts, updates and deletes at the same time.
 
-The short version, measured 2026-11-18 with **both servers as a one-member
-replica set whose default writes wait for the journal**: the Rust server's
-default write path scales monotonically, 1.5× at two writers, 2.1× at four
-and 2.6× at eight (10.2k docs/s), and has no cliff. `mongod` 8.0.38 scales
-further, to 3.4× (19.7k docs/s). It starts 1.5× ahead with one writer and
-is 1.9× ahead at eight. The opt-in async + non-logged oplog stack
-(mitigations 5–6 below) is not charted: the run of 2026-11-18 used it on a
-store whose data tables were not logged, which is not the documented stack
-and which lost acknowledged writes in a crash (RM-731, now refused). It is
-shown again once re-measured on logged data tables. If your
-workload depends on write throughput that keeps climbing past eight
-writers, run a real `mongod` instead.
+The short version, measured 2026-11-18 with `secantusd-mdb` and `mongod` each
+running as a one-member replica set whose default writes wait for the
+journal: the server's write path scales monotonically, 1.5× at two writers,
+2.1× at four and 2.6× at eight (10.2k docs/s), and has no cliff. `mongod`
+8.0.38 scales further, to 3.4× (19.7k docs/s). It starts 1.5× ahead with one
+writer and is 1.9× ahead at eight. If your workload depends on write
+throughput that keeps climbing past eight writers, run `mongod`.
 
 :::{note}
 **Not comparable to figures published before 2026-08-22.** The sweep used to
@@ -44,64 +39,56 @@ confirms eight writers on eight vCPUs is not core-starved.
   against the same or different collections run in parallel under
   WiredTiger's MVCC. Reads don't block writes and don't block other
   reads.
-- **Per-connection isolation.** Each TCP connection gets its own
-  server thread and its own WiredTiger session. Sessions don't
-  contend on each other for reads.
+- **Per-connection isolation.** Each TCP connection gets its own server
+  thread, and reads on one connection do not wait for reads on another.
 - **Single-writer throughput.** A single connection driving batched
-  `insert_many` of 8 KiB documents sustains ~12,687 docs/s on the Rust
-  server (fully durable,
-  WAL-logged, on an 8-vCPU cloud instance; 2026-08-26 baseline).
+  `insert_many` of 8 KiB documents sustains ~12,687 docs/s (fully durable,
+  journaled, on an 8-vCPU cloud instance; 2026-08-26 baseline).
 
 ## What doesn't scale
 
-Aggregate write throughput *without bound*. Both SecantusDB servers hit
-a WiredTiger ceiling as writers pile up — the Rust server's scaling
-flattens between four and eight writers (2.1× → 2.6×, still
-monotonic); a shared-table / large-row workload (the pure-C `wt_poc`
-case below) tops out much earlier, around N≈2, and actively regresses
-past its peak.
+Aggregate write throughput *without bound*. The server reaches a
+WiredTiger ceiling as writers are added: its scaling flattens between four
+and eight writers (2.1× → 2.6×, still monotonic). A pure-C program writing
+straight to WiredTiger (the `wt_poc` case below) tops out earlier, around
+two to four writers, and regresses past its peak.
 
-We measured this carefully because the question kept coming up. The
-benchmark and the data are at `bench/wt_poc/`; you can re-run it on
+The benchmark and its data are in `bench/wt_poc/`; you can re-run it on
 your hardware to confirm.
 
 ### The headline number
 
-`bench/wt_poc/run.py` runs the same workload (50,000 row inserts,
-each row ~1 KiB, partitioned across N writers writing to their own
-table) through three paths:
+`bench/wt_poc/` holds a C program that calls `libwiredtiger` directly from
+pthreads, with no server above it: 50,000 row inserts of about 1 KiB each,
+split across N writers, each writing to its own table.
 
-| N writers | Pure-C + pthread (no Python) | Python + WT SWIG bindings |
-|---|---|---|
-| 1 | 276,449 rows/s (1.00×) | 116,578 rows/s (1.00×) |
-| 2 | 340,106 rows/s (1.23×) | 87,010 rows/s (0.75×) |
-| 4 | 352,731 rows/s (1.28×) | 67,660 rows/s (0.58×) |
-| 8 | 285,146 rows/s (1.03×) | 58,751 rows/s (0.50×) |
+| N writers | Pure C + pthreads |
+|---|---|
+| 1 | 276,449 rows/s (1.00×) |
+| 2 | 340,106 rows/s (1.23×) |
+| 4 | 352,731 rows/s (1.28×) |
+| 8 | 285,146 rows/s (1.03×) |
 
-The pure-C column is the theoretical best case: pthreads, no GIL, no
-Python on the hot path, calling `libwiredtiger` directly. **Even
-that** caps at ~1.3× of single-thread aggregate throughput at N=2 and
-flatlines (or regresses) past that.
+This is the best case for this workload: nothing but WiredTiger on the
+write path. It reaches about 1.3× its single-thread throughput and then
+flattens and regresses.
 
 The bottleneck is at the WT C library level — B-tree page locks, log
 write serialisation, cache eviction, internal scheduler. It's the
 same library `mongod` uses, but `mongod` gets multi-writer scaling by
 running a careful C++ scheduler above WT that takes advantage of
 lower-level WT primitives (per-cursor concurrency hints, parallel
-cursor batches, careful checkpoint coordination). SecantusDB doesn't
-have that scheduler — and writing one isn't a SecantusDB project; it
-would essentially be re-implementing `mongod`.
+cursor batches, careful checkpoint coordination). SecantusDB does not
+have that scheduler.
 
-### End-to-end: the Rust server vs mongod
+### End-to-end: `secantusd-mdb` and mongod
 
-Measured 2026-07-31 with the concurrency harness
-(`uv run python -m bench.concurrency --server all --writers 1,2,4,8
---runs 3`), medians of three interleaved quiesced runs: N writer
-processes, each streaming `insert_many` batches through `pymongo`
-against its own collection, all servers on on-disk WiredTiger. The
-chart and table below are regenerated from those measurements on every
-release (`invoke concurrency-refresh`); the committed numbers live in
-`bench/results/concurrency.json`.
+Measured with the concurrency harness (`bench/concurrency.py`), medians of
+three interleaved runs: N writer processes, each streaming `insert_many`
+batches of 100 through `pymongo` into its own collection, each server on an
+on-disk WiredTiger store. The chart and table below are regenerated from
+those measurements on every release (`invoke concurrency-refresh`); the
+committed numbers are in `bench/results/concurrency.json`.
 
 ```{raw} html
 <style>
@@ -138,10 +125,9 @@ body[data-theme="dark"] .dviz-wrap {
 <!-- concurrency-table:end -->
 
 (The chart is each server's aggregate write throughput in documents per
-second. The async + non-logged oplog stack, mitigations 5–6 below, is not shown:
-the asynchronous oplog has been removed; see "The async stack" below.)
+second.)
 
-Three different shapes, from one droplet run of three interleaved passes
+Two shapes, from one droplet run of three interleaved passes
 (2026-11-18, DigitalOcean `s-8vcpu-16gb`, medians shown):
 
 - **mongod scales furthest.** It reaches 1.7× at two writers, 2.6× at four
@@ -160,16 +146,7 @@ Three different shapes, from one droplet run of three interleaved passes
 
   The flattening that remains between four and eight writers is
   **WiredTiger itself**: cache eviction and checkpoint pressure inside one
-  embedded WiredTiger connection, not a SecantusDB lock.
-- **The async stack is not shown.** The 2026-11-18 run started this opt-in
-  configuration (mitigations 5–6 below) with `--oplog-async
-  --oplog-nonlogged` on the default store, whose data tables are not logged.
-  There the drainer is not used, and with the oplog out of WiredTiger's log
-  too, nothing is logged at all: a SIGKILL after 2,000 `j: true` inserts left
-  none of them (measured 2026-11-20, RM-731). The server now refuses that
-  combination, and the asynchronous oplog itself has since been removed
-  (Joe, 2026-11-16: the oplog follows mongod's model, each write's entry in
-  its own transaction), so the stack is gone rather than re-measured.
+  WiredTiger connection, not a SecantusDB lock.
 
 **Passes are noisy on a shared-CPU droplet.** At eight writers the three
 passes gave 9.8k–14.6k docs/s for the Rust server and 16.2k–29.1k for
@@ -198,24 +175,17 @@ interleaved reps):
 | replica set, default write concern | 11.8k docs/s | 68.6k docs/s |
 
 The oplog double-write costs mongod −26% (1 writer) / −39% (8 writers) —
-the same structural tax SecantusDB pays, at about half the rate (its
-timestamp-slot oplog admits concurrent appends without the shared-append
-serialisation we shard around). The bigger surprise is the default-config
-row: since MongoDB 5.0 the implicit write concern is `w:majority`, and on
+the same structural cost SecantusDB pays. The bigger surprise is the
+default-config row: since MongoDB 5.0 the implicit write concern is `w:majority`, and on
 a one-node set a majority ack waits for a journal fsync — a ÷7 cliff that
 dwarfs the oplog itself. So a single-node replica-set mongod *as people
 actually run it for change streams* writes at 11.8k / 68.6k docs/s on
-this hardware — slower than the Rust server's async + non-logged stack
-(49.5k / ~125k), though with stronger per-write durability (its
-acknowledged writes survive a hard crash; ours trade that per-ack fsync
-away everywhere). At equal write-concern semantics mongod's raw ingest
-path is still ~3× faster per writer; that residual is its C++ ingest
-machinery, not the oplog.
+this hardware.
 
 ### Why disabling logging doesn't fix it
 
-A natural follow-up: maybe the journal is the serialiser. We tested
-that — same C benchmark, `log=(enabled=false)`:
+A natural follow-up: maybe the journal is the serialiser. The same C
+benchmark was run with `log=(enabled=false)`:
 
 | N writers | Pure-C + pthread, no log |
 |---|---|
@@ -231,73 +201,60 @@ concurrency.
 
 ### What this means for your workload
 
-- **One connection doing batched writes** is a simple, fast
-  configuration for dev / single-process applications.
-  `pymongo`'s `insert_many` with batch=100 hits ~25,000 docs/s on the
-  Rust server on commodity hardware
-  with full durability.
-- **Many connections doing concurrent writes** scale monotonically on
-  the Rust server — ~2.7× the single-writer rate at eight writers
-  (~96k docs/s aggregate) with no cliff, fully durable. The opt-in async + non-logged oplog
-  stack (mitigations 5–6), on a store whose data tables are logged
-  (`--data-logged`), buys another ~1.2× (~119k docs/s at eight
-  writers) if a checkpoint-durable oplog tail is acceptable. Run a
-  real `mongod` if you need write throughput that keeps climbing
-  steeply past a handful of writers.
+- **One connection doing batched writes** is the simplest fast
+  configuration: `pymongo`'s `insert_many` in batches of 100.
+- **Many connections doing concurrent writes** scale monotonically, to 2.6×
+  the single-writer rate at eight writers in the run above, with no cliff
+  and with every acknowledged write journaled. Run `mongod` if you need
+  write throughput that keeps climbing steeply past a handful of writers.
 - **Many connections doing concurrent reads** scales fine. Reads use
   MVCC snapshots and don't contend.
-- **Mixed read/write at moderate N** works as expected: writes
-  serialise, reads run in parallel against an MVCC snapshot.
+- **Mixed reads and writes** work as expected: reads run in parallel
+  against an MVCC snapshot while writes proceed.
 
 ## Mitigations within SecantusDB
 
-If you genuinely need higher single-process write throughput from
-SecantusDB, the levers are:
+If you need more write throughput from one server, the levers are:
 
-1. **Batch larger.** `insert_many` with batch=100 is ~2× the
-   throughput of `insert_one`. Going larger has diminishing returns.
-2. **Reduce server-side work.** Drop indexes you don't need. Each
-   index adds per-doc encode + WT cursor write.
-3. **Disable the oplog if you don't need change streams.** Start
-   `secantusd-mdb` with `SECANTUS_DISABLE_OPLOG=1` set (change streams
-   then have nothing to read). Halves
-   per-write WT cursor traffic.
-4. **`writeConcern: w:0`** for fire-and-forget writes — pymongo
-   doesn't wait for the server's ack. Throughput climbs on the
-   client side; server-side cost is unchanged.
-5. **Async oplog -- removed.** An opt-in background drainer once wrote the
-   oplog off the writer's path. It is gone (Joe, 2026-11-16): the oplog
-   follows mongod's model, each write's entry written in the write's own
-   transaction, so `--oplog-async`, `oplog_async` and
-   `SECANTUS_OPLOG_ASYNC` are no longer accepted.
-6. **Non-logged oplog tables (Rust server, opt-in).**
-   `RustServer(oplog_nonlogged=True)`, `secantusd-mdb --oplog-nonlogged`
-   (or the TOML key), or `SECANTUS_OPLOG_NONLOGGED=1` — applied at first
-   open of a fresh store (the table config is create-time-sticky) — to
-   create the oplog + pre-image tables with WAL logging disabled: the
-   oplog becomes checkpoint-durable only — a hard crash loses the
-   oplog tail since the last checkpoint (change-stream resume / PITR
-   granularity), while the data tables stay fully logged and durable;
-   a clean shutdown checkpoints a complete oplog. **Only on a store whose
-   data tables are logged** (`--data-logged` / `data_nonlogged=False`):
-   on the default unlogged data tables the data is recovered by replaying
-   the oplog, so a non-logged oplog would leave nothing in the log and a
-   crash would lose every write since the last checkpoint. The server
-   refuses that combination at open, naming `--data-logged` (RM-731).
-   It buys little (~4%, measured before the async oplog was removed).
-7. **WiredTiger config tuning (Rust server / daemon).**
-   `SECANTUS_WT_CONFIG_EXTRA` appends raw WT connection config
-   (last-key-wins). A larger `cache_size` is the strongest single
-   knob under sustained writes (+26% at eight writers in the
-   Finding-13 sweep) — the Python `RustServer` handle and the embedded
-   Rust `Storage` library default to a 4G cache *cap*, and the daemon to
-   mongod's (half of the memory after the first 1 GB) (WiredTiger fills it lazily, so idle test servers stay
-   small; `--cache-size` / `cache_size=` overrides). Two cautions from the same sweep, post prune-fix:
-   log pre-allocation (`prealloc=true`) now *hurts* at eight writers
-   (−8%; the earlier +8% predates the prune fix), and **never turn
-   oplog block compression off** — throughput craters to ~19% of the
-   ceiling, because bigger uncompressed pages mean more eviction IO
-   and IO volume, not CPU, is the constraint.
+1. **Batch larger.** `insert_many` in batches of 100 is about twice the
+   throughput of `insert_one`. Larger batches have diminishing returns.
+2. **Reduce server-side work.** Drop indexes you do not need. Each index
+   adds a key encoding and a WiredTiger write per document.
+3. **Disable the oplog if you do not need change streams or point-in-time
+   recovery.** Start `secantusd-mdb` with `SECANTUS_DISABLE_OPLOG=1` set.
+   That halves the WiredTiger writes per document.
+4. **`writeConcern: w: 0`** for fire-and-forget writes: the client does not
+   wait for the server's acknowledgement. Throughput rises on the client
+   side; the server's cost is unchanged, and the client does not learn of a
+   failed write.
+5. **A non-journaled oplog (opt-in, for measurement).**
+   `secantusd-mdb --oplog-nonlogged` (or `[storage] oplog_nonlogged` in the
+   configuration file, or `SECANTUS_OPLOG_NONLOGGED=1`) creates the oplog and
+   pre-image tables without journaling. It applies when a store is first
+   created. The oplog is then durable only as of the last checkpoint: a crash
+   loses its tail, and with it change-stream resume and point-in-time
+   recovery for that interval. **It is accepted only on a store whose data
+   tables are journaled** (`--data-logged`). On the default store the data is
+   recovered by replaying the oplog, so a non-journaled oplog would leave
+   nothing in the journal; the server refuses that combination at open,
+   naming `--data-logged`. It buys little (about 4% when measured).
+6. **WiredTiger cache size.** A larger cache is the strongest single knob
+   under sustained writes (+26% at eight writers in one sweep). The daemon's
+   default is `mongod`'s: half of the memory after the first 1 GB, and at
+   least 256 MB. A server embedded with `secantus_mdb::Server::builder()`
+   defaults to 256 MB. `--cache-size` (or `cache_size`) overrides it; see
+   [Configuration](configuration.md#sizing--cache_size).
+   `SECANTUS_WT_CONFIG_EXTRA` appends raw WiredTiger connection
+   configuration for experiments. Two cautions from the same sweep: log
+   pre-allocation (`prealloc=true`) hurt at eight writers (−8%), and
+   **never turn oplog block compression off**: throughput fell to about 19%
+   of the ceiling, because larger uncompressed pages mean more eviction I/O,
+   and I/O volume, not CPU, is the constraint.
+
+An asynchronous oplog, written off the writer's path by a background thread,
+once existed as a further option. It has been removed: the oplog follows
+`mongod`'s model, each write's entry written in the write's own transaction,
+and `--oplog-async` is no longer accepted.
 
 The defaults already carry the measured winners: the oplog is one table
 (`local.oplog.rs`, keyed by a RecordId from the entry's timestamp, as
@@ -308,35 +265,13 @@ With those defaults a fully-durable eight-writer load sustains ~half
 of the no-oplog ceiling (~96k docs/s of 8 KiB documents on the
 reference box, vs ~43%/75k before the prune fix and these defaults).
 
-The honest ceiling: for a fully-durable, WAL-logged oplog the limit is
-WiredTiger's aggregate write rate on a single embedded process. The
-async + non-logged stack (levers 5+6) trades crash-durability of the
-oplog *tail* for the last stretch toward the no-oplog ceiling; past
-that, sustained multi-writer scaling means running a real `mongod`
-(or dropping the oplog entirely).
+The ceiling: with a journaled oplog the limit is WiredTiger's aggregate
+write rate in one process. Past that, sustained multi-writer scaling means
+running `mongod`, or running without the oplog.
 
-## What we tried, what didn't work
-
-The path we took to nail this down (preserved here so future
-contributors don't re-walk it):
-
-- **Lock-decomposition** (replace global `Storage._lock` with
-  per-collection locks + tiny `_oplog_seq_lock`). Did clean up
-  several internal correctness issues — see the
-  ``tasks/wt-concurrency-plan.md`` writeup — but didn't move
-  multi-writer scaling. Bottleneck wasn't the Python lock layer.
-- **Profiling the insert hot path** (`bench/profile_insert.py`).
-  Showed 50%+ of wall time was in WiredTiger's SWIG-generated Python
-  bindings (`wiredtiger/packing.py`), not in our code. Suggested a
-  Cython rebind would help.
-- **The pure-C pthread benchmark** (`bench/wt_poc/`). Killed the
-  Cython rebind hypothesis: even with no Python anywhere, WT itself
-  doesn't scale past N≈2. The bindings are a constant overhead;
-  removing them wouldn't change the multi-writer story.
-
-The artefacts of all three exploration tracks are kept in the repo as
-reproducible evidence. Re-run them when somebody asks "but what if we
-just X?" and confirm the numbers haven't moved.
+The pure-C benchmark in `bench/wt_poc/` is kept in the repository as
+reproducible evidence that the ceiling is WiredTiger's. Re-run it on your
+hardware to confirm the numbers.
 
 ## Tracking
 

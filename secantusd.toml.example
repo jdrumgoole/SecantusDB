@@ -1,55 +1,49 @@
-# Example secantusd.toml.
-#
-# Read by both Mongo-wire daemons (secantusd-py and secantusd-mdb); the
-# legacy secantusdb.toml name is still discovered at each location.
+# Example secantusd.toml, the configuration file of secantusd-mdb (the
+# MongoDB server). secantusd-pg does not read it: see docs/postgres-server.md.
 #
 # Copy to one of the auto-discovery paths and edit:
-#   ./secantusd.toml                   (per-checkout / per-cwd)
+#   ./secantusd.toml                   (the working directory)
 #   ~/.secantus/secantusd.toml         (per-user)
 #   /etc/secantus/secantusd.toml       (system-wide)
 #
-# Or pass it explicitly: secantusd-py --config /path/to/secantusd.toml
+# Or pass it explicitly: secantusd-mdb --config /path/to/secantusd.toml
 #
-# Every key is optional. Missing keys use the SecantusConfig default
-# (printed in the comment after each line). Explicit CLI flags
-# override anything set here, so this file is the per-deployment
-# baseline.
+# Every key is optional; a missing key takes the default in the comment
+# after it. A command-line flag overrides the file. An unknown key or table
+# is an error (exit 2). The full reference is docs/configuration.md.
 
 [server]
 host = "127.0.0.1"            # default: "127.0.0.1" (loopback only)
 port = 27017                  # default: 27017
 storage_path = "./secantus-data"  # default: "./secantus-data"
 log_level = "INFO"            # default: "INFO"; one of DEBUG / INFO / WARNING / ERROR
-auth = false                  # default: false; true requires SCRAM-SHA-256 on every non-handshake command
-standalone = false            # default: false (advertise as single-node "secantus" replica set so pymongo change streams work)
+auth = false                  # default: false; true requires authentication on every command but the handshake
+standalone = false            # default: false (a one-member replica set named "secantus", so change streams and transactions work)
 
 [oplog]
 min_retention_hours = 0.0     # default: 0 (off), mongod's --oplogMinRetentionHours; no oplog entry younger than this is truncated, whatever the size
-# size_mb = 192               # default: 192 on macOS, else 5% of the free disk (990 MB to 50 GB); a new store's oplog size, held in bytes
-noop_heartbeat_seconds = 0.0  # default: 0 (disabled); mongod's default is 10s — set to advance cluster time during idle stretches
-# archive_dir = "/var/lib/secantus/pitr-archive"  # default: off; PITR v2 — archive pruned oplog rows here so recovery can reach before the live floor (pair with secantusAdmin.archiveBaseSnapshot)
+# size_mb = 192               # default: 192 on macOS, else 5% of the free disk (990 MB to 50 GB); a new store's oplog size
+noop_heartbeat_seconds = 0.0  # default: 0 (disabled); mongod's default is 10s. Set it to advance cluster time during idle stretches
+# Oplog archiving for point-in-time recovery has no key here: it is the
+# --oplog-archive-dir command-line flag.
 
 [storage]
-cache_size = "1G"             # default: "1G"; WT cache, unit-suffixed string ("256M", "1G", "8G")
-session_max = 1000            # default: 1000; concurrent WT sessions, one per client connection
-ttl_sweep_seconds = 60.0      # default: 60.0; background TTL pruning cadence (matches mongod)
-sync_on_commit = false        # default: false; true forces per-commit fsync (closes writeConcern j:true gap; 1-2 orders of magnitude throughput cost)
+# cache_size = "4G"           # default: mongod's, half of the memory left after the first 1 GB, never under 256 MB; a unit-suffixed string ("256M", "1G", "8G")
+session_max = 1000            # default: 1000; concurrent WiredTiger sessions
+ttl_sweep_seconds = 60.0      # default: 60.0; how often TTL-indexed documents are expired (mongod's interval)
+sync_on_commit = false        # default: false, mongod's model: the journal is synced every 100 ms and a write with j:true or w:"majority" waits for its sync. true makes every write wait
 
 # [tls]
-# Both keys are optional — but if you set one you must set both
-# (half-configured TLS would be a silent deployment mistake).
-# When both are set, the daemon wraps every accepted socket in TLS
-# before the wire protocol starts; clients connect with
-# ?tls=true&tlsCAFile=<ca>. Without this section the daemon stays
-# plaintext.
+# Set both cert_file and key_file, or neither (one alone is a startup
+# error). With both set every accepted socket is wrapped in TLS before the
+# wire protocol starts; clients connect with ?tls=true&tlsCAFile=<ca>.
+# The rotateCertificates command re-reads the files without a restart.
 # cert_file = "/etc/letsencrypt/live/db.example.com/fullchain.pem"
 # key_file  = "/etc/letsencrypt/live/db.example.com/privkey.pem"
 #
-# mTLS: when ca_file is set, the daemon asks connecting clients for
-# their own X.509 cert during the handshake and verifies it against
-# this CA bundle. Only meaningful when cert_file / key_file are also
-# set. require_client_cert=true rejects clients without a cert;
-# false (default) verifies a cert if presented, accepts clients
-# without one (CERT_OPTIONAL — useful for staged rollouts).
+# mTLS: with ca_file set, the server asks connecting clients for an X.509
+# certificate and verifies it against this CA bundle.
+# require_client_cert = true rejects a client without one; false (the
+# default) verifies a certificate if one is presented.
 # ca_file = "/etc/ssl/client-ca.crt"
 # require_client_cert = false

@@ -99,5 +99,5 @@ cargo build --release --manifest-path crates/secantusdb/Cargo.toml
 ```
 
 The build compiles the vendored WiredTiger (`vendor/wiredtiger`,
-mongodb-7.0 line) and statically links it — the resulting binary is
+mongodb-8.2.11: WiredTiger 12.0, as `mongod` 8.2 ships it) and statically links it — the resulting binary is
 self-contained.
