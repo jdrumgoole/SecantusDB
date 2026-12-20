@@ -51503,6 +51503,7 @@ impl PgHandler {
                 return_type,
                 body,
                 volatility,
+                schema,
             } => {
                 // A `LANGUAGE internal` wrapper over a built-in: a catalog
                 // row only, which is all a base type's `input = ` / `output =`
@@ -51621,6 +51622,9 @@ impl PgHandler {
                     secantus_pgplan::user_ops::internal_call_sql(&body, param_types.len())
                 {
                     doc.insert("call_sql", sql);
+                }
+                if let Some(schema) = schema {
+                    doc.insert("schema", schema);
                 }
                 doc.insert("oid", self.mint_global_oids(1)?);
                 self.insert_type_doc(Self::FUNCTION_COLLECTION, &id_key, doc)?;

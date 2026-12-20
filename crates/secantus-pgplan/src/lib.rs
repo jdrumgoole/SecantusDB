@@ -757,6 +757,9 @@ pub enum Statement {
         /// The built-in the wrapper names (`textin`).
         body: String,
         volatility: String,
+        /// The schema it is created in (`None` for `public`), which
+        /// `DROP SCHEMA ... CASCADE` drops it with.
+        schema: Option<String>,
     },
     /// `CREATE [OR REPLACE] FUNCTION` in `LANGUAGE sql` or `plpgsql`.
     CreateUserFunction(UserFunctionDef),
@@ -10217,6 +10220,7 @@ fn plan_create_function(
         return_type,
         body,
         volatility,
+        schema,
     })
 }
 

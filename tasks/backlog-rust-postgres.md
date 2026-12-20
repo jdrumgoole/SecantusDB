@@ -8001,15 +8001,6 @@ Measured on a private PostgreSQL 15.20 cluster.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1399.py`.
 
-- [ ] **`DROP SCHEMA ... CASCADE` leaves a `language internal` function of
-      the schema.** After `create function s.g(s.sh) returns cstring
-      language internal ... as 'int4out'`, `drop schema s cascade` lists
-      only the shell here (`drop cascades to 2 other objects` with an
-      ordinary function beside it) and `g` stays in `pg_proc`, printed
-      unqualified; PostgreSQL 15.20 drops it with the schema. An ordinary
-      SQL function of the schema is dropped.
-      Verify: tests/backlog/test_rp_found_rp1399.py::test_drop_schema_cascade_drops_its_internal_functions
-      Backlog-ID: RP-1941
 - [ ] **A shell is not completed with schema-qualified I/O functions.**
       `create type s.sh (input = s.sh_in, output = s.sh_out, like = int4)`
       over `s.sh_in(cstring)` and `s.sh_out(s.sh)` is 42883 `function

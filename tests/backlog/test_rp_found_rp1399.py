@@ -157,10 +157,10 @@ def test_qualified_underscore_array_name(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1941")
+@pytest.mark.backlog_fixed("RP-1941")
 def test_drop_schema_cascade_drops_its_internal_functions(rust_pg: Any) -> None:
-    """`DROP SCHEMA ... CASCADE` drops a `language internal` function of the
-    schema, as it does any other."""
+    """`DROP SCHEMA ... CASCADE` dropped a `language internal` function of the
+    schema, as it does any other (it was left in `pg_proc`, its schema lost)."""
     check(
         rust_pg,
         [
@@ -170,6 +170,10 @@ def test_drop_schema_cascade_drops_its_internal_functions(rust_pg: Any) -> None:
                 "create function s99x.g99(s99x.sh) returns cstring"
                 " language internal immutable strict as 'int4out'",
                 "CREATE FUNCTION",
+            ),
+            (
+                "select pronamespace::regnamespace::text from pg_proc where proname = 'g99'",
+                [("s99x",)],
             ),
             ("drop schema s99x cascade", "DROP SCHEMA"),
             ("select count(*) from pg_proc where proname = 'g99'", [(0,)]),
