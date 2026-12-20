@@ -735,6 +735,14 @@ const LINGER_DRAIN_MILLIS: u64 = 5_000;
 /// reads the error and then a clean EOF. Draining reads afterwards keeps the
 /// socket in that half-open state briefly, so the client's in-flight bytes are
 /// consumed rather than answered with a reset.
+///
+/// After a `pg_terminate_backend` FATAL the handlers are dropped BEFORE this:
+/// a PostgreSQL backend that has sent its FATAL exits at once, so the session
+/// leaves the proc array while the socket drains (`pg_terminate_backend(pid,
+/// timeout)` waits for exactly that). Only then: on an ordinary close the
+/// handlers live until the linger ends, as they always did (dropping them
+/// early on every close timed out psycopg's concurrency tests, run
+/// 47416943624).
 async fn lingering_close<S, C>(socket: &mut Framed<S, C>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -759,6 +767,9 @@ macro_rules! process_socket_messages {
         let error_handler = $handlers.error_handler();
 
         let socket = &mut $socket;
+        // Whether the session ended on the handler's FATAL (a
+        // `pg_terminate_backend`): its backend then exits at once.
+        let mut terminated = false;
         loop {
             let msg = if matches!(
                 socket.state(),
@@ -820,6 +831,7 @@ macro_rules! process_socket_messages {
                                 let _ = socket
                                     .send(PgWireBackendMessage::ErrorResponse((*error).into()))
                                     .await;
+                                terminated = true;
                                 break;
                             }
                         }
@@ -863,6 +875,7 @@ macro_rules! process_socket_messages {
                 break;
             }
         }
+        terminated
     }};
 }
 
@@ -887,7 +900,12 @@ where
 
     socket.set_state(PgWireConnectionState::AwaitingStartup);
 
-    process_socket_messages!(socket, startup_timeout, handlers);
+    let terminated = process_socket_messages!(socket, startup_timeout, handlers);
+    // A terminated backend exits before its socket closes (SecantusDB local
+    // patch): see `lingering_close`.
+    if terminated {
+        drop(handlers);
+    }
     lingering_close(&mut socket).await;
     Ok(())
 }
@@ -922,7 +940,12 @@ where
         return Ok(());
     };
 
-    process_socket_messages!(socket, startup_timeout, handlers);
+    let terminated = process_socket_messages!(socket, startup_timeout, handlers);
+    // A terminated backend exits before its socket closes (SecantusDB local
+    // patch): see `lingering_close`.
+    if terminated {
+        drop(handlers);
+    }
     lingering_close(&mut socket).await;
     Ok(())
 }

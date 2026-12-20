@@ -2301,29 +2301,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
-      15.20 (private cluster, 2026-11-30) refuses a negative one before
-      it signals anything (22003 `"timeout" must not be negative`, the
-      session lives on), and with a positive one waits until the process
-      is gone; when the time passes first, its source answers false with
-      a WARNING (`pg_wait_until_termination`; not measured). Here the
-      planner reads only the first argument, so `pg_terminate_backend(pid, -1)` ends the session and a
-      positive timeout returns at once. The fix carries the second
-      argument (positional or named) to the executor and waits there,
-      interruptibly, for a client backend's or a launcher's exit; found
-      while working RP-1323.
-      A fix (`476e0ef13`, 2026-12-04) was reverted from pg-batch: its
-      snapshot PR #3555 failed the psycopg gauge (run 47416943624), with
-      `test_concurrency_async.py::test_type_error_shadow` timing out at
-      20 s in the clear and over TLS and `test_concurrent_close[asyncio]`
-      over 2 s over TLS. Both passed on every earlier run of that job. The
-      suspect is the pgwire hunk that drops the connection's handlers
-      before `lingering_close`: `PgHandler`'s `Drop` (temp tables, locks,
-      storage) then runs inside the connection's task while a statement of
-      the session may still be running. Run `./inv validate-psycopg-rust
-      --tls` (or `psycopg-tls.yml`) on any next attempt.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
-      Backlog-ID: RP-1537
 - [ ] **The ICU collations, and every later `initdb` object, keep the
       reference cluster's oids whatever the host's locales.** A fresh
       server now imports the host's libc locales as `initdb` does
