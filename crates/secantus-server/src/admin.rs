@@ -19,23 +19,77 @@
 //!
 //! One command at a time on a connection, as on a socket; two connections
 //! (two operators' sessions) do not wait for each other.
+//!
+//! **The query history is the one exception**, and a narrow one. The
+//! console's query page remembers what was run, and the plan keeps that in
+//! the server's own store. It is kept in [`HISTORY_DB`]`.`[`HISTORY_COLL`]:
+//! `local` is the database mongod keeps a node's own bookkeeping in, and
+//! what is written there is not replicated, so an entry makes no oplog
+//! entry and no change stream sees one. The entries are written and read
+//! by the two methods below, straight to the storage, and not as a command
+//! of the logged-in user: a user who may only read must still have a
+//! history, and `local` is a database few users may write. Those two
+//! methods are all there is to it. They take no namespace, no filter and
+//! no document from the console, only an owner's name, a kind and a
+//! string, so nothing a page does can make them touch anything else.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use bson::Document;
-use secantus_admin::{Backend, BackendError, Connection, ServerInfo};
+use bson::oid::ObjectId;
+use bson::{doc, Bson, Document};
+use secantus_admin::{Backend, BackendError, Connection, HistoryEntry, ServerInfo};
 use secantus_commands::ConnectionAuth;
 
 use crate::{cursor_or_plain_body, make_context, run_dispatch_in, Shared, VERSION};
 
+/// Where the query history is kept: with the node's own bookkeeping, which
+/// is not replicated.
+pub(crate) const HISTORY_DB: &str = "local";
+pub(crate) const HISTORY_COLL: &str = "secantus.adminQueryHistory";
+
 pub(crate) struct InProcessBackend {
     shared: Arc<Shared>,
+    /// Held while an entry is added and the oldest dropped, so two
+    /// requests of one user do not each count the other's as kept.
+    history: Mutex<()>,
 }
 
 impl InProcessBackend {
     pub(crate) fn new(shared: Arc<Shared>) -> InProcessBackend {
-        InProcessBackend { shared }
+        InProcessBackend {
+            shared,
+            history: Mutex::new(()),
+        }
+    }
+
+    /// `owner`'s entries, newest first: all of them.
+    fn history_of(&self, owner: &str) -> Result<Vec<Document>, BackendError> {
+        let storage = &self.shared.storage;
+        let failed = |what: &str, e: &dyn std::fmt::Debug| {
+            BackendError(format!("{what} {HISTORY_DB}.{HISTORY_COLL}: {e:?}"))
+        };
+        if !storage
+            .collection_exists(HISTORY_DB, HISTORY_COLL)
+            .map_err(|e| failed("looking for", &e))?
+        {
+            return Ok(Vec::new());
+        }
+        let found = storage
+            .find(
+                HISTORY_DB,
+                HISTORY_COLL,
+                &doc! {"owner": owner},
+                Some(&doc! {"at": -1, "_id": -1}),
+                None,
+            )
+            .map_err(|e| failed("reading", &e))?;
+        found
+            .iter()
+            .map(|bytes| {
+                secantus_commands::bsondoc::from_bytes(bytes).map_err(|e| failed("decoding", &e))
+            })
+            .collect()
     }
 }
 
@@ -93,5 +147,73 @@ impl Backend for InProcessBackend {
             auth_enabled: config.require_auth,
             tls_enabled: self.shared.tls.is_some(),
         }
+    }
+
+    fn history_record(&self, owner: &str, kind: &str, payload: &str) -> Result<(), BackendError> {
+        let _one = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let storage = &self.shared.storage;
+        let failed = |what: &str, e: &dyn std::fmt::Debug| {
+            BackendError(format!("{what} {HISTORY_DB}.{HISTORY_COLL}: {e:?}"))
+        };
+        // Not replicated: no oplog entry, as for anything in `local`.
+        let _unreplicated = storage.unreplicated();
+        if !storage
+            .collection_exists(HISTORY_DB, HISTORY_COLL)
+            .map_err(|e| failed("looking for", &e))?
+        {
+            storage
+                .create_collection(HISTORY_DB, HISTORY_COLL)
+                .map_err(|e| failed("creating", &e))?;
+        }
+        let entry = doc! {
+            "_id": ObjectId::new(),
+            "owner": owner,
+            "kind": kind,
+            "payload": payload,
+            "at": bson::DateTime::now(),
+        };
+        let mut bytes = Vec::new();
+        secantus_commands::bsondoc::write(&entry, &mut bytes)
+            .map_err(|e| failed("encoding an entry for", &e))?;
+        let (_, errors) = storage
+            .insert(HISTORY_DB, HISTORY_COLL, vec![bytes], true)
+            .map_err(|e| failed("writing to", &e))?;
+        if let Some(error) = errors.first() {
+            return Err(failed("writing to", error));
+        }
+        // The oldest beyond what is kept go.
+        let stale: Vec<Bson> = self
+            .history_of(owner)?
+            .iter()
+            .skip(secantus_admin::history::KEPT)
+            .filter_map(|entry| entry.get("_id").cloned())
+            .collect();
+        if !stale.is_empty() {
+            storage
+                .delete_matching(
+                    HISTORY_DB,
+                    HISTORY_COLL,
+                    &doc! {"owner": owner, "_id": {"$in": stale}},
+                    0,
+                )
+                .map_err(|e| failed("trimming", &e))?;
+        }
+        Ok(())
+    }
+
+    fn history_recent(&self, owner: &str, limit: usize) -> Result<Vec<HistoryEntry>, BackendError> {
+        Ok(self
+            .history_of(owner)?
+            .iter()
+            .take(limit)
+            .filter_map(|entry| {
+                Some(HistoryEntry {
+                    id: entry.get_object_id("_id").ok()?.to_hex(),
+                    kind: entry.get_str("kind").ok()?.to_string(),
+                    payload: entry.get_str("payload").ok()?.to_string(),
+                    at_millis: entry.get_datetime("at").ok()?.timestamp_millis(),
+                })
+            })
+            .collect())
     }
 }

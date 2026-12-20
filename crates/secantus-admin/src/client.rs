@@ -476,3 +476,240 @@ pub fn delete_doc(
     )?;
     Ok(WriteOutcome::of(&reply))
 }
+
+/// `NamespaceNotFound`: the collection is not there.
+const NAMESPACE_NOT_FOUND: i32 = 26;
+
+/// The indexes of `db.coll`, as `listIndexes` gives them. None when the
+/// collection does not exist: the page shows an empty table, not an error.
+pub fn list_indexes(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+) -> Result<Vec<Document>, ClientError> {
+    match cursor_all(backend, db, doc! {"listIndexes": coll}) {
+        Err(ClientError::Command {
+            code: Some(NAMESPACE_NOT_FOUND),
+            ..
+        }) => Ok(Vec::new()),
+        other => other,
+    }
+}
+
+/// The name a driver gives an index that was given none: each key and its
+/// value, joined by `_` (`{a: 1, loc: "2dsphere"}` is `a_1_loc_2dsphere`).
+pub fn index_name(key: &Document) -> String {
+    let part = |value: &Bson| match value {
+        Bson::String(s) => s.clone(),
+        Bson::Int32(n) => n.to_string(),
+        Bson::Int64(n) => n.to_string(),
+        Bson::Double(n) => n.to_string(),
+        other => other.to_string(),
+    };
+    key.iter()
+        .map(|(field, value)| format!("{field}_{}", part(value)))
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// `createIndexes` on `db.coll` with the one index `spec` (its `key`, and
+/// whatever options were given: the server judges them). A spec without a
+/// `name` gets the one a driver would give it, since the command requires
+/// one, placed after the key, where the form's own name goes: the server's
+/// messages quote the specification in the order it was sent.
+pub fn create_index(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    spec: Document,
+) -> Result<(), ClientError> {
+    let spec = if spec.contains_key("name") {
+        spec
+    } else {
+        let name = spec.get_document("key").map(index_name).unwrap_or_default();
+        let mut named = Document::new();
+        for (field, value) in spec {
+            let is_key = field == "key";
+            named.insert(field, value);
+            if is_key {
+                named.insert("name", name.clone());
+            }
+        }
+        if !named.contains_key("name") {
+            named.insert("name", name);
+        }
+        named
+    };
+    run(backend, db, doc! {"createIndexes": coll, "indexes": [spec]}).map(|_| ())
+}
+
+/// `dropIndexes` on `db.coll` for the one index named `name`.
+pub fn drop_index(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    name: &str,
+) -> Result<(), ClientError> {
+    // `*` is not a name: to `dropIndexes` it means every index.
+    if name == "*" {
+        return Err(ClientError::Request(
+            "* is not an index's name: it would drop every index of the collection.".to_string(),
+        ));
+    }
+    run(backend, db, doc! {"dropIndexes": coll, "index": name}).map(|_| ())
+}
+
+/// `explain` of a `find` on `db.coll`, with the execution statistics: the
+/// server runs the query to count what it examined.
+pub fn explain_find(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+    sort: Option<&Document>,
+    hint: Option<&Bson>,
+) -> Result<Document, ClientError> {
+    let mut find = doc! {"find": coll, "filter": filter.clone()};
+    if let Some(sort) = sort.filter(|sort| !sort.is_empty()) {
+        find.insert("sort", sort.clone());
+    }
+    if let Some(hint) = hint {
+        find.insert("hint", hint.clone());
+    }
+    run(
+        backend,
+        db,
+        doc! {"explain": find, "verbosity": "executionStats"},
+    )
+}
+
+/// A `find` for the query page: at most `limit` documents. The server
+/// closes the cursor when it has given them, or run out.
+pub fn run_find(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+    sort: Option<&Document>,
+    projection: Option<&Document>,
+    limit: i64,
+) -> Result<Vec<Document>, ClientError> {
+    let mut find = doc! {"find": coll, "filter": filter.clone(), "limit": limit};
+    if let Some(sort) = sort.filter(|sort| !sort.is_empty()) {
+        find.insert("sort", sort.clone());
+    }
+    if let Some(projection) = projection.filter(|projection| !projection.is_empty()) {
+        find.insert("projection", projection.clone());
+    }
+    cursor_all(backend, db, find)
+}
+
+/// The cursor of a reply: its id, the collection part of its namespace
+/// (what `getMore` and `killCursors` are told), and the batch under `field`.
+fn cursor_batch(
+    reply: &Document,
+    field: &str,
+) -> Result<(i64, String, Vec<Document>), ClientError> {
+    let cursor = reply
+        .get_document("cursor")
+        .map_err(|_| ClientError::Shape("no cursor".to_string()))?;
+    let docs = cursor
+        .get_array(field)
+        .map_err(|_| ClientError::Shape(format!("no cursor.{field}")))?
+        .iter()
+        .map(|d| match d {
+            Bson::Document(d) => Ok(d.clone()),
+            other => Err(ClientError::Shape(format!(
+                "a {:?} in cursor.{field}",
+                other.element_type()
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ns = cursor.get_str("ns").unwrap_or_default();
+    let collection = ns.split_once('.').map(|(_, c)| c).unwrap_or_default();
+    Ok((as_i64(cursor.get("id")), collection.to_string(), docs))
+}
+
+/// An `aggregate` for the query page: the first `limit` documents of the
+/// pipeline's result. The pipeline is run as typed (nothing is added to
+/// it), so a result longer than `limit` leaves a cursor open on the
+/// server: that cursor is killed before this returns, whether it returns
+/// documents or an error.
+pub fn run_aggregate(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    pipeline: &[Document],
+    limit: usize,
+) -> Result<Vec<Document>, ClientError> {
+    let first = run(
+        backend,
+        db,
+        doc! {"aggregate": coll, "pipeline": pipeline.to_vec(), "cursor": {}},
+    )?;
+    let (mut id, collection, mut docs) = cursor_batch(&first, "firstBatch")?;
+    let mut failed = None;
+    while id != 0 && docs.len() < limit {
+        let more = run(
+            backend,
+            db,
+            doc! {"getMore": id, "collection": collection.as_str()},
+        )
+        .and_then(|more| cursor_batch(&more, "nextBatch"));
+        match more {
+            Ok((next, _, batch)) => {
+                docs.extend(batch);
+                id = next;
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if id != 0 {
+        // Not exhausted: not left open. (After a failed `getMore` the
+        // server has usually closed it already, and says so.)
+        let killed = run(
+            backend,
+            db,
+            doc! {"killCursors": collection.as_str(), "cursors": [id]},
+        );
+        match (&failed, killed) {
+            (None, Err(e)) => return Err(e),
+            (None, Ok(reply)) => {
+                let gone = |field: &str| {
+                    reply
+                        .get_array(field)
+                        .is_ok_and(|ids| ids.iter().any(|c| as_i64(Some(c)) == id))
+                };
+                if !gone("cursorsKilled") && !gone("cursorsNotFound") {
+                    return Err(ClientError::Shape(format!(
+                        "the cursor the query opened was not closed: {reply}"
+                    )));
+                }
+            }
+            (Some(_), _) => {}
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    docs.truncate(limit);
+    Ok(docs)
+}
+
+/// A command typed into the query page's runCommand box: the server's
+/// reply whatever it says, and whether it says `ok`. A refusal is a reply
+/// the operator wants to read, not a failure of the page.
+pub fn run_shell(
+    backend: &dyn Connection,
+    db: &str,
+    command: &Document,
+) -> Result<(Document, bool), ClientError> {
+    let reply = backend
+        .run_command(db, command)
+        .map_err(ClientError::Backend)?;
+    let ok = is_ok(&reply);
+    Ok((reply, ok))
+}

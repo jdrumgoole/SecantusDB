@@ -31,6 +31,7 @@ static ASSETS: &[(&str, Asset)] = &[
     asset!("js/chart.umd.min.js", JS),
     asset!("js/json-pretty.js", JS),
     asset!("js/modal-shell.js", JS),
+    asset!("js/query-page.js", JS),
     asset!("js/alpine.min.js", JS),
 ];
 
@@ -68,7 +69,7 @@ mod tests {
             assert!(find(name).is_some(), "base.html names /static/{name}");
             named += 1;
         }
-        assert_eq!(named, 6, "the stylesheet and five scripts");
+        assert_eq!(named, 7, "the stylesheet and six scripts");
     }
 
     #[test]

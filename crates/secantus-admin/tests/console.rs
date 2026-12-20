@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use bson::{doc, Bson, Document};
 use secantus_admin::{
-    AdminOptions, AdminServer, App, Backend, BackendError, Connection, Request, Response,
-    ServerInfo,
+    AdminOptions, AdminServer, App, Backend, BackendError, Connection, HistoryEntry, Request,
+    Response, ServerInfo,
 };
 use secantus_auth::{ScramState, StoredCredentials};
 
@@ -53,6 +53,15 @@ struct Fake {
     /// applied, in place of the one with its `_id`: a change that lands
     /// between the console's read and its write.
     meanwhile: Mutex<Option<Document>>,
+    /// `(db, collection)` to its indexes beyond `_id_`.
+    indexes: Mutex<BTreeMap<(String, String), Vec<Document>>>,
+    /// The query history, oldest first: whose, and the entry.
+    history: Mutex<Vec<(String, HistoryEntry)>>,
+    /// Whether the history's store fails.
+    history_down: Mutex<bool>,
+    /// A `hold` command waits here until it is let go, and says when it
+    /// has started waiting.
+    hold: (Mutex<(bool, bool)>, Condvar),
     /// This fake, for the connections it opens.
     me: Weak<Fake>,
 }
@@ -165,7 +174,8 @@ impl Connection for FakeConnection {
             // `reader` reads.
             (
                 Some(_),
-                "insert" | "update" | "delete" | "create" | "collMod" | "renameCollection",
+                "insert" | "update" | "delete" | "create" | "collMod" | "renameCollection"
+                | "createIndexes" | "dropIndexes" | "createUser",
             ) => false,
             (Some(dbs), _) => dbs.iter().any(|d| d == db),
         };
@@ -316,7 +326,8 @@ impl Fake {
             0
         } else {
             let mut cursors = self.cursors.lock().unwrap();
-            let id = 1000 + cursors.len() as i64;
+            // Never an id that was used before: a killed cursor's is gone.
+            let id = 1000 + self.seen.lock().unwrap().len() as i64;
             cursors.insert(id, tail);
             id
         };
@@ -347,8 +358,198 @@ impl Fake {
             Some(Fault::Panic) => panic!("the fake backend was told to panic"),
             None => {}
         }
+        if name == "hold" {
+            // A command that takes as long as the test says.
+            let (state, changed) = &self.hold;
+            let mut state = state.lock().unwrap();
+            state.0 = true;
+            changed.notify_all();
+            while !state.1 {
+                state = changed.wait(state).unwrap();
+            }
+            return Ok(doc! {"held": true, "ok": 1.0});
+        }
         let mut data = self.data.lock().unwrap();
         Ok(match name.as_str() {
+            "shutdown" | "createUser" | "updateUser" => doc! {"ok": 1.0},
+            "listIndexes" => {
+                let coll = target.as_str().unwrap();
+                let key = (db.to_string(), coll.to_string());
+                if !data.contains_key(&key) {
+                    return Ok(refused(
+                        26,
+                        "NamespaceNotFound",
+                        format!("ns does not exist: {db}.{coll}"),
+                    ));
+                }
+                let mut all = vec![doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"}];
+                all.extend(
+                    self.indexes
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                drop(data);
+                self.batch(all, "firstBatch", &format!("{db}.{coll}"))
+            }
+            "createIndexes" => {
+                let coll = target.as_str().unwrap();
+                let key = (db.to_string(), coll.to_string());
+                let mut indexes = self.indexes.lock().unwrap();
+                let have = indexes.entry(key.clone()).or_default();
+                for spec in command.get_array("indexes").unwrap() {
+                    let spec = spec.as_document().unwrap();
+                    let Ok(name) = spec.get_str("name") else {
+                        return Ok(refused(
+                            9,
+                            "FailedToParse",
+                            "The 'name' field is a required property of an index specification"
+                                .to_string(),
+                        ));
+                    };
+                    let kinds = spec.get_document("key").unwrap();
+                    if kinds.values().any(|kind| kind.as_str() == Some("text")) {
+                        return Ok(refused(
+                            67,
+                            "CannotCreateIndex",
+                            "text indexes are <not> supported by this server".to_string(),
+                        ));
+                    }
+                    if have.iter().any(|index| index.get_str("name") == Ok(name)) {
+                        return Ok(refused(
+                            86,
+                            "IndexKeySpecsConflict",
+                            format!("An index named {name} already exists"),
+                        ));
+                    }
+                    let mut index = doc! {"v": 2};
+                    index.extend(spec.clone());
+                    have.push(index);
+                }
+                // As mongod: the collection is created if it was not there.
+                data.entry(key).or_default();
+                doc! {"ok": 1.0}
+            }
+            "dropIndexes" => {
+                let coll = target.as_str().unwrap();
+                let name = command.get_str("index").unwrap();
+                assert_ne!(name, "*", "the console never drops every index");
+                if name == "_id_" {
+                    return Ok(refused(
+                        72,
+                        "InvalidOptions",
+                        "cannot drop _id index".to_string(),
+                    ));
+                }
+                let mut indexes = self.indexes.lock().unwrap();
+                let have = indexes
+                    .entry((db.to_string(), coll.to_string()))
+                    .or_default();
+                let Some(at) = have
+                    .iter()
+                    .position(|index| index.get_str("name") == Ok(name))
+                else {
+                    return Ok(refused(
+                        27,
+                        "IndexNotFound",
+                        format!("index not found with name [{name}]"),
+                    ));
+                };
+                have.remove(at);
+                doc! {"ok": 1.0}
+            }
+            "explain" => {
+                let find = target.as_document().unwrap();
+                assert_eq!(command.get_str("verbosity"), Ok("executionStats"));
+                let coll = find.get_str("find").unwrap();
+                let filter = find.get_document("filter").cloned().unwrap_or_default();
+                let all = data
+                    .get(&(db.to_string(), coll.to_string()))
+                    .cloned()
+                    .unwrap_or_default();
+                let returned = all.iter().filter(|d| matches(d, &filter)).count() as i32;
+                let (plan, keys) = match find.get("hint") {
+                    Some(Bson::String(index)) => (
+                        doc! {"isCached": false, "stage": "FETCH", "inputStage": {
+                        "stage": "IXSCAN", "keyPattern": {"qty": 1}, "indexName": index,
+                        "direction": "forward", "indexBounds": {"qty": ["[MinKey, MaxKey]"]}}},
+                        all.len() as i32,
+                    ),
+                    _ => (
+                        doc! {"isCached": false, "stage": "COLLSCAN", "filter": filter.clone(),
+                        "direction": "forward"},
+                        0,
+                    ),
+                };
+                doc! {
+                    "explainVersion": "1",
+                    "queryPlanner": {
+                        "namespace": format!("{db}.{coll}"),
+                        "parsedQuery": filter,
+                        "winningPlan": plan,
+                        "rejectedPlans": [],
+                    },
+                    "executionStats": {
+                        "executionSuccess": true,
+                        "nReturned": returned,
+                        "executionTimeMillis": 0,
+                        "totalKeysExamined": keys,
+                        "totalDocsExamined": all.len() as i64,
+                    },
+                    "command": find.clone(),
+                    "ok": 1.0,
+                }
+            }
+            "aggregate" => {
+                let coll = target.as_str().unwrap();
+                assert_eq!(command.get_document("cursor"), Ok(&doc! {}));
+                let mut found = data
+                    .get(&(db.to_string(), coll.to_string()))
+                    .cloned()
+                    .unwrap_or_default();
+                for stage in command.get_array("pipeline").unwrap() {
+                    let stage = stage.as_document().unwrap();
+                    match stage.iter().next() {
+                        Some((name, Bson::Document(filter))) if name == "$match" => {
+                            found.retain(|d| matches(d, filter));
+                        }
+                        Some((name, _)) => {
+                            return Ok(refused(
+                                40324,
+                                "Location40324",
+                                format!("Unrecognized pipeline stage name: '{name}'"),
+                            ))
+                        }
+                        None => {
+                            return Ok(refused(
+                                40323,
+                                "Location40323",
+                                "A pipeline stage specification object must contain exactly one \
+                                 field."
+                                    .to_string(),
+                            ))
+                        }
+                    }
+                }
+                drop(data);
+                self.batch(found, "firstBatch", &format!("{db}.{coll}"))
+            }
+            "killCursors" => {
+                let mut cursors = self.cursors.lock().unwrap();
+                let (mut killed, mut missing) = (Vec::new(), Vec::new());
+                for id in command.get_array("cursors").unwrap() {
+                    let id = id.as_i64().expect("killCursors takes 64-bit cursor ids");
+                    if cursors.remove(&id).is_some() {
+                        killed.push(id);
+                    } else {
+                        missing.push(id);
+                    }
+                }
+                doc! {"cursorsKilled": killed, "cursorsNotFound": missing,
+                "cursorsAlive": [], "cursorsUnknown": [], "ok": 1.0}
+            }
             "create" => {
                 let coll = target.as_str().unwrap();
                 if coll.is_empty() {
@@ -608,6 +809,38 @@ impl Backend for Fake {
             tls_enabled: false,
         }
     }
+
+    fn history_record(&self, owner: &str, kind: &str, payload: &str) -> Result<(), BackendError> {
+        if *self.history_down.lock().unwrap() {
+            return Err(BackendError("the history's store is <down>".to_string()));
+        }
+        let mut history = self.history.lock().unwrap();
+        let number = history.len() as i64 + 1;
+        history.push((
+            owner.to_string(),
+            HistoryEntry {
+                id: format!("h{number}"),
+                kind: kind.to_string(),
+                payload: payload.to_string(),
+                at_millis: 1_797_784_595_000 + number * 1000,
+            },
+        ));
+        Ok(())
+    }
+
+    fn history_recent(&self, owner: &str, limit: usize) -> Result<Vec<HistoryEntry>, BackendError> {
+        if *self.history_down.lock().unwrap() {
+            return Err(BackendError("the history's store is <down>".to_string()));
+        }
+        let history = self.history.lock().unwrap();
+        Ok(history
+            .iter()
+            .rev()
+            .filter(|(whose, _)| whose == owner)
+            .map(|(_, entry)| entry.clone())
+            .take(limit)
+            .collect())
+    }
 }
 
 fn numbered(n: i32) -> Vec<Document> {
@@ -839,6 +1072,7 @@ fn the_chrome_loads_alpine_last() {
             "/static/js/chart.umd.min.js",
             "/static/js/json-pretty.js",
             "/static/js/modal-shell.js",
+            "/static/js/query-page.js",
             "/static/js/alpine.min.js",
         ]
     );
@@ -852,7 +1086,6 @@ fn pages_of_later_slices_are_listed_but_not_linked() {
         let html = app.handle(&authed(url)).body_text();
         // The only links in the sidebar are the pages that exist.
         for later in [
-            "/query",
             "/users",
             "/roles",
             "/changestream",
@@ -869,18 +1102,27 @@ fn pages_of_later_slices_are_listed_but_not_linked() {
                 "{url} links {later}"
             );
         }
-        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 11, "{url}");
+        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 10, "{url}");
         for link in [
             "href=\"/server\"",
             "href=\"/\"",
             "href=\"/db\"",
             "href=\"/insert\"",
+            "href=\"/query\"",
         ] {
             assert!(html.contains(link), "{url} lacks {link}");
         }
-        for later in ["/indexes", "/explain", "/schema", "/geo"] {
+        for later in ["/schema", "/geo"] {
             assert!(!html.contains(&format!("{later}\"")), "{url} links {later}");
         }
+    }
+    // A collection's page links its indexes and its explain page.
+    let html = app.handle(&authed("/db/shop/orders")).body_text();
+    for link in [
+        "href=\"/db/shop/orders/indexes\"",
+        "href=\"/db/shop/orders/explain\"",
+    ] {
+        assert!(html.contains(link), "the collection page lacks {link}");
     }
 }
 
@@ -1109,6 +1351,13 @@ fn a_page_whose_next_id_no_token_can_carry_says_so_and_still_shows_its_rows() {
         }
         fn server_info(&self) -> ServerInfo {
             self.0.server_info()
+        }
+
+        fn history_record(&self, _: &str, _: &str, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn history_recent(&self, _: &str, _: usize) -> Result<Vec<HistoryEntry>, BackendError> {
+            Ok(Vec::new())
         }
     }
     let app = App::new(TOKEN.to_string(), Arc::new(Doubles(fake))).unwrap();
@@ -1349,7 +1598,8 @@ fn an_unknown_address_is_a_404_with_the_chrome() {
         "/db/a/b/docs",
         "/db/a/b/docs/t/more",
         "/server/switch",
-        "/query",
+        "/query/nothing",
+        "/db/a/b/indexes/x/y/z",
         "/db//x",
         "/db/%ff",
         "/ws/metrics",
@@ -1483,6 +1733,13 @@ fn a_reply_of_the_wrong_shape_is_an_error_not_an_empty_page() {
         }
         fn server_info(&self) -> ServerInfo {
             Fake::default().server_info()
+        }
+
+        fn history_record(&self, _: &str, _: &str, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn history_recent(&self, _: &str, _: usize) -> Result<Vec<HistoryEntry>, BackendError> {
+            Ok(Vec::new())
         }
     }
     let app = App::new(TOKEN.to_string(), Arc::new(Shapeless)).unwrap();
@@ -2152,6 +2409,8 @@ fn writes_run(fake: &Fake) -> Vec<String> {
                 "create",
                 "collMod",
                 "renameCollection",
+                "createIndexes",
+                "dropIndexes",
             ]
             .contains(&name.as_str())
         })
@@ -2408,7 +2667,7 @@ fn a_collection_is_modified_with_the_changes_as_typed() {
         "/db/shop/orders/collmod",
         &[(
             "changes",
-            r#"{"validator": {"qty": {"$gte": 0}}, "validationAction": "warn"}"#,
+            r#"{"validator": {"qty": {"$gt": -1}}, "validationAction": "warn"}"#,
         )],
     ));
     assert_eq!(modified.status, 303, "{}", modified.body_text());
@@ -2420,7 +2679,7 @@ fn a_collection_is_modified_with_the_changes_as_typed() {
         fake.ran("collMod"),
         [doc! {
             "collMod": "orders",
-            "validator": {"qty": {"$gte": 0}},
+            "validator": {"qty": {"$gt": -1}},
             "validationAction": "warn",
         }]
     );
@@ -3279,6 +3538,31 @@ fn write_routes() -> Vec<WriteRoute> {
             vec![("body", "{\"label\": \"forged\"}")],
         ),
         ("DELETE", doc, vec![]),
+        (
+            "POST",
+            "/db/shop/orders/indexes".to_string(),
+            vec![("key", "{\"forged\": 1}")],
+        ),
+        (
+            "DELETE",
+            "/db/shop/orders/indexes/qty_1".to_string(),
+            vec![],
+        ),
+        (
+            "POST",
+            "/query/find".to_string(),
+            vec![("db", "shop"), ("coll", "orders")],
+        ),
+        (
+            "POST",
+            "/query/aggregate".to_string(),
+            vec![("db", "shop"), ("coll", "orders"), ("pipeline", "[]")],
+        ),
+        (
+            "POST",
+            "/query/runCommand".to_string(),
+            vec![("db", "shop"), ("command", "{\"ping\": 1}")],
+        ),
     ]
 }
 
@@ -3344,7 +3628,7 @@ fn a_write_that_carries_only_cookies_is_refused_on_every_write_route() {
     // The same requests from the console's own page go through: the hidden
     // field of a plain form, or the header htmx sends.
     for (method, url, fields) in write_routes() {
-        let own = if method == "POST" && !url.contains("/docs/") {
+        let own = if method == "POST" && !url.contains("/docs/") && !url.ends_with("/indexes") {
             form(&url, &fields)
         } else {
             htmx(method, &url, &fields)
@@ -3385,6 +3669,23 @@ fn an_address_asked_with_a_method_it_does_not_take_is_405_and_names_the_ones_it_
         ("DELETE", &format!("{doc}/delete-confirm"), "GET, HEAD"),
         ("POST", "/db/shop/orders/docs", "GET, HEAD"),
         ("POST", "/nowhere", "GET, HEAD"),
+        ("PUT", "/db/shop/orders/indexes", "GET, HEAD, POST"),
+        ("DELETE", "/db/shop/orders/indexes", "GET, HEAD, POST"),
+        ("POST", "/db/shop/orders/indexes/_rows", "GET, HEAD, DELETE"),
+        ("GET", "/db/shop/orders/indexes/qty_1", "DELETE"),
+        ("POST", "/db/shop/orders/indexes/qty_1", "DELETE"),
+        (
+            "POST",
+            "/db/shop/orders/indexes/qty_1/drop-confirm",
+            "GET, HEAD",
+        ),
+        ("POST", "/db/shop/orders/explain", "GET, HEAD"),
+        ("POST", "/query", "GET, HEAD"),
+        ("GET", "/query/find", "POST"),
+        ("HEAD", "/query/aggregate", "POST"),
+        ("DELETE", "/query/runCommand", "POST"),
+        ("POST", "/query/_collections", "GET, HEAD"),
+        ("DELETE", "/query/history/h1", "GET, HEAD"),
     ] {
         let request = Request::new(method, url)
             .with_header("X-Admin-Token", TOKEN)
@@ -3442,7 +3743,11 @@ fn with_access_control_a_write_needs_a_session_and_is_the_users_own() {
 
     // `reader` may read `shop`: each write is the server's refusal, shown
     // with a 403, on the page or in the modal the request came from.
-    for (method, url, fields) in write_routes() {
+    // (A query is a read, which `reader` may run: see the query tests.)
+    let changes = write_routes()
+        .into_iter()
+        .filter(|(_, url, _)| !url.starts_with("/query/"));
+    for (method, url, fields) in changes {
         let on_a_page = method == "POST" && !url.contains("/docs/");
         let request = if on_a_page {
             form(&url, &fields)
@@ -3659,4 +3964,1195 @@ fn a_large_document_goes_through_the_listener_with_the_token_and_not_without() {
         Ok(200 * 1024)
     );
     server.stop();
+}
+
+// ---- slice 3: indexes and explain ------------------------------------
+
+/// `shop.orders` with `n` documents, each with a `qty`, and two indexes.
+fn indexed(n: i32) -> Arc<Fake> {
+    let docs = (1..=n).map(|i| doc! {"_id": i, "qty": i % 7}).collect();
+    let fake = Fake::with(&[("shop", "orders", docs)]);
+    fake.indexes.lock().unwrap().insert(
+        ("shop".to_string(), "orders".to_string()),
+        vec![
+            doc! {"v": 2, "key": {"qty": 1}, "name": "qty_1"},
+            doc! {"v": 2, "key": {"name": 1, "loc": "2dsphere"}, "name": "by name", "unique": true,
+            "sparse": true, "partialFilterExpression": {"qty": {"$gt": 1}},
+            "expireAfterSeconds": 3600, "collation": {"locale": "en", "strength": 2}},
+        ],
+    );
+    fake
+}
+
+fn index_names(fake: &Fake) -> Vec<String> {
+    fake.indexes
+        .lock()
+        .unwrap()
+        .get(&("shop".to_string(), "orders".to_string()))
+        .map(|all| {
+            all.iter()
+                .map(|index| index.get_str("name").unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The text between `open` and `close`, first occurrence.
+fn between<'a>(html: &'a str, open: &str, close: &str) -> &'a str {
+    html.split(open)
+        .nth(1)
+        .unwrap_or_else(|| panic!("no {open} in {html}"))
+        .split(close)
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn the_indexes_page_lists_each_index_with_its_key_and_flags() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/orders/indexes"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("Indexes on shop.orders"), "{html}");
+    for cell in [
+        "<code>_id_</code>",
+        "<code>{ _id: 1 }</code>",
+        "<code>qty_1</code>",
+        "<code>{ qty: 1 }</code>",
+        "<code>by name</code>",
+        "<code>{ name: 1, loc: &quot;2dsphere&quot; }</code>",
+    ] {
+        assert!(html.contains(cell), "no {cell} in {html}");
+    }
+    let badges: Vec<&str> = html
+        .split("<span class=\"badge\">")
+        .skip(1)
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        badges,
+        [
+            "unique",
+            "sparse",
+            "partial",
+            "TTL 3600s",
+            "collation en&#x2f;2",
+            "2dsphere"
+        ]
+    );
+    // `_id_` cannot be dropped, and is not offered; the others are, and a
+    // name goes into the address encoded.
+    assert_eq!(
+        hx_gets(&html),
+        [
+            "/db/shop/orders/indexes/_rows",
+            "/db/shop/orders/indexes/qty_1/drop-confirm",
+            "/db/shop/orders/indexes/by%20name/drop-confirm",
+        ]
+    );
+    // The create form posts with the token, by htmx or without it.
+    assert!(html.contains("hx-post=\"/db/shop/orders/indexes\""));
+    assert!(html.contains("action=\"/db/shop/orders/indexes\""));
+    assert!(html.contains("name=\"admin_token\" value=\"test-token\""));
+    assert!(html.contains("<div id=\"modal\"></div>"));
+
+    // The table's body alone, for the refresh after a change.
+    let rows = app.handle(&authed("/db/shop/orders/indexes/_rows"));
+    assert_eq!(rows.status, 200);
+    let body = rows.body_text();
+    assert!(body.trim_start().starts_with("<tbody"), "{body}");
+    assert!(body.contains("hx-trigger=\"indexes-changed from:body\""));
+    assert!(!body.contains("<html"));
+    assert_eq!(body.matches("<tr>").count(), 3);
+
+    // A collection that is not there has none, and that is not an error.
+    let none = app.handle(&authed("/db/shop/nothing/indexes"));
+    assert_eq!(none.status, 200);
+    assert!(none
+        .body_text()
+        .contains("No indexes (collection may not exist)."));
+    assert!(writes_run(&fake).is_empty());
+
+    // A refusal to list them is said on the page.
+    fake.fault("listIndexes", Fault::Refuse("listing is <off>"));
+    let refused = app.handle(&authed("/db/shop/orders/indexes"));
+    assert_eq!(refused.status, 502);
+    assert!(refused
+        .body_text()
+        .contains("<div class=\"error\">listing is &lt;off&gt;</div>"));
+}
+
+#[test]
+fn an_index_is_created_with_the_options_as_given() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let url = "/db/shop/orders/indexes";
+    let response = app.handle(&htmx(
+        "POST",
+        url,
+        &[
+            ("key", "{\"b\": 1, \"a\": -1}"),
+            ("name", ""),
+            ("unique", "true"),
+            ("partial", "{\"qty\": {\"$gt\": {\"$numberLong\": \"5\"}}}"),
+            ("ttl_seconds", "60"),
+            ("collation", "{\"locale\": \"fr\"}"),
+            ("options", "{\"hidden\": true}"),
+        ],
+    ));
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(response.body_text(), "");
+    assert_eq!(response.header("HX-Trigger"), Some("indexes-changed"));
+    // What the server was asked: the key in its order, the options that
+    // were filled in and no others, and the name a driver would give.
+    assert_eq!(
+        fake.ran("createIndexes"),
+        [doc! {"createIndexes": "orders", "indexes": [{
+            "key": {"b": 1, "a": -1}, "name": "b_1_a_-1", "unique": true,
+            "partialFilterExpression": {"qty": {"$gt": 5_i64}}, "collation": {"locale": "fr"},
+            "expireAfterSeconds": 60, "hidden": true,
+        }]}]
+    );
+    // (Field order is compared too: the server quotes a spec as sent.)
+    let sent = fake.ran("createIndexes")[0].get_array("indexes").unwrap()[0].clone();
+    let fields: Vec<&str> = sent
+        .as_document()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "key",
+            "name",
+            "unique",
+            "partialFilterExpression",
+            "collation",
+            "expireAfterSeconds",
+            "hidden"
+        ]
+    );
+    assert_eq!(index_names(&fake), ["qty_1", "by name", "b_1_a_-1"]);
+
+    // A name is the operator's, untrimmed; a kind of index is the key's.
+    let named = app.handle(&htmx(
+        "POST",
+        url,
+        &[("key", "{\"loc\": \"2dsphere\"}"), ("name", " where ")],
+    ));
+    assert_eq!(named.status, 200);
+    assert_eq!(
+        fake.ran("createIndexes")[1],
+        doc! {"createIndexes": "orders",
+        "indexes": [{"key": {"loc": "2dsphere"}, "name": " where "}]}
+    );
+
+    // Without script the form posts itself, and the reply is the page.
+    let plain = app.handle(&form(url, &[("key", "{\"c\": 1}")]));
+    assert_eq!(plain.status, 303);
+    assert_eq!(plain.header("Location"), Some("/db/shop/orders/indexes"));
+    assert_eq!(index_names(&fake).last().unwrap(), "c_1");
+}
+
+#[test]
+fn an_index_the_server_refuses_or_the_form_mistypes_is_said_and_nothing_is_reported_done() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let url = "/db/shop/orders/indexes";
+    // This server has no text indexes: it says so, and its words are shown.
+    let refused = app.handle(&htmx("POST", url, &[("key", "{\"body\": \"text\"}")]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(
+        refused.body_text(),
+        "text indexes are <not> supported by this server"
+    );
+    assert!(refused.content_type.starts_with("text/plain"));
+    assert_eq!(refused.header("HX-Trigger"), None);
+    // The same without script: the page, the message escaped, the form
+    // as it was typed.
+    let page = app.handle(&form(
+        url,
+        &[
+            ("key", "{\"body\": \"text\"}"),
+            ("name", "<b>n</b>"),
+            ("sparse", "true"),
+        ],
+    ));
+    assert_eq!(page.status, 400);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert!(html.contains(
+        "<div class=\"error\">text indexes are &lt;not&gt; supported by this server</div>"
+    ));
+    assert!(html.contains("{&quot;body&quot;: &quot;text&quot;}</textarea>"));
+    assert!(html.contains("value=\"&lt;b&gt;n&lt;&#x2f;b&gt;\""));
+    assert!(html.contains("name=\"sparse\" value=\"true\" checked"));
+    assert!(!html.contains("name=\"unique\" value=\"true\" checked"));
+    assert_eq!(index_names(&fake), ["qty_1", "by name"]);
+    assert_eq!(fake.ran("createIndexes").len(), 2);
+
+    // What is wrong with the form is said without asking the server.
+    for (fields, said) in [
+        (vec![], "Key spec is required."),
+        (
+            vec![("key", "{}")],
+            "Key spec must be a non-empty JSON object.",
+        ),
+        (vec![("key", "[1]")], "Key spec must be a JSON object."),
+        (
+            vec![("key", "{\"a\": 1}"), ("ttl_seconds", "x")],
+            "TTL must be a whole number of seconds.",
+        ),
+        (
+            vec![("key", "{\"a\": 1}"), ("partial", "7")],
+            "Partial filter must be a JSON object.",
+        ),
+        (
+            vec![("key", "{\"a\": 1}"), ("collation", "[]")],
+            "Collation must be a JSON object.",
+        ),
+    ] {
+        let response = app.handle(&htmx("POST", url, &fields));
+        assert_eq!(response.status, 400, "{fields:?}");
+        assert_eq!(response.body_text(), said, "{fields:?}");
+    }
+    assert_eq!(fake.ran("createIndexes").len(), 2);
+}
+
+#[test]
+fn an_index_is_dropped_after_its_name_is_typed() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let modal = app.handle(
+        &authed("/db/shop/orders/indexes/by%20name/drop-confirm").with_header("HX-Request", "true"),
+    );
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert!(!html.contains("<html"));
+    assert!(html.contains("data-confirm=\"by name\""));
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    assert!(html.contains("hx-delete=\"/db/shop/orders/indexes/by%20name\""));
+    assert!(html.contains("<code>shop.orders</code>"));
+    assert!(fake.ran("dropIndexes").is_empty());
+
+    let dropped = app.handle(&htmx("DELETE", "/db/shop/orders/indexes/by%20name", &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(dropped.body_text(), "");
+    assert_eq!(dropped.header("HX-Trigger"), Some("indexes-changed"));
+    assert_eq!(
+        fake.ran("dropIndexes"),
+        [doc! {"dropIndexes": "orders", "index": "by name"}]
+    );
+    assert_eq!(index_names(&fake), ["qty_1"]);
+
+    // One that is not there: the server's words, in the error modal.
+    let missing = app.handle(&htmx("DELETE", "/db/shop/orders/indexes/nope", &[]));
+    assert_eq!(missing.status, 400);
+    assert_eq!(missing.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(missing.header("HX-Trigger"), None);
+    assert!(missing
+        .body_text()
+        .contains("<div class=\"error\">index not found with name [nope]</div>"));
+
+    // `_id_` is not offered, and the server refuses it if asked anyway.
+    let confirm = app.handle(&authed("/db/shop/orders/indexes/_id_/drop-confirm"));
+    assert_eq!(confirm.status, 400);
+    assert!(confirm
+        .body_text()
+        .contains("The _id_ index cannot be dropped."));
+    let id = app.handle(&htmx("DELETE", "/db/shop/orders/indexes/_id_", &[]));
+    assert_eq!(id.status, 400);
+    assert!(id.body_text().contains("cannot drop _id index"));
+
+    // `*` is not a name: to dropIndexes it is every index. Never sent.
+    let every = app.handle(&htmx("DELETE", "/db/shop/orders/indexes/*", &[]));
+    assert_eq!(every.status, 400);
+    assert!(every.body_text().contains("is not an index&#x27;s name"));
+    assert_eq!(fake.ran("dropIndexes").len(), 3);
+    assert_eq!(index_names(&fake), ["qty_1"]);
+}
+
+#[test]
+fn an_index_name_with_a_quote_in_it_is_data_in_the_drop_modal_never_script() {
+    let name = "x' || alert(1) || '<img src=x onerror=alert(2)>\"";
+    let fake = indexed(1);
+    fake.indexes
+        .lock()
+        .unwrap()
+        .get_mut(&("shop".to_string(), "orders".to_string()))
+        .unwrap()
+        .push(doc! {"v": 2, "key": {"<b>k</b>": 1}, "name": name});
+    let app = app(&fake);
+    let page = app.handle(&authed("/db/shop/orders/indexes")).body_text();
+    assert!(!page.contains("<img src=x"), "{page}");
+    assert!(!page.contains("<b>k</b>"), "{page}");
+    assert!(page.contains("&lt;b&gt;k&lt;&#x2f;b&gt;: 1"));
+    let confirm = hx_gets(&page)
+        .into_iter()
+        .rfind(|url| url.ends_with("/drop-confirm"))
+        .expect("the hostile index is offered for dropping");
+    // The address holds the name encoded: no quote, no angle bracket.
+    assert!(!confirm.contains(['\'', '"', '<', '>', ' ']), "{confirm}");
+    let html = app
+        .handle(&authed(&confirm).with_header("HX-Request", "true"))
+        .body_text();
+    assert!(!html.contains("<img src=x"), "{html}");
+    assert!(!html.contains("alert(1) || '"), "{html}");
+    // The name is in an attribute and in text, escaped; the expression
+    // that compares it holds no part of it.
+    assert_eq!(unescape(between(&html, "data-confirm=\"", "\"")), name);
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    for attribute in ["x-data=\"", "@click=\"", "x-init=\"", "x-bind:disabled=\""] {
+        for expression in html.split(attribute).skip(1) {
+            let expression = expression.split('"').next().unwrap();
+            assert!(!expression.contains("alert"), "{expression}");
+        }
+    }
+    // And it drops the index of that name.
+    let delete = between(&html, "hx-delete=\"", "\"");
+    let dropped = app.handle(&htmx("DELETE", delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(fake.ran("dropIndexes")[0].get_str("index"), Ok(name));
+}
+
+#[test]
+fn the_explain_page_shows_the_plan_its_summary_and_the_whole_reply() {
+    let fake = indexed(20);
+    let app = app(&fake);
+    let response = app.handle(&authed(
+        "/db/shop/orders/explain?filter=%7B%22qty%22%3A+3%7D&sort=%7B%22_id%22%3A+-1%7D&hint=qty_1",
+    ));
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        fake.ran("explain"),
+        [
+            doc! {"explain": {"find": "orders", "filter": {"qty": 3}, "sort": {"_id": -1},
+            "hint": "qty_1"}, "verbosity": "executionStats"}
+        ]
+    );
+    // The form keeps what was asked.
+    assert!(html.contains("{&quot;qty&quot;: 3}</textarea>"));
+    assert!(html.contains(">qty_1</textarea>"));
+    // The summary, each line read from the reply.
+    let summary: Vec<(String, String)> = html
+        .split("<th scope=\"row\">")
+        .skip(1)
+        .map(|row| {
+            let label = row.split('<').next().unwrap().to_string();
+            (label, unescape(between(row, "<code>", "</code>")))
+        })
+        .collect();
+    let summary: Vec<(&str, &str)> = summary
+        .iter()
+        .map(|(l, v)| (l.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("Winning plan", "FETCH → IXSCAN"),
+            ("Index used", "qty_1"),
+            ("Rejected plans", "0"),
+            ("Documents returned", "3"),
+            ("Keys examined", "20"),
+            ("Documents examined", "20"),
+            ("Execution time", "0 ms"),
+            ("Explain version", "1"),
+        ]
+    );
+    assert!(html.contains("Namespace: <code>shop.orders</code>"));
+    // The plan, a line a stage, the deeper indented.
+    assert!(html.contains("style=\"--depth: 0\""));
+    assert!(html.contains("<span class=\"plan-stage plan-stage-fetch\">FETCH</span>"));
+    assert!(html.contains("style=\"--depth: 1\""));
+    assert!(html.contains("<span class=\"plan-stage plan-stage-ixscan\">IXSCAN</span>"));
+    assert!(html.contains("indexName=<code>qty_1</code>"));
+    // The reply itself, every type named.
+    let reply = unescape(between(
+        &html,
+        "<pre class=\"doc-body explain-reply\">",
+        "</pre>",
+    ));
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        reply["executionStats"]["totalDocsExamined"],
+        serde_json::json!({"$numberLong": "20"})
+    );
+    assert_eq!(
+        reply["queryPlanner"]["winningPlan"]["inputStage"]["indexName"],
+        "qty_1"
+    );
+
+    // With nothing asked it explains the whole collection: a scan.
+    let all = app.handle(&authed("/db/shop/orders/explain")).body_text();
+    assert!(all.contains("<span class=\"plan-stage plan-stage-collscan\">COLLSCAN</span>"));
+    assert!(all.contains("<code>none</code>"));
+    // A hint may be an index's key.
+    app.handle(&authed("/db/shop/orders/explain?hint=%7B%22qty%22%3A+1%7D"));
+    assert_eq!(
+        fake.ran("explain")
+            .last()
+            .unwrap()
+            .get_document("explain")
+            .unwrap()
+            .get("hint"),
+        Some(&Bson::Document(doc! {"qty": 1}))
+    );
+}
+
+#[test]
+fn an_explain_that_is_mistyped_or_refused_says_so() {
+    let fake = indexed(2);
+    let app = app(&fake);
+    let mistyped = app.handle(&authed("/db/shop/orders/explain?filter=%7Bnope&sort=5"));
+    assert_eq!(mistyped.status, 400);
+    let html = mistyped.body_text();
+    assert!(html.contains("<div class=\"error\">Filter is not valid Extended JSON: "));
+    assert!(html.contains("<div class=\"error\">Sort must be a JSON object.</div>"));
+    assert!(!html.contains("Winning plan"));
+    assert!(fake.ran("explain").is_empty());
+
+    fake.fault(
+        "explain",
+        Fault::Refuse("unknown top level operator: <$nope>"),
+    );
+    let refused = app.handle(&authed(
+        "/db/shop/orders/explain?filter=%7B%22%24nope%22%3A1%7D",
+    ));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("<div class=\"error\">unknown top level operator: &lt;$nope&gt;</div>"));
+    assert!(!html.contains("explain-reply"));
+}
+
+// ---- slice 4: the query page and its history --------------------------
+
+/// The page's starting state, as its component reads it.
+fn initial(html: &str) -> serde_json::Value {
+    serde_json::from_str(&unescape(between(html, "data-initial='", "'"))).unwrap()
+}
+
+/// The result documents on a query page.
+fn results(html: &str) -> Vec<serde_json::Value> {
+    let Some(log) = html.split("id=\"query-results\">").nth(1) else {
+        return Vec::new();
+    };
+    let log = log.split("</div>").next().unwrap();
+    log.split("<pre class=\"doc-body\">")
+        .skip(1)
+        .map(|rest| serde_json::from_str(&unescape(rest.split("</pre>").next().unwrap())).unwrap())
+        .collect()
+}
+
+/// The history list: each entry's id and kind.
+fn listed(html: &str) -> Vec<(String, String)> {
+    html.split("data-entry=\"")
+        .skip(1)
+        .map(|rest| {
+            let id = rest.split('"').next().unwrap().to_string();
+            (id, between(rest, "data-kind=\"", "\"").to_string())
+        })
+        .collect()
+}
+
+fn kept(fake: &Fake) -> Vec<(String, HistoryEntry)> {
+    fake.history.lock().unwrap().clone()
+}
+
+fn entry(id: &str, kind: &str) -> (String, String) {
+    (id.to_string(), kind.to_string())
+}
+
+#[test]
+fn the_query_page_has_a_form_for_each_kind_and_each_carries_the_token() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let response = app.handle(&authed("/query"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("href=\"/query\" class=\"nav-current\""));
+    for action in ["/query/find", "/query/aggregate", "/query/runCommand"] {
+        let form = between(
+            &html,
+            &format!("method=\"post\" action=\"{action}\""),
+            "</form>",
+        );
+        assert!(
+            form.contains("name=\"admin_token\" value=\"test-token\""),
+            "{action}"
+        );
+    }
+    assert!(html.contains("<option value=\"shop\"></option>"));
+    assert_eq!(
+        initial(&html),
+        serde_json::json!({"kind": "find", "form": {}})
+    );
+    // No results, no history yet.
+    assert!(!html.contains("id=\"query-results\""));
+    assert!(!html.contains("history-list"));
+    // The page's script is a file, loaded before Alpine.
+    let script = html
+        .find("/static/js/query-page.js")
+        .expect("the page's script");
+    assert!(script < html.find("/static/js/alpine.min.js").unwrap());
+    let asset = app.handle(&Request::get("/static/js/query-page.js"));
+    assert_eq!(asset.status, 200);
+    assert!(asset.body_text().contains("Alpine.data(\"queryPage\""));
+
+    // The tab an address names; one it does not is the first.
+    let tab = |url: &str| initial(&app.handle(&authed(url)).body_text())["kind"].clone();
+    assert_eq!(tab("/query?kind=aggregate"), "aggregate");
+    assert_eq!(tab("/query?kind=runCommand"), "runCommand");
+    assert_eq!(tab("/query?kind=%3Cscript%3E"), "find");
+
+    // Suggestions for the collection box.
+    let names = app.handle(&authed("/query/_collections?db=shop"));
+    assert_eq!(names.status, 200);
+    assert_eq!(names.body_text(), "{\"collections\":[\"orders\"]}");
+}
+
+#[test]
+fn a_find_shows_canonical_json_within_its_limit_and_is_remembered() {
+    let fake = indexed(25);
+    let app = app(&fake);
+    let response = app.handle(&form(
+        "/query/find",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            ("filter", "{\"qty\": {\"$gt\": -1}}"),
+            ("sort", "{\"_id\": -1}"),
+            ("projection", ""),
+            ("limit", "4"),
+        ],
+    ));
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let html = response.body_text();
+    assert_chrome(&html);
+    // One find, with the limit: the server closes the cursor at it.
+    assert_eq!(
+        fake.ran("find"),
+        [
+            doc! {"find": "orders", "filter": {"qty": {"$gt": -1}}, "limit": 4_i64,
+            "sort": {"_id": -1}}
+        ]
+    );
+    assert!(
+        fake.cursors.lock().unwrap().is_empty(),
+        "a cursor was left open"
+    );
+    let docs = results(&html);
+    assert_eq!(docs.len(), 4);
+    assert_eq!(
+        docs[0],
+        serde_json::json!({"_id": {"$numberInt": "25"}, "qty": {"$numberInt": "4"}})
+    );
+    assert!(html.contains("4 docs from <code>shop.orders</code> (the first 4: the limit)"));
+    // The form comes back as it was typed, on its tab, without the token.
+    assert_eq!(
+        initial(&html),
+        serde_json::json!({"kind": "find", "form": {
+            "db": "shop", "coll": "orders", "filter": "{\"qty\": {\"$gt\": -1}}",
+            "sort": "{\"_id\": -1}", "projection": "", "limit": "4"}})
+    );
+    assert!(!between(&html, "data-initial='", "'").contains("test-token"));
+
+    // It is in the history, and a click's fetch gets its form back.
+    assert_eq!(listed(&html), [entry("h1", "find")]);
+    assert!(html.contains("<span class=\"history-summary\">2026-12-20 16:36:36 UTC</span>"));
+    assert!(html.contains("shop.orders {&quot;qty&quot;: {&quot;$gt&quot;: -1}}"));
+    let fetched = app.handle(&authed("/query/history/h1"));
+    assert_eq!(fetched.status, 200);
+    let fetched: serde_json::Value = serde_json::from_str(&fetched.body_text()).unwrap();
+    assert_eq!(
+        fetched,
+        serde_json::json!({"db": "shop", "coll": "orders",
+            "filter": "{\"qty\": {\"$gt\": -1}}", "sort": "{\"_id\": -1}", "projection": "",
+            "limit": "4"})
+    );
+    let missing = app.handle(&authed("/query/history/h9"));
+    assert_eq!(missing.status, 404);
+    assert_eq!(
+        missing.body_text(),
+        "{\"detail\":\"history entry not found\"}"
+    );
+
+    // Limits: 50 when none is given, never more than 200, never fewer than 1.
+    for (typed, sent) in [("", 50_i64), ("5000", 200), ("0", 1)] {
+        app.handle(&form(
+            "/query/find",
+            &[("db", "shop"), ("coll", "orders"), ("limit", typed)],
+        ));
+        assert_eq!(
+            fake.ran("find").last().unwrap().get_i64("limit"),
+            Ok(sent),
+            "{typed:?}"
+        );
+        assert!(fake.cursors.lock().unwrap().is_empty());
+    }
+    // Nothing matched is said, not left blank.
+    let none = app.handle(&form(
+        "/query/find",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            ("filter", "{\"qty\": 99}"),
+        ],
+    ));
+    assert!(none.body_text().contains("No documents matched."));
+    assert!(none.body_text().contains("0 docs from"));
+}
+
+#[test]
+fn a_query_that_is_mistyped_or_refused_says_so_and_is_not_remembered() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let on = [("db", "shop"), ("coll", "orders")];
+    let with = |more: &[(&'static str, &'static str)]| [&on[..], more].concat();
+    for (url, fields, said) in [
+        (
+            "/query/find",
+            vec![],
+            vec!["Database is required.", "Collection is required."],
+        ),
+        (
+            "/query/find",
+            with(&[("filter", "[1]"), ("limit", "x")]),
+            vec![
+                "Filter must be a JSON object.",
+                "Limit must be a whole number.",
+            ],
+        ),
+        (
+            "/query/find",
+            with(&[("sort", "{a"), ("projection", "1")]),
+            vec![
+                "Sort is not valid Extended JSON: ",
+                "Projection must be a JSON object.",
+            ],
+        ),
+        ("/query/aggregate", with(&[]), vec!["Pipeline is required."]),
+        (
+            "/query/aggregate",
+            with(&[("pipeline", "{}")]),
+            vec!["Pipeline must be a JSON array."],
+        ),
+        (
+            "/query/aggregate",
+            with(&[("pipeline", "[{}, 3]")]),
+            vec!["Pipeline stage 1 must be a JSON object."],
+        ),
+        (
+            "/query/runCommand",
+            vec![],
+            vec!["Database is required.", "Command is required."],
+        ),
+        (
+            "/query/runCommand",
+            vec![("db", "shop"), ("command", "[]")],
+            vec!["Command must be a JSON object."],
+        ),
+        (
+            "/query/runCommand",
+            vec![("db", "shop"), ("command", "{}")],
+            vec!["Command must name a command."],
+        ),
+    ] {
+        let response = app.handle(&form(url, &fields));
+        assert_eq!(response.status, 400, "{url} {fields:?}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        for message in said {
+            assert!(
+                html.contains(&format!("<div class=\"error\">{message}")),
+                "{url} {fields:?}: no {message}"
+            );
+        }
+        assert!(!html.contains("id=\"query-results\""));
+        // On the tab it was sent from.
+        assert_eq!(initial(&html)["kind"], url.rsplit('/').next().unwrap());
+    }
+    assert!(fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(name, _)| name == "listDatabases"));
+
+    // The server's refusal, in its words, with a 400.
+    let refused = app.handle(&form(
+        "/query/aggregate",
+        &with(&[("pipeline", "[{\"$<b>\": 1}]")]),
+    ));
+    assert_eq!(refused.status, 400);
+    assert!(refused.body_text().contains(
+        "<div class=\"error\">Unrecognized pipeline stage name: &#x27;$&lt;b&gt;&#x27;</div>"
+    ));
+    fake.fault("find", Fault::Refuse("the find was refused"));
+    let refused = app.handle(&form("/query/find", &on));
+    assert_eq!(refused.status, 400);
+    assert!(refused
+        .body_text()
+        .contains("<div class=\"error\">the find was refused</div>"));
+    assert!(kept(&fake).is_empty(), "a failed query was remembered");
+}
+
+#[test]
+fn an_aggregate_stops_at_its_limit_and_leaves_no_cursor_open() {
+    let fake = indexed(25);
+    let app = app(&fake);
+    let run = |pipeline: &str, limit: &str| {
+        app.handle(&form(
+            "/query/aggregate",
+            &[
+                ("db", "shop"),
+                ("coll", "orders"),
+                ("pipeline", pipeline),
+                ("limit", limit),
+            ],
+        ))
+    };
+    // More to give than the page shows: read to the limit, then killed.
+    let response = run("[{\"$match\": {\"qty\": {\"$gt\": -1}}}]", "4");
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let html = response.body_text();
+    assert_eq!(results(&html).len(), 4);
+    assert!(html.contains("(the first 4: the limit)"));
+    // The pipeline as typed: nothing added to it.
+    assert_eq!(
+        fake.ran("aggregate"),
+        [
+            doc! {"aggregate": "orders", "pipeline": [{"$match": {"qty": {"$gt": -1}}}],
+            "cursor": {}}
+        ]
+    );
+    assert_eq!(fake.ran("getMore").len(), 1);
+    let kills = fake.ran("killCursors");
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0].get_str("killCursors"), Ok("orders"));
+    assert_eq!(kills[0].get_array("cursors").unwrap().len(), 1);
+    assert!(
+        fake.cursors.lock().unwrap().is_empty(),
+        "a cursor was left open"
+    );
+
+    // A result that ends within the limit is read to its end: no kill.
+    let response = run("[{\"$match\": {\"qty\": 3}}]", "");
+    let html = response.body_text();
+    assert_eq!(results(&html).len(), 4);
+    assert!(!html.contains("the limit)"));
+    assert_eq!(fake.ran("killCursors").len(), 1);
+    assert!(fake.cursors.lock().unwrap().is_empty());
+
+    // A getMore that fails: the error is said, and the cursor still goes.
+    fake.fault("getMore", Fault::Refuse("the getMore was refused"));
+    let response = run("[]", "10");
+    assert_eq!(response.status, 400);
+    assert!(response.body_text().contains("the getMore was refused"));
+    assert_eq!(fake.ran("killCursors").len(), 2);
+    assert!(fake.cursors.lock().unwrap().is_empty());
+
+    assert_eq!(
+        listed(&app.handle(&authed("/query")).body_text()),
+        [entry("h2", "aggregate"), entry("h1", "aggregate")]
+    );
+}
+
+#[test]
+fn run_command_shows_the_reply_whatever_it_says() {
+    let fake = indexed(25);
+    let app = app(&fake);
+    let run = |db: &str, command: &str| {
+        app.handle(&form(
+            "/query/runCommand",
+            &[("db", db), ("command", command)],
+        ))
+    };
+    let response = run("admin", "{\"ping\": 1}");
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let html = response.body_text();
+    assert_eq!(
+        results(&html),
+        [serde_json::json!({"ok": {"$numberDouble": "1.0"}})]
+    );
+    assert!(html.contains("1 doc from <code>admin</code>"));
+    assert_eq!(fake.ran("ping").last().unwrap(), &doc! {"ping": 1});
+    assert_eq!(initial(&html)["kind"], "runCommand");
+
+    // A refusal is a reply too: its message as the error, and all of it.
+    let unknown = run("shop", "{\"frobnicate\": \"<x>\"}");
+    assert_eq!(unknown.status, 400);
+    let html = unknown.body_text();
+    assert!(html.contains("<div class=\"error\">no such command: &#x27;frobnicate&#x27;</div>"));
+    assert_eq!(results(&html)[0]["codeName"], "CommandNotFound");
+    assert_eq!(
+        results(&html)[0]["code"],
+        serde_json::json!({"$numberInt": "59"})
+    );
+
+    // A cursor the operator opened is theirs: said, not killed.
+    let opened = run("shop", "{\"find\": \"orders\"}");
+    let html = opened.body_text();
+    let id = results(&html)[0]["cursor"]["id"]["$numberLong"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id, "0");
+    assert!(html.contains(&format!(
+        "<div class=\"notice\">This reply left cursor {id} open on the server."
+    )));
+    assert!(fake.ran("killCursors").is_empty());
+    // ... and they can read on, or kill it, from the same box.
+    let killed = run(
+        "shop",
+        &format!("{{\"killCursors\": \"orders\", \"cursors\": [{{\"$numberLong\": \"{id}\"}}]}}"),
+    );
+    assert_eq!(killed.status, 200);
+    assert!(fake.cursors.lock().unwrap().is_empty());
+
+    // A shutdown is answered, and the page says what it means.
+    let shutdown = run("admin", "{\"shutdown\": 1}");
+    assert_eq!(shutdown.status, 200);
+    assert!(shutdown.body_text().contains(
+        "<div class=\"notice\">The server accepted the shutdown: it is stopping, and this \
+         console with it.</div>"
+    ));
+
+    // No reply at all is the error page, not a blank result.
+    fake.fault("ping", Fault::Unreachable("the server is gone"));
+    let gone = run("admin", "{\"ping\": 1}");
+    assert_eq!(gone.status, 500);
+    assert!(gone.body_text().contains("the server is gone"));
+    // What succeeded is remembered; what was refused is not.
+    let payloads: Vec<String> = kept(&fake).iter().map(|(_, e)| e.payload.clone()).collect();
+    assert_eq!(payloads.len(), 4, "{payloads:?}");
+    assert!(!payloads.iter().any(|p| p.contains("frobnicate")));
+}
+
+const SECRETS: [&str; 5] = [
+    "hunter2-secret",
+    "another-secret",
+    "third-secret",
+    "fourth-secret",
+    "test-token",
+];
+
+#[test]
+fn a_credential_or_the_token_is_never_kept_in_the_history() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    let run = |db: &str, command: &str| {
+        let response = app.handle(&form(
+            "/query/runCommand",
+            &[("db", db), ("command", command)],
+        ));
+        assert_eq!(response.status, 200, "{}", response.body_text());
+        response.body_text()
+    };
+    let created = run(
+        "admin",
+        "{\"createUser\": \"ann\", \"pwd\": \"hunter2-secret\", \
+         \"roles\": [{\"role\": \"read\", \"db\": \"shop\"}]}",
+    );
+    // The server was sent what was typed.
+    assert_eq!(
+        fake.ran("createUser")[0].get_str("pwd"),
+        Ok("hunter2-secret")
+    );
+    run(
+        "admin",
+        "{\"updateUser\": \"ann\", \"pwd\": \"another-secret\"}",
+    );
+    run(
+        "shop",
+        "{\"ping\": 1, \"comment\": {\"password\": \"third-secret\", \"t\": \"test-token\"}}",
+    );
+    app.handle(&form(
+        "/query/find",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            ("filter", "{\"apiKey\": \"fourth-secret\", \"qty\": 1}"),
+        ],
+    ));
+
+    let all = kept(&fake);
+    assert_eq!(all.len(), 4);
+    for (_, entry) in &all {
+        for secret in SECRETS {
+            assert!(
+                !entry.payload.contains(secret),
+                "{secret} kept in {}",
+                entry.payload
+            );
+        }
+        assert!(entry.payload.contains("<redacted>"), "{}", entry.payload);
+    }
+    // What it was is still there: the command, the user, the roles.
+    let form: serde_json::Value = serde_json::from_str(&all[0].1.payload).unwrap();
+    assert_eq!(form["db"], "admin");
+    let command: serde_json::Value =
+        serde_json::from_str(form["command"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        command,
+        serde_json::json!({"createUser": "ann", "pwd": "<redacted>",
+            "roles": [{"role": "read", "db": "shop"}]})
+    );
+    // Nor is it on the page's list, or in what a click fetches.
+    let list = created
+        .split("class=\"history-list\"")
+        .nth(1)
+        .expect("the history list");
+    assert!(!list.contains("hunter2-secret"), "{list}");
+    assert!(list.contains("&lt;redacted&gt;"));
+    let ids = listed(&app.handle(&authed("/query")).body_text());
+    assert_eq!(ids.len(), 4);
+    for (id, _) in ids {
+        let fetched = app
+            .handle(&authed(&format!("/query/history/{id}")))
+            .body_text();
+        for secret in SECRETS {
+            assert!(!fetched.contains(secret), "{secret} in {fetched}");
+        }
+    }
+}
+
+#[test]
+fn a_history_is_its_users_own() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    let root = log_in(&app, "root", "root-pw");
+    let reader = log_in(&app, "reader", "reader-pw");
+    let as_user = |id: &str, request: Request| {
+        app.handle(&request.with_header("Cookie", &format!("{TOKEN_COOKIE}; {SESSION}={id}")))
+    };
+    let find = |id: &str, db: &str, coll: &str| {
+        as_user(id, form("/query/find", &[("db", db), ("coll", coll)]))
+    };
+    assert_eq!(find(&root, "hr", "people").status, 200);
+    // `reader` reads `shop`, as itself: a query is the user's own command.
+    let mine = find(&reader, "shop", "orders");
+    assert_eq!(mine.status, 200, "{}", mine.body_text());
+    assert_eq!(results(&mine.body_text()).len(), 3);
+    assert!(mine.body_text().contains("as <code>reader</code>"));
+    // ... and not `hr`: the server's refusal, with a 403, and no entry.
+    let refused = find(&reader, "hr", "people");
+    assert_eq!(refused.status, 403);
+    assert!(refused
+        .body_text()
+        .contains("<div class=\"error\">not authorized on hr"));
+    assert!(results(&refused.body_text()).is_empty());
+    // A command `reader` may not run is refused the same way, reply shown.
+    let command = as_user(
+        &reader,
+        form(
+            "/query/runCommand",
+            &[
+                ("db", "shop"),
+                ("command", "{\"createUser\": \"x\", \"pwd\": \"p\"}"),
+            ],
+        ),
+    );
+    assert_eq!(command.status, 403);
+    assert_eq!(results(&command.body_text())[0]["codeName"], "Unauthorized");
+
+    let owners: Vec<String> = kept(&fake).iter().map(|(owner, _)| owner.clone()).collect();
+    assert_eq!(owners, ["root@admin", "reader@admin"]);
+    // Each sees its own, and cannot fetch the other's by its id.
+    let list = |id: &str| listed(&as_user(id, Request::get("/query")).body_text());
+    assert_eq!(list(&root), [entry("h1", "find")]);
+    assert_eq!(list(&reader), [entry("h2", "find")]);
+    let fetch = |id: &str, entry: &str| {
+        as_user(id, Request::get(&format!("/query/history/{entry}"))).status
+    };
+    assert_eq!(fetch(&reader, "h2"), 200);
+    assert_eq!(fetch(&reader, "h1"), 404);
+    assert_eq!(fetch(&root, "h2"), 404);
+    // Without a session there is no history to read at all.
+    let nobody = app.handle(&authed("/query/history/h1"));
+    assert_eq!(nobody.status, 303);
+    assert_eq!(nobody.header("Location"), Some("/login"));
+}
+
+#[test]
+fn a_history_that_cannot_be_kept_is_said_and_the_query_is_still_answered() {
+    let fake = indexed(3);
+    let app = app(&fake);
+    *fake.history_down.lock().unwrap() = true;
+    let response = app.handle(&form("/query/find", &[("db", "shop"), ("coll", "orders")]));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_eq!(results(&html).len(), 3);
+    assert!(html.contains(
+        "<div class=\"error\">This query was not added to the history: the history&#x27;s \
+         store is &lt;down&gt;</div>"
+    ));
+    assert!(html.contains(
+        "<div class=\"error\">The query history could not be read: the history&#x27;s store \
+         is &lt;down&gt;</div>"
+    ));
+    let fetched = app.handle(&authed("/query/history/h1"));
+    assert_eq!(fetched.status, 500);
+    assert!(fetched.body_text().contains("could not be read"));
+
+    // A submission too long to keep fifty of is run, and not remembered.
+    *fake.history_down.lock().unwrap() = false;
+    let long = format!(
+        "{{\"qty\": {{\"$gt\": -1}}, \"pad\": \"{}\"}}",
+        "x".repeat(300_000)
+    );
+    let response = app.handle(&form(
+        "/query/find",
+        &[("db", "shop"), ("coll", "orders"), ("filter", &long)],
+    ));
+    assert_eq!(response.status, 200);
+    assert!(response.body_text().contains(
+        "<div class=\"error\">This query was not added to the history: it is longer than 256 \
+         KiB.</div>"
+    ));
+    assert!(kept(&fake).is_empty());
+}
+
+#[test]
+fn a_command_that_takes_long_does_not_stop_the_rest_of_the_console() {
+    let fake = indexed(3);
+    let app = Arc::new(app(&fake));
+    let slow = {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            app.handle(&form(
+                "/query/runCommand",
+                &[("db", "admin"), ("command", "{\"hold\": 1}")],
+            ))
+        })
+    };
+    // The command is running, and holds its connection's turn.
+    {
+        let (state, changed) = &fake.hold;
+        let mut state = state.lock().unwrap();
+        while !state.0 {
+            state = changed.wait(state).unwrap();
+        }
+    }
+    // Meanwhile every other page answers, and so does another query.
+    for url in [
+        "/",
+        "/db",
+        "/db/shop/orders",
+        "/query",
+        "/db/shop/orders/indexes",
+    ] {
+        assert_eq!(app.handle(&authed(url)).status, 200, "{url}");
+    }
+    let other = app.handle(&form("/query/find", &[("db", "shop"), ("coll", "orders")]));
+    assert_eq!(other.status, 200);
+    assert_eq!(results(&other.body_text()).len(), 3);
+    assert!(!slow.is_finished());
+    {
+        let (state, changed) = &fake.hold;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+    let response = slow.join().unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(results(&response.body_text())[0]["held"], true);
+    // On a server without access control each write has a connection of
+    // its own, so the shared one was never the slow command's.
+    assert!(*fake.connections.lock().unwrap() >= 3);
+}
+
+#[test]
+fn hostile_text_on_the_index_explain_and_query_pages_is_escaped() {
+    let markup = "<img src=x onerror=alert(1)>";
+    let fake = Fake::with(&[(
+        HOSTILE_DB,
+        HOSTILE_COLL,
+        vec![doc! {"_id": markup, "v": "</pre><script>alert(2)</script>"}],
+    )]);
+    let app = app(&fake);
+    let enc = |text: &str| {
+        percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let base = format!("/db/{}/{}", enc(HOSTILE_DB), enc(HOSTILE_COLL));
+    let created = app.handle(&htmx(
+        "POST",
+        &format!("{base}/indexes"),
+        &[("key", "{\"<b>k</b>\": 1}"), ("name", markup)],
+    ));
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let typed = "</textarea><script>alert(3)</script>";
+    for url in [
+        format!("{base}/indexes"),
+        format!("{base}/indexes/_rows"),
+        format!("{base}/indexes/{}/drop-confirm", enc(markup)),
+        format!(
+            "{base}/explain?filter={}",
+            enc(&format!("{{\"<b>f</b>\": \"{typed}\"}}"))
+        ),
+        format!("{base}/explain?filter={}&hint={}", enc(typed), enc(typed)),
+    ] {
+        let response = app.handle(&authed(&url));
+        assert!(
+            response.status == 200 || response.status == 400,
+            "{url}: {}",
+            response.status
+        );
+        let html = response.body_text();
+        assert_no_markup_from_names(&html);
+        for raw in [
+            "<b>k</b>",
+            "<b>f</b>",
+            "<script>alert(3)",
+            "</textarea><script>",
+        ] {
+            assert!(!html.contains(raw), "{raw} reached {url} unescaped");
+        }
+    }
+    let find = [("db", HOSTILE_DB), ("coll", HOSTILE_COLL)];
+    for (url, fields) in [
+        (
+            "/query/find",
+            [&find[..], &[("filter", "{\"v\": {\"$gt\": \"\"}}")]].concat(),
+        ),
+        ("/query/find", [&find[..], &[("filter", typed)]].concat()),
+        (
+            "/query/aggregate",
+            [&find[..], &[("pipeline", "[]")]].concat(),
+        ),
+        (
+            "/query/runCommand",
+            vec![
+                ("db", HOSTILE_DB),
+                (
+                    "command",
+                    "{\"<script>alert(3)</script>\": \"\\\"><script>alert(3)</script>\"}",
+                ),
+            ],
+        ),
+    ] {
+        let html = app.handle(&form(url, &fields)).body_text();
+        assert_chrome(&html);
+        assert_no_markup_from_names(&html);
+        for raw in [
+            "<script>alert(2)",
+            "<script>alert(3)",
+            "</pre><script>",
+            "</textarea><script>",
+        ] {
+            assert!(!html.contains(raw), "{raw} reached {url} unescaped");
+        }
+    }
+    // The history list holds the same text, escaped, and an entry's id and
+    // kind are attributes the script reads, not script.
+    let page = app.handle(&authed("/query")).body_text();
+    assert_no_markup_from_names(&page);
+    assert!(!page.contains("<script>alert("));
+    assert_eq!(listed(&page).len(), 2);
+    assert!(page.contains("@click=\"loadHistory($el.dataset.entry, $el.dataset.kind)\""));
 }

@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+{% block content %}
+{# What the page starts from is in ``data-initial``, as JSON, and read by
+   the component (``static/js/query-page.js``): nothing the user typed is
+   written into a script or an Alpine expression. A history entry is named
+   by ``data-entry`` and ``data-kind`` on its button for the same reason.
+   (``tojson`` writes ``'``, ``<``, ``>`` and ``&`` as ``\u`` escapes and
+   leaves ``"`` alone, so the attribute is in single quotes.) #}
+<div class="query" x-data="queryPage" data-initial='{{ initial | tojson }}'>
+
+  <nav class="query-tabs">
+    <button type="button" :class="{ 'tab-active': kind === 'find' }" @click="kind = 'find'">find</button>
+    <button type="button" :class="{ 'tab-active': kind === 'aggregate' }" @click="kind = 'aggregate'">aggregate</button>
+    <button type="button" :class="{ 'tab-active': kind === 'runCommand' }" @click="kind = 'runCommand'">runCommand</button>
+  </nav>
+
+  <datalist id="db-suggestions">
+    {% for d in databases %}
+      <option value="{{ d }}"></option>
+    {% endfor %}
+  </datalist>
+  <datalist id="coll-suggestions">
+    <template x-for="c in collections" :key="c">
+      <option :value="c"></option>
+    </template>
+  </datalist>
+
+  {# Plain forms, each with the console's token in a hidden field: a POST
+     must carry it (Gate::allows_write), a query among them. What is typed
+     goes to the server as it is. #}
+
+  <form class="filter-form" id="query-find" method="post" action="/query/find" x-show="kind === 'find'" @submit="busy = true">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="filter-controls">
+      <label>Database
+        <input type="text" name="db" list="db-suggestions" autocomplete="off"
+               x-model="db" @change="onDbChange($event.target.value)" required />
+      </label>
+      <label>Collection
+        <input type="text" name="coll" list="coll-suggestions" autocomplete="off"
+               x-model="coll" required />
+      </label>
+      <label>Limit
+        <input type="number" name="limit" x-model="findLimit" min="1" max="200" />
+      </label>
+    </div>
+    <label class="filter-label">
+      Filter
+      <textarea name="filter" rows="3" spellcheck="false" x-model="findFilter" placeholder='{"status": "active"}'></textarea>
+    </label>
+    <label class="filter-label">
+      Sort
+      <textarea name="sort" rows="1" spellcheck="false" x-model="findSort" placeholder='{"created_at": -1}'></textarea>
+    </label>
+    <label class="filter-label">
+      Projection
+      <textarea name="projection" rows="1" spellcheck="false" x-model="findProjection" placeholder='{"name": 1, "_id": 0}'></textarea>
+    </label>
+    <div class="modal-actions">
+      <button type="submit" :disabled="busy">
+        <span x-show="!busy">Run</span>
+        <span x-show="busy" x-cloak><span class="spinner"></span> Running…</span>
+      </button>
+    </div>
+  </form>
+
+  <form class="filter-form" id="query-aggregate" method="post" action="/query/aggregate" x-show="kind === 'aggregate'" x-cloak @submit="busy = true">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="filter-controls">
+      <label>Database
+        <input type="text" name="db" list="db-suggestions" autocomplete="off"
+               x-model="db" @change="onDbChange($event.target.value)" required />
+      </label>
+      <label>Collection
+        <input type="text" name="coll" list="coll-suggestions" autocomplete="off"
+               x-model="coll" required />
+      </label>
+      <label>Limit
+        <input type="number" name="limit" x-model="aggLimit" min="1" max="1000" />
+      </label>
+    </div>
+    <label class="filter-label">
+      Pipeline (JSON array)
+      <textarea name="pipeline" rows="8" spellcheck="false" x-model="aggPipeline" placeholder='[{"$match": {"status": "active"}}, {"$count": "n"}]'></textarea>
+    </label>
+    <div class="modal-actions">
+      <button type="submit" :disabled="busy">
+        <span x-show="!busy">Run</span>
+        <span x-show="busy" x-cloak><span class="spinner"></span> Running…</span>
+      </button>
+    </div>
+  </form>
+
+  <form class="filter-form" id="query-runCommand" method="post" action="/query/runCommand" x-show="kind === 'runCommand'" x-cloak @submit="busy = true">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="filter-controls">
+      <label>Database
+        <input type="text" name="db" list="db-suggestions" autocomplete="off"
+               x-model="db" required />
+      </label>
+    </div>
+    <label class="filter-label">
+      Command
+      <textarea name="command" rows="4" spellcheck="false" x-model="cmdBody" placeholder='{"serverStatus": 1}'></textarea>
+    </label>
+    <p class="modal-meta">
+      The command runs as typed{% if login_user %}, as <code>{{ login_user }}</code>{% endif %}:
+      this is a shell, and it can change or drop anything that user may.
+    </p>
+    <div class="modal-actions">
+      <button type="submit" :disabled="busy">
+        <span x-show="!busy">Run</span>
+        <span x-show="busy" x-cloak><span class="spinner"></span> Running…</span>
+      </button>
+    </div>
+  </form>
+
+  {% if notice %}
+    <div class="notice">{{ notice }}</div>
+  {% endif %}
+  {% for msg in errors %}
+    <div class="error">{{ msg }}</div>
+  {% endfor %}
+
+  {% if stats %}
+    <h2 class="section-title">
+      Results
+      <span class="modal-meta">— {{ stats.count }} doc{{ '' if stats.count == 1 else 's' }} from <code>{{ stats.ns }}</code>{% if stats.limited %} (the first {{ stats.count }}: the limit){% endif %}</span>
+    </h2>
+    <p class="modal-meta">Canonical Extended JSON: every value names its type.</p>
+    <div class="changestream-log" id="query-results">
+      {% for doc in results %}
+        <pre class="doc-body">{{ doc }}</pre>
+      {% else %}
+        <p class="empty">No documents matched.</p>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% for msg in history_errors %}
+    <div class="error">{{ msg }}</div>
+  {% endfor %}
+  {% if history %}
+    <h2 class="section-title">Recent</h2>
+    <ul class="history-list">
+      {% for entry in history %}
+        <li>
+          <button type="button" class="link-button" data-entry="{{ entry.id }}" data-kind="{{ entry.kind }}"
+                  @click="loadHistory($el.dataset.entry, $el.dataset.kind)">
+            <span class="badge">{{ entry.kind }}</span>
+            <span class="history-summary">{{ entry.created_at }}</span>
+            <span class="history-payload">{{ entry.summary }}</span>
+          </button>
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</div>
+{% endblock %}

@@ -51,6 +51,36 @@ pub trait Backend: Send + Sync + 'static {
 
     /// What the server is.
     fn server_info(&self) -> ServerInfo;
+
+    /// Keep an entry of the query page's history for `owner` (a user, as
+    /// `name@database`; empty on a server without access control), and
+    /// drop the oldest of that owner's beyond [`crate::history::KEPT`].
+    ///
+    /// This is the one thing the console keeps in the server's store, and
+    /// the one thing it does there that is not a command of whoever is
+    /// logged in: the server writes the entry itself, to the one namespace
+    /// it keeps the history in, whatever that user may write. It is the
+    /// console's bookkeeping, not the user's action, and it can write
+    /// nothing else and nowhere else. The entry holds no credential and no
+    /// token: [`crate::history`] has blanked them before this is called.
+    fn history_record(&self, owner: &str, kind: &str, payload: &str) -> Result<(), BackendError>;
+
+    /// The newest `limit` entries of `owner`'s history, newest first, and
+    /// no one else's.
+    fn history_recent(&self, owner: &str, limit: usize) -> Result<Vec<HistoryEntry>, BackendError>;
+}
+
+/// One remembered submission of the query page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// What names it in `/query/history/{id}`.
+    pub id: String,
+    /// `find`, `aggregate` or `runCommand`.
+    pub kind: String,
+    /// The form's fields, a JSON object.
+    pub payload: String,
+    /// When it was run, in milliseconds since 1970.
+    pub at_millis: i64,
 }
 
 /// One client of the server: what a driver's connection is, without the

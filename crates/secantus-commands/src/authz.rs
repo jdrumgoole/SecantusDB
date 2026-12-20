@@ -348,6 +348,11 @@ pub(crate) fn check(
         "setDefaultRWConcern" => c.cluster("setDefaultRWConcern"),
         "setFeatureCompatibilityVersion" => c.cluster("setFeatureCompatibilityVersion"),
         "logRotate" => c.cluster("logRotate"),
+        // mongod 8.2.11 under --auth: `root` (or any role with the cluster
+        // action `shutdown`) stops the server, `read` and `clusterMonitor`
+        // get 13. With no arm here it was refused to everyone, root included
+        // (measured 2026-12-20).
+        "shutdown" => c.cluster("shutdown"),
         "connPoolStats" => c.cluster("connPoolStats"),
         "replSetInitiate" => c.cluster("replSetConfigure"),
         "replSetResizeOplog" => c.cluster("replSetResizeOplog"),

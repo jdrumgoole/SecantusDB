@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumb">
+  <a href="/db">Databases</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}">{{ db_name }}</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">{{ coll_name }}</a>
+  <span class="sep">/</span>
+  <span>indexes</span>
+</nav>
+
+<div class="page-actions">
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">← Documents</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/explain">Explain plan</a>
+</div>
+
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
+{% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+{# htmx submits the form and swaps nothing: a created index is announced by
+   the reply's ``HX-Trigger: indexes-changed``, which the table's body
+   listens for, and a refusal is the reply's text, shown above the fields.
+   The listener is Alpine's (``@htmx:after-request``), so it can set the
+   component's ``errorMsg``; an ``hx-on`` handler runs outside Alpine and
+   could not. Without script the form still posts, with its hidden token,
+   and the reply is this page again.
+
+   Every option is passed to the server as given: the server decides what
+   it supports, and its refusal is shown in its words. #}
+<details class="create-form-shell" open>
+  <summary>+ New index</summary>
+  <form
+    class="filter-form"
+    method="post"
+    action="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes"
+    hx-post="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes"
+    hx-swap="none"
+    x-data="{ errorMsg: '' }"
+    @htmx:after-request="
+      if ($event.target !== $el) return;
+      if ($event.detail.successful) {
+        errorMsg = '';
+        $el.reset();
+      } else {
+        const xhr = $event.detail.xhr;
+        errorMsg = (xhr.responseText || '').trim() || ('Create index failed (HTTP ' + xhr.status + ').');
+      }
+    "
+  >
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="error" x-show="errorMsg" x-text="errorMsg" x-cloak></div>
+    <label class="filter-label">
+      Key spec (Extended JSON)
+      <textarea name="key" rows="2" placeholder='e.g. {"name": 1} or {"loc": "2dsphere"} or {"body": "text"}'>{{ form.key }}</textarea>
+    </label>
+    <div class="filter-controls">
+      <label>
+        Name (optional)
+        <input type="text" name="name" value="{{ form.name }}" />
+      </label>
+      <label>
+        TTL seconds (optional)
+        <input type="number" name="ttl_seconds" value="{{ form.ttl_seconds }}" />
+      </label>
+      <label class="checkbox-label">
+        <input type="checkbox" name="unique" value="true" {% if form.unique %}checked{% endif %} /> unique
+      </label>
+      <label class="checkbox-label">
+        <input type="checkbox" name="sparse" value="true" {% if form.sparse %}checked{% endif %} /> sparse
+      </label>
+    </div>
+    <label class="filter-label">
+      Partial filter expression (optional, JSON)
+      <textarea name="partial" rows="1" placeholder='e.g. {"status": "active"}'>{{ form.partial }}</textarea>
+    </label>
+    <label class="filter-label">
+      Collation (optional, JSON)
+      <textarea name="collation" rows="1" placeholder='e.g. {"locale": "en", "strength": 2}'>{{ form.collation }}</textarea>
+    </label>
+    <label class="filter-label">
+      Other options (optional, JSON)
+      <textarea name="options" rows="1" placeholder='e.g. {"hidden": true} or {"weights": {"title": 10}, "default_language": "english"}'>{{ form.options }}</textarea>
+    </label>
+    <div class="modal-actions">
+      <button type="submit">Create index</button>
+    </div>
+  </form>
+</details>
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Name</th>
+      <th>Key</th>
+      <th>Flags</th>
+      <th class="doc-actions-col">Actions</th>
+    </tr>
+  </thead>
+  {% include "partials/indexes_rows.html" %}
+</table>
+
+<div id="modal"></div>
+{% endblock %}

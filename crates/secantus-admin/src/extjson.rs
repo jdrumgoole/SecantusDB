@@ -42,6 +42,36 @@ pub fn canonical_compact(doc: &Document) -> Result<String, String> {
         .map_err(|e| format!("a document could not be shown as JSON: {e}"))
 }
 
+/// `doc` in relaxed Extended JSON on one line: for a line of a summary.
+pub fn relaxed_compact(doc: &Document) -> Result<String, String> {
+    serde_json::to_string(&Bson::Document(doc.clone()).into_relaxed_extjson())
+        .map_err(|e| format!("a document could not be shown as JSON: {e}"))
+}
+
+/// The documents the Extended JSON array `text` stands for: a pipeline's
+/// stages. `what` names the array in the error, `each` one element of it.
+pub fn parse_documents(text: &str, what: &str, each: &str) -> Result<Vec<Document>, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("{what} is not valid Extended JSON: {e}"))?;
+    let Value::Array(items) = value else {
+        return Err(format!("{what} must be a JSON array."));
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            if !item.is_object() {
+                return Err(format!("{each} {i} must be a JSON object."));
+            }
+            match Bson::try_from(item) {
+                Ok(Bson::Document(doc)) => Ok(doc),
+                Ok(_) => Err(format!("{each} {i} must be a JSON object.")),
+                Err(e) => Err(format!("{each} {i} is not valid Extended JSON: {e}")),
+            }
+        })
+        .collect()
+}
+
 /// The document Extended JSON `text` (canonical or relaxed) stands for.
 /// `what` names it in the error: "Document", "Options".
 pub fn parse_document(text: &str, what: &str) -> Result<Document, String> {
