@@ -148,13 +148,19 @@ def _detach_kwargs() -> dict[str, object]:
 
     POSIX: a new session, so a process-GROUP kill misses it. Windows has no
     process groups in that sense (`start_new_session` is ignored there): a new
-    process group plus DETACHED_PROCESS leaves the console, and breaking away
-    from the launcher's job object is what survives a job-wide kill -- when
-    the job permits it, which the caller learns by trying.
+    process group plus CREATE_NO_WINDOW leaves the launcher's console, and
+    breaking away from the launcher's job object is what survives a job-wide
+    kill -- when the job permits it, which the caller learns by trying.
+
+    CREATE_NO_WINDOW, not DETACHED_PROCESS: a detached process has no console
+    at all, so each console program it starts (cargo, pytest's workers, a
+    server) is given a new, VISIBLE one -- a cmd window per run on the
+    desktop (2026-12-19). CREATE_NO_WINDOW gives the run a hidden console its
+    children inherit. The two flags cannot be combined: DETACHED_PROCESS wins.
     """
     if not _WINDOWS:
         return {"start_new_session": True}
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     return {"creationflags": flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, "_fallback": flags}
 
 
