@@ -326,7 +326,7 @@ its pages.
 
 ## Documentation
 
-Full docs are at [secantusdb.com/docs](https://secantusdb.com/docs/index.html) — with a shorter operator's guide to the MongoDB server at [secantusdb.com/docs/rust](https://secantusdb.com/docs/rust/index.html).
+Full docs are at [secantusdb.com/docs](https://secantusdb.com/docs/index.html).
 Highlights:
 
 - [Quickstart](https://secantusdb.com/docs/quickstart.html) — running a server, and starting one from your own code.

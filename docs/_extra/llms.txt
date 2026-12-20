@@ -23,6 +23,7 @@ Key facts:
 
 - [MongoDB server reference](https://secantusdb.com/docs/mongodb-reference.html): every supported command, query and update operator, aggregation stage, expression operator, accumulator, window function, index and collection type; what is refused and with which error
 - [Configuration](https://secantusdb.com/docs/configuration.html): every command-line flag, `secantusd.toml` key, environment variable and exit code; durability; cache sizing; TLS
+- [Running the MongoDB server](https://secantusdb.com/docs/running.html): `service install`, the slow-operation log, the `--standalone` persona
 - [Authentication](https://secantusdb.com/docs/authentication.html): SCRAM, MONGODB-X509, users, roles
 - [Indexes](https://secantusdb.com/docs/indexes.html): index types, the query planner, `explain`
 - [Aggregation](https://secantusdb.com/docs/aggregation.html): pipeline behaviour
@@ -40,7 +41,7 @@ Key facts:
 ## Embedding
 
 - [Python launcher API](https://secantusdb.com/docs/launcher-api.html): `MongoServer`, `PostgresServer`, signatures and errors
-- [Embedding the MongoDB server](https://secantusdb.com/docs/rust/embedded.html): `secantus_mdb::Server` and its `Builder`, from Rust and Python
+- [Embedding the MongoDB server](https://secantusdb.com/docs/embedded.html): `secantus_mdb::Server` and its `Builder`, from Rust and Python
 
 ## Optional
 

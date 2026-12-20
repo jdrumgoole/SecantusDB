@@ -19,12 +19,11 @@ _REPO = pathlib.Path(__file__).resolve().parent.parent
 
 _BARE = re.compile(r"cargo install secantus-(?:mdb|pg)\b(?!\s+--version)")
 
-#: What a user reads: the PyPI/GitHub README, both docs trees, the crates.io
+#: What a user reads: the PyPI/GitHub README, the docs tree, the crates.io
 #: READMEs and the site templates. The changelog and blog are history.
 _PUBLISHED = (
     "README.md",
     "docs/*.md",
-    "docs-rust/*.md",
     "crates/*/README.md",
     "website/themes/secantus/templates/**/*.html",
     "website/content/pages/*.md",
@@ -39,7 +38,7 @@ def _published_files() -> list[pathlib.Path]:
 
 def test_scan_reaches_the_published_pages() -> None:
     names = {p.relative_to(_REPO).as_posix() for p in _published_files()}
-    assert {"README.md", "docs/servers.md", "docs-rust/installation.md"} <= names
+    assert {"README.md", "docs/servers.md", "docs/installation.md"} <= names
 
 
 def test_no_bare_cargo_install() -> None:

@@ -105,21 +105,28 @@ nobody reads fills, and the server then blocks.
 ## In-process `MongoServer`
 
 "In-process" means no child process, not no socket: the server's threads
-serve a loopback TCP port, and Python is never in the request path.
+serve a loopback TCP port, and Python is never in the request path: it
+starts and stops the server, and the driver connects to `server.uri` as it
+would to `mongod`. Start-up is a library call, with no process to spawn and
+no banner to wait for. From a Rust program, the same server is
+`secantus_mdb::Server`: see [Embedded in your application](embedded.md).
 
 - **One process's fate.** A crash in the server (a WiredTiger panic, an
-  abort) ends your Python process too. Pass `embedded=False` when you need
-  the isolation.
+  abort) ends your Python process too, where a child process would have died
+  alone. That is what a database inside your process means (SQLite's model
+  too). Pass `embedded=False` when you need the isolation.
 - **Fork.** The server's threads do not survive `fork()`. A forked child can
   still connect to the parent's server through `server.uri`, and leaving the
   parent's `with` block in the child does nothing, but `start()` or `stop()`
   in the child raises `ForkedServerError`. Use the `spawn` start method for
-  `multiprocessing`, or start the server after forking.
-- **Several servers** can run in one process on different `storage_path`s.
-  Two on the same path are refused by WiredTiger's lock, as two daemons are.
+  `multiprocessing` (the default on macOS), or start the server after
+  forking.
+- **Several servers** can run in one process on different `storage_path`s,
+  each with its own WiredTiger connection. Two on the same path are refused by WiredTiger's lock, as two daemons are.
 - **Python versions.** The in-process server needs CPython 3.10 or later with
   the stable ABI. On a Python without it, chiefly free-threaded CPython
-  (3.13t, 3.14t), `MongoServer()` raises `ServerStartError` naming
+  (3.13t, 3.14t), pip installs a wheel without the extension, and there
+  `MongoServer()` raises `ServerStartError` naming
   `embedded=False`, which works. It never falls back to a child process on
   its own.
 

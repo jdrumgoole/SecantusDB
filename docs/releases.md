@@ -1,8 +1,10 @@
-# Releases
+# MongoDB server releases
 
 The MongoDB server releases on its **own version line**, independent of the
-PostgreSQL server's (the PyPI wheel takes this server's version). A release is a `secantusdb-v<crate-version>` tag (e.g.
-`secantusdb-v0.5.3-beta.199`), which triggers a workflow that:
+PostgreSQL server's (the PyPI wheel takes this server's version; see
+[Versioning](servers.md#versioning) for all three). A release is a
+`secantusdb-v<crate-version>` tag (e.g. `secantusdb-v0.5.3-beta.199`), which
+triggers a workflow that:
 
 1. asserts the tag matches the lockstep crate version (a fat-fingered tag
    cannot ship a wrong-versioned binary),
@@ -16,15 +18,17 @@ PostgreSQL server's (the PyPI wheel takes this server's version). A release is a
 Find them on the
 [binary-releases listing](https://github.com/jdrumgoole/SecantusDB/releases?q=secantusdb-v&expanded=true)
 (the `secantusdb-v*` tags; `secantusd-pg-v*` tags are the PostgreSQL
-server's).
+server's). [Installation](installation.md#prebuilt-binaries) shows how to
+download, verify and run an archive.
 
 ## Version scheme
 
 `0.MAJOR.PATCH-beta.N` (SemVer pre-release), carried in lockstep across
-every crate in the workspace. Most releases increment `N`; a patch (or
-minor/major) bump resets the beta label to `.0`. The PostgreSQL server (`secantusd-pg`) has its own version line, and the PyPI
-wheel's version is this server's (`0.5.3-beta.199` is `0.5.3b199`). A change that touches only
-one server bumps only that server's version.
+every crate the MongoDB server is built from. Most releases increment `N`; a
+patch (or minor/major) bump resets the beta label to `.0`. The canonical
+embedded value is `secantus_server::VERSION`, surfaced as
+`buildInfo.secantusVersion` over the wire, and `secantusd-mdb --version` on
+the CLI.
 
 ## Platform matrix
 

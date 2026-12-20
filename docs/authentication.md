@@ -34,6 +34,7 @@ Two equivalent switches:
 - CLI flag: `secantusd-mdb --auth` (or `auth = true` under `[server]` in
   `secantusd.toml`)
 - Rust library: `secantus_mdb::Server::builder().auth(true)`
+  ([Embedded in your application](embedded.md))
 
 (The `secantusdb.MongoServer` launcher has no authentication option, so to
 run an authenticated server from Python, start `secantusd-mdb --auth`
@@ -130,9 +131,26 @@ admin.command("connectionStatus")                              # auth state
 ## Authorization (RBAC)
 
 With `--auth` on, every command from an authenticated connection is checked
-against the connection's effective roles; a miss returns `Unauthorized`
+against the connection's effective privileges, which are the union of every
+role it holds and every role those inherit; a miss returns `Unauthorized`
 (code 13) with mongod's `not authorized on <db> to execute command` message.
 With auth off (the default) no privilege checks run.
+
+The check is mongod's:
+
+- **Resources match by mongod's rules.** A privilege on one collection
+  covers that collection only.
+- **Every command needs the actions mongod asks for, and its arguments
+  count.** An upsert also needs `insert`. A pipeline needs what each stage
+  needs. `explain` needs what it explains. `bulkWrite` is checked one
+  operation at a time.
+- **A command the server cannot check is refused.**
+- **A cursor belongs to the user that opened it.** Another user cannot read
+  from it or kill it.
+- **Two listings are filtered rather than refused.** `listDatabases` lists
+  only the databases a user has a privilege on. `listCollections` with
+  `authorizedCollections: true` lists only the collections a user can
+  reach.
 
 Built-in roles mirror mongod's: `read`, `readWrite`, `dbAdmin`, `userAdmin`,
 `dbOwner`, `readAnyDatabase`, `readWriteAnyDatabase`, `dbAdminAnyDatabase`,
@@ -158,6 +176,18 @@ admin.command(
 )
 admin.command({"grantRolesToUser": "alice", "roles": [{"role": "metricsReader", "db": "admin"}]})
 ```
+
+The server's own commands have no mongod rule, so the server sets one:
+
+| command | privilege it needs |
+| --- | --- |
+| `backupArchive`, `archiveBaseSnapshot` | the cluster privilege `readBackupFile` |
+| `restoreArchive` | `applyOps` |
+| `pruneOplog` | `replSetResizeOplog` |
+| `pruneTtl` | `compact` |
+
+(These are the `secantusAdmin.*` commands of
+[Backup & point-in-time recovery](recovery.md).)
 
 ## MONGODB-X509 — cert-as-username auth
 
@@ -255,7 +285,7 @@ to make a user without them.
 
 ## What's not here yet
 
-- **LDAP / Kerberos / GSSAPI / MONGODB-AWS / MONGODB-OIDC** —
+- **LDAP / Kerberos / GSSAPI / PLAIN / MONGODB-AWS / MONGODB-OIDC** —
   alternative external auth mechanisms. SCRAM and X509 cover the
   majority case; the others would each be a separate slice.
 - **Internal cluster auth (keyfile / x509)** — only meaningful with

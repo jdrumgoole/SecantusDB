@@ -23,9 +23,21 @@ The MongoDB server, `secantusd-mdb` ([see the servers](servers.md)),
 provides:
 
 - the `restore` subcommand, `secantusd-mdb restore`;
-- the `secantusAdmin.backupArchive`, `secantusAdmin.restoreArchive` and
-  `secantusAdmin.archiveBaseSnapshot` wire commands;
+- the `secantusAdmin.*` wire commands, which work while the server is
+  running;
 - the `--oplog-archive-dir` server flag.
+
+| Command | Arguments | Does |
+| --- | --- | --- |
+| `secantusAdmin.backupArchive` | `outputPath` (required) | Writes a consistent `.tar.gz` of the store to that path on the server. |
+| `secantusAdmin.restoreArchive` | `archivePath`, `targetDir` (required); `allowExisting` (default `false`) | Extracts an archive into `targetDir`, a fresh directory to start a server on. |
+| `secantusAdmin.archiveBaseSnapshot` | `archiveDir` (required) | Writes a base snapshot, `base-<head>.tar.gz`, into the archive directory. |
+| `secantusAdmin.pruneOplog` | | Truncates the oplog to its size and retention now. |
+| `secantusAdmin.pruneTtl` | | Expires TTL-indexed documents now. |
+
+All paths are on the server's file system. With `--auth` on, each command
+needs the privilege listed in
+[Authentication](authentication.md#authorization-rbac).
 
 The server stores data in WiredTiger and writes a **mongod-shaped oplog**, so
 a backup carries everything a restore needs.
@@ -220,6 +232,30 @@ segment does not begin where the last ended, and a restore that needs entries
 past that point is refused, naming the position after which the archive has a
 gap. Take a base snapshot after the gap to restore from there.
 
+## Crash recovery
+
+WiredTiger journals every commit and syncs the journal every 100 ms, as
+`mongod`'s journal flusher does; which writes wait for that sync, and what
+`--sync-on-commit` changes, is in
+[Configuration](configuration.md#durability--sync_on_commit). After a crash
+the server recovers as `mongod` does: WiredTiger replays its journal, the
+oplog is truncated after `local.replset.oplogTruncateAfterPoint`, and the
+oplog after the last stable checkpoint is replayed into the data.
+
+## A data directory `mongod` wrote
+
+`secantusd-mdb` opens a data directory `mongod` 8.2 wrote as a one-member
+replica set, stopped cleanly or killed: a killed one is recovered as
+`mongod`'s own restart recovers it. It serves the set under the set's own
+name, and `mongod` can open the directory again afterwards (and opens one
+SecantusDB wrote). Never both at once: WiredTiger's lock makes the second
+server exit. What it cannot serve yet is refused by name before anything is
+written: a set of more than one member, a time-series collection, an index
+build `mongod` left unfinished, `hashed` and text indexes, a `2dsphere`
+index of version 1 or 2, users and roles, and a feature compatibility
+version other than 8.2. (`2d`, version 3 `2dsphere` and wildcard indexes are
+served.)
+
 ## Change-stream resume continuity
 
 By default the restored data directory starts a **fresh oplog timeline** — the
@@ -244,6 +280,8 @@ present.
 | Take a base snapshot | — | `secantusAdmin.archiveBaseSnapshot` |
 | Restore from an archive dir | `secantusd-mdb restore --source <dir>` | — |
 | Enable oplog archiving | `--oplog-archive-dir DIR` | — |
+| Truncate the oplog now | — | `secantusAdmin.pruneOplog` |
+| Expire TTL documents now | — | `secantusAdmin.pruneTtl` |
 
 ## Notes & limitations
 

@@ -5,7 +5,7 @@ two-argument form. That reaches an operator's type checks, but not the branches
 behind a STRUCTURED argument: `$switch`'s branches, `$sortArray`'s `sortBy`,
 `$dateDiff`'s units and `startOfWeek`, `$round`'s place, `$convert`'s formats,
 `$substrCP`'s bounds. A line-coverage run of the Rust MongoDB server on
-2026-10-21 (`docs-rust/coverage.md`) found ~1,200 lines of
+2026-10-21 (`docs/coverage.md`) found ~1,200 lines of
 `secantus-core/src/expressions.rs` that neither the test suites nor that sweep
 ever executed, `op_switch` among them. These cases were written against those
 lines.

@@ -162,7 +162,8 @@ require_client_cert = true          # reject clients without a cert
 ```
 
 * **`require_client_cert = false`** (default) — a certificate a client
-  offers is verified, and a client that offers none still connects.
+  offers is verified, and a client that offers none still connects (useful
+  for a staged rollout).
 * **`require_client_cert = true`** — a client with no valid certificate is
   refused in the TLS handshake.
 
@@ -176,6 +177,9 @@ A verified certificate says the client is an approved one. To say which
 user it is, either keep SCRAM as well, or use the `MONGODB-X509` mechanism,
 where the certificate's subject is the user name. See
 [Authentication](authentication.md).
+
+A server started from a Rust program takes the same settings as
+`Server::builder().tls(...)`: see [Embedded in your application](embedded.md).
 
 ## Example
 
@@ -218,8 +222,8 @@ command-line only.
 | Flag | TOML key | Default | Meaning |
 |---|---|---|---|
 | `--config PATH` | — | auto-discovered | The `secantusd.toml` to read; disables auto-discovery. |
-| `--host HOST`, `--bind_ip HOST` | `[server] host` | `127.0.0.1` | Bind address. A comma list binds each IPv4 address. |
-| `--bind_ip_all` | — | off | Bind every IPv4 address (`--bind_ip '*'`). |
+| `--host HOST`, `--bind_ip HOST` | `[server] host` | `127.0.0.1` | Bind address. A comma list binds each IPv4 address, as `mongod` does without `--ipv6`. |
+| `--bind_ip_all` | — | off | Bind every IPv4 address (`--bind_ip '*'`), as `mongod`'s does. It wins over `--bind_ip`. |
 | `--port N` | `[server] port` | `27017` | TCP port. `0` picks a free port and prints it on the ready line. |
 | `--storage-path PATH`, `--dbpath PATH` | `[server] storage_path` | `./secantus-data` | The data directory. Created if missing. |
 | `--auth` | `[server] auth` | off | Require authentication. See [Authentication](authentication.md). |
@@ -228,7 +232,7 @@ command-line only.
 | `--setParameter NAME=VALUE` | — | | A parameter `mongod` takes only at startup: `localLogicalSessionTimeoutMinutes`, `logicalSessionRefreshMillis`, `disableLogicalSessionCacheRefresh`, `TransactionRecordMinimumLifetimeMinutes`. Repeatable. |
 | `--nounixsocket` | — | off | Do not listen on the Unix domain socket. |
 | `--unixSocketPrefix DIR` | — | `/tmp` | Directory of the Unix domain socket, `mongodb-<port>.sock`. |
-| `--filePermissions MODE` | — | `0700` | The socket file's mode, octal. |
+| `--filePermissions MODE` | — | `0700` | The socket file's mode, octal with a leading `0` as `mongod` reads it. |
 | `--version` | — | | Print the version and exit. |
 | `-h`, `--help` | — | | Print the usage and exit. |
 
@@ -252,10 +256,10 @@ command-line only.
 | `--wiredTigerJournalCompressor NAME` | — | `snappy` | The journal's compressor: `none`, `snappy`, `zlib` or `zstd`. |
 | `--wiredTigerIndexPrefixCompression BOOL` | — | `true` | Prefix compression for new indexes. |
 | `--write-tickets N` | `[storage] write_tickets` | `mongod`'s throughput probing | Fix the write ticket pool's size (`storageEngineConcurrentWriteTransactions`). |
-| `--checkpoint-seconds N` | `[storage] checkpoint_seconds` | `60` | Seconds between checkpoints. |
+| `--checkpoint-seconds N` | `[storage] checkpoint_seconds` | `60` | Seconds between checkpoints. A checkpoint is what trims the log, and under `--data-nonlogged` what makes the data durable. |
 | `--data-nonlogged` | `[storage] data_nonlogged` | on | `mongod`'s layout: only the oplog is journaled, and data tables are recovered by replaying it. Keeps the history a snapshot read at a past time needs. Fixed when a store is created. |
 | `--data-logged` | `[storage] data_nonlogged = false` | off | Journal the data tables too. A snapshot read at a past time (`atClusterTime`) is then refused (246). |
-| `--oplog-nonlogged` | `[storage] oplog_nonlogged` | off | Do not journal the oplog; a crash can lose its tail. Only with `--data-logged`, and refused otherwise. For measurement. |
+| `--oplog-nonlogged` | `[storage] oplog_nonlogged` | off | Do not journal the oplog (its tables are made `log=(enabled=false)`, so it is durable at checkpoints only); a crash can lose its tail. Only with `--data-logged`: on the default data tables the data is recovered from the oplog, so the server refuses it there (a crash would lose every write since the last checkpoint). For measurement. |
 | — | `[storage] ttl_sweep_seconds` | `60.0` | How often TTL-indexed documents are expired. At run time, `setParameter ttlMonitorSleepSecs`. |
 | `--repair` | — | | Repair the store and exit: verify every table, salvage one that fails, rebuild its indexes, as `mongod --repair` does. Exits 0 when done, 100 on failure. |
 
@@ -263,8 +267,8 @@ command-line only.
 
 | Flag | TOML key | Default | Meaning |
 |---|---|---|---|
-| `--oplog-size-mb N` | `[oplog] size_mb` | 192 on macOS; elsewhere 5% of the free disk, from 990 to 51200 | A new store's oplog size (`mongod`'s `--oplogSize`). `replSetResizeOplog` changes it later. |
-| `--oplogMinRetentionHours H` | `[oplog] min_retention_hours` | `0` (off) | Hours of oplog kept whatever its size. Fractions allowed. |
+| `--oplog-size-mb N` | `[oplog] size_mb` | 192 on macOS; elsewhere 5% of the free disk, from 990 to 51200 | A new store's oplog size in megabytes (`mongod`'s `--oplogSize`). The oplog is held to it in bytes, truncated oldest whole entries first and never past the stable checkpoint. `replSetResizeOplog` changes it later; an existing store keeps the size it has. |
+| `--oplogMinRetentionHours H` | `[oplog] min_retention_hours` | `0` (off) | Hours of oplog kept whatever its size (`mongod`'s flag). Fractions allowed. The oplog has no age limit beyond it. |
 | `--noop-heartbeat-seconds S` | `[oplog] noop_heartbeat_seconds` | `0` (off) | Write a periodic no-op so cluster time advances while idle (`mongod` uses 10). |
 | `--oplog-archive-dir DIR` | — | off | Archive pruned oplog entries for [point-in-time recovery](recovery.md) beyond the live oplog. |
 
@@ -296,7 +300,9 @@ secantusd-mdb listening on 127.0.0.1:27017
 A program that starts the server should wait for this line; with
 `--port 0` it is where the port is learned. The server runs until `SIGINT`
 or `SIGTERM` (Ctrl+C; Ctrl+Break on Windows) or the `shutdown` command, and
-closes WiredTiger cleanly.
+closes WiredTiger cleanly. [Running the MongoDB server](running.md) covers
+running it as a background service, the slow-operation log and the
+`--standalone` persona.
 
 | Exit code | Meaning |
 |---|---|

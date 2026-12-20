@@ -13,18 +13,24 @@ in and out with no I/O.
 | Crate | Layer |
 | --- | --- |
 | `secantus-wire` | MongoDB wire framing: message header, `OP_MSG` (2013) and legacy `OP_QUERY` / `OP_REPLY` for the handshake. |
-| `secantus-server` | The TCP accept loop and connection handling over `secantus-wire` and `secantus-commands`, with TLS. |
+| `secantus-server` | The TCP accept loop and connection handling over `secantus-wire` and `secantus-commands`, with TLS (rustls), command-line and config parsing, and the service installer. |
 | `secantus-commands` | Command dispatch: the dispatch table, the error contract (`{ok: 0, errmsg, code, codeName}`, `CommandNotFound` for an unknown command), cursors, and the command handlers, including the planner and `explain`. |
 | `secantus-auth` | SCRAM-SHA-256 (and SCRAM-SHA-1) mechanics, X509 name matching and role resolution. |
 | `secantus-core` | The pure operator engines: query matcher, update operators, projection, the aggregation pipeline and expression evaluator, sort keys, geo and collation. No I/O, no WiredTiger. |
-| `secantus-icu` | The ICU collator `mongod` links, so collation compares as `mongod` does. |
+| `secantus-icu` | The ICU collator `mongod` links (ICU 57.1), so collation compares as `mongod` does. |
 | `secantus-storage` / `secantus-storage-adapter` | The WiredTiger-backed `Storage` (collections, documents, indexes, oplog and pre-image tables, transactions, backup and point-in-time recovery) and its adapter to the command layer. |
-| `secantus-wt` / `secantus-wiredtiger-sys` | Safe Rust bindings over the vendored WiredTiger C library, and the build of WiredTiger itself (static, from `vendor/wiredtiger`). |
+| `secantus-wt` / `secantus-wiredtiger-sys` | Safe Rust bindings over the vendored WiredTiger C library (bindgen over its headers), and the build of WiredTiger itself (static, from `vendor/wiredtiger`). |
 | `secantusdb` | The `secantusd-mdb` binary and the `secantus-mdb` library (`secantus_mdb::Server`). |
+| `secantus-core-py`, `secantus-server-py`, `secantus-storage-py` | Thin PyO3 binding crates (`_secantus_core`, `_secantus_server`, `_secantus_storage`). `_secantus_server` is the extension behind the PyPI wheel's in-process `MongoServer` ([Python launcher API](launcher-api.md)); the other two are used by the repository's own tests in a source build. Python is never in the request path. |
 
 `secantus-wire`, `secantus-commands`, `secantus-server`, `secantus-auth` and
 `secantus-core` do not link WiredTiger, so they build and test on their own;
-the crates that do link it are built from their own directories.
+the crates that do link it are built from their own directories (CMake
+builds the vendored WiredTiger).
+
+The engines are checked against `mongod` directly. Where an exact
+reproduction is not achievable, an engine **defers**: it rejects the
+construct with a clean error rather than return a subtly different answer.
 
 ## The PostgreSQL server
 

@@ -132,11 +132,11 @@ def test_bump_rewrites_the_install_commands_in_the_real_docs(tmp_path: Path) -> 
     changed = mod.bump_docs(old, new, repo=repo)
 
     names = {p.relative_to(repo).as_posix() for p in changed}
-    # The PyPI README, both docs trees and the crates.io README.
+    # The PyPI README, the docs tree and the crates.io README.
     assert {
         "README.md",
         "docs/servers.md",
-        "docs-rust/installation.md",
+        "docs/installation.md",
         "crates/secantusdb/README.md",
     } <= names
     assert mod.doc_mismatches("mdb", repo=repo) == []
@@ -144,7 +144,7 @@ def test_bump_rewrites_the_install_commands_in_the_real_docs(tmp_path: Path) -> 
     assert f"cargo install secantus-mdb --version {new}" in readme
     # The other line's command, on the next line of the same file, stays.
     assert f"cargo install secantus-pg --version {pg}" in readme
-    assert f'secantus-mdb = "{new}"' in (repo / "docs-rust" / "installation.md").read_text()
+    assert f'secantus-mdb = "{new}"' in (repo / "docs" / "installation.md").read_text()
 
 
 def test_doc_bump_touches_only_the_install_pin(tmp_path: Path) -> None:

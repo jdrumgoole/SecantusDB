@@ -1,7 +1,7 @@
 """Gap tests for the query-operator divergences found on 2026-10-22 by
 probing the lines of `secantus-core/src/query.rs` that no test executed.
 
-The line-coverage run (`docs-rust/coverage.md`) found ~480 such lines: the
+The line-coverage run (`docs/coverage.md`) found ~480 such lines: the
 argument checks of `$type`, `$mod`, `$size` and the bit operators, regex
 options, `$where`, path components, `$elemMatch` / `$all` parsing and
 `$expr` field paths. `tools/probes/query_shapes.py` holds the cases written
