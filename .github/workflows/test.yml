@@ -1767,6 +1767,24 @@ jobs:
             tests/test_rust_admin_console.py \
             -o addopts= -p no:cacheprovider -p no:randomly -q -rs
 
+      - name: The admin console in a browser (headless Chromium)
+        # tests/test_rust_admin_console.py asks for the console's pages with
+        # urllib, which cannot see what only a browser does. On 2026-12-20
+        # every form of the console answered 403 in Chromium (a no-referrer
+        # page submits with `Origin: null`) while that file passed in full.
+        # This step clicks through the forms and modals against the binary
+        # built above. SECANTUS_REQUIRE_BROWSER=1 makes a missing Playwright
+        # or Chromium a failure, never a skip. Playwright is the `screenshots`
+        # extra; `--inexact` keeps what the earlier sync installed.
+        if: matrix.shard == 'live'
+        env:
+          SECANTUS_REQUIRE_BROWSER: "1"
+        run: |
+          uv sync --inexact --extra dev --extra screenshots
+          uv run playwright install --with-deps chromium
+          uv run python -m pytest tests/test_rust_admin_console_browser.py \
+            -o addopts= -p no:cacheprovider -p no:randomly -q -rs
+
       - name: Rust MongoDB server against mongod (the backlog's tests)
         # Every RM item's gap test (fails while the item is open) and every
         # fixed item's regression test (`backlog_fixed`), against a live

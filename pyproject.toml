@@ -129,7 +129,9 @@ opsboard = [
 screenshots = [
     # Documentation screenshots of the admin UI (scripts/admin_screenshots.py,
     # `invoke admin-screenshots`). Deliberately its own extra rather than part
-    # of `dev`: every CI lane installs `dev`, and none of them drive a browser
+    # of `dev`: every CI lane installs `dev`, and only one drives a browser (the
+    # `mdb-binary (live)` job adds this extra for
+    # tests/test_rust_admin_console_browser.py)
     # — the docs drift test that guards the shots is browser-free. Needs
     # `uv run playwright install chromium` once to fetch the browser itself.
     "playwright>=1.44",
