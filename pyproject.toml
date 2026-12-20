@@ -168,7 +168,6 @@ sql = [
 [project.urls]
 Homepage = "https://secantusdb.com/"
 Documentation = "https://secantusdb.com/docs/index.html"
-"Rust server docs" = "https://secantusdb.com/docs/rust/index.html"
 Repository = "https://github.com/jdrumgoole/SecantusDB"
 Changelog = "https://secantusdb.com/docs/changelog.html"
 

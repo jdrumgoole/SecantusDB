@@ -113,7 +113,7 @@ with PostgresServer(storage_path="./pg-data", port=5432) as server:
 
 **From Rust**, the crates are libraries as well: `secantus_mdb::Server` and
 `secantus_pg::PgServer` run the server in-process (see
-[Embedded in your application](https://secantusdb.com/docs/rust/embedded.html)
+[Embedded in your application](embedded.md)
 and [The PostgreSQL server](postgres-server.md#embedding-in-a-rust-program)).
 
 ```rust

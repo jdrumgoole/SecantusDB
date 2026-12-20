@@ -856,7 +856,7 @@ def rust_binary_build(c: Context, release: bool = False) -> None:
 
 @task(name="rust-mdb-coverage")
 def rust_mdb_coverage(c: Context, gauges: str = "", out: str = "", keep: bool = False) -> None:
-    """Measure the Rust MongoDB server's line coverage and write ``docs-rust/coverage.md``.
+    """Measure the Rust MongoDB server's line coverage and write ``docs/coverage.md``.
 
     Suites and driver gauges separately and combined (``scripts/rust_mdb_coverage.py``).
     Run it from the clean main checkout, where the gauges' toolchains and

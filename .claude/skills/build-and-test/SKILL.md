@@ -47,7 +47,7 @@ binary built from neither tree; the provenance check will refuse it.
 
 - **`./inv rust-mdb-coverage` measures the Rust MongoDB server's line
   coverage** (`scripts/rust_mdb_coverage.py`) and rewrites
-  `docs-rust/coverage.md`: the cargo tests plus the Python suites CI runs
+  `docs/coverage.md`: the cargo tests plus the Python suites CI runs
   against the binary, the eleven daemon driver gauges, and both together,
   per crate. It instruments every crate through `RUSTFLAGS`
   (`cargo-llvm-cov`'s wrapper skips path dependencies), builds into a

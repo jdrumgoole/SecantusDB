@@ -1,5 +1,8 @@
 # Embedded in your application
 
+The MongoDB server can run inside the program that uses it, from Rust or
+from Python.
+
 ## From Rust
 
 The `secantus-mdb` crate starts the server **in-process**: a real server on a
@@ -14,8 +17,9 @@ client.database("mydb").collection("users")
     .insert_one(mongodb::bson::doc! {"_id": 1, "name": "Joe"})?;
 ```
 
-`Server::builder()` sets a persistent store, a port, auth, TLS, the WiredTiger
-cache and the background sweepers. Like the daemon, it expires TTL-indexed
+`Server::builder()` sets a persistent store, a port, auth
+([Authentication](authentication.md)), TLS ([Configuration](configuration.md#tls)),
+the WiredTiger cache and the background sweepers. Like the daemon, it expires TTL-indexed
 documents every 60 seconds. To get an expiry sooner, set
 `ttlMonitorSleepSecs` with `setParameter`, as on `mongod`, and wait for `serverStatus().metrics.ttl.passes` to move instead of sleeping. A
 server started this way advertises a
@@ -45,7 +49,7 @@ server and, for a temporary store, removes the directory.
 
 ## From Python
 
-`pip install SecantusDB` provides the `secantusdb` package. Its
+`pip install SecantusDB` provides the `secantusdb` package, whose
 `MongoServer` runs the MongoDB server **inside your Python process**, the way
 SQLite does, on a free port and with a temporary data directory unless you
 pass `storage_path`:
@@ -59,48 +63,12 @@ with MongoServer() as server:
     client["mydb"]["users"].insert_one({"_id": 1, "name": "Joe"})
 ```
 
-"In-process" means no child process, not no socket. The server's threads
-serve a real loopback TCP port, and the driver connects to `server.uri` as it
-would to `mongod`; Python starts and stops the server and is never in the
-request path. The server behaves as the `secantusd-mdb` daemon does by
-default: it advertises the single-node `secantus` replica set (so change
-streams and transactions work), test commands are off, and TTL-indexed
-documents expire every 60 seconds.
+Its arguments, members and errors, what running in-process changes (one
+process's fate, `fork()`, several servers, the Python versions it needs) and
+`MongoServer(embedded=False)`, which runs the bundled binary as a child
+process, are in the [Python launcher API](launcher-api.md).
 
-`MongoServer(embedded=False)` runs the bundled `secantusd-mdb` binary as a
-child process instead, with the same API.
-
-What running in-process changes:
-
-1. **One process's fate.** A WiredTiger panic or an abort in the server ends
-   your Python process, where a child process would have died alone. That is
-   what a database inside your process means (SQLite's model too).
-   `embedded=False` is the answer when you need the isolation.
-2. **Fork.** The server's threads do not survive `fork()`. A forked child can
-   still connect to the parent's server through `server.uri`, and leaving the
-   parent's `with` block there does nothing, but `server.stop()` in the child
-   raises `ForkedServerError`. Use the `spawn` start method for
-   `multiprocessing` (the default on macOS), or start the server after
-   forking.
-3. **Several servers** can run in one process on different `storage_path`s,
-   each with its own WiredTiger connection. Two on the same path are refused
-   by WiredTiger's lock, as two daemons are.
-4. **Start-up is a library call**: no process to spawn, no banner to wait for.
-   A server that cannot start (a port in use, a locked store) raises
-   `ServerStartError`. `stop()` closes the store, WiredTiger's final
-   checkpoint, and raises if that fails.
-
-In-process, the server writes its messages to your process's stderr, and
-`server.output` is empty.
-
-The in-process server needs CPython 3.10 or later with the stable ABI. On a
-Python without it, chiefly free-threaded CPython (3.13t, 3.14t), pip installs
-a wheel without the extension: there `MongoServer()` raises
-`ServerStartError` naming `embedded=False`, which works. It never falls back
-to a child process on its own. The PostgreSQL server, `PostgresServer`, runs
-as a child process.
-
-### The `RustServer` handle (source builds)
+## The `RustServer` handle (source builds)
 
 `MongoServer` drives `RustServer`, the extension's lifecycle handle, which a
 checkout built with the storage-engine flag
@@ -124,7 +92,7 @@ Python is only the launcher — every byte of the request path (wire parse,
 dispatch, operators, storage) is Rust. `pymongo` connects over real TCP
 exactly as it would to the daemon.
 
-## Constructor
+### Constructor
 
 ```python
 RustServer(
@@ -193,7 +161,7 @@ Properties and methods: `srv.address` → `(host, port)` tuple, `srv.version`
 storage, raising `RuntimeError` if WiredTiger's final checkpoint fails. The module attribute `_secantus_server.__version__` carries the
 same version string.
 
-## Tests under pytest-xdist
+### Tests under pytest-xdist
 
 `port=0` plus a unique `storage_path`
 per test (pytest's `tmp_path` gives both isolation and cleanup):
@@ -210,3 +178,10 @@ def rust_server(tmp_path):
     finally:
         srv.stop()
 ```
+
+## The PostgreSQL server
+
+`secantus_pg::PgServer` embeds the PostgreSQL server in a Rust program: see
+[The PostgreSQL server](postgres-server.md#embedding-in-a-rust-program). From
+Python, `secantusdb.PostgresServer` runs it as a child process
+([Python launcher API](launcher-api.md)).

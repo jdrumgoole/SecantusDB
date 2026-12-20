@@ -146,12 +146,13 @@ Reference:
 - [SQL / PostgreSQL interface](sql.md) — the SQL `secantusd-pg` runs.
 - [Python launcher API](launcher-api.md) — `MongoServer` / `PostgresServer`
   from `pip install SecantusDB`.
-- [MongoDB server operator's guide](https://secantusdb.com/docs/rust/index.html)
-  — a shorter tree on running, securing, recovering and embedding
-  `secantusd-mdb`.
+- [Embedded in your application](embedded.md) — `secantus_mdb::Server` and
+  its `Builder`, for running the MongoDB server inside a Rust program.
 
 MongoDB server topics:
 
+- [Running the MongoDB server](running.md) — running it as a background
+  service, the slow-operation log, the `--standalone` persona.
 - [Indexes](indexes.md) — index types, the planner, hints, `explain`.
 - [Aggregation](aggregation.md) — how pipelines behave.
 - [Geospatial](geospatial.md) — `2d` and `2dsphere` indexes,
@@ -172,8 +173,11 @@ MongoDB server topics:
 Project:
 
 - [Architecture](architecture.md) — the layers and the on-disk format.
-- [Benchmarks](benchmark.md) and
-  [conformance validation](validation-summary.md).
+- [Benchmarks](benchmark.md), [conformance](conformance.md) with its
+  [validation summary](validation-summary.md), and
+  [test coverage](coverage.md).
+- [MongoDB server releases](releases.md) — how a release is built, the
+  version scheme and the platforms.
 - [Admin web UI](admin.md) — a browser console for a running server. It
   runs from a source checkout only; it is not in the PyPI wheel.
 
@@ -200,7 +204,9 @@ quickstart
 examples
 servers
 launcher-api
+embedded
 configuration
+running
 mongodb-reference
 postgres-server
 ai
@@ -219,6 +225,8 @@ concurrency
 compatibility
 feature-comparison
 benchmark
+conformance
+coverage
 validation-summary
 validation-report-rust-server
 validation-report-pymongo-async-rust-server
@@ -240,5 +248,6 @@ validation-report-pgx-rust-server
 validation-report-sqlstress-rust-server
 validation-report-pgtest-rust-server
 validation-report-pgjdbc-rust-server
+releases
 changelog
 ```

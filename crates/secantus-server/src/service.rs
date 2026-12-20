@@ -346,7 +346,7 @@ pub fn systemd_unit(layout: &Layout, args: &[String]) -> String {
 # Written by `secantusd-mdb service install`; remove with `secantusd-mdb service uninstall`.
 [Unit]
 Description=SecantusDB MongoDB-compatible server (secantusd-mdb)
-Documentation=https://secantusdb.com/docs/rust/
+Documentation=https://secantusdb.com/docs/running.html
 
 [Service]
 Type=simple

@@ -1,6 +1,6 @@
 name: Docs
 
-# Builds both Sphinx trees with warnings-as-errors.
+# Builds the Sphinx docs tree with warnings-as-errors.
 #
 # This workflow exists because nothing else covers the docs. `test.yml` and the
 # two wheel workflows all carry `paths-ignore: ['**.md', 'LICENSE*', 'docs/**']`,
@@ -48,11 +48,7 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Build the main docs tree (-W)
+      - name: Build the docs tree (-W)
         # ./inv runs `uv run --no-sync --with invoke`, which works in a checkout
         # that was never built — the whole point of the wrapper.
         run: ./inv docs --clean
-
-      - name: Build the Rust-server docs tree (-W)
-        # Separate pure-markdown tree under docs-rust/; no autodoc, no import.
-        run: ./inv docs-rust --clean

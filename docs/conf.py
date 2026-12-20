@@ -78,9 +78,7 @@ html_theme_options = {
         {
             "announcement": (
                 "These docs have moved — the up-to-date documentation lives at "
-                '<a href="https://secantusdb.com/docs/index.html">secantusdb.com/docs</a> '
-                '(Rust server: <a href="https://secantusdb.com/docs/rust/index.html">'
-                "secantusdb.com/docs/rust</a>)."
+                '<a href="https://secantusdb.com/docs/index.html">secantusdb.com/docs</a>.'
             )
         }
         if _ON_RTD
@@ -92,8 +90,7 @@ html_theme_options = {
                 '<a href="https://secantusdb.com/rust-db.html">MongoDB server</a> &nbsp;·&nbsp; '
                 '<a href="https://secantusdb.com/rust-pg.html">PostgreSQL server</a> &nbsp;·&nbsp; '
                 '<a href="https://secantusdb.com/blog.html">Blog</a> &nbsp;·&nbsp; '
-                '<a href="https://secantusdb.com/docs/index.html">Docs</a> &nbsp;·&nbsp; '
-                '<a href="https://secantusdb.com/docs/rust/index.html">MongoDB server docs</a>'
+                '<a href="https://secantusdb.com/docs/index.html">Docs</a>'
             )
         }
     ),

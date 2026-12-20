@@ -9,7 +9,7 @@ Builds every crate of the server with LLVM source-based coverage
   ``tests/mongod_live``, the binary smoke and crash-durability tests);
 - **gauges**: the eleven driver gauges that run the binary as a daemon.
 
-It merges each set, and both together, and writes ``docs-rust/coverage.md``:
+It merges each set, and both together, and writes ``docs/coverage.md``:
 lines, regions and functions for each set, per crate, and the files where the
 gauges reach code the suites do not.
 
@@ -317,14 +317,14 @@ def main() -> int:
         help="the checkout to measure (default: this one)",
     )
     ap.add_argument(
-        "--report", type=pathlib.Path, help="default: docs-rust/coverage.md in this checkout"
+        "--report", type=pathlib.Path, help="default: docs/coverage.md in this checkout"
     )
     ap.add_argument(
         "--keep", action="store_true", help="keep the instrumented build and the profiles"
     )
     args = ap.parse_args()
     repo = args.repo.resolve()
-    report = args.report or REPO / "docs-rust" / "coverage.md"
+    report = args.report or REPO / "docs" / "coverage.md"
     gauges = [] if args.gauges == "none" else [g for g in args.gauges.split(",") if g]
     unknown = sorted(set(gauges) - set(GAUGES))
     if unknown:

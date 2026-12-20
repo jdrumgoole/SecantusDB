@@ -25,7 +25,6 @@ def _read_project_version() -> str:
 SECANTUS_VERSION: str = _read_project_version()
 SECANTUS_IS_ALPHA: bool = "a" in SECANTUS_VERSION.split(".")[-1]
 SECANTUS_DOCS_URL: str = "https://secantusdb.com/docs/"
-SECANTUS_RUST_DOCS_URL: str = "https://secantusdb.com/docs/rust/"
 SECANTUS_PYPI_URL: str = "https://pypi.org/project/SecantusDB/"
 SECANTUS_GITHUB_URL: str = "https://github.com/jdrumgoole/SecantusDB"
 # The current Rust-server binary release tag. Bumped as part of each
@@ -112,7 +111,6 @@ JINJA_GLOBALS = {
     "SECANTUS_VERSION": SECANTUS_VERSION,
     "SECANTUS_IS_ALPHA": SECANTUS_IS_ALPHA,
     "SECANTUS_DOCS_URL": SECANTUS_DOCS_URL,
-    "SECANTUS_RUST_DOCS_URL": SECANTUS_RUST_DOCS_URL,
     "SECANTUS_RUST_BINARY_TAG": SECANTUS_RUST_BINARY_TAG,
     "SECANTUS_PG_BINARY_TAG": SECANTUS_PG_BINARY_TAG,
     "SECANTUS_PG_BINARY_URL": SECANTUS_PG_BINARY_URL,

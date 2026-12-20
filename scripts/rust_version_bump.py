@@ -54,7 +54,7 @@ INSTALL_CRATE = {"mdb": "secantus-mdb", "pg": "secantus-pg"}
 # The pages that print an install command. The changelog and the blog are
 # history; the site reads its version from the binary tag in pelicanconf.py,
 # which moves only once the binaries are published.
-DOC_GLOBS = ("README.md", "docs/*.md", "docs-rust/*.md", "crates/*/README.md")
+DOC_GLOBS = ("README.md", "docs/*.md", "crates/*/README.md")
 DOC_HISTORY = {"docs/changelog.md"}
 
 # A SemVer pre-release of the shape the lockstep line uses.

@@ -54,9 +54,10 @@ Python, `secantusdb.MongoServer` does too (or as a child process, with
 `embedded=False`). Standalone
 `secantusd-mdb` archives are attached to the `secantusdb-v*` tags on
 [GitHub Releases](https://github.com/jdrumgoole/SecantusDB/releases). The
-daemon reads a `secantusd.toml` config (see [Configuration](configuration.md))
-and its own docs are in the
-[Rust server docs](https://secantusdb.com/docs/rust/index.html).
+daemon reads a `secantusd.toml` config (see [Configuration](configuration.md));
+running it as a background service is in
+[Running the MongoDB server](running.md), and how its releases are built is
+in [MongoDB server releases](releases.md).
 
 ### PostgreSQL server
 

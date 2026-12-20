@@ -96,7 +96,7 @@ let uri = server.uri();                        // hand this to the mongodb drive
 
 `Server::builder()` sets a persistent store, a port, authentication, TLS and
 the WiredTiger cache: see
-[Embedded in your application](https://secantusdb.com/docs/rust/embedded.html).
+[Embedded in your application](embedded.md).
 `secantus_pg::PgServer` has the same shape (`start()`, `builder()`, `dsn()`,
 `url()`): see
 [The PostgreSQL server](postgres-server.md#embedding-in-a-rust-program).
@@ -126,8 +126,32 @@ tar xzf secantusdb-<version>-x86_64-unknown-linux-gnu.tar.gz
 ./secantusdb-<version>-x86_64-unknown-linux-gnu/secantusd-mdb --version
 ```
 
-The Rust server docs have the full walk-through, including Windows
-([installation](https://secantusdb.com/docs/rust/installation.html)).
+Every `secantusd-mdb` archive is smoke-tested in CI before release: the
+workflow boots the binary and runs a full `pymongo` CRUD round-trip against
+it ([MongoDB server releases](releases.md)).
+
+On **Windows**, `tar` ships with Windows 10 and later, so the `.tar.gz`
+unpacks from PowerShell and you run `secantusd-mdb.exe`. (The `.zip`, from
+the first release after 0.5.3-beta.197, has the same contents and opens in
+Explorer; earlier releases built the `.zip` but never attached it.)
+
+```powershell
+$tag = "secantusdb-v0.5.3-beta.197"
+$stem = "secantusdb-0.5.3-beta.197-x86_64-pc-windows-msvc"
+$base = "https://github.com/jdrumgoole/SecantusDB/releases/download/$tag"
+Invoke-WebRequest "$base/$stem.tar.gz" -OutFile "$stem.tar.gz"
+Invoke-WebRequest "$base/$stem.tar.gz.sha256" -OutFile "$stem.tar.gz.sha256"
+# The .sha256 is in the `<hash>  <filename>` format shasum/sha256sum print:
+(Get-FileHash "$stem.tar.gz" -Algorithm SHA256).Hash -eq `
+  ((Get-Content "$stem.tar.gz.sha256") -split '\s+')[0].ToUpper()
+tar xzf "$stem.tar.gz"                 # unpacks into .\$stem\
+& ".\$stem\secantusd-mdb.exe" --version
+```
+
+The Windows build links the C runtime statically, so it needs no Visual C++
+redistributable — the `.exe` runs on a clean machine. It is currently built
+without PGO, so it is a few percent slower on write-heavy paths than the Linux
+and macOS archives; it is otherwise identical.
 
 On a platform none of these cover (Linux on arm64; `secantusd-pg` on
 Windows), build from crates.io.
@@ -147,7 +171,19 @@ git submodule update --init --recursive   # vendor/wiredtiger
 ```
 
 A development clone builds WiredTiger from source, so a Rust toolchain,
-`cmake`, `ninja`, `swig`, a C/C++ compiler and libclang must be installed.
+`cmake`, `ninja`, `swig`, a C/C++ compiler and libclang (for the WiredTiger
+FFI bindgen) must be installed. The build compiles the vendored WiredTiger
+(`vendor/wiredtiger`, mongodb-8.2.11: WiredTiger 12.0, as `mongod` 8.2 ships
+it) and statically links it, so the resulting binary is self-contained.
+
+The MongoDB server's binary crate is `crates/secantusdb` (its own Cargo
+workspace, since it links WiredTiger). To build a release binary with cargo
+alone:
+
+```bash
+cargo build --release --manifest-path crates/secantusdb/Cargo.toml
+# → crates/secantusdb/target/release/secantusd-mdb
+```
 
 Common workflows:
 

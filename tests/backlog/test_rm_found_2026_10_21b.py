@@ -1,7 +1,7 @@
 """Gap tests for the expression divergences found on 2026-10-21 by probing the
 lines of `secantus-core/src/expressions.rs` that no test executed.
 
-A line-coverage run (`docs-rust/coverage.md`) showed ~1,200 such lines even
+A line-coverage run (`docs/coverage.md`) showed ~1,200 such lines even
 after the generic `tools/probes/agg_expressions.py` sweep; `op_switch` had
 never run at all. `tools/probes/expression_shapes.py` holds the cases written
 against them. Each test here holds the shapes of one root cause and asks

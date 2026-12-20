@@ -192,6 +192,64 @@ def _build_talk_decks() -> None:
             mod.build(deck.name)
 
 
+# The MongoDB server had a docs tree of its own, served at
+# ``/docs/rust/<page>.html`` until it was folded into the main tree. Each old
+# URL keeps answering with a small static page that sends the reader to where
+# the content went: old page name -> page in ``/docs/``.
+RUST_DOCS_REDIRECTS: dict[str, str] = {
+    "index": "index.html",
+    "installation": "installation.html",
+    "running": "running.html",
+    "embedded": "embedded.html",
+    "security": "authentication.html",
+    "recovery": "recovery.html",
+    "conformance": "conformance.html",
+    "coverage": "coverage.html",
+    "architecture": "architecture.html",
+    "releases": "releases.html",
+}
+DOCS_BASE_URL = "https://secantusdb.com/docs/"
+
+_REDIRECT_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>This page has moved</title>
+<link rel="canonical" href="{canonical}">
+<meta http-equiv="refresh" content="0; url={relative}">
+<meta name="robots" content="noindex">
+</head>
+<body>
+<p>This page has moved to <a href="{relative}">{canonical}</a>.</p>
+</body>
+</html>
+"""
+
+
+def _write_rust_docs_redirects(docs_out: Path) -> list[Path]:
+    """Write one redirect page per old ``/docs/rust/`` URL under ``docs_out``.
+
+    ``docs_out`` is the grafted main docs tree; every target must be a page
+    in it, so a renamed or removed target fails the deploy here, not as a
+    redirect to a 404.
+    """
+    rust_out = docs_out / "rust"
+    rust_out.mkdir(parents=True, exist_ok=True)
+    written = []
+    for old, target in RUST_DOCS_REDIRECTS.items():
+        if not (docs_out / target).is_file():
+            raise FileNotFoundError(
+                f"/docs/rust/{old}.html redirects to {target}, which the docs build did not produce"
+            )
+        page = rust_out / f"{old}.html"
+        page.write_text(
+            _REDIRECT_PAGE.format(canonical=DOCS_BASE_URL + target, relative=f"../{target}"),
+            encoding="utf-8",
+        )
+        written.append(page)
+    return written
+
+
 def _load_state() -> dict[str, str]:
     if not STATE_FILE.exists():
         raise SystemExit(f"AWS state file not found at {STATE_FILE}. Run `invoke infra-up` first.")
@@ -281,27 +339,27 @@ def deploy(c: Context) -> None:
     print("=== Building site (prod) ===")
     c.run(PELICAN_PROD_CMD, pty=True)
 
-    # Graft the two Sphinx docs trees into the Pelican output so the
-    # delete-sweeping S3 sync owns /docs/ and /docs/rust/ (anything the
-    # sync doesn't know about it deletes — the docs must ride inside the
-    # build, not be uploaded separately). Both trees build via the main
-    # repo's invoke tasks (-W, no WiredTiger build needed). Built --clean:
+    # Graft the Sphinx docs tree into the Pelican output so the
+    # delete-sweeping S3 sync owns /docs/ (anything the sync doesn't know
+    # about it deletes — the docs must ride inside the build, not be
+    # uploaded separately), with a redirect page for each URL of the
+    # retired /docs/rust/ tree. The docs build via the main repo's invoke
+    # task (-W, no WiredTiger build needed). Built --clean:
     # Sphinx leaves the HTML of a deleted page in _build, and the graft
     # below would publish it again (2026-11-19: the removed Python-server
     # pages stayed live after their sources were deleted).
     main_repo = _main_repo_root() or REPO_ROOT
-    print("=== Building docs trees (main + rust) ===")
+    print("=== Building the docs tree ===")
     c.run(
-        f"cd {shlex.quote(str(main_repo))} && "
-        "uv run --no-sync python -m invoke docs --clean docs-rust --clean",
+        f"cd {shlex.quote(str(main_repo))} && uv run --no-sync python -m invoke docs --clean",
         pty=True,
     )
     docs_out = OUTPUT / "docs"
     if docs_out.exists():
         shutil.rmtree(docs_out)
     shutil.copytree(main_repo / "docs" / "_build" / "html", docs_out)
-    shutil.copytree(main_repo / "docs-rust" / "_build" / "html", docs_out / "rust")
-    print(f"  grafted docs -> {docs_out} and {docs_out / 'rust'}")
+    redirects = _write_rust_docs_redirects(docs_out)
+    print(f"  grafted docs -> {docs_out}, with {len(redirects)} redirects in {docs_out / 'rust'}")
 
     deploy_script = HERE / "infra" / "aws.py"
     print(f"=== Syncing to s3://{bucket}/ ===")

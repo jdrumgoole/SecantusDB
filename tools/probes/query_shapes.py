@@ -1,7 +1,7 @@
 """Hand-built query filters against mongod, for the matcher code no test runs.
 
 A line-coverage run of the Rust MongoDB server on 2026-10-21
-(`docs-rust/coverage.md`) found 478 lines of `secantus-core/src/query.rs`
+(`docs/coverage.md`) found 478 lines of `secantus-core/src/query.rs`
 that the test suites never executed: most of `$jsonSchema`, the argument
 checks of `$type`, `$mod`, `$size` and the bit operators, `$where`, and
 corners of equality and `$expr`. These cases were written against those lines.

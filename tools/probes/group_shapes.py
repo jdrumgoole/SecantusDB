@@ -2,7 +2,7 @@
 against mongod, for the accumulator code no test runs.
 
 A line-coverage run of the Rust MongoDB server on 2026-10-21
-(`docs-rust/coverage.md`) found 455 lines of `secantus-core/src/group.rs`
+(`docs/coverage.md`) found 455 lines of `secantus-core/src/group.rs`
 that the test suites never executed. The cases in `group_shapes_cases.py` were
 written against them.
 
