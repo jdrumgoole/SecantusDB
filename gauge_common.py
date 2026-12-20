@@ -295,3 +295,54 @@ def measured_on() -> str:
         return f"Generated {today} (no raw artifact found on the command line)"
     measured = _dt.datetime.fromtimestamp(newest).date().isoformat()
     return f"Measured {measured} (raw artifact), generated {today}"
+
+
+# The C and C++ gauges build the vendored mongo-c-driver 1.30.8, whose
+# `accept()` probe (src/libmongoc/CMakeLists.txt:453, reached when
+# CHECK_TYPE_SIZE(socklen_t) fails, as it does on the 26.04 runner image)
+# hands try_compile the ONE argument "-Werror -DCMAKE_CXX_LINK_EXECUTABLE=...".
+# CMake 4 reads that as `-W<category>` and refuses it ("The warning category
+# ... is not known"), so both gauges failed to configure on every weekly run
+# from 2026-11-30 (tasks/plan-final.md, Phase 0). The submodule stays
+# unmodified; the gauges build with a pinned CMake 3.31 instead.
+PINNED_CMAKE = "cmake==3.31.6"
+
+
+def pinned_cmake(gauge: str) -> str | None:
+    """Path to the pinned CMake (``SECANTUS_GAUGE_CMAKE`` overrides it), or
+    None, with the reason printed, when uv cannot provide it."""
+    override = os.environ.get("SECANTUS_GAUGE_CMAKE")
+    if override:
+        return override
+    import shutil
+    import sys
+
+    uv = shutil.which("uv")
+    if uv is None:
+        print(
+            f"{gauge}: `uv` not found on PATH; it provides the pinned {PINNED_CMAKE}",
+            file=sys.stderr,
+        )
+        return None
+    found = subprocess.run(
+        [
+            uv,
+            "tool",
+            "run",
+            "--from",
+            PINNED_CMAKE,
+            "python",
+            "-c",
+            "import cmake, os; print(os.path.join(cmake.CMAKE_BIN_DIR, 'cmake'))",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    path = found.stdout.strip()
+    if found.returncode != 0 or not path or not os.path.isfile(path):
+        print(
+            f"{gauge}: could not provide {PINNED_CMAKE} through uv:\n{found.stderr}",
+            file=sys.stderr,
+        )
+        return None
+    return path

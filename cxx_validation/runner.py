@@ -97,14 +97,9 @@ def _verify_secantus_identity(host: str, port: int, gauge: str) -> None:
 
 def _toolchain_ok() -> int | None:
     """Return None if cmake + a C/C++ compiler are present, else an exit code."""
-    if shutil.which("cmake") is None:
-        print(
-            "cxx_validation: `cmake` not found on PATH; install it (and a C++17 "
-            "toolchain + OpenSSL) to build mongocxx (`brew install cmake "
-            "openssl@3` on macOS, `apt-get install -y cmake libssl-dev` on "
-            "Debian/Ubuntu)",
-            file=sys.stderr,
-        )
+    # A pinned CMake 3.31: CMake 4 refuses the C driver's configure
+    # (gauge_common.PINNED_CMAKE says why).
+    if gauge_common.pinned_cmake("cxx_validation") is None:
         return 2
     if not any(shutil.which(cc) for cc in ("c++", "clang++", "g++")):
         print(
@@ -133,7 +128,7 @@ def _ensure_c_driver_install() -> int:
     """Build + install libmongoc into ``_install`` if its CMake config is absent."""
     if (C_INSTALL / "lib" / "cmake" / "mongoc-1.0").is_dir():
         return 0
-    cmake = shutil.which("cmake")
+    cmake = gauge_common.pinned_cmake("cxx_validation")
     assert cmake  # guarded by _toolchain_ok
     print(f"cxx_validation: building + installing libmongoc into {C_INSTALL}", file=sys.stderr)
     rc = _run_build(
@@ -170,7 +165,7 @@ def _ensure_test_binaries() -> int:
     missing = [b for b in TEST_BINARIES if not (TEST_DIR / b).is_file()]
     if not missing:
         return 0
-    cmake = shutil.which("cmake")
+    cmake = gauge_common.pinned_cmake("cxx_validation")
     assert cmake
     if not CXX_BUILD.exists() or not (CXX_BUILD / "CMakeCache.txt").is_file():
         print(f"cxx_validation: configuring mongocxx in {CXX_BUILD}", file=sys.stderr)
