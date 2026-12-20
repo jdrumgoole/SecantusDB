@@ -103,12 +103,6 @@ impl PgHandler {
         Ok(recorded.unwrap_or_else(|| self.session_user_name()))
     }
 
-    /// `pg_class_ownercheck` on relation `key` of `kind`, refused with the
-    /// relation's own `get_relkind_objtype` word.
-    pub(crate) fn check_relation_owner(&self, key: &str, kind: RelKind) -> PgWireResult<()> {
-        self.check_relation_owner_as(key, kind, kind.objtype_word())
-    }
-
     /// `pg_class_ownercheck` on relation `key` of `kind`, refused as `word`
     /// (`relation` for `check_object_ownership`'s rule, trigger, policy,
     /// constraint and column).

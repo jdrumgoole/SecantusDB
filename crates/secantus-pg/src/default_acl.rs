@@ -212,6 +212,7 @@ impl PgHandler {
                 false,
                 &strings(d, "grantees"),
                 d.get_bool("grant_option").unwrap_or(false),
+                false,
             )?;
         }
         Ok(())
