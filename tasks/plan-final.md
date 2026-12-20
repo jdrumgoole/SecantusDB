@@ -445,6 +445,14 @@ A line here is a finding one platform or server session cannot fix itself
   `txn_bytes_dirty` is at most 0.75 of `cache_bytes_dirty_leaf`, so dirty
   bytes the transaction does not own (a non-logged oplog written on another
   session is the first suspect) can decide it.
+- MongoDB server, Linux CI (`mdb-binary (backlog)`, run 50587056796 job
+  156092552547, 2026-12-20, on PR #3872, which changes only the PostgreSQL
+  server; found by the Mac's PostgreSQL session): RM-711's regression test
+  `tests/backlog/test_rm_bucket_catalog.py::test_idle_buckets_expire_past_the_memory_threshold`
+  answered `fewer_buckets_than_opened: False` -- the catalog still held all
+  21 buckets past the memory threshold. The rerun (job 156102257466) passed,
+  so an expiry that depends on timing or on when the memory accounting
+  (RM-710) is read.
 
 ## 7. Decisions (Joe, 2026-12-20)
 
