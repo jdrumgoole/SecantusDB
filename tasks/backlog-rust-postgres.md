@@ -4784,22 +4784,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
 Rust server over the same statements. The gap tests are in
 `tests/backlog/test_rp_found_rp1341.py`.
 
-- [ ] **A failed ALTER TABLE leaves its rows rewritten.** Outside a
-      transaction block, an ALTER TABLE whose later action fails keeps what
-      its earlier ones did to the rows, while the catalog keeps the old
-      shape. `create table c (a int, b int, v int, primary key (a, b))`
-      with two rows of `v = 3`, then `alter table c drop constraint c_pkey,
-      add primary key (v)`: 23505 on both, but here `a` and `b` then read
-      NULL in every row and a duplicate key is admitted; 15.20 changes
-      nothing. This loses data. Each `apply_alter_rows` rewrite is atomic
-      on its own (`replace_table_rows`), the statement is not. The fix runs
-      the whole statement as one transaction, as a block does; the pending
-      catalog entries (`note_uncommitted`), the heap and B-tree models and
-      the write-conflict retry have to follow its rollback. Other
-      multi-write DDL has the same shape (not measured).
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_failed_alter_table_leaves_the_rows_alone
-      Backlog-ID: RP-1579
-
 - [ ] **ON UPDATE CASCADE into a column of the child's PRIMARY KEY is
       XX000.** With `ch (x int references p on update cascade, n int,
       primary key (x, n))`, updating the parent's key re-keys the child's

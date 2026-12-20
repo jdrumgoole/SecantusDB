@@ -946,6 +946,14 @@ pub enum Statement {
         if_not_exists: bool,
         /// `AUTHORIZATION role`: the schema's owner.
         authorization: Option<String>,
+        /// The schema elements, each as SQL with the object it creates named
+        /// in the new schema, in the order PostgreSQL 15 runs them
+        /// (`transformCreateSchemaStmt`: sequences, tables, views, indexes,
+        /// triggers, grants).
+        elements: Vec<String>,
+        /// The first element (in written order) that names its object in
+        /// another schema: 42P15, before any element runs.
+        foreign_schema: Option<String>,
     },
     /// `CREATE TYPE <name> AS (<field type>, ...)` -- a composite type.
     CreateComposite {
@@ -7751,10 +7759,13 @@ fn plan_node(
             } else {
                 c.schemaname.clone()
             };
+            let (elements, foreign_schema) = schema_elements(&name, &c.schema_elts)?;
             Ok(Statement::CreateSchema {
                 name,
                 if_not_exists: c.if_not_exists,
                 authorization,
+                elements,
+                foreign_schema,
             })
         }
         N::CreatedbStmt(c) => {
@@ -60340,4 +60351,61 @@ mod rp1021_commuted_comparison {
             lowered("select * from e where a <> 3")
         );
     }
+}
+
+/// `transformCreateSchemaStmt`: each element's own object is named in the
+/// schema being created (`setSchemaName`), and the elements are sorted into
+/// the order they run: sequences, tables, views, indexes, triggers, grants.
+/// Answers the elements' SQL and the schema the first element naming a
+/// different one gave.
+fn schema_elements(
+    schema: &str,
+    elts: &[pg_query::protobuf::Node],
+) -> Result<(Vec<String>, Option<String>)> {
+    use pg_query::protobuf::node::Node as N;
+    let mut buckets: [Vec<String>; 6] = Default::default();
+    let mut foreign: Option<String> = None;
+    let mut qualify = |rv: &mut Option<pg_query::protobuf::RangeVar>| {
+        if let Some(rv) = rv.as_mut() {
+            if rv.schemaname.is_empty() {
+                rv.schemaname = schema.to_string();
+            } else if rv.schemaname != schema && foreign.is_none() {
+                foreign = Some(rv.schemaname.clone());
+            }
+        }
+    };
+    for elt in elts {
+        let mut elt = elt.clone();
+        let bucket = match elt.node.as_mut() {
+            Some(N::CreateSeqStmt(s)) => {
+                qualify(&mut s.sequence);
+                0
+            }
+            Some(N::CreateStmt(s)) => {
+                qualify(&mut s.relation);
+                1
+            }
+            Some(N::ViewStmt(s)) => {
+                qualify(&mut s.view);
+                2
+            }
+            Some(N::IndexStmt(s)) => {
+                qualify(&mut s.relation);
+                3
+            }
+            Some(N::CreateTrigStmt(s)) => {
+                qualify(&mut s.relation);
+                4
+            }
+            Some(N::GrantStmt(_)) => 5,
+            _ => {
+                return Err(Error::Unsupported(
+                    "this CREATE SCHEMA element is not supported".into(),
+                ))
+            }
+        };
+        let sql = elt.deparse().map_err(|e| Error::Parse(e.to_string()))?;
+        buckets[bucket].push(sql);
+    }
+    Ok((buckets.into_iter().flatten().collect(), foreign))
 }

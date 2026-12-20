@@ -335,10 +335,10 @@ def test_a_restricted_key_changed_only_in_its_blanks_is_refused(
     assert got[4] == ("23503", 'Key (a)=(k) is still referenced from table "ch".')
 
 
-@pytest.mark.backlog("RP-1579")
+@pytest.mark.backlog_fixed("RP-1579")
 def test_a_failed_alter_table_leaves_the_rows_alone(conn: psycopg.Connection) -> None:
     """An ALTER TABLE whose second action fails changes nothing on 15.20.
-    Here, in autocommit, the first action's rewrite of the rows stays."""
+    In autocommit, the first action's rewrite of the rows used to stay."""
     got = _run(
         conn,
         "create table c (a int, b int, v int, primary key (a, b))",

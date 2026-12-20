@@ -26030,6 +26030,54 @@ impl PgHandler {
         self.put_matview(name, &definition, with_data, trees, written.as_deref())
     }
 
+    /// `CreateSchemaCommand`'s elements, each run as a statement of its own
+    /// with the new schema at the front of the search path
+    /// (`PushOverrideSearchPath`), so what an element names unqualified --
+    /// a view's tables, an index's or trigger's table -- is found there
+    /// first. The caller's transaction holds them all: one failing takes
+    /// the schema and every element before it.
+    fn run_schema_elements(&self, schema: &str, elements: &[String]) -> PgWireResult<()> {
+        if elements.is_empty() {
+            return Ok(());
+        }
+        // `CommandCounterIncrement`: the elements see the new schema, the
+        // planner's catalog republished as after a nested DDL (each element
+        // then does the same for the next).
+        bump_catalog_version();
+        self.marks.note_catalog_changed();
+        self.install_user_types();
+        let saved_path = {
+            let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let old = settings
+                .get("search_path")
+                .cloned()
+                .unwrap_or_else(|| "\"$user\", public".into());
+            let front = secantus_pgplan::scalar::quote_identifier(schema);
+            let path = if old.trim().is_empty() {
+                front
+            } else {
+                format!("{front}, {old}")
+            };
+            settings.insert("search_path".into(), path)
+        };
+        let host = PlHost { h: self };
+        let mut out = Ok(());
+        for sql in elements {
+            if let Err(e) = plpgsql_fn::Host::execute(&host, sql, &[], &[]) {
+                let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
+                info.detail = e.detail.map(String::from);
+                out = Err(PgWireError::UserError(Box::new(info)));
+                break;
+            }
+        }
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        match saved_path {
+            Some(p) => settings.insert("search_path".into(), p),
+            None => settings.remove("search_path"),
+        };
+        out
+    }
+
     /// Every recorded policy document.
     pub(crate) fn policy_docs(&self) -> Vec<Document> {
         self.storage
@@ -42224,7 +42272,9 @@ impl PgHandler {
                 }
                 // Not when a transaction is already active on this thread: a
                 // trigger's or MERGE's own writes join the statement they serve.
-                None if (Self::row_write(&stmt) || Self::creates_relation(&stmt))
+                None if (Self::row_write(&stmt)
+                    || Self::creates_relation(&stmt)
+                    || Self::rewrites_relation(&stmt))
                     && !self.storage.in_user_txn() =>
                 {
                     self.run_autocommit_write(stmt, max_rows)
@@ -42306,6 +42356,24 @@ impl PgHandler {
         matches!(stmt, Statement::CreateTable(def, _) if !def.temp)
     }
 
+    /// A statement of several writes outside a block -- an ALTER TABLE's
+    /// rewrites of the rows, the catalog and the indexes; a REFRESH's empty
+    /// and refill; a CREATE SCHEMA's elements -- is ONE transaction, as
+    /// every statement is in PostgreSQL. Run step by step,
+    /// a later action's failure left an earlier one's rewritten rows behind
+    /// a catalog that still described the old shape (RP-1579).
+    fn rewrites_relation(stmt: &Statement) -> bool {
+        match stmt {
+            Statement::AlterTable { .. } => true,
+            // The old rows go before the new are computed: a failure in the
+            // query left the view empty.
+            Statement::RefreshMatView { concurrent, .. } => !concurrent,
+            // The schema and each of its elements.
+            Statement::CreateSchema { elements, .. } => !elements.is_empty(),
+            _ => false,
+        }
+    }
+
     /// A CREATE TABLE that collided with another transaction creating the
     /// same name, once that one has committed: PostgreSQL's insert of the
     /// table's row type into `pg_type` waited on the other's index entry
@@ -42360,6 +42428,39 @@ impl PgHandler {
         info.table = Some("pg_type".into());
         info.constraint = Some("pg_type_typname_nsp_index".into());
         Err(PgWireError::UserError(Box::new(info)))
+    }
+
+    /// `EnumValuesCreate`: each label in turn is checked for length (42602)
+    /// and then inserted into `pg_enum`, whose unique index on `(enumtypid,
+    /// enumlabel)` refuses a label the list already gave (23505).
+    fn check_enum_labels(labels: &[String], oid: i64) -> PgWireResult<()> {
+        for (i, label) in labels.iter().enumerate() {
+            if label.len() > 63 {
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "42602".into(),
+                    format!("invalid enum label \"{label}\""),
+                );
+                info.detail = Some("Labels must be 63 bytes or less.".into());
+                return Err(PgWireError::UserError(Box::new(info)));
+            }
+            if labels[..i].contains(label) {
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "23505".into(),
+                    "duplicate key value violates unique constraint \"pg_enum_typid_label_index\""
+                        .into(),
+                );
+                info.detail = Some(format!(
+                    "Key (enumtypid, enumlabel)=({oid}, {label}) already exists."
+                ));
+                info.schema = Some("pg_catalog".into());
+                info.table = Some("pg_enum".into());
+                info.constraint = Some("pg_enum_typid_label_index".into());
+                return Err(PgWireError::UserError(Box::new(info)));
+            }
+        }
+        Ok(())
     }
 
     fn row_write(stmt: &Statement) -> bool {
@@ -50236,6 +50337,8 @@ impl PgHandler {
                 name,
                 if_not_exists,
                 authorization,
+                elements,
+                foreign_schema,
             } => {
                 let owner = match authorization {
                     Some(role) => self.grantee_name(&role)?,
@@ -50268,6 +50371,16 @@ impl PgHandler {
                 // `create table s.t` after `create schema s` in one block
                 // was 3F000.
                 self.insert_type_doc(Self::SCHEMA_COLLECTION, &name, doc)?;
+                if let Some(other) = foreign_schema {
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "ERROR".into(),
+                        "42P15".into(), // invalid_schema_definition
+                        format!(
+                            "CREATE specifies a schema ({other}) different from the one being created ({name})"
+                        ),
+                    ))));
+                }
+                self.run_schema_elements(&name, &elements)?;
                 Ok(vec![Response::Execution(Tag::new("CREATE SCHEMA"))])
             }
 
@@ -51613,6 +51726,7 @@ impl PgHandler {
                 self.ensure_collection(Self::ENUM_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
                 let oid = self.complete_shell(shell, || self.mint_enum_oid())?;
+                Self::check_enum_labels(&labels, oid)?;
                 let id_key = Self::type_resolution(&schema_name, &name);
                 let doc = bson::doc! {
                     "_id": &id_key,
