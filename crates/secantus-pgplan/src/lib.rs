@@ -7687,7 +7687,7 @@ fn plan_node(
                     resolve_signature_types(ow, lookup)?;
                 }
             }
-            plan_rename(&r)
+            plan_rename(&r, lookup)
         }
         N::AlterDatabaseStmt(a) => {
             let mut options = Vec::new();
@@ -10556,9 +10556,12 @@ fn plan_alter_table(
         .ok_or_else(|| Error::Parse("ALTER TABLE without a relation".into()))?;
     let table = relation.relname.clone();
     // `ALTER VIEW`, and `ALTER TABLE` naming a view (PostgreSQL takes the
-    // forms that make sense for one either way).
+    // forms that make sense for one either way). A partition is read as a
+    // view over its parent, but it is a table: its ALTER TABLE is planned
+    // as one, and the executor refuses the shape changes by name (RP-1963).
+    let partition = || lookup(&table).is_some_and(|d| d.extra.get_str("partition_of").is_ok());
     if a.objtype == ObjectType::ObjectView as i32
-        || (a.objtype == ObjectType::ObjectTable as i32 && is_view(&table))
+        || (a.objtype == ObjectType::ObjectTable as i32 && is_view(&table) && !partition())
     {
         return plan_alter_view(a, &table);
     }
@@ -12826,7 +12829,10 @@ fn constraint_mentions(expression: &str, column: &str) -> bool {
 }
 
 /// `ALTER TABLE ... RENAME TO` and `... RENAME COLUMN ... TO`.
-fn plan_rename(r: &pg_query::protobuf::RenameStmt) -> Result<Statement> {
+fn plan_rename(
+    r: &pg_query::protobuf::RenameStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Result<Statement> {
     if let Some(routine) = alter_routine::plan_rename(r) {
         return routine;
     }
@@ -12907,9 +12913,12 @@ fn plan_rename(r: &pg_query::protobuf::RenameStmt) -> Result<Statement> {
         .as_ref()
         .ok_or_else(|| Error::Parse("RENAME without a relation".into()))?;
     let table = relation.relname.clone();
+    // A partition is read as a view over its parent, but it is a table: its
+    // renames, and its columns', are a table's (RP-1963).
+    let partition = lookup(&table).is_some_and(|d| d.extra.get_str("partition_of").is_ok());
     let on_view = ObjectType::try_from(r.relation_type) == Ok(ObjectType::ObjectView)
         || ObjectType::try_from(r.rename_type) == Ok(ObjectType::ObjectView)
-        || is_view(&table);
+        || (is_view(&table) && !partition);
     let table_form = ObjectType::try_from(r.rename_type) == Ok(ObjectType::ObjectTable)
         || (ObjectType::try_from(r.rename_type) == Ok(ObjectType::ObjectColumn)
             && ObjectType::try_from(r.relation_type) == Ok(ObjectType::ObjectTable));

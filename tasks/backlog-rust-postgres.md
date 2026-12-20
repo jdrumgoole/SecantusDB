@@ -7263,17 +7263,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1449.py`.
 
-- [ ] **ALTER TABLE on a partition is refused as an ALTER VIEW.** `alter
-      table p1449a drop column y` (and `alter column y type bigint`) on a
-      partition of `p1449` is 0A000 `ALTER VIEW ... this action is not
-      supported yet` here; PostgreSQL 15.20 says 42P16 `cannot drop
-      inherited column "y"` (`cannot alter inherited column "y"`).
-      `refuse_partition_shape_change` in `partition.rs` has those messages,
-      but the statement never reaches it: the planner sees the partition as
-      the view over its parent it is installed as.
-      Verify: tests/backlog/test_rp_found_rp1449.py::test_a_partitions_inherited_column_is_refused_by_name
-      Backlog-ID: RP-1963
-
 - [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
       by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
       `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints

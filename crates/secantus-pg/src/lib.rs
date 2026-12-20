@@ -38094,6 +38094,16 @@ impl PgHandler {
     ///
     /// `def` is the shape AFTER the action, which is what the validating
     /// passes (NOT NULL, CHECK) have to judge the rows against.
+    /// The rows an ALTER validates: the table's own, or for a partition its
+    /// rows in the tree's root, shaped as rows of the partition (they are
+    /// stored under the root's fields, not in the partition's own table).
+    fn alter_check_rows(&self, table: &str, before: &TableDef) -> PgWireResult<Vec<Document>> {
+        match self.partition_rows(before)? {
+            Some((root, rows)) => Self::reshape_rows(&root, before, &rows),
+            None => self.table_docs(table),
+        }
+    }
+
     fn apply_alter_rows(
         &self,
         table: &str,
@@ -38213,7 +38223,7 @@ impl PgHandler {
             A::AddForeignKey { fk, .. } => {
                 let mut only = def.clone();
                 only.foreign_keys = vec![fk.clone()];
-                let docs = self.table_docs(table)?;
+                let docs = self.alter_check_rows(table, before)?;
                 self.check_foreign_keys(&only, &docs)
             }
             A::AttachPartition { name, bound } => self.attach_partition(table, name, bound),
@@ -38402,7 +38412,7 @@ impl PgHandler {
             A::AddCheck(check) => {
                 let expr = secantus_pgplan::plan_check_expression(&check.expression, def)
                     .map_err(|e| Self::err(&e))?;
-                for d in self.table_docs(table)? {
+                for d in self.alter_check_rows(table, before)? {
                     let ok =
                         secantus_pgplan::apply_row_expr(&expr, &d).map_err(|e| Self::err(&e))?;
                     // Only FALSE fails it: a NULL result satisfies a CHECK,
@@ -38428,7 +38438,7 @@ impl PgHandler {
                     .column(column)
                     .map(|c| c.field())
                     .unwrap_or_else(|| column.clone());
-                for d in self.table_docs(table)? {
+                for d in self.alter_check_rows(table, before)? {
                     if d.get(&field).is_none_or(|v| *v == Bson::Null) {
                         return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                             "ERROR".into(),

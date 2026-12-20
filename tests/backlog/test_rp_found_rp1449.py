@@ -73,11 +73,12 @@ def test_a_partition_key_column_can_be_neither_dropped_nor_retyped(dsn: str) -> 
     ]
 
 
-@pytest.mark.backlog("RP-1963")
+@pytest.mark.backlog_fixed("RP-1963")
 def test_a_partitions_inherited_column_is_refused_by_name(dsn: str) -> None:
     """A partition's columns are its parent's: dropping or retyping one is
-    42P16 `cannot drop inherited column`; here it is 0A000 `ALTER VIEW ...
-    this action is not supported yet`."""
+    42P16 `cannot drop inherited column`; it used to be 0A000 `ALTER VIEW
+    ... this action is not supported yet`, the planner taking the partition
+    for the view over its parent it is read through."""
     assert _answers(
         dsn,
         [
@@ -94,6 +95,53 @@ def test_a_partitions_inherited_column_is_refused_by_name(dsn: str) -> None:
         "CREATE TABLE",
         ("42P16", 'cannot drop inherited column "y"'),
         ("42P16", 'cannot alter inherited column "y"'),
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1963")
+def test_alter_table_on_a_partition_is_a_tables(dsn: str) -> None:
+    """The rest of ALTER TABLE on a partition, as PostgreSQL 15.20 answers:
+    the checks read the partition's rows (stored in its tree's root, where
+    they used to read none), RENAME COLUMN is refused as inherited, ADD
+    COLUMN is 42809, and the partition itself can be renamed."""
+    assert _answers(
+        dsn,
+        [
+            "drop table if exists pq9",
+            "create table pq9 (x int, y int, z text) partition by list (x)",
+            "create table pq9a partition of pq9 for values in (1)",
+            "alter table pq9a alter column y set default 5",
+            "insert into pq9a(x) values (1)",
+            "alter table pq9a alter column z set not null",
+            "alter table pq9a rename column y to yy",
+            "alter table pq9a add column w int",
+            "alter table pq9a add constraint c2 check (y > 100)",
+            "alter table pq9a add constraint c3 check (y > 100) not valid",
+            "alter table pq9a rename to pq9b",
+            "select * from pq9b",
+            "create table rf9 (y int primary key)",
+            "alter table pq9b add constraint f9 foreign key (y) references rf9",
+            "drop table rf9, pq9",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        "CREATE TABLE",
+        "ALTER TABLE",
+        "INSERT 0 1",
+        ("23502", 'column "z" of relation "pq9a" contains null values'),
+        ("42P16", 'cannot rename inherited column "y"'),
+        ("42809", "cannot add column to a partition"),
+        ("23514", 'check constraint "c2" of relation "pq9a" is violated by some row'),
+        "ALTER TABLE",
+        "ALTER TABLE",
+        [(1, 5, None)],
+        "CREATE TABLE",
+        (
+            "23503",
+            'insert or update on table "pq9b" violates foreign key constraint "f9"',
+        ),
         "DROP TABLE",
     ]
 
