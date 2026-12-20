@@ -50333,6 +50333,10 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
             Ok(ObjectType::ObjectTrigger) => return Ok(Statement::DropSkipped("DROP TRIGGER")),
             Ok(ObjectType::ObjectRule) => return Ok(Statement::DropSkipped("DROP RULE")),
             Ok(ObjectType::ObjectPolicy) => return Ok(Statement::DropSkipped("DROP POLICY")),
+            // Every operand list named a type the path does not reach, each
+            // noticed and skipped under IF EXISTS (RP-1927).
+            Ok(ObjectType::ObjectOperator) => return Ok(Statement::DropSkipped("DROP OPERATOR")),
+            Ok(ObjectType::ObjectAggregate) => return Ok(Statement::DropSkipped("DROP AGGREGATE")),
             _ => {}
         }
     }

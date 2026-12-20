@@ -975,7 +975,9 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         // the path does not reach is 42704 with no position; a DROP's IF
         // EXISTS makes that its notice and skips the routine
         // (`does_not_exist_skipping`).
-        N::DropStmt(d) if crate::routine_object_type(d.remove_type) => {
+        N::DropStmt(d)
+            if crate::routine_object_type(d.remove_type) || signed_object(d.remove_type) =>
+        {
             let mut kept = Vec::with_capacity(d.objects.len());
             for mut o in std::mem::take(&mut d.objects) {
                 match routine_signature(&mut o, &object) {
@@ -1016,6 +1018,40 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         N::GrantStmt(g) if crate::routine_object_type(g.objtype) => {
             for o in &mut g.objects {
                 routine_signature(o, &object)?;
+            }
+        }
+        // Nor CREATE OPERATOR's operand types or CREATE AGGREGATE's
+        // argument and state types, which `DefineOperator` /
+        // `DefineAggregate` look up with `typenameTypeId`, through the path
+        // (RP-1927). The support functions are then found by those types.
+        N::DefineStmt(d) => {
+            for a in &mut d.args {
+                match a.node.as_mut() {
+                    Some(N::List(l)) => {
+                        for p in &mut l.items {
+                            if let Some(N::FunctionParameter(fp)) = p.node.as_mut() {
+                                if let Some(tn) = fp.arg_type.as_mut() {
+                                    resolve(tn)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(N::FunctionParameter(fp)) => {
+                        if let Some(tn) = fp.arg_type.as_mut() {
+                            resolve(tn)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for e in &mut d.definition {
+                if let Some(N::DefElem(de)) = e.node.as_mut() {
+                    if let Some(N::TypeName(tn)) =
+                        de.arg.as_deref_mut().and_then(|a| a.node.as_mut())
+                    {
+                        resolve(tn)?;
+                    }
+                }
             }
         }
         N::AlterDomainStmt(a) => type_name_list(&mut a.type_name, &object)?,
@@ -1193,6 +1229,16 @@ fn type_object(
 
 /// Resolve the argument types of a statement's routine object (an
 /// `ObjectWithArgs`), as `LookupFuncWithArgs` looks each up.
+/// An operator or an aggregate, named with its argument types as a routine
+/// is (`ObjectWithArgs`).
+fn signed_object(t: i32) -> bool {
+    use pg_query::protobuf::ObjectType;
+    matches!(
+        ObjectType::try_from(t),
+        Ok(ObjectType::ObjectOperator | ObjectType::ObjectAggregate)
+    )
+}
+
 fn routine_signature(
     o: &mut pg_query::protobuf::Node,
     resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,

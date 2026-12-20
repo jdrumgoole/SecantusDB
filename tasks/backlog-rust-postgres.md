@@ -7195,22 +7195,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **CREATE / DROP OPERATOR and CREATE / DROP AGGREGATE do not find a
-      type on a non-public path.** With `e` an enum of `s` and `s` on the
-      path, `create operator ### (leftarg = e, rightarg = e, function = eq)`
-      and `create aggregate ag(e) (sfunc = sf, stype = int)` are 42883 on
-      their support function, `drop operator ### (e, e)` and `drop aggregate
-      ag(e)` 42883; PostgreSQL 15.20 makes and drops each. And with a type
-      only `public` holds and `public` off the path, DROP OPERATOR / DROP
-      AGGREGATE IF EXISTS notice `operator ... does not exist, skipping`
-      where PostgreSQL notices `type "h" does not exist, skipping`.
-      `resolve_type_names` (`schemas.rs`) resolves a routine's signature
-      since RP-1396, not a DefineStmt's `leftarg` / `rightarg` / argument
-      types or an operator's / aggregate's ObjectWithArgs; the executor's
-      operator and aggregate catalogs would then key the resolved names, as
-      functions' do.
-      Verify: tests/backlog/test_rp_found_rp1396.py::test_path_type_in_operator_and_aggregate
-      Backlog-ID: RP-1927
 - [ ] **CREATE OPERATOR does not check its FUNCTION's signature.**
       `create operator #-# (leftarg = text, rightarg = text, function =
       int4eq)` is made; PostgreSQL 15.20 refuses it 42883 `function
