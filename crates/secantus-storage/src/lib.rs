@@ -21202,6 +21202,14 @@ impl Storage {
         let Some(ident) = index_ident(session, db, coll, &desc.name)? else {
             return Err(index_gone());
         };
+        // An index the snapshot holds was read through the snapshot, which
+        // sees this transaction's own deletes; only one built after it has
+        // entries the snapshot cannot see.
+        let snapshot_ident = effective_placement(session, db, coll)?
+            .and_then(|p| p.indexes.get(&desc.name).cloned());
+        if snapshot_ident.as_deref() == Some(ident.as_str()) {
+            return Ok(false);
+        }
         let committed = self.pooled_session()?;
         let cur = match committed.open_cursor(&mdb_catalog::table_uri(&ident), None) {
             Ok(c) => c,
@@ -21527,10 +21535,14 @@ impl Storage {
         // Only over the same table: a collection rewritten since the
         // snapshot (a new table) has indexes over the new table's rows, not
         // the rows this write puts in the table its snapshot names.
-        let ident = |s: &Session| -> Result<Option<String>> {
-            Ok(effective_placement(s, db, coll)?.map(|p| p.ident))
-        };
-        if ident(&committed)? != ident(session)? {
+        let mine = effective_placement(session, db, coll)?;
+        let theirs = effective_placement(&committed, db, coll)?;
+        if mine.as_ref().map(|p| &p.ident) != theirs.as_ref().map(|p| &p.ident) {
+            return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
+        }
+        // Nothing built or dropped since the snapshot: its own catalog is
+        // the committed one, and its own reads see its own deletes.
+        if mine.as_ref().map(|p| &p.indexes) == theirs.as_ref().map(|p| &p.indexes) {
             return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
         }
         let catalog = WriteCatalog::enter(&committed, db, coll)?;
