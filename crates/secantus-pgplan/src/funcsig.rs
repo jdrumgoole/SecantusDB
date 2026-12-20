@@ -103,6 +103,12 @@ fn is_array(t: &str) -> bool {
     array_elem(t).is_some()
 }
 
+/// Can an argument of type `arg` (`unknown` for an untyped literal) go
+/// where `param` is declared, by an implicit cast?
+pub(crate) fn implicitly_accepts(param: &str, arg: &str) -> bool {
+    accepts(param, arg)
+}
+
 /// Can an argument of type `arg` go where `param` is declared?
 fn accepts(param: &str, arg: &str) -> bool {
     if arg.is_empty() || arg == "unknown" || param == arg {

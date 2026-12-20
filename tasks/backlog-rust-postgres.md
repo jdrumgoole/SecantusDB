@@ -2301,54 +2301,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **`pg_database_size` of another database answers the current one's
-      size.** PostgreSQL 15.20 sums each database's own directory
-      (`calculate_database_size`): on a fresh cluster `template0` is
-      7,684,611 bytes and `postgres` 7,847,271, and a table written in
-      `postgres` moves only `postgres`'s. Here `size_call_here` answers
-      every existing database with 7 MiB plus the CURRENT database's
-      tables' encoded bytes in 8 kB pages (`shared_table_defs`), so
-      `template0`, `template1` and `postgres` all read the same, and none
-      follows PostgreSQL's arithmetic (its heap and index pages, the
-      free-space and visibility maps, `pg_internal.init`, `PG_VERSION`).
-      A faithful size reads the named database's own namespace and sums
-      its relations as `pg_relation_size` already pages them.
-      Verify: tests/backlog/test_rp_database_size.py::test_another_database_has_its_own_size
-      Backlog-ID: RP-2004
-- [ ] **`pg_terminate_backend` and `pg_cancel_backend` work only as a bare
-      select-list call.** PostgreSQL 15.19 (2026-12-04): the idiomatic
-      `select pg_terminate_backend(pid) from pg_stat_activity where ...`
-      signals each row's backend, and a call inside an expression
-      (`select pg_terminate_backend(pid) is true`) answers too. Here both
-      are 0A000 `function pg_terminate_backend(integer) is not supported
-      yet`: the call is answered by the executor (`ConstCol::
-      TerminateBackend` / `CancelBackend`), which only the FROM-less select
-      list reaches. Found while working RP-1537.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_signal_function_over_rows
-      Backlog-ID: RP-2006
-- [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
-      15.20 (private cluster, 2026-11-30) refuses a negative one before
-      it signals anything (22003 `"timeout" must not be negative`, the
-      session lives on), and with a positive one waits until the process
-      is gone; when the time passes first, its source answers false with
-      a WARNING (`pg_wait_until_termination`; not measured). Here the
-      planner reads only the first argument, so `pg_terminate_backend(pid, -1)` ends the session and a
-      positive timeout returns at once. The fix carries the second
-      argument (positional or named) to the executor and waits there,
-      interruptibly, for a client backend's or a launcher's exit; found
-      while working RP-1323.
-      A fix (`476e0ef13`, 2026-12-04) was reverted from pg-batch: its
-      snapshot PR #3555 failed the psycopg gauge (run 47416943624), with
-      `test_concurrency_async.py::test_type_error_shadow` timing out at
-      20 s in the clear and over TLS and `test_concurrent_close[asyncio]`
-      over 2 s over TLS. Both passed on every earlier run of that job. The
-      suspect is the pgwire hunk that drops the connection's handlers
-      before `lingering_close`: `PgHandler`'s `Drop` (temp tables, locks,
-      storage) then runs inside the connection's task while a statement of
-      the session may still be running. Run `./inv validate-psycopg-rust
-      --tls` (or `psycopg-tls.yml`) on any next attempt.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_negative_terminate_timeout_is_refused
-      Backlog-ID: RP-1537
 - [ ] **The ICU collations, and every later `initdb` object, keep the
       reference cluster's oids whatever the host's locales.** A fresh
       server now imports the host's libc locales as `initdb` does

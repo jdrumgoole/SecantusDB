@@ -4009,12 +4009,16 @@ pub enum ConstCol {
         table: Box<ConstCol>,
         column: Box<ConstCol>,
     },
-    /// `pg_terminate_backend(pid)` -- terminate the backend with that PID. The
-    /// argument is itself a `ConstCol` because it may be a literal, a bound
-    /// parameter, or a nested `pg_backend_pid()` (the common `SELECT
-    /// pg_terminate_backend(pg_backend_pid())`), all of which the server
-    /// resolves at execution.
-    TerminateBackend(Box<ConstCol>),
+    /// `pg_terminate_backend(pid, timeout)` -- terminate the backend with
+    /// that PID, then wait up to `timeout` milliseconds (`int8`, default 0:
+    /// no wait) for it to exit. The PID is itself a `ConstCol` because it
+    /// may be a literal, a bound parameter, or a nested `pg_backend_pid()`
+    /// (the common `SELECT pg_terminate_backend(pg_backend_pid())`), all of
+    /// which the server resolves at execution.
+    TerminateBackend {
+        pid: Box<ConstCol>,
+        timeout: Box<ConstCol>,
+    },
     /// `pg_cancel_backend(pid)` -- cancel that backend's running statement.
     /// Same argument shapes as `TerminateBackend`.
     CancelBackend(Box<ConstCol>),
@@ -39611,9 +39615,11 @@ fn plan_const_target(
             // error, in a Describe's plan).
             // The storage-size and advisory-lock functions, answered by
             // the executor.
-            if let Some(ty) = correlated::executor_function_type(&name)
-                .filter(|_| correlated::executor_answers(name.as_str()))
-            {
+            if let Some(ty) = correlated::executor_function_type(&name).filter(|_| {
+                correlated::executor_answers(name.as_str())
+                    && name != "pg_terminate_backend"
+                    && name != "pg_cancel_backend"
+            }) {
                 let out = if rt.name.is_empty() {
                     name.clone()
                 } else {
@@ -39712,10 +39718,10 @@ fn plan_const_target(
                 return Ok(());
             }
             if name == "pg_terminate_backend" || name == "pg_cancel_backend" {
-                let arg = f
-                    .args
-                    .first()
-                    .ok_or_else(|| Error::Unsupported(format!("{name}() without a PID")))?;
+                let slots = signal_call_slots(&name, f, params)?;
+                let Some(arg) = slots[0] else {
+                    unreachable!("signal_call_slots fills the pid")
+                };
                 // The PID may itself be `pg_backend_pid()` -- resolve that
                 // nesting into a `BackendPid` the server fills in, so the
                 // idiomatic `pg_terminate_backend(pg_backend_pid())` works.
@@ -39745,7 +39751,14 @@ fn plan_const_target(
                     if name == "pg_cancel_backend" {
                         ConstCol::CancelBackend(Box::new(inner))
                     } else {
-                        ConstCol::TerminateBackend(Box::new(inner))
+                        ConstCol::TerminateBackend {
+                            pid: Box::new(inner),
+                            // The default is 0: signal, and do not wait.
+                            timeout: Box::new(ConstCol::Value(match slots[1] {
+                                Some(node) => const_value(node, params)?,
+                                None => Bson::Int64(0),
+                            })),
+                        }
                     },
                     "bool".to_string(),
                     -1,
@@ -52557,6 +52570,81 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// `pg_terminate_backend(pid integer, timeout bigint DEFAULT 0)` and
+/// `pg_cancel_backend(pid integer)` resolved as `func_get_detail` resolves
+/// them: each argument's node in its parameter's slot, or 42883 naming the
+/// call's argument types when no overload takes them. The pid slot is
+/// always filled on success.
+fn signal_call_slots<'a>(
+    name: &str,
+    f: &'a pg_query::protobuf::FuncCall,
+    params: &[Bson],
+) -> Result<Vec<Option<&'a pg_query::protobuf::Node>>> {
+    use pg_query::protobuf::node::Node as N;
+    // `pg_terminate_backend(pid integer, timeout bigint DEFAULT
+    // 0)`: its arguments by position or by name
+    // (`ParseFuncOrColumn`); `pg_cancel_backend(pid integer)`.
+    let params_of: &[(&str, &str)] = if name == "pg_terminate_backend" {
+        &[("pid", "int4"), ("timeout", "int8")]
+    } else {
+        &[("pid", "int4")]
+    };
+    // Each argument's static type, `unknown` for an untyped
+    // literal or NULL, as resolution sees it.
+    let type_of = |node: &pg_query::protobuf::Node| -> String {
+        match node.node.as_ref() {
+            Some(N::AConst(c))
+                if c.isnull || matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))) =>
+            {
+                "unknown".to_string()
+            }
+            _ => {
+                let v = correlated::without_side_effects(|| const_value(node, params))
+                    .unwrap_or(Bson::Null);
+                static_type(node, &v)
+            }
+        }
+    };
+    let mut slots: Vec<Option<&pg_query::protobuf::Node>> = vec![None; params_of.len()];
+    let mut fits = f.args.len() <= params_of.len();
+    let mut shown = Vec::with_capacity(f.args.len());
+    for (i, a) in f.args.iter().enumerate() {
+        let (label, slot, node) = match a.node.as_ref() {
+            Some(N::NamedArgExpr(na)) => (
+                Some(na.name.as_str()),
+                params_of.iter().position(|(n, _)| *n == na.name),
+                na.arg.as_deref(),
+            ),
+            _ => (None, Some(i), Some(a)),
+        };
+        let ty = node.map(&type_of).unwrap_or_else(|| "unknown".to_string());
+        match slot {
+            Some(s)
+                if s < slots.len()
+                    && slots[s].is_none()
+                    && funcsig::implicitly_accepts(params_of[s].1, &ty) =>
+            {
+                slots[s] = node;
+            }
+            _ => fits = false,
+        }
+        let ty = display_type(&ty);
+        shown.push(match label {
+            Some(l) => format!("{l} => {ty}"),
+            None => ty,
+        });
+    }
+    // `func_get_detail` finds no candidate: 42883 naming the
+    // call's argument types (and names) as written.
+    if !fits || slots[0].is_none() {
+        return Err(Error::UndefinedFunction(format!(
+            "function {name}({}) does not exist",
+            shown.join(", ")
+        )));
+    }
+    Ok(slots)
+}
+
 /// Evaluate a constant expression. The evaluator asks `static_type` about
 /// each operand at every level, and each ask walks the subtree beneath it,
 /// so a long `a || b || c ...` cost O(n^2) -- 1,000 terms took most of a
@@ -53685,11 +53773,26 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             };
         }
         if let Some(name) = func_name(f).filter(|n| correlated::executor_answers(n.as_str())) {
-            let args = f
-                .args
-                .iter()
-                .map(|a| const_value(a, params))
-                .collect::<Result<Vec<_>>>()?;
+            // The signal functions resolve their arguments by type and by
+            // name first, as the bare select list does: a call no overload
+            // takes is 42883, never a signal.
+            let args = if name == "pg_terminate_backend" || name == "pg_cancel_backend" {
+                signal_call_slots(&name, f, params)?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, node)| match node {
+                        Some(node) => const_value(node, params),
+                        // The timeout's default is 0: signal, and do not wait.
+                        None if i == 1 => Ok(Bson::Int64(0)),
+                        None => Ok(Bson::Null),
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                f.args
+                    .iter()
+                    .map(|a| const_value(a, params))
+                    .collect::<Result<Vec<_>>>()?
+            };
             return correlated::call_sequence(&name, &args);
         }
         refuse_untyped_any_args(f)?;

@@ -26447,10 +26447,16 @@ impl PgHandler {
             // no database has (`calculate_database_size` finds no
             // directory), and both are strict (RP-1536).
             let databases = self.databases.all(&self.storage)?;
-            let exists = match args.first() {
+            let target = match args.first() {
                 None | Some(Bson::Null) => return Ok(Bson::Null),
-                Some(Bson::Int32(oid)) => databases.iter().any(|d| d.oid == i64::from(*oid)),
-                Some(Bson::Int64(oid)) => databases.iter().any(|d| d.oid == *oid),
+                Some(Bson::Int32(oid)) => databases
+                    .iter()
+                    .find(|d| d.oid == i64::from(*oid))
+                    .map(|d| d.name.clone()),
+                Some(Bson::Int64(oid)) => databases
+                    .iter()
+                    .find(|d| d.oid == *oid)
+                    .map(|d| d.name.clone()),
                 Some(other) => {
                     let wanted = secantus_pgplan::value_text(other);
                     if !databases.iter().any(|d| d.name == wanted) {
@@ -26460,15 +26466,42 @@ impl PgHandler {
                             format!("database \"{wanted}\" does not exist"),
                         ));
                     }
-                    true
+                    Some(wanted)
                 }
             };
-            if !exists {
+            let Some(target) = target else {
                 return Ok(Bson::Null);
-            }
+            };
+            // Each database's size is its own (`calculate_database_size`
+            // sums the database's own directory): the current one's tables
+            // through this session's catalog, another's through the
+            // catalog its own namespace keeps (RP-2004).
             let mut total = 7 * 1024 * 1024;
-            for def in self.shared_table_defs()?.iter() {
-                total += pages(table_bytes(&def.name)?);
+            if target == self.db() {
+                for def in self.shared_table_defs()?.iter() {
+                    total += pages(table_bytes(&def.name)?);
+                }
+            } else {
+                let raw = self
+                    .storage
+                    .find_matching(&target, CATALOG_COLLECTION, &Document::new())
+                    .map_err(|e| Self::user_error("XX000", e.to_string()))?;
+                for b in raw {
+                    let Some(def) = decode_doc(&b)
+                        .ok()
+                        .and_then(|d| TableDef::from_document(&d))
+                    else {
+                        continue;
+                    };
+                    let bytes: i64 = self
+                        .storage
+                        .find_matching(&target, &def.name, &Document::new())
+                        .map_err(|e| Self::user_error("XX000", e.to_string()))?
+                        .iter()
+                        .map(|b| b.len() as i64)
+                        .sum();
+                    total += pages(bytes);
+                }
             }
             return Ok(Bson::Int64(total));
         }
@@ -39890,6 +39923,23 @@ impl PgHandler {
         if name == "pg_has_role" {
             return self.has_role_call(args);
         }
+        if name == "pg_terminate_backend" || name == "pg_cancel_backend" {
+            // The same call the bare select list makes, reached from any
+            // expression and once per row (RP-2006).
+            let inner = ConstCol::Value(args.first().cloned().unwrap_or(Bson::Null));
+            let col = if name == "pg_terminate_backend" {
+                ConstCol::TerminateBackend {
+                    pid: Box::new(inner),
+                    // The default is 0: signal, and do not wait.
+                    timeout: Box::new(ConstCol::Value(
+                        args.get(1).cloned().unwrap_or(Bson::Int64(0)),
+                    )),
+                }
+            } else {
+                ConstCol::CancelBackend(Box::new(inner))
+            };
+            return self.resolve_const_col(&col);
+        }
         if name == "pg_describe_object" {
             return self.within_block(|| self.describe_object_call(args));
         }
@@ -43319,8 +43369,33 @@ impl PgHandler {
                 "XX000".into(), // internal_error
                 "a FROM column outside its source".into(),
             )))),
-            ConstCol::TerminateBackend(inner) | ConstCol::CancelBackend(inner) => {
-                let terminate = matches!(col, ConstCol::TerminateBackend(_));
+            ConstCol::TerminateBackend { pid: inner, .. } | ConstCol::CancelBackend(inner) => {
+                let terminate = matches!(col, ConstCol::TerminateBackend { .. });
+                // `pg_terminate_backend`'s timeout, in milliseconds. The
+                // function is STRICT: a NULL argument is a NULL answer
+                // before anything is checked or signalled.
+                let timeout = match col {
+                    ConstCol::TerminateBackend { timeout, .. } => {
+                        match self.resolve_const_col(timeout)? {
+                            Bson::Null => return Ok(Bson::Null),
+                            Bson::Int64(t) => t,
+                            Bson::Int32(t) => i64::from(t),
+                            Bson::String(t) => t.trim().parse::<i64>().map_err(|_| {
+                                Self::user_error(
+                                    "22P02",
+                                    format!("invalid input syntax for type bigint: \"{t}\""),
+                                )
+                            })?,
+                            other => {
+                                return Err(Self::user_error(
+                                    "22023", // invalid_parameter_value
+                                    format!("pg_terminate_backend() timeout must be a bigint, not {other}"),
+                                ));
+                            }
+                        }
+                    }
+                    _ => 0,
+                };
                 let name = if terminate {
                     "pg_terminate_backend"
                 } else {
@@ -43343,7 +43418,22 @@ impl PgHandler {
                     }
                 };
                 let target = i32::try_from(target).unwrap_or(0);
-                self.signal_backend(target, terminate).map(Bson::Boolean)
+                // `pg_terminate_backend` refuses a negative timeout before
+                // it signals anything.
+                if timeout < 0 {
+                    return Err(Self::user_error(
+                        "22003",
+                        "\"timeout\" must not be negative".into(),
+                    ));
+                }
+                let sent = self.signal_backend(target, terminate)?;
+                // Wait only on success and if actually requested.
+                if sent && timeout > 0 {
+                    return self
+                        .wait_until_termination(target, timeout)
+                        .map(Bson::Boolean);
+                }
+                Ok(Bson::Boolean(sent))
             }
         }
     }
@@ -43401,6 +43491,78 @@ impl PgHandler {
         // is dropped, as PostgreSQL drops one).
         entry.wake.notify_one();
         Ok(true)
+    }
+
+    /// `pg_wait_until_termination`: wait for `pid` to exit, in steps of at
+    /// most 100 ms, until `timeout` milliseconds have been waited. True once
+    /// it has gone (`kill(pid, 0)` finds no process); false, with a WARNING,
+    /// when the time runs out first. A cancel, a terminate of this backend
+    /// or `statement_timeout` ends the wait (`CHECK_FOR_INTERRUPTS`).
+    fn wait_until_termination(&self, pid: i32, timeout: i64) -> PgWireResult<bool> {
+        let mut waittime: i64 = 100;
+        let mut remaining = timeout;
+        loop {
+            if remaining < waittime {
+                waittime = remaining;
+            }
+            if !self.process_exists(pid) {
+                return Ok(true);
+            }
+            self.check_cancel()?;
+            // `WaitLatch` for `waittime`: the latch is set by an interrupt,
+            // which the next round's `CHECK_FOR_INTERRUPTS` takes.
+            let until = std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::try_from(waittime).unwrap_or(0));
+            loop {
+                self.send_live_notices();
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() || self.interrupt_pending() {
+                    break;
+                }
+                blocking_wait(|| std::thread::sleep(left.min(std::time::Duration::from_millis(5))));
+            }
+            remaining -= waittime;
+            if remaining <= 0 {
+                break;
+            }
+        }
+        let mut info = ErrorInfo::new(
+            "WARNING".into(),
+            "01000".into(), // warning
+            format!(
+                "backend with PID {pid} did not terminate within {timeout} {}",
+                if timeout == 1 {
+                    "millisecond"
+                } else {
+                    "milliseconds"
+                }
+            ),
+        );
+        info.routine = Some("pg_wait_until_termination".into());
+        self.queue_notice(info);
+        Ok(false)
+    }
+
+    /// `kill(pid, 0)` succeeds: a client backend or a background process
+    /// with that pid is running.
+    fn process_exists(&self, pid: i32) -> bool {
+        backend_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&pid)
+            || background::exists(&self.storage, pid)
+    }
+
+    /// A cancel or terminate of this backend has arrived and not yet been
+    /// taken: what sets a waiting backend's latch.
+    fn interrupt_pending(&self) -> bool {
+        self.backend
+            .terminate
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .backend
+                .cancel
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn warn_not_a_backend(&self, pid: i32) {
