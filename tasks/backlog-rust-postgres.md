@@ -3561,21 +3561,6 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_an_aggregate_over_a_function_reads_its_scan
       Backlog-ID: RP-2144
 
-- [ ] **A GROUP BY of a table's primary key prints every other column
-      the query names in its Group Key.** `explain (costs off) select a, b
-      from k group by a` (`k_pkey` on `a`) prints `Group Key: a, b`, as
-      does `select a, count(b) from k group by a`, where `b` is only an
-      aggregate's argument; PostgreSQL 15.20 prints `Group Key: a` for
-      both. RP-280 accepts a column functionally dependent on the grouped
-      primary key by adding it to the GROUP BY
-      (`secantus-pgplan/src/functional_grouping.rs`), which leaves the
-      groups as they were but not the plan; PostgreSQL only checks the
-      dependency (`check_functional_grouping`, recording the constraint in
-      `query->constraintDeps`) and groups by the written key. The answers
-      already match. Found while working RP-2146.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a primary key grouping keeps its written key under an aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a primary key grouping keeps its written key]
-      Backlog-ID: RP-2147
-
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs
       off) select 1 + (select 2)` prints `Output: NULL::integer`, and

@@ -13409,7 +13409,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # A column of a table grouped by its primary key is added to the GROUP
     # BY, which the Group Key prints, even inside an aggregate (RP-2147).
     "a primary key grouping keeps its written key under an aggregate": (
-        "RP-2147",
+        "RP-2147:fixed",
         _ANALYSED,
         "explain (costs off) select a, count(b) from k group by a",
         [
@@ -13419,7 +13419,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a primary key grouping keeps its written key": (
-        "RP-2147",
+        "RP-2147:fixed",
         _ANALYSED,
         "explain (costs off) select a, b from k group by a",
         [

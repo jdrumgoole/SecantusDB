@@ -69431,6 +69431,7 @@ impl PgHandler {
                         explain: None,
                         pg_type: "int4".into(),
                         typmod: -1,
+                        dependent: false,
                     }]
                 } else {
                     set.iter().map(|&i| slim.group_by[i].clone()).collect()
@@ -69744,6 +69745,7 @@ impl PgHandler {
                     explain: None,
                     pg_type: "int4".into(),
                     typmod: -1,
+                    dependent: false,
                 }]
             } else {
                 set.iter().map(|&i| agg.group_by[i].clone()).collect()
