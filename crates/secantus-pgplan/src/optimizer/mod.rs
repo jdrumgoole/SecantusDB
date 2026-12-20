@@ -9,6 +9,7 @@
 //! statements this planner takes, and [`PlannerMode`] how the server uses
 //! it while the port grows.
 
+pub mod clausesel;
 pub mod pathnodes;
 pub mod plancat;
 
