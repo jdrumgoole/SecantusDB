@@ -26,7 +26,14 @@
     <script src="/static/js/modal-shell.js" defer></script>
     <script src="/static/js/alpine.min.js" defer></script>
   </head>
-  <body>
+  {# Every request htmx makes carries the console's token in the
+     X-Admin-Token header: one that changes something must carry it there
+     or in a form field (Gate::allows_write), since the cookie is attached
+     by the browser to any site's request. Fragments htmx swaps in later
+     (the modals) inherit the attribute from here. htmx sends it only to
+     this console: it refuses requests to another origin
+     (``selfRequestsOnly``, its default). #}
+  <body hx-headers='{"X-Admin-Token": "{{ form_token }}"}'>
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-mark">●</span>
@@ -41,7 +48,7 @@
           <li class="nav-server">{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Server</span>{% else %}<a href="/server" class="{% if active == 'server' %}nav-current{% endif %}">Server</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Dashboard</span>{% else %}<a href="/" class="{% if active == 'dashboard' %}nav-current{% endif %}">Dashboard</a>{% endif %}</li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Query</span></li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Insert</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Insert</span>{% else %}<a href="/insert" class="{% if active == 'insert' %}nav-current{% endif %}">Insert</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Databases</span>{% else %}<a href="/db" class="{% if active == 'databases' %}nav-current{% endif %}">Databases</a>{% endif %}</li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Users</span></li>
           <li class="nav-sub"><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Roles</span></li>

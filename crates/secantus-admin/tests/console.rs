@@ -49,6 +49,10 @@ struct Fake {
     users: Mutex<BTreeMap<(String, String), User>>,
     /// How many connections were opened.
     connections: Mutex<usize>,
+    /// A document another client writes just before the next `update` is
+    /// applied, in place of the one with its `_id`: a change that lands
+    /// between the console's read and its write.
+    meanwhile: Mutex<Option<Document>>,
     /// This fake, for the connections it opens.
     me: Weak<Fake>,
 }
@@ -158,6 +162,11 @@ impl Connection for FakeConnection {
             // Anyone may ask; the answer is what they may see.
             (Some(_), "listDatabases") => true,
             (Some(_), "serverStatus") => false,
+            // `reader` reads.
+            (
+                Some(_),
+                "insert" | "update" | "delete" | "create" | "collMod" | "renameCollection",
+            ) => false,
             (Some(dbs), _) => dbs.iter().any(|d| d == db),
         };
         if !allowed {
@@ -182,18 +191,51 @@ fn order(a: &Bson, b: &Bson) -> std::cmp::Ordering {
     }
 }
 
+/// An integer of either width.
+fn integer(value: &Bson) -> Option<i64> {
+    match value {
+        Bson::Int32(n) => Some(i64::from(*n)),
+        Bson::Int64(n) => Some(*n),
+        _ => None,
+    }
+}
+
 fn matches(doc: &Document, filter: &Document) -> bool {
-    filter.iter().all(|(key, want)| match (doc.get(key), want) {
-        (Some(have), Bson::Document(ops)) if ops.keys().all(|k| k.starts_with('$')) => {
-            ops.iter().all(|(op, bound)| match op.as_str() {
-                "$gt" => order(have, bound).is_gt(),
-                "$lt" => order(have, bound).is_lt(),
-                other => panic!("the fake has no {other}"),
-            })
+    filter.iter().all(|(key, want)| {
+        if key == "$expr" {
+            // The one expression the console sends: the whole document is
+            // still this one, fields in this order.
+            let args = want.as_document().unwrap().get_array("$eq").unwrap();
+            assert_eq!(args[0], Bson::String("$$ROOT".to_string()));
+            let literal = args[1]
+                .as_document()
+                .unwrap()
+                .get_document("$literal")
+                .unwrap();
+            return doc.iter().eq(literal.iter());
         }
-        (Some(have), want) => have == want,
-        (None, _) => false,
+        match (doc.get(key), want) {
+            (Some(have), Bson::Document(ops))
+                if !ops.is_empty() && ops.keys().all(|k| k.starts_with('$')) =>
+            {
+                ops.iter().all(|(op, bound)| match op.as_str() {
+                    "$gt" => order(have, bound).is_gt(),
+                    "$lt" => order(have, bound).is_lt(),
+                    other => panic!("the fake has no {other}"),
+                })
+            }
+            // As the server: 5 as an int32 finds 5 as an int64.
+            (Some(have), want) => match (integer(have), integer(want)) {
+                (Some(a), Some(b)) => a == b,
+                _ => have == want,
+            },
+            (None, _) => false,
+        }
     })
+}
+
+fn refused(code: i32, name: &str, message: String) -> Document {
+    doc! {"ok": 0.0, "errmsg": message, "code": code, "codeName": name}
 }
 
 impl Fake {
@@ -305,8 +347,139 @@ impl Fake {
             Some(Fault::Panic) => panic!("the fake backend was told to panic"),
             None => {}
         }
-        let data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
         Ok(match name.as_str() {
+            "create" => {
+                let coll = target.as_str().unwrap();
+                if coll.is_empty() {
+                    return Ok(refused(
+                        73,
+                        "InvalidNamespace",
+                        format!("Invalid namespace specified '{db}.'"),
+                    ));
+                }
+                let key = (db.to_string(), coll.to_string());
+                if data.contains_key(&key) {
+                    return Ok(refused(
+                        48,
+                        "NamespaceExists",
+                        format!("Collection {db}.{coll} already exists."),
+                    ));
+                }
+                data.insert(key, Vec::new());
+                doc! {"ok": 1.0}
+            }
+            "collMod" => {
+                let coll = target.as_str().unwrap();
+                if !data.contains_key(&(db.to_string(), coll.to_string())) {
+                    return Ok(refused(
+                        26,
+                        "NamespaceNotFound",
+                        format!("ns does not exist: {db}.{coll}"),
+                    ));
+                }
+                doc! {"ok": 1.0}
+            }
+            "renameCollection" => {
+                assert_eq!(db, "admin", "renameCollection is run on admin");
+                let split = |ns: &str| {
+                    let (d, c) = ns.split_once('.').expect("a namespace has a dot");
+                    (d.to_string(), c.to_string())
+                };
+                let from = split(target.as_str().unwrap());
+                let to = split(command.get_str("to").unwrap());
+                let Some(docs) = data.get(&from).cloned() else {
+                    return Ok(refused(
+                        26,
+                        "NamespaceNotFound",
+                        format!("Source collection {}.{} does not exist", from.0, from.1),
+                    ));
+                };
+                if data.contains_key(&to) && !command.get_bool("dropTarget").unwrap() {
+                    return Ok(refused(
+                        48,
+                        "NamespaceExists",
+                        "target namespace exists".to_string(),
+                    ));
+                }
+                data.remove(&from);
+                data.insert(to, docs);
+                doc! {"ok": 1.0}
+            }
+            "insert" => {
+                let coll = target.as_str().unwrap();
+                assert_eq!(command.get_bool("ordered"), Ok(true));
+                let docs = data.entry((db.to_string(), coll.to_string())).or_default();
+                let mut n = 0;
+                let mut errors = Vec::new();
+                for (index, new) in command.get_array("documents").unwrap().iter().enumerate() {
+                    let new = new.as_document().unwrap();
+                    let id = new
+                        .get("_id")
+                        .expect("the console gives every document its _id");
+                    if docs.iter().any(|have| have.get("_id") == Some(id)) {
+                        errors.push(doc! {
+                            "index": index as i32,
+                            "code": 11000,
+                            "errmsg": format!(
+                                "E11000 duplicate key error collection: {db}.{coll} index: _id_ \
+                                 dup key: {{ _id: {id} }}"
+                            ),
+                        });
+                        break;
+                    }
+                    docs.push(new.clone());
+                    n += 1;
+                }
+                let mut reply = doc! {"n": n, "ok": 1.0};
+                if !errors.is_empty() {
+                    reply.insert("writeErrors", errors);
+                }
+                reply
+            }
+            "update" => {
+                let coll = target.as_str().unwrap();
+                let updates = command.get_array("updates").unwrap();
+                assert_eq!(updates.len(), 1);
+                let update = updates[0].as_document().unwrap();
+                // What the console's save must always say.
+                assert_eq!(update.get_bool("upsert"), Ok(false));
+                assert_eq!(update.get_bool("multi"), Ok(false));
+                let (q, u) = (
+                    update.get_document("q").unwrap(),
+                    update.get_document("u").unwrap(),
+                );
+                let mut n = 0;
+                if let Some(docs) = data.get_mut(&(db.to_string(), coll.to_string())) {
+                    if let Some(other) = self.meanwhile.lock().unwrap().take() {
+                        match docs.iter_mut().find(|d| d.get("_id") == other.get("_id")) {
+                            Some(slot) => *slot = other,
+                            None => panic!("no document for the other client to change"),
+                        }
+                    }
+                    if let Some(slot) = docs.iter_mut().find(|d| matches(d, q)) {
+                        *slot = u.clone();
+                        n = 1;
+                    }
+                }
+                doc! {"n": n, "nModified": n, "ok": 1.0}
+            }
+            "delete" => {
+                let coll = target.as_str().unwrap();
+                let deletes = command.get_array("deletes").unwrap();
+                assert_eq!(deletes.len(), 1);
+                let delete = deletes[0].as_document().unwrap();
+                assert_eq!(delete.get_i32("limit"), Ok(1));
+                let q = delete.get_document("q").unwrap();
+                let mut n = 0;
+                if let Some(docs) = data.get_mut(&(db.to_string(), coll.to_string())) {
+                    if let Some(at) = docs.iter().position(|d| matches(d, q)) {
+                        docs.remove(at);
+                        n = 1;
+                    }
+                }
+                doc! {"n": n, "ok": 1.0}
+            }
             "ping" => doc! {"ok": 1.0},
             "buildInfo" => doc! {"version": "8.2.11", "ok": 1.0},
             "serverStatus" => doc! {
@@ -672,7 +845,7 @@ fn the_chrome_loads_alpine_last() {
 }
 
 #[test]
-fn pages_of_later_slices_are_listed_but_not_linked_and_nothing_writes() {
+fn pages_of_later_slices_are_listed_but_not_linked() {
     let fake = Fake::with(&[("shop", "orders", numbered(2)), ("shop", "capped", vec![])]);
     let app = app(&fake);
     for url in ["/", "/db", "/db/shop", "/db/shop/orders", "/server"] {
@@ -680,7 +853,6 @@ fn pages_of_later_slices_are_listed_but_not_linked_and_nothing_writes() {
         // The only links in the sidebar are the pages that exist.
         for later in [
             "/query",
-            "/insert",
             "/users",
             "/roles",
             "/changestream",
@@ -697,28 +869,16 @@ fn pages_of_later_slices_are_listed_but_not_linked_and_nothing_writes() {
                 "{url} links {later}"
             );
         }
-        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 12, "{url}");
-        for link in ["href=\"/server\"", "href=\"/\"", "href=\"/db\""] {
+        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 11, "{url}");
+        for link in [
+            "href=\"/server\"",
+            "href=\"/\"",
+            "href=\"/db\"",
+            "href=\"/insert\"",
+        ] {
             assert!(html.contains(link), "{url} lacks {link}");
         }
-        // No control that would write: slice 2 adds them with their routes.
-        for write in [
-            "method=\"post\"",
-            "hx-post",
-            "hx-delete",
-            "hx-put",
-            "hx-patch",
-        ] {
-            assert!(!html.contains(write), "{url} has {write}");
-        }
-        for later in [
-            "/indexes",
-            "/explain",
-            "/schema",
-            "/geo",
-            "/edit",
-            "/delete-confirm",
-        ] {
+        for later in ["/indexes", "/explain", "/schema", "/geo"] {
             assert!(!html.contains(&format!("{later}\"")), "{url} links {later}");
         }
     }
@@ -787,7 +947,7 @@ fn a_database_with_no_collections_says_so() {
     assert_eq!(response.status, 200);
     assert!(response
         .body_text()
-        .contains("<td colspan=\"5\" class=\"empty\">No collections.</td>"));
+        .contains("<td colspan=\"6\" class=\"empty\">No collections.</td>"));
 }
 
 /// The `cursor=` value of a page's "Next page" link, if it has one.
@@ -969,13 +1129,12 @@ fn the_document_view_is_a_modal_for_htmx_and_a_page_otherwise() {
     let app = app(&fake);
     let list = app.handle(&authed("/db/shop/orders")).body_text();
     // The row's View button names the document by its token.
-    let link = list
-        .split("hx-get=\"")
-        .nth(2)
-        .unwrap()
-        .split('"')
-        .next()
+    let link = hx_gets(&list)
+        .into_iter()
+        .filter(|link| !link.ends_with("/edit") && !link.ends_with("/delete-confirm"))
+        .nth(1)
         .unwrap();
+    let link = link.as_str();
     assert!(link.starts_with("/db/shop/orders/docs/"), "{link}");
 
     let modal = app.handle(&authed(link).with_header("HX-Request", "true"));
@@ -1207,13 +1366,15 @@ fn an_unknown_address_is_a_404_with_the_chrome() {
 }
 
 #[test]
-fn a_method_that_is_not_a_read_is_405() {
+fn a_method_that_is_not_a_read_is_405_where_nothing_is_written() {
     let fake = Fake::with(&[("shop", "orders", numbered(1))]);
     let app = app(&fake);
     for method in ["POST", "PUT", "DELETE", "PATCH"] {
         for url in [
             "/db/shop/orders",
-            "/db/shop/collections",
+            "/db",
+            "/server",
+            "/no/such/address",
             "/static/css/admin.css",
         ] {
             let request = Request::new(method, url).with_header("X-Admin-Token", TOKEN);
@@ -1928,4 +2089,1574 @@ fn repeated_failed_logins_from_an_address_are_made_to_wait() {
             .status,
         401
     );
+}
+
+// ---------------------------------------------------------------- writes --
+
+/// Every `hx-get` address in `html`, in order.
+fn hx_gets(html: &str) -> Vec<String> {
+    html.split("hx-get=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap().to_string())
+        .collect()
+}
+
+/// A form as the console's own page posts it: its hidden token field, and
+/// the token cookie the browser holds.
+fn form(url: &str, fields: &[(&str, &str)]) -> Request {
+    let mut all = vec![("admin_token", TOKEN)];
+    all.extend_from_slice(fields);
+    Request::post(url, &all).with_header("Cookie", TOKEN_COOKIE)
+}
+
+/// A request as htmx makes it from the console's page: the token in the
+/// header (`hx-headers` on the body), and the token cookie.
+fn htmx(method: &str, url: &str, fields: &[(&str, &str)]) -> Request {
+    let request = if method == "POST" {
+        Request::post(url, fields)
+    } else {
+        assert!(fields.is_empty());
+        Request::new(method, url)
+    };
+    request
+        .with_header("Cookie", TOKEN_COOKIE)
+        .with_header("X-Admin-Token", TOKEN)
+        .with_header("HX-Request", "true")
+}
+
+fn token_of(id: impl Into<Bson>) -> String {
+    secantus_admin::pagination::encode_id(&id.into()).unwrap()
+}
+
+fn stored(fake: &Fake, db: &str, coll: &str) -> Vec<Document> {
+    fake.data
+        .lock()
+        .unwrap()
+        .get(&(db.to_string(), coll.to_string()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The names of the commands that change something, of those the fake ran.
+fn writes_run(fake: &Fake) -> Vec<String> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            [
+                "insert",
+                "update",
+                "delete",
+                "create",
+                "collMod",
+                "renameCollection",
+            ]
+            .contains(&name.as_str())
+        })
+        .collect()
+}
+
+/// Text as the templates escaped it, back.
+fn unescape(html: &str) -> String {
+    html.replace("&quot;", "\"")
+        .replace("&#x2f;", "/")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// What the editor's box holds.
+fn editor_text(html: &str) -> String {
+    let after = html.split("<textarea name=\"body\"").nth(1).expect("a box");
+    let inside = after.split_once('>').unwrap().1;
+    unescape(inside.split("</textarea>").next().unwrap())
+}
+
+/// The value of the hidden field `name`.
+fn hidden(html: &str, name: &str) -> String {
+    let marker = format!("<input type=\"hidden\" name=\"{name}\" value=\"");
+    let after = html
+        .split(&marker)
+        .nth(1)
+        .unwrap_or_else(|| panic!("no hidden {name}"));
+    unescape(after.split('"').next().unwrap())
+}
+
+/// A document as its stored bytes.
+fn bytes(doc: &Document) -> Vec<u8> {
+    let mut out = Vec::new();
+    doc.to_writer(&mut out).unwrap();
+    out
+}
+
+/// A document with one value of each type whose width or form a careless
+/// editor would change.
+fn typed(id: impl Into<Bson>) -> Document {
+    doc! {
+        "_id": id.into(),
+        "int32": 5_i32,
+        "int64": 5_i64,
+        "big": 9_007_199_254_740_993_i64,
+        "double": 5.0_f64,
+        "fraction": 0.1_f64,
+        "decimal": "12.3400".parse::<bson::Decimal128>().unwrap(),
+        "date": bson::DateTime::from_millis(1_700_000_000_123),
+        "old_date": bson::DateTime::from_millis(-1),
+        "binary": bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![0, 1, 254, 255],
+        },
+        "uuid": bson::Binary {
+            subtype: bson::spec::BinarySubtype::Uuid,
+            bytes: (0..16).collect(),
+        },
+        "oid": bson::oid::ObjectId::parse_str("5f1d7f3e9c1e4b0001a1b2c3").unwrap(),
+        "nested": {"z": 1_i64, "a": [1_i32, 2_i64, 3.0_f64, {"deep": 4_i64}]},
+        "regex": bson::Regex { pattern: "^a".to_string(), options: "i".to_string() },
+        "timestamp": bson::Timestamp { time: 7, increment: 9 },
+        "null": Bson::Null,
+        "text": "<b>\"quoted\" & 'single'</b>",
+    }
+}
+
+#[test]
+fn the_write_controls_are_on_their_pages_and_each_carries_the_token() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2)), ("shop", "capped", vec![])]);
+    let app = app(&fake);
+
+    // htmx sends the token as a header on every request it makes.
+    for url in ["/", "/db", "/db/shop", "/db/shop/orders", "/insert"] {
+        let html = app.handle(&authed(url)).body_text();
+        assert!(
+            html.contains("<body hx-headers='{\"X-Admin-Token\": \"test-token\"}'>"),
+            "{url}"
+        );
+        assert!(
+            html.contains("<a href=\"/insert\" class=\""),
+            "{url} does not link Insert"
+        );
+    }
+
+    // The collections page: a create form, and a modify and a rename form
+    // for each collection; every one a plain form with the hidden field.
+    let html = app.handle(&authed("/db/shop")).body_text();
+    assert!(html.contains("action=\"/db/shop/collections\""));
+    for coll in ["orders", "capped"] {
+        assert!(html.contains(&format!("action=\"/db/shop/{coll}/collmod\"")));
+        assert!(html.contains(&format!("action=\"/db/shop/{coll}/rename\"")));
+    }
+    assert_eq!(html.matches("<form").count(), 5);
+    assert_eq!(html.matches("method=\"post\"").count(), 5);
+    assert_eq!(
+        html.matches("<input type=\"hidden\" name=\"admin_token\" value=\"test-token\" />")
+            .count(),
+        5
+    );
+
+    // The collection page: View, Edit and Delete for each row, each a GET
+    // that opens a modal.
+    let html = app.handle(&authed("/db/shop/orders")).body_text();
+    let one = token_of(1);
+    assert_eq!(
+        hx_gets(&html)[..3],
+        [
+            format!("/db/shop/orders/docs/{one}"),
+            format!("/db/shop/orders/docs/{one}/edit"),
+            format!("/db/shop/orders/docs/{one}/delete-confirm"),
+        ]
+    );
+    assert_eq!(hx_gets(&html).len(), 6);
+    assert!(!html.contains("hx-post") && !html.contains("hx-delete"));
+
+    // The insert page.
+    let page = app.handle(&authed("/insert"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("<h1>Insert</h1>"));
+    assert!(html.contains("class=\"nav-current\">Insert</a>"));
+    assert!(html.contains("<form class=\"filter-form\" method=\"post\" action=\"/insert\""));
+    assert!(html.contains("<input type=\"hidden\" name=\"admin_token\" value=\"test-token\" />"));
+    assert!(html.contains("<option value=\"shop\"></option>"));
+    // Opening pages wrote nothing.
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+}
+
+#[test]
+fn a_collection_is_created_with_its_options_and_the_page_says_so() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let created = app.handle(&form(
+        "/db/shop/collections",
+        &[
+            ("name", "events"),
+            (
+                "options",
+                r#"{"capped": true, "size": {"$numberLong": "4096"}}"#,
+            ),
+        ],
+    ));
+    assert_eq!(created.status, 303, "{}", created.body_text());
+    let location = created.header("Location").unwrap().to_string();
+    assert_eq!(location, "/db/shop?notice=Created%20shop.events");
+    assert_eq!(
+        fake.ran("create"),
+        [doc! {"create": "events", "capped": true, "size": 4096_i64}]
+    );
+    assert_eq!(stored(&fake, "shop", "events"), Vec::<Document>::new());
+
+    let page = app.handle(&authed(&location));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("<div class=\"notice\">Created shop.events</div>"));
+    assert!(html.contains("<a href=\"/db/shop/events\">events</a>"));
+
+    // No options is no options.
+    let plain = app.handle(&form(
+        "/db/shop/collections",
+        &[("name", "plain"), ("options", "  ")],
+    ));
+    assert_eq!(plain.status, 303);
+    assert_eq!(fake.ran("create")[1], doc! {"create": "plain"});
+}
+
+#[test]
+fn a_name_goes_to_the_server_as_it_was_typed() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    // Not trimmed, not checked: the server is the judge of a namespace.
+    for name in [" padded ", "with.dot", "$dollar", "sys\ttab", "a/b?c#d%20"] {
+        let created = app.handle(&form("/db/shop/collections", &[("name", name)]));
+        assert_eq!(created.status, 303, "{name:?}: {}", created.body_text());
+        assert_eq!(
+            fake.ran("create").last().unwrap().get_str("create"),
+            Ok(name),
+            "{name:?}"
+        );
+    }
+    let renamed = app.handle(&form("/db/shop/orders/rename", &[("target", " to ")]));
+    assert_eq!(renamed.status, 303);
+    assert_eq!(
+        fake.ran("renameCollection")[0].get_str("to"),
+        Ok("shop. to ")
+    );
+    let inserted = app.handle(&form(
+        "/insert",
+        &[("db", " d "), ("coll", " c "), ("docs", "{\"_id\": 1}")],
+    ));
+    assert_eq!(inserted.status, 200, "{}", inserted.body_text());
+    assert_eq!(stored(&fake, " d ", " c "), [doc! {"_id": 1}]);
+
+    // And the judge's refusal, here of the empty name, is what the page says.
+    let empty = app.handle(&form("/db/shop/collections", &[("name", "")]));
+    assert_eq!(empty.status, 400);
+    assert!(empty
+        .body_text()
+        .contains("<div class=\"error\">Invalid namespace specified &#x27;shop.&#x27;</div>"));
+}
+
+#[test]
+fn a_create_the_server_refuses_is_said_on_the_page_and_nothing_is_reported_done() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    for (fields, says) in [
+        (
+            vec![("name", "orders")],
+            "<div class=\"error\">Collection shop.orders already exists.</div>",
+        ),
+        (
+            vec![("name", "x"), ("options", "{nope")],
+            "<div class=\"error\">Options is not valid Extended JSON: ",
+        ),
+        (
+            vec![("name", "x"), ("options", "[1]")],
+            "<div class=\"error\">Options must be a JSON object.</div>",
+        ),
+        (
+            vec![("name", "x"), ("options", r#"{"create": "y"}"#)],
+            "<div class=\"error\">The options must not have a field named create",
+        ),
+    ] {
+        let response = app.handle(&form("/db/shop/collections", &fields));
+        assert_eq!(response.status, 400, "{fields:?}");
+        assert_eq!(response.header("Location"), None);
+        let html = response.body_text();
+        assert_chrome(&html);
+        assert!(html.contains(says), "{fields:?}: {html}");
+        assert!(!html.contains("class=\"notice\""), "{fields:?}");
+        // The list is still there to read.
+        assert!(html.contains("<a href=\"/db/shop/orders\">orders</a>"));
+    }
+    // Only the first reached the server; nothing was created by any.
+    assert_eq!(fake.ran("create").len(), 1);
+    assert_eq!(stored(&fake, "shop", "x"), Vec::<Document>::new());
+    assert!(!fake
+        .data
+        .lock()
+        .unwrap()
+        .contains_key(&("shop".to_string(), "x".to_string())));
+}
+
+#[test]
+fn a_collection_is_modified_with_the_changes_as_typed() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let modified = app.handle(&form(
+        "/db/shop/orders/collmod",
+        &[(
+            "changes",
+            r#"{"validator": {"qty": {"$gte": 0}}, "validationAction": "warn"}"#,
+        )],
+    ));
+    assert_eq!(modified.status, 303, "{}", modified.body_text());
+    assert_eq!(
+        modified.header("Location"),
+        Some("/db/shop?notice=Modified%20shop.orders")
+    );
+    assert_eq!(
+        fake.ran("collMod"),
+        [doc! {
+            "collMod": "orders",
+            "validator": {"qty": {"$gte": 0}},
+            "validationAction": "warn",
+        }]
+    );
+
+    for (changes, says) in [
+        (
+            "",
+            "Changes document is required — collMod with no changes is a no-op.",
+        ),
+        (
+            "{}",
+            "Changes document is required — collMod with no changes is a no-op.",
+        ),
+        ("nope", "Changes is not valid Extended JSON: "),
+        ("7", "Changes must be a JSON object."),
+    ] {
+        let response = app.handle(&form("/db/shop/orders/collmod", &[("changes", changes)]));
+        assert_eq!(response.status, 400, "{changes:?}");
+        assert!(response.body_text().contains(says), "{changes:?}");
+    }
+    assert_eq!(fake.ran("collMod").len(), 1);
+
+    // The server's own refusal.
+    let missing = app.handle(&form(
+        "/db/shop/nowhere/collmod",
+        &[("changes", r#"{"validationLevel": "off"}"#)],
+    ));
+    assert_eq!(missing.status, 400);
+    assert!(missing
+        .body_text()
+        .contains("<div class=\"error\">ns does not exist: shop.nowhere</div>"));
+}
+
+#[test]
+fn a_collection_is_renamed_within_its_database_or_to_another() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        ("shop", "taken", numbered(1)),
+    ]);
+    let app = app(&fake);
+
+    let renamed = app.handle(&form("/db/shop/orders/rename", &[("target", "sales")]));
+    assert_eq!(renamed.status, 303, "{}", renamed.body_text());
+    assert_eq!(
+        renamed.header("Location"),
+        Some("/db/shop?notice=Renamed%20shop.orders%20to%20shop.sales")
+    );
+    assert_eq!(
+        fake.ran("renameCollection")[0],
+        doc! {"renameCollection": "shop.orders", "to": "shop.sales", "dropTarget": false}
+    );
+    assert_eq!(stored(&fake, "shop", "sales"), numbered(2));
+
+    // A target with a dot is a whole namespace.
+    let moved = app.handle(&form(
+        "/db/shop/sales/rename",
+        &[("target", "archive.sales_2024")],
+    ));
+    assert_eq!(moved.status, 303);
+    assert_eq!(
+        fake.ran("renameCollection")[1].get_str("to"),
+        Ok("archive.sales_2024")
+    );
+    assert_eq!(stored(&fake, "archive", "sales_2024"), numbered(2));
+
+    // Onto a collection that exists: refused, unless the box is ticked.
+    let onto = app.handle(&form(
+        "/db/archive/sales_2024/rename",
+        &[("target", "shop.taken")],
+    ));
+    assert_eq!(onto.status, 400);
+    let html = onto.body_text();
+    assert!(html.contains("<div class=\"error\">target namespace exists</div>"));
+    assert!(html.contains("<h1>Collections in archive</h1>"));
+    assert_eq!(stored(&fake, "shop", "taken"), numbered(1));
+
+    let dropped = app.handle(&form(
+        "/db/archive/sales_2024/rename",
+        &[("target", "shop.taken"), ("drop_target", "1")],
+    ));
+    assert_eq!(dropped.status, 303);
+    assert_eq!(
+        fake.ran("renameCollection")[3].get_bool("dropTarget"),
+        Ok(true)
+    );
+    assert_eq!(stored(&fake, "shop", "taken"), numbered(2));
+
+    // No source.
+    let missing = app.handle(&form("/db/shop/ghost/rename", &[("target", "x")]));
+    assert_eq!(missing.status, 400);
+    assert!(missing
+        .body_text()
+        .contains("Source collection shop.ghost does not exist"));
+}
+
+#[test]
+fn the_insert_page_inserts_one_document_an_array_or_a_line_each() {
+    let fake = Fake::with(&[("shop", "orders", vec![])]);
+    let app = app(&fake);
+
+    let one = app.handle(&form(
+        "/insert",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            (
+                "docs",
+                r#"{"_id": 1, "qty": 2, "price": {"$numberDecimal": "9.99"}, "big": 5000000000}"#,
+            ),
+        ],
+    ));
+    assert_eq!(one.status, 200, "{}", one.body_text());
+    let html = one.body_text();
+    assert_chrome(&html);
+    assert!(
+        html.contains("— 1 doc into <code>shop.orders</code>"),
+        "{html}"
+    );
+    assert!(html.contains("&quot;insertedCount&quot;: 1"));
+    // The names stay for the next insert; the documents do not.
+    assert!(html.contains("insertPage({\"coll\":\"orders\",\"db\":\"shop\",\"docs\":\"\"})"));
+    assert_eq!(
+        stored(&fake, "shop", "orders"),
+        [doc! {
+            "_id": 1_i32,
+            "qty": 2_i32,
+            "price": "9.99".parse::<bson::Decimal128>().unwrap(),
+            "big": 5_000_000_000_i64,
+        }]
+    );
+
+    let array = app.handle(&form(
+        "/insert",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            ("docs", r#"[{"_id": 2}, {"_id": 3, "a": [1, 2]}]"#),
+        ],
+    ));
+    assert_eq!(array.status, 200);
+    assert!(array
+        .body_text()
+        .contains("— 2 docs into <code>shop.orders</code>"));
+
+    let lines = app.handle(&form(
+        "/insert",
+        &[
+            ("db", "shop"),
+            ("coll", "fresh"),
+            (
+                "docs",
+                "{\"_id\": \"a\"}\n\n{\"_id\": \"b\"}\r\n{\"_id\": \"c\"}\n",
+            ),
+        ],
+    ));
+    assert_eq!(lines.status, 200);
+    assert_eq!(stored(&fake, "shop", "orders").len(), 3);
+    // Into a collection that was not there: the server makes it.
+    assert_eq!(
+        stored(&fake, "shop", "fresh"),
+        [doc! {"_id": "a"}, doc! {"_id": "b"}, doc! {"_id": "c"}]
+    );
+    // One command an insert, in order.
+    let commands = fake.ran("insert");
+    assert_eq!(commands.len(), 3);
+    assert!(commands.iter().all(|c| c.get_bool("ordered") == Ok(true)));
+}
+
+#[test]
+fn a_document_inserted_without_an_id_gets_an_objectid_and_the_page_shows_it() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let response = app.handle(&form(
+        "/insert",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            ("docs", r#"[{"a": 1}, {"a": 2}]"#),
+        ],
+    ));
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let docs = stored(&fake, "shop", "orders");
+    assert_eq!(docs.len(), 2);
+    let html = response.body_text();
+    for doc in &docs {
+        // First, as a driver puts it.
+        assert_eq!(doc.keys().next().map(String::as_str), Some("_id"));
+        let id = doc.get_object_id("_id").unwrap();
+        assert!(
+            html.contains(&format!("&quot;$oid&quot;: &quot;{}&quot;", id.to_hex())),
+            "{html}"
+        );
+    }
+    assert_ne!(docs[0].get("_id"), docs[1].get("_id"));
+}
+
+#[test]
+fn what_the_insert_page_cannot_insert_is_said_and_nothing_is_sent() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    for (fields, says) in [
+        (
+            [("db", ""), ("coll", "c"), ("docs", "{}")],
+            vec!["Database is required."],
+        ),
+        (
+            [("db", "d"), ("coll", ""), ("docs", "{}")],
+            vec!["Collection is required."],
+        ),
+        (
+            [("db", ""), ("coll", ""), ("docs", "")],
+            vec![
+                "Database is required.",
+                "Collection is required.",
+                "Document(s) field is required.",
+            ],
+        ),
+        (
+            [("db", "d"), ("coll", "c"), ("docs", "[]")],
+            vec!["Document array is empty."],
+        ),
+        (
+            [("db", "d"), ("coll", "c"), ("docs", "[{}, 5]")],
+            vec!["Element 1 is not a JSON object."],
+        ),
+        (
+            [("db", "d"), ("coll", "c"), ("docs", "5")],
+            vec!["Documents must be a JSON object or array of objects."],
+        ),
+        (
+            [("db", "d"), ("coll", "c"), ("docs", "{\"a\": 1}\n{oops")],
+            vec!["Line 2 is not valid Extended JSON: "],
+        ),
+        (
+            [("db", "d"), ("coll", "c"), ("docs", "{\"a\": 1}\n[2]")],
+            vec!["Line 2 is not a JSON object."],
+        ),
+    ] {
+        let response = app.handle(&form("/insert", &fields));
+        assert_eq!(response.status, 400, "{fields:?}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        for message in says {
+            assert!(
+                html.contains(&format!("<div class=\"error\">{message}")),
+                "{fields:?}: {message}"
+            );
+        }
+        assert!(!html.contains("Inserted"), "{fields:?}");
+    }
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+
+    // What was typed is still in the form, to correct.
+    let kept = app
+        .handle(&form(
+            "/insert",
+            &[("db", "d"), ("coll", "c"), ("docs", "{\"a\": <1>}")],
+        ))
+        .body_text();
+    assert!(
+        kept.contains("{&quot;a&quot;: &lt;1&gt;}</textarea>"),
+        "{kept}"
+    );
+}
+
+#[test]
+fn a_duplicate_key_on_insert_is_an_error_not_a_success() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    // The command answers ok: 1 with the failure in writeErrors.
+    let one = app.handle(&form(
+        "/insert",
+        &[("db", "shop"), ("coll", "orders"), ("docs", "{\"_id\": 1}")],
+    ));
+    assert_eq!(one.status, 400);
+    let html = one.body_text();
+    assert!(
+        html.contains(
+            "<div class=\"error\">E11000 duplicate key error collection: shop.orders index: \
+             _id_ dup key: { _id: 1 }</div>"
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("Inserted"));
+    assert!(!html.contains("were inserted before"));
+    assert_eq!(stored(&fake, "shop", "orders"), numbered(1));
+
+    // Part-way through several: said, with how far it got.
+    let several = app.handle(&form(
+        "/insert",
+        &[
+            ("db", "shop"),
+            ("coll", "orders"),
+            ("docs", "[{\"_id\": 7}, {\"_id\": 1}, {\"_id\": 8}]"),
+        ],
+    ));
+    assert_eq!(several.status, 400);
+    let html = several.body_text();
+    assert!(html.contains("E11000 duplicate key error"));
+    assert!(html.contains(
+        "<div class=\"error\">1 of the 3 documents were inserted before this error; the rest \
+         were not.</div>"
+    ));
+    assert!(!html.contains("Inserted"));
+    let ids: Vec<i32> = stored(&fake, "shop", "orders")
+        .iter()
+        .map(|d| d.get_i32("_id").unwrap())
+        .collect();
+    assert_eq!(ids, [1, 7]);
+
+    // A command refused outright.
+    fake.fault("insert", Fault::Refuse("Document failed validation"));
+    let refused = app.handle(&form(
+        "/insert",
+        &[("db", "shop"), ("coll", "orders"), ("docs", "{\"_id\": 9}")],
+    ));
+    assert_eq!(refused.status, 400);
+    assert!(refused
+        .body_text()
+        .contains("<div class=\"error\">Document failed validation</div>"));
+}
+
+#[test]
+fn the_insert_pages_collection_suggestions_are_json() {
+    let fake = Fake::with(&[
+        ("shop", "orders", vec![]),
+        ("shop", "capped", vec![]),
+        ("hr", "people", vec![]),
+    ]);
+    let app = app(&fake);
+    for (url, names) in [
+        ("/insert/_collections?db=shop", vec!["capped", "orders"]),
+        ("/insert/_collections?db=nowhere", vec![]),
+        ("/insert/_collections?db=", vec![]),
+        ("/insert/_collections", vec![]),
+    ] {
+        let response = app.handle(&authed(url));
+        assert_eq!(response.status, 200, "{url}");
+        assert_eq!(response.content_type, "application/json");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body, serde_json::json!({"collections": names}), "{url}");
+    }
+    // A server that will not list them: no suggestions, not an error.
+    fake.fault("listCollections", Fault::Refuse("not today"));
+    let response = app.handle(&authed("/insert/_collections?db=shop"));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body_text(), r#"{"collections":[]}"#);
+}
+
+#[test]
+fn the_editor_shows_canonical_extended_json_and_saving_it_untouched_changes_nothing() {
+    let original = typed(1);
+    let fake = Fake::with(&[("shop", "orders", vec![original.clone(), typed(2)])]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}", token_of(1));
+
+    let modal = app.handle(&htmx("GET", &format!("{url}/edit"), &[]));
+    assert_eq!(modal.status, 200, "{}", modal.body_text());
+    let html = modal.body_text();
+    assert!(html.contains("<h2 id=\"modal-title\">Edit document</h2>"));
+    assert!(!html.contains("<aside class=\"sidebar\">"));
+    assert!(html.contains(&format!("hx-post=\"{url}\"")));
+    assert!(html.contains(&format!("hx-target=\"#row-{}\"", token_of(1))));
+    let text = editor_text(&html);
+    // Every number says which number it is.
+    for typed_value in [
+        r#""int32": {
+    "$numberInt": "5"
+  }"#,
+        r#""int64": {
+    "$numberLong": "5"
+  }"#,
+        r#""double": {
+    "$numberDouble": "5.0"
+  }"#,
+        r#""$numberDecimal": "12.3400""#,
+        r#""$numberLong": "1700000000123""#,
+        r#""$oid": "5f1d7f3e9c1e4b0001a1b2c3""#,
+        r#""base64": "AAH+/w==""#,
+    ] {
+        assert!(text.contains(typed_value), "{typed_value} not in {text}");
+    }
+    let loaded = hidden(&html, "loaded");
+    assert_eq!(loaded.len(), 64);
+
+    // Saved as it was shown.
+    let saved = app.handle(&htmx("POST", &url, &[("body", &text), ("loaded", &loaded)]));
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_eq!(saved.header("HX-Trigger"), Some("doc-saved"));
+    assert_eq!(saved.header("HX-Retarget"), None);
+    let row = saved.body_text();
+    assert!(
+        row.starts_with(&format!("<tr id=\"row-{}\">", token_of(1))),
+        "{row}"
+    );
+    assert!(row.contains("/edit\"") && row.contains("/delete-confirm\""));
+
+    let now = stored(&fake, "shop", "orders");
+    assert_eq!(bytes(&now[0]), bytes(&original), "the document changed");
+    assert_eq!(bytes(&now[1]), bytes(&typed(2)), "another document changed");
+
+    // What was sent: one update, by _id and only if the document is still
+    // the one that was read, a replacement, never an upsert.
+    let updates = fake.ran("update");
+    assert_eq!(updates.len(), 1);
+    let update = updates[0].get_array("updates").unwrap()[0]
+        .as_document()
+        .unwrap();
+    assert_eq!(update.get_bool("upsert"), Ok(false));
+    assert_eq!(update.get_bool("multi"), Ok(false));
+    let q = update.get_document("q").unwrap();
+    assert_eq!(q.get("_id"), Some(&Bson::Int32(1)));
+    let compared = q.get_document("$expr").unwrap().get_array("$eq").unwrap();
+    assert_eq!(compared[0], Bson::String("$$ROOT".to_string()));
+    assert_eq!(
+        bytes(
+            compared[1]
+                .as_document()
+                .unwrap()
+                .get_document("$literal")
+                .unwrap()
+        ),
+        bytes(&original)
+    );
+    assert_eq!(bytes(update.get_document("u").unwrap()), bytes(&original));
+}
+
+#[test]
+fn an_edit_changes_what_was_changed_and_keeps_every_other_type() {
+    let original = typed(1);
+    let fake = Fake::with(&[("shop", "orders", vec![original.clone()])]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}", token_of(1));
+    let html = app
+        .handle(&htmx("GET", &format!("{url}/edit"), &[]))
+        .body_text();
+    let (text, loaded) = (editor_text(&html), hidden(&html, "loaded"));
+
+    // One value replaced, in the relaxed form a person types, and a field
+    // added at the end.
+    let was = "\"fraction\": {\n    \"$numberDouble\": \"0.1\"\n  }";
+    assert!(text.contains(was), "{text}");
+    let edited = text.replace(was, "\"fraction\": 0.25");
+    let edited = format!(
+        "{},\n  \"added\": 7\n}}",
+        edited.trim_end().strip_suffix('}').unwrap().trim_end()
+    );
+    let saved = app.handle(&htmx(
+        "POST",
+        &url,
+        &[("body", &edited), ("loaded", &loaded)],
+    ));
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    // The row shows the new document.
+    assert!(saved.body_text().contains("&quot;added&quot;: 7"));
+
+    let mut expected = original.clone();
+    expected.insert("fraction", 0.25_f64);
+    expected.insert("added", 7_i32);
+    let now = stored(&fake, "shop", "orders");
+    assert_eq!(now.len(), 1);
+    assert_eq!(bytes(&now[0]), bytes(&expected));
+
+    // The editor opened on the old document can no longer save: it would
+    // undo the change.
+    let stale = app.handle(&htmx("POST", &url, &[("body", &text), ("loaded", &loaded)]));
+    assert_eq!(stale.status, 409);
+    assert!(stale.body_text().contains("was changed by someone else"));
+    assert_eq!(bytes(&stored(&fake, "shop", "orders")[0]), bytes(&expected));
+    assert_eq!(fake.ran("update").len(), 1);
+}
+
+#[test]
+fn an_edit_may_leave_the_id_out_and_may_not_change_it() {
+    // An int64 _id: the address's token says 5, the document says which 5.
+    let fake = Fake::with(&[(
+        "shop",
+        "orders",
+        vec![doc! {"_id": 5_i64, "a": 1}, doc! {"_id": 6_i64, "a": 1}],
+    )]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}", token_of(5_i64));
+    let html = app
+        .handle(&htmx("GET", &format!("{url}/edit"), &[]))
+        .body_text();
+    let loaded = hidden(&html, "loaded");
+    assert!(editor_text(&html).contains("\"$numberLong\": \"5\""));
+
+    for (body, status, says) in [
+        // Another document's _id, the same number as another type, a string.
+        (
+            r#"{"_id": {"$numberLong": "6"}, "a": 2}"#,
+            400,
+            "_id is immutable.",
+        ),
+        (r#"{"_id": 5, "a": 2}"#, 400, "_id is immutable."),
+        (
+            r#"{"_id": {"$numberDouble": "5.0"}, "a": 2}"#,
+            400,
+            "_id is immutable.",
+        ),
+        (r#"{"_id": "5", "a": 2}"#, 400, "_id is immutable."),
+        (r#"{"a": "#, 400, "Document is not valid Extended JSON: "),
+        (r#"[{"a": 2}]"#, 400, "Document must be a JSON object."),
+        (
+            r#"{"$set": {"a": 2}}"#,
+            400,
+            "A top-level field name cannot start with $ ($set)",
+        ),
+    ] {
+        let refused = app.handle(&htmx("POST", &url, &[("body", body), ("loaded", &loaded)]));
+        assert_eq!(refused.status, status, "{body}");
+        // The editor again, in the modal, with what was typed and why not.
+        assert_eq!(refused.header("HX-Retarget"), Some("#modal"), "{body}");
+        assert_eq!(refused.header("HX-Reswap"), Some("innerHTML"), "{body}");
+        assert_eq!(refused.header("HX-Trigger"), None, "{body}");
+        let html = refused.body_text();
+        assert!(
+            html.contains(&format!("<div class=\"error\">{says}")),
+            "{body}: {html}"
+        );
+        assert_eq!(editor_text(&html), body);
+        assert_eq!(hidden(&html, "loaded"), loaded);
+    }
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+
+    // Left out, it is the document's own, first.
+    let saved = app.handle(&htmx(
+        "POST",
+        &url,
+        &[("body", r#"{"a": 2}"#), ("loaded", &loaded)],
+    ));
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let now = stored(&fake, "shop", "orders");
+    assert_eq!(bytes(&now[0]), bytes(&doc! {"_id": 5_i64, "a": 2}));
+    assert_eq!(bytes(&now[1]), bytes(&doc! {"_id": 6_i64, "a": 1}));
+}
+
+#[test]
+fn a_document_that_vanished_or_changed_since_the_editor_opened_is_reported_not_overwritten() {
+    let fake = Fake::with(&[("shop", "orders", numbered(3))]);
+    let app = app(&fake);
+    let open = |id: i32| {
+        let url = format!("/db/shop/orders/docs/{}", token_of(id));
+        let html = app
+            .handle(&htmx("GET", &format!("{url}/edit"), &[]))
+            .body_text();
+        (url, editor_text(&html), hidden(&html, "loaded"))
+    };
+    let replace_stored = |id: i32, with: Option<Document>| {
+        let mut data = fake.data.lock().unwrap();
+        let docs = data
+            .get_mut(&("shop".to_string(), "orders".to_string()))
+            .unwrap();
+        let at = docs
+            .iter()
+            .position(|d| d.get_i32("_id") == Ok(id))
+            .unwrap();
+        match with {
+            Some(doc) => docs[at] = doc,
+            None => {
+                docs.remove(at);
+            }
+        }
+    };
+
+    // Deleted by someone else while the editor was open.
+    let (url, text, loaded) = open(1);
+    replace_stored(1, None);
+    let gone = app.handle(&htmx("POST", &url, &[("body", &text), ("loaded", &loaded)]));
+    assert_eq!(gone.status, 409);
+    assert_eq!(gone.header("HX-Retarget"), Some("#modal"));
+    assert!(gone
+        .body_text()
+        .contains("<div class=\"error\">Document no longer exists.</div>"));
+    // Not created again: a save is never an upsert.
+    assert_eq!(stored(&fake, "shop", "orders").len(), 2);
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+
+    // Changed by someone else while the editor was open.
+    let (url, text, loaded) = open(2);
+    let theirs = doc! {"_id": 2, "label": "theirs"};
+    replace_stored(2, Some(theirs.clone()));
+    let mine = text.replace("row-2", "mine");
+    let changed = app.handle(&htmx("POST", &url, &[("body", &mine), ("loaded", &loaded)]));
+    assert_eq!(changed.status, 409);
+    let html = changed.body_text();
+    assert!(html.contains("was changed by someone else"), "{html}");
+    assert!(html.contains("Nothing was saved"));
+    // What was typed is not lost with the refusal.
+    assert_eq!(editor_text(&html), mine);
+    assert_eq!(stored(&fake, "shop", "orders")[0], theirs);
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+
+    // Changed only in a type: 5 as an int32 became 5 as an int64. Still a
+    // change.
+    replace_stored(3, Some(doc! {"_id": 3, "n": 5_i32}));
+    let (url, text, loaded) = open(3);
+    replace_stored(3, Some(doc! {"_id": 3, "n": 5_i64}));
+    let retyped = app.handle(&htmx("POST", &url, &[("body", &text), ("loaded", &loaded)]));
+    assert_eq!(retyped.status, 409);
+    assert_eq!(
+        bytes(&stored(&fake, "shop", "orders")[1]),
+        bytes(&doc! {"_id": 3, "n": 5_i64})
+    );
+
+    // Changed between the console's own read and its write: the update
+    // itself compares, so it replaces nothing.
+    let (url, text, loaded) = open(3);
+    let late = doc! {"_id": 3, "n": 6_i64, "by": "another client"};
+    *fake.meanwhile.lock().unwrap() = Some(late.clone());
+    let raced = app.handle(&htmx(
+        "POST",
+        &url,
+        &[
+            ("body", &text.replace("\"5\"", "\"50\"")),
+            ("loaded", &loaded),
+        ],
+    ));
+    assert_eq!(raced.status, 409, "{}", raced.body_text());
+    assert!(raced.body_text().contains("was changed by someone else"));
+    assert_eq!(
+        fake.ran("update").len(),
+        1,
+        "the update was sent, and matched nothing"
+    );
+    assert_eq!(stored(&fake, "shop", "orders")[1], late);
+
+    // A form with no fingerprint at all, as a script might send.
+    let bare = app.handle(&htmx("POST", &url, &[("body", "{\"n\": 1}")]));
+    assert_eq!(bare.status, 409);
+    assert_eq!(stored(&fake, "shop", "orders")[1], late);
+}
+
+#[test]
+fn a_document_extended_json_cannot_write_is_shown_but_cannot_be_saved() {
+    // A sub-document that is itself shaped like a type wrapper: as text it
+    // is the number, and saving it would store the number.
+    let odd = doc! {"_id": 1, "a": {"$numberLong": "1"}};
+    let fake = Fake::with(&[("shop", "orders", vec![odd.clone()])]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}", token_of(1));
+    let modal = app.handle(&htmx("GET", &format!("{url}/edit"), &[]));
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert!(
+        html.contains("This document cannot be edited here"),
+        "{html}"
+    );
+    assert!(!html.contains("hx-post"));
+    assert!(!html.contains(">Save</button>"));
+    assert!(html.contains(" readonly>"));
+    // And a save sent anyway carries no fingerprint that matches.
+    let forced = app.handle(&htmx(
+        "POST",
+        &url,
+        &[
+            ("body", &editor_text(&html)),
+            ("loaded", &hidden(&html, "loaded")),
+        ],
+    ));
+    assert_eq!(forced.status, 409);
+    assert_eq!(stored(&fake, "shop", "orders"), [odd]);
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+}
+
+#[test]
+fn a_save_the_server_refuses_is_said_in_the_modal() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}", token_of(1));
+    let html = app
+        .handle(&htmx("GET", &format!("{url}/edit"), &[]))
+        .body_text();
+    let (text, loaded) = (editor_text(&html), hidden(&html, "loaded"));
+    fake.fault("update", Fault::Refuse("Document failed validation"));
+    let refused = app.handle(&htmx("POST", &url, &[("body", &text), ("loaded", &loaded)]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Trigger"), None);
+    assert!(refused
+        .body_text()
+        .contains("<div class=\"error\">Document failed validation</div>"));
+    assert_eq!(stored(&fake, "shop", "orders"), numbered(1));
+
+    // No reply at all is the console's failure, not the operator's.
+    fake.fault("update", Fault::Unreachable("the engine is closed"));
+    let failed = app.handle(&htmx("POST", &url, &[("body", &text), ("loaded", &loaded)]));
+    assert_eq!(failed.status, 500);
+    assert_eq!(failed.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(failed.header("HX-Trigger"), None);
+    assert!(failed
+        .body_text()
+        .contains("<h2 id=\"modal-title\">Not done</h2>"));
+}
+
+#[test]
+fn a_delete_is_confirmed_in_a_modal_and_then_deletes_one_document() {
+    let fake = Fake::with(&[("shop", "orders", numbered(3))]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}", token_of(2));
+
+    let modal = app.handle(&htmx("GET", &format!("{url}/delete-confirm"), &[]));
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert!(html.contains("<h2 id=\"modal-title\">Delete document</h2>"));
+    assert!(html.contains("This cannot be undone."));
+    assert!(html.contains("&quot;label&quot;: &quot;row-2&quot;"));
+    // The button works once the _id has been typed.
+    assert!(html.contains("data-confirm=\"2\""));
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    assert!(html.contains(&format!("hx-delete=\"{url}\"")));
+    // Opening the modal deleted nothing.
+    assert_eq!(stored(&fake, "shop", "orders").len(), 3);
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+
+    let deleted = app.handle(&htmx("DELETE", &url, &[]));
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.body_text(), "", "the row is replaced by nothing");
+    assert_eq!(deleted.header("HX-Trigger"), Some("doc-deleted"));
+    let ids: Vec<i32> = stored(&fake, "shop", "orders")
+        .iter()
+        .map(|d| d.get_i32("_id").unwrap())
+        .collect();
+    assert_eq!(ids, [1, 3]);
+    assert_eq!(
+        fake.ran("delete"),
+        [doc! {"delete": "orders", "deletes": [{"q": {"_id": 2}, "limit": 1}], "ordered": true}]
+    );
+
+    // Already gone: gone.
+    let again = app.handle(&htmx("DELETE", &url, &[]));
+    assert_eq!(again.status, 200);
+    assert_eq!(stored(&fake, "shop", "orders").len(), 2);
+
+    // Refused by the server: said, in a modal, and not reported done.
+    fake.fault("delete", Fault::Refuse("not on this collection"));
+    let refused = app.handle(&htmx(
+        "DELETE",
+        &format!("/db/shop/orders/docs/{}", token_of(1)),
+        &[],
+    ));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Trigger"), None);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert!(refused
+        .body_text()
+        .contains("<div class=\"error\">not on this collection</div>"));
+    assert_eq!(stored(&fake, "shop", "orders").len(), 2);
+}
+
+#[test]
+fn an_id_with_a_quote_in_it_is_data_in_the_delete_modal_never_script() {
+    let hostile = "x' || alert(1) || '";
+    let fake = Fake::with(&[("shop", "orders", vec![doc! {"_id": hostile, "a": 1}])]);
+    let app = app(&fake);
+    let url = format!("/db/shop/orders/docs/{}/delete-confirm", token_of(hostile));
+    let html = app.handle(&htmx("GET", &url, &[])).body_text();
+    assert!(
+        html.contains("data-confirm=\"x&#x27; || alert(1) || &#x27;\""),
+        "{html}"
+    );
+    // No Alpine expression has the _id in it.
+    for line in html.lines().filter(|l| {
+        let l = l.trim_start();
+        l.starts_with("x-") || l.starts_with('@') || l.starts_with("hx-on")
+    }) {
+        assert!(!line.contains("alert"), "{line}");
+    }
+}
+
+#[test]
+fn a_modal_for_a_document_that_is_not_there_is_an_error_modal() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let missing = format!("/db/shop/orders/docs/{}", token_of(99));
+    for (url, status, says) in [
+        (format!("{missing}/edit"), 404, "Document not found."),
+        (
+            format!("{missing}/delete-confirm"),
+            404,
+            "Document not found.",
+        ),
+        (missing.clone(), 404, "Document not found."),
+        (
+            "/db/shop/orders/docs/garbage/edit".to_string(),
+            404,
+            "Bad document id token",
+        ),
+    ] {
+        let response = app.handle(&htmx("GET", &url, &[]));
+        assert_eq!(response.status, status, "{url}");
+        assert_eq!(response.header("HX-Retarget"), Some("#modal"), "{url}");
+        let html = response.body_text();
+        assert!(
+            html.contains("<h2 id=\"modal-title\">Not done</h2>"),
+            "{url}"
+        );
+        assert!(html.contains(says), "{url}: {html}");
+        assert!(!html.contains("<aside class=\"sidebar\">"), "{url}");
+        // Not from htmx: the error page.
+        let page = app.handle(&authed(&url));
+        assert_eq!(page.status, status, "{url}");
+        assert_chrome(&page.body_text());
+    }
+    for (method, url) in [
+        ("POST", "/db/shop/orders/docs/garbage"),
+        ("DELETE", "/db/shop/orders/docs/garbage"),
+    ] {
+        let fields: &[(&str, &str)] = if method == "POST" {
+            &[("body", "{}")]
+        } else {
+            &[]
+        };
+        let response = app.handle(&htmx(method, url, fields));
+        assert_eq!(response.status, 404, "{method}");
+        assert!(response.body_text().contains("Bad document id token"));
+    }
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+}
+
+/// A method, an address and the fields of its form.
+type WriteRoute = (&'static str, String, Vec<(&'static str, &'static str)>);
+
+/// Every route that changes something.
+fn write_routes() -> Vec<WriteRoute> {
+    let doc = format!("/db/shop/orders/docs/{}", token_of(1));
+    vec![
+        (
+            "POST",
+            "/insert".to_string(),
+            vec![
+                ("db", "shop"),
+                ("coll", "orders"),
+                ("docs", "{\"_id\": 50}"),
+            ],
+        ),
+        (
+            "POST",
+            "/db/shop/collections".to_string(),
+            vec![("name", "made")],
+        ),
+        (
+            "POST",
+            "/db/shop/orders/collmod".to_string(),
+            vec![("changes", "{\"validationLevel\": \"off\"}")],
+        ),
+        (
+            "POST",
+            "/db/shop/orders/rename".to_string(),
+            vec![("target", "renamed")],
+        ),
+        (
+            "POST",
+            doc.clone(),
+            vec![("body", "{\"label\": \"forged\"}")],
+        ),
+        ("DELETE", doc, vec![]),
+    ]
+}
+
+fn request_for(method: &str, url: &str, fields: &[(&str, &str)]) -> Request {
+    if method == "POST" {
+        Request::post(url, fields)
+    } else {
+        Request::new(method, url)
+    }
+}
+
+#[test]
+fn a_write_that_carries_only_cookies_is_refused_on_every_write_route() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let before = stored(&fake, "shop", "orders");
+    for (method, url, fields) in write_routes() {
+        // What another site's form or script, run in the operator's
+        // browser, can send: the right address and fields, and the
+        // browser's cookies.
+        let forged = request_for(method, &url, &fields).with_header("Cookie", TOKEN_COOKIE);
+        // The token in the address is the cookie's equal, not the form's.
+        let by_query = request_for(method, &format!("{url}?t=test-token"), &fields)
+            .with_header("Cookie", TOKEN_COOKIE);
+        let wrong = request_for(method, &url, &fields)
+            .with_header("Cookie", TOKEN_COOKIE)
+            .with_header("X-Admin-Token", "guess");
+        // With the token, and the browser saying it is another site's.
+        let cross_site = request_for(method, &url, &fields)
+            .with_header("Cookie", TOKEN_COOKIE)
+            .with_header("X-Admin-Token", TOKEN)
+            .with_header("Sec-Fetch-Site", "cross-site");
+        let other_origin = request_for(method, &url, &fields)
+            .with_header("Cookie", TOKEN_COOKIE)
+            .with_header("X-Admin-Token", TOKEN)
+            .with_header("Host", "127.0.0.1:8081")
+            .with_header("Origin", "http://evil.example");
+        for (what, request) in [
+            ("cookies only", forged),
+            ("?t=", by_query),
+            ("cross-site", cross_site),
+            ("origin", other_origin),
+        ] {
+            let response = app.handle(&request);
+            assert_eq!(response.status, 403, "{method} {url}: {what}");
+            assert!(
+                response.body_text().contains("This request was refused"),
+                "{method} {url}: {what}"
+            );
+        }
+        // A wrong token in the header is a wrong token, whatever the cookie.
+        assert_eq!(app.handle(&wrong).status, 401, "{method} {url}");
+        // With no token anywhere it does not get as far as that.
+        assert_eq!(app.handle(&request_for(method, &url, &fields)).status, 401);
+    }
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "a refused write ran a command: {:?}",
+        fake.seen.lock().unwrap()
+    );
+    assert_eq!(stored(&fake, "shop", "orders"), before);
+
+    // The same requests from the console's own page go through: the hidden
+    // field of a plain form, or the header htmx sends.
+    for (method, url, fields) in write_routes() {
+        let own = if method == "POST" && !url.contains("/docs/") {
+            form(&url, &fields)
+        } else {
+            htmx(method, &url, &fields)
+                .with_header("Host", "127.0.0.1:8081")
+                .with_header("Origin", "http://127.0.0.1:8081")
+                .with_header("Sec-Fetch-Site", "same-origin")
+        };
+        let response = app.handle(&own);
+        assert_ne!(response.status, 403, "{method} {url}");
+        assert_ne!(response.status, 401, "{method} {url}");
+        assert_ne!(response.status, 405, "{method} {url}");
+    }
+    assert!(!writes_run(&fake).is_empty());
+}
+
+#[test]
+fn an_address_asked_with_a_method_it_does_not_take_is_405_and_names_the_ones_it_does() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let doc = format!("/db/shop/orders/docs/{}", token_of(1));
+    for (method, url, allow) in [
+        ("PUT", "/insert", "GET, HEAD, POST"),
+        ("DELETE", "/insert", "GET, HEAD, POST"),
+        ("PUT", "/db/shop/collections", "GET, HEAD, POST"),
+        ("DELETE", "/db/shop/collections", "GET, HEAD, POST"),
+        ("GET", "/db/shop/orders/collmod", "POST"),
+        ("HEAD", "/db/shop/orders/rename", "POST"),
+        ("DELETE", "/db/shop/orders/rename", "POST"),
+        ("PUT", doc.as_str(), "GET, HEAD, POST, DELETE"),
+        ("PATCH", doc.as_str(), "GET, HEAD, POST, DELETE"),
+        ("GET", "/logout", "POST"),
+        ("PUT", "/login", "GET, HEAD, POST"),
+        // Addresses that are only read, and ones that are nothing.
+        ("POST", "/db/shop/orders", "GET, HEAD"),
+        ("DELETE", "/db/shop", "GET, HEAD"),
+        ("POST", "/insert/_collections", "GET, HEAD"),
+        ("POST", &format!("{doc}/edit"), "GET, HEAD"),
+        ("DELETE", &format!("{doc}/delete-confirm"), "GET, HEAD"),
+        ("POST", "/db/shop/orders/docs", "GET, HEAD"),
+        ("POST", "/nowhere", "GET, HEAD"),
+    ] {
+        let request = Request::new(method, url)
+            .with_header("X-Admin-Token", TOKEN)
+            .with_header("Cookie", TOKEN_COOKIE);
+        let response = app.handle(&request);
+        assert_eq!(response.status, 405, "{method} {url}");
+        assert_eq!(response.header("Allow"), Some(allow), "{method} {url}");
+        assert_chrome(&response.body_text());
+    }
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "a refused method ran a command"
+    );
+    // A collection may be called `collections`: its page is still its page.
+    let fake = Fake::with(&[("shop", "collections", numbered(1))]);
+    let page = crate::app(&fake).handle(&authed("/db/shop/collections"));
+    assert_eq!(page.status, 200);
+    assert!(page.body_text().contains("row-1"));
+}
+
+#[test]
+fn with_access_control_a_write_needs_a_session_and_is_the_users_own() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    let before = stored(&fake, "shop", "orders");
+
+    // The token and no session: to the login, and nothing is written.
+    for (method, url, fields) in write_routes() {
+        let plain = if method == "POST" {
+            form(&url, &fields)
+        } else {
+            request_for(method, &url, &fields)
+                .with_header("Cookie", TOKEN_COOKIE)
+                .with_header("X-Admin-Token", TOKEN)
+        };
+        let response = app.handle(&plain);
+        assert_eq!(response.status, 303, "{method} {url}");
+        assert_eq!(response.header("Location"), Some("/login"));
+        let from_htmx = app.handle(&htmx(method, &url, &fields));
+        assert_eq!(from_htmx.status, 401, "{method} {url}");
+        assert_eq!(from_htmx.header("HX-Redirect"), Some("/login"));
+    }
+    assert!(fake.ran("saslStart").is_empty());
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+    assert_eq!(stored(&fake, "shop", "orders"), before);
+
+    // A session without the token in the form is still refused.
+    let reader = log_in(&app, "reader", "reader-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={reader}");
+    for (method, url, fields) in write_routes() {
+        let forged = request_for(method, &url, &fields).with_header("Cookie", &cookies);
+        assert_eq!(app.handle(&forged).status, 403, "{method} {url}");
+    }
+    assert_eq!(writes_run(&fake), Vec::<String>::new());
+
+    // `reader` may read `shop`: each write is the server's refusal, shown
+    // with a 403, on the page or in the modal the request came from.
+    for (method, url, fields) in write_routes() {
+        let on_a_page = method == "POST" && !url.contains("/docs/");
+        let request = if on_a_page {
+            form(&url, &fields)
+        } else if method == "POST" {
+            // The editor's save: with the fingerprint of what it read.
+            let html = app
+                .handle(&visit(&format!("{url}/edit"), &reader).with_header("HX-Request", "true"))
+                .body_text();
+            let loaded = hidden(&html, "loaded");
+            htmx(
+                method,
+                &url,
+                &[("body", "{\"label\": \"mine\"}"), ("loaded", &loaded)],
+            )
+        } else {
+            htmx(method, &url, &fields)
+        }
+        .with_header("Cookie", &cookies);
+        let response = app.handle(&request);
+        assert_eq!(
+            response.status,
+            403,
+            "{method} {url}: {}",
+            response.body_text()
+        );
+        let html = response.body_text();
+        assert!(
+            html.contains("<div class=\"error\">not authorized on "),
+            "{method} {url}: {html}"
+        );
+        assert_eq!(response.header("Location"), None);
+        assert_eq!(response.header("HX-Trigger"), None);
+        if on_a_page {
+            assert_chrome(&html);
+            assert!(html.contains("reader@admin"));
+        } else {
+            assert_eq!(response.header("HX-Retarget"), Some("#modal"));
+        }
+    }
+    assert_eq!(stored(&fake, "shop", "orders"), before);
+    assert!(!fake
+        .data
+        .lock()
+        .unwrap()
+        .contains_key(&("shop".to_string(), "made".to_string())));
+
+    // `root` may: the same requests are carried out.
+    let root = log_in(&app, "root", "root-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+    let inserted = app.handle(
+        &form(
+            "/insert",
+            &[
+                ("db", "shop"),
+                ("coll", "orders"),
+                ("docs", "{\"_id\": 50}"),
+            ],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(inserted.status, 200, "{}", inserted.body_text());
+    assert!(inserted.body_text().contains("root@admin"));
+    let deleted = app.handle(
+        &htmx(
+            "DELETE",
+            &format!("/db/shop/orders/docs/{}", token_of(1)),
+            &[],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(deleted.status, 200);
+    let ids: Vec<i32> = stored(&fake, "shop", "orders")
+        .iter()
+        .map(|d| d.get_i32("_id").unwrap())
+        .collect();
+    assert_eq!(ids, [2, 3, 50]);
+}
+
+#[test]
+fn hostile_text_on_the_write_pages_is_escaped() {
+    let markup = "<img src=x onerror=alert(1)>";
+    let fake = Fake::with(&[("shop", markup, vec![doc! {"_id": markup, "v": markup}])]);
+    let app = app(&fake);
+
+    // In a notice, which comes from the address.
+    let notice = app
+        .handle(&authed(
+            "/db/shop?notice=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+        ))
+        .body_text();
+    assert!(
+        notice.contains("<div class=\"notice\">&lt;script&gt;alert(1)&lt;&#x2f;script&gt;</div>")
+    );
+    assert_no_markup_from_names(&notice);
+    // The forms' addresses name the collection as one path segment.
+    assert!(
+        notice.contains("action=\"/db/shop/%3Cimg%20src%3Dx%20onerror%3Dalert%281%29%3E/rename\"")
+    );
+
+    // In a name the server refused, and in its message.
+    let refused = app
+        .handle(&form("/db/shop/collections", &[("name", markup)]))
+        .body_text();
+    assert!(refused.contains("already exists."));
+    assert_no_markup_from_names(&refused);
+
+    // In the insert page's form and its errors.
+    let insert = app
+        .handle(&form(
+            "/insert",
+            &[
+                ("db", markup),
+                ("coll", "</script><script>alert(1)</script>"),
+                ("docs", markup),
+            ],
+        ))
+        .body_text();
+    assert_no_markup_from_names(&insert);
+    assert!(!insert.contains("</script><script>"), "{insert}");
+
+    // In the editor, the delete modal and the saved row.
+    let segment = "%3Cimg%20src%3Dx%20onerror%3Dalert%281%29%3E";
+    let url = format!("/db/shop/{segment}/docs/{}", token_of(markup));
+    let editor = app
+        .handle(&htmx("GET", &format!("{url}/edit"), &[]))
+        .body_text();
+    assert_no_markup_from_names(&editor);
+    let confirm = app
+        .handle(&htmx("GET", &format!("{url}/delete-confirm"), &[]))
+        .body_text();
+    assert_no_markup_from_names(&confirm);
+    let saved = app.handle(&htmx(
+        "POST",
+        &url,
+        &[
+            ("body", &editor_text(&editor)),
+            ("loaded", &hidden(&editor, "loaded")),
+        ],
+    ));
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_no_markup_from_names(&saved.body_text());
+    let refused = app
+        .handle(&htmx("POST", &url, &[("body", markup), ("loaded", "x")]))
+        .body_text();
+    assert_no_markup_from_names(&refused);
+}
+
+#[test]
+fn only_a_request_with_the_token_is_read_at_length() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let small = 64 * 1024;
+    let large = 32 * 1024 * 1024;
+    for (request, most) in [
+        (Request::new("POST", "/insert"), small),
+        (Request::new("POST", "/login"), small),
+        (Request::new("POST", "/insert?t=guess"), small),
+        (
+            Request::new("POST", "/insert").with_header("X-Admin-Token", "guess"),
+            small,
+        ),
+        (
+            Request::new("POST", "/insert").with_header("Cookie", "secantus-admin-token=guess"),
+            small,
+        ),
+        (
+            Request::new("POST", "/insert").with_header("X-Admin-Token", TOKEN),
+            large,
+        ),
+        (
+            Request::new("POST", "/insert").with_header("Cookie", TOKEN_COOKIE),
+            large,
+        ),
+    ] {
+        assert_eq!(app.most_body(&request), most, "{}", request.path);
+    }
+}
+
+#[test]
+fn a_large_document_goes_through_the_listener_with_the_token_and_not_without() {
+    let fake = Fake::with(&[]);
+    let options = AdminOptions {
+        bind: "127.0.0.1".to_string(),
+        port: 0,
+    };
+    let mut server =
+        AdminServer::start_with_token(&options, fake.clone(), TOKEN.to_string()).unwrap();
+    let address = server.address();
+    // 200 KiB of text in one field: more than a login form may be.
+    let text = "x".repeat(200 * 1024);
+    let body = format!(
+        "admin_token={TOKEN}&db=shop&coll=big&docs=%7B%22_id%22%3A1%2C%22text%22%3A%22{text}%22%7D"
+    );
+    let post = |extra: &str| {
+        exchange(
+            address,
+            &format!(
+                "POST /insert HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\
+                 {extra}\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let (status, _) = post("");
+    assert_eq!(status, 413, "no token: not read");
+    assert_eq!(stored(&fake, "shop", "big"), Vec::<Document>::new());
+    let (status, page) = post(&format!("Cookie: {TOKEN_COOKIE}\r\n"));
+    assert_eq!(status, 200, "{}", &page[..page.len().min(600)]);
+    assert_eq!(
+        stored(&fake, "shop", "big")[0]
+            .get_str("text")
+            .map(str::len),
+        Ok(200 * 1024)
+    );
+    server.stop();
 }

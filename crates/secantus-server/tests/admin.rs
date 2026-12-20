@@ -598,3 +598,171 @@ fn under_auth_a_user_sees_its_database_and_a_403_on_another() {
     assert_eq!(http(address, "/db/hr", &cookies, None).status, 403);
     server.stop();
 }
+
+/// One request of any method, with `headers` (whole lines) and, when there
+/// is one, a form as its body. The values these tests send need no escaping.
+fn send(
+    address: SocketAddr,
+    method: &str,
+    url: &str,
+    headers: &[String],
+    form: Option<&[(&str, &str)]>,
+) -> Reply {
+    let mut sock = TcpStream::connect(address).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let body = form
+        .map(|fields| {
+            let pairs: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            pairs.join("&")
+        })
+        .unwrap_or_default();
+    let mut request =
+        format!("{method} {url} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+    for header in headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str(&format!(
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    sock.write_all(request.as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    sock.read_to_end(&mut reply).unwrap();
+    let reply = String::from_utf8_lossy(&reply).into_owned();
+    let (head, body) = reply
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header end in {reply:?}"));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_else(|| panic!("no status line in {reply:?}"))
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Reply {
+        status,
+        headers,
+        body: body.to_string(),
+    }
+}
+
+/// A method, an address and the fields of its form.
+type WriteRoute = (&'static str, String, Vec<(&'static str, &'static str)>);
+
+/// Every route of the console that changes something.
+fn write_routes() -> Vec<WriteRoute> {
+    let doc = format!(
+        "/db/shop/c/docs/{}",
+        secantus_admin::pagination::encode_id(&Bson::Int32(1)).unwrap()
+    );
+    vec![
+        (
+            "POST",
+            "/insert".to_string(),
+            vec![("db", "shop"), ("coll", "c"), ("docs", "{\"_id\":1}")],
+        ),
+        (
+            "POST",
+            "/db/shop/collections".to_string(),
+            vec![("name", "made")],
+        ),
+        (
+            "POST",
+            "/db/shop/c/collmod".to_string(),
+            vec![("changes", "{\"validationLevel\":\"off\"}")],
+        ),
+        (
+            "POST",
+            "/db/shop/c/rename".to_string(),
+            vec![("target", "renamed")],
+        ),
+        ("POST", doc.clone(), vec![("body", "{\"a\":1}")]),
+        ("DELETE", doc, vec![]),
+    ]
+}
+
+#[test]
+fn under_auth_a_write_is_the_sessions_users_and_never_the_consoles() {
+    let mut server = start(true);
+    let (address, token) = console_under_auth(&mut server);
+    let token_cookie = format!("Cookie: {TOKEN_COOKIE}={token}");
+    let token_header = format!("X-Admin-Token: {token}");
+
+    // The token and no session: the login, whatever the route. The
+    // console has no privileges of its own to write with.
+    for (method, url, fields) in write_routes() {
+        let reply = send(
+            address,
+            method,
+            &url,
+            &[token_cookie.clone(), token_header.clone()],
+            Some(&fields),
+        );
+        assert_eq!(reply.status, 303, "{method} {url}: {}", reply.body);
+        assert_eq!(reply.header("location"), Some("/login"), "{method} {url}");
+        assert_eq!(reply.body, "", "{method} {url}");
+        // And without the token, nothing at all.
+        let closed = send(address, method, &url, &[], Some(&fields));
+        assert_eq!(closed.status, 401, "{method} {url}");
+    }
+
+    let reader = format!("Cookie: {}", log_in(address, &token, "reader", "reader-pw"));
+    for (method, url, fields) in write_routes() {
+        // A session's cookies alone, as another site's form would send
+        // them: refused by the console, before the server is asked.
+        let forged = send(
+            address,
+            method,
+            &url,
+            std::slice::from_ref(&reader),
+            Some(&fields),
+        );
+        assert_eq!(forged.status, 403, "{method} {url}: {}", forged.body);
+        assert!(
+            forged.body.contains("This request was refused"),
+            "{method} {url}: {}",
+            forged.body
+        );
+
+        // From the console's own page, as `reader`, who may read `shop`:
+        // the server's access control refuses the command, and the page
+        // says so with a 403.
+        let own = send(
+            address,
+            method,
+            &url,
+            &[reader.clone(), token_header.clone()],
+            Some(&fields),
+        );
+        if method == "POST" && url.contains("/docs/") {
+            // An edit reads the document first, which a reader may do, and
+            // this store holds none: nothing to replace, and no upsert.
+            assert_eq!(own.status, 409, "{}", own.body);
+            assert!(own.body.contains("Document no longer exists."));
+            continue;
+        }
+        assert_eq!(own.status, 403, "{method} {url}: {}", own.body);
+        assert!(
+            own.body.contains("not authorized on "),
+            "{method} {url}: {}",
+            own.body
+        );
+        assert!(!own.body.contains("This request was refused"), "{url}");
+        assert_eq!(own.header("location"), None, "{method} {url}");
+        assert_eq!(own.header("hx-trigger"), None, "{method} {url}");
+    }
+
+    // The same as `root`: the command reaches the storage.
+    let root = format!("Cookie: {}", log_in(address, &token, "root", "root-pw"));
+    let (method, url, fields) = write_routes().pop().unwrap();
+    let deleted = send(address, method, &url, &[root, token_header], Some(&fields));
+    assert_eq!(deleted.status, 200, "{}", deleted.body);
+    assert_eq!(deleted.header("hx-trigger"), Some("doc-deleted"));
+    server.stop();
+}

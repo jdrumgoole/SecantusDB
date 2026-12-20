@@ -1,0 +1,31 @@
+{# What went wrong with a request htmx made (a modal's button), as a modal:
+   htmx would put a whole error page inside the element it was filling. #}
+<div
+  class="modal-overlay"
+  x-data
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal modal-narrow" role="alertdialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Not done</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <div class="modal-body">
+      <div class="error">{{ summary }}</div>
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Close</button>
+      </div>
+    </div>
+  </div>
+</div>

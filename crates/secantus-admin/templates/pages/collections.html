@@ -5,53 +5,164 @@
   <a href="/db">Databases</a> <span class="sep">/</span> <span>{{ db_name }}</span>
 </nav>
 
-{% if error %}
-  <div class="error">{{ error }}</div>
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
 {% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
 
-{# Read-only in this build: creating, modifying and renaming a collection are
-   the next slice of tasks/plan-rust-admin-ui.md, so their controls and the
-   Actions column are left out rather than shown and answered 404. #}
-<table class="data-table">
-  <thead>
-    <tr>
-      <th>Name</th>
-      <th class="num">Documents</th>
-      <th class="num">Data size</th>
-      <th class="num">Index size</th>
-      <th>Options</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for c in collections %}
+{# The table renders even when there is an error: a rejected create/collMod
+   leaves the collection list perfectly readable, and blanking the page
+   would lose the context the user needs to correct the input.
+
+   Each form is a plain form, so it carries the console's token in a hidden
+   field: a request that changes something must (Gate::allows_write). The
+   names typed here go to the server as they are; the server judges them. #}
+<div x-data="{ open: null }">
+  <div class="filter-form">
+    <div class="filter-controls">
+      <button type="button" @click="open = (open === 'create' ? null : 'create')">
+        Create collection
+      </button>
+    </div>
+  </div>
+
+  <form
+    method="post"
+    action="/db/{{ db_name | uri }}/collections"
+    class="filter-form"
+    x-show="open === 'create'"
+    x-cloak
+  >
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="filter-controls">
+      <label>
+        Name
+        <input type="text" name="name" required autocomplete="off" />
+      </label>
+      <label class="filter-wide">
+        Options (Extended JSON)
+        <input
+          type="text"
+          name="options"
+          autocomplete="off"
+          placeholder='{"validator": {"$jsonSchema": {…}}, "capped": true, "size": 4096}'
+        />
+      </label>
+      <button type="submit">Create</button>
+    </div>
+    <p class="modal-meta">
+      Passed straight to <code>create</code>: validators
+      (<code>validator</code> / <code>validationLevel</code> /
+      <code>validationAction</code>), <code>capped</code> +
+      <code>size</code> / <code>max</code>, and
+      <code>changeStreamPreAndPostImages</code> all work here.
+    </p>
+  </form>
+
+  <table class="data-table">
+    <thead>
       <tr>
-        <td><a href="/db/{{ db_name | uri }}/{{ c.name | uri }}">{{ c.name }}</a></td>
-        {% if c.stats %}
-          <td class="num">{{ c.stats.count | format_count }}</td>
-          <td class="num">{{ c.stats.dataSize | humanize_bytes }}</td>
-          <td class="num">{{ c.stats.indexSize | humanize_bytes }}</td>
-        {% else %}
-          {# collStats refused (a view, say): no figure is better than a zero
-             that reads as an empty collection. #}
-          <td class="num muted" title="{{ c.stats_error }}">—</td>
-          <td class="num muted" title="{{ c.stats_error }}">—</td>
-          <td class="num muted" title="{{ c.stats_error }}">—</td>
-        {% endif %}
-        <td>
-          {% if c.capped %}
-            <span class="badge">capped</span>
-          {% endif %}
-          {% if c.validator %}
-            <span class="badge">validator</span>
-          {% endif %}
-          {% if c.view %}
-            <span class="badge">view</span>
-          {% endif %}
-        </td>
+        <th>Name</th>
+        <th class="num">Documents</th>
+        <th class="num">Data size</th>
+        <th class="num">Index size</th>
+        <th>Options</th>
+        <th>Actions</th>
       </tr>
-    {% else %}
-      {{ empty_row(5, "No collections.") }}
-    {% endfor %}
-  </tbody>
-</table>
+    </thead>
+    <tbody>
+      {% for c in collections %}
+        <tr>
+          <td><a href="/db/{{ db_name | uri }}/{{ c.name | uri }}">{{ c.name }}</a></td>
+          {% if c.stats %}
+            <td class="num">{{ c.stats.count | format_count }}</td>
+            <td class="num">{{ c.stats.dataSize | humanize_bytes }}</td>
+            <td class="num">{{ c.stats.indexSize | humanize_bytes }}</td>
+          {% else %}
+            {# collStats refused (a view, say): no figure is better than a zero
+               that reads as an empty collection. #}
+            <td class="num muted" title="{{ c.stats_error }}">—</td>
+            <td class="num muted" title="{{ c.stats_error }}">—</td>
+            <td class="num muted" title="{{ c.stats_error }}">—</td>
+          {% endif %}
+          <td>
+            {% if c.capped %}
+              <span class="badge">capped</span>
+            {% endif %}
+            {% if c.validator %}
+              <span class="badge">validator</span>
+            {% endif %}
+            {% if c.view %}
+              <span class="badge">view</span>
+            {% endif %}
+          </td>
+          <td>
+            <button
+              type="button"
+              class="btn-secondary"
+              @click="open = (open === 'mod-{{ loop.index }}' ? null : 'mod-{{ loop.index }}')"
+            >Modify</button>
+            <button
+              type="button"
+              class="btn-secondary"
+              @click="open = (open === 'ren-{{ loop.index }}' ? null : 'ren-{{ loop.index }}')"
+            >Rename</button>
+          </td>
+        </tr>
+        <tr x-show="open === 'mod-{{ loop.index }}'" x-cloak>
+          <td colspan="6">
+            <form method="post" action="/db/{{ db_name | uri }}/{{ c.name | uri }}/collmod">
+              <input type="hidden" name="admin_token" value="{{ form_token }}" />
+              <div class="filter-controls">
+                <label class="filter-wide">
+                  collMod changes (Extended JSON)
+                  {# Deliberately not prefilled with the current validator:
+                     ``collMod`` takes a *changes* document, and seeding the
+                     box with a bare validator body would look like a valid
+                     one while being the wrong shape. #}
+                  <input
+                    type="text"
+                    name="changes"
+                    required
+                    autocomplete="off"
+                    placeholder='{"validator": {…}, "validationAction": "warn"}'
+                  />
+                </label>
+                <button type="submit">Apply</button>
+              </div>
+            </form>
+          </td>
+        </tr>
+        <tr x-show="open === 'ren-{{ loop.index }}'" x-cloak>
+          <td colspan="6">
+            <form method="post" action="/db/{{ db_name | uri }}/{{ c.name | uri }}/rename">
+              <input type="hidden" name="admin_token" value="{{ form_token }}" />
+              <div class="filter-controls">
+                <label>
+                  New name
+                  <input
+                    type="text"
+                    name="target"
+                    required
+                    autocomplete="off"
+                    value="{{ c.name }}"
+                    placeholder="newname or otherdb.newname"
+                  />
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" name="drop_target" value="1" /> Drop target if it exists
+                </label>
+                <button type="submit">Rename</button>
+              </div>
+            </form>
+          </td>
+        </tr>
+      {% else %}
+        {{ empty_row(6, "No collections.") }}
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endblock %}

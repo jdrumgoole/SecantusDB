@@ -29,9 +29,13 @@ const TEMPLATES: &[(&str, &str)] = &[
     template!("pages/server.html"),
     template!("pages/error.html"),
     template!("pages/login.html"),
+    template!("pages/insert.html"),
     template!("partials/_macros.html"),
     template!("partials/doc_row.html"),
     template!("partials/doc_view_modal.html"),
+    template!("partials/doc_edit_modal.html"),
+    template!("partials/doc_delete_modal.html"),
+    template!("partials/error_modal.html"),
 ];
 
 /// Everything but RFC 3986's unreserved characters is encoded, `/`
@@ -145,6 +149,46 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"));
         assert!(html.contains("&lt;b&gt;t&lt;&#x2f;b&gt;"));
         assert!(!html.contains("x=\"y\""));
+    }
+
+    #[test]
+    fn what_was_typed_is_data_in_the_insert_pages_script_attribute() {
+        let t = Templates::new().unwrap();
+        let hostile = "'x\"</script><script>alert(1)</script>&";
+        let html = t
+            .render(
+                "pages/insert.html",
+                &json!({
+                    "title": "Insert",
+                    "active": "insert",
+                    "nav_locked": false,
+                    "login": null,
+                    "form_token": "tok",
+                    "server": {"uri": "mongodb://h:1", "label": "L"},
+                    "databases": [hostile],
+                    "form": {"db": hostile, "coll": hostile, "docs": hostile},
+                    "errors": [hostile],
+                    "result": {"inserted_count": 2, "json": hostile},
+                }),
+            )
+            .unwrap();
+        // The attribute is single-quoted: no quote of either kind, and no
+        // tag, comes out of the JSON in it as itself.
+        let attribute = html
+            .split("x-data='insertPage(")
+            .nth(1)
+            .unwrap()
+            .split(")'")
+            .next()
+            .unwrap();
+        assert!(!attribute.contains('\''), "{attribute}");
+        assert!(
+            !attribute.contains('<') && !attribute.contains('>'),
+            "{attribute}"
+        );
+        assert!(!html.contains("</script><script>"), "{html}");
+        assert!(!html.contains("<script>alert(1)"));
+        assert!(html.contains("— 2 docs into"));
     }
 
     #[test]

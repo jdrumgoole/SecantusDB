@@ -387,9 +387,6 @@ fn worker(server: &tiny_http::Server, stop: &AtomicBool, app: &App) {
     }
 }
 
-/// The largest request body read. The console's forms are a few fields.
-const MOST_BODY: u64 = 64 * 1024;
-
 fn answer(mut request: tiny_http::Request, app: &App) {
     let mut ours = Request::new(request.method().as_str(), request.url());
     for header in request.headers() {
@@ -401,13 +398,16 @@ fn answer(mut request: tiny_http::Request, app: &App) {
     ours.remote = request.remote_addr().map(SocketAddr::ip);
     let mut refused = None;
     if ours.method != "GET" && ours.method != "HEAD" {
+        // Decided from the headers and the address, before any of the body
+        // is read: only a request with the token is read at length.
+        let most = app.most_body(&ours);
         // One byte past the limit is read, to tell a body at it from one over.
         match request
             .as_reader()
-            .take(MOST_BODY + 1)
+            .take(most + 1)
             .read_to_end(&mut ours.body)
         {
-            Ok(_) if ours.body.len() as u64 > MOST_BODY => {
+            Ok(_) if ours.body.len() as u64 > most => {
                 refused = Some(Response::text(413, "request body too large"));
             }
             Ok(_) => {}

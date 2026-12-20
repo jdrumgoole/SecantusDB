@@ -201,6 +201,17 @@ pub fn list_collections_with_stats(
     Ok(rows)
 }
 
+/// The names of `db`'s collections and views, as the server lists them.
+pub fn collection_names(backend: &dyn Connection, db: &str) -> Result<Vec<String>, ClientError> {
+    Ok(
+        cursor_all(backend, db, doc! {"listCollections": 1, "nameOnly": true})?
+            .iter()
+            .filter_map(|entry| entry.get_str("name").ok())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 /// One page of a collection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
@@ -274,4 +285,194 @@ pub fn get_doc(
     )?
     .into_iter()
     .next())
+}
+/// What a write command (`insert`, `update`, `delete`) did. Such a command
+/// answers `ok: 1` even when a write of its failed: the failure is in the
+/// reply's `writeErrors`, and a caller that read only `ok` would report a
+/// duplicate key as a success.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteOutcome {
+    /// The reply's `n`: documents inserted, matched or deleted.
+    pub n: i64,
+    /// The first write error, or failing that the write concern error:
+    /// its code and the server's message.
+    pub error: Option<(Option<i32>, String)>,
+}
+
+impl WriteOutcome {
+    fn of(reply: &Document) -> WriteOutcome {
+        let described = |e: &Document| {
+            (
+                e.get("code").map(|c| as_i64(Some(c)) as i32),
+                e.get_str("errmsg")
+                    .map(str::to_string)
+                    .unwrap_or_else(|_| format!("the server reported a write error: {e}")),
+            )
+        };
+        let write_error = reply
+            .get_array("writeErrors")
+            .ok()
+            .and_then(|errors| errors.first())
+            .and_then(Bson::as_document)
+            .map(described);
+        let concern_error = reply.get_document("writeConcernError").ok().map(described);
+        WriteOutcome {
+            n: as_i64(reply.get("n")),
+            error: write_error.or(concern_error),
+        }
+    }
+
+    /// The outcome when nothing failed; the first failure as the error a
+    /// refused command is.
+    pub fn done(self) -> Result<i64, ClientError> {
+        match self.error {
+            None => Ok(self.n),
+            Some((code, message)) => Err(ClientError::Command {
+                code,
+                code_name: None,
+                message,
+            }),
+        }
+    }
+}
+
+/// `command`, named `name` with the value `target`, then `options`' fields:
+/// how `create` and `collMod` take theirs. A field of `options` named as
+/// the command is would replace its target, so it is refused.
+fn with_options(name: &str, target: &str, options: &Document) -> Result<Document, ClientError> {
+    if options.contains_key(name) {
+        return Err(ClientError::Request(format!(
+            "The options must not have a field named {name}: that is the command itself."
+        )));
+    }
+    let mut command = doc! {name: target};
+    command.extend(options.clone());
+    Ok(command)
+}
+
+/// `create`: the collection `db.name`, with `options` passed through as
+/// they are. The server judges the name and every option.
+pub fn create_collection(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+    options: &Document,
+) -> Result<(), ClientError> {
+    run(backend, db, with_options("create", name, options)?).map(|_| ())
+}
+
+/// `collMod` on `db.coll`, with `changes` passed through as they are.
+pub fn coll_mod(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    changes: &Document,
+) -> Result<(), ClientError> {
+    run(backend, db, with_options("collMod", coll, changes)?).map(|_| ())
+}
+
+/// The namespace a rename's `target` names: itself when it has a dot
+/// (`otherdb.name`), a collection of `db` when it has none.
+pub fn rename_target(db: &str, target: &str) -> String {
+    if target.contains('.') {
+        target.to_string()
+    } else {
+        format!("{db}.{target}")
+    }
+}
+
+/// `renameCollection`, which is run on `admin` and takes whole namespaces.
+pub fn rename_collection(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    target: &str,
+    drop_target: bool,
+) -> Result<(), ClientError> {
+    run(
+        backend,
+        "admin",
+        doc! {
+            "renameCollection": format!("{db}.{coll}"),
+            "to": rename_target(db, target),
+            "dropTarget": drop_target,
+        },
+    )
+    .map(|_| ())
+}
+
+/// `insert` `docs` into `db.coll`, in order, stopping at the first that
+/// fails. Each must have its `_id` already: a driver gives a document
+/// without one an ObjectId before it sends it, and so does the caller.
+pub fn insert_many(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    docs: &[Document],
+) -> Result<WriteOutcome, ClientError> {
+    let documents: Vec<Bson> = docs.iter().cloned().map(Bson::Document).collect();
+    let reply = run(
+        backend,
+        db,
+        doc! {"insert": coll, "documents": documents, "ordered": true},
+    )?;
+    Ok(WriteOutcome::of(&reply))
+}
+
+/// Replace the document of `db.coll` whose `_id` is `id` with `new_doc`,
+/// if it is still `original`, the document the editor was opened on. One
+/// `update`: the comparison and the replacement are one operation on the
+/// server, so nothing can change the document between them. Never an
+/// upsert. `n` is 1 when it was replaced and 0 when no document with that
+/// `_id` is `original` any more (it is gone, or it was changed).
+///
+/// The comparison is the server's `$eq` of the whole document, which
+/// tells documents apart by their fields, their order and their values,
+/// but takes numbers of equal value and different type for equal. A
+/// change by someone else that only made an `int32` 5 an `int64` 5 is
+/// therefore not noticed.
+pub fn replace_if_unchanged(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    id: &Bson,
+    original: &Document,
+    new_doc: &Document,
+) -> Result<WriteOutcome, ClientError> {
+    let mut filter = Document::new();
+    filter.insert("_id", id.clone());
+    // `$literal`: the original is a value to compare with, whatever field
+    // names and strings it holds, never an expression.
+    filter.insert(
+        "$expr",
+        doc! {"$eq": ["$$ROOT", {"$literal": original.clone()}]},
+    );
+    let reply = run(
+        backend,
+        db,
+        doc! {
+            "update": coll,
+            "updates": [{"q": filter, "u": new_doc.clone(), "upsert": false, "multi": false}],
+            "ordered": true,
+        },
+    )?;
+    Ok(WriteOutcome::of(&reply))
+}
+
+/// Delete the document of `db.coll` whose `_id` is `id`. `n` is 0 when
+/// there was none.
+pub fn delete_doc(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    id: &Bson,
+) -> Result<WriteOutcome, ClientError> {
+    let mut filter = Document::new();
+    filter.insert("_id", id.clone());
+    let reply = run(
+        backend,
+        db,
+        doc! {"delete": coll, "deletes": [{"q": filter, "limit": 1}], "ordered": true},
+    )?;
+    Ok(WriteOutcome::of(&reply))
 }
