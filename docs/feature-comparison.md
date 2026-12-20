@@ -93,7 +93,7 @@ has notes on the ones with options worth knowing.
 | `$search` / `$searchMeta` / `$vectorSearch` / `$listSearchIndexes` | Atlas only | ❌ error 31082, as a `mongod` without Atlas |
 | `$shardedDataDistribution` / `$listClusterCatalog` | ✅ | ❌ error 40324 |
 | `$densify` over a numeric field | ✅ | ✅ |
-| `$densify` over a date field (`range.unit`) | ✅ | ❌ error 2, `aggregation pipeline uses a stage or operator not supported by the Rust server` |
+| `$densify` over a date field (`range.unit`) | ✅ | ✅ |
 | A leading `$match` served by an index | ✅ | ✅ |
 | `$sort` + `$limit` as one top-k sort | ✅ | ✅ |
 | `$lookup` through an index on the foreign field | ✅ | ✅ |

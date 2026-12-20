@@ -46,7 +46,6 @@ other members, no elections and no sharding.
 | Text indexes | Error 67 on `createIndexes`: `text indexes (field "<f>") are not supported by the Rust storage engine yet` |
 | `$text` | Error 27, `text index required for $text query` |
 | `$search`, `$searchMeta`, `$vectorSearch`, search indexes | Error 31082, as on a self-managed `mongod` without Atlas |
-| `$densify` over a date field (a `range` with a `unit`) | Error 2, `aggregation pipeline uses a stage or operator not supported by the Rust server`. Numeric `$densify` works. |
 | LDAP, Kerberos (GSSAPI), `MONGODB-AWS`, `MONGODB-OIDC`, keyfile cluster authentication | Not offered. SCRAM-SHA-256, SCRAM-SHA-1 and `MONGODB-X509` are; see [Authentication](authentication.md). |
 | Queryable Encryption (`encryptedFields`) | `create` refuses the field (40415) |
 
@@ -95,10 +94,8 @@ The connection stays open after each.
   repeatable sample gets one.
 - **`$median` and `$percentile`** use `mongod`'s `"approximate"` method (a
   t-digest), the only method `mongod` 8.2 accepts.
-- **`$setWindowFields`** range windows take time units up to `week`, as on
-  `mongod`. A `month`, `quarter` or `year` unit is refused, but with error 2
-  and the generic message `aggregation pipeline uses a stage or operator not
-  supported by the Rust server` where `mongod` names the unit.
+- **`$setWindowFields`** range windows take every time unit `mongod` does,
+  `millisecond` to `year`.
 
 ## Security
 

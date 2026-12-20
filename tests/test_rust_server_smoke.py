@@ -847,16 +847,17 @@ def test_write_concern_validation_against_rust_server(tmp_path) -> None:
 
 
 def test_synthetic_view_write_rejected_against_rust_server(tmp_path) -> None:
-    """A direct insert / update / delete on a synthetic read-only view
-    (`local.oplog.rs` / `admin.system.users`) is rejected with code 13 on the Rust
-    server (matching the Python server / mongod), while a regular collection write
-    still succeeds."""
+    """A direct insert / update / delete on `local.oplog.rs` is refused with
+    mongod's 73 (`cannot write to local.oplog.rs`, measured 8.2.11;
+    tests/mongod_live/test_oplog_writes.py compares the rest) and one on
+    `admin.system.users` with 13, while a regular collection write still
+    succeeds."""
     import pymongo.errors
 
     srv = _server.RustServer(str(tmp_path / "wt"), 0)
     try:
         client = _client(srv)
-        for db_name, coll in [("local", "oplog.rs"), ("admin", "system.users")]:
+        for db_name, coll, code in [("local", "oplog.rs", 73), ("admin", "system.users", 13)]:
             db = client[db_name]
             for op, args in [
                 ("insert", {"documents": [{"x": 1}]}),
@@ -865,7 +866,7 @@ def test_synthetic_view_write_rejected_against_rust_server(tmp_path) -> None:
             ]:
                 with pytest.raises(pymongo.errors.OperationFailure) as exc:
                     db.command(op, coll, **args)
-                assert exc.value.code == 13, f"{db_name}.{coll} {op}: got {exc.value.code}"
+                assert exc.value.code == code, f"{db_name}.{coll} {op}: got {exc.value.code}"
 
         # A regular collection write is unaffected.
         r = client["t"].command("insert", "c", documents=[{"x": 1}])

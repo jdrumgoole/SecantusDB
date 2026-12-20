@@ -32959,6 +32959,60 @@ mod tests {
     }
 
     #[test]
+    fn restore_reads_a_backup_extracted_and_never_opened() {
+        // `secantusd-mdb restore --source <extracted backup>`: the directory
+        // holds WiredTiger.backup, not WiredTiger.wt, until a server opens
+        // it. It was refused as "holds no store" (found 2026-12-20).
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let archive = dir.path().join("backup.tar.gz");
+        {
+            let s = Storage::open(src.to_str().unwrap()).unwrap();
+            s.insert(
+                "app",
+                "c",
+                vec![
+                    encode_doc(&doc! {"_id": 1i32}).unwrap(),
+                    encode_doc(&doc! {"_id": 2i32}).unwrap(),
+                ],
+                true,
+            )
+            .unwrap();
+            s.flush_oplog();
+            s.create_archive(archive.to_str().unwrap()).unwrap();
+        }
+        let extracted = dir.path().join("extracted");
+        extract_backup_archive(archive.to_str().unwrap(), extracted.to_str().unwrap()).unwrap();
+        assert!(extracted.join("WiredTiger.backup").exists());
+        assert!(!extracted.join("WiredTiger.wt").exists());
+
+        let out = dir.path().join("restored");
+        replay::restore_to_timestamp(
+            extracted.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let restored = Storage::open(out.to_str().unwrap()).unwrap();
+        assert_eq!(restored.scan_collection("app", "c").unwrap().len(), 2);
+
+        // A directory with neither file is still refused.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let err = replay::restore_to_timestamp(
+            empty.to_str().unwrap(),
+            dir.path().join("out2").to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("holds no store"), "{err}");
+    }
+
+    #[test]
     fn restore_with_carry_oplog_preserves_timeline() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");

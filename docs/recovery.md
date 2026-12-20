@@ -109,9 +109,8 @@ wall-clock time. With neither, the whole oplog is replayed ("latest").
 
 ```bash
 # restore reads a store directory, not a .tar.gz. To recover from a backup
-# archive, extract it and open it once (see the note below):
+# archive, extract it first:
 mkdir /restore/extracted && tar xzf /backups/db.tar.gz -C /restore/extracted
-secantusd-mdb --storage-path /restore/extracted --port 27099   # wait for "listening on", then Ctrl-C
 
 # Recover to a cluster timestamp (seconds[,ordinal]); here 2026-06-17T14:30:00Z:
 secantusd-mdb restore --source /restore/extracted \
@@ -128,17 +127,17 @@ secantusd-mdb restore --source /path/to/stopped-data-dir \
 secantusd-mdb --storage-path /restore/at-1430
 ```
 
-`--source` is a stopped server's data directory, an extracted backup that a
-server has opened once, **or** a PITR
+`--source` is a stopped server's data directory, an extracted backup
+archive, **or** a PITR
 archive directory (see [Arbitrary window](pitr-arbitrary-window)
 below — auto-detected). `--target-dir` must be a fresh path.
 
 ```{note}
-`restore` refuses a backup archive itself, and a backup that was extracted
-but never opened, with `source has no oplog to replay: <path> holds no
-store` (exit 2). Starting a server on the extracted directory once, and
-stopping it, makes it a store `restore` accepts. Measured on
-0.5.3-beta.199.
+`restore` refuses a backup archive itself (the `.tar.gz`) with `source has
+no oplog to replay: <path> holds no store` (exit 2): extract it first.
+Releases up to 0.5.3-beta.199 also refused an extracted backup that no
+server had opened; on those, start a server on the extracted directory once
+and stop it.
 ```
 
 ```{note}
@@ -250,7 +249,7 @@ present.
 
 - Restore is **offline**: it writes a fresh data directory you then start a new
   server on. There is no in-place / hot restore (neither does `mongod`).
-- The source must be a **stopped** server's data directory (an extracted backup archive becomes one once a server has opened it) —
+- The source must be a **stopped** server's data directory (or an extracted backup archive) —
   WiredTiger's single-writer lock forbids opening a live one. Take a
   `backupArchive` from the live server instead, then restore from that.
 - Base snapshots are taken on demand: the operator runs `archiveBaseSnapshot`

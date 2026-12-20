@@ -1,14 +1,14 @@
-//! `$densify` — Rust port of `secantus.aggregate._stage_densify` (numeric path
-//! only). Fills gaps between consecutive values of a numeric field, per
-//! partition, at every multiple of `step` strictly between the bounds.
+//! `$densify`. Fills gaps between consecutive values of a numeric or date
+//! field, per partition, at every `step` strictly between the bounds.
 //!
-//! Scope: the **numeric** densify (no `range.unit`). Date densify — fixed-
-//! duration (`timedelta`) and variable-length (`relativedelta` month/quarter/
-//! year) units — defers to pure Python (sub-millisecond `timedelta` steps and
-//! calendar arithmetic are a fidelity risk). Anything non-numeric (a non-number
-//! field value, non-numeric bounds, a partition key we can't canonicalise) also
-//! defers, as does an explicit `bounds` range that would emit > 1M fillers
-//! (Python raises there — we let it).
+//! A numeric densify has no `range.unit`; a date densify has one, and steps
+//! as mongod's `DensifyValue::increment` does: `$dateAdd` of `step` units to
+//! the PREVIOUS value, so a month step from 31 October gives 30 November,
+//! 30 December, 30 January, 28 February (measured 8.2.11, 2026-12-20; date
+//! densify was refused before then). A value of the other kind is 6053600 and
+//! one that is neither a number nor a date 5733201. A partition key we
+//! cannot canonicalise defers, as does an explicit `bounds` range that would
+//! emit > 1M fillers.
 //!
 //! The arithmetic mirrors Python exactly: the cursor is an int while `lo`/`step`
 //! are ints (so `int + int` stays int) and widens to f64 once a float enters,
@@ -40,6 +40,67 @@ const MAX_FILLERS: usize = 1_000_000;
 enum Num {
     Int(i128),
     Float(f64),
+    /// A date, as milliseconds since the epoch.
+    Date(i64),
+}
+
+/// `range.step`, with its `range.unit` when the densify is over dates.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Num(Num),
+    Date(&'a str, i128),
+}
+
+impl Step<'_> {
+    /// The value one step on. A date past what a date holds stops at the
+    /// last one, which ends every loop that compares against a bound.
+    fn fwd(self, v: Num) -> Num {
+        match (self, v) {
+            (Step::Num(step), v) => add(v, step),
+            (Step::Date(unit, n), Num::Date(at)) => {
+                Num::Date(crate::expressions::shift_date(at, unit, n).unwrap_or(i64::MAX))
+            }
+            (Step::Date(..), v) => v,
+        }
+    }
+
+    /// The value one step back.
+    fn back(self, v: Num) -> Num {
+        match (self, v) {
+            (Step::Num(Num::Int(y)), Num::Int(x)) => Num::Int(x - y),
+            (Step::Num(step), v) => Num::Float(to_f64(v) - to_f64(step)),
+            (Step::Date(unit, n), Num::Date(at)) => {
+                Num::Date(crate::expressions::shift_date(at, unit, -n).unwrap_or(i64::MIN))
+            }
+            (Step::Date(..), v) => v,
+        }
+    }
+}
+
+/// The field's value in a document, as the step's kind: mongod refuses a
+/// number under a date step and a date under a numeric one (6053600), and
+/// anything else (5733201), under the executor's wrapper.
+fn value_of(v: &Bson, step: Step) -> R<Num> {
+    let mixed = |what: &str, has: &str| {
+        Fallback::mongo(
+            6053600,
+            format!("Encountered {what} densify value in collection when step {has} a date unit."),
+        )
+        .exec()
+    };
+    match (v, step) {
+        (Bson::DateTime(at), Step::Date(..)) => Ok(Num::Date(at.timestamp_millis())),
+        (Bson::DateTime(_), Step::Num(_)) => Err(mixed("date", "does not have")),
+        (v, Step::Num(_)) => num_of(v).ok_or_else(not_densifiable),
+        (v, Step::Date(..)) => match num_of(v) {
+            Some(_) => Err(mixed("numeric", "has")),
+            None => Err(not_densifiable()),
+        },
+    }
+}
+
+fn not_densifiable() -> Fallback {
+    Fallback::mongo(5733201, "Densify field type must be numeric or a date").exec()
 }
 
 /// Numeric view of a BSON value (bool as 0/1, matching Python's `int`
@@ -61,6 +122,8 @@ fn add(a: Num, b: Num) -> Num {
         (Num::Int(x), Num::Float(y)) => Num::Float(x as f64 + y),
         (Num::Float(x), Num::Int(y)) => Num::Float(x + y as f64),
         (Num::Float(x), Num::Float(y)) => Num::Float(x + y),
+        // A date takes its step through `Step::fwd`.
+        (a, _) => a,
     }
 }
 
@@ -68,6 +131,7 @@ fn numval(n: Num) -> NumVal {
     match n {
         Num::Int(i) => numeric::from_int(i),
         Num::Float(f) => numeric::from_f64(f),
+        Num::Date(at) => numeric::from_int(i128::from(at)),
     }
 }
 
@@ -75,11 +139,18 @@ fn to_f64(n: Num) -> f64 {
     match n {
         Num::Int(i) => i as f64,
         Num::Float(f) => f,
+        Num::Date(at) => at as f64,
     }
 }
 
+/// Dates compare with dates and numbers with numbers; a densify holds one
+/// kind only (`value_of`).
 fn cmp(a: Num, b: Num) -> Option<Ordering> {
-    numeric::cmp(&numval(a), &numval(b))
+    match (a, b) {
+        (Num::Date(x), Num::Date(y)) => Some(x.cmp(&y)),
+        (Num::Date(_), _) | (_, Num::Date(_)) => None,
+        _ => numeric::cmp(&numval(a), &numval(b)),
+    }
 }
 
 /// `_densify_canon` + BSON encoding: an integer-valued float collapses to an
@@ -92,6 +163,7 @@ fn canon_to_bson(n: Num) -> R<Bson> {
     match n {
         Num::Int(i) => int_to_bson(i).ok_or(Fallback::Defer),
         Num::Float(f) => Ok(Bson::Double(f)),
+        Num::Date(at) => Ok(Bson::DateTime(bson::DateTime::from_millis(at))),
     }
 }
 
@@ -105,48 +177,77 @@ pub fn densify_stage(spec: &Bson, docs: &[Document]) -> R<Vec<Document>> {
     let Some(Bson::Document(range_spec)) = s.get("range") else {
         return Err(Fallback::Defer);
     };
-    // `unit` present (and not null) -> date densify -> defer.
-    if range_spec
-        .get("unit")
-        .is_some_and(|u| !matches!(u, Bson::Null))
-    {
-        return Err(Fallback::Defer);
-    }
+    // `unit` present (and not null) makes it a date densify. The command
+    // layer has refused an unknown unit and a fractional step by name.
+    let unit: Option<&str> = match range_spec.get("unit") {
+        None | Some(Bson::Null) => None,
+        Some(Bson::String(u)) => Some(u.as_str()),
+        Some(_) => return Err(Fallback::Defer),
+    };
     // A bool step is "wrong type" (Python raises 14) — don't let num_of coerce it.
     if matches!(range_spec.get("step"), Some(Bson::Boolean(_))) {
         return Err(Fallback::Defer);
     }
-    let Some(step) = range_spec.get("step").and_then(num_of) else {
-        return Err(Fallback::Defer);
+    let step = match unit {
+        None => {
+            let Some(step) = range_spec.get("step").and_then(num_of) else {
+                return Err(Fallback::Defer);
+            };
+            if cmp(step, Num::Int(0)) != Some(Ordering::Greater) {
+                return Err(Fallback::Defer); // step must be > 0 (5733401)
+            }
+            Step::Num(step)
+        }
+        Some(unit) => {
+            let whole = match range_spec.get("step") {
+                Some(Bson::Int32(n)) => Some(i128::from(*n)),
+                Some(Bson::Int64(n)) => Some(i128::from(*n)),
+                Some(Bson::Double(d)) if d.fract() == 0.0 && d.abs() < 9.0e18 => Some(*d as i128),
+                Some(Bson::Decimal128(d)) => d.to_string().parse::<i128>().ok(),
+                _ => None,
+            };
+            match whole {
+                Some(n) if n > 0 => Step::Date(unit, n),
+                _ => return Err(Fallback::Defer),
+            }
+        }
     };
-    if cmp(step, Num::Int(0)) != Some(Ordering::Greater) {
-        return Err(Fallback::Defer); // step must be > 0 (Python raises 5733401)
-    }
 
-    // bounds: the string "full"/"partition", or a strictly-ascending two-element
-    // numeric array; every other shape defers (Python raises 5946802/5733403/5733402).
+    // bounds: the string "full"/"partition", or an ascending two-element
+    // array of numbers (no unit) or dates (a unit); the command layer names
+    // the other shapes (5733402 / 5733409 / 5733410).
     let bounds_pair: Option<(Num, Num)> = match range_spec.get("bounds") {
         None | Some(Bson::Null) => None,
         Some(Bson::String(s)) if s == "full" || s == "partition" => None,
-        Some(Bson::Array(a)) if a.len() == 2 => {
-            if a.iter().any(|b| matches!(b, Bson::Boolean(_))) {
-                return Err(Fallback::Defer); // bool bounds element -> Python 5733402
-            }
-            match (num_of(&a[0]), num_of(&a[1])) {
-                (Some(lo), Some(hi)) => {
-                    if cmp(lo, hi) != Some(Ordering::Less) {
-                        return Err(Fallback::Defer); // not strictly ascending -> Python 5733402
-                    }
-                    Some((lo, hi))
+        Some(Bson::Array(a)) if a.len() == 2 => match (&a[0], &a[1], step) {
+            (Bson::DateTime(lo), Bson::DateTime(hi), Step::Date(..)) => {
+                let (lo, hi) = (lo.timestamp_millis(), hi.timestamp_millis());
+                if lo > hi {
+                    return Err(Fallback::Defer);
                 }
-                _ => return Err(Fallback::Defer), // non-numeric (date/other) bounds -> Python
+                Some((Num::Date(lo), Num::Date(hi)))
             }
-        }
-        _ => return Err(Fallback::Defer), // bad string / wrong-length array / other type -> Python
+            (_, _, Step::Date(..)) => return Err(Fallback::Defer),
+            (lo, hi, Step::Num(_)) => {
+                if matches!(lo, Bson::Boolean(_)) || matches!(hi, Bson::Boolean(_)) {
+                    return Err(Fallback::Defer); // bool bounds element -> 5733402
+                }
+                match (num_of(lo), num_of(hi)) {
+                    (Some(lo), Some(hi)) => {
+                        if cmp(lo, hi) == Some(Ordering::Greater) {
+                            return Err(Fallback::Defer); // not strictly ascending
+                        }
+                        Some((lo, hi))
+                    }
+                    _ => return Err(Fallback::Defer),
+                }
+            }
+        },
+        _ => return Err(Fallback::Defer), // bad string / wrong-length array / other type
     };
 
-    // 1M filler cap on explicit numeric bounds (Python raises -> defer).
-    if let Some((lo, hi)) = bounds_pair {
+    // 1M filler cap on explicit numeric bounds (the loops count a date's).
+    if let (Some((lo, hi)), Step::Num(step)) = (bounds_pair, step) {
         let stepf = to_f64(step);
         if stepf != 0.0 && (to_f64(hi) - to_f64(lo)) / stepf > MAX_FILLERS as f64 {
             return Err(Fallback::Defer);
@@ -200,16 +301,13 @@ pub fn densify_stage(spec: &Bson, docs: &[Document]) -> R<Vec<Document>> {
 fn range_partitioned(
     field: &str,
     sorted: &[Document],
-    step: Num,
+    step: Step,
     range: Option<(Num, Num)>,
     partition_fields: &[&str],
 ) -> R<Vec<Document>> {
     let less = |a: Num, b: Num| cmp(a, b) == Some(Ordering::Less);
     let equal = |a: Num, b: Num| cmp(a, b) == Some(Ordering::Equal);
-    let sub = |a: Num| match (a, step) {
-        (Num::Int(x), Num::Int(y)) => Num::Int(x - y),
-        (x, y) => Num::Float(to_f64(x) - to_f64(y)),
-    };
+    let sub = |a: Num| step.back(a);
     let mut generated = 0usize;
     let mut filler = |carry: &Document, v: Num| -> R<Document> {
         generated += 1;
@@ -233,7 +331,7 @@ fn range_partitioned(
                 out.push(d.clone());
                 continue;
             }
-            Some(v) => num_of(v).ok_or(Fallback::Defer)?,
+            Some(v) => value_of(v, step)?,
         };
         let key = partition_key(d, partition_fields)?;
         let carry = carry_of(d, partition_fields)?;
@@ -269,7 +367,7 @@ fn range_partitioned(
             }
         };
         // `handleNeedGen`.
-        let mut next = add(last, step);
+        let mut next = step.fwd(last);
         if let Some((lo, _)) = range {
             if less(next, lo) {
                 next = lo;
@@ -291,9 +389,9 @@ fn range_partitioned(
         while less(v, max) {
             out.push(filler(&carry, v)?);
             table[at].2 = v;
-            v = add(v, step);
+            v = step.fwd(v);
         }
-        if equal(x, add(table[at].2, step)) {
+        if equal(x, step.fwd(table[at].2)) {
             table[at].2 = x;
         }
         out.push(d.clone());
@@ -302,13 +400,13 @@ fn range_partitioned(
     // partition on to `hi`, exclusive.
     if let Some((lo, hi)) = range {
         for (_, carry, last) in &table {
-            let mut v = add(*last, step);
+            let mut v = step.fwd(*last);
             if less(*last, lo) {
                 v = lo;
             }
             while less(v, hi) {
                 out.push(filler(carry, v)?);
-                v = add(v, step);
+                v = step.fwd(v);
             }
         }
     }
@@ -331,14 +429,14 @@ fn range_partitioned(
 fn full_partitioned(
     field: &str,
     docs: &[Document],
-    step: Num,
+    step: Step,
     partition_fields: &[&str],
 ) -> R<Vec<Document>> {
     let mut sorted: Vec<(Option<Num>, &Document)> = Vec::with_capacity(docs.len());
     for d in docs {
         let v = match paths::get_path(d, field) {
             None | Some(Bson::Null) => None,
-            Some(v) => Some(num_of(v).ok_or(Fallback::Defer)?),
+            Some(v) => Some(value_of(v, step)?),
         };
         sorted.push((v, d));
     }
@@ -349,10 +447,7 @@ fn full_partitioned(
         (Some(x), Some(y)) => cmp(*x, *y).unwrap_or(Ordering::Equal),
     });
     let less = |a: Num, b: Num| cmp(a, b) == Some(Ordering::Less);
-    let sub = |a: Num| match (a, step) {
-        (Num::Int(x), Num::Int(y)) => Num::Int(x - y),
-        (x, y) => Num::Float(to_f64(x) - to_f64(y)),
-    };
+    let sub = |a: Num| step.back(a);
     let filler = |carry: &Document, v: Num| -> R<Document> {
         let mut d = carry.clone();
         d.insert(field.to_string(), canon_to_bson(v)?);
@@ -379,7 +474,7 @@ fn full_partitioned(
         // including) `x`, then the document. Returns the partition's grid
         // value: the last one generated, or `x` when it is on the grid.
         let need_gen = |from: Num, mut grid: Num, out: &mut Vec<Document>| -> R<Num> {
-            let mut next = add(from, step);
+            let mut next = step.fwd(from);
             let mut generated = 0usize;
             while less(next, x) {
                 generated += 1;
@@ -388,7 +483,7 @@ fn full_partitioned(
                 }
                 out.push(filler(&carry, next)?);
                 grid = next;
-                next = add(next, step);
+                next = step.fwd(next);
             }
             if cmp(next, x) == Some(Ordering::Equal) {
                 grid = x;
@@ -407,7 +502,7 @@ fn full_partitioned(
             }
             None => {
                 // `checkFirstDocAgainstRangeStart`, the full case.
-                let grid = if less(min, x) && less(add(min, step), x) {
+                let grid = if less(min, x) && less(step.fwd(min), x) {
                     need_gen(sub(min), sub(min), &mut out)?
                 } else if less(min, x) {
                     out.push(d.clone());
@@ -424,7 +519,7 @@ fn full_partitioned(
     // maximum, inclusive.
     if let Some((min, max)) = global {
         for (_, carry, last) in &table {
-            let mut v = add(*last, step);
+            let mut v = step.fwd(*last);
             if less(v, min) {
                 v = min;
             }
@@ -435,7 +530,7 @@ fn full_partitioned(
                     return Err(Fallback::Defer);
                 }
                 out.push(filler(carry, v)?);
-                v = add(v, step);
+                v = step.fwd(v);
             }
         }
     }

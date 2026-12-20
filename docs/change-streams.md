@@ -142,8 +142,8 @@ Resuming from a token whose oplog entry has been pruned fails with
 
 As on `mongod`, the oplog is a collection you can query:
 `local.oplog.rs`. `find`, `count` and `aggregate` read the stored entries.
-It is read-only to clients: `insert`, `update` and `delete` on it are refused
-with error 13 (`Unauthorized`).
+It is read-only to clients: a write to it is refused with error 73
+(`InvalidNamespace`, `cannot write to local.oplog.rs`), as on `mongod`.
 
 Use it to debug a change-stream pipeline or to see what was just written.
 The entries have `mongod`'s oplog format: `ts`, `t`, `v`, `op` (`"i"`, `"u"`,
