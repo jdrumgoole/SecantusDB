@@ -21,10 +21,12 @@ use crate::{Distinct, Select};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlannerMode {
     /// Every statement is planned the old way: the baseline.
-    #[default]
     Old,
     /// A statement [`routes`] takes is planned here; one whose table the
     /// catalog declines ([`plancat::Decline`]) falls back to the old way.
+    /// The default since the port's EXPLAIN matched the old planner's on
+    /// every scenario it routes (PR 4).
+    #[default]
     Auto,
     /// As `Auto`, but a decline is an error: what the new planner does not
     /// cover shows up, which is how its coverage is counted.
@@ -38,14 +40,15 @@ impl PlannerMode {
     /// The environment variable that chooses the mode.
     pub const VAR: &'static str = "SECANTUS_PG_PLANNER";
 
-    /// `old`, `auto`, `new` or `diff`, case-insensitive; unset is `Old`.
+    /// `old`, `auto`, `new` or `diff`, case-insensitive; unset or empty
+    /// is `Auto`.
     pub fn parse(value: Option<&str>) -> Result<Self, String> {
         let Some(v) = value else {
-            return Ok(Self::Old);
+            return Ok(Self::Auto);
         };
         match v.trim().to_ascii_lowercase().as_str() {
-            "" | "old" => Ok(Self::Old),
-            "auto" => Ok(Self::Auto),
+            "old" => Ok(Self::Old),
+            "" | "auto" => Ok(Self::Auto),
             "new" => Ok(Self::New),
             "diff" => Ok(Self::Diff),
             other => Err(format!(
@@ -172,8 +175,9 @@ mod tests {
 
     #[test]
     fn the_mode_is_old_unless_the_environment_names_another() {
-        assert_eq!(PlannerMode::parse(None), Ok(PlannerMode::Old));
-        assert_eq!(PlannerMode::parse(Some("")), Ok(PlannerMode::Old));
+        assert_eq!(PlannerMode::parse(None), Ok(PlannerMode::Auto));
+        assert_eq!(PlannerMode::parse(Some("")), Ok(PlannerMode::Auto));
+        assert_eq!(PlannerMode::parse(Some("old")), Ok(PlannerMode::Old));
         assert_eq!(PlannerMode::parse(Some(" Auto ")), Ok(PlannerMode::Auto));
         assert_eq!(PlannerMode::parse(Some("NEW")), Ok(PlannerMode::New));
         assert_eq!(PlannerMode::parse(Some("diff")), Ok(PlannerMode::Diff));

@@ -27507,7 +27507,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # A DESC index read backwards for an ascending order (RP-1788),
     # measured on 15.20.
     "a desc index read for an ascending order is read backward": (
-        "RP-1788",
+        "RP-1788:fixed",
         _ANALYSED
         + [
             "create table dd (x int)",

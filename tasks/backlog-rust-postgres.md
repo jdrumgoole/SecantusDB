@@ -4564,18 +4564,15 @@ a regression test.
       list. Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an index cond keeps the where's order]
       Backlog-ID: RP-1787
-- [ ] **An index declared DESC is read in the wrong direction.** Over
-      `create index dd_x on dd (x desc)`, `explain select x from dd order by
-      x limit 1` prints `Index Only Scan using dd_x`; PostgreSQL 15.20 reads
-      it `Backward`, and `explain select x from dd order by x desc limit 1`
-      forwards. The presorted paths (`user_paths`' `presorted`, the ORDER BY
-      block's `Scan Backward` rename, `join_order`'s) take every index as
-      ascending (`IndexRelation` holds no `indoption`); the stored index's
-      `key` has `-1` for a DESC column (`catalog_fill`'s `indoption`).
-      `min(x)` over it is left an unpriced Aggregate
-      (`index_leads_ascending` declines it), where PostgreSQL reads the
-      index backwards for its InitPlan. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a desc index read for an ascending order is read backward], tests/backlog/test_rp_explain_costs.py::test_plan[a min over a desc index reads it backward]
+- [ ] **A min over an index declared DESC is unpriced.** Over `create
+      index dd_x on dd (x desc)`, `min(x)` is left an unpriced Aggregate
+      (`index_leads_ascending` declines it), where PostgreSQL 15.20 reads
+      the index backwards for its InitPlan: the old planner's presorted
+      paths take every index as ascending (`IndexRelation` holds no
+      `indoption`). A plain ORDER BY over it is read `Backward` since the
+      planner port drew single-table EXPLAINs (PR 4), from the index's
+      `indoption`. Measured on a private 15.20 cluster.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a min over a desc index reads it backward]
       Backlog-ID: RP-1788
 - [ ] **A GROUP BY key projected twice is unpriced.** `explain select
       upper(b), upper(b), count(*) from e group by upper(b)` over an

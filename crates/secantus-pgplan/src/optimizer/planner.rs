@@ -169,10 +169,11 @@ pub fn plan_select(
             .any(|c| matches!(c, WhereClause::Cmp(g, Op::Eq, _) if g == f))
     };
     let mut query_keys: Vec<SortKey> = Vec::new();
-    for k in &select.order {
+    for (at, k) in select.order.iter().enumerate() {
         if query_keys.iter().any(|q| q.field == k.field) || constant(&k.field) {
             continue;
         }
+        info.order_kept.push(at);
         query_keys.push(SortKey {
             field: k.field.clone(),
             descending: !k.ascending,
@@ -967,6 +968,16 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
 }
 
 impl Planned {
+    /// The one relation the plan scans.
+    pub fn rel(&self) -> Option<&RelOptInfo> {
+        self.info.rels.get(RELID).and_then(Option::as_ref)
+    }
+
+    /// The name of the relation's `i`th index (`IndexScan::index`).
+    pub fn index_name(&self, i: usize) -> Option<&str> {
+        self.rel()?.indexes.get(i).map(|ix| ix.name.as_str())
+    }
+
     /// The top plan node's estimates.
     pub fn plan_costs(&self) -> PlanCosts {
         match &self.plan {

@@ -75,6 +75,7 @@ mod embedded;
 mod encoding;
 mod event_triggers;
 mod explain;
+mod explain_planned;
 mod expr_index;
 mod ext_members;
 mod external_sort;
@@ -16230,6 +16231,64 @@ impl PgHandler {
     /// answered as no indexes. Kept for the callers that cannot yet carry the
     /// error; a reader whose wrong answer would be silent (the comments,
     /// `COMMENT ON INDEX`) uses the fallible form.
+    /// An EXPLAIN's answer: `tree`, its relations named, printed in the
+    /// format `options` asks for.
+    fn explain_response(
+        &self,
+        mut tree: explain::PlanNode,
+        options: &secantus_pgplan::ExplainOptions,
+        actual: Option<usize>,
+    ) -> Vec<Response> {
+        explain::draw_gather(&mut tree);
+        explain::name_relations(&mut tree, options.verbose);
+        let (ty, lines) = if options.format == "json" {
+            (
+                Type::JSON,
+                vec![explain::render_json(&tree, options, actual)],
+            )
+        } else if options.format == "yaml" {
+            (
+                Type::TEXT,
+                vec![explain::render_yaml(&tree, options, actual)],
+            )
+        } else if options.format == "xml" {
+            (Type::XML, vec![explain::render_xml(&tree, options, actual)])
+        } else {
+            (Type::TEXT, explain::render_text(&tree, options, actual))
+        };
+        let schema = Arc::new(vec![self.field("QUERY PLAN".to_string(), ty)]);
+        let schema_ref = schema.clone();
+        let rows = stream::iter(lines).map(move |v| {
+            let mut enc = DataRowEncoder::new(schema_ref.clone());
+            enc.encode_field(&Some(v.as_str()))?;
+            Ok(enc.take_row())
+        });
+        let mut response = QueryResponse::new(schema, rows);
+        response.set_bare_command_tag("EXPLAIN");
+        vec![Response::Query(response)]
+    }
+
+    /// The key columns of index `name`, as its quals name them: a user
+    /// index's from `relations`, a catalog's built-in one's otherwise.
+    fn index_columns_of(&self, relations: &[IndexRelation], name: &str) -> Vec<String> {
+        relations
+            .iter()
+            .find(|ix| ix.name == name)
+            .map(|ix| {
+                // Keyed on one expression: its hidden field, which a qual
+                // over the expression names.
+                if ix.keys.as_slice() == [0] {
+                    return vec![Self::expression_index_field(&ix.name)];
+                }
+                ix.keys
+                    .iter()
+                    .filter_map(|k| usize::try_from(*k).ok()?.checked_sub(1))
+                    .filter_map(|i| ix.table.columns.get(i).map(|c| c.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_else(|| scan_estimate::catalog_index_columns(name))
+    }
+
     fn index_relations(&self) -> Vec<IndexRelation> {
         self.try_index_relations().unwrap_or_default()
     }
@@ -52337,7 +52396,14 @@ impl PgHandler {
             ))),
             Statement::Explain { inner, options } => {
                 let _recording = self.planner_diff(&inner, &options);
+                let _explaining = explain_planned::Explaining::enter();
                 let limit_over = explain::take_limit_over();
+                // The planner port's plan, where it draws one (PR 4).
+                if limit_over.is_none() {
+                    if let Some(tree) = self.explain_planned(&inner, &options)? {
+                        return Ok(self.explain_response(tree, &options, None));
+                    }
+                }
                 // A plain aggregate returns one row: under a LIMIT or an
                 // OFFSET it is drawn and priced as without them, under a
                 // `Limit` (RP-2142).
@@ -55341,24 +55407,7 @@ impl PgHandler {
                     }
                 }
                 let relations = self.index_relations();
-                let index_columns = |name: &str| -> Vec<String> {
-                    relations
-                        .iter()
-                        .find(|ix| ix.name == name)
-                        .map(|ix| {
-                            // Keyed on one expression: its hidden field,
-                            // which a qual over the expression names.
-                            if ix.keys.as_slice() == [0] {
-                                return vec![Self::expression_index_field(&ix.name)];
-                            }
-                            ix.keys
-                                .iter()
-                                .filter_map(|k| usize::try_from(*k).ok()?.checked_sub(1))
-                                .filter_map(|i| ix.table.columns.get(i).map(|c| c.name.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_else(|| scan_estimate::catalog_index_columns(name))
-                };
+                let index_columns = |name: &str| self.index_columns_of(&relations, name);
                 // An IN / EXISTS pulled up into a semi join (RP-411); over
                 // an inner side unique on its column it was planned above
                 // as the inner join `reduce_unique_semijoins` makes of it.
@@ -56138,36 +56187,7 @@ impl PgHandler {
                 if explain::capture_tree(&tree) {
                     return Ok(Vec::new());
                 }
-                explain::draw_gather(&mut tree);
-                explain::name_relations(&mut tree, options.verbose);
-                let (ty, lines) = if options.format == "json" {
-                    (
-                        Type::JSON,
-                        vec![explain::render_json(&tree, &options, actual)],
-                    )
-                } else if options.format == "yaml" {
-                    (
-                        Type::TEXT,
-                        vec![explain::render_yaml(&tree, &options, actual)],
-                    )
-                } else if options.format == "xml" {
-                    (
-                        Type::XML,
-                        vec![explain::render_xml(&tree, &options, actual)],
-                    )
-                } else {
-                    (Type::TEXT, explain::render_text(&tree, &options, actual))
-                };
-                let schema = Arc::new(vec![self.field("QUERY PLAN".to_string(), ty)]);
-                let schema_ref = schema.clone();
-                let rows = stream::iter(lines).map(move |v| {
-                    let mut enc = DataRowEncoder::new(schema_ref.clone());
-                    enc.encode_field(&Some(v.as_str()))?;
-                    Ok(enc.take_row())
-                });
-                let mut response = QueryResponse::new(schema, rows);
-                response.set_bare_command_tag("EXPLAIN");
-                Ok(vec![Response::Query(response)])
+                Ok(self.explain_response(tree, &options, actual))
             }
             Statement::CreateUserFunction(def) => self.create_user_function(def),
             Statement::CreateTrigger(def) => {

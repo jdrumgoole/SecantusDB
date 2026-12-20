@@ -352,6 +352,18 @@ and are now built:
 
 The partial indexes are declined, not planned wrong.
 
+**PR 4 (2026-12-20).** `secantus-pg/src/explain_planned.rs` draws the
+port's plan as `PlanNode`s; the old path's `attach_scan_quals`,
+`attach_scan_alias` and `attach_verbose` put the analysed clauses on it,
+and the old renderers print it. The neutral `explain_node.rs` tree this
+plan names is not built: drawing straight onto `PlanNode` keeps one
+printer for each clause. A statement whose `ExplainOptions` carry a side
+channel the drawing does not draw stays with the old planner
+(`undrawn`), as does an EXPLAIN inside another (a barrier view's). With
+`auto` the default, `planner_port_baseline.py --full` compares whole
+output, `auto` against `old`, on 401 scenarios: 366 unchanged and right,
+34 unchanged and wrong, 1 fix (RP-1788's ORDER BY), 0 regressions.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
