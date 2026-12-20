@@ -1240,3 +1240,29 @@ body {
 .login-form {
   max-width: 24rem;
 }
+
+/* A history entry: a button that reads as a row. */
+.link-button {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.explain-summary th {
+  width: 14rem;
+  text-align: left;
+  font-weight: 500;
+}
+
+.explain-reply {
+  max-height: 40rem;
+  overflow: auto;
+}

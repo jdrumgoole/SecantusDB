@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumb">
+  <a href="/db">Databases</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}">{{ db_name }}</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">{{ coll_name }}</a>
+  <span class="sep">/</span>
+  <span>explain</span>
+</nav>
+
+<div class="page-actions">
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">← Documents</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes">Indexes</a>
+</div>
+
+<form class="filter-form" method="get" action="/db/{{ db_name | uri }}/{{ coll_name | uri }}/explain">
+  <label class="filter-label">
+    Filter (Extended JSON)
+    <textarea name="filter" rows="2" placeholder='e.g. {"status": "active"}'>{{ raw_filter }}</textarea>
+  </label>
+  <label class="filter-label">
+    Sort (Extended JSON, optional)
+    <textarea name="sort" rows="1" placeholder='e.g. {"created_at": -1}'>{{ raw_sort }}</textarea>
+  </label>
+  <label class="filter-label">
+    Hint (an index's name, or its key as Extended JSON; optional)
+    <textarea name="hint" rows="1" placeholder='e.g. name_1 or {"name": 1}'>{{ raw_hint }}</textarea>
+  </label>
+  <div class="modal-actions">
+    <button type="submit">Explain</button>
+  </div>
+</form>
+
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+{% if summary %}
+  <h2 class="section-title">Summary</h2>
+  <p class="modal-meta">Namespace: <code>{{ namespace }}</code></p>
+  <table class="data-table explain-summary">
+    <tbody>
+      {% for item in summary %}
+        <tr>
+          <th scope="row">{{ item.label }}</th>
+          <td><code>{{ item.value }}</code></td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% endif %}
+
+{% if plan_rows %}
+  <h2 class="section-title">Winning plan</h2>
+  <ol class="plan-tree">
+    {% for row in plan_rows %}
+      <li class="plan-row" style="--depth: {{ row.depth }}">
+        <span class="plan-stage plan-stage-{{ row.stage_class }}">{{ row.stage }}</span>
+        {% for detail in row.details %}
+          <span class="plan-detail">{{ detail.name }}=<code>{{ detail.value }}</code></span>
+        {% endfor %}
+      </li>
+    {% endfor %}
+  </ol>
+{% endif %}
+
+{% if reply_json %}
+  <h2 class="section-title">The server's reply</h2>
+  <p class="modal-meta">Canonical Extended JSON: every value names its type.</p>
+  <pre class="doc-body explain-reply">{{ reply_json }}</pre>
+{% endif %}
+{% endblock %}

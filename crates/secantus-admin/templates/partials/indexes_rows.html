@@ -1,0 +1,36 @@
+{% from "partials/_macros.html" import empty_row %}
+{# The table's body, which fetches itself again when an index was created
+   or dropped (``HX-Trigger: indexes-changed`` on the reply). #}
+<tbody
+  id="indexes-tbody"
+  hx-get="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes/_rows"
+  hx-trigger="indexes-changed from:body"
+  hx-swap="outerHTML"
+>
+  {% for row in rows %}
+    <tr>
+      <td><code>{{ row.name }}</code></td>
+      <td><code>{{ row.key_str }}</code></td>
+      <td>
+        {% for badge in row.badges %}
+          <span class="badge">{{ badge }}</span>
+        {% endfor %}
+      </td>
+      <td class="doc-actions">
+        {% if row.droppable %}
+          <button
+            type="button"
+            class="btn-danger"
+            hx-get="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes/{{ row.name | uri }}/drop-confirm"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+          >Drop</button>
+        {% else %}
+          <span class="muted">—</span>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    {{ empty_row(4, "No indexes (collection may not exist).") }}
+  {% endfor %}
+</tbody>

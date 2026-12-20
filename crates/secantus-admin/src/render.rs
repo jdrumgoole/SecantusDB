@@ -30,12 +30,17 @@ const TEMPLATES: &[(&str, &str)] = &[
     template!("pages/error.html"),
     template!("pages/login.html"),
     template!("pages/insert.html"),
+    template!("pages/indexes.html"),
+    template!("pages/explain.html"),
+    template!("pages/query.html"),
     template!("partials/_macros.html"),
     template!("partials/doc_row.html"),
     template!("partials/doc_view_modal.html"),
     template!("partials/doc_edit_modal.html"),
     template!("partials/doc_delete_modal.html"),
     template!("partials/error_modal.html"),
+    template!("partials/indexes_rows.html"),
+    template!("partials/index_drop_modal.html"),
 ];
 
 /// Everything but RFC 3986's unreserved characters is encoded, `/`

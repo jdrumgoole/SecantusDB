@@ -37,6 +37,34 @@ pub fn format_count(n: i64) -> String {
     out
 }
 
+/// Milliseconds since 1970 as `2026-12-20 14:03:09 UTC`.
+pub fn utc_timestamp(millis: i64) -> String {
+    let seconds = millis.div_euclid(1000);
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Days since 1970-01-01 to a date of the proleptic Gregorian calendar
+    // (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        of_day / 3600,
+        of_day % 3600 / 60,
+        of_day % 60
+    )
+}
+
 /// Seconds as `"42s"`, `"3m 5s"`, `"2h 10m"` or `"4d 6h"`.
 pub fn format_uptime_seconds(seconds: i64) -> String {
     let seconds = seconds.max(0);
@@ -57,6 +85,15 @@ pub fn format_uptime_seconds(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_is_written_in_utc() {
+        assert_eq!(utc_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_timestamp(951_782_399_999), "2000-02-28 23:59:59 UTC");
+        assert_eq!(utc_timestamp(951_782_400_000), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc_timestamp(1_797_784_595_123), "2026-12-20 16:36:35 UTC");
+        assert_eq!(utc_timestamp(-1), "1969-12-31 23:59:59 UTC");
+    }
 
     #[test]
     fn bytes_are_humanized_as_the_python_console_did() {

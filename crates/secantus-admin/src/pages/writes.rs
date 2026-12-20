@@ -24,7 +24,7 @@ use crate::extjson;
 
 /// The status of a page whose write the server refused: the operator's
 /// request was not one the server would carry out.
-fn write_status(code: Option<i32>) -> u16 {
+pub(super) fn write_status(code: Option<i32>) -> u16 {
     if code == Some(UNAUTHORIZED) {
         403
     } else {
@@ -34,7 +34,7 @@ fn write_status(code: Option<i32>) -> u16 {
 
 /// Why a write did not happen, for the page: its status and its message.
 /// Any failure that is not the server's answer ends the request.
-fn write_refusal(error: ClientError) -> Result<(u16, String), PageError> {
+pub(super) fn write_refusal(error: ClientError) -> Result<(u16, String), PageError> {
     match error {
         ClientError::Command { code, message, .. } => Ok((write_status(code), message)),
         ClientError::Request(message) => Ok((400, message)),
@@ -43,7 +43,7 @@ fn write_refusal(error: ClientError) -> Result<(u16, String), PageError> {
 }
 
 /// The first value of the form field `name`, or nothing.
-fn field<'a>(form: &'a [(String, String)], name: &str) -> &'a str {
+pub(super) fn field<'a>(form: &'a [(String, String)], name: &str) -> &'a str {
     form.iter()
         .find(|(k, _)| k == name)
         .map_or("", |(_, v)| v.as_str())
@@ -134,7 +134,7 @@ fn fingerprint(doc: &Document) -> Result<String, PageError> {
         .collect())
 }
 
-fn see_other(location: &str) -> Response {
+pub(super) fn see_other(location: &str) -> Response {
     Response::text(303, "").with_header("Location", location)
 }
 
@@ -175,6 +175,13 @@ impl Pages {
             ("DELETE", ["db", db, coll, "docs", token]) => {
                 self.delete_document(visit, db, coll, token)
             }
+            ("POST", ["db", db, coll, "indexes"]) => {
+                self.create_index(request, visit, db, coll, form)
+            }
+            ("DELETE", ["db", db, coll, "indexes", name]) => self.drop_index(visit, db, coll, name),
+            ("POST", ["query", "find"]) => self.query_find(visit, form),
+            ("POST", ["query", "aggregate"]) => self.query_aggregate(visit, form),
+            ("POST", ["query", "runCommand"]) => self.query_run_command(visit, form),
             _ => return None,
         })
     }
@@ -191,6 +198,12 @@ impl Pages {
             ["db", _, "collections"] => "GET, HEAD, POST",
             ["db", _, _, "collmod" | "rename"] => "POST",
             ["db", _, _, "docs", _] => "GET, HEAD, POST, DELETE",
+            // The page of the indexes, and the form that creates one.
+            ["db", _, _, "indexes"] => "GET, HEAD, POST",
+            // The table's body, and an index that happens to be named so.
+            ["db", _, _, "indexes", "_rows"] => "GET, HEAD, DELETE",
+            ["db", _, _, "indexes", _] => "DELETE",
+            ["query", "find" | "aggregate" | "runCommand"] => "POST",
             _ => "GET, HEAD",
         }
     }
@@ -635,7 +648,7 @@ impl Pages {
     /// `GET /insert/_collections?db=`: the collection names of `db`, for
     /// the collection box's suggestions. None (a database that is not
     /// there, or not this user's to list) is an empty list.
-    fn insert_collections(&self, visit: &Visit, request: &Request) -> Response {
+    pub(super) fn insert_collections(&self, visit: &Visit, request: &Request) -> Response {
         let db = request.query("db").unwrap_or_default();
         let mut names = if db.is_empty() {
             Vec::new()
@@ -744,6 +757,15 @@ impl Pages {
         Some(match segments {
             ["insert"] => self.insert_page(visit),
             ["insert", "_collections"] => Ok(self.insert_collections(visit, request)),
+            ["db", db, coll, "indexes"] => self.indexes_page(visit, db, coll),
+            ["db", db, coll, "indexes", "_rows"] => self.indexes_rows(visit, db, coll),
+            ["db", db, coll, "indexes", name, "drop-confirm"] => {
+                self.index_drop_confirm(visit, db, coll, name)
+            }
+            ["db", db, coll, "explain"] => self.explain(visit, request, db, coll),
+            ["query"] => self.query_page(visit, request),
+            ["query", "_collections"] => Ok(self.insert_collections(visit, request)),
+            ["query", "history", id] => Ok(self.query_history_entry(visit, id)),
             ["db", db, coll, "docs", token, "edit"] => self.edit_document(visit, db, coll, token),
             ["db", db, coll, "docs", token, "delete-confirm"] => {
                 self.delete_confirm(visit, db, coll, token)

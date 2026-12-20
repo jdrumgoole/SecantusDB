@@ -297,7 +297,19 @@ impl App {
     /// No session, no write: the console has no privileges of its own.
     fn write_page(&self, request: &Request, form: &[(String, String)]) -> Response {
         if !self.auth {
-            return self.written(request, &self.nobody_unlocked(), form);
+            // A connection of its own, not the one every page shares: a
+            // command takes its connection's turn for as long as it runs,
+            // and the query page can run one that takes minutes. On the
+            // shared connection that would stop every page of the console
+            // until it ended. (With access control each session has its
+            // own connection already.)
+            let conn = self.backend.connect();
+            let visit = Visit {
+                conn: conn.as_ref(),
+                login: None,
+                locked: false,
+            };
+            return self.written(request, &visit, form);
         }
         let session = request
             .cookie(session::COOKIE_NAME)

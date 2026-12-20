@@ -29,6 +29,8 @@ use crate::pagination;
 use crate::render::Templates;
 use crate::session::Login;
 
+mod indexes;
+mod query;
 mod writes;
 
 /// mongod's `Unauthorized`: the server's access control said no.

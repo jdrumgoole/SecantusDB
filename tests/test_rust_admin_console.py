@@ -444,8 +444,9 @@ def test_an_unknown_address_is_404_and_a_write_is_405(console: Server) -> None:
     assert '<aside class="sidebar">' in missing.text
     assert "There is no page at this address." in missing.text
     # Pages of later slices are not there yet, and are not linked.
-    assert page(console, "/query").status == 404
-    assert 'href="/query"' not in missing.text
+    assert page(console, "/users").status == 404
+    assert 'href="/users"' not in missing.text
+    assert 'href="/query"' in missing.text
     for method in ("POST", "DELETE"):
         reply = fetch(
             console.base + "/db/shop/orders",
@@ -1508,6 +1509,7 @@ def _write_requests(address: str) -> list[tuple[str, str, dict[str, str] | None]
         ("POST", "/db/works/refusals/rename", {"target": "forged"}),
         ("POST", address, {"body": '{"v": "forged"}'}),
         ("DELETE", address, None),
+        *_new_write_requests(),
     ]
 
 
@@ -1517,7 +1519,9 @@ def test_each_write_route_refuses_a_request_that_carries_only_cookies(console: S
     assert console.base and console.token
     works = console.client["works"]
     works["refusals"].insert_many([{"_id": i, "v": "original"} for i in range(3)])
+    works["refusals"].create_index([("v", 1)])
     address = _address_of(console, "works", "refusals", 0)
+    history = console.client["local"][HISTORY].count_documents({})
     names = sorted(works.list_collection_names())
     before = list(works["refusals"].find(sort=[("_id", 1)]))
     cookie = {"Cookie": f"{COOKIE}={console.token}"}
@@ -1565,6 +1569,8 @@ def test_each_write_route_refuses_a_request_that_carries_only_cookies(console: S
     assert sorted(works.list_collection_names()) == names
     assert list(works["refusals"].find(sort=[("_id", 1)])) == before
     assert works["refusals"].options() == {}
+    assert sorted(works["refusals"].index_information()) == ["_id_", "v_1"]
+    assert console.client["local"][HISTORY].count_documents({}) == history
 
 
 def test_an_address_asked_with_the_wrong_method_is_405(console: Server) -> None:
@@ -1579,6 +1585,17 @@ def test_an_address_asked_with_the_wrong_method_is_405(console: Server) -> None:
         ("POST", "/db/shop/orders", "GET, HEAD"),
         ("DELETE", "/db/shop", "GET, HEAD"),
         ("POST", "/no-such-page", "GET, HEAD"),
+        ("DELETE", "/db/shop/orders/indexes", "GET, HEAD, POST"),
+        ("POST", "/db/shop/orders/indexes/item_1", "DELETE"),
+        ("GET", "/db/shop/orders/indexes/item_1", "DELETE"),
+        ("POST", "/db/shop/orders/indexes/item_1/drop-confirm", "GET, HEAD"),
+        ("POST", "/db/shop/orders/explain", "GET, HEAD"),
+        ("POST", "/query", "GET, HEAD"),
+        ("GET", "/query/find", "POST"),
+        ("GET", "/query/aggregate", "POST"),
+        ("DELETE", "/query/runCommand", "POST"),
+        ("POST", "/query/_collections", "GET, HEAD"),
+        ("POST", "/query/history/0", "GET, HEAD"),
     ):
         reply = fetch(console.base + path, headers=headers, method=method)
         assert reply.status == 405, (method, path)
@@ -1736,3 +1753,979 @@ def test_under_auth_a_root_user_writes(secured: Server) -> None:
         assert modified.status == 303, error_of(modified)
         assert root["shop"]["by_root_2"].options()["validator"] == {"v": {"$type": "string"}}
         root["shop"].drop_collection("by_root_2")
+
+
+# --- slice 3: indexes and explain --------------------------------------------
+#
+# The indexes are read back with pymongo, and a refusal is compared with what
+# the server says to a driver that asks the same thing.
+
+
+def _quote(name: str) -> str:
+    """A name as a path segment."""
+    return urllib.parse.quote(name, safe="")
+
+
+def index_rows(text: str) -> dict[str, tuple[str, list[str], bool]]:
+    """The indexes table: name -> (key as shown, badges, whether Drop is offered)."""
+    rows = {}
+    for row in re.findall(r"<tr>(.*?)</tr>", text, flags=re.DOTALL):
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.DOTALL)
+        if len(cells) != 4:
+            continue
+        name, key = (
+            html.unescape(re.search(r"<code>(.*?)</code>", cell, flags=re.DOTALL).group(1))  # type: ignore[union-attr]
+            for cell in cells[:2]
+        )
+        badges = [
+            html.unescape(b) for b in re.findall(r'<span class="badge">([^<]*)</span>', cells[2])
+        ]
+        rows[name] = (key, badges, "drop-confirm" in cells[3])
+    return rows
+
+
+def specs(coll: Any) -> dict[str, dict[str, Any]]:
+    """The collection's indexes as the server lists them, without `v`."""
+    return {
+        spec["name"]: {k: v for k, v in spec.items() if k not in ("v", "name")}
+        for spec in (dict(s) for s in coll.list_indexes())
+    }
+
+
+def test_the_indexes_page_lists_what_the_server_has(console: Server) -> None:
+    coll = console.client["works"]["listed"]
+    coll.insert_one({"_id": 1, "qty": 1})
+    coll.create_index([("qty", 1)])
+    coll.create_index([("name", 1), ("qty", -1)], unique=True, sparse=True, name="by name")
+    coll.create_index(
+        [("seen", 1)], partialFilterExpression={"qty": {"$gt": 1}}, expireAfterSeconds=3600
+    )
+    coll.create_index([("loc", "2dsphere")])
+    coll.create_index([("c", 1)], collation={"locale": "en", "strength": 2})
+
+    reply = page(console, "/db/works/listed/indexes")
+    assert reply.status == 200
+    assert '<aside class="sidebar">' in reply.text
+    assert index_rows(reply.text) == {
+        "_id_": ("{ _id: 1 }", [], False),
+        "qty_1": ("{ qty: 1 }", [], True),
+        "by name": ("{ name: 1, qty: -1 }", ["unique", "sparse"], True),
+        "seen_1": ("{ seen: 1 }", ["partial", "TTL 3600s"], True),
+        "loc_2dsphere": ('{ loc: "2dsphere" }', ["2dsphere"], True),
+        "c_1": ("{ c: 1 }", ["collation en/2"], True),
+    }
+    # The table's body alone, which the page fetches again after a change.
+    rows = page(console, "/db/works/listed/indexes/_rows")
+    assert rows.status == 200 and rows.text.lstrip().startswith("<tbody")
+    assert set(index_rows(rows.text)) == set(index_rows(reply.text))
+    # The collection's page leads here, and to the explain page.
+    listing = page(console, "/db/works/listed").text
+    assert 'href="/db/works/listed/indexes"' in listing
+    assert 'href="/db/works/listed/explain"' in listing
+    # A collection that is not there has no indexes, and that is no error.
+    none = page(console, "/db/works/no-such-collection/indexes")
+    assert none.status == 200
+    assert "No indexes (collection may not exist)." in none.text
+    assert "no-such-collection" not in console.client["works"].list_collection_names()
+
+
+def test_an_index_is_created_from_the_form_with_its_options(console: Server) -> None:
+    works = console.client["works"]
+    coll = works["indexed"]
+    coll.insert_many([{"_id": i, "qty": i % 5, "name": f"n{i}"} for i in range(20)])
+    path = "/db/works/indexed/indexes"
+
+    def create(**fields: str) -> Reply:
+        return htmx(console, path, form=fields)
+
+    plain = create(key='{"qty": 1}')
+    assert plain.status == 200, plain.text
+    assert plain.text == ""
+    assert plain.headers["HX-Trigger"] == "indexes-changed"
+    full = create(
+        key='{"name": 1, "qty": -1}',
+        name=" by name ",
+        unique="true",
+        partial='{"qty": {"$gt": 1}}',
+        collation='{"locale": "en", "strength": 2}',
+    )
+    assert full.status == 200, full.text
+    ttl = create(key='{"seen": 1}', ttl_seconds="3600", sparse="true")
+    assert ttl.status == 200, ttl.text
+    geo = create(key='{"loc": "2dsphere"}')
+    assert geo.status == 200, geo.text
+    hidden = create(key='{"h": 1}', options='{"hidden": true}')
+    assert hidden.status == 200, hidden.text
+
+    # The same indexes made by a driver, on another collection: the server
+    # lists the two sets alike.
+    twin = works["indexed_by_driver"]
+    twin.create_index([("qty", 1)])
+    twin.create_index(
+        [("name", 1), ("qty", -1)],
+        name=" by name ",
+        unique=True,
+        partialFilterExpression={"qty": {"$gt": 1}},
+        collation={"locale": "en", "strength": 2},
+    )
+    twin.create_index([("seen", 1)], expireAfterSeconds=3600, sparse=True)
+    twin.create_index([("loc", "2dsphere")])
+    twin.create_index([("h", 1)], hidden=True)
+    assert specs(coll) == specs(twin)
+    assert list(specs(coll)) == ["_id_", "qty_1", " by name ", "seen_1", "loc_2dsphere", "h_1"]
+    # A compound key keeps the order it was typed in.
+    assert list(specs(coll)[" by name "]["key"].items()) == [("name", 1), ("qty", -1)]
+
+    # Without script the form posts itself, and the reply leads to the page.
+    posted = post_form(console, path, {"key": '{"plain": 1}'})
+    assert posted.status == 303
+    assert posted.headers["Location"] == path
+    assert "plain_1" in specs(coll)
+
+
+def _no_uuids(text: str) -> str:
+    return re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<uuid>", text)
+
+
+def test_an_index_the_server_refuses_is_said_in_its_words(console: Server) -> None:
+    works = console.client["works"]
+    coll = works["unindexable"]
+    coll.insert_many([{"_id": i, "dup": 1} for i in range(3)])
+    twin = works["unindexable_by_driver"]
+    twin.insert_many([{"_id": i, "dup": 1} for i in range(3)])
+    path = "/db/works/unindexable/indexes"
+
+    # The same specification sent by a driver, as a command, its fields in
+    # the console's order: the server's message quotes it as it was sent.
+    for fields, spec in (
+        # A unique index over values that repeat.
+        (
+            {"key": '{"dup": 1}', "unique": "true"},
+            {"key": {"dup": 1}, "name": "dup_1", "unique": True},
+        ),
+        # A kind of index this server does not have.
+        ({"key": '{"body": "text"}'}, {"key": {"body": "text"}, "name": "body_text"}),
+        # Options the server will not take, alone or together.
+        (
+            {"key": '{"a": 1}', "collation": '{"strength": 2}'},
+            {"key": {"a": 1}, "name": "a_1", "collation": {"strength": 2}},
+        ),
+        (
+            {"key": '{"a": 1}', "ttl_seconds": "-5"},
+            {"key": {"a": 1}, "name": "a_1", "expireAfterSeconds": -5},
+        ),
+        (
+            {"key": '{"a": 1}', "sparse": "true", "partial": '{"qty": 1}'},
+            {"key": {"a": 1}, "name": "a_1", "sparse": True, "partialFilterExpression": {"qty": 1}},
+        ),
+        ({"key": '{"a": "sideways"}'}, {"key": {"a": "sideways"}, "name": "a_sideways"}),
+        ({"key": '{"a": 1}', "name": "*"}, {"key": {"a": 1}, "name": "*"}),
+        (
+            {"key": '{"a": 1}', "options": '{"nonsense": 1}'},
+            {"key": {"a": 1}, "name": "a_1", "nonsense": 1},
+        ),
+    ):
+
+        def by_driver(spec: dict[str, Any] = spec) -> Any:
+            return works.command("createIndexes", "unindexable_by_driver", indexes=[spec])
+
+        # (A failed build is named by its own UUID, and its collection's.)
+        expected = _no_uuids(server_says(by_driver).replace("unindexable_by_driver", "unindexable"))
+        refused = htmx(console, path, form=fields)
+        assert refused.status == 400, (fields, refused.text)
+        assert refused.headers.get_content_type() == "text/plain"
+        assert _no_uuids(refused.text) == expected, fields
+        assert refused.headers.get("HX-Trigger") is None
+        # The same on the page, for a browser without script.
+        on_page = post_form(console, path, fields)
+        assert on_page.status == 400, fields
+        assert [_no_uuids(e) for e in error_of(on_page)] == [expected], fields
+    # What the form itself cannot send is said without asking the server.
+    for fields, said in (
+        ({"key": ""}, "Key spec is required."),
+        ({"key": "{}"}, "Key spec must be a non-empty JSON object."),
+        ({"key": '{"a": 1}', "ttl_seconds": "soon"}, "TTL must be a whole number of seconds."),
+        ({"key": '{"a": 1}', "partial": "[]"}, "Partial filter must be a JSON object."),
+    ):
+        refused = htmx(console, path, form=fields)
+        assert (refused.status, refused.text) == (400, said), fields
+    assert list(specs(coll)) == ["_id_"]
+
+
+def test_an_index_is_dropped_after_its_confirmation(console: Server) -> None:
+    coll = console.client["works"]["droppable"]
+    coll.insert_one({"_id": 1})
+    coll.create_index([("a", 1)])
+    coll.create_index([("b", 1)], name="by b.dotted name")
+    path = "/db/works/droppable/indexes"
+
+    listing = page(console, path).text
+    confirm = [html.unescape(u) for u in re.findall(r'hx-get="([^"]+/drop-confirm)"', listing)]
+    assert confirm == [f"{path}/a_1/drop-confirm", f"{path}/by%20b.dotted%20name/drop-confirm"]
+    modal = htmx(console, confirm[1])
+    assert modal.status == 200
+    assert 'data-confirm="by b.dotted name"' in modal.text
+    assert "confirm !== $root.dataset.confirm" in modal.text
+    assert set(specs(coll)) == {"_id_", "a_1", "by b.dotted name"}
+    delete = html.unescape(re.search(r'hx-delete="([^"]+)"', modal.text).group(1))  # type: ignore[union-attr]
+    dropped = htmx(console, delete, method="DELETE")
+    assert dropped.status == 200, dropped.text
+    assert dropped.headers["HX-Trigger"] == "indexes-changed"
+    assert set(specs(coll)) == {"_id_", "a_1"}
+
+    # One that is not there, and the one that cannot go: the server's words.
+    for name, by_driver in (
+        ("nope", lambda: coll.drop_index("nope")),
+        ("_id_", lambda: coll.drop_index("_id_")),
+    ):
+        refused = htmx(console, f"{path}/{name}", method="DELETE")
+        assert refused.status == 400, name
+        assert error_of(refused) == [server_says(by_driver)], name
+        assert refused.headers["HX-Retarget"] == "#modal"
+        assert refused.headers.get("HX-Trigger") is None
+    # `*` would be every index: it is never sent.
+    every = htmx(console, f"{path}/*", method="DELETE")
+    assert every.status == 400
+    assert "is not an index's name" in error_of(every)[0]
+    assert htmx(console, f"{path}/_id_/drop-confirm").status == 400
+    assert set(specs(coll)) == {"_id_", "a_1"}
+
+
+def summary_of(text: str) -> dict[str, str]:
+    """The explain page's summary table."""
+    return {
+        html.unescape(label): html.unescape(value)
+        for label, value in re.findall(
+            r'<th scope="row">([^<]*)</th>\s*<td><code>(.*?)</code></td>', text, flags=re.DOTALL
+        )
+    }
+
+
+def plan_of(text: str) -> list[tuple[int, str]]:
+    """The explain page's plan: (depth, stage) a line."""
+    return [
+        (int(depth), html.unescape(stage))
+        for depth, stage in re.findall(
+            r'<li class="plan-row" style="--depth: (\d+)">\s*'
+            r'<span class="plan-stage[^"]*">([^<]*)</span>',
+            text,
+        )
+    ]
+
+
+def reply_of(text: str) -> dict[str, Any]:
+    """The server's reply, as the explain page prints it."""
+    from bson import json_util
+
+    found = re.search(r'<pre class="doc-body explain-reply">(.*?)</pre>', text, flags=re.DOTALL)
+    assert found, text
+    return json_util.loads(html.unescape(found.group(1)))  # type: ignore[no-any-return]
+
+
+def _stages(plan: dict[str, Any], depth: int = 0) -> list[tuple[int, str]]:
+    out = [(depth, plan["stage"])]
+    for key, value in plan.items():
+        if key == "inputStages":
+            for child in value:
+                out += _stages(child, depth + 1)
+        elif key.endswith("Stage") and isinstance(value, dict):
+            out += _stages(value, depth + 1)
+    return out
+
+
+def test_the_explain_page_shows_the_servers_plan(console: Server) -> None:
+    works = console.client["works"]
+    coll = works["explained"]
+    coll.insert_many([{"_id": i, "qty": i % 7, "name": f"n{i:03d}"} for i in range(200)])
+    coll.create_index([("qty", 1)])
+    coll.create_index([("name", 1)])
+    path = "/db/works/explained/explain"
+
+    def explain(**query: str) -> Reply:
+        return page(console, path + "?" + urllib.parse.urlencode(query))
+
+    for query, find in (
+        ({"filter": '{"qty": 3}'}, {"filter": {"qty": 3}}),
+        (
+            {"filter": '{"zz": 1}', "sort": '{"name": -1}'},
+            {"filter": {"zz": 1}, "sort": {"name": -1}},
+        ),
+        (
+            {"filter": '{"$or": [{"qty": 1}, {"name": "n005"}]}'},
+            {"filter": {"$or": [{"qty": 1}, {"name": "n005"}]}},
+        ),
+        ({"filter": '{"_id": 5}'}, {"filter": {"_id": 5}}),
+        (
+            {"filter": '{"qty": {"$gt": 2}}', "hint": "name_1"},
+            {"filter": {"qty": {"$gt": 2}}, "hint": "name_1"},
+        ),
+        (
+            {"filter": '{"qty": 3}', "hint": '{"name": 1}'},
+            {"filter": {"qty": 3}, "hint": {"name": 1}},
+        ),
+        ({}, {"filter": {}}),
+    ):
+        reply = explain(**query)
+        assert reply.status == 200, (query, error_of(reply))
+        # What a driver is told for the same question.
+        told = works.command(
+            {"explain": {"find": "explained", **find}, "verbosity": "executionStats"}
+        )
+        winning = told["queryPlanner"]["winningPlan"]
+        stages = _stages(winning)
+        assert plan_of(reply.text) == stages, query
+        summary = summary_of(reply.text)
+        assert summary["Winning plan"] == " → ".join(stage for _, stage in stages), query
+        used = re.findall(r"'indexName': '([^']*)'", str(winning))
+        assert summary["Index used"] == (", ".join(dict.fromkeys(used)) or "none"), query
+        stats = told["executionStats"]
+        assert summary["Documents returned"] == f"{stats['nReturned']:,}", query
+        assert summary["Keys examined"] == f"{stats['totalKeysExamined']:,}", query
+        assert summary["Documents examined"] == f"{stats['totalDocsExamined']:,}", query
+        assert summary["Explain version"] == told["explainVersion"], query
+        assert "<code>works.explained</code>" in reply.text
+        # The whole reply is on the page, and it is the server's.
+        shown = reply_of(reply.text)
+        assert shown["queryPlanner"]["winningPlan"] == winning, query
+        assert shown["executionStats"]["totalDocsExamined"] == stats["totalDocsExamined"]
+        assert shown["command"]["find"] == "explained"
+    # An index is used where there is one, and the page says which.
+    assert summary_of(explain(filter='{"qty": 3}').text)["Index used"] == "qty_1"
+    assert summary_of(explain(filter='{"zz": 1}').text)["Index used"] == "none"
+
+    # What the server refuses, in its words; what is not JSON, said so.
+    for query, by_driver in (
+        ({"filter": '{"$nope": 1}'}, {"filter": {"$nope": 1}}),
+        ({"filter": "{}", "hint": "no_such_index"}, {"filter": {}, "hint": "no_such_index"}),
+        ({"sort": '{"a": "sideways"}'}, {"filter": {}, "sort": {"a": "sideways"}}),
+    ):
+        expected = server_says(
+            lambda by_driver=by_driver: works.command(
+                {"explain": {"find": "explained", **by_driver}, "verbosity": "executionStats"}
+            )
+        )
+        refused = explain(**query)
+        assert refused.status == 400, query
+        assert error_of(refused) == [expected], query
+        assert "explain-reply" not in refused.text
+    mistyped = explain(filter="{nope")
+    assert mistyped.status == 400
+    assert error_of(mistyped)[0].startswith("Filter is not valid Extended JSON: ")
+
+
+# --- slice 4: the query page and its history ---------------------------------
+
+HISTORY = "secantus.adminQueryHistory"
+
+
+def results_of(reply: Reply) -> list[Any]:
+    """The documents a query page shows, decoded from its canonical JSON."""
+    from bson import json_util
+
+    block = re.search(r'id="query-results">(.*?)</div>', reply.text, flags=re.DOTALL)
+    if not block:
+        return []
+    return [
+        json_util.loads(html.unescape(text))
+        for text in re.findall(
+            r'<pre class="doc-body">(.*?)</pre>', block.group(1), flags=re.DOTALL
+        )
+    ]
+
+
+def notices_of(reply: Reply) -> list[str]:
+    return [html.unescape(n) for n in re.findall(r'<div class="notice">([^<]*)</div>', reply.text)]
+
+
+def history_of(reply: Reply) -> list[tuple[str, str]]:
+    """The page's history list: (id, kind), newest first."""
+    return re.findall(r'data-entry="([0-9a-f]{24})" data-kind="([A-Za-z]+)"', reply.text)
+
+
+def open_cursors(client: Any) -> int:
+    return int(client.admin.command("serverStatus")["metrics"]["cursor"]["open"]["total"])
+
+
+def query(srv: Server, kind: str, cookies: str = "", **fields: str) -> Reply:
+    return post_form(srv, f"/query/{kind}", fields, cookies)
+
+
+def test_the_query_page_runs_a_find(console: Server) -> None:
+    from bson import Decimal128, Int64, ObjectId
+
+    coll = console.client["works"]["queried"]
+    oid = ObjectId()
+    coll.insert_many(
+        [{"_id": i, "qty": i % 7, "name": f"n{i:03d}"} for i in range(300)]
+        + [{"_id": oid, "qty": Int64(3), "price": Decimal128("1.50"), "half": 0.5}]
+    )
+    before = open_cursors(console.client)
+
+    front = page(console, "/query")
+    assert front.status == 200
+    assert 'href="/query" class="nav-current"' in front.text
+    for kind in ("find", "aggregate", "runCommand"):
+        assert f'method="post" action="/query/{kind}"' in front.text
+    assert page(console, "/query/_collections?db=works").status == 200
+    assert (
+        "queried" in json.loads(page(console, "/query/_collections?db=works").text)["collections"]
+    )
+
+    reply = query(
+        console,
+        "find",
+        db="works",
+        coll="queried",
+        filter='{"qty": 3}',
+        sort='{"_id": -1}',
+        projection='{"name": 0}',
+        limit="5",
+    )
+    assert reply.status == 200, error_of(reply)
+    expected = list(coll.find({"qty": 3}, {"name": 0}).sort("_id", -1).limit(5))
+    assert results_of(reply) == expected
+    # Canonical: each value's type is on the page.
+    assert "&quot;$numberInt&quot;" in reply.text
+    typed = query(
+        console, "find", db="works", coll="queried", filter=json.dumps({"_id": {"$oid": str(oid)}})
+    )
+    assert typed.status == 200, error_of(typed)
+    for marker in ("$oid", "$numberLong", "$numberDecimal", "$numberDouble"):
+        assert f"&quot;{marker}&quot;" in typed.text, marker
+    assert results_of(typed) == [
+        {"_id": oid, "qty": Int64(3), "price": Decimal128("1.50"), "half": 0.5}
+    ]
+    assert isinstance(results_of(typed)[0]["qty"], Int64)
+
+    # The limit: 50 unless one is given, and never more than 200.
+    assert len(results_of(query(console, "find", db="works", coll="queried"))) == 50
+    most = query(console, "find", db="works", coll="queried", limit="100000")
+    assert len(results_of(most)) == 200
+    assert "(the first 200: the limit)" in most.text
+    none = query(console, "find", db="works", coll="queried", filter='{"qty": 99}')
+    assert results_of(none) == [] and "No documents matched." in none.text
+    # No cursor is left open behind any of them.
+    assert open_cursors(console.client) == before
+
+    # What the server refuses, in its words, with a 400.
+    expected_error = server_says(lambda: list(coll.find({"$nope": 1})))
+    refused = query(console, "find", db="works", coll="queried", filter='{"$nope": 1}')
+    assert refused.status == 400
+    assert error_of(refused) == [expected_error]
+    mistyped = query(console, "find", db="works", coll="queried", filter="{nope", limit="x")
+    assert mistyped.status == 400
+    assert error_of(mistyped)[0].startswith("Filter is not valid Extended JSON: ")
+    assert error_of(mistyped)[1] == "Limit must be a whole number."
+    assert error_of(query(console, "find")) == ["Database is required.", "Collection is required."]
+    assert open_cursors(console.client) == before
+
+
+def test_the_query_page_runs_an_aggregate_and_leaves_no_cursor(console: Server) -> None:
+    works = console.client["works"]
+    coll = works["aggregated"]
+    coll.insert_many([{"_id": i, "qty": i % 7} for i in range(400)])
+    before = open_cursors(console.client)
+
+    grouped = query(
+        console,
+        "aggregate",
+        db="works",
+        coll="aggregated",
+        pipeline='[{"$group": {"_id": "$qty", "n": {"$sum": 1}}}, {"$sort": {"_id": 1}}]',
+    )
+    assert grouped.status == 200, error_of(grouped)
+    assert results_of(grouped) == list(
+        coll.aggregate([{"$group": {"_id": "$qty", "n": {"$sum": 1}}}, {"$sort": {"_id": 1}}])
+    )
+    # A result longer than the limit: the first of it, and the cursor the
+    # server kept for the rest is killed, not left.
+    some = query(
+        console,
+        "aggregate",
+        db="works",
+        coll="aggregated",
+        pipeline='[{"$sort": {"_id": 1}}]',
+        limit="5",
+    )
+    assert results_of(some) == [{"_id": i, "qty": i % 7} for i in range(5)]
+    assert "(the first 5: the limit)" in some.text
+    assert open_cursors(console.client) == before
+    # The default limit is 200, the most 1000; a result is read past the
+    # server's first batch to reach it.
+    assert (
+        len(results_of(query(console, "aggregate", db="works", coll="aggregated", pipeline="[]")))
+        == 200
+    )
+    many = query(console, "aggregate", db="works", coll="aggregated", pipeline="[]", limit="5000")
+    assert len(results_of(many)) == 400
+    assert "the limit)" not in many.text
+    assert open_cursors(console.client) == before
+
+    # A pipeline that writes, writes: the page's POST is a write's.
+    out = query(
+        console,
+        "aggregate",
+        db="works",
+        coll="aggregated",
+        pipeline='[{"$match": {"qty": 0}}, {"$out": "aggregated_out"}]',
+    )
+    assert out.status == 200, error_of(out)
+    assert works["aggregated_out"].count_documents({}) == coll.count_documents({"qty": 0})
+
+    expected = server_says(lambda: list(coll.aggregate([{"$nope": 1}])))
+    refused = query(console, "aggregate", db="works", coll="aggregated", pipeline='[{"$nope": 1}]')
+    assert refused.status == 400
+    assert error_of(refused) == [expected]
+    for pipeline, said in (
+        ("", "Pipeline is required."),
+        ("{}", "Pipeline must be a JSON array."),
+        ("[1]", "Pipeline stage 0 must be a JSON object."),
+    ):
+        mistyped = query(console, "aggregate", db="works", coll="aggregated", pipeline=pipeline)
+        assert (mistyped.status, error_of(mistyped)) == (400, [said]), pipeline
+    assert open_cursors(console.client) == before
+
+
+def test_run_command_runs_what_was_typed(console: Server) -> None:
+    works = console.client["works"]
+    works["commanded"].insert_many([{"_id": i} for i in range(10)])
+    before = open_cursors(console.client)
+
+    counted = query(
+        console,
+        "runCommand",
+        db="works",
+        command='{"count": "commanded", "query": {"_id": {"$lt": 4}}}',
+    )
+    assert counted.status == 200, error_of(counted)
+    (reply,) = results_of(counted)
+    assert reply["n"] == 4 and reply["ok"] == 1.0
+    assert "1 doc from <code>works</code>" in counted.text
+    # Nothing is filtered: a command that changes things changes them.
+    made = query(console, "runCommand", db="works", command='{"create": "made_by_command"}')
+    assert made.status == 200, error_of(made)
+    assert "made_by_command" in works.list_collection_names()
+    dropped = query(console, "runCommand", db="works", command='{"drop": "made_by_command"}')
+    assert dropped.status == 200
+    assert "made_by_command" not in works.list_collection_names()
+
+    # A refusal: the server's message, and its whole reply to read.
+    expected = server_says(lambda: works.command({"frobnicate": 1}))
+    refused = query(console, "runCommand", db="works", command='{"frobnicate": 1}')
+    assert refused.status == 400
+    assert error_of(refused) == [expected]
+    (reply,) = results_of(refused)
+    assert (reply["ok"], reply["code"], reply["codeName"]) == (0.0, 59, "CommandNotFound")
+
+    # A cursor the operator opens is theirs: the page says it is open, and
+    # the same box reads on or kills it.
+    opened = query(
+        console, "runCommand", db="works", command='{"find": "commanded", "batchSize": 2}'
+    )
+    (reply,) = results_of(opened)
+    cursor = reply["cursor"]["id"]
+    assert cursor != 0
+    assert notices_of(opened) and notices_of(opened)[0].startswith(
+        f"This reply left cursor {cursor} open on the server."
+    )
+    assert open_cursors(console.client) == before + 1
+    more = query(
+        console,
+        "runCommand",
+        db="works",
+        command=json.dumps(
+            {"getMore": {"$numberLong": str(cursor)}, "collection": "commanded", "batchSize": 3}
+        ),
+    )
+    assert [d["_id"] for d in results_of(more)[0]["cursor"]["nextBatch"]] == [2, 3, 4]
+    killed = query(
+        console,
+        "runCommand",
+        db="works",
+        command=json.dumps({"killCursors": "commanded", "cursors": [{"$numberLong": str(cursor)}]}),
+    )
+    assert results_of(killed)[0]["cursorsKilled"] == [cursor]
+    assert notices_of(killed) == []
+    assert open_cursors(console.client) == before
+
+    for fields, said in (
+        ({"db": "works", "command": ""}, ["Command is required."]),
+        ({"db": "works", "command": "[]"}, ["Command must be a JSON object."]),
+        ({"db": "works", "command": "{}"}, ["Command must name a command."]),
+        ({"db": "", "command": '{"ping": 1}'}, ["Database is required."]),
+    ):
+        mistyped = query(console, "runCommand", **fields)
+        assert (mistyped.status, error_of(mistyped)) == (400, said), fields
+
+
+def _history(client: Any) -> list[dict[str, Any]]:
+    """What the server keeps of the history, oldest first."""
+    return list(client["local"][HISTORY].find().sort("_id", 1))
+
+
+def test_the_history_is_kept_in_the_servers_store_without_credentials(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A server of its own: what is in `local` is counted."""
+    secrets = ("hunter2-secret", "another-secret", "third-secret", "fourth-secret")
+    store = tmp_path / "store"
+    with server(store, "--admin-port", "0") as srv:
+        assert srv.token
+        client = srv.client
+        client["works"]["h"].insert_many([{"_id": i, "qty": i} for i in range(5)])
+        oplog_before = client["local"]["oplog.rs"].count_documents({})
+        assert (
+            query(srv, "find", db="works", coll="h", filter='{"qty": {"$gt": 1}}', limit="2").status
+            == 200
+        )
+        assert (
+            query(srv, "aggregate", db="works", coll="h", pipeline='[{"$count": "n"}]').status
+            == 200
+        )
+        assert query(srv, "runCommand", db="works", command='{"ping": 1}').status == 200
+        # Refused or mistyped: not remembered.
+        assert query(srv, "find", db="works", coll="h", filter='{"$nope": 1}').status == 400
+        assert query(srv, "runCommand", db="works", command="{nope").status == 400
+
+        kept = _history(client)
+        assert [(e["owner"], e["kind"]) for e in kept] == [
+            ("", "find"),
+            ("", "aggregate"),
+            ("", "runCommand"),
+        ]
+        assert all(sorted(e) == ["_id", "at", "kind", "owner", "payload"] for e in kept)
+        assert json.loads(kept[0]["payload"]) == {
+            "db": "works",
+            "coll": "h",
+            "filter": '{"qty": {"$gt": 1}}',
+            "sort": "",
+            "projection": "",
+            "limit": "2",
+        }
+        # The page lists them newest first, and a click's fetch gets the
+        # form back.
+        front = page(srv, "/query")
+        listed = history_of(front)
+        assert listed == [(str(e["_id"]), e["kind"]) for e in reversed(kept)]
+        fetched = page(srv, f"/query/history/{listed[-1][0]}")
+        assert fetched.status == 200
+        assert json.loads(fetched.text) == json.loads(kept[0]["payload"])
+        assert page(srv, "/query/history/" + "0" * 24).status == 404
+        assert page(srv, "/query/history/not-an-id").status == 404
+
+        # Credentials. The commands run as typed (the user exists, with
+        # that password), and what is kept has neither password.
+        made = query(
+            srv,
+            "runCommand",
+            db="admin",
+            command='{"createUser": "ann", "pwd": "hunter2-secret", '
+            '"roles": [{"role": "read", "db": "works"}]}',
+        )
+        assert made.status == 200, error_of(made)
+        changed = query(
+            srv, "runCommand", db="admin", command='{"updateUser": "ann", "pwd": "another-secret"}'
+        )
+        assert changed.status == 200, error_of(changed)
+        with pymongo.MongoClient(
+            f"mongodb://ann:another-secret@{srv.address}/", serverSelectionTimeoutMS=10_000
+        ) as ann:
+            assert ann["works"]["h"].count_documents({}) == 5
+        assert (
+            query(
+                srv,
+                "find",
+                db="works",
+                coll="h",
+                filter='{"password": "third-secret", "nested": {"apiKey": "fourth-secret"}}',
+            ).status
+            == 200
+        )
+        assert (
+            query(
+                srv, "runCommand", db="works", command=json.dumps({"ping": 1, "comment": srv.token})
+            ).status
+            == 200
+        )
+        # A SASL conversation typed by hand: its payload is the proof.
+        sasl = query(
+            srv,
+            "runCommand",
+            db="admin",
+            command='{"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": {"$binary": '
+            '{"base64": "biwsbj1hbm4scj1mb3VydGgtc2VjcmV0", "subType": "00"}}}',
+        )
+        assert sasl.status == 200, error_of(sasl)
+
+        from bson import encode
+
+        kept = _history(client)
+        assert len(kept) == 8
+        everything = b"".join(encode(e) for e in kept)
+        for secret in (*secrets, srv.token, "biwsbj1hbm4scj1mb3VydGgtc2VjcmV0"):
+            assert secret.encode() not in everything, secret
+        created = json.loads(json.loads(kept[3]["payload"])["command"])
+        assert created == {
+            "createUser": "ann",
+            "pwd": "<redacted>",
+            "roles": [{"role": "read", "db": "works"}],
+        }
+        assert json.loads(json.loads(kept[4]["payload"])["command"]) == {
+            "updateUser": "ann",
+            "pwd": "<redacted>",
+        }
+        assert json.loads(json.loads(kept[7]["payload"])["command"])["payload"] == "<redacted>"
+        # Nor does the page, or what a click fetches, show one.
+        front = page(srv, "/query")
+        for entry, _ in history_of(front):
+            text = front.text + page(srv, f"/query/history/{entry}").text
+            for secret in secrets:
+                assert secret not in text, secret
+
+        # `local` is not replicated: nothing of the history is in the oplog.
+        from bson import json_util
+
+        entries = list(client["local"]["oplog.rs"].find())
+        assert all(not str(e.get("ns", "")).startswith("local.") for e in entries)
+        oplog = json_util.dumps(entries)
+        assert HISTORY not in oplog
+        for secret in ("hunter2-secret", "another-secret", "third-secret", "fourth-secret"):
+            assert secret not in oplog.replace("createUser", ""), secret
+        assert len(entries) >= oplog_before
+
+        # Fifty are kept for a user: the oldest go.
+        for i in range(48):
+            assert (
+                query(srv, "find", db="works", coll="h", filter=json.dumps({"qty": i})).status
+                == 200
+            )
+        kept = _history(client)
+        assert len(kept) == 50
+        assert kept[0]["kind"] == "runCommand" and "comment" in kept[0]["payload"]
+        assert json.loads(kept[-1]["payload"])["filter"] == '{"qty": 47}'
+        assert len(history_of(page(srv, "/query"))) == 20
+        newest = str(kept[-1]["_id"])
+
+    # The history is in the store: it is there when the server comes back.
+    with server(store, "--admin-port", "0") as again:
+        listed = history_of(page(again, "/query"))
+        assert len(listed) == 20 and listed[0] == (newest, "find")
+        assert again.client["local"][HISTORY].count_documents({}) == 50
+
+
+def test_a_shutdown_from_the_console_is_answered_and_the_server_stops_cleanly(
+    tmp_path: pathlib.Path,
+) -> None:
+    with server(tmp_path / "store", "--admin-port", "0") as srv:
+        srv.client["works"]["kept"].insert_one({"_id": 1, "v": "durable"})
+        reply = query(srv, "runCommand", db="admin", command='{"shutdown": 1}')
+        assert reply.status == 200, error_of(reply)
+        assert notices_of(reply) == [
+            "The server accepted the shutdown: it is stopping, and this console with it."
+        ]
+        assert results_of(reply)[0]["ok"] == 1.0
+        assert '<aside class="sidebar">' in reply.text
+        assert srv.proc.wait(timeout=120) == 0
+    # A clean stop: the store opens again, with what was written.
+    with server(tmp_path / "store", "--admin-port", "0") as again:
+        assert again.client["works"]["kept"].find_one() == {"_id": 1, "v": "durable"}
+        assert [e["kind"] for e in _history(again.client)] == ["runCommand"]
+
+
+def test_under_auth_shutdown_is_for_a_user_whose_roles_allow_it(tmp_path: pathlib.Path) -> None:
+    """As mongod 8.2.11: `read` and `clusterMonitor` are refused with 13 and
+    the server goes on serving; `root` stops it, and it stops cleanly. Until
+    2026-12-20 `root` was refused too, so nobody could stop a server that
+    asks for a login, from the console's query page or from a driver."""
+    with server(tmp_path / "store", "--auth", "--admin-port", "0") as srv:
+        _create_users(srv)
+        uri = "mongodb://{}@" + srv.address + "/"
+        with pymongo.MongoClient(uri.format("root:root-pw")) as root:
+            root.admin.command("createUser", "monitor", pwd="monitor-pw", roles=["clusterMonitor"])
+            for user in ("reader:reader-pw", "monitor:monitor-pw"):
+                with pymongo.MongoClient(uri.format(user)) as client:
+                    with pytest.raises(pymongo.errors.OperationFailure) as refused:
+                        client.admin.command("shutdown")
+                    assert refused.value.code == 13, refused.value.details
+            assert root["shop"]["orders"].count_documents({}) == 3
+            with pytest.raises(pymongo.errors.AutoReconnect):
+                root.admin.command("shutdown")
+        assert srv.proc.wait(timeout=120) == 0
+
+
+def _new_write_requests() -> list[tuple[str, str, dict[str, str] | None]]:
+    """The routes of slices 3 and 4 that change something, or could."""
+    return [
+        ("POST", "/db/works/refusals/indexes", {"key": '{"forged": 1}'}),
+        ("DELETE", "/db/works/refusals/indexes/v_1", None),
+        ("POST", "/query/find", {"db": "works", "coll": "refusals"}),
+        (
+            "POST",
+            "/query/aggregate",
+            {"db": "works", "coll": "refusals", "pipeline": '[{"$out": "forged"}]'},
+        ),
+        ("POST", "/query/runCommand", {"db": "works", "command": '{"drop": "refusals"}'}),
+    ]
+
+
+def test_hostile_text_on_the_index_explain_and_query_pages_is_escaped(console: Server) -> None:
+    markup = "<img src=x onerror=alert(1)>"
+    quoted = "x' || alert(2) || '\"<b>"
+    coll = console.client["shop"][HOSTILE]
+    base = f"/db/shop/{_quote(HOSTILE)}"
+    made = htmx(
+        console, f"{base}/indexes", form={"key": json.dumps({"<i>k</i>": 1}), "name": markup}
+    )
+    assert made.status == 200, made.text
+    assert htmx(console, f"{base}/indexes", form={"key": '{"q": 1}', "name": quoted}).status == 200
+    assert {markup, quoted} <= set(specs(coll))
+
+    typed = "</textarea><script>alert(3)</script>"
+    replies = [
+        page(console, f"{base}/indexes"),
+        page(console, f"{base}/indexes/_rows"),
+        htmx(console, f"{base}/indexes/{_quote(markup)}/drop-confirm"),
+        htmx(console, f"{base}/indexes/{_quote(quoted)}/drop-confirm"),
+        page(
+            console,
+            f"{base}/explain?"
+            + urllib.parse.urlencode({"filter": json.dumps({"<b>f</b>": typed})}),
+        ),
+        page(
+            console, f"{base}/explain?" + urllib.parse.urlencode({"filter": typed, "hint": typed})
+        ),
+        page(console, f"{base}/explain?" + urllib.parse.urlencode({"hint": markup})),
+        query(console, "find", db="shop", coll=HOSTILE, filter="{}"),
+        query(console, "find", db="shop", coll=HOSTILE, filter=typed),
+        query(
+            console,
+            "aggregate",
+            db="shop",
+            coll=HOSTILE,
+            pipeline=json.dumps([{"$match": {typed: markup}}]),
+        ),
+        query(console, "runCommand", db=markup, command=json.dumps({typed: quoted})),
+        query(
+            console,
+            "runCommand",
+            db="shop",
+            command=json.dumps({"count": HOSTILE, "comment": typed}),
+        ),
+        page(console, "/query"),
+    ]
+    for reply in replies:
+        assert reply.status in (200, 400), reply.status
+        for raw in (
+            "<script>alert(",
+            "<img src=x",
+            "<i>k</i>",
+            "<b>f</b>",
+            "</textarea><script>",
+            "</pre><script>",
+            "alert(2) || '",
+        ):
+            assert raw not in reply.text, raw
+    # The name is data in the modal: an attribute, compared by a fixed expression.
+    modal = replies[3].text
+    assert html.unescape(re.search(r'data-confirm="([^"]*)"', modal).group(1)) == quoted  # type: ignore[union-attr]
+    assert 'x-bind:disabled="confirm !== $root.dataset.confirm"' in modal
+    # And each index goes by that name.
+    for name in (markup, quoted):
+        dropped = htmx(console, f"{base}/indexes/{_quote(name)}", method="DELETE")
+        assert dropped.status == 200, dropped.text
+    assert set(specs(coll)) == {"_id_"}
+
+
+def test_under_auth_a_query_is_the_users_own_and_so_is_its_history(secured: Server) -> None:
+    assert secured.base and secured.token
+    with as_root(secured) as root:
+        reader = log_in(secured, "reader", "reader-pw")
+        admin = log_in(secured, "root", "root-pw")
+        reader_cookie, root_cookie = _session_cookie(reader), _session_cookie(admin)
+
+        # `reader` reads `shop` as itself, and nothing else.
+        found = query(secured, "find", reader_cookie, db="shop", coll="orders", sort='{"_id": 1}')
+        assert found.status == 200, error_of(found)
+        assert results_of(found) == [{"_id": i} for i in range(3)]
+        assert "reader@admin" in found.text
+        who = query(
+            secured, "runCommand", reader_cookie, db="admin", command='{"connectionStatus": 1}'
+        )
+        users = results_of(who)[0]["authInfo"]["authenticatedUsers"]
+        assert users == [{"user": "reader", "db": "admin"}]
+        for kind, fields in (
+            ("find", {"db": "ledger", "coll": "entries"}),
+            ("aggregate", {"db": "ledger", "coll": "entries", "pipeline": "[]"}),
+            ("aggregate", {"db": "shop", "coll": "orders", "pipeline": '[{"$out": "taken"}]'}),
+            ("runCommand", {"db": "shop", "command": '{"drop": "orders"}'}),
+            (
+                "runCommand",
+                {"db": "admin", "command": '{"createUser": "eve", "pwd": "eve-pw", "roles": []}'},
+            ),
+            ("runCommand", {"db": "admin", "command": '{"shutdown": 1}'}),
+            ("find", {"db": "local", "coll": HISTORY}),
+        ):
+            refused = query(secured, kind, reader_cookie, **fields)
+            assert refused.status == 403, (kind, fields, error_of(refused))
+            assert error_of(refused)[0].startswith("not authorized on "), (kind, fields)
+        assert root["shop"]["orders"].count_documents({}) == 3
+        assert "taken" not in root["shop"].list_collection_names()
+        assert root.admin.command("usersInfo", "eve")["users"] == []
+
+        # The index and explain pages are the user's too.
+        root["shop"]["orders"].create_index([("v", 1)])
+        base = "/db/shop/orders"
+        listing = fetch(secured.base + f"{base}/indexes", headers=reader)
+        assert listing.status == 200 and "v_1" in index_rows(listing.text)
+        assert fetch(secured.base + f"{base}/explain", headers=reader).status == 200
+        for path in ("/db/ledger/entries/indexes", "/db/ledger/entries/explain"):
+            closed = fetch(secured.base + path, headers=reader)
+            assert closed.status == 403, path
+            assert error_of(closed)[0].startswith("not authorized on ledger"), path
+        made = htmx(secured, f"{base}/indexes", form={"key": '{"w": 1}'}, session=reader)
+        assert made.status == 403 and made.text.startswith("not authorized on shop")
+        gone = htmx(secured, f"{base}/indexes/v_1", method="DELETE", session=reader)
+        assert gone.status == 403 and error_of(gone)[0].startswith("not authorized on shop")
+        assert set(specs(root["shop"]["orders"])) == {"_id_", "v_1"}
+        # `root` may.
+        assert (
+            htmx(secured, f"{base}/indexes", form={"key": '{"w": 1}'}, session=admin).status == 200
+        )
+        assert htmx(secured, f"{base}/indexes/v_1", method="DELETE", session=admin).status == 200
+        assert set(specs(root["shop"]["orders"])) == {"_id_", "w_1"}
+        root["shop"]["orders"].drop_index("w_1")
+
+        # Each user's history is that user's: kept for `reader`, who may not
+        # write (or read) `local`, and shown to no one else.
+        assert query(secured, "find", root_cookie, db="ledger", coll="entries").status == 200
+        kept = list(root["local"][HISTORY].find().sort("_id", 1))
+        assert [(e["owner"], e["kind"]) for e in kept] == [
+            ("reader@admin", "find"),
+            ("reader@admin", "runCommand"),
+            ("root@admin", "find"),
+        ]
+        mine = history_of(fetch(secured.base + "/query", headers=reader))
+        assert mine == [(str(kept[1]["_id"]), "runCommand"), (str(kept[0]["_id"]), "find")]
+        theirs = history_of(fetch(secured.base + "/query", headers=admin))
+        assert theirs == [(str(kept[2]["_id"]), "find")]
+        own = fetch(secured.base + f"/query/history/{kept[0]['_id']}", headers=reader)
+        assert own.status == 200 and json.loads(own.text)["coll"] == "orders"
+        assert (
+            fetch(secured.base + f"/query/history/{kept[2]['_id']}", headers=reader).status == 404
+        )
+        assert fetch(secured.base + f"/query/history/{kept[0]['_id']}", headers=admin).status == 404
+        # With the token and no session: the login, for every new address.
+        for path in (
+            "/query",
+            f"/query/history/{kept[0]['_id']}",
+            f"{base}/indexes",
+            f"{base}/explain",
+        ):
+            closed = fetch(secured.base + path, headers=token_cookie(secured))
+            assert closed.status == 303 and closed.headers["Location"] == "/login", path
+        with pymongo.MongoClient(
+            f"mongodb://reader:reader-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+        ) as wire:
+            with pytest.raises(pymongo.errors.OperationFailure) as refused_wire:
+                wire["local"][HISTORY].insert_one({"owner": "reader@admin"})
+            assert refused_wire.value.code == 13

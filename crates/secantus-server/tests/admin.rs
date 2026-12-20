@@ -28,17 +28,25 @@ use secantus_wire::{build_op_msg_reply, Header, Op, HEADER_SIZE};
 #[derive(Default)]
 struct UsersOnly {
     users: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// Every document an insert was asked to store, and where. (None is
+    /// stored: this is a storage of users only.)
+    inserted: Mutex<Vec<(String, String, Document)>>,
 }
 
 impl Storage for UsersOnly {
     fn insert(
         &self,
-        _db: &str,
-        _coll: &str,
-        _docs: Vec<Vec<u8>>,
+        db: &str,
+        coll: &str,
+        docs: Vec<Vec<u8>>,
         _ordered: bool,
     ) -> Result<(usize, Vec<Document>), StorageError> {
-        Ok((0, Vec::new()))
+        let mut inserted = self.inserted.lock().unwrap();
+        for doc in &docs {
+            let doc = secantus_commands::bsondoc::from_bytes(doc).expect("a BSON document");
+            inserted.push((db.to_string(), coll.to_string(), doc));
+        }
+        Ok((docs.len(), Vec::new()))
     }
     fn update_matching(
         &self,
@@ -124,20 +132,34 @@ impl Storage for UsersOnly {
 }
 
 fn start(require_auth: bool) -> RunningServer {
-    let storage: Arc<dyn Storage> = Arc::new(UsersOnly::default());
+    start_keeping(require_auth).0
+}
+
+/// [`start`], and the storage, to see what was written to it.
+fn start_keeping(require_auth: bool) -> (RunningServer, Arc<UsersOnly>) {
+    start_configured(require_auth, false)
+}
+
+/// [`start_keeping`], with the test commands (`configureFailPoint`) on or
+/// off.
+fn start_configured(require_auth: bool, test_commands: bool) -> (RunningServer, Arc<UsersOnly>) {
+    let kept = Arc::new(UsersOnly::default());
+    let storage: Arc<dyn Storage> = kept.clone();
     let config = ServerConfig {
         replica_set_name: None,
         require_auth,
+        enable_test_commands: test_commands,
         db_path: Some("/data/store".to_string()),
         ..ServerConfig::default()
     };
-    bind(
+    let server = bind(
         "127.0.0.1:0",
         config,
         storage,
         Arc::new(CursorRegistry::new()),
     )
-    .unwrap()
+    .unwrap();
+    (server, kept)
 }
 
 /// A wire client's connection: one socket, kept, as a driver's is.
@@ -682,6 +704,12 @@ fn write_routes() -> Vec<WriteRoute> {
             "/db/shop/c/rename".to_string(),
             vec![("target", "renamed")],
         ),
+        (
+            "POST",
+            "/db/shop/c/indexes".to_string(),
+            vec![("key", "{\"a\":1}")],
+        ),
+        ("DELETE", "/db/shop/c/indexes/a_1".to_string(), vec![]),
         ("POST", doc.clone(), vec![("body", "{\"a\":1}")]),
         ("DELETE", doc, vec![]),
     ]
@@ -764,5 +792,341 @@ fn under_auth_a_write_is_the_sessions_users_and_never_the_consoles() {
     let deleted = send(address, method, &url, &[root, token_header], Some(&fields));
     assert_eq!(deleted.status, 200, "{}", deleted.body);
     assert_eq!(deleted.header("hx-trigger"), Some("doc-deleted"));
+    server.stop();
+}
+
+/// The result documents on a query page, as text.
+fn results(body: &str) -> Vec<String> {
+    body.split("<pre class=\"doc-body\">")
+        .skip(1)
+        .map(|rest| rest.split("</pre>").next().unwrap().replace("&quot;", "\""))
+        .collect()
+}
+
+#[test]
+fn under_auth_a_query_runs_as_the_sessions_user_and_its_history_is_that_users() {
+    let (mut server, storage) = start_keeping(true);
+    let (address, token) = console_under_auth(&mut server);
+    let token_cookie = format!("Cookie: {TOKEN_COOKIE}={token}");
+    let token_header = format!("X-Admin-Token: {token}");
+    let queries: [(&str, Vec<(&str, &str)>); 3] = [
+        ("/query/find", vec![("db", "shop"), ("coll", "c")]),
+        (
+            "/query/aggregate",
+            vec![("db", "shop"), ("coll", "c"), ("pipeline", "[]")],
+        ),
+        (
+            "/query/runCommand",
+            vec![("db", "admin"), ("command", "{\"connectionStatus\":1}")],
+        ),
+    ];
+
+    // The token and no session: the login. Nothing runs as the console.
+    for (url, fields) in &queries {
+        let reply = send(
+            address,
+            "POST",
+            url,
+            &[token_cookie.clone(), token_header.clone()],
+            Some(fields),
+        );
+        assert_eq!(reply.status, 303, "{url}: {}", reply.body);
+        assert_eq!(reply.header("location"), Some("/login"), "{url}");
+        assert_eq!(send(address, "POST", url, &[], Some(fields)).status, 401);
+    }
+    for url in [
+        "/query",
+        "/query/history/x",
+        "/db/shop/c/indexes",
+        "/db/shop/c/explain",
+    ] {
+        let reply = send(
+            address,
+            "GET",
+            url,
+            std::slice::from_ref(&token_cookie),
+            None,
+        );
+        assert_eq!(reply.status, 303, "{url}");
+    }
+
+    let reader = format!("Cookie: {}", log_in(address, &token, "reader", "reader-pw"));
+    let as_reader = [reader.clone(), token_header.clone()];
+    for (url, fields) in &queries {
+        // A session's cookies alone: refused before the server is asked.
+        let forged = send(
+            address,
+            "POST",
+            url,
+            std::slice::from_ref(&reader),
+            Some(fields),
+        );
+        assert_eq!(forged.status, 403, "{url}");
+        assert!(forged.body.contains("This request was refused"), "{url}");
+        // From the console's page: run, as `reader`.
+        let own = send(address, "POST", url, &as_reader, Some(fields));
+        assert_eq!(own.status, 200, "{url}: {}", own.body);
+    }
+    // Whose command it was, in the server's own words.
+    let (url, fields) = &queries[2];
+    let status = send(address, "POST", url, &as_reader, Some(fields));
+    let reply = results(&status.body).join("\n");
+    assert!(reply.contains("\"user\": \"reader\""), "{reply}");
+    assert!(!reply.contains("\"user\": \"root\""), "{reply}");
+
+    // What `reader` may not read or run is the server's refusal, a 403.
+    for (url, fields, said) in [
+        (
+            "/query/find",
+            vec![("db", "hr"), ("coll", "c")],
+            "not authorized on hr",
+        ),
+        (
+            "/query/aggregate",
+            vec![("db", "hr"), ("coll", "c"), ("pipeline", "[]")],
+            "not authorized on hr",
+        ),
+        (
+            "/query/runCommand",
+            vec![
+                ("db", "admin"),
+                (
+                    "command",
+                    "{\"createUser\":\"eve\",\"pwd\":\"eve-pw\",\"roles\":[]}",
+                ),
+            ],
+            "not authorized on admin",
+        ),
+        (
+            "/query/runCommand",
+            vec![("db", "admin"), ("command", "{\"shutdown\":1}")],
+            "",
+        ),
+    ] {
+        let refused = send(address, "POST", url, &as_reader, Some(&fields));
+        assert!(
+            refused.status == 403 || (said.is_empty() && refused.status == 400),
+            "{url} {fields:?}: {} {}",
+            refused.status,
+            refused.body
+        );
+        assert!(refused.body.contains(said), "{url}: {}", refused.body);
+        assert!(refused.body.contains("<div class=\"error\">"), "{url}");
+    }
+    let pages = [
+        ("/db/shop/c/indexes", 200),
+        ("/db/shop/c/explain", 200),
+        ("/db/hr/c/indexes", 403),
+        ("/db/hr/c/explain", 403),
+    ];
+    for (url, status) in pages {
+        let page = send(address, "GET", url, std::slice::from_ref(&reader), None);
+        assert_eq!(page.status, status, "{url}: {}", page.body);
+        if status == 403 {
+            assert!(page.body.contains("not authorized on hr"), "{url}");
+        }
+    }
+
+    // `root` creates a user from the runCommand box.
+    let root = format!("Cookie: {}", log_in(address, &token, "root", "root-pw"));
+    let as_root = [root.clone(), token_header.clone()];
+    let made = send(
+        address,
+        "POST",
+        "/query/runCommand",
+        &as_root,
+        Some(&[
+            ("db", "admin"),
+            (
+                "command",
+                "{\"createUser\":\"ann\",\"pwd\":\"ann-secret-pw\",\"roles\":[]}",
+            ),
+        ]),
+    );
+    assert_eq!(made.status, 200, "{}", made.body);
+    let mut wire = Wire::connect(server.address());
+    wire.log_in("ann", "ann-secret-pw");
+
+    // The history: written by the server to its one namespace in `local`,
+    // each entry its user's, and no password or token in any of them.
+    // (The server's own inserts, its `admin.system.version` among them,
+    // are not the console's: none of them holds what a page was sent.)
+    let (written, others): (Vec<_>, Vec<_>) = storage
+        .inserted
+        .lock()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .partition(|(_, _, doc)| doc.contains_key("payload") || doc.contains_key("owner"));
+    for (db, coll, doc) in &others {
+        let text = doc.to_string();
+        assert!(!text.contains("connectionStatus"), "{db}.{coll}: {text}");
+        assert!(!text.contains("ann-secret-pw"), "{db}.{coll}: {text}");
+    }
+    assert!(!written.is_empty());
+    let mut owners = Vec::new();
+    for (db, coll, entry) in &written {
+        assert_eq!(
+            (db.as_str(), coll.as_str()),
+            ("local", "secantus.adminQueryHistory")
+        );
+        let keys: Vec<&str> = entry.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["_id", "owner", "kind", "payload", "at"]);
+        let payload = entry.get_str("payload").unwrap();
+        for secret in [
+            "ann-secret-pw",
+            "eve-pw",
+            token.as_str(),
+            "reader-pw",
+            "root-pw",
+        ] {
+            assert!(!payload.contains(secret), "{secret} kept in {payload}");
+        }
+        owners.push((
+            entry.get_str("owner").unwrap().to_string(),
+            entry.get_str("kind").unwrap().to_string(),
+        ));
+    }
+    let owner = |name: &str, kind: &str| (format!("{name}@admin"), kind.to_string());
+    assert_eq!(
+        owners,
+        [
+            owner("reader", "find"),
+            owner("reader", "aggregate"),
+            owner("reader", "runCommand"),
+            owner("reader", "runCommand"),
+            owner("root", "runCommand"),
+        ]
+    );
+    let created = written.last().unwrap().2.get_str("payload").unwrap();
+    assert!(created.contains("createUser"), "{created}");
+    assert!(created.contains("<redacted>"), "{created}");
+    server.stop();
+}
+
+/// Make the next `dbStats` take `millis` before it is answered: the
+/// server's own `failCommand` fail point, set over the wire.
+fn slow_the_next_db_stats(wire: &mut Wire, millis: i32) {
+    let set = wire.command(doc! {
+        "configureFailPoint": "failCommand",
+        "mode": {"times": 1},
+        "data": {"failCommands": ["dbStats"], "blockConnection": true, "blockTimeMS": millis},
+        "$db": "admin",
+    });
+    assert_eq!(set.get_f64("ok"), Ok(1.0), "{set}");
+}
+
+const SLOW_MILLIS: i32 = 3000;
+
+/// A `dbStats` from the runCommand box, on its own thread: the reply and
+/// how long it took.
+fn slow_command(
+    address: SocketAddr,
+    headers: Vec<String>,
+) -> std::thread::JoinHandle<(Reply, Duration)> {
+    let handle = std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        let reply = send(
+            address,
+            "POST",
+            "/query/runCommand",
+            &headers,
+            Some(&[("db", "shop"), ("command", "{\"dbStats\":1}")]),
+        );
+        (reply, began.elapsed())
+    });
+    // Time for the request to reach the server and start waiting.
+    std::thread::sleep(Duration::from_millis(500));
+    handle
+}
+
+fn assert_it_was_slow(slow: std::thread::JoinHandle<(Reply, Duration)>) {
+    assert!(!slow.is_finished(), "the slow command was not slow");
+    let (reply, took) = slow.join().unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(results(&reply.body).join("").contains("\"db\": \"shop\""));
+    assert!(
+        took >= Duration::from_millis(SLOW_MILLIS as u64 - 200),
+        "{took:?}"
+    );
+}
+
+#[test]
+fn under_auth_a_command_that_takes_long_holds_up_only_its_own_session() {
+    let (mut server, _) = start_configured(true, true);
+    let (address, token) = console_under_auth(&mut server);
+    let token_header = format!("X-Admin-Token: {token}");
+    let root = format!("Cookie: {}", log_in(address, &token, "root", "root-pw"));
+    let reader = format!("Cookie: {}", log_in(address, &token, "reader", "reader-pw"));
+    let mut wire = Wire::connect(server.address());
+    wire.log_in("root", "root-pw");
+    slow_the_next_db_stats(&mut wire, SLOW_MILLIS);
+
+    let slow = slow_command(address, vec![root.clone(), token_header.clone()]);
+    // Another session's pages and queries are answered meanwhile ...
+    let began = std::time::Instant::now();
+    for url in ["/db", "/db/shop", "/query", "/db/shop/c/indexes"] {
+        let page = send(address, "GET", url, std::slice::from_ref(&reader), None);
+        assert_eq!(page.status, 200, "{url}: {}", page.body);
+    }
+    let found = send(
+        address,
+        "POST",
+        "/query/find",
+        &[reader.clone(), token_header.clone()],
+        Some(&[("db", "shop"), ("coll", "c")]),
+    );
+    assert_eq!(found.status, 200, "{}", found.body);
+    // ... and so are the open pages and a wire client.
+    assert_eq!(http_get(address, "/healthz").0, 200);
+    let pong = wire.command(doc! {"ping": 1, "$db": "admin"});
+    assert_eq!(pong.get_f64("ok"), Ok(1.0));
+    assert!(
+        began.elapsed() < Duration::from_millis(SLOW_MILLIS as u64 - 500),
+        "the other session waited: {:?}",
+        began.elapsed()
+    );
+    assert_it_was_slow(slow);
+    server.stop();
+}
+
+#[test]
+fn without_auth_a_command_that_takes_long_does_not_hold_up_the_pages() {
+    let (mut server, _) = start_configured(false, true);
+    let url = server.start_admin(&AdminOptions::default()).unwrap();
+    let token = url.rsplit("?t=").next().unwrap().to_string();
+    let address = server.admin_address().unwrap();
+    let cookie = format!("Cookie: {TOKEN_COOKIE}={token}");
+    let token_header = format!("X-Admin-Token: {token}");
+    let mut wire = Wire::connect(server.address());
+    slow_the_next_db_stats(&mut wire, SLOW_MILLIS);
+
+    let slow = slow_command(address, vec![cookie.clone(), token_header.clone()]);
+    // Every page shares one connection here, and the command is not on it.
+    let began = std::time::Instant::now();
+    for url in [
+        "/db",
+        "/db/shop",
+        "/query",
+        "/db/shop/c/indexes",
+        "/healthz",
+    ] {
+        let page = send(address, "GET", url, std::slice::from_ref(&cookie), None);
+        assert_eq!(page.status, 200, "{url}: {}", page.body);
+    }
+    let found = send(
+        address,
+        "POST",
+        "/query/find",
+        &[cookie.clone(), token_header.clone()],
+        Some(&[("db", "shop"), ("coll", "c")]),
+    );
+    assert_eq!(found.status, 200, "{}", found.body);
+    assert!(
+        began.elapsed() < Duration::from_millis(SLOW_MILLIS as u64 - 500),
+        "the pages waited: {:?}",
+        began.elapsed()
+    );
+    assert_it_was_slow(slow);
     server.stop();
 }

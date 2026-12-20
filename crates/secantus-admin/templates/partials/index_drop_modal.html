@@ -1,0 +1,60 @@
+{# The drop confirmation. htmx loads it into ``#modal``.
+
+   The name to type is read from ``data-confirm``, never written into the
+   Alpine expression: an index's name is the user's text, and inside an
+   expression a quote in it would end the string and run as script.
+
+   The drop swaps nothing: its reply's ``HX-Trigger: indexes-changed``
+   makes the table's body fetch itself again. (A row is not addressed by an
+   id made of the index's name: ``a.b_1`` is not one CSS can select.) #}
+<div
+  class="modal-overlay"
+  x-data="{ confirm: '' }"
+  data-confirm="{{ index_name }}"
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Drop index</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <div class="modal-body">
+      <p>
+        You are about to drop index
+        <code>{{ index_name }}</code> from
+        <code>{{ db_name }}.{{ coll_name }}</code>.
+        Existing queries that relied on it will fall back to a collection scan.
+      </p>
+      <p>Type the index name <code>{{ index_name }}</code> to confirm:</p>
+      <input
+        type="text"
+        class="confirm-input"
+        x-model="confirm"
+        autocomplete="off"
+        autofocus
+      />
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Cancel</button>
+        <button
+          type="button"
+          class="btn-danger"
+          x-bind:disabled="confirm !== $root.dataset.confirm"
+          hx-delete="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes/{{ index_name | uri }}"
+          hx-swap="none"
+          hx-on::after-request="if(event.detail.successful) closeModal()"
+        >Drop index</button>
+      </div>
+    </div>
+  </div>
+</div>
