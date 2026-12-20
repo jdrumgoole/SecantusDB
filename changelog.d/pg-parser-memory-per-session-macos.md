@@ -1,0 +1,5 @@
+### The PostgreSQL server no longer keeps 10 KB per finished session on macOS
+
+#### Fixed
+
+- **Each session's parser memory outlived it on macOS.** libpg_query frees a connection thread's memory contexts in a pthread key destructor. On macOS that destructor runs after the thread's `__thread` storage has gone, so it read the context freelist as empty, and the context parked there, about 10 KB, leaked per thread. 1,500 sessions of `select 1` grew the server by 15.7 MB, and 12,000 by 100 MB. The thread-exit guard that frees those contexts on Windows now runs on every platform, and `pg_query_exit` clears the library's key so the destructor does not free them twice. libpg_query also now creates that key once per process instead of once per thread, which had overwritten the shared key and spent the process's 512 keys. `leaks` finds none after 3,300 sessions (3,300 before), and growth after warm-up is 3.6 MB at 1,500, 4,500 and 12,000 sessions. Fixes RP-2123 on macOS (`tests/backlog/test_rp_windows_build.py::test_a_finished_session_leaves_no_memory_behind`).

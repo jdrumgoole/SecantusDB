@@ -9,36 +9,36 @@ use crate::parse_result::ParseResult;
 use crate::protobuf;
 
 /// libpg_query keeps each thread's memory contexts in C thread-locals, made
-/// on the thread's first call, and frees them at thread exit through a
-/// pthread key destructor -- compiled only `#ifdef HAVE_PTHREAD`, so never on
-/// Windows. There every thread that called it kept them, about 23 KB, and
-/// secantusd-pg runs a thread per connection: a leak per connection that ran
-/// a statement (measured 2026-12-18, Windows 11). On Windows this guard,
-/// touched before every call into the library, does what that destructor
-/// does when the thread ends.
-#[cfg(windows)]
+/// on the thread's first call, and secantusd-pg runs a thread per
+/// connection. Its own pthread key destructor freeing them at thread exit is
+/// not enough: it is compiled only `#ifdef HAVE_PTHREAD`, so never on
+/// Windows, where every thread kept about 23 KB (measured 2026-12-18,
+/// Windows 11); and on macOS it runs after the thread's `__thread` storage
+/// is gone, so the context freelist it frees reads empty and one context,
+/// about 10 KB, leaked per thread (3,300 of them in 3,300 sessions,
+/// `leaks`, 2026-12-20). This guard, touched before every call into the
+/// library, frees them through `pg_query_exit` when the thread ends: a Rust
+/// thread-local's destructor runs while the C thread-locals are still
+/// there, and `pg_query_exit` clears the library's key so its destructor
+/// does not free them again.
 struct ExitAtThreadEnd;
 
-#[cfg(windows)]
 impl Drop for ExitAtThreadEnd {
     fn drop(&mut self) {
         // SAFETY: runs once, at the end of the thread whose contexts these
-        // are, after its last call into the library; the guard was touched
-        // before a call, and every call makes the contexts first.
+        // are, after its last call into the library; `pg_query_exit` does
+        // nothing on a thread that holds none.
         unsafe { pg_query_exit() };
     }
 }
 
-#[cfg(windows)]
 thread_local! {
     static EXIT_AT_THREAD_END: ExitAtThreadEnd = const { ExitAtThreadEnd };
 }
 
-/// Arrange for this thread's libpg_query memory to be freed when it ends
-/// (a no-op where libpg_query's own pthread destructor does it).
+/// Arrange for this thread's libpg_query memory to be freed when it ends.
 #[inline]
 fn free_at_thread_end() {
-    #[cfg(windows)]
     EXIT_AT_THREAD_END.with(|_| {});
 }
 
