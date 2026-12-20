@@ -81,6 +81,12 @@ pub struct ConnectionAuth {
     next_conversation_id: i32,
     /// Principals (`(db, username)`) authenticated on this connection.
     pub authenticated: Vec<(String, String)>,
+    /// The `userId` of each authenticated user's record, as it was at login.
+    /// mongod's session holds the user it acquired, and drops it when the
+    /// record is gone or is another user's of the same name
+    /// (`AuthorizationSessionImpl::_refreshUserInfoAsNeeded`):
+    /// [`crate::rbac::effective`] does the same against these.
+    pub user_ids: Vec<((String, String), Vec<u8>)>,
     /// The driver `client` metadata document sent in the handshake (`hello`'s
     /// `client` field), surfaced by `currentOp` as `clientMetadata`.
     pub client_metadata: Option<Document>,
@@ -118,11 +124,49 @@ pub struct ConnectionAuth {
 }
 
 impl ConnectionAuth {
+    /// Remember which record a login was against.
+    fn pin_user(&mut self, principal: &(String, String), stored: StoredUser) {
+        self.user_ids.retain(|(p, _)| p != principal);
+        if let StoredUser::Found(id) = stored {
+            self.user_ids.push((principal.clone(), id));
+        }
+    }
+
+    /// Drop the authenticated users whose record is gone, or is no longer
+    /// the one logged in against; `stored` reads the store. A user with
+    /// nothing pinned yet (a connection handed its users, not logged in)
+    /// is pinned to the record found. Whether any was dropped.
+    pub(crate) fn drop_stale_users(
+        &mut self,
+        mut stored: impl FnMut(&str, &str) -> StoredUser,
+    ) -> bool {
+        let before = self.authenticated.len();
+        let mut ids = std::mem::take(&mut self.user_ids);
+        self.authenticated.retain(|principal| {
+            let pinned = ids.iter().position(|(p, _)| p == principal);
+            match stored(&principal.0, &principal.1) {
+                StoredUser::Unknown => true,
+                StoredUser::Missing => false,
+                StoredUser::Found(id) => match pinned {
+                    Some(at) => ids[at].1 == id,
+                    None => {
+                        ids.push((principal.clone(), id));
+                        true
+                    }
+                },
+            }
+        });
+        ids.retain(|(p, _)| self.authenticated.contains(p));
+        self.user_ids = ids;
+        self.authenticated.len() != before
+    }
+
     pub fn new() -> Self {
         ConnectionAuth {
             scram: None,
             next_conversation_id: 0,
             authenticated: Vec::new(),
+            user_ids: Vec::new(),
             client_metadata: None,
             hello_seen: false,
             compressors: Vec::new(),
@@ -266,6 +310,34 @@ fn lookup_creds(
     Ok(decoded)
 }
 
+/// What the store says of a user's identity.
+pub(crate) enum StoredUser {
+    /// A record, with its `userId` (empty when the record has none).
+    Found(Vec<u8>),
+    /// No such user.
+    Missing,
+    /// The store could not be read: nothing is concluded from that.
+    Unknown,
+}
+
+/// The `userId` of the user's record as the store has it now.
+pub(crate) fn stored_user_id(ctx: &CommandContext, db: &str, username: &str) -> StoredUser {
+    let Ok(storage) = ctx.storage() else {
+        return StoredUser::Unknown;
+    };
+    match storage.get_user(db, username) {
+        Ok(Some(bytes)) => match secantus_core::bsondoc::from_bytes(bytes.as_slice()) {
+            Ok(record) => StoredUser::Found(match record.get("userId") {
+                Some(Bson::Binary(id)) => id.bytes.clone(),
+                _ => Vec::new(),
+            }),
+            Err(_) => StoredUser::Unknown,
+        },
+        Ok(None) => StoredUser::Missing,
+        Err(_) => StoredUser::Unknown,
+    }
+}
+
 /// The `roles` array (`[{role, db}, ...]`) stored on a user record, or `None`
 /// if the user / roles can't be read.
 pub(crate) fn lookup_roles(ctx: &CommandContext, db: &str, username: &str) -> Option<Vec<Bson>> {
@@ -404,6 +476,7 @@ pub fn sasl_continue(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     // Successful proof: record the principal. mongod returns done=true from the
     // second server message (skipping the spec's optional third round-trip).
     let principal = (state.db_name.clone(), state.username.clone());
+    auth.pin_user(&principal, stored_user_id(ctx, &principal.0, &principal.1));
     if !auth.authenticated.contains(&principal) {
         auth.authenticated.push(principal);
     }
@@ -483,6 +556,7 @@ fn verify_x509(
             CommandError::new(1, "InternalError", "connection auth state corrupted")
         })?;
         let principal = (db_name.clone(), dn.clone());
+        auth.pin_user(&principal, stored_user_id(ctx, &db_name, &dn));
         if !auth.authenticated.contains(&principal) {
             auth.authenticated.push(principal);
         }

@@ -68,8 +68,16 @@ fn is_ok(reply: &Document) -> bool {
 
 /// Run `command` on `db`; the reply, or the server's refusal as an error.
 pub fn run(backend: &dyn Connection, db: &str, command: Document) -> Result<Document, ClientError> {
+    run_borrowed(backend, db, &command)
+}
+
+fn run_borrowed(
+    backend: &dyn Connection,
+    db: &str,
+    command: &Document,
+) -> Result<Document, ClientError> {
     let reply = backend
-        .run_command(db, &command)
+        .run_command(db, command)
         .map_err(ClientError::Backend)?;
     if is_ok(&reply) {
         return Ok(reply);
@@ -712,4 +720,302 @@ pub fn run_shell(
         .map_err(ClientError::Backend)?;
     let ok = is_ok(&reply);
     Ok((reply, ok))
+}
+
+// ---- operations: what is running, the log, the profiler, the oplog --------
+
+/// The documents under `field` of `reply`, an array of them.
+fn documents(reply: &Document, field: &str) -> Result<Vec<Document>, ClientError> {
+    reply
+        .get_array(field)
+        .map_err(|_| ClientError::Shape(format!("no {field}")))?
+        .iter()
+        .map(|d| match d {
+            Bson::Document(d) => Ok(d.clone()),
+            other => Err(ClientError::Shape(format!(
+                "a {:?} in {field}",
+                other.element_type()
+            ))),
+        })
+        .collect()
+}
+
+/// What the server is doing, for every user: `currentOp` with `$all`, which
+/// on mongod lists the connections that are idle as well as the operations
+/// that are running.
+pub fn current_ops(backend: &dyn Connection) -> Result<Vec<Document>, ClientError> {
+    let reply = run(backend, "admin", doc! {"currentOp": 1, "$all": true})?;
+    documents(&reply, "inprog")
+}
+
+/// The server's open cursors, for every user: the rows of `$currentOp`
+/// with `idleCursors` that have a cursor, which is each idle cursor and
+/// each one a `getMore` is reading now.
+pub fn open_cursors(backend: &dyn Connection) -> Result<Vec<Document>, ClientError> {
+    let stage = doc! {"$currentOp": {"allUsers": true, "idleCursors": true}};
+    let rows = cursor_all(
+        backend,
+        "admin",
+        doc! {"aggregate": 1, "pipeline": [stage], "cursor": {}},
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.get_document("cursor").is_ok())
+        .collect())
+}
+
+/// `killOp` for the operation `opid`. The server answers `ok` whether or
+/// not an operation has that id, as mongod does ("attempting to kill op").
+pub fn kill_op(backend: &dyn Connection, opid: i64) -> Result<(), ClientError> {
+    run(backend, "admin", doc! {"killOp": 1, "op": opid}).map(|_| ())
+}
+
+/// `killCursors` for the cursor `id` of the namespace `ns`; whether the
+/// server says it killed it.
+pub fn kill_cursor(backend: &dyn Connection, ns: &str, id: i64) -> Result<bool, ClientError> {
+    let Some((db, coll)) = ns
+        .split_once('.')
+        .filter(|(db, coll)| !db.is_empty() && !coll.is_empty())
+    else {
+        return Err(ClientError::Request(format!(
+            "{ns:?} is not a namespace (database.collection)."
+        )));
+    };
+    let reply = run(backend, db, doc! {"killCursors": coll, "cursors": [id]})?;
+    Ok(reply
+        .get_array("cursorsKilled")
+        .is_ok_and(|ids| ids.iter().any(|killed| as_i64(Some(killed)) == id)))
+}
+
+/// `getLog` of the log `name`: how many lines were ever written to it, and
+/// the lines the server still has, oldest first.
+pub fn get_log(backend: &dyn Connection, name: &str) -> Result<(i64, Vec<String>), ClientError> {
+    let reply = run(backend, "admin", doc! {"getLog": name})?;
+    let lines = reply
+        .get_array("log")
+        .map_err(|_| ClientError::Shape("no log".to_string()))?
+        .iter()
+        .map(|line| match line {
+            Bson::String(line) => Ok(line.clone()),
+            other => Err(ClientError::Shape(format!(
+                "a {:?} in log",
+                other.element_type()
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((as_i64(reply.get("totalLinesWritten")), lines))
+}
+
+/// The profiler's settings, as `profile: -1` reports them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileState {
+    /// 0 (off), 1 (slow operations) or 2 (every operation): of the
+    /// database asked.
+    pub level: i64,
+    /// The threshold of a slow operation, in milliseconds: the server's,
+    /// not the database's.
+    pub slowms: i64,
+    /// The share of slow operations that is recorded: the server's too.
+    pub sample_rate: f64,
+}
+
+fn profile_state_of(reply: &Document) -> ProfileState {
+    ProfileState {
+        level: as_i64(reply.get("was")),
+        slowms: as_i64(reply.get("slowms")),
+        sample_rate: match reply.get("sampleRate") {
+            Some(Bson::Double(rate)) => *rate,
+            other => as_i64(other) as f64,
+        },
+    }
+}
+
+pub fn profile_state(backend: &dyn Connection, db: &str) -> Result<ProfileState, ClientError> {
+    run(backend, db, doc! {"profile": -1}).map(|reply| profile_state_of(&reply))
+}
+
+/// Set `db`'s profiling level, and the server's threshold and sample rate
+/// when given. The settings before the change, which is what the command
+/// answers.
+pub fn set_profile(
+    backend: &dyn Connection,
+    db: &str,
+    level: i32,
+    slowms: Option<i64>,
+    sample_rate: Option<f64>,
+) -> Result<ProfileState, ClientError> {
+    let mut command = doc! {"profile": level};
+    if let Some(slowms) = slowms {
+        command.insert("slowms", slowms);
+    }
+    if let Some(rate) = sample_rate {
+        command.insert("sampleRate", rate);
+    }
+    run(backend, db, command).map(|reply| profile_state_of(&reply))
+}
+
+/// The newest `limit` entries of `db.system.profile`, newest first. None
+/// when the database was never profiled: the collection is not there.
+pub fn profile_entries(
+    backend: &dyn Connection,
+    db: &str,
+    limit: i64,
+) -> Result<Vec<Document>, ClientError> {
+    cursor_all(
+        backend,
+        db,
+        doc! {"find": "system.profile", "filter": {}, "sort": {"$natural": -1}, "limit": limit},
+    )
+}
+
+/// The newest `limit` entries of the oplog that match `filter`, newest
+/// first. A `find` with a limit: the server closes its cursor when the
+/// last entry is read, and nothing tails.
+pub fn oplog_entries(
+    backend: &dyn Connection,
+    filter: &Document,
+    limit: i64,
+) -> Result<Vec<Document>, ClientError> {
+    cursor_all(
+        backend,
+        "local",
+        doc! {"find": "oplog.rs", "filter": filter.clone(), "sort": {"$natural": -1},
+        "limit": limit},
+    )
+}
+
+// ---- users and roles ------------------------------------------------------
+
+/// Run `command`, which carries a password under `pwd`, and blank this
+/// copy of the password whatever the server answers.
+fn run_with_password(
+    backend: &dyn Connection,
+    db: &str,
+    mut command: Document,
+) -> Result<Document, ClientError> {
+    use zeroize::Zeroize as _;
+    let reply = run_borrowed(backend, db, &command);
+    // The one copy this console made. (The server makes its own as it
+    // runs the command: those are the server's to look after.)
+    if let Some(Bson::String(password)) = command.get_mut("pwd") {
+        password.zeroize();
+    }
+    reply
+}
+
+/// The users of `db`, as `usersInfo` lists them.
+pub fn list_users(backend: &dyn Connection, db: &str) -> Result<Vec<Document>, ClientError> {
+    documents(&run(backend, db, doc! {"usersInfo": 1})?, "users")
+}
+
+/// The user `name` of `db`, if there is one.
+pub fn get_user(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+) -> Result<Option<Document>, ClientError> {
+    let reply = run(backend, db, doc! {"usersInfo": {"user": name, "db": db}})?;
+    Ok(documents(&reply, "users")?.into_iter().next())
+}
+
+pub fn create_user(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+    password: &str,
+    roles: Vec<Bson>,
+) -> Result<(), ClientError> {
+    run_with_password(
+        backend,
+        db,
+        doc! {"createUser": name, "pwd": password, "roles": roles},
+    )
+    .map(|_| ())
+}
+
+pub fn set_user_password(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+    password: &str,
+) -> Result<(), ClientError> {
+    run_with_password(backend, db, doc! {"updateUser": name, "pwd": password}).map(|_| ())
+}
+
+/// Make `roles` the user's roles: one `updateUser`, so the change is whole
+/// or not made.
+pub fn set_user_roles(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+    roles: Vec<Bson>,
+) -> Result<(), ClientError> {
+    run(backend, db, doc! {"updateUser": name, "roles": roles}).map(|_| ())
+}
+
+pub fn drop_user(backend: &dyn Connection, db: &str, name: &str) -> Result<(), ClientError> {
+    run(backend, db, doc! {"dropUser": name}).map(|_| ())
+}
+
+/// The roles of `db` as `rolesInfo` lists them: the built-in ones too, and
+/// each with its privileges when `privileges` is set.
+pub fn list_roles(
+    backend: &dyn Connection,
+    db: &str,
+    privileges: bool,
+) -> Result<Vec<Document>, ClientError> {
+    let mut command = doc! {"rolesInfo": 1, "showBuiltinRoles": true};
+    if privileges {
+        command.insert("showPrivileges", true);
+    }
+    documents(&run(backend, db, command)?, "roles")
+}
+
+/// The role `name` of `db` with its privileges, if there is one.
+pub fn get_role(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+) -> Result<Option<Document>, ClientError> {
+    let reply = run(
+        backend,
+        db,
+        doc! {"rolesInfo": {"role": name, "db": db}, "showPrivileges": true},
+    )?;
+    Ok(documents(&reply, "roles")?.into_iter().next())
+}
+
+pub fn create_role(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+    privileges: Vec<Bson>,
+    roles: Vec<Bson>,
+) -> Result<(), ClientError> {
+    run(
+        backend,
+        db,
+        doc! {"createRole": name, "privileges": privileges, "roles": roles},
+    )
+    .map(|_| ())
+}
+
+/// Replace the role's privileges and the roles it inherits.
+pub fn update_role(
+    backend: &dyn Connection,
+    db: &str,
+    name: &str,
+    privileges: Vec<Bson>,
+    roles: Vec<Bson>,
+) -> Result<(), ClientError> {
+    run(
+        backend,
+        db,
+        doc! {"updateRole": name, "privileges": privileges, "roles": roles},
+    )
+    .map(|_| ())
+}
+
+pub fn drop_role(backend: &dyn Connection, db: &str, name: &str) -> Result<(), ClientError> {
+    run(backend, db, doc! {"dropRole": name}).map(|_| ())
 }

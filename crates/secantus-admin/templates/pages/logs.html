@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="modal-meta">
+  The lines the server keeps of its log, from <code>getLog</code>. Refreshes
+  every 2 seconds. A line is shown as text: what a client wrote into it is
+  not markup here, and its control characters are written out.
+</p>
+{% include "partials/logs_lines.html" %}
+{% endblock %}

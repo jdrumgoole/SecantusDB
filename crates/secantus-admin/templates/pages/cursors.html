@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="modal-meta">
+  The cursors the server holds open, from <code>$currentOp</code>. The table
+  refreshes every 5 seconds. <strong>Kill</strong> sends
+  <code>killCursors</code>: whoever was reading the cursor is told it is gone
+  at their next <code>getMore</code>. Rows marked
+  <span class="badge">this console</span> are the change stream viewer's own.
+</p>
+
+{% if error %}
+  <div class="error">{{ error }}</div>
+{% endif %}
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Cursor</th>
+      <th>Namespace</th>
+      <th>Opened by</th>
+      <th>Flags</th>
+      <th class="num">Returned</th>
+      <th>Last used</th>
+      <th class="doc-actions-col">Actions</th>
+    </tr>
+  </thead>
+  {% include "partials/cursors_rows.html" %}
+</table>
+
+<div id="modal"></div>
+{% endblock %}

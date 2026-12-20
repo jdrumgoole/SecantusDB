@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 
 use bson::oid::ObjectId;
 use bson::{doc, Bson, Document};
-use secantus_admin::{Backend, BackendError, Connection, HistoryEntry, ServerInfo};
+use secantus_admin::{Backend, BackendError, Connection, HistoryEntry, ServerInfo, APP_NAME};
 use secantus_commands::ConnectionAuth;
 
 use crate::{cursor_or_plain_body, make_context, run_dispatch_in, Shared, VERSION};
@@ -99,6 +99,21 @@ impl InProcessBackend {
     }
 }
 
+/// The state of a console connection as it is opened: no one authenticated,
+/// and the client metadata a driver would have sent with its first `hello`,
+/// naming the console. That is what `currentOp`, the profiler and the log
+/// call the connection (`appName`), as they call any client by the name it
+/// gave: an operator reading those sees which operations are the console's
+/// own. It grants nothing and is checked by nothing.
+fn console_client() -> ConnectionAuth {
+    let mut auth = ConnectionAuth::new();
+    auth.client_metadata = Some(doc! {
+        "application": {"name": APP_NAME},
+        "driver": {"name": "secantus-admin", "version": VERSION},
+    });
+    auth
+}
+
 /// One console client: a connection without a socket.
 struct InProcessConnection {
     shared: Arc<Shared>,
@@ -111,6 +126,23 @@ struct InProcessConnection {
     auth: Arc<Mutex<ConnectionAuth>>,
     /// Held while a command runs.
     turn: Mutex<()>,
+    /// Lists it among the server's open connections (`$currentOp`'s
+    /// `idleConnections`) until it is dropped.
+    _listed: secantus_commands::ops::OpenConnection,
+}
+
+impl InProcessConnection {
+    fn open(shared: &Arc<Shared>, auth: ConnectionAuth) -> Arc<Self> {
+        let conn_id = shared.next_conn_id.fetch_add(1, Ordering::SeqCst);
+        let auth = Arc::new(Mutex::new(auth));
+        Arc::new(InProcessConnection {
+            shared: shared.clone(),
+            conn_id,
+            _listed: shared.ops.connection_opened(conn_id, auth.clone()),
+            auth,
+            turn: Mutex::new(()),
+        })
+    }
 }
 
 impl Connection for InProcessConnection {
@@ -138,30 +170,21 @@ impl Connection for InProcessConnection {
         // conversation, no cached privileges (the server works them out for
         // these users, as it did for the first), no peer address. Every
         // command on it is checked against those users as on the first.
-        let mut auth = ConnectionAuth::new();
-        auth.authenticated = self
-            .auth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .authenticated
-            .clone();
-        Arc::new(InProcessConnection {
-            shared: self.shared.clone(),
-            conn_id: self.shared.next_conn_id.fetch_add(1, Ordering::SeqCst),
-            auth: Arc::new(Mutex::new(auth)),
-            turn: Mutex::new(()),
-        })
+        let mut auth = console_client();
+        {
+            let mine = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            auth.authenticated = mine.authenticated.clone();
+            // And the records they logged in against: a user dropped and
+            // made again is not logged in on this connection either.
+            auth.user_ids = mine.user_ids.clone();
+        }
+        InProcessConnection::open(&self.shared, auth)
     }
 }
 
 impl Backend for InProcessBackend {
     fn connect(&self) -> Arc<dyn Connection> {
-        Arc::new(InProcessConnection {
-            shared: self.shared.clone(),
-            conn_id: self.shared.next_conn_id.fetch_add(1, Ordering::SeqCst),
-            auth: Arc::new(Mutex::new(ConnectionAuth::new())),
-            turn: Mutex::new(()),
-        })
+        InProcessConnection::open(&self.shared, console_client())
     }
 
     fn server_info(&self) -> ServerInfo {

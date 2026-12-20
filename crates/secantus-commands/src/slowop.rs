@@ -688,7 +688,7 @@ fn response_length(reply: &Document, ctx: &CommandContext) -> i64 {
 /// The command as the line shows it: the request, without an `insert`'s
 /// documents (mongod 8.2.11 leaves them out too).
 fn command_shown(request: &Document) -> Document {
-    request
+    crate::request_dump::snipped(request)
         .iter()
         .filter(|(k, _)| k.as_str() != "documents")
         .map(|(k, v)| (k.clone(), v.clone()))

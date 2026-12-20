@@ -23,6 +23,14 @@ pub struct ServerInfo {
     pub tls_enabled: bool,
 }
 
+/// What the console's own connections say they are, in the client
+/// metadata a driver sends with its first `hello` (`application.name`):
+/// the `appName` of their rows in `currentOp`, in the profiler and in the
+/// log. The backend sets it on every [`Connection`] it opens. It is what a
+/// client says of itself, as any `appName` is: a label for whoever reads
+/// those rows, and nothing the server or the console decides by.
+pub const APP_NAME: &str = "SecantusDB admin console";
+
 /// The backend could not run a command at all (as opposed to the server
 /// answering it with `ok: 0`, which is a reply like any other).
 #[derive(Debug, Clone, PartialEq, Eq)]

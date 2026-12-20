@@ -19,6 +19,14 @@ use bson::{doc, Bson, Document};
 use crate::admission::AdmissionContext;
 use crate::lock_manager::{LockManager, OperationLockStats, Owner};
 
+/// An id as mongod's `appendNumber` writes it: an int32 while it fits.
+/// An operation's `opid` and `connectionId` are int32 on mongod 8.2.11
+/// (measured 2026-12-20, `currentOp` and `$currentOp`); they were int64
+/// here.
+fn number(n: i64) -> Bson {
+    i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32)
+}
+
 /// The time as a row's `currentOpTime` has it, to the millisecond:
 /// `2026-11-30T22:10:39.499+00:00`.
 fn current_op_time() -> String {
@@ -253,7 +261,7 @@ impl RunningOp {
             "active": !state.waiting,
             "currentOpTime": current_op_time(),
             "isFromUserConnection": false,
-            "opid": Bson::Int64(self.opid),
+            "opid": number(self.opid),
         };
         if self.killed() {
             out.insert("killPending", true);
@@ -361,7 +369,7 @@ impl RunningOp {
                 "desc": build.desc.clone(),
                 "active": true,
                 "isFromUserConnection": false,
-                "opid": Bson::Int64(self.opid),
+                "opid": number(self.opid),
                 "secs_running": Bson::Int64(elapsed.as_secs() as i64),
                 "microsecs_running": Bson::Int64(elapsed.as_micros() as i64),
                 "op": op,
@@ -378,7 +386,7 @@ impl RunningOp {
             "type": "op",
             "host": host,
             "desc": format!("conn{}", self.connection_id),
-            "connectionId": Bson::Int64(self.connection_id),
+            "connectionId": number(self.connection_id),
         };
         if let Some(client) = &self.client {
             out.insert("client", client.clone());
@@ -405,7 +413,7 @@ impl RunningOp {
         }
         out.insert("isFromUserConnection", true);
         out.insert("threaded", true);
-        out.insert("opid", Bson::Int64(self.opid));
+        out.insert("opid", number(self.opid));
         if let Some(lsid) = self
             .session
             .as_ref()
@@ -433,6 +441,10 @@ impl RunningOp {
         out.insert("command", command.clone());
         if let Some(framework) = plan.framework {
             out.insert("queryFramework", framework);
+        } else if command.keys().next().map(String::as_str) == Some("currentOp") {
+            // mongod runs `currentOp` as an aggregation of `$currentOp`,
+            // which its own row shows (measured 8.2.11, 2026-12-20).
+            out.insert("queryFramework", "classic");
         }
         if let Some(summary) = plan.summary {
             out.insert("planSummary", summary);
@@ -538,6 +550,27 @@ impl RunningOp {
 pub struct OpRegistry {
     next_opid: AtomicI64,
     ops: Mutex<BTreeMap<i64, Arc<RunningOp>>>,
+    /// Every open client connection, by its id, with the state its row
+    /// reads while it runs nothing: where it connected from and what its
+    /// driver said of itself.
+    connections: Mutex<BTreeMap<i64, Arc<Mutex<crate::auth::ConnectionAuth>>>>,
+}
+
+/// Lists a connection for as long as it is open.
+#[must_use = "the connection is no longer listed when this guard drops"]
+pub struct OpenConnection {
+    registry: Arc<OpRegistry>,
+    connection_id: i64,
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.registry
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.connection_id);
+    }
 }
 
 impl Default for OpRegistry {
@@ -551,7 +584,76 @@ impl OpRegistry {
         OpRegistry {
             next_opid: AtomicI64::new(1),
             ops: Mutex::new(BTreeMap::new()),
+            connections: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// A client connected: `$currentOp`'s `idleConnections` lists it
+    /// between its commands, until the guard drops.
+    pub fn connection_opened(
+        self: &Arc<Self>,
+        connection_id: i64,
+        auth: Arc<Mutex<crate::auth::ConnectionAuth>>,
+    ) -> OpenConnection {
+        self.connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(connection_id, auth);
+        OpenConnection {
+            registry: self.clone(),
+            connection_id,
+        }
+    }
+
+    /// The row of each open connection that runs none of `running`, in
+    /// mongod 8.2.11's field order (measured 2026-12-20): what an
+    /// operation's row begins with, `active: false`, and nothing of an
+    /// operation. No `effectiveUsers`, whoever is logged in on it.
+    pub(crate) fn idle_connection_rows(
+        &self,
+        host: &str,
+        running: &[Arc<RunningOp>],
+    ) -> Vec<Document> {
+        let open: Vec<(i64, Arc<Mutex<crate::auth::ConnectionAuth>>)> = self
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, auth)| (*id, auth.clone()))
+            .collect();
+        open.into_iter()
+            .filter(|(id, _)| !running.iter().any(|op| op.connection_id == *id))
+            .map(|(id, auth)| {
+                let (client, metadata) = {
+                    let auth = auth.lock().unwrap_or_else(|e| e.into_inner());
+                    (auth.peer_address.clone(), auth.client_metadata.clone())
+                };
+                let mut out = doc! {
+                    "type": "op",
+                    "host": host,
+                    "desc": format!("conn{id}"),
+                    "connectionId": number(id),
+                };
+                if let Some(client) = client {
+                    out.insert("client", client);
+                }
+                if let Some(meta) = metadata {
+                    if let Some(name) = meta
+                        .get_document("application")
+                        .ok()
+                        .and_then(|a| a.get_str("name").ok())
+                    {
+                        out.insert("appName", name.to_string());
+                    }
+                    out.insert("clientMetadata", meta);
+                }
+                out.insert("active", false);
+                out.insert("currentOpTime", current_op_time());
+                out.insert("isFromUserConnection", true);
+                out.insert("threaded", true);
+                out
+            })
+            .collect()
     }
 
     /// Every running operation, by opid.
@@ -859,7 +961,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         listing: Mutex::new(Listing {
             op,
             ns,
-            command: doc.clone(),
+            command: crate::request_dump::snipped(doc).into_owned(),
             started: Instant::now(),
         }),
         killed: Arc::new(AtomicBool::new(false)),
@@ -1031,6 +1133,14 @@ pub fn current_op_rows(
         // `CursorManager::getIdleCursors` and
         // `_reportCurrentOpsForIdleSessions`).
         let own_only = cur.auth_enabled && !all_users;
+        // A connection between commands. With access control on it is
+        // listed only when every user's operations are asked for: mongod
+        // 8.2.11 gave a user's own second connection no row (measured
+        // 2026-12-20, `$currentOp: {idleConnections: true}` and
+        // `currentOp` with `$all` and `$ownOps`).
+        if idle_connections && !own_only {
+            rows.extend(cur.registry.idle_connection_rows(&cur.host, &ops));
+        }
         if idle_cursors {
             if let Some(cursors) = &cur.cursors {
                 for snap in cursors.snapshot() {

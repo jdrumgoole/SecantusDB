@@ -1,0 +1,62 @@
+{# The kill confirmation. The namespace to type is read from
+   ``data-confirm``, never written into the Alpine expression: a namespace
+   is the user's text, and a quote in it would end the string. #}
+<div
+  class="modal-overlay"
+  x-data="{ confirm: '' }"
+  data-confirm="{{ ns }}"
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Kill cursor</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <div class="modal-body">
+      <p>
+        About to kill cursor <code>{{ cursor_id }}</code> on
+        <code>{{ ns }}</code>. Whoever is reading it is told it is gone at
+        their next <code>getMore</code>.
+      </p>
+      {% if row and row.own %}
+      <div class="flash flash-warn">
+        This is a change stream the admin console is showing: killing it ends
+        that live feed.
+      </div>
+      {% endif %}
+      {% if not row %}
+      <p class="modal-meta">The server no longer lists this cursor: it may have been closed already.</p>
+      {% endif %}
+      <p>Type the namespace <code>{{ ns }}</code> to confirm:</p>
+      <input
+        type="text"
+        class="confirm-input"
+        x-model="confirm"
+        autocomplete="off"
+        autofocus
+      />
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Cancel</button>
+        <button
+          type="button"
+          class="btn-danger"
+          x-bind:disabled="confirm !== $root.dataset.confirm"
+          hx-delete="/cursors/{{ cursor_id }}?ns={{ ns | uri }}"
+          hx-swap="none"
+          hx-on::after-request="if(event.detail.successful) closeModal()"
+        >Kill cursor</button>
+      </div>
+    </div>
+  </div>
+</div>

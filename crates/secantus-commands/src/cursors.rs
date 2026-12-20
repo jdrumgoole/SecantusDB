@@ -2241,15 +2241,9 @@ pub fn kill_cursors(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             for &cid in &cursor_ids {
                 if let Some(opened_by) = cursors.users_of(cid) {
                     if !crate::rbac::coauthorized(&opened_by, &az.principals) {
-                        return Err(CommandError::new(
-                            13,
-                            "Unauthorized",
-                            format!(
-                                "not authorized to kill cursor on {}.{}",
-                                ctx.db_name,
-                                doc.get_str("killCursors").unwrap_or("")
-                            ),
-                        ));
+                        // mongod's refusal is the command's, as for any
+                        // other it does not allow (measured 8.2.11).
+                        return Err(crate::authz::unauthorized(&ctx.db_name, doc));
                     }
                 }
             }

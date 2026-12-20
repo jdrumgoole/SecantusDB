@@ -6050,6 +6050,13 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .filter(|op| all || op.active())
                 .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
                 .collect();
+            // `$all` lists a connection between its commands too; with
+            // access control on, not beside `$ownOps` (measured 8.2.11,
+            // 2026-12-20: `crate::ops::current_op_rows` has the detail).
+            if all && !(own && ctx.require_auth) {
+                let running = registry.snapshot();
+                rows.extend(registry.idle_connection_rows(&host, &running));
+            }
             // mongod 8.2.11 lists a session whose transaction is idle with or
             // without `$all`.
             if let Some(transactions) = &ctx.transactions {

@@ -43,6 +43,24 @@ pub(crate) fn value(v: &Bson) -> String {
     }
 }
 
+/// A request as mongod logs it or quotes it in a refusal: a `createUser` or
+/// `updateUser` has its `pwd` replaced by `"xxx"` (mongod's
+/// `snipForLogging`, `auth::redactPasswordData`), so a password reaches no
+/// `Slow query` line, no `currentOp` listing and no `Unauthorized` message.
+/// Measured 8.2.11 (2026-12-20): `pwd: "xxx"` in all three.
+pub(crate) fn snipped(request: &Document) -> std::borrow::Cow<'_, Document> {
+    let named = matches!(
+        request.keys().next().map(String::as_str),
+        Some("createUser" | "updateUser")
+    );
+    if !named || !request.contains_key("pwd") {
+        return std::borrow::Cow::Borrowed(request);
+    }
+    let mut out = request.clone();
+    out.insert("pwd", "xxx");
+    std::borrow::Cow::Owned(out)
+}
+
 /// A document as `BSONObj::toString` prints it.
 pub(crate) fn object(d: &Document) -> String {
     if d.is_empty() {

@@ -114,6 +114,12 @@ impl Storage for UsersOnly {
         let users = self.users.lock().unwrap();
         Ok(users.get(&(db.to_string(), username.to_string())).cloned())
     }
+    fn drop_user(&self, db: &str, username: &str) -> Result<bool, StorageError> {
+        let mut users = self.users.lock().unwrap();
+        Ok(users
+            .remove(&(db.to_string(), username.to_string()))
+            .is_some())
+    }
     fn list_users(
         &self,
         db: Option<&str>,
@@ -694,6 +700,35 @@ fn write_routes() -> Vec<WriteRoute> {
         secantus_admin::pagination::encode_id(&Bson::Int32(1)).unwrap()
     );
     vec![
+        ("DELETE", "/connections/1".to_string(), vec![]),
+        (
+            "POST",
+            "/profiler?db=shop".to_string(),
+            vec![("level", "1")],
+        ),
+        (
+            "POST",
+            "/users?db=shop".to_string(),
+            vec![("username", "forged"), ("password", "forged-pw-1")],
+        ),
+        (
+            "POST",
+            "/users/admin/reader/password".to_string(),
+            vec![("password", "forged-pw-2"), ("confirm", "forged-pw-2")],
+        ),
+        ("POST", "/users/admin/reader/roles".to_string(), vec![]),
+        ("DELETE", "/users/admin/root".to_string(), vec![]),
+        (
+            "POST",
+            "/roles?db=shop".to_string(),
+            vec![("name", "forged")],
+        ),
+        (
+            "POST",
+            "/roles/shop/forged".to_string(),
+            vec![("privileges", "[]"), ("roles", "[]")],
+        ),
+        ("DELETE", "/roles/shop/forged".to_string(), vec![]),
         (
             "POST",
             "/insert".to_string(),
@@ -792,8 +827,17 @@ fn under_auth_a_write_is_the_sessions_users_and_never_the_consoles() {
             own.body
         );
         assert!(!own.body.contains("This request was refused"), "{url}");
+        // A password that went with the request is in no reply to it,
+        // whatever the server quoted in its refusal.
+        assert!(
+            !own.body.contains("forged-pw"),
+            "{method} {url}: {}",
+            own.body
+        );
         assert_eq!(own.header("location"), None, "{method} {url}");
         assert_eq!(own.header("hx-trigger"), None, "{method} {url}");
+        assert_eq!(own.header("hx-refresh"), None, "{method} {url}");
+        assert_eq!(own.header("hx-redirect"), None, "{method} {url}");
     }
 
     // The same as `root`: the command reaches the storage.
@@ -1344,4 +1388,235 @@ fn under_auth_a_feed_needs_a_session_and_shows_what_its_user_may_see() {
         began.elapsed()
     );
     assert!(!read_on(&mut left, &mut read, "never sent"));
+}
+
+/// The pages of what the server is doing, and of its users and roles.
+const OPERATIONS_AND_USERS: [&str; 7] = [
+    "/connections",
+    "/cursors",
+    "/logs",
+    "/oplog",
+    "/profiler",
+    "/users",
+    "/roles",
+];
+
+#[test]
+fn under_auth_the_operations_and_users_pages_are_their_users_own() {
+    let mut server = start(true);
+    let (address, token) = console_under_auth(&mut server);
+
+    // The token and no session: the login. The console cannot run
+    // `currentOp` or `usersInfo` for anyone: it has no privileges.
+    for page in OPERATIONS_AND_USERS {
+        let reply = http(address, page, &format!("{TOKEN_COOKIE}={token}"), None);
+        assert_eq!(reply.status, 303, "{page}: {}", reply.body);
+        assert_eq!(reply.header("location"), Some("/login"), "{page}");
+        assert_eq!(reply.body, "", "{page}");
+    }
+
+    // `reader` reads `shop`: each of these is the server's refusal, on the
+    // page, and a page that was refused does not ask again by itself.
+    let reader = log_in(address, &token, "reader", "reader-pw");
+    for page in OPERATIONS_AND_USERS {
+        let reply = http(address, page, &reader, None);
+        assert_eq!(reply.status, 403, "{page}: {}", reply.body);
+        assert!(
+            reply
+                .body
+                .contains("<div class=\"error\">not authorized on "),
+            "{page}: {}",
+            reply.body
+        );
+        assert!(reply.body.contains(r#"<aside class="sidebar">"#), "{page}");
+        assert!(reply.body.contains("reader@admin"), "{page}");
+        assert!(!reply.body.contains("hx-trigger=\"every"), "{page}");
+    }
+    // The profiler of the database it reads is not its to see either.
+    let profiler = http(address, "/profiler?db=shop", &reader, None);
+    assert_eq!(profiler.status, 403, "{}", profiler.body);
+
+    // `root` sees each of them, as root.
+    let root = log_in(address, &token, "root", "root-pw");
+    for page in OPERATIONS_AND_USERS {
+        let reply = http(address, page, &root, None);
+        assert_eq!(reply.status, 200, "{page}: {}", reply.body);
+        assert!(reply.body.contains("root@admin"), "{page}");
+        assert!(
+            !reply.body.contains("not authorized"),
+            "{page}: {}",
+            reply.body
+        );
+    }
+    // What is running includes the command that asked, on one of the
+    // console's own connections: it is listed, as its user's, and marked.
+    let connections = http(address, "/connections", &root, None).body;
+    assert!(
+        connections.contains("title=\"One of the admin console's own connections\""),
+        "{connections}"
+    );
+    assert!(
+        connections.contains("<code>currentOp</code>"),
+        "{connections}"
+    );
+    assert!(
+        connections.contains("<code>root@admin</code>"),
+        "{connections}"
+    );
+    // A wire client's operations are not marked, whatever else they are.
+    let mut wire = Wire::connect(server.address());
+    wire.log_in("root", "root-pw");
+    let inprog = wire.command(doc! {"currentOp": 1, "$all": true, "$db": "admin"});
+    let listed: Vec<&Document> = inprog
+        .get_array("inprog")
+        .unwrap()
+        .iter()
+        .filter_map(Bson::as_document)
+        .collect();
+    let own: Vec<&&Document> = listed
+        .iter()
+        .filter(|row| row.get_bool("active") == Ok(true))
+        .collect();
+    assert_eq!(own.len(), 1, "{inprog}");
+    assert!(own[0].get_str("client").is_ok(), "{inprog}");
+    assert_ne!(own[0].get_str("appName"), Ok(secantus_admin::APP_NAME));
+    // `$all` lists the connections that are running nothing as well: the
+    // console's own are among them, named as the console's, with no
+    // operation and no user (mongod's idle row has neither).
+    let idle: Vec<&&Document> = listed
+        .iter()
+        .filter(|row| row.get_bool("active") == Ok(false))
+        .collect();
+    assert!(
+        idle.iter()
+            .any(|row| row.get_str("appName") == Ok(secantus_admin::APP_NAME)),
+        "{inprog}"
+    );
+    for row in &idle {
+        assert!(row.get("opid").is_none(), "{inprog}");
+        assert!(row.get("effectiveUsers").is_none(), "{inprog}");
+    }
+
+    // The users, with their roles, as `usersInfo` lists them to root.
+    let users = http(address, "/users", &root, None).body;
+    for shown in [
+        "<code>root</code>",
+        "<code>reader</code>",
+        "<span class=\"badge\">root@admin</span>",
+        "<span class=\"badge\">read@shop</span>",
+    ] {
+        assert!(users.contains(shown), "{shown}: {users}");
+    }
+    // Access control is on, and the page does not say it is off.
+    assert!(!users.contains("auth-off"), "{users}");
+    // The roles of a database, built in, with what each allows.
+    let roles = http(address, "/roles?db=shop", &root, None).body;
+    assert!(roles.contains("<code>readWrite</code>"), "{roles}");
+    assert!(
+        roles.contains("<code class=\"action-pill\">find</code>"),
+        "{roles}"
+    );
+    assert_a_wire_client_is_refused(&server);
+    server.stop();
+}
+
+#[test]
+fn under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403() {
+    let mut server = start(true);
+    let (address, token) = console_under_auth(&mut server);
+    let token_header = format!("X-Admin-Token: {token}");
+    let mut wire = Wire::connect(server.address());
+    wire.log_in("root", "root-pw");
+    let made = wire.command(doc! {
+        "createUser": "boss", "pwd": "boss-pw",
+        "roles": [{"role": "root", "db": "admin"}], "$db": "admin",
+    });
+    assert_eq!(made.get_f64("ok"), Ok(1.0), "{made}");
+
+    // `boss` takes every role from itself: the server does it, and the
+    // session's next page is the server's refusal, whole.
+    let boss = log_in(address, &token, "boss", "boss-pw");
+    assert_eq!(http(address, "/users", &boss, None).status, 200);
+    let demoted = send(
+        address,
+        "POST",
+        "/users/admin/boss/roles",
+        &[format!("Cookie: {boss}"), token_header.clone()],
+        Some(&[]),
+    );
+    assert_eq!(demoted.status, 200, "{}", demoted.body);
+    assert_eq!(demoted.header("hx-redirect"), Some("/users?db=admin"));
+    let after = http(address, "/users", &boss, None);
+    assert_eq!(after.status, 403, "{}", after.body);
+    assert!(
+        after
+            .body
+            .contains("not authorized on admin to execute command"),
+        "{}",
+        after.body
+    );
+    assert!(after.body.contains(r#"<aside class="sidebar">"#));
+    assert!(after.body.contains("boss@admin"));
+
+    // `reader` is dropped by `root` while logged in: its next page is a
+    // refusal too, not a broken page and not another user's data.
+    let reader = log_in(address, &token, "reader", "reader-pw");
+    assert_eq!(http(address, "/db/shop", &reader, None).status, 200);
+    let root = log_in(address, &token, "root", "root-pw");
+    let dropped = send(
+        address,
+        "DELETE",
+        "/users/admin/reader",
+        &[format!("Cookie: {root}"), token_header.clone()],
+        None,
+    );
+    assert_eq!(dropped.status, 200, "{}", dropped.body);
+    assert_eq!(dropped.header("hx-redirect"), Some("/users?db=admin"));
+    let after = http(address, "/db/shop", &reader, None);
+    assert_eq!(after.status, 403, "{}", after.body);
+    assert!(after.body.contains(r#"<aside class="sidebar">"#));
+    assert!(
+        !after.body.contains("<td><a href=\"/db/shop/c\""),
+        "{}",
+        after.body
+    );
+
+    // `root` drops itself: the server allows it, the session is over, and
+    // the browser is sent to the login.
+    let own = http(address, "/users/admin/root/drop-confirm", &root, None);
+    assert!(
+        own.body.contains("the user you are logged in as"),
+        "{}",
+        own.body
+    );
+    let dropped = send(
+        address,
+        "DELETE",
+        "/users/admin/root",
+        &[format!("Cookie: {root}"), token_header.clone()],
+        None,
+    );
+    assert_eq!(dropped.status, 200, "{}", dropped.body);
+    assert_eq!(dropped.header("hx-redirect"), Some("/login"));
+    assert_eq!(dropped.cookie(SESSION_COOKIE).as_deref(), Some(""));
+    assert_eq!(dropped.body, "");
+    for page in ["/", "/users", "/db"] {
+        let next = http(address, page, &root, None);
+        assert_eq!(next.status, 303, "{page}: {}", next.body);
+        assert_eq!(next.header("location"), Some("/login"), "{page}");
+    }
+    // The user is gone from the server: its password opens nothing.
+    let again = http(
+        address,
+        "/login",
+        &format!("{TOKEN_COOKIE}={token}"),
+        Some(&[
+            ("admin_token", &token),
+            ("user", "root"),
+            ("password", "root-pw"),
+            ("db", "admin"),
+        ]),
+    );
+    assert_eq!(again.status, 401, "{}", again.body);
+    server.stop();
 }
