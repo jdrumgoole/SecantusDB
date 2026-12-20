@@ -31163,7 +31163,7 @@ impl PgHandler {
                     .map(|info| {
                         let mut d = Document::new();
                         d.insert(field("oid"), Bson::Int64(info.oid));
-                        d.insert(field("datname"), info.name);
+                        d.insert(field("datname"), info.name.clone());
                         let owner = if info.owner.is_empty() {
                             10
                         } else {
@@ -31193,7 +31193,7 @@ impl PgHandler {
                         d.insert(field("datctype"), info.ctype.as_str());
                         d.insert(field("daticulocale"), Bson::Null);
                         d.insert(field("datcollversion"), Bson::Null);
-                        d.insert(field("datacl"), Bson::Null);
+                        d.insert(field("datacl"), self.kind_acl("database", &info.name));
                         d
                     })
                     .collect()
@@ -33157,7 +33157,13 @@ impl PgHandler {
                 .iter()
                 .find(|u| u.columns == columns)
                 .map(|u| u.name.clone())
-                .unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")))
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}_{}_key",
+                        secantus_pgplan::schemas::split_key(table).1,
+                        columns.join("_")
+                    )
+                })
         };
         let shown = match self.shown_key(def, key_pattern, key_value, row) {
             Ok(shown) => shown,
@@ -40265,9 +40271,9 @@ impl PgHandler {
         // The planner's own notices (a stop-word-only text-search query), one
         // per evaluation as PostgreSQL raises them; a Describe's plan has
         // already dropped its own (`on_describe`).
-        let planner: Vec<String> = secantus_pgplan::fts::take_notices();
-        for msg in planner {
-            notices.push(ErrorInfo::new("NOTICE".into(), "00000".into(), msg));
+        let planner = secantus_pgplan::fts::take_notices();
+        for (code, msg) in planner {
+            notices.push(ErrorInfo::new("NOTICE".into(), code.into(), msg));
         }
         for info in notices {
             client
@@ -50199,10 +50205,20 @@ impl PgHandler {
                         &bson::doc! {"_id": &name},
                     )
                     .map_err(|e| Self::storage_err("could not read schemas", e))?
-                    .is_empty();
+                    .is_empty()
+                    // The schemas initdb makes (`public`, `pg_catalog`,
+                    // ...) and a session's temp namespace have no row in
+                    // `__sql_schemas__`, but exist all the same (RP-1724).
+                    || self.namespaces().iter().any(|(n, _)| *n == name);
                 if exists {
-                    // `IF NOT EXISTS` is a no-op; a bare CREATE is 42P06.
+                    // `IF NOT EXISTS` is a no-op with a notice; a bare
+                    // CREATE is 42P06.
                     if if_not_exists {
+                        self.notice(
+                            "42P06",
+                            format!("schema \"{name}\" already exists, skipping"),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("CREATE SCHEMA"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(

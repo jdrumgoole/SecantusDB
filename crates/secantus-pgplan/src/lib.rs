@@ -6575,6 +6575,7 @@ thread_local! {
 /// analyses the call, after the FROM clause, the call's arguments and the
 /// target entries before it.
 fn check_type_schemas(node: &N) -> Result<()> {
+    DB_QUALIFIED_TYPES.with(|d| d.borrow_mut().clear());
     let (types, call) = statement_type_names(node);
     if let Some(call) = call {
         REFUSED_CALL_NAME.with(|m| {
@@ -6591,6 +6592,22 @@ fn check_type_schemas(node: &N) -> Result<()> {
                     _ => None,
                 })
                 .collect();
+            // `DeconstructQualifiedName`: a three-part name's first part is
+            // a database, which must be the current one (0A000, with no
+            // position, before its schema is looked up). The current one's
+            // is dropped from the name by `resolve_type_names`, and
+            // messages print it as written ([`db_qualified`]).
+            if let [db, _, _] = parts.as_slice() {
+                let current = session_database();
+                if !current.is_empty() && *db != current {
+                    set_error_unpositioned();
+                    return Err(Error::FeatureNotSupported(format!(
+                        "cross-database references are not implemented: {}",
+                        parts.join(".")
+                    )));
+                }
+                DB_QUALIFIED_TYPES.with(|d| d.borrow_mut().push(tn.location));
+            }
             if let [schema, _] | [_, schema, _] = parts.as_slice() {
                 if !type_schema_exists(schema) {
                     set_error_location(tn.location);
@@ -9500,6 +9517,23 @@ thread_local! {
     /// wrote it.
     static TYPES_AS_WRITTEN: std::cell::RefCell<Vec<(i32, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The parse locations of the statement's type names written
+    /// `database.schema.type` with the current database
+    /// ([`check_type_schemas`]), whose database part
+    /// `resolve_type_names` drops.
+    static DB_QUALIFIED_TYPES: std::cell::RefCell<Vec<i32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the statement wrote any type name `database.schema.type`.
+pub(crate) fn any_db_qualified() -> bool {
+    DB_QUALIFIED_TYPES.with(|d| !d.borrow().is_empty())
+}
+
+/// Whether the type name at `location` was written with the current
+/// database's name in front, which `TypeNameToString` prints.
+pub(crate) fn db_qualified(location: i32) -> bool {
+    DB_QUALIFIED_TYPES.with(|d| d.borrow().contains(&location))
 }
 
 /// Note the bare names among a CREATE FUNCTION's parameter and result
@@ -9588,6 +9622,8 @@ fn shell_as_written(tn: &pg_query::protobuf::TypeName) -> Option<String> {
     let bare = parts.last()?;
     Some(if written_bare(tn, bare) {
         bare.clone()
+    } else if parts.len() == 2 && db_qualified(tn.location) {
+        format!("{}.{}", session_database(), parts.join("."))
     } else {
         parts.join(".")
     })
@@ -10625,6 +10661,8 @@ fn plan_alter_table(
     // An ADD COLUMN of a name the table already holds, which the executor
     // refuses before it reaches any later command.
     let mut collided = false;
+    // IF NOT EXISTS columns the executor will skip, in order.
+    let mut skipped: Vec<String> = Vec::new();
     for cmd in &a.cmds {
         let Some(N::AlterTableCmd(cmd)) = cmd.node.as_ref() else {
             return Err(Error::Unsupported("this ALTER TABLE action".into()));
@@ -10639,9 +10677,26 @@ fn plan_alter_table(
                 let system = TableDef::is_system_column_name(&cd.colname);
                 if system || def.column(&cd.colname).is_some() {
                     collided |= system || !cmd.missing_ok;
+                    if !system && cmd.missing_ok {
+                        skipped.push(cd.colname.clone());
+                    }
                 } else if !collided {
                     if let Some(tn) = cd.type_name.as_ref() {
-                        refuse_shell_column_type(tn)?;
+                        if let Err(e) = refuse_shell_column_type(tn) {
+                            // The commands before this one ran first in
+                            // PostgreSQL: an IF NOT EXISTS skip among them
+                            // has raised its NOTICE before this error.
+                            for name in &skipped {
+                                crate::fts::planner_notice_code(
+                                    "42701",
+                                    &format!(
+                                        "column \"{name}\" of relation \"{}\" already exists, skipping",
+                                        schemas::split_key(&table).1
+                                    ),
+                                );
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -11337,7 +11392,7 @@ fn plan_alter_action(
                 Ok(CT::ConstrUnique) => {
                     let cols = string_list(&k.keys);
                     let name = if k.conname.is_empty() {
-                        format!("{table}_{}_key", cols.join("_"))
+                        format!("{}_{}_key", schemas::split_key(table).1, cols.join("_"))
                     } else {
                         k.conname.clone()
                     };
@@ -16091,7 +16146,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                             // PostgreSQL names an unnamed one
                             // `<table>_<column>_key` (probed 14.13).
                             let name = if k.conname.is_empty() {
-                                format!("{table}_{}_key", cd.colname)
+                                format!("{}_{}_key", schemas::split_key(&table).1, cd.colname)
                             } else {
                                 k.conname.clone()
                             };
@@ -16172,7 +16227,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                     // `<table>_<col>_<col>_key` for a multi-column one
                     // (probed 14.13: `UNIQUE (a,b)` -> `u3_a_b_key`).
                     let name = if k.conname.is_empty() {
-                        format!("{table}_{}_key", cols.join("_"))
+                        format!("{}_{}_key", schemas::split_key(&table).1, cols.join("_"))
                     } else {
                         k.conname.clone()
                     };
@@ -32055,6 +32110,12 @@ fn plan_grant(g: &pg_query::protobuf::GrantStmt) -> Result<Statement> {
             // A routine keeps its signature: its privileges are per overload.
             Some(N::ObjectWithArgs(ow)) => routine_signature(ow),
             Some(N::TypeName(t)) => t.names.last().and_then(|n| match n.node.as_ref() {
+                Some(N::String(st)) => Some(st.sval.clone()),
+                _ => None,
+            }),
+            // `ON TYPE` / `ON DOMAIN`: an `any_name`, a list of strings; the
+            // type is named by its last.
+            Some(N::List(l)) => l.items.last().and_then(|n| match n.node.as_ref() {
                 Some(N::String(st)) => Some(st.sval.clone()),
                 _ => None,
             }),

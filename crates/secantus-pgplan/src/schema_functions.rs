@@ -41,6 +41,12 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Whether `name` is one of `information_schema`'s own functions: a helper
+/// of the table, or `_pg_expandarray`.
+pub fn is_information_schema_builtin(name: &str) -> bool {
+    name == "_pg_expandarray" || helpers().contains_key(name)
+}
+
 fn helpers() -> &'static HashMap<String, Helper> {
     static MAP: OnceLock<HashMap<String, Helper>> = OnceLock::new();
     MAP.get_or_init(|| {

@@ -16384,6 +16384,33 @@ def test_comment_on_and_descriptions(home: Path) -> None:
         assert _sqlstate(conn, "COMMENT ON TABLE nosuch IS 'x'") == "42P01"
 
 
+def test_grant_on_a_database_a_type_and_a_language(home: Path) -> None:
+    """A database's ACL starts from `acldefault` (PUBLIC's `Tc`, the owner's
+    `CTc`), takes TEMP as TEMPORARY and grant options as `*`; a missing type
+    is 42704, a missing database 3D000, and an untrusted language 42809, as
+    PostgreSQL 15.20 answers."""
+    with _Server(home) as server, server.connect() as conn:
+        conn.execute("CREATE ROLE gdr")
+        conn.execute("GRANT CREATE, TEMP ON DATABASE postgres TO gdr WITH GRANT OPTION")
+        acl = conn.execute(
+            "SELECT datacl::text FROM pg_database WHERE datname = 'postgres'"
+        ).fetchone()
+        assert acl is not None
+        items = acl[0].strip("{}").split(",")
+        assert items[0].startswith("=Tc/")
+        assert "=CTc/" in items[1]
+        assert items[2].startswith("gdr=C*T*/")
+        conn.execute("REVOKE TEMPORARY ON DATABASE postgres FROM gdr CASCADE")
+        acl = conn.execute(
+            "SELECT datacl::text FROM pg_database WHERE datname = 'postgres'"
+        ).fetchone()
+        assert acl is not None and acl[0].split(",")[2].startswith("gdr=C*/")
+        assert _sqlstate(conn, "GRANT USAGE ON TYPE nosuch_t TO gdr") == "42704"
+        assert _sqlstate(conn, "GRANT CONNECT ON DATABASE nosuch_db TO gdr") == "3D000"
+        assert _sqlstate(conn, "GRANT USAGE ON LANGUAGE c TO gdr") == "42809"
+        assert _sqlstate(conn, "GRANT EXECUTE ON TYPE int4 TO gdr") == "0LP01"
+
+
 def test_grant_and_revoke(home: Path) -> None:
     """GRANT / REVOKE validate their roles (42704) and relations (42P01) and
     privileges (0LP01); role membership and default privileges are

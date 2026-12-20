@@ -118,6 +118,7 @@ pub(crate) fn extra_columns(name: &str) -> &'static [(&'static str, &'static str
             ("lanplcallfoid", "oid"),
             ("laninline", "oid"),
             ("lanvalidator", "oid"),
+            ("lanacl", "aclitem[]"),
         ],
         "pg_matviews" => &[("hasindexes", "bool")],
         "pg_extension" => &[
@@ -1806,7 +1807,7 @@ impl PgHandler {
                     }
                     ("pg_type", "typisdefined") => Bson::Boolean(true),
                     ("pg_type", "typndims") => Bson::Int32(0),
-                    ("pg_type", "typacl") => Bson::Null,
+                    ("pg_type", "typacl") => self.kind_acl("type", &text(get(row, "typname"))),
                     // A type's own owner; a relation's row type is the
                     // relation's owner's, an array type its element's.
                     ("pg_type", "typowner") => {
@@ -1887,6 +1888,9 @@ impl PgHandler {
                         subtype: bson::spec::BinarySubtype::Generic,
                         bytes: Vec::new(),
                     }),
+                    ("pg_language", "lanacl") => {
+                        self.kind_acl("language", &text(get(row, "lanname")))
+                    }
                     // PostgreSQL 15's own values for the languages it ships.
                     ("pg_language", c) => {
                         let lang = text(get(row, "lanname"));

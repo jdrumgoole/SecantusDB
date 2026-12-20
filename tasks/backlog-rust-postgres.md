@@ -5695,12 +5695,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_table_takes_the_lock_its_actions_need
       Backlog-ID: RP-1719
 
-- [ ] **GRANT on a type, a language or a database records
-      nothing.** It answers GRANT, and `typacl`, `lanacl` and `datacl` stay
-      NULL where PostgreSQL 15.20 adds the role.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_grant_on_a_type_a_language_or_a_database_is_recorded
-      Backlog-ID: RP-1720
-
 - [ ] **`ALTER STATISTICS ... SET STATISTICS` changes nothing.** It
       answers ALTER STATISTICS, and `stxstattarget` does not change.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_statistics_records_its_target
@@ -5719,12 +5713,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       locked, and the xid taken, before the first FETCH.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_a_locking_cursor_locks_a_row_as_it_is_fetched
       Backlog-ID: RP-1723
-
-- [ ] **`CREATE SCHEMA public` succeeds.** PostgreSQL 15.20 answers
-      42P06, and does nothing with IF NOT EXISTS. Here `public` has no row in
-      `__sql_schemas__`, the one place CREATE SCHEMA looks, so it makes one.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_the_public_schema_exists_to_create_schema
-      Backlog-ID: RP-1724
 
 - [ ] **`pg_stat_activity.client_addr` and `client_port` are NULL.**
       PostgreSQL shows the connection's. The addresses are on the backend's
@@ -7127,17 +7115,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       command runs).
       Verify: tests/backlog/test_rp_found_rp1380.py::test_shell_type_refused_by_alter_column_type_and_composite
       Backlog-ID: RP-1869
-- [ ] **A type named `database.schema.type` does not exist.**
-      `1::postgres.pg_catalog.int4` and a column `x postgres.pg_catalog.int4`
-      are 42704 `type "postgres.pg_catalog.int4" does not exist` here.
-      PostgreSQL 15.20 takes the current database's name
-      (`DeconstructQualifiedName`) and refuses another's with 0A000
-      `cross-database references are not implemented: other.pg_catalog.int4`;
-      a shell named so is `type "postgres.s.sh" is only a shell`. DROP TYPE
-      already deconstructs the three parts (`drop_type_target`); the type
-      lookups in casts and column definitions do not.
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_three_part_type_name
-      Backlog-ID: RP-1870
 - [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
       `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
       does not exist` here; PostgreSQL 15.20 transforms the table elements
@@ -7145,18 +7122,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       first, 42704 `type "s.sh" is only a shell`.
       Verify: tests/backlog/test_rp_found_rp1380.py::test_like_expanded_in_place
       Backlog-ID: RP-1871
-- [ ] **A later ALTER TABLE command's planning error loses an earlier
-      command's skip notice.** `alter table t add column if not exists a
-      s.sh, add column b s.sh` with `a` present: PostgreSQL 15.20 runs the
-      commands in turn, so the first raises its NOTICE 42701 `column "a"
-      of relation "t" already exists, skipping` and then the second fails,
-      42704 `type "s.sh" is only a shell`. Here the second's error is
-      raised while planning, before any command runs, so the notice is
-      never sent. The skip is decided in the executor
-      (`check_alter_action`); the planner's notices
-      (`fts::planner_notice`) carry no SQLSTATE.
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_later_command_keeps_an_earlier_skip_notice
-      Backlog-ID: RP-1872
 
 ## Found while working RP-1377 (2026-12-03)
 
@@ -7181,16 +7146,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1376.py`.
 
-- [ ] **An unnamed UNIQUE constraint's index keeps its table's schema in
-      its name.** `create table s.u (a int unique)` makes the constraint
-      `u_a_key`, but its index's `pg_class.relname` (and its regclass)
-      is `s.u_a_key` here; PostgreSQL 15.20 names both `u_a_key`
-      (`ChooseConstraintName` over the bare relation name). The
-      `{table}_{cols}_key` names in `secantus-pgplan` are built from the
-      relation's catalog key, schema and all; `pg_constraint` and
-      `pg_indexes` strip it, `pg_class` does not.
-      Verify: tests/backlog/test_rp_found_rp1376.py::test_unique_index_named_without_schema
-      Backlog-ID: RP-1851
 - [ ] **A PL/pgSQL assignment written with `=` assigns the comparison.**
       `x = 5` (and `new.a = 42` in a trigger) is evaluated as the boolean
       `x = 5` and assigned: `x int` gets 22P02 `invalid input syntax for
@@ -7309,19 +7264,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on PostgreSQL 15.20. The gap tests are in
 `tests/backlog/test_rp_found_rp1394.py`.
 
-- [ ] **A function of `information_schema` is not found by its qualified
-      name.** `create function information_schema.f() returns int language
-      sql as 'select 1'` is made there, but `select information_schema.f()`
-      is 42883 `function information_schema.f() does not exist` and `drop
-      function information_schema.f()` 42883 `function f() does not
-      exist`; PostgreSQL 15.20 calls and drops it. Unqualified, with
-      `information_schema` on the path, both work. `routine_name`
-      (`schemas.rs`) drops the `information_schema.` qualifier, as that
-      schema was taken to hold only built-ins (RP-143), so the lookup asks
-      for a bare `f` the function is not stored under; keeping it needs
-      the built-ins of that schema (`_pg_expandarray`, ...) told apart.
-      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_function_by_qualified_name
-      Backlog-ID: RP-1874
 - [ ] **A view of `information_schema` is not found by its bare name on the
       path.** After `set search_path = information_schema` (or `public,
       information_schema`), `select count(*) > 0 from tables` is 42P01

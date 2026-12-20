@@ -268,10 +268,14 @@ pub fn default_config() -> Config {
 }
 
 thread_local! {
-    static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static NOTICES: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn notice(msg: &str) {
+    notice_with_code("00000", msg);
+}
+
+fn notice_with_code(code: &'static str, msg: &str) {
     // `client_min_messages` decides at the raise, as `errstart` does: a
     // NOTICE is withheld when the minimum is above it (`warning`, `error`).
     if matches!(
@@ -280,7 +284,7 @@ fn notice(msg: &str) {
     ) {
         return;
     }
-    NOTICES.with(|n| n.borrow_mut().push(msg.to_string()));
+    NOTICES.with(|n| n.borrow_mut().push((code, msg.to_string())));
 }
 
 /// A NOTICE raised while planning, outside text search (a DROP ... IF
@@ -288,6 +292,12 @@ fn notice(msg: &str) {
 /// with the statement's own.
 pub(crate) fn planner_notice(msg: &str) {
     notice(msg);
+}
+
+/// A planner NOTICE with its own SQLSTATE (an ADD COLUMN IF NOT EXISTS
+/// skip that a later command's planning error would otherwise lose).
+pub(crate) fn planner_notice_code(code: &'static str, msg: &str) {
+    notice_with_code(code, msg);
 }
 
 /// NOTICEs raised since the last call (a stop-word-only query's).
@@ -299,7 +309,8 @@ pub fn truncate_notices(n: usize) {
     NOTICES.with(|v| v.borrow_mut().truncate(n));
 }
 
-pub fn take_notices() -> Vec<String> {
+/// Each as (SQLSTATE, message).
+pub fn take_notices() -> Vec<(&'static str, String)> {
     NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
 }
 

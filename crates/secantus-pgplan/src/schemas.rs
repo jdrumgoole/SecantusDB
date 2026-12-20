@@ -345,8 +345,9 @@ pub fn key_sql(key: &str) -> String {
 /// A routine named by its parts (`[schema.]name`): `schema.name` as
 /// written -- `public`, a user schema, or one that does not exist (3F000
 /// once looked up) -- and the bare name for a built-in reached through
-/// `pg_catalog` and for `information_schema`, which hold only built-ins
-/// (RP-143). Any other name qualified with `pg_catalog` keeps the
+/// `pg_catalog` and for an `information_schema` built-in (its `_pg_*`
+/// helpers, RP-143); a user routine of `information_schema` keeps the
+/// qualifier (RP-1874). Any other name qualified with `pg_catalog` keeps the
 /// qualifier: `LookupExplicitNamespace` searches that schema alone, so it
 /// reaches a user routine made there (RP-1222) and never one of `public`
 /// (RP-1403).
@@ -356,6 +357,13 @@ pub fn routine_name<'a>(parts: impl DoubleEndedIterator<Item = &'a str>) -> Opti
     Some(match parts.next() {
         Some("pg_catalog") if !crate::funcsig::is_builtin_function_name(name) => {
             format!("pg_catalog.{name}")
+        }
+        // `information_schema`'s own built-ins are its `_pg_*` helpers;
+        // any other name there is a user routine made in that schema.
+        Some("information_schema")
+            if !crate::schema_functions::is_information_schema_builtin(name) =>
+        {
+            format!("information_schema.{name}")
         }
         Some(schema) if !matches!(schema, "pg_catalog" | "information_schema") => {
             format!("{schema}.{name}")
@@ -751,10 +759,18 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
     let path = search_path();
     let public_on_path = path.iter().any(|s| s == "public");
     let temp = temp_schema_in_use();
+    // A `database.schema.type` naming the current database (checked by
+    // `check_type_schemas`) is looked up as `schema.type`.
+    let strip_db = |tn: &mut pg_query::protobuf::TypeName| {
+        if tn.names.len() == 3 && crate::db_qualified(tn.location) {
+            tn.names.remove(0);
+        }
+    };
     if public_on_path
         && temp.is_none()
         && path.iter().all(|s| !is_user_schema(s))
         && !has_catalog_user_types()
+        && !crate::any_db_qualified()
     {
         return Ok(());
     }
@@ -780,6 +796,9 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         |tn: &mut pg_query::protobuf::TypeName, hidden_is_error: bool| -> Result<()> {
             if tn.pct_type {
                 return Ok(());
+            }
+            if hidden_is_error {
+                strip_db(tn);
             }
             // `pg_temp.t` is the session's temporary schema's `t`
             // (`LookupExplicitNamespace`), keyed under the schema's own name.
@@ -2278,7 +2297,8 @@ mod tests {
 
     /// A `pg_catalog` qualifier is kept on a name no built-in has, so the
     /// lookup searches that schema alone (RP-1403); a built-in reached
-    /// through it, and `information_schema`, stay bare.
+    /// through it, and an `information_schema` built-in, stay bare; a user
+    /// routine of `information_schema` keeps its qualifier (RP-1874).
     #[test]
     fn routine_name_keeps_pg_catalog_for_a_user_name() {
         let name = |parts: &[&str]| routine_name(parts.iter().copied());
@@ -2289,7 +2309,11 @@ mod tests {
         assert_eq!(name(&["pg_catalog", "upper"]).as_deref(), Some("upper"));
         assert_eq!(
             name(&["information_schema", "f22x"]).as_deref(),
-            Some("f22x")
+            Some("information_schema.f22x")
+        );
+        assert_eq!(
+            name(&["information_schema", "_pg_expandarray"]).as_deref(),
+            Some("_pg_expandarray")
         );
         assert_eq!(name(&["public", "f22x"]).as_deref(), Some("public.f22x"));
         assert_eq!(name(&["f22x"]).as_deref(), Some("f22x"));
