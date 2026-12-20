@@ -52,7 +52,7 @@ def test_a_sleep_in_a_streamed_select_list_is_cancelled(rust_pg: Any) -> None:
         conn.execute("insert into rp286_t values (1)")
         state, late, trace = _cancel_after(rust_pg, conn, 0.5, "select a, pg_sleep(2) from rp286_t")
         conn.execute("drop table rp286_t")
-    assert state == "57014"
+    assert state == "57014", f"answered {state}{trace}"
     assert late < 0.5, f"cancel honoured {late:.2f} s after it was sent{trace}"
 
 
@@ -70,5 +70,5 @@ def test_a_cancel_while_a_huge_in_list_is_planned_over_a_table(rust_pg: Any, del
             delay,
             f"select a, b, pg_sleep(3) from rp202_t where a in ({_LIST}) and b <> '{delay}'",
         )
-    assert state == "57014"
+    assert state == "57014", f"answered {state}{trace}"
     assert late < 0.3, f"cancel honoured {late:.2f} s after it was sent{trace}"

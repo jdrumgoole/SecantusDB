@@ -31,3 +31,6 @@ The old planner still plans and runs every statement.
 - `predtest`, the conjunction selectivity and the cost model's quals move to
   `secantus-pgplan`'s optimizer, and the old planner calls the moved code.
   No behaviour change.
+- RP-202's and RP-286's cancel tests print the server's cancel trace when
+  the statement does not answer 57014 at all, not only when it answers
+  late (RP-571's watch item: one gate run answered `ok` under load).
