@@ -1,0 +1,33 @@
+### The PostgreSQL server checks who owns a relation, and who may grant on it
+
+A role that neither owned a table nor was a superuser could drop it, alter
+it, index it, comment on it, put rules, policies and statistics on it, and
+grant every privilege on it to anyone, itself included. `secantusd-pg` now
+makes PostgreSQL 15's checks, each at its own point in PostgreSQL's order: a
+statement that needs the owner is refused with `must be owner of table t`
+(or `view v`, `index i`, `relation t` for something that hangs off a
+relation, `statistics object s`), LOCK TABLE and CREATE TRIGGER need their
+privileges, and ANALYZE and VACUUM pass over what the role may not process
+with PostgreSQL's WARNING.
+
+GRANT and REVOKE now follow PostgreSQL's ACL model. A statement acts as one
+grantor, which gives or takes only what it holds grant options for, on its
+own grants; the grantor is shown in each ACL item (`gb=r/ga`), a REVOKE
+takes back what was granted with a lost grant option (or refuses, without
+CASCADE), and `REVOKE GRANT OPTION FOR` keeps the privilege.
+
+#### Fixed
+
+- `secantus-pg`: ownership checks for ALTER / RENAME / SET SCHEMA, DROP (the
+  schema's owner may too), CREATE INDEX / RULE / POLICY / STATISTICS, ALTER
+  and DROP POLICY / STATISTICS, DROP RULE / TRIGGER, COMMENT ON, REINDEX,
+  CLUSTER and REFRESH MATERIALIZED VIEW; LOCK TABLE's `LockTableAclCheck`;
+  CREATE TRIGGER's TRIGGER privilege; VACUUM / ANALYZE's
+  `vacuum_is_relation_owner`. Fixes RP-1655
+  (`tests/backlog/test_rp_found_rp1362.py::test_ddl_needs_the_tables_owner`,
+  `tests/backlog/test_rp_owner_checks.py`).
+- `secantus-pg`: GRANT / REVOKE on tables, columns, sequences, schemas and
+  functions through `select_best_grantor`, `restrict_and_check_grant`,
+  `aclupdate`, `recursive_revoke` and `check_circularity`; column grant
+  options are kept, and `ALL TABLES IN SCHEMA` takes views, materialized
+  views, foreign and partitioned tables.

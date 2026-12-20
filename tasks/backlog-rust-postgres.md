@@ -5347,19 +5347,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1362.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **Any role may change or drop a table it does not own.** As a role
-      that neither owns `t` nor is a superuser, `drop table t`, `alter table
-      t ...`, `create index on t`, `create policy`, `comment on table t`,
-      and `create` / `alter` / `drop rule` on it all succeed. PostgreSQL
-      15.20 answers each with 42501 `must be owner of table t` (`view v`
-      for a view, `relation t` for `DROP RULE`). This is a security gap:
-      `TRUNCATE` is refused, by its privilege, but `DROP TABLE` is not.
-      Each statement's check sits at its own point in PostgreSQL's order
-      (`RangeVarCallbackForAlterRelation`, `RangeVarCallbackForDropRelation`,
-      `DefineQueryRewrite`), so one helper is called from each place.
-      `ALTER VIEW` has one to start from (`must be owner of view`).
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_needs_the_tables_owner
-      Backlog-ID: RP-1655
 - [ ] **The other DDL on a system catalog is accepted.** `ALTER TABLE` (add
       a column, rename, enable a rule or row level security), `DROP TABLE`,
       `TRUNCATE`, `CREATE INDEX`, `CREATE POLICY` and `CREATE STATISTICS` on
