@@ -40,8 +40,7 @@ impl PlannerCatalog for ServerCatalog<'_> {
                     .get_array("inherits")
                     .is_ok_and(|a| a.iter().any(|p| p.as_str() == Some(table)))
             })
-            || h
-                .rls_enabled_docs()
+            || h.rls_enabled_docs()
                 .iter()
                 .any(|d| d.get_str("_id") == Ok(table))
         {
@@ -64,10 +63,7 @@ impl PlannerCatalog for ServerCatalog<'_> {
             .iter()
             .map(|c| {
                 let field = c.field();
-                let analyzed = pt
-                    .analyzed
-                    .as_ref()
-                    .and_then(|a| a.get(&field)?.as_ref());
+                let analyzed = pt.analyzed.as_ref().and_then(|a| a.get(&field)?.as_ref());
                 let entry = pt.analyzed.as_ref().and_then(|a| a.get(&field));
                 ColumnInfo {
                     unique: pt.unique.contains(&field),
@@ -171,7 +167,8 @@ impl ServerCatalog<'_> {
                 return Err(Decline::UnsupportedIndex(ix.name));
             }
             if let Some(shape) = btrees.iter().find(|s| s.oid == ix.oid) {
-                let (pages, height) = match h.with_btree(table, shape, |t| (t.pages(), t.height())) {
+                let (pages, height) = match h.with_btree(table, shape, |t| (t.pages(), t.height()))
+                {
                     Ok((p, height)) => (f64::from(p), height),
                     Err(_) => {
                         let rows = count().ok_or_else(|| {

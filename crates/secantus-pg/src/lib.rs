@@ -112,13 +112,13 @@ mod owner_checks;
 mod parallel_paths;
 mod parameter_acl;
 mod partition;
-mod planner_catalog;
 mod pg15_settings;
 mod pg_type_facts;
 mod pglz;
 mod pgstat;
 mod pgstat_sql;
 mod plan_cache;
+mod planner_catalog;
 mod plpgsql_do;
 mod plpgsql_fn;
 mod plpgsql_portals;
@@ -1520,11 +1520,10 @@ pub(crate) struct IndexQuals {
     clauses: Vec<usize>,
 }
 
-
 // The WHERE's clauses, as the planner estimates them: moved to the
 // planner port's `clausesel` so both planners read a WHERE through one model.
 pub(crate) use secantus_pgplan::optimizer::clausesel::{
-    clause_operators, conjunction, index_qual, param_operators, where_clauses, WhereClause,
+    clause_operators, conjunction, cost_quals, index_qual, where_clauses, WhereClause,
 };
 
 /// Is the stored index `ix` partial: made by a `CREATE INDEX ... WHERE`?
@@ -10827,7 +10826,6 @@ impl PgHandler {
         indexes: &[secantus_pgplan::costsize::Index],
     ) -> Option<MeasuredWhere> {
         use secantus_pgplan::colstats::{self, Op};
-        use secantus_pgplan::costsize::Qual;
         use secantus_pgplan::Coercion;
         let mut clauses = where_clauses(filter, &scan_estimate::explain_pattern)?;
         clauses.extend(
@@ -10881,8 +10879,12 @@ impl PgHandler {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
             let base = c.pg_type.trim_start_matches("pg_catalog.");
             let facts = self.column_facts(c);
-            let (numeric, ordered, string, c_collation) =
-                (facts.numeric, facts.ordered, facts.string, facts.c_collation);
+            let (numeric, ordered, string, c_collation) = (
+                facts.numeric,
+                facts.ordered,
+                facts.string,
+                facts.c_collation,
+            );
             // A pattern over a column an index holds is also an index path
             // in the `C` collation (`match_pattern_prefix`'s range over the
             // fixed prefix), which is not modelled.
@@ -11027,34 +11029,7 @@ impl PgHandler {
             }
             bitmap_ors.push((pos, per_arm));
         }
-        // The quals as the cost model sees them: an `OR` is a filter no index
-        // serves here, costing its comparisons ([`clause_operators`]).
-        let quals: Vec<(String, Qual)> = clauses
-            .iter()
-            .map(|c| {
-                Some(match c {
-                    WhereClause::Cmp(f, Op::Ne, _)
-                    | WhereClause::Param(f, Op::Ne, Coercion::None) => (f.clone(), Qual::Ne),
-                    WhereClause::Param(_, _, k) if *k != Coercion::None => {
-                        (String::new(), Qual::Filter(param_operators(*k)?))
-                    }
-                    WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
-                    WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
-                    WhereClause::Or(arms) => (
-                        String::new(),
-                        Qual::Filter(
-                            arms.iter()
-                                .map(|a| clause_operators(a))
-                                .sum::<Option<f64>>()?,
-                        ),
-                    ),
-                    c => {
-                        let (f, q) = index_qual(c)?;
-                        (f.to_string(), q)
-                    }
-                })
-            })
-            .collect::<Option<_>>()?;
+        let quals = cost_quals(&clauses)?;
         Some(MeasuredWhere {
             selectivity,
             index_selectivity,

@@ -186,6 +186,11 @@ pub trait PlannerCatalog {
 
     /// A `char(n)` range bound as it was written, where the key trims it
     /// (`WrittenBound`).
-    fn written_bound(&self, table: &str, field: &str, op: colstats::Op, key: &[u8])
-        -> Option<Vec<u8>>;
+    fn written_bound(
+        &self,
+        table: &str,
+        field: &str,
+        op: colstats::Op,
+        key: &[u8],
+    ) -> Option<Vec<u8>>;
 }

@@ -9,9 +9,9 @@
 
 use bson::{Bson, Document};
 
-use crate::Coercion;
 use crate::colstats::{self, Op};
 use crate::costsize::Qual;
+use crate::Coercion;
 
 /// The datum behind `field op key`, where the key trims it: a `char(n)`
 /// range bound as it was written (the old planner's
@@ -474,8 +474,7 @@ pub fn conjunction(
             }
             WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
                 let i = at(f)?;
-                let keys: Vec<Vec<u8>> =
-                    values.iter().map(|v| key(i, v)).collect::<Option<_>>()?;
+                let keys: Vec<Vec<u8>> = values.iter().map(|v| key(i, v)).collect::<Option<_>>()?;
                 if keys.is_empty() {
                     return None;
                 }
@@ -509,4 +508,38 @@ pub fn conjunction(
         return Some(1.0);
     }
     Some(colstats::clauselist_of(&cmps, &others))
+}
+
+/// The quals as the cost model sees them (`cost_qual_eval` and the index
+/// quals' kinds): an `OR` is a filter no index serves here, costing its
+/// comparisons ([`clause_operators`]). `None` where a clause's cost is not
+/// modelled.
+pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
+    clauses
+        .iter()
+        .map(|c| {
+            Some(match c {
+                WhereClause::Cmp(f, Op::Ne, _) | WhereClause::Param(f, Op::Ne, Coercion::None) => {
+                    (f.clone(), Qual::Ne)
+                }
+                WhereClause::Param(_, _, k) if *k != Coercion::None => {
+                    (String::new(), Qual::Filter(param_operators(*k)?))
+                }
+                WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
+                WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
+                WhereClause::Or(arms) => (
+                    String::new(),
+                    Qual::Filter(
+                        arms.iter()
+                            .map(|a| clause_operators(a))
+                            .sum::<Option<f64>>()?,
+                    ),
+                ),
+                c => {
+                    let (f, q) = index_qual(c)?;
+                    (f.to_string(), q)
+                }
+            })
+        })
+        .collect::<Option<_>>()
 }
