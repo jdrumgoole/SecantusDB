@@ -41494,8 +41494,15 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
             .or_else(|| user(name, Some(true)))
             // The search path's first schema that holds the name (a table of
             // a schema other than `public` is stored `schema.name`).
-            .or_else(|| user(&schemas::resolve_unqualified(name), Some(false)))
-            .or_else(|| user(name, Some(false)))
+            // `public` keeps its relations under their bare names: they are
+            // found only while the path reaches `public` (RP-1681).
+            .or_else(|| {
+                let key = schemas::resolve_unqualified(name);
+                if key == name && !schemas::search_path().iter().any(|s| s == "public") {
+                    return None;
+                }
+                user(&key, Some(false)).or_else(|| user(name, Some(false)))
+            })
             .or_else(catalog)
             .or_else(|| system_relation("pg_catalog", name)),
         Some("public") => user(name, Some(false)),

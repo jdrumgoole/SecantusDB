@@ -1602,6 +1602,19 @@ fn qualify_constraint(
         if pk.schemaname == "public" && making == Some(pk.relname.as_str()) {
             return Ok(());
         }
+        // The table a CREATE makes in `public` is not reached by its bare
+        // name while the path leaves `public` out: PostgreSQL's lookup of
+        // the REFERENCES target finds nothing, 42P01 with no position
+        // (RP-1681).
+        if pk.schemaname.is_empty()
+            && making == Some(pk.relname.as_str())
+            && !pk.relname.contains('.')
+            && AS_SENT.with(std::cell::Cell::get)
+            && !path.iter().any(|s| s == "public")
+            && resolve_unqualified(&pk.relname) == pk.relname
+        {
+            return Err(not_on_path(&pk.relname, -1));
+        }
         // A REFERENCES target is not a FROM item; no alias belongs on it.
         qualify_by_name(pk, ctes, path, false)?;
     }

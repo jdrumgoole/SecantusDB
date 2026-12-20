@@ -362,10 +362,10 @@ REGCLASS = {
 }
 
 
-@pytest.mark.backlog("RP-1681")
+@pytest.mark.backlog_fixed("RP-1681")
 @pytest.mark.parametrize("query", REGCLASS)
 def test_name_still_reaching_public_off_path(dsn: str, query: str) -> None:
-    """Each looks its bare name up through the path."""
+    """Each looked its bare name up through the path."""
     got = answers(dsn, ["create table public.t1369 (a int)", "set search_path = s1369"], [query])
     assert got == [REGCLASS[query]]
 

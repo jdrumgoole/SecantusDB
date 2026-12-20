@@ -5395,16 +5395,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       DROP TABLE nor RENAME touches it.
       Verify: tests/backlog/test_rp_found_rp1369.py::test_policy_follows_its_table
       Backlog-ID: RP-1680
-- [ ] **Some names still reach `public` with `public` off the path.**
-      After `create table public.t (a int); set search_path = s`,
-      `to_regclass('t')` is `public.t` and `pg_relation_size('t')` a size
-      here; PostgreSQL 15.20 answers NULL, and 42P01 `relation "t" does
-      not exist` at the literal. `regclass_literal` (`schemas.rs`) knows
-      only `::regclass` and the sequence functions. A table's own bare
-      name in its REFERENCES (`create table public.n (a int primary key, b
-      int references n)`) is 42P01 there too, and is accepted here.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_name_still_reaching_public_off_path
-      Backlog-ID: RP-1681
 - [ ] **A statement that names a composite type as a relation gets the
       wrong answer.** With `c` a composite type, `alter table c rename
       column a to b` and `create table k (like c)` succeed on PostgreSQL
