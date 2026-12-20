@@ -10,7 +10,7 @@ one at the name rather than its schema (RP-1663).
 Open: MERGE's three-part references (RP-1664), the notices of `ALTER ... IF
 EXISTS` (RP-1665) and `DROP ... IF EXISTS` (RP-1666), missing relations that
 are accepted (RP-1667), relations of another kind (RP-1668), `pg_catalog.`
-names (RP-1669) and positions (RP-1670).
+names (RP-1669). Positions (RP-1670) are fixed.
 
 Each statement runs in a transaction that is rolled back, after the module's
 setup. The expected answers were measured on PostgreSQL 15.20.
@@ -414,8 +414,25 @@ MENTIONS = {
 }
 
 
-@pytest.mark.backlog("RP-1670")
+@pytest.mark.backlog_fixed("RP-1670")
 @pytest.mark.parametrize("query", list(MENTIONS))
 def test_relation_error_position(dsn: str, query: str) -> None:
-    """At the `RangeVar` that was being opened."""
+    """Was at the first mention of the name (a CTAS's target, a REFERENCES
+    looked up after the default's literal, a schema-qualified composite's
+    name); now at the `RangeVar` that was being opened."""
     assert answer(dsn, query) == MENTIONS[query]
+
+
+@pytest.mark.backlog_fixed("RP-1670")
+def test_relation_error_position_in_plpgsql(dsn: str) -> None:
+    """A PL/pgSQL statement's missing relation had no position; it is the
+    statement's internal query, at its `RangeVar` (PostgreSQL 15.20)."""
+    with psycopg.connect(dsn) as c, pytest.raises(psycopg.errors.UndefinedTable) as ei:
+        c.execute("do $$ begin insert into nosuch values (1); end $$")
+    d = ei.value.diag
+    assert (d.internal_query, d.internal_position, d.statement_position) == (
+        "insert into nosuch values (1)",
+        "13",
+        None,
+    )
+    assert d.context == "PL/pgSQL function inline_code_block line 1 at SQL statement"

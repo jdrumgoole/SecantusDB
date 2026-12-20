@@ -32471,13 +32471,19 @@ impl PgHandler {
                     if secantus_pgplan::error_unpositioned() {
                         return out;
                     }
-                    let _ = secantus_pgplan::take_error_location();
+                    // The analysis that raised it may have recorded the
+                    // node it was opening (a `nextval('t')` default's
+                    // literal, read before any REFERENCES is looked up).
+                    let location = secantus_pgplan::take_error_location()
+                        .and_then(|l| secantus_pgplan::token_position(sql, l));
                     if literal.is_some() {
                         literal
                     } else if secantus_pgplan::relation_found_by_name(sql, name) {
                         None
+                    } else if location.is_some() {
+                        location
                     } else {
-                        secantus_pgplan::identifier_position(sql, name)
+                        secantus_pgplan::relation_mention_position(sql, name)
                     }
                 }
                 _ if info.code == "42883" => {

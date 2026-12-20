@@ -5287,16 +5287,6 @@ rolls back.
       test).
       Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
       Backlog-ID: RP-1668
-- [ ] **A relation's error is placed at the wrong mention, or nowhere.**
-      On PostgreSQL 15.20 `create table n as select * from n` is 42P01 at
-      the second `n` (here the first), `create table c (a int references
-      nosuch, b int default nextval('nosuch'))` at the literal (here at the
-      REFERENCES, looked up later), `select * from public.comp` of a
-      composite type is 42809 at `public` (here at `comp`), and `do $$
-      begin insert into nosuch values (1); end $$` has internal position
-      13 (here none).
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_error_position
-      Backlog-ID: RP-1670
 
 ## Found while working RP-1362 (2026-12-01)
 
