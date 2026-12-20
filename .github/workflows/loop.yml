@@ -15,8 +15,10 @@ name: loop
 # EXTRA_ENV, the same meanings as the inputs).
 #
 # Every round runs every test once, serially (EXTRA_ENV="XDIST=auto" runs
-# each under xdist, the load CI's own lanes put on the runner). A failed round prints its log
-# and the job fails at the end, after all rounds: the count is the result.
+# each under xdist, the load CI's own lanes put on the runner; EXTRA_ENV="REPORT=P"
+# adds pytest's report of passed tests, so what a passing test prints is in
+# each round's log). A failed round prints its log and the job fails at the
+# end, after all rounds: the count is the result.
 
 on:
   workflow_dispatch:
@@ -199,7 +201,7 @@ jobs:
               log="loop-logs/$(printf %s "$t" | tr -c 'A-Za-z0-9_.-' _)-$i.log"
               if uv run python -m pytest -o addopts= \
                   -m "backlog or backlog_fixed or mongod_live or not backlog" \
-                  -n "${XDIST:-0}" -q -rs -p no:cacheprovider "$t" > "$log" 2>&1; then
+                  -n "${XDIST:-0}" -q -r "s${REPORT:-}" -p no:cacheprovider "$t" > "$log" 2>&1; then
                 ok=$((ok + 1))
                 # A run that passed by skipping proves nothing.
                 if grep -qE '^SKIPPED|[0-9]+ skipped' "$log"; then
