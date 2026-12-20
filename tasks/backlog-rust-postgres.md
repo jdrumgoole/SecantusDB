@@ -7264,17 +7264,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on PostgreSQL 15.20. The gap tests are in
 `tests/backlog/test_rp_found_rp1394.py`.
 
-- [ ] **A view of `information_schema` is not found by its bare name on the
-      path.** After `set search_path = information_schema` (or `public,
-      information_schema`), `select count(*) > 0 from tables` is 42P01
-      `relation "tables" does not exist`; PostgreSQL 15.20 reads the view.
-      `resolve_unqualified` (`schemas.rs`) looks only for user relation
-      keys on the path, and `path_is_trivial` reads `public,
-      information_schema` as a path with nothing to rewrite; the system
-      view is reached only as `information_schema.tables`. Resolving it has
-      to keep the path's order (a `public.tables` first on the path wins).
-      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_view_by_bare_name
-      Backlog-ID: RP-1875
 
 ## Found while working RP-1444 (2026-12-04)
 

@@ -81,9 +81,10 @@ def test_information_schema_function_by_qualified_name(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1875")
+@pytest.mark.backlog_fixed("RP-1875")
 def test_information_schema_view_by_bare_name(rust_pg: Any) -> None:
-    """A view of `information_schema` on the path is read by its bare name."""
+    """A view of `information_schema` on the path was not read by its bare
+    name; the path's order decides between it and a user relation."""
     check(
         rust_pg,
         [
@@ -91,6 +92,11 @@ def test_information_schema_view_by_bare_name(rust_pg: Any) -> None:
             ("select count(*) > 0 from tables", [(True,)]),
             ("set search_path = public, information_schema", "SET"),
             ("select count(*) > 0 from columns", [(True,)]),
+            ("create table public.tables (z int)", "CREATE TABLE"),
+            ("select count(*) from tables", [(0,)]),
+            ("set search_path = information_schema, public", "SET"),
+            ("select count(*) > 0 from tables", [(True,)]),
+            ("drop table public.tables", "DROP TABLE"),
             ("reset search_path", "RESET"),
         ],
     )

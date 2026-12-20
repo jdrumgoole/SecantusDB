@@ -465,7 +465,35 @@ pub fn visible_name(stored: &str) -> String {
 fn path_is_trivial(path: &[String]) -> bool {
     path.iter().all(|s| !is_user_schema(s))
         && path.iter().any(|s| s == "public")
+        && !path.iter().any(|s| s == "information_schema")
         && !session_has_temp()
+}
+
+/// Is a bare `name` one of `information_schema`'s own views, reached on the
+/// path before any relation of the name (`RelnameGetRelid` walks the path
+/// in order; the session's temp schema first)? Those views keep the
+/// qualifier and are found as system relations, not under a stored key.
+fn information_schema_view_first(name: &str) -> bool {
+    if crate::system_relation("information_schema", name).is_none() {
+        return false;
+    }
+    if let Some(t) = temp_schema() {
+        if relation_exists(&relation_key(&t, name)) {
+            return false;
+        }
+    }
+    for schema in search_path() {
+        if schema == "information_schema" {
+            return true;
+        }
+        if schema_exists(schema.as_str())
+            && schema != "pg_catalog"
+            && relation_exists(&relation_key(&schema, name))
+        {
+            return false;
+        }
+    }
+    false
 }
 
 thread_local! {
@@ -1458,6 +1486,10 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
 fn qualify_reference(r: &mut RangeVar, ctes: &[String], trivial: bool) -> Option<String> {
     if r.schemaname.is_empty() {
         if trivial || r.relname.contains('.') || ctes.contains(&r.relname) {
+            return None;
+        }
+        if information_schema_view_first(&r.relname) {
+            r.schemaname = "information_schema".into();
             return None;
         }
         let key = resolve_unqualified(&r.relname);
