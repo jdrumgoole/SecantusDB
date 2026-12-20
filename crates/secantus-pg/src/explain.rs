@@ -2150,7 +2150,7 @@ pub(crate) fn move_param_conds(root: &mut PlanNode) {
     let rest: Vec<String> = rest
         .iter()
         .map(|c| unqualify(c, &alias))
-        .filter(|c| !crate::predtest::implied_by(c, &all))
+        .filter(|c| !secantus_pgplan::optimizer::predtest::implied_by(c, &all))
         .collect();
     if !rest.is_empty() {
         drop_filter_placeholder(inner);
@@ -4824,7 +4824,7 @@ pub(crate) fn quals_on_scan(
     }
     let filter: Vec<&String> = filter
         .into_iter()
-        .filter(|f| !crate::predtest::implied_by(f, &proof))
+        .filter(|f| !secantus_pgplan::optimizer::predtest::implied_by(f, &proof))
         .collect();
     if bitmap && !rechecked.is_empty() {
         let all: Vec<&String> = cond.iter().copied().chain(rechecked).collect();

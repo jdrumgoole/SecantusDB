@@ -134,8 +134,16 @@ pub enum BitmapQual {
         rows: f64,
         cost: f64,
     },
-    And(Vec<BitmapQual>),
-    Or(Vec<BitmapQual>),
+    And {
+        inputs: Vec<BitmapQual>,
+        rows: f64,
+        cost: f64,
+    },
+    Or {
+        inputs: Vec<BitmapQual>,
+        rows: f64,
+        cost: f64,
+    },
 }
 
 /// The paths slice 1 builds.

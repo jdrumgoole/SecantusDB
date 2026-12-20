@@ -6,7 +6,7 @@
 //! [`PlannerCatalog`]. It is read at execute time, not when a statement is
 //! parsed: statistics change, and a cached template must not freeze them.
 
-use crate::colstats::Slots;
+use crate::colstats::{self, KeyScalar, Slots};
 use crate::hashagg::ColumnStats;
 
 /// Why a table is not planned here, so its statement falls back to the old
@@ -24,16 +24,74 @@ pub enum Decline {
     UnsupportedIndex(String),
 }
 
+/// What a column's type and collation tell the selectivity functions
+/// ([`colstats::Column`]'s facts other than the statistics).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColumnFacts {
+    pub boolean: bool,
+    pub numeric: bool,
+    pub scalar: Option<KeyScalar>,
+    pub ordered: bool,
+    pub string: bool,
+    pub c_collation: bool,
+    /// A `char(n)`'s `n`, 0 for any other column.
+    pub pad: usize,
+}
+
 /// One column of a table, by its stored field.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ColumnInfo {
     pub field: String,
+    /// Its declared type, by name.
+    pub pg_type: String,
+    /// Its average width in bytes (`get_attavgwidth`): ANALYZE's `stawidth`
+    /// where it stored one, otherwise `get_typavgwidth` of its type.
+    pub avg_width: i64,
     /// `pg_statistic`'s scalars, where ANALYZE recorded them.
     pub stats: Option<ColumnStats>,
     /// Its most common values, histogram and correlation.
     pub slots: Option<Slots>,
     /// The column alone is unique (a single-column unique index or key).
     pub unique: bool,
+    pub facts: ColumnFacts,
+    /// ANALYZE stored a row for it this model does not keep: a clause on
+    /// it is not estimated.
+    pub unmodelled: bool,
+}
+
+impl ColumnInfo {
+    /// The column as `clauselist_selectivity` reads it, over a relation of
+    /// `tuples` rows, with its current extremes where an index gave them
+    /// (`get_actual_variable_range`). `None` when its statistics are not
+    /// modelled.
+    pub fn selectivity_column(
+        &self,
+        tuples: f64,
+        actual: Option<(Vec<u8>, Vec<u8>)>,
+    ) -> Option<colstats::Column<'_>> {
+        if self.unmodelled {
+            return None;
+        }
+        let stats = match (&self.stats, &self.slots) {
+            (Some(st), Some(sl)) => Some((*st, sl)),
+            (Some(_), None) => return None,
+            (None, _) => None,
+        };
+        let f = self.facts;
+        Some(colstats::Column {
+            stats,
+            unique: self.unique,
+            boolean: f.boolean,
+            numeric: f.numeric,
+            scalar: f.scalar,
+            ordered: f.ordered,
+            string: f.string,
+            c_collation: f.c_collation,
+            actual,
+            pad: f.pad,
+            tuples,
+        })
+    }
 }
 
 /// An index access method slice 1 builds paths for.
@@ -73,7 +131,7 @@ pub struct IndexOptInfo {
 }
 
 /// A table as the planner sees it (`RelOptInfo`'s inputs).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct RelationInfo {
     /// `estimate_rel_size`'s pages and tuples.
     pub pages: f64,
@@ -121,4 +179,18 @@ pub trait PlannerCatalog {
 
     /// The planner settings of the session.
     fn settings(&self) -> PlannerSettings;
+
+    /// A constant's key for the statistics of a column of `pg_type`
+    /// (`colstats`' byte keys), or `None` for a value not of it.
+    fn stats_key(&self, pg_type: &str, value: &bson::Bson) -> Option<Vec<u8>>;
+
+    /// A `char(n)` range bound as it was written, where the key trims it
+    /// (`WrittenBound`).
+    fn written_bound(
+        &self,
+        table: &str,
+        field: &str,
+        op: colstats::Op,
+        key: &[u8],
+    ) -> Option<Vec<u8>>;
 }

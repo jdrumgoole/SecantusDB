@@ -363,7 +363,7 @@ fn implied_recurse(pred: &str, clauses: &[&str]) -> bool {
 /// Whether the AND of `clauses` (a scan's index quals, each one an atom
 /// or an AND of atoms) proves `pred` (`predicate_implied_by(list_make1(
 /// clause), indexquals, false)`).
-pub(crate) fn implied_by(pred: &str, clauses: &[String]) -> bool {
+pub fn implied_by(pred: &str, clauses: &[String]) -> bool {
     fn flatten<'a>(c: &'a str, out: &mut Vec<&'a str>) {
         match bool_arms(c) {
             Some((true, arms)) => arms.into_iter().for_each(|a| flatten(a, out)),

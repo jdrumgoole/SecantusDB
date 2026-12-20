@@ -9,6 +9,15 @@
 
 use bson::{Bson, Document};
 
+use crate::colstats::{self, Op};
+use crate::costsize::Qual;
+use crate::Coercion;
+
+/// The datum behind `field op key`, where the key trims it: a `char(n)`
+/// range bound as it was written (the old planner's
+/// `scan_estimate::explain_bpchar_bound`).
+pub type WrittenBound<'a> = dyn Fn(&str, Op, &[u8]) -> Option<Vec<u8>> + 'a;
+
 /// The LIKE / ILIKE or regex pattern behind a lowered `$regex` clause:
 /// `(field, regex, insensitive, negated)` to `(pattern, insensitive,
 /// is_regex)`, or `None` where none lowers to it.
@@ -389,4 +398,148 @@ pub fn pattern_clause(
         negated,
         is_regex,
     ))
+}
+
+// A clause an index on its column could take as an index qual
+// (`match_clause_to_indexcol`): a comparison but `<>`, an `IN`, a
+// null test.
+pub fn index_qual(c: &WhereClause) -> Option<(&str, Qual)> {
+    match c {
+        WhereClause::Cmp(f, op, _) if *op != Op::Ne => Some((
+            f,
+            match op {
+                Op::Gt | Op::Ge => Qual::Range(true),
+                Op::Lt | Op::Le => Qual::Range(false),
+                _ => Qual::Eq,
+            },
+        )),
+        WhereClause::In(f, v) => Some((
+            f,
+            Qual::In(v.len(), v.iter().filter(|x| **x != Bson::Null).count()),
+        )),
+        WhereClause::Null(f, is_null) => Some((f, Qual::IsNull(*is_null))),
+        WhereClause::Param(f, op, Coercion::None) if *op != Op::Ne => Some((
+            f,
+            match op {
+                Op::Gt | Op::Ge => Qual::Range(true),
+                Op::Lt | Op::Le => Qual::Range(false),
+                _ => Qual::Eq,
+            },
+        )),
+        _ => None,
+    }
+}
+// A conjunction's selectivity, or with `only` its index quals' on
+// that column.
+pub fn conjunction(
+    items: &[WhereClause],
+    columns: &[colstats::Column],
+    at: &dyn Fn(&str) -> Option<usize>,
+    key: &dyn Fn(usize, &Bson) -> Option<Vec<u8>>,
+    written: &WrittenBound,
+    only: Option<usize>,
+) -> Option<f64> {
+    let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
+    let mut others: Vec<f64> = Vec::new();
+    for item in items {
+        if let Some(o) = only {
+            match index_qual(item) {
+                Some((f, _)) if at(f) == Some(o) => {}
+                _ => continue,
+            }
+        }
+        match item {
+            WhereClause::Cmp(f, op, v) => {
+                let i = at(f)?;
+                let k = key(i, v)?;
+                let datum = written(f, *op, &k);
+                let datum = datum.as_deref().unwrap_or(&k);
+                let sel = columns[i].clause_sel_written(*op, &k, datum)?;
+                cmps.push((&columns[i], *op, sel));
+            }
+            // An expression over the column has no statistics.
+            WhereClause::Param(f, op, Coercion::Column) => {
+                let expr = colstats::Column {
+                    stats: None,
+                    unique: false,
+                    boolean: false,
+                    ..columns[at(f)?].clone()
+                };
+                others.push(expr.non_const_sel(*op));
+            }
+            WhereClause::Param(_, _, Coercion::Unknown) => return None,
+            WhereClause::Param(f, op, _) => {
+                let i = at(f)?;
+                cmps.push((&columns[i], *op, columns[i].non_const_sel(*op)));
+            }
+            WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
+                let i = at(f)?;
+                let keys: Vec<Vec<u8>> = values.iter().map(|v| key(i, v)).collect::<Option<_>>()?;
+                if keys.is_empty() {
+                    return None;
+                }
+                others.push(if matches!(item, WhereClause::In(..)) {
+                    columns[i].in_sel(&keys)?
+                } else {
+                    columns[i].not_in_sel(&keys)?
+                });
+            }
+            WhereClause::Null(f, is_null) => {
+                others.push(columns[at(f)?].null_sel(*is_null));
+            }
+            WhereClause::Pattern(f, pattern, insensitive, negated, is_regex) => {
+                others.push(columns[at(f)?].pattern_sel(
+                    pattern,
+                    *insensitive,
+                    *negated,
+                    *is_regex,
+                )?);
+            }
+            WhereClause::Or(arms) => {
+                let sels: Vec<f64> = arms
+                    .iter()
+                    .map(|a| conjunction(a, columns, at, key, written, None))
+                    .collect::<Option<_>>()?;
+                others.push(colstats::or_sel(&sels));
+            }
+        }
+    }
+    if cmps.is_empty() && others.is_empty() {
+        return Some(1.0);
+    }
+    Some(colstats::clauselist_of(&cmps, &others))
+}
+
+/// The quals as the cost model sees them (`cost_qual_eval` and the index
+/// quals' kinds): an `OR` is a filter no index serves here, costing its
+/// comparisons ([`clause_operators`]). `None` where a clause's cost is not
+/// modelled.
+pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
+    clauses
+        .iter()
+        .map(|c| {
+            Some(match c {
+                WhereClause::Cmp(f, Op::Ne, _) | WhereClause::Param(f, Op::Ne, Coercion::None) => {
+                    (f.clone(), Qual::Ne)
+                }
+                WhereClause::Param(_, _, k) if *k != Coercion::None => {
+                    (String::new(), Qual::Filter(param_operators(*k)?))
+                }
+                WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
+                WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
+                WhereClause::Or(arms) => (
+                    String::new(),
+                    Qual::Filter(
+                        arms.iter()
+                            .map(|a| clause_operators(a))
+                            .sum::<Option<f64>>()?,
+                    ),
+                ),
+                c => {
+                    let (f, q) = index_qual(c)?;
+                    (f.to_string(), q)
+                }
+            })
+        })
+        .collect::<Option<_>>()
 }

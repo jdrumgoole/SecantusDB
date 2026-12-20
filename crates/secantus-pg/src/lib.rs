@@ -118,11 +118,12 @@ mod pglz;
 mod pgstat;
 mod pgstat_sql;
 mod plan_cache;
+mod planner_catalog;
+mod planner_diff;
 mod plpgsql_do;
 mod plpgsql_fn;
 mod plpgsql_portals;
 mod portal_stream;
-mod predtest;
 mod procedures;
 mod progress;
 mod renames;
@@ -1520,14 +1521,10 @@ pub(crate) struct IndexQuals {
     clauses: Vec<usize>,
 }
 
-/// The datum behind `field op key`, where the key trims it
-/// (`scan_estimate::explain_bpchar_bound`).
-type WrittenBound<'a> = dyn Fn(&str, secantus_pgplan::colstats::Op, &[u8]) -> Option<Vec<u8>> + 'a;
-
 // The WHERE's clauses, as the planner estimates them: moved to the
 // planner port's `clausesel` so both planners read a WHERE through one model.
 pub(crate) use secantus_pgplan::optimizer::clausesel::{
-    clause_operators, param_operators, where_clauses, WhereClause,
+    clause_operators, conjunction, cost_quals, index_qual, where_clauses, WhereClause,
 };
 
 /// Is the stored index `ix` partial: made by a `CREATE INDEX ... WHERE`?
@@ -9997,22 +9994,10 @@ impl PgHandler {
             .columns
             .iter()
             .map(|c| {
-                let stawidth = analyzed
+                let measured = analyzed
                     .as_ref()
-                    .and_then(|stats| stats.get(&c.field())?.as_ref())
-                    .map_or(0, |a| a.stats.width);
-                if stawidth > 0 {
-                    return i64::from(stawidth);
-                }
-                let typlen = secantus_pgplan::pgtypes::oid_of_name(&c.pg_type)
-                    .and_then(|oid| pg_type_facts::builtin(oid, "typlen"))
-                    .and_then(|v| match v {
-                        Bson::Int32(n) => Some(i64::from(n)),
-                        Bson::Int64(n) => Some(n),
-                        _ => None,
-                    })
-                    .unwrap_or(-1);
-                hashagg::type_avg_width(&c.pg_type, c.typmod, typlen)
+                    .and_then(|stats| stats.get(&c.field())?.as_ref());
+                Self::column_avg_width(c, measured)
             })
             .sum();
         // `RelationGetNumberOfBlocks`: the heap's length, which reads no
@@ -10052,6 +10037,58 @@ impl PgHandler {
             analyzed,
             allvisfrac,
         })
+    }
+
+    /// What a column's type and collation tell the selectivity functions
+    /// (`colstats::Column`'s facts other than its statistics).
+    pub(crate) fn column_facts(
+        &self,
+        c: &secantus_pgcatalog::Column,
+    ) -> secantus_pgplan::optimizer::plancat::ColumnFacts {
+        let base = c.pg_type.trim_start_matches("pg_catalog.");
+        let (numeric, ordered) = self.column_key_order(c);
+        secantus_pgplan::optimizer::plancat::ColumnFacts {
+            boolean: base == "bool",
+            numeric,
+            scalar: Self::key_scalar(c),
+            ordered,
+            string: matches!(
+                base,
+                "text"
+                    | "varchar"
+                    | "character varying"
+                    | "bpchar"
+                    | "character"
+                    | "name"
+                    | "char"
+                    | "\"char\""
+            ),
+            c_collation: self.column_is_c_collation(c),
+            pad: if matches!(base, "bpchar" | "character") && c.typmod > 4 {
+                c.typmod as usize - 4
+            } else {
+                0
+            },
+        }
+    }
+
+    /// A column's average width (`get_attavgwidth`): the `stawidth`
+    /// ANALYZE stored where it is positive, otherwise `get_typavgwidth` of
+    /// its type and typmod.
+    fn column_avg_width(c: &secantus_pgcatalog::Column, analyzed: Option<&AnalyzedColumn>) -> i64 {
+        let stawidth = analyzed.map_or(0, |a| a.stats.width);
+        if stawidth > 0 {
+            return i64::from(stawidth);
+        }
+        let typlen = secantus_pgplan::pgtypes::oid_of_name(&c.pg_type)
+            .and_then(|oid| pg_type_facts::builtin(oid, "typlen"))
+            .and_then(|v| match v {
+                Bson::Int32(n) => Some(i64::from(n)),
+                Bson::Int64(n) => Some(n),
+                _ => None,
+            })
+            .unwrap_or(-1);
+        secantus_pgplan::hashagg::type_avg_width(&c.pg_type, c.typmod, typlen)
     }
 
     /// Each index keyed on one expression alone and with no predicate, as
@@ -10790,7 +10827,6 @@ impl PgHandler {
         indexes: &[secantus_pgplan::costsize::Index],
     ) -> Option<MeasuredWhere> {
         use secantus_pgplan::colstats::{self, Op};
-        use secantus_pgplan::costsize::Qual;
         use secantus_pgplan::Coercion;
         let mut clauses = where_clauses(filter, &scan_estimate::explain_pattern)?;
         clauses.extend(
@@ -10843,19 +10879,13 @@ impl PgHandler {
         for f in &fields {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
             let base = c.pg_type.trim_start_matches("pg_catalog.");
-            let (numeric, ordered) = self.column_key_order(c);
-            let string = matches!(
-                base,
-                "text"
-                    | "varchar"
-                    | "character varying"
-                    | "bpchar"
-                    | "character"
-                    | "name"
-                    | "char"
-                    | "\"char\""
+            let facts = self.column_facts(c);
+            let (numeric, ordered, string, c_collation) = (
+                facts.numeric,
+                facts.ordered,
+                facts.string,
+                facts.c_collation,
             );
-            let c_collation = self.column_is_c_collation(c);
             // A pattern over a column an index holds is also an index path
             // in the `C` collation (`match_pattern_prefix`'s range over the
             // fixed prefix), which is not modelled.
@@ -10888,18 +10918,14 @@ impl PgHandler {
             columns.push(colstats::Column {
                 stats: measured,
                 unique: unique.iter().any(|u| u == f),
-                boolean: base == "bool",
+                boolean: facts.boolean,
                 numeric,
-                scalar: Self::key_scalar(c),
+                scalar: facts.scalar,
                 ordered,
                 string,
                 c_collation,
                 actual,
-                pad: if matches!(base, "bpchar" | "character") && c.typmod > 4 {
-                    c.typmod as usize - 4
-                } else {
-                    0
-                },
+                pad: facts.pad,
                 tuples,
             });
             bases.push(base);
@@ -10909,118 +10935,6 @@ impl PgHandler {
         // A `char(n)` range bound's datum, which its key trims.
         let written =
             |f: &str, op: Op, k: &[u8]| scan_estimate::explain_bpchar_bound(&def.name, f, op, k);
-        // A conjunction's selectivity, and (at the top) its index quals' per
-        // column.
-        // A clause an index on its column could take as an index qual
-        // (`match_clause_to_indexcol`): a comparison but `<>`, an `IN`, a
-        // null test.
-        fn index_qual(c: &WhereClause) -> Option<(&str, Qual)> {
-            match c {
-                WhereClause::Cmp(f, op, _) if *op != Op::Ne => Some((
-                    f,
-                    match op {
-                        Op::Gt | Op::Ge => Qual::Range(true),
-                        Op::Lt | Op::Le => Qual::Range(false),
-                        _ => Qual::Eq,
-                    },
-                )),
-                WhereClause::In(f, v) => Some((
-                    f,
-                    Qual::In(v.len(), v.iter().filter(|x| **x != Bson::Null).count()),
-                )),
-                WhereClause::Null(f, is_null) => Some((f, Qual::IsNull(*is_null))),
-                WhereClause::Param(f, op, Coercion::None) if *op != Op::Ne => Some((
-                    f,
-                    match op {
-                        Op::Gt | Op::Ge => Qual::Range(true),
-                        Op::Lt | Op::Le => Qual::Range(false),
-                        _ => Qual::Eq,
-                    },
-                )),
-                _ => None,
-            }
-        }
-        // A conjunction's selectivity, or with `only` its index quals' on
-        // that column.
-        fn conjunction(
-            items: &[WhereClause],
-            columns: &[colstats::Column],
-            at: &dyn Fn(&str) -> Option<usize>,
-            key: &dyn Fn(usize, &Bson) -> Option<Vec<u8>>,
-            written: &WrittenBound,
-            only: Option<usize>,
-        ) -> Option<f64> {
-            let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
-            let mut others: Vec<f64> = Vec::new();
-            for item in items {
-                if let Some(o) = only {
-                    match index_qual(item) {
-                        Some((f, _)) if at(f) == Some(o) => {}
-                        _ => continue,
-                    }
-                }
-                match item {
-                    WhereClause::Cmp(f, op, v) => {
-                        let i = at(f)?;
-                        let k = key(i, v)?;
-                        let datum = written(f, *op, &k);
-                        let datum = datum.as_deref().unwrap_or(&k);
-                        let sel = columns[i].clause_sel_written(*op, &k, datum)?;
-                        cmps.push((&columns[i], *op, sel));
-                    }
-                    // An expression over the column has no statistics.
-                    WhereClause::Param(f, op, Coercion::Column) => {
-                        let expr = colstats::Column {
-                            stats: None,
-                            unique: false,
-                            boolean: false,
-                            ..columns[at(f)?].clone()
-                        };
-                        others.push(expr.non_const_sel(*op));
-                    }
-                    WhereClause::Param(_, _, Coercion::Unknown) => return None,
-                    WhereClause::Param(f, op, _) => {
-                        let i = at(f)?;
-                        cmps.push((&columns[i], *op, columns[i].non_const_sel(*op)));
-                    }
-                    WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
-                        let i = at(f)?;
-                        let keys: Vec<Vec<u8>> =
-                            values.iter().map(|v| key(i, v)).collect::<Option<_>>()?;
-                        if keys.is_empty() {
-                            return None;
-                        }
-                        others.push(if matches!(item, WhereClause::In(..)) {
-                            columns[i].in_sel(&keys)?
-                        } else {
-                            columns[i].not_in_sel(&keys)?
-                        });
-                    }
-                    WhereClause::Null(f, is_null) => {
-                        others.push(columns[at(f)?].null_sel(*is_null));
-                    }
-                    WhereClause::Pattern(f, pattern, insensitive, negated, is_regex) => {
-                        others.push(columns[at(f)?].pattern_sel(
-                            pattern,
-                            *insensitive,
-                            *negated,
-                            *is_regex,
-                        )?);
-                    }
-                    WhereClause::Or(arms) => {
-                        let sels: Vec<f64> = arms
-                            .iter()
-                            .map(|a| conjunction(a, columns, at, key, written, None))
-                            .collect::<Option<_>>()?;
-                        others.push(colstats::or_sel(&sels));
-                    }
-                }
-            }
-            if cmps.is_empty() && others.is_empty() {
-                return Some(1.0);
-            }
-            Some(colstats::clauselist_of(&cmps, &others))
-        }
         let selectivity = conjunction(&clauses, &columns, &at, &key, &written, None)?;
         let mut index_selectivity = HashMap::new();
         for (i, f) in fields.iter().enumerate() {
@@ -11116,34 +11030,7 @@ impl PgHandler {
             }
             bitmap_ors.push((pos, per_arm));
         }
-        // The quals as the cost model sees them: an `OR` is a filter no index
-        // serves here, costing its comparisons ([`clause_operators`]).
-        let quals: Vec<(String, Qual)> = clauses
-            .iter()
-            .map(|c| {
-                Some(match c {
-                    WhereClause::Cmp(f, Op::Ne, _)
-                    | WhereClause::Param(f, Op::Ne, Coercion::None) => (f.clone(), Qual::Ne),
-                    WhereClause::Param(_, _, k) if *k != Coercion::None => {
-                        (String::new(), Qual::Filter(param_operators(*k)?))
-                    }
-                    WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
-                    WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
-                    WhereClause::Or(arms) => (
-                        String::new(),
-                        Qual::Filter(
-                            arms.iter()
-                                .map(|a| clause_operators(a))
-                                .sum::<Option<f64>>()?,
-                        ),
-                    ),
-                    c => {
-                        let (f, q) = index_qual(c)?;
-                        (f.to_string(), q)
-                    }
-                })
-            })
-            .collect::<Option<_>>()?;
+        let quals = cost_quals(&clauses)?;
         Some(MeasuredWhere {
             selectivity,
             index_selectivity,
@@ -52323,6 +52210,7 @@ impl PgHandler {
                 "a join or CTE source reached execution on its own".into(),
             ))),
             Statement::Explain { inner, options } => {
+                self.planner_diff(&inner, &options);
                 let limit_over = explain::take_limit_over();
                 // A plain aggregate returns one row: under a LIMIT or an
                 // OFFSET it is drawn and priced as without them, under a

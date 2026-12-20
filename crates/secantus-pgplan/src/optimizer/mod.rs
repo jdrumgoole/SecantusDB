@@ -12,6 +12,8 @@
 pub mod clausesel;
 pub mod pathnodes;
 pub mod plancat;
+pub mod planner;
+pub mod predtest;
 
 use crate::{Distinct, Select};
 
