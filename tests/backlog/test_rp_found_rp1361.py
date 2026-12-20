@@ -835,13 +835,13 @@ def test_recursive_reference_errors_positioned(dsn: str, query: str) -> None:
     assert (got[1], got[2]) == REC_REFS[query]
 
 
-@pytest.mark.backlog("RP-1648")
+@pytest.mark.backlog_fixed("RP-1648")
 @pytest.mark.parametrize(
     "ddl",
     ["create table t2 (x nosuchtype)", "create rule r as on insert to t1361 do select nosuch"],
 )
 def test_plpgsql_ddl_error_internal_query(dsn: str, ddl: str) -> None:
-    """The error is placed in the statement SPI parsed."""
+    """The error was placed in the statement SPI parsed."""
     got = None
     with psycopg.connect(dsn) as c:
         c.execute("create table t1361 (x int)")

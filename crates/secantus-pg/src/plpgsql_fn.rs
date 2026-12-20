@@ -3796,6 +3796,19 @@ impl Interp<'_> {
                         .and_then(|p| std::num::NonZeroU32::new(p as u32));
                 }
             }
+            // Any other parse / analysis error PostgreSQL positions, placed
+            // as a top-level statement's would be (PostgreSQL 15.20: `do $$
+            // begin create table t2 (x nosuchtype); end $$` is internal
+            // position 20 in `create table t2 (x nosuchtype)`).
+            if e.position.is_none()
+                && e.from_sql
+                && !(e.sql_framed || e.framed)
+                && e.sqlstate.starts_with("42")
+                && e.sqlstate != "42501"
+            {
+                e.position = secantus_pgplan::error_position(&t, &e.sqlstate, &e.message)
+                    .and_then(|p| std::num::NonZeroU32::new(p as u32));
+            }
             if let (Some(at), true, false) = (e.position, e.from_sql, e.sql_framed || e.framed) {
                 // `_SPI_error_callback`: an error with a cursor position
                 // into the statement (one binding it raised, RP-838) moves

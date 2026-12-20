@@ -7738,14 +7738,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       (`cte_walk::dependency_order`); the planner does not.
       Verify: tests/backlog/test_rp_found_rp1361.py::test_with_recursive_forward_reference
       Backlog-ID: RP-1646
-- [ ] **An error in a PL/pgSQL block's own DDL may lack its internal
-      query.** `do $$ begin create table t2(x nosuchtype); end $$` reports
-      internal query `create table t2(x nosuchtype)` and internal position
-      19 on PostgreSQL; here the 42704 has neither. A `CREATE RULE`
-      statement's refusal is the same, though one run by `EXECUTE` has
-      both, and so does a `CREATE VIEW` statement's.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_plpgsql_ddl_error_internal_query
-      Backlog-ID: RP-1648
 - [ ] **A view over a temporary table is made permanent.** `create temp
       table tt(p int); create view v as select p from tt` makes a temporary
       view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a
