@@ -63,12 +63,12 @@ def test_inherits_from_a_partition_tree_is_refused(dsn: str) -> None:
             c.execute("drop table if exists ip1967 cascade")
 
 
-@pytest.mark.backlog("RP-1968")
+@pytest.mark.backlog_fixed("RP-1968")
 def test_drop_table_reports_its_partitions_dependants_once(dsn: str) -> None:
     """DROP TABLE of a partitioned table is one deletion: the refusal names
     the table and every dependant of its tree, and CASCADE is one notice.
-    Here the refusal is the partition's own, and each table notices its
-    own dependants."""
+    The refusal was the partition's own, and each table noticed its own
+    dependants."""
     notices: list[tuple[str | None, str | None]] = []
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop table if exists xk1968 cascade")
@@ -84,11 +84,47 @@ def test_drop_table_reports_its_partitions_dependants_once(dsn: str) -> None:
             )
             c.add_notice_handler(lambda d: notices.append((d.message_primary, d.message_detail)))
             c.execute("drop table xk1968 cascade")
+            got = list(notices)
         finally:
             c.execute("drop table if exists xk1968 cascade")
-    assert notices == [
+    assert got == [
         (
             "drop cascades to 2 other objects",
             "drop cascades to view xv1968a\ndrop cascades to view xv1968",
         )
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1968")
+def test_drop_table_reports_a_nested_tree_in_partition_order(dsn: str) -> None:
+    """Each partition's subtree is reported in turn, a sub-partition's
+    dependants before its parent's, and the table's own last (measured on
+    PostgreSQL 15.20)."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists zp1968 cascade")
+        c.execute("create table zp1968 (x int) partition by list (x)")
+        c.execute("create table zp1968a partition of zp1968 for values in (1)")
+        c.execute(
+            "create table zp1968b partition of zp1968 for values in (2) partition by list (x)"
+        )
+        c.execute("create table zp1968c partition of zp1968b for values in (2)")
+        for v, t in [
+            ("zv1968p", "zp1968"),
+            ("zv1968a", "zp1968a"),
+            ("zv1968b", "zp1968b"),
+            ("zv1968c", "zp1968c"),
+            ("zv1968d", "zp1968a"),
+        ]:
+            c.execute(f"create view {v} as select * from {t}")
+        try:
+            assert _error(c, "drop table zp1968") == (
+                "2BP01",
+                "cannot drop table zp1968 because other objects depend on it",
+                "view zv1968a depends on table zp1968a\n"
+                "view zv1968d depends on table zp1968a\n"
+                "view zv1968c depends on table zp1968c\n"
+                "view zv1968b depends on table zp1968b\n"
+                "view zv1968p depends on table zp1968",
+            )
+        finally:
+            c.execute("drop table if exists zp1968 cascade")

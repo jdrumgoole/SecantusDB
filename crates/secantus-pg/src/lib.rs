@@ -595,6 +595,12 @@ impl BackendEntry {
 }
 
 thread_local! {
+    /// Set while a DROP TABLE drops a partition its parent's drop already
+    /// reported the dependants of (RP-1968).
+    static TREE_REPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
     /// Set while a locking select reads its FROM-subquery (see
     /// `materialise_with_row_ids`).
     static LOCK_ROW_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -20173,6 +20179,37 @@ impl PgHandler {
             row_type,
             objects: row_type_depends::last_reached(objects),
         })
+    }
+
+    /// Every partition under `table`, at any depth.
+    fn partition_tree(&self, table: &str) -> PgWireResult<Vec<String>> {
+        let mut out = Vec::new();
+        for p in self.partitions_of(table)? {
+            out.push(p.name.clone());
+            out.extend(self.partition_tree(&p.name)?);
+        }
+        Ok(out)
+    }
+
+    /// What a DROP TABLE of partitioned `table` reaches, in PostgreSQL's
+    /// order: each partition's subtree in turn, then the table's own
+    /// dependants (`dropping` aside, the whole tree among them).
+    fn tree_dependants(
+        &self,
+        table: &str,
+        dropping: &[String],
+    ) -> PgWireResult<Vec<(String, String)>> {
+        let children: Vec<String> = self
+            .partitions_of(table)?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let mut lines = Vec::new();
+        for c in &children {
+            lines.extend(self.tree_dependants(c, dropping)?);
+        }
+        lines.extend(self.table_dependants(table, &children, dropping)?.objects);
+        Ok(row_type_depends::last_reached(lines))
     }
 
     /// A DROP TABLE naming more than one table that exists is one
@@ -56862,7 +56899,9 @@ impl PgHandler {
                 let present = self.check_drop_kinds(&drop.tables, right, drop.if_exists)?;
                 // A CASCADE of several tables is one notice for the whole
                 // statement, sent before any of them goes (RP-858).
-                let mut noticed = false;
+                // A partition dropped with its parent was reported by the
+                // parent's drop (RP-1968).
+                let mut noticed = TREE_REPORTED.with(|r| r.get());
                 if !drop.cascade {
                     self.refuse_multi_table_drop(&present, &drop.tables)?;
                 } else if let Some(lines) = self.multi_table_dependants(&present, &drop.tables)? {
@@ -56877,16 +56916,56 @@ impl PgHandler {
                     // partition takes its rows out of the tree.
                     let mut children: Vec<String> = Vec::new();
                     if let Some(def) = self.lookup(table) {
-                        for child in self.partitions_of(table)? {
+                        let parts = self.partitions_of(table)?;
+                        // The whole tree is one deletion: its dependants
+                        // are reported once, under the table named, before
+                        // any partition goes (`findDependentObjects`, RP-1968).
+                        if !parts.is_empty() && !noticed {
+                            let mut tree = drop.tables.clone();
+                            tree.extend(self.partition_tree(table)?);
+                            let lines = self.tree_dependants(table, &tree)?;
+                            if !lines.is_empty() {
+                                if !drop.cascade {
+                                    let mut info = ErrorInfo::new(
+                                        "ERROR".into(),
+                                        "2BP01".into(),
+                                        format!(
+                                            "cannot drop table {} because other objects depend on it",
+                                            secantus_pgplan::schemas::relation_visible_name(table)
+                                        ),
+                                    );
+                                    info.detail = Some(
+                                        lines
+                                            .iter()
+                                            .map(|(o, on)| format!("{o} depends on {on}"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    );
+                                    info.hint = Some(
+                                        "Use DROP ... CASCADE to drop the dependent objects too."
+                                            .into(),
+                                    );
+                                    return Err(PgWireError::UserError(Box::new(info)));
+                                }
+                                let descs: Vec<String> =
+                                    lines.into_iter().map(|(o, _)| o).collect();
+                                self.cascade_notice(&descs);
+                                noticed = true;
+                            }
+                        }
+                        for child in parts {
                             children.push(child.name.clone());
-                            self.execute(
+                            let was = TREE_REPORTED.with(|r| r.replace(noticed));
+                            let out = self.execute(
                                 Statement::DropTable(secantus_pgplan::DropTable {
                                     tables: vec![child.name.clone()],
                                     if_exists: false,
                                     cascade: drop.cascade,
                                 }),
                                 max_rows,
-                            )?;
+                            );
+                            TREE_REPORTED.with(|r| r.set(was));
+                            out?;
                         }
                         if partition::parent_of(&def).is_some() {
                             self.delete_partition_rows(&def)?;

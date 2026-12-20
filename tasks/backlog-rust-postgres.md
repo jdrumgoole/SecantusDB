@@ -7184,26 +7184,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[enable_hashjoin off makes a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[enable_material off makes no materialize]
       Backlog-ID: RP-1999
 
-## Found while working RP-1451 (2026-12-03)
-
-Measured on PostgreSQL 15.20. The gap tests are in
-`tests/backlog/test_rp_found_rp1451.py`.
-
-- [ ] **DROP TABLE of a partitioned table reports each partition's
-      dependants on their own.** With a view `xv` over `xk` and `xv2` over
-      its partition `xk2`, PostgreSQL's RESTRICT `drop table xk` is one
-      refusal, `cannot drop table xk because other objects depend on it`,
-      DETAIL `view xv2 depends on table xk2` then `view xv depends on table
-      xk`, and CASCADE is one notice, `drop cascades to 2 other objects`.
-      Here the RESTRICT refusal is the partition's own (`cannot drop table
-      xk2`, `xv` unnamed), and CASCADE sends one notice per table: the DROP
-      TABLE arm drops each partition by a DROP TABLE of its own before it
-      walks the parent's dependants. The fix walks the whole tree first, as
-      DROP SCHEMA now does through `partitions_of` (RP-1451), and settles
-      the order PostgreSQL's `findDependentObjects` reaches them in.
-      Verify: tests/backlog/test_rp_found_rp1451.py::test_drop_table_reports_its_partitions_dependants_once
-      Backlog-ID: RP-1968
-
 ## Found while working RP-1449 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
