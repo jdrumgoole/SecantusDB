@@ -203,10 +203,31 @@ weekly validation green on a dispatch.
      Dispatch 50558949157: C 790 of 841, C++ 892 of 901, every test
      reported. Two C failures are new since the 2026-10-16 report: see the
      hand-offs.
-3. Leftovers: not started.
+3. Leftovers: done. No validation-report PRs were open by 2026-12-20; the
+   dependabot bump is merged; the Mac's main checkout is at `origin/main`.
+   The diagnostic branches left (`rp-1100-diag2`, `rp-1100-diag3`,
+   `rp-1652-diag`, `rp-1876-diag`, `rp-2001-diag`) belong to items still
+   open, so they stay.
 4. Baseline, Linux (`main`'s CI verify at `79879c4ab`): RM 6 OPEN, 51
-   UNCHECKED; RP 354 OPEN, 34 UNCHECKED, 1 ELSEWHERE. macOS: to run.
-   Windows: not reachable from the Mac.
+   UNCHECKED; RP 354 OPEN, 34 UNCHECKED, 1 ELSEWHERE. macOS (the
+   12-core Mac, `verify --file backlog-rust-postgres.md --regressions`
+   in `gate_pg.sh`, on RP-1579's branch over `dd87c2ce0`): RP 354 OPEN,
+   34 UNCHECKED, 1 ELSEWHERE, 1 FIXED?, 4 REGRESSED. Where it differs from
+   Linux:
+   - RP-1546 passes here and is open on Linux: its oids are the macOS
+     reference's, so it is Linux's to close;
+   - RP-2123's memory test failed here, debug and release alike: a real
+     leak of about 10 KB per finished session, macOS only. Fixed by #3874;
+   - RP-2125 needs a `secantusd-mdb` build, which a PostgreSQL gate
+     worktree does not make;
+   - RP-1763 fails against the shared PG15 on 5415, whose `postgres`
+     database has `citext` and `pg_trgm` installed. It passes on a clean
+     cluster;
+   - RP-1765 missed its 10% bound under the gate's load, and passed 3 of
+     3 alone.
+
+   The MongoDB server's macOS baseline is the MongoDB session's. Windows
+   is not reachable from the Mac.
 
 ### Phase 1 -- correctness, durability, security
 
@@ -445,6 +466,14 @@ A line here is a finding one platform or server session cannot fix itself
   `txn_bytes_dirty` is at most 0.75 of `cache_bytes_dirty_leaf`, so dirty
   bytes the transaction does not own (a non-logged oplog written on another
   session is the first suspect) can decide it.
+- MongoDB server, Linux CI (`mdb-binary (backlog)`, run 50587056796 job
+  156092552547, 2026-12-20, on PR #3872, which changes only the PostgreSQL
+  server; found by the Mac's PostgreSQL session): RM-711's regression test
+  `tests/backlog/test_rm_bucket_catalog.py::test_idle_buckets_expire_past_the_memory_threshold`
+  answered `fewer_buckets_than_opened: False` -- the catalog still held all
+  21 buckets past the memory threshold. The rerun (job 156102257466) passed,
+  so an expiry that depends on timing or on when the memory accounting
+  (RM-710) is read.
 
 ## 7. Decisions (Joe, 2026-12-20)
 

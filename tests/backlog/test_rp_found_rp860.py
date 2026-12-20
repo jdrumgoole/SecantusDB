@@ -1175,7 +1175,7 @@ def test_a_write_that_waited_for_an_index_keys_its_row(
     assert _write_after_an_index(dsn, isolation, write) == "23505"
 
 
-@pytest.mark.backlog("RP-1775")
+@pytest.mark.backlog_fixed("RP-1775")
 @pytest.mark.parametrize("write", ["insert into zw1459.d values (5)", "select zw1459.f(5)"])
 def test_a_repeatable_read_write_keys_an_index_made_after_its_snapshot(
     dsn: str, write: str
@@ -1183,10 +1183,10 @@ def test_a_repeatable_read_write_keys_an_index_made_after_its_snapshot(
     """Under REPEATABLE READ a write keeps an index made after the
     transaction's snapshot: PostgreSQL reads its catalog apart from the
     snapshot, so a second row of the key is 23505 on PostgreSQL 15.20 (a
-    private cluster). Here the storage reads the catalog through the
-    transaction's snapshot, the write's row is left out of the UNIQUE
-    expression index, and the duplicate goes in (`INSERT 0 1`). Found
-    while working RP-1459."""
+    private cluster). The storage read the catalog through the
+    transaction's snapshot, the write's row was left out of the UNIQUE
+    expression index, and the duplicate went in (`INSERT 0 1`), until
+    RP-1775 read it committed for a write. Found while working RP-1459."""
     assert _write_after_an_index(dsn, "repeatable read", write) == "23505"
 
 
@@ -1377,3 +1377,85 @@ def test_client_min_messages_withholds_a_notice(dsn: str) -> None:
         c.execute("drop table if exists p1052_missing")
         c.execute("do $$ begin raise notice 'n1052'; raise warning 'w1052'; end $$")
     assert seen == [("WARNING", "w1052")]
+
+
+# A table with one row (7), a REPEATABLE READ transaction whose snapshot
+# predates another session's committed `create unique index`, and the
+# write it then makes; then what other statements answer once it ends.
+# Measured on PostgreSQL 15.20 (a private cluster), for a plain index and
+# an expression one alike: the write's answer, the later statements', and
+# the table's rows.
+RR_AFTER_AN_INDEX = {
+    "insert a new key": (
+        "insert into zq1775.d values (5)",
+        ["insert into zq1775.d values (5)"],
+        ("ok", ["23505"], [(5,), (7,)]),
+    ),
+    "insert the key of an older row": (
+        "insert into zq1775.d values (7)",
+        [],
+        ("23505", [], [(7,)]),
+    ),
+    "delete": (
+        "delete from zq1775.d where a = 7",
+        ["insert into zq1775.d values (7)"],
+        ("ok", ["INSERT 0 1"], [(7,)]),
+    ),
+    "update": (
+        "update zq1775.d set a = 8 where a = 7",
+        ["insert into zq1775.d values (7)", "insert into zq1775.d values (8)"],
+        ("ok", ["INSERT 0 1", "23505"], [(7,), (8,)]),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1775")
+@pytest.mark.parametrize("index", ["(a)", "((a + 0))"])
+@pytest.mark.parametrize("case", list(RR_AFTER_AN_INDEX))
+def test_a_repeatable_read_write_after_an_index(dsn: str, index: str, case: str) -> None:
+    """A REPEATABLE READ write once another session's unique index has
+    committed: its row is keyed, and a key an older row holds is a
+    duplicate, as on PostgreSQL. A delete or an update of a row the build
+    keyed must remove the build's entry, which the transaction's snapshot
+    does not see: WiredTiger refuses that as a write conflict, so the
+    write is a serialization failure (40001) that changes nothing, where
+    PostgreSQL -- whose index entries carry no visibility -- answers ok.
+    Either way no stale key is left: nothing is refused, or let in, that
+    PostgreSQL's table would not refuse or let in."""
+    write, after, (want, want_after, want_rows) = RR_AFTER_AN_INDEX[case]
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop schema if exists zq1775 cascade")
+        c.execute("create schema zq1775")
+        c.execute("create table zq1775.d (a int)")
+        c.execute("insert into zq1775.d values (7)")
+        w = psycopg.connect(dsn)
+        try:
+            w.execute("set transaction isolation level repeatable read")
+            w.execute("select count(*) from zq1775.d")
+            c.execute(f"create unique index zq1775_u on zq1775.d {index}")
+            try:
+                w.execute(write)
+                w.commit()
+                got = "ok"
+            except psycopg.Error as e:
+                got = e.sqlstate
+                w.rollback()
+            outs: list[object] = []
+            for q in after:
+                try:
+                    outs.append(c.execute(q).statusmessage)
+                except psycopg.Error as e:
+                    outs.append(e.sqlstate)
+            rows = c.execute("select a from zq1775.d order by a").fetchall()
+        finally:
+            w.close()
+            c.execute("drop schema zq1775 cascade")
+    refused = {
+        # Row 7 is still there, so its key is still taken.
+        "delete": (["23505"], [(7,)]),
+        "update": (["23505", "INSERT 0 1"], [(7,), (8,)]),
+    }
+    if case in refused and got == "40001":
+        assert (outs, rows) == refused[case]
+        return
+    assert (got, outs, rows) == (want, want_after, want_rows)

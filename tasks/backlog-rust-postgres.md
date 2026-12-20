@@ -5991,25 +5991,6 @@ gap tests are in `tests/backlog/test_rp_found_rp860.py`.
       constraint (`generate_partition_qual`); a second does not.
       Verify: tests/backlog/test_rp_found_rp860.py::test_a_statement_a_function_runs_locks_what_it_reads
       Backlog-ID: RP-1773
-- [ ] **A REPEATABLE READ write leaves its row out of an index made after its snapshot.**
-      A transaction under REPEATABLE READ that took its snapshot (`select
-      1`), then wrote a row once another session's `create unique index
-      on d ((a + 0))` had committed, left the row out of the index here, so
-      a second row of the key went in (`INSERT 0 1`); PostgreSQL 15.20 (a
-      private cluster) refuses it, 23505, whether the write is the client's
-      or a function's. PostgreSQL reads its catalog apart from the
-      transaction's snapshot (relcache, catalog snapshots); this server's
-      storage reads the index list through it (`list_indexes_shared` on the
-      transaction's session), and an index the snapshot does not see is
-      not maintained. A silent loss of a UNIQUE guarantee. At READ
-      COMMITTED the statement's fresh snapshot sees the index, and a write
-      that waited for the index's lock moves onto one (RP-1459); under
-      REPEATABLE READ the data snapshot must stay. The faithful fix reads
-      the index catalog committed, not through the snapshot, for writes
-      (as `CatalogSnapshot` is), in `secantus-storage`; the MongoDB server
-      links it.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_repeatable_read_write_keys_an_index_made_after_its_snapshot
-      Backlog-ID: RP-1775
 
 ## Found while working RP-751 (2026-11-10)
 

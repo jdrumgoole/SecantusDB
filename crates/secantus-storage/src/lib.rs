@@ -1154,9 +1154,72 @@ fn effective_placement(
     mdb_catalog::read_placement(session, db, coll)
 }
 
-/// The ident of index `name`'s table on `(db, coll)`, as `session` sees it.
+/// The ident of index `name`'s table on `(db, coll)`, as `session` sees it
+/// -- or, while a write that maintains the committed catalog's indexes runs
+/// on this thread ([`WriteCatalog`]), as that catalog has it.
 fn index_ident(session: &Session, db: &str, coll: &str, name: &str) -> Result<Option<String>> {
+    let committed = WRITE_CATALOG.with(|w| {
+        w.borrow()
+            .iter()
+            .rev()
+            .find(|(d, c, _)| d == db && c == coll)
+            .and_then(|(_, _, indexes)| indexes.get(name).cloned())
+    });
+    if committed.is_some() {
+        return Ok(committed);
+    }
     Ok(effective_placement(session, db, coll)?.and_then(|p| p.indexes.get(name).cloned()))
+}
+
+/// `(db, collection, index name -> index table ident)`.
+type CommittedIndexTables = (String, String, BTreeMap<String, String>);
+
+thread_local! {
+    /// The committed index tables of the collections a write on this thread
+    /// maintains by the committed catalog ([`Storage::write_index_descs`]),
+    /// innermost last.
+    static WRITE_CATALOG: std::cell::RefCell<Vec<CommittedIndexTables>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While alive, [`index_ident`] answers `(db, coll)`'s indexes from the
+/// committed catalog: a write keeps every index committed, its snapshot's
+/// or not (RP-1775).
+struct WriteCatalog {
+    entered: bool,
+}
+
+/// Is a write on this thread maintaining `(db, coll)`'s indexes by the
+/// committed catalog ([`WriteCatalog`])?
+fn write_catalog_entered(db: &str, coll: &str) -> bool {
+    WRITE_CATALOG.with(|w| w.borrow().iter().any(|(d, c, _)| d == db && c == coll))
+}
+
+impl WriteCatalog {
+    fn none() -> Self {
+        WriteCatalog { entered: false }
+    }
+
+    fn enter(committed: &Session, db: &str, coll: &str) -> Result<Self> {
+        let indexes = effective_placement(committed, db, coll)?
+            .map(|p| p.indexes)
+            .unwrap_or_default();
+        WRITE_CATALOG.with(|w| {
+            w.borrow_mut()
+                .push((db.to_string(), coll.to_string(), indexes))
+        });
+        Ok(WriteCatalog { entered: true })
+    }
+}
+
+impl Drop for WriteCatalog {
+    fn drop(&mut self) {
+        if self.entered {
+            WRITE_CATALOG.with(|w| {
+                w.borrow_mut().pop();
+            });
+        }
+    }
 }
 
 /// A cursor on index `name`'s own table (`index-<UUID>`) of `(db, coll)`.
@@ -14014,6 +14077,21 @@ impl Storage {
     fn op_session(&self) -> Result<OpSession<'_>> {
         let p = ACTIVE_TXN_SESSION.with(|c| c.get());
         if p.is_null() {
+            self.pooled_session()
+        } else {
+            // SAFETY: `with_user_transaction` installs this pointer to a `Session`
+            // it owns, for the strict duration of the closure running on THIS
+            // thread, and clears it before returning — so the referent outlives
+            // every `op_session` call the statement makes. The per-transaction
+            // mutex in the command layer guarantees no concurrent access.
+            Ok(OpSession::Txn(unsafe { &*p }))
+        }
+    }
+
+    /// An autocommit session from the pool, whatever transaction this thread
+    /// has installed: a read of the committed catalog.
+    fn pooled_session(&self) -> Result<OpSession<'_>> {
+        {
             let idle = self.op_pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let session = match idle {
                 Some((session, stale)) => {
@@ -14026,13 +14104,6 @@ impl Storage {
                 None => self.conn.open_session()?,
             };
             Ok(OpSession::Pooled(Some(session), &self.op_pool))
-        } else {
-            // SAFETY: `with_user_transaction` installs this pointer to a `Session`
-            // it owns, for the strict duration of the closure running on THIS
-            // thread, and clears it before returning — so the referent outlives
-            // every `op_session` call the statement makes. The per-transaction
-            // mutex in the command layer guarantees no concurrent access.
-            Ok(OpSession::Txn(unsafe { &*p }))
         }
     }
 
@@ -15910,7 +15981,7 @@ impl Storage {
                 self.create_for_write(&session, db, coll)?;
                 let meta = coll_meta(&session, db, coll)?;
                 // Reject unique-index violations before writing anything.
-                let descs = self.index_descs(&session, db, coll)?;
+                let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
                 if let Some((code, errmsg)) = geo_key_problem(&doc, &descs, self.mongod_keys()) {
                     return Err(StorageError::QueryError {
                         code,
@@ -16168,7 +16239,7 @@ impl Storage {
                 if registered.is_none() {
                     self.create_for_write(&session, db, coll)?;
                 }
-                let descs = self.index_descs_cached(&session, db, coll)?;
+                let (descs, _catalog) = self.write_index_descs_cached(&session, db, coll)?;
                 let ns = format!("{db}.{coll}");
                 let oplog_on = self.enable_oplog;
                 let timeseries = self.is_timeseries(&session, db, coll)?;
@@ -16618,7 +16689,7 @@ impl Storage {
 
                 // Reject unique-index violations before mutating anything (the doc's own
                 // existing entries are excluded by its id_key).
-                let descs = self.index_descs(&session, db, coll)?;
+                let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
                 if let Some((code, errmsg)) = geo_key_problem(&doc, &descs, self.mongod_keys()) {
                     return Err(StorageError::QueryError {
                         code,
@@ -16729,7 +16800,7 @@ impl Storage {
                 self.observe(db, coll, || ObservedOp::Delete(old_blob.to_vec()));
                 note_deleted(db, coll, &old_blob);
                 let old_doc = decode_doc(&old_blob)?;
-                let descs = self.index_descs(&session, db, coll)?;
+                let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
                 // `delete_by_id` is a bare-`_id` path (not used for timeseries).
                 self.delete_index_entries(&session, db, coll, &old_doc, &descs, &recordid)?;
                 self.count_index_keys(&session, db, coll, Some(&old_doc), None, &descs)?;
@@ -19290,6 +19361,31 @@ impl Storage {
         self.list_indexes_shared(db, coll).map(Arc::unwrap_or_clone)
     }
 
+    /// [`Self::list_indexes_shared`] as a write sees it: the latest committed
+    /// catalog with the transaction's own changes, not the transaction's
+    /// data snapshot (see [`Self::write_index_descs`], RP-1775). What a
+    /// write derives from the index list -- an expression index's key field
+    /// -- reads it here.
+    pub fn list_write_indexes(&self, db: &str, coll: &str) -> Result<Arc<Vec<Document>>> {
+        {
+            let session = self.op_session()?;
+            if self.sees_write_index_catalog(&session, db, coll) {
+                drop(session);
+                return self.list_indexes_shared(db, coll);
+            }
+        }
+        let committed = self.pooled_session()?;
+        let same_table = {
+            let session = self.op_session()?;
+            effective_placement(&committed, db, coll)?.map(|p| p.ident)
+                == effective_placement(&session, db, coll)?.map(|p| p.ident)
+        };
+        if !same_table {
+            return self.list_indexes_shared(db, coll);
+        }
+        Ok(Arc::new(self.read_list_indexes(&committed, db, coll)?))
+    }
+
     /// [`Self::list_indexes`] without the copy: the cached list itself, for
     /// a caller that only reads it (the PostgreSQL server asks on every row
     /// it writes, and copying the list was most of the cost -- RP-014).
@@ -20877,7 +20973,7 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     fn claim_unique_key(
         &self,
-        _session: &Session,
+        session: &Session,
         cur: &Cursor,
         (db, coll): (&str, &str),
         desc: &IndexDesc,
@@ -20929,6 +21025,9 @@ impl Storage {
                 return Err(duplicate());
             }
             more = cur.next()?;
+        }
+        if self.committed_entry_held(session, (db, coll), desc, &prefix, Some(recordid))? {
+            return Err(duplicate());
         }
         Ok(())
     }
@@ -21064,9 +21163,72 @@ impl Storage {
                     }
                     more = cur.next()?;
                 }
+                if self.committed_entry_held(session, (db, coll), desc, &exact, exclude_recordid)? {
+                    return Ok(Some(with_bindata_order(desc.key_order, || {
+                        UniqueConflict::new(
+                            format!("{db}.{coll}"),
+                            &desc.name,
+                            &desc.key_spec,
+                            candidate,
+                            &kb,
+                            desc.collation.as_ref(),
+                        )
+                    })));
+                }
             }
         }
         Ok(None)
+    }
+
+    /// For a write maintaining `(db, coll)`'s indexes by the committed
+    /// catalog ([`WriteCatalog`]): does a committed entry of `desc` under
+    /// `prefix` belong to a row other than `exclude`? An index built after
+    /// the transaction's snapshot (RP-1775) holds entries -- every row
+    /// committed when it ran -- the snapshot does not see, and its build
+    /// claimed no prefix keys. As `_bt_check_unique` reads the heap with a
+    /// dirty snapshot, they are looked at committed; a later commit's
+    /// entries claimed the prefix, which the claim meets as a conflict.
+    fn committed_entry_held(
+        &self,
+        session: &Session,
+        (db, coll): (&str, &str),
+        desc: &IndexDesc,
+        prefix: &[u8],
+        exclude: Option<&RecordId>,
+    ) -> Result<bool> {
+        if !write_catalog_entered(db, coll) {
+            return Ok(false);
+        }
+        let Some(ident) = index_ident(session, db, coll, &desc.name)? else {
+            return Err(index_gone());
+        };
+        // An index the snapshot holds was read through the snapshot, which
+        // sees this transaction's own deletes; only one built after it has
+        // entries the snapshot cannot see.
+        let snapshot_ident = effective_placement(session, db, coll)?
+            .and_then(|p| p.indexes.get(&desc.name).cloned());
+        if snapshot_ident.as_deref() == Some(ident.as_str()) {
+            return Ok(false);
+        }
+        let committed = self.pooled_session()?;
+        let cur = match committed.open_cursor(&mdb_catalog::table_uri(&ident), None) {
+            Ok(c) => c,
+            Err(e) if e.is_missing_table() => return Err(index_gone()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut more = seek_ge(&cur, prefix)?;
+        while more {
+            let (held, rid) =
+                cur.with_key_u(|k| (k.starts_with(prefix), ixkeys::entry_rid(k, desc.rid_bytes)))?;
+            if !held {
+                break;
+            }
+            if rid.is_none() || rid.as_ref() != exclude {
+                return Ok(true);
+            }
+            more = cur.next()?;
+        }
+        Ok(false)
     }
 
     /// Write one index entry with `cur` (opened `overwrite=false` on the
@@ -21346,6 +21508,90 @@ impl Storage {
                 desc
             })
             .collect())
+    }
+
+    /// The indexes a write maintains: PostgreSQL's catalog snapshot -- the
+    /// latest committed catalog with the transaction's own changes -- never
+    /// the transaction's data snapshot (RP-1775). A REPEATABLE READ
+    /// transaction whose snapshot predates another session's committed
+    /// CREATE INDEX wrote as though the index were not there: its rows were
+    /// left out of it (a UNIQUE index then took a duplicate), and a key it
+    /// deleted or moved stayed in it. Reads keep the snapshot's list: an
+    /// index built after the snapshot holds no entry the snapshot can see.
+    ///
+    /// The guard keeps the committed tables of `(db, coll)`'s indexes for
+    /// the write's cursors ([`index_ident`]) until it drops: an index built
+    /// after the snapshot has no table in the snapshot's catalog.
+    fn write_index_descs(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+    ) -> Result<(Vec<IndexDesc>, WriteCatalog)> {
+        if self.sees_write_index_catalog(session, db, coll) {
+            return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
+        }
+        let committed = self.pooled_session()?;
+        // Only over the same table: a collection rewritten since the
+        // snapshot (a new table) has indexes over the new table's rows, not
+        // the rows this write puts in the table its snapshot names.
+        let mine = effective_placement(session, db, coll)?;
+        let theirs = effective_placement(&committed, db, coll)?;
+        if mine.as_ref().map(|p| &p.ident) != theirs.as_ref().map(|p| &p.ident) {
+            return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
+        }
+        // Nothing built or dropped since the snapshot: its own catalog is
+        // the committed one, and its own reads see its own deletes.
+        if mine.as_ref().map(|p| &p.indexes) == theirs.as_ref().map(|p| &p.indexes) {
+            return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
+        }
+        let catalog = WriteCatalog::enter(&committed, db, coll)?;
+        Ok((self.index_descs(&committed, db, coll)?, catalog))
+    }
+
+    /// [`Self::write_index_descs`] through the descriptor cache when the
+    /// transaction's own view is the write's.
+    fn write_index_descs_cached(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+    ) -> Result<(Arc<Vec<IndexDesc>>, WriteCatalog)> {
+        if self.sees_write_index_catalog(session, db, coll) {
+            return Ok((
+                self.index_descs_cached(session, db, coll)?,
+                WriteCatalog::none(),
+            ));
+        }
+        let (descs, catalog) = self.write_index_descs(session, db, coll)?;
+        Ok((Arc::new(descs), catalog))
+    }
+
+    /// Whether `session`'s own read of `(db, coll)`'s index catalog is the
+    /// catalog snapshot a write maintains: outside a transaction (its read
+    /// is the committed catalog), in one whose snapshot is still the
+    /// settled catalog, or in one that changed the collection's catalog
+    /// itself -- its own DDL, which only its own session sees.
+    fn sees_write_index_catalog(&self, session: &Session, db: &str, coll: &str) -> bool {
+        // The PostgreSQL server's stores only: mongod refuses a transaction
+        // the use of a collection whose catalog changed after its snapshot,
+        // which is the MongoDB server's to model.
+        if !self.sql_rows || !std::ptr::eq(session, ACTIVE_TXN_SESSION.with(|c| c.get())) {
+            return true;
+        }
+        if self.planner_shared_gen(session).is_some() || deferred_row(session, db, coll).is_some() {
+            return true;
+        }
+        let Some(hp) = Self::active_handle() else {
+            return true;
+        };
+        // SAFETY: see `active_handle`; a shared read.
+        let handle = unsafe { &*hp };
+        handle.planner_reset
+            || handle
+                .planner_colls
+                .iter()
+                .any(|(d, c)| d == db && c == coll)
     }
 
     /// The catalog generation under which a read of the catalog through
@@ -24889,7 +25135,7 @@ impl Storage {
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         let ns = format!("{db}.{coll}");
-        let descs = self.index_descs(session, db, coll)?;
+        let (descs, _catalog) = self.write_index_descs(session, db, coll)?;
         let oplog_on = self.enable_oplog;
         let preimages_on = oplog_on && pre_post_images_enabled(session, db, coll)?;
         let ui = if oplog_on {
@@ -25091,7 +25337,7 @@ impl Storage {
             self.with_statement_txn(&session, || {
                 self.create_for_write(&session, db, coll)?;
                 let ns = format!("{db}.{coll}");
-                let descs = self.index_descs(&session, db, coll)?;
+                let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
                 let oplog_on = self.enable_oplog;
                 let preimages_on = oplog_on && pre_post_images_enabled(&session, db, coll)?;
                 let ui = if oplog_on {
@@ -25860,7 +26106,7 @@ impl Storage {
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
-        let descs = self.index_descs(session, db, coll)?;
+        let (descs, _catalog) = self.write_index_descs(session, db, coll)?;
         let oplog_on = self.enable_oplog;
         let preimages_on = oplog_on && pre_post_images_enabled(session, db, coll)?;
         let ui = if oplog_on && coll_options(session, db, coll)?.is_some() {
@@ -26015,7 +26261,7 @@ impl Storage {
             let _c = self.write_guard(&lock);
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
-                let descs = self.index_descs(&session, db, coll)?;
+                let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
                 let oplog_on = self.enable_oplog;
                 let preimages_on = oplog_on && pre_post_images_enabled(&session, db, coll)?;
                 let ui = if oplog_on && coll_options(&session, db, coll)?.is_some() {
