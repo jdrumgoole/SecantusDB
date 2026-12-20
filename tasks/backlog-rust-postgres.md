@@ -7264,19 +7264,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on PostgreSQL 15.20. The gap tests are in
 `tests/backlog/test_rp_found_rp1394.py`.
 
-- [ ] **A function of `information_schema` is not found by its qualified
-      name.** `create function information_schema.f() returns int language
-      sql as 'select 1'` is made there, but `select information_schema.f()`
-      is 42883 `function information_schema.f() does not exist` and `drop
-      function information_schema.f()` 42883 `function f() does not
-      exist`; PostgreSQL 15.20 calls and drops it. Unqualified, with
-      `information_schema` on the path, both work. `routine_name`
-      (`schemas.rs`) drops the `information_schema.` qualifier, as that
-      schema was taken to hold only built-ins (RP-143), so the lookup asks
-      for a bare `f` the function is not stored under; keeping it needs
-      the built-ins of that schema (`_pg_expandarray`, ...) told apart.
-      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_function_by_qualified_name
-      Backlog-ID: RP-1874
 - [ ] **A view of `information_schema` is not found by its bare name on the
       path.** After `set search_path = information_schema` (or `public,
       information_schema`), `select count(*) > 0 from tables` is 42P01

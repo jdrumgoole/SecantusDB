@@ -61,10 +61,10 @@ def test_written_information_schema_table_is_made_there(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1874")
+@pytest.mark.backlog_fixed("RP-1874")
 def test_information_schema_function_by_qualified_name(rust_pg: Any) -> None:
-    """A function made in `information_schema` is called and dropped by its qualified
-    name."""
+    """A function made in `information_schema` was called and dropped by its
+    qualified name."""
     check(
         rust_pg,
         [
