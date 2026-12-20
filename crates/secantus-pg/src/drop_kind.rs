@@ -175,6 +175,8 @@ impl PgHandler {
             // Index names are kept per table: one the DROP INDEX finds is
             // its index, whatever else shares the name.
             if right == RelKind::Index && self.find_index_by_name(name)?.is_some() {
+                // `RangeVarCallbackForDropRelation`'s owner test (RP-1655).
+                self.check_drop_owner(name, RelKind::Index)?;
                 present.push(name.clone());
                 continue;
             }
@@ -198,7 +200,11 @@ impl PgHandler {
                     None,
                 ),
                 None => return Err(drop_nonexistent(name, right)),
-                Some(kind) if kind == right => present.push(name.clone()),
+                Some(kind) if kind == right => {
+                    // The kind first, then the owner, name by name (RP-1655).
+                    self.check_drop_owner(name, kind)?;
+                    present.push(name.clone());
+                }
                 Some(wrong) => return Err(drop_wrong_type(name, wrong, right)),
             }
         }

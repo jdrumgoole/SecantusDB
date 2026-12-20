@@ -268,6 +268,9 @@ impl PgHandler {
                 kinds,
                 if_not_exists,
             } => {
+                // `CreateStatistics`: the table's owner, before the name is
+                // looked for (RP-1655).
+                self.check_owns_relation(&table, None)?;
                 if self.catalog_doc(STATISTICS_COLLECTION, &name).is_some() {
                     let msg = format!("statistics object \"{name}\" already exists");
                     if if_not_exists {
@@ -310,6 +313,7 @@ impl PgHandler {
                     }
                     return Err(Self::user_error("42704", format!("{what} does not exist")));
                 };
+                self.check_statistics_owner(&doc, &name)?;
                 if let Some(to) = rename {
                     if self.catalog_doc(STATISTICS_COLLECTION, &to).is_some() {
                         return Err(Self::user_error(
@@ -327,26 +331,23 @@ impl PgHandler {
                 done()
             }
             CatalogOp::DropStatistics { names, if_exists } => {
-                if !if_exists {
-                    if let Some(missing) = names
-                        .iter()
-                        .find(|n| self.catalog_doc(STATISTICS_COLLECTION, n).is_none())
-                    {
-                        return Err(Self::user_error(
-                            "42704",
-                            format!("statistics object \"{missing}\" does not exist"),
-                        ));
-                    }
-                }
+                // `RemoveObjects`: each name in order is found (or, under IF
+                // EXISTS, skipped with its notice) and its owner checked
+                // (RP-1655) before any is dropped.
+                let mut found = Vec::with_capacity(names.len());
                 for name in &names {
-                    if self.catalog_doc(STATISTICS_COLLECTION, name).is_none() {
+                    let Some(doc) = self.catalog_doc(STATISTICS_COLLECTION, name) else {
                         let what = format!("statistics object \"{name}\"");
                         if if_exists {
                             self.missing_notice(what);
                             continue;
                         }
                         return Err(Self::user_error("42704", format!("{what} does not exist")));
-                    }
+                    };
+                    self.check_statistics_owner(&doc, name)?;
+                    found.push(name);
+                }
+                for name in found {
                     self.delete_type_doc(STATISTICS_COLLECTION, name)?;
                     self.forget_statext_data(name, None)?;
                 }

@@ -106,6 +106,7 @@ mod objaddr;
 mod object_acl;
 mod opclasses;
 mod owned;
+mod owner_checks;
 mod parallel_paths;
 mod parameter_acl;
 mod partition;
@@ -21146,6 +21147,7 @@ impl PgHandler {
 
     fn check_sql_privileges_inner(&self, sql: &str) -> PgWireResult<()> {
         self.check_matviews_populated(sql)?;
+        self.check_lookup_owner(sql)?;
         let role = self.current_role_name();
         self.check_schema_create(&role, sql)?;
         self.check_builtin_execute(&role, sql)?;
@@ -23160,13 +23162,17 @@ impl PgHandler {
     ) -> PgWireResult<()> {
         use std::sync::atomic::Ordering::Relaxed;
         let vacuum = command == "VACUUM";
+        // `vacuum_is_relation_owner` (RP-1655): a relation the role may not
+        // process is skipped with a WARNING.
         let named: Vec<(String, Vec<String>)> = if tables.is_empty() {
+            let every = self.vacuum_all_warnings(vacuum);
             self.all_table_defs()?
                 .into_iter()
+                .filter(|d| every || self.current_role_owns(&self.table_owner(d)))
                 .map(|d| (d.name, Vec::new()))
                 .collect()
         } else {
-            tables.to_vec()
+            self.vacuum_owned_named(vacuum, tables)?
         };
         // `expand_vacuum_rel`: a partitioned table brings its partitions,
         // each a relation of its own. (Every table already is, when none
@@ -24132,6 +24138,8 @@ impl PgHandler {
                 };
                 check_kind(&Self::comment_relation(names), right)?;
                 let (name, mut def) = table_of(names)?;
+                // `check_object_ownership`, once the object is found (RP-1655).
+                self.check_owns_relation(&name, Some(kind))?;
                 // `CreateComments` of a NULL where there is none writes
                 // nothing.
                 if comment.is_none() && def.comment().is_none() {
@@ -24158,6 +24166,11 @@ impl PgHandler {
                         .ok_or_else(|| missing_column(&name));
                 }
                 let (name, mut def) = table_of(rel)?;
+                if !def.columns.iter().any(|c| c.name == *col) {
+                    return Err(missing_column(&name));
+                }
+                // `check_object_ownership(OBJECT_COLUMN)` (RP-1655).
+                self.check_owns_relation(&name, Some("relation"))?;
                 let Some(c) = def.columns.iter_mut().find(|c| c.name == *col) else {
                     return Err(missing_column(&name));
                 };
@@ -24230,6 +24243,8 @@ impl PgHandler {
                         format!("constraint \"{con}\" for table \"{name}\" does not exist"),
                     ))));
                 }
+                // `check_object_ownership(OBJECT_TABCONSTRAINT)` (RP-1655).
+                self.check_owns_relation(&name, Some("relation"))?;
                 self.rewrite_catalog(&name, &def)
             }
             "index" => {
@@ -24264,6 +24279,11 @@ impl PgHandler {
                 let Some(ix) = found else {
                     return Err(missing_relation(&names.join(".")));
                 };
+                // `check_object_ownership(OBJECT_INDEX)`: the index's table's
+                // owner (RP-1655).
+                if !self.current_role_owns(&self.table_owner(&ix.table)) {
+                    return Err(owner_checks::not_owner("index", &ix.name));
+                }
                 let key = Self::index_comment_key(ix);
                 self.put_comment_doc(
                     Self::INDEX_COMMENT_COLLECTION,
@@ -24431,6 +24451,23 @@ impl PgHandler {
                         "3F000",
                         format!("schema \"{name}\" does not exist"),
                     ));
+                }
+                // `check_object_ownership` (RP-1655): a view, materialized
+                // view or sequence by its own word; a trigger by its
+                // relation's.
+                match kind {
+                    "view" | "materialized view" | "sequence" => {
+                        self.check_owns_relation(&name, Some(kind))?
+                    }
+                    "trigger" => {
+                        if let Some((_, rel)) = names.split_last() {
+                            self.check_owns_relation(
+                                &Self::comment_relation(rel),
+                                Some("relation"),
+                            )?
+                        }
+                    }
+                    _ => {}
                 }
                 let id = format!("{kind}\0{name}");
                 // A schema's removed comment is kept as a record without
@@ -26163,7 +26200,7 @@ impl PgHandler {
     }
 
     /// Every recorded policy document.
-    fn policy_docs(&self) -> Vec<Document> {
+    pub(crate) fn policy_docs(&self) -> Vec<Document> {
         self.storage
             .find_matching(self.db(), Self::POLICY_COLLECTION, &Document::new())
             .unwrap_or_default()
@@ -26297,6 +26334,9 @@ impl PgHandler {
                     }
                     return Err(missing_policy(&name, &table));
                 }
+                // `check_object_ownership(OBJECT_POLICY)`, once the policy
+                // is found (RP-1655).
+                self.check_owns_relation(&table, Some("relation"))?;
                 self.put_comment_doc(Self::POLICY_COLLECTION, &key(&table, &name), None)
             }
         }
@@ -49507,6 +49547,9 @@ impl PgHandler {
         // is threaded into the row encoder explicitly rather than read from
         // session state at encode time. `ClientEncoding` is `Copy`.
         let row_cenc = self.client_encoding();
+        // The owner checks PostgreSQL makes in the lookup callbacks, before
+        // the statement's own work (RP-1655, `owner_checks`).
+        self.check_owner_for(&stmt)?;
         match stmt {
             // Reached only from a statement another runs (a function body's):
             // the session-level path handles them before `execute`.
@@ -57689,6 +57732,48 @@ impl PgHandler {
                         return Err(Self::relation_missing(index));
                     }
                 }
+                // Who may REINDEX (RP-1655): a table's owner
+                // (`RangeVarCallbackOwnsTable`), an index's table's owner
+                // (`RangeVarCallbackForReindexIndex`), the schema's or the
+                // database's owner for REINDEX SCHEMA / DATABASE / SYSTEM
+                // (`ReindexMultipleTables`).
+                if command.starts_with("REINDEX") {
+                    for (table, _) in &tables {
+                        self.check_owns_relation(table, None)?;
+                    }
+                    for index in &indexes {
+                        if let Some(ix) = self
+                            .index_relations()
+                            .into_iter()
+                            .find(|ix| names_index(ix, index))
+                        {
+                            if !self.current_role_owns(&self.table_owner(&ix.table)) {
+                                return Err(owner_checks::not_owner("index", &ix.name));
+                            }
+                        }
+                    }
+                    if let (Some(schema), "REINDEX SCHEMA") = (&schema, command.as_str()) {
+                        if secantus_pgplan::schemas::schema_exists(schema) {
+                            let owner = self
+                                .schema_owner_name(schema)
+                                .unwrap_or_else(|| self.session_user_name());
+                            if !self.current_role_owns(&owner) {
+                                return Err(Self::user_error(
+                                    "42501",
+                                    format!("must be owner of schema {schema}"),
+                                ));
+                            }
+                        }
+                    }
+                    if matches!(command.as_str(), "REINDEX DATABASE" | "REINDEX SYSTEM")
+                        && !self.current_role_owns_database()
+                    {
+                        return Err(Self::user_error(
+                            "42501",
+                            format!("must be owner of database {}", self.db()),
+                        ));
+                    }
+                }
                 // An index a failed CONCURRENTLY build left is built and
                 // made ready, or passed over by CONCURRENTLY (RP-1454).
                 if command.starts_with("REINDEX") {
@@ -57825,6 +57910,27 @@ impl PgHandler {
                 for t in &tables {
                     if self.lookup(t).is_none() {
                         return Err(Self::relation_missing(t));
+                    }
+                    // `LockTableAclCheck` (RP-1655): SELECT for ACCESS SHARE;
+                    // INSERT, UPDATE, DELETE or TRUNCATE for ROW EXCLUSIVE;
+                    // UPDATE, DELETE or TRUNCATE for anything stronger.
+                    let role = self.current_role_name();
+                    let wanted: &[&str] = match mode {
+                        table_locks::ACCESS_SHARE => &["SELECT"],
+                        table_locks::ROW_EXCLUSIVE => &["INSERT", "UPDATE", "DELETE", "TRUNCATE"],
+                        _ => &["UPDATE", "DELETE", "TRUNCATE"],
+                    };
+                    if !wanted
+                        .iter()
+                        .any(|p| self.privilege_held(&role, t, p, "table", false))
+                    {
+                        return Err(Self::user_error(
+                            "42501",
+                            format!(
+                                "permission denied for table {}",
+                                secantus_pgplan::schemas::relname_of(t)
+                            ),
+                        ));
                     }
                     self.log_access_exclusive_lock(t, mode);
                     let got = table_locks::acquire(

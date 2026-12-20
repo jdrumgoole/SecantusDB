@@ -160,6 +160,19 @@ impl PgHandler {
                 "Views cannot have row-level BEFORE or AFTER triggers.",
             ));
         }
+        // `CreateTriggerFiringOn`: the TRIGGER privilege on the relation,
+        // after its kind, before the function is looked up (RP-1655).
+        let kind = if is_view { "view" } else { "table" };
+        let role = self.current_role_name();
+        if !self.privilege_held(&role, &def.table, "TRIGGER", kind, false) {
+            return Err(user_error(
+                "42501",
+                format!(
+                    "permission denied for {kind} {}",
+                    secantus_pgplan::schemas::relname_of(&def.table)
+                ),
+            ));
+        }
         let function = self.user_function_docs()?.into_iter().find(|d| {
             d.get_str("name") == Ok(def.function.as_str()) && d.get_i32("nargs") == Ok(0)
         });
@@ -369,6 +382,9 @@ impl PgHandler {
                 format!("trigger \"{name}\" for table \"{table}\" does not exist"),
             ));
         }
+        // `check_object_ownership(OBJECT_TRIGGER)`, once the trigger is
+        // found (RP-1655).
+        self.check_owns_relation(table, Some("relation"))?;
         self.delete_type_doc(TRIGGER_COLLECTION, &key)
     }
 

@@ -772,3 +772,76 @@ pub fn sql_creation_schemas(sql: &str) -> Vec<(String, Option<usize>)> {
 fn range_var_schema(r: &pg_query::protobuf::RangeVar) -> Option<String> {
     (r.relpersistence != "t").then(|| r.schemaname.clone())
 }
+
+/// What PostgreSQL checks the ownership of while it looks a utility
+/// statement's target up, before the statement is analysed: so a role
+/// that does not own the target is refused (42501) ahead of anything the
+/// statement itself would be refused for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerTarget {
+    /// `ALTER TABLE` / `VIEW` / `INDEX` / ... (`RangeVarCallbackForAlterRelation`)
+    /// and `CREATE INDEX` (`RangeVarCallbackOwnsRelation`): the relation's
+    /// key, named by its kind.
+    Relation(String),
+    /// `COMMENT ON RULE` / `POLICY` (`check_object_ownership`): the
+    /// relation's key, named "relation"; the rule or policy is the second
+    /// field.
+    RelationOf(String, String),
+    /// `COMMENT ON STATISTICS`: the statistics object's name as written.
+    Statistics(String),
+}
+
+/// The [`OwnerTarget`] of `sql`, a single utility statement, if it has one.
+pub fn sql_owner_target(sql: &str) -> Option<OwnerTarget> {
+    // Asked for every statement: only these three can have one.
+    let head = sql.trim_start().get(..7)?.to_ascii_lowercase();
+    if !(head.starts_with("alter") || head.starts_with("create") || head == "comment") {
+        return None;
+    }
+    let parsed = parse_tree(sql).ok()?;
+    let [raw] = parsed.stmts.as_slice() else {
+        return None;
+    };
+    let key = |r: &pg_query::protobuf::RangeVar| {
+        if r.schemaname.is_empty() {
+            crate::schemas::resolve_unqualified(&r.relname)
+        } else {
+            crate::schemas::relation_key(&r.schemaname, &r.relname)
+        }
+    };
+    let strings = |items: &[pg_query::protobuf::Node]| -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|n| match n.node.as_ref() {
+                Some(N::String(s)) => Some(s.sval.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    match raw.stmt.as_ref()?.node.as_ref()? {
+        N::AlterTableStmt(a) => Some(OwnerTarget::Relation(key(a.relation.as_ref()?))),
+        N::IndexStmt(i) => Some(OwnerTarget::Relation(key(i.relation.as_ref()?))),
+        N::CommentStmt(c) => {
+            use pg_query::protobuf::ObjectType as OT;
+            let names = match c.object.as_ref()?.node.as_ref()? {
+                N::List(l) => strings(&l.items),
+                N::String(s) => vec![s.sval.clone()],
+                _ => return None,
+            };
+            match OT::try_from(c.objtype).ok()? {
+                OT::ObjectRule | OT::ObjectPolicy => {
+                    let (name, rel) = names.split_last()?;
+                    let relation = match rel {
+                        [r] => crate::schemas::resolve_unqualified(r),
+                        [s, r] => crate::schemas::relation_key(s, r),
+                        _ => return None,
+                    };
+                    Some(OwnerTarget::RelationOf(relation, name.clone()))
+                }
+                OT::ObjectStatisticExt => Some(OwnerTarget::Statistics(names.join("."))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
