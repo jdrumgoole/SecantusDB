@@ -332,3 +332,20 @@ def test_a_relative_state_dir_with_another_cwd_records_the_exit(tmp_path: Path) 
     wait = run("wait", "--name", "away", "--timeout", "20", "--interval", "0.2")
     assert "rc=7" in wait.stdout, wait.stdout
     assert not (elsewhere / "runs").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the creation flags are Windows's")
+def test_a_windows_run_gets_a_hidden_console_not_none() -> None:
+    """A run started with DETACHED_PROCESS has no console, so every console
+    program under it opens a visible one of its own: a cmd window per run on
+    the desktop (2026-12-19). CREATE_NO_WINDOW gives it a hidden console its
+    children inherit; the two cannot be combined."""
+    spec = importlib.util.spec_from_file_location("detached_run_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    kwargs = module._detach_kwargs()
+    for flags in (kwargs["creationflags"], kwargs["_fallback"]):
+        assert flags & subprocess.CREATE_NO_WINDOW
+        assert not flags & subprocess.DETACHED_PROCESS
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
