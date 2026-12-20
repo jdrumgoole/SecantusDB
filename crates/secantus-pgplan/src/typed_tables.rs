@@ -99,6 +99,8 @@ pub enum AttributeAction {
         /// The declared array dimensions (`attndims`).
         ndims: i32,
         cascade: bool,
+        /// Where the attribute's type is written, for an error naming it.
+        location: i32,
     },
     /// `DROP ATTRIBUTE [IF EXISTS] name`.
     Drop {
@@ -136,7 +138,7 @@ pub(crate) fn plan_alter_type(
         };
         let cascade = DropBehavior::try_from(cmd.behavior) == Ok(DropBehavior::DropCascade);
         let typed =
-            |cmd: &pg_query::protobuf::AlterTableCmd| -> Result<(String, String, i32, i32)> {
+            |cmd: &pg_query::protobuf::AlterTableCmd| -> Result<(String, String, i32, i32, i32)> {
                 let Some(N::ColumnDef(cd)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else {
                     return Err(Error::Parse("ALTER TYPE attribute without a type".into()));
                 };
@@ -154,17 +156,19 @@ pub(crate) fn plan_alter_type(
                     type_name_of(tn),
                     declared_typmod(tn),
                     crate::declared_ndims(tn),
+                    tn.location,
                 ))
             };
         actions.push(match AT::try_from(cmd.subtype) {
             Ok(AT::AtAddColumn) => {
-                let (name, ty, typmod, ndims) = typed(cmd)?;
+                let (name, ty, typmod, ndims, location) = typed(cmd)?;
                 AttributeAction::Add {
                     name,
                     ty,
                     typmod,
                     ndims,
                     cascade,
+                    location,
                 }
             }
             Ok(AT::AtDropColumn) => AttributeAction::Drop {
@@ -173,7 +177,7 @@ pub(crate) fn plan_alter_type(
                 cascade,
             },
             Ok(AT::AtAlterColumnType) => {
-                let (_, ty, typmod, ndims) = typed(cmd)?;
+                let (_, ty, typmod, ndims, _) = typed(cmd)?;
                 AttributeAction::AlterType {
                     name: cmd.name.clone(),
                     ty,

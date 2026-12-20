@@ -4,7 +4,8 @@ working it: RP-1677 (a utility statement that finds its relation by name
 reached, and changed, `public`'s), RP-1678 (a statement the server runs
 itself was looked up through the session's path, so it changed another
 table of the name), RP-1679 (`RENAME CONSTRAINT` ignored IF EXISTS),
-and the open RP-1680, RP-1681, RP-1682 and RP-1683.
+RP-1681, RP-1682 (a composite type was not found as the relation it
+is), RP-1683, and the open RP-1680.
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, position)` for an error. The
@@ -362,10 +363,10 @@ REGCLASS = {
 }
 
 
-@pytest.mark.backlog("RP-1681")
+@pytest.mark.backlog_fixed("RP-1681")
 @pytest.mark.parametrize("query", REGCLASS)
 def test_name_still_reaching_public_off_path(dsn: str, query: str) -> None:
-    """Each looks its bare name up through the path."""
+    """Each looked its bare name up through the path."""
     got = answers(dsn, ["create table public.t1369 (a int)", "set search_path = s1369"], [query])
     assert got == [REGCLASS[query]]
 
@@ -389,11 +390,13 @@ COMPOSITE = {
 }
 
 
-@pytest.mark.backlog("RP-1682")
+@pytest.mark.backlog_fixed("RP-1682")
 @pytest.mark.parametrize("query", COMPOSITE)
 def test_composite_type_as_a_relation(dsn: str, query: str) -> None:
-    """A composite type is a relation of relkind `c`, and ALTER TYPE's
-    attribute forms take any relation's name."""
+    """Was 42P01 for most, and 42809 `is a composite type` for LIKE and
+    TRUNCATE: a composite type was not found as the relation of relkind
+    `c` it is, nor did ALTER TYPE's attribute forms take another
+    relation's name."""
     got = answers(
         dsn,
         [
@@ -406,7 +409,32 @@ def test_composite_type_as_a_relation(dsn: str, query: str) -> None:
     assert got == [COMPOSITE[query]]
 
 
-@pytest.mark.backlog("RP-1683")
+# The rest of what a composite type answers as a relation, measured on
+# PostgreSQL 15.20 while working RP-1682.
+COMPOSITE_MORE = {
+    "analyze c1369": "ANALYZE",
+    "vacuum c1369": "VACUUM",
+    "cluster c1369": ("42809", '"c1369" is not a table or materialized view', None),
+    "reindex table c1369": ("42809", '"c1369" is not a table or materialized view', None),
+    "create trigger g1369 before insert on c1369 for each row "
+    "execute function suppress_redundant_updates_trigger()": (
+        "42809",
+        '"c1369" is a composite type',
+        None,
+    ),
+    "alter table c1369 add column z int": ("42809", '"c1369" is a composite type', None),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1682")
+@pytest.mark.parametrize("query", COMPOSITE_MORE)
+def test_composite_type_as_a_relation_more(dsn: str, query: str) -> None:
+    """The statements RP-1682's prose named beyond its first gap test."""
+    got = answers(dsn, ["create type public.c1369 as (a int)"], [query])
+    assert got == [COMPOSITE_MORE[query]]
+
+
+@pytest.mark.backlog_fixed("RP-1683")
 @pytest.mark.parametrize(
     "query",
     [
@@ -419,5 +447,5 @@ def test_composite_type_as_a_relation(dsn: str, query: str) -> None:
     ],
 )
 def test_by_name_statement_of_a_missing_schema(dsn: str, query: str) -> None:
-    """`RangeVarGetRelid` without `missing_ok` finds the schema first."""
+    """`RangeVarGetRelid` without `missing_ok` found the schema first, as here now."""
     assert answers(dsn, [], [query]) == [("3F000", 'schema "nosch1369" does not exist', None)]

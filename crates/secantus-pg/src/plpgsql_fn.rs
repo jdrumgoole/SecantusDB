@@ -3781,6 +3781,21 @@ impl Interp<'_> {
             _ => None,
         };
         if let Some(t) = sql_text {
+            // A missing relation the statement's analysis opened: at its
+            // `RangeVar` in the statement (PostgreSQL 15.20: `do $$ begin
+            // insert into nosuch values (1); end $$` is internal position
+            // 13), unless the statement finds it by name.
+            if e.position.is_none() && e.from_sql && e.sqlstate == "42P01" {
+                let name = e
+                    .message
+                    .strip_prefix("relation \"")
+                    .and_then(|r| r.strip_suffix("\" does not exist"));
+                if let Some(name) = name.filter(|n| !secantus_pgplan::relation_found_by_name(&t, n))
+                {
+                    e.position = secantus_pgplan::relation_mention_position(&t, name)
+                        .and_then(|p| std::num::NonZeroU32::new(p as u32));
+                }
+            }
             if let (Some(at), true, false) = (e.position, e.from_sql, e.sql_framed || e.framed) {
                 // `_SPI_error_callback`: an error with a cursor position
                 // into the statement (one binding it raised, RP-838) moves

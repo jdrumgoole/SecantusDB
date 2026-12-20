@@ -1090,6 +1090,9 @@ pub enum Statement {
     /// `ALTER DOMAIN`.
     AlterDomain {
         name: String,
+        /// The name as written (`public.d` keeps its qualifier), for the
+        /// 42704 of a missing domain (`TypeNameToString`).
+        written: String,
         change: domains::DomainChange,
     },
     /// `DROP DOMAIN [IF EXISTS] names [CASCADE]`.
@@ -1194,6 +1197,8 @@ pub enum Statement {
     /// `ALTER TYPE t OWNER TO r` / `ALTER DOMAIN d OWNER TO r`.
     AlterTypeOwner {
         name: String,
+        /// The name as written, for the 42704 of a missing type.
+        written: String,
         owner: String,
         domain: bool,
     },
@@ -5923,6 +5928,109 @@ pub fn identifier_position(sql: &str, name: &str) -> Option<usize> {
         .map(|i| position(&tokens[i]))
 }
 
+/// The 1-based character position of the token starting at byte
+/// `location` of `sql`, when one does: a location a parse node recorded.
+pub fn token_position(sql: &str, location: i32) -> Option<usize> {
+    let at = usize::try_from(location).ok()?;
+    let scanned = pg_query::scan(sql).ok()?;
+    scanned
+        .tokens
+        .iter()
+        .any(|t| t.start as usize == at)
+        .then(|| sql.get(..at).map(|p| p.chars().count() + 1))?
+}
+
+/// Where a relation's 42P01 / 42809 points: the `RangeVar` of the mention
+/// that was being opened, at its first part (`select * from public.c` of
+/// a composite type is at `public`). `CREATE TABLE t AS SELECT ... FROM t`
+/// opens the query's `t`, not the table it is to make, which does not
+/// exist until the query has run (`create table n as select * from n` is
+/// at the second `n` on PostgreSQL 15.20).
+pub fn relation_mention_position(sql: &str, name: &str) -> Option<usize> {
+    let target = pg_query::parse(sql).ok().and_then(|tree| {
+        let stmt = tree
+            .protobuf
+            .stmts
+            .first()?
+            .stmt
+            .as_deref()?
+            .node
+            .as_ref()?;
+        match stmt {
+            N::CreateTableAsStmt(c) => {
+                let rel = c.into.as_ref()?.rel.as_ref()?;
+                usize::try_from(rel.location).ok()
+            }
+            _ => None,
+        }
+    });
+    let found = match target {
+        // Search past the target's own name.
+        Some(at) => {
+            let scanned = pg_query::scan(sql).ok()?;
+            let after = scanned
+                .tokens
+                .iter()
+                .find(|t| t.start as usize == at)
+                .map(|t| t.end as usize)?;
+            let rest = sql.get(after..)?;
+            identifier_position(rest, name)
+                .map(|p| sql[..after].chars().count() + p)
+                .or_else(|| identifier_position(sql, name))
+        }
+        None => identifier_position(sql, name),
+    }?;
+    if name.contains('.') {
+        return Some(found);
+    }
+    // A bare name written with its schema: at the schema.
+    let scanned = pg_query::scan(sql).ok()?;
+    let byte = sql.char_indices().nth(found - 1).map(|(b, _)| b)?;
+    let i = scanned
+        .tokens
+        .iter()
+        .position(|t| t.start as usize == byte)?;
+    let text = |j: usize| {
+        let t = &scanned.tokens[j];
+        sql.get(t.start as usize..t.end as usize)
+    };
+    if i >= 2
+        && text(i - 1) == Some(".")
+        && scanned.tokens[i - 2].token == pg_query::protobuf::Token::Ident as i32
+    {
+        let t = &scanned.tokens[i - 2];
+        return Some(sql[..t.start as usize].chars().count() + 1);
+    }
+    Some(found)
+}
+
+#[cfg(test)]
+mod relation_mention_tests {
+    use super::{relation_mention_position, token_position};
+
+    #[test]
+    fn a_ctas_opens_its_query_not_its_target() {
+        let sql = "create table nosuch as select * from nosuch";
+        assert_eq!(relation_mention_position(sql, "nosuch"), Some(38));
+    }
+
+    #[test]
+    fn a_qualified_mention_is_at_its_schema() {
+        assert_eq!(
+            relation_mention_position("select * from public.c", "c"),
+            Some(15)
+        );
+        assert_eq!(relation_mention_position("select * from c", "c"), Some(15));
+    }
+
+    #[test]
+    fn a_recorded_location_counts_only_at_a_token() {
+        let sql = "select 'é', x";
+        assert_eq!(token_position(sql, 13), Some(13));
+        assert_eq!(token_position(sql, 3), None);
+    }
+}
+
 /// libpg_query's own message, without the `Error splitting: ` / `Invalid
 /// statement: ` label the Rust binding prefixes it with: the message IS
 /// PostgreSQL's (`syntax error at or near "selct"`), and the label reached
@@ -8134,12 +8242,14 @@ fn plan_node(
             if let Some(o) = a.object.as_deref() {
                 strings(o, &mut names);
             }
+            let written = names.join(".");
             let name = match names.as_slice() {
                 [schema, bare] if schema == "public" => bare.clone(),
-                _ => names.join("."),
+                _ => written.clone(),
             };
             Ok(Statement::AlterTypeOwner {
                 name,
+                written,
                 owner: a.newowner.as_ref().map(role_spec_name).unwrap_or_default(),
                 domain: ObjectType::try_from(a.object_type) == Ok(ObjectType::ObjectDomain),
             })
@@ -15639,7 +15749,30 @@ fn expand_table_like(
             .as_ref()
             .ok_or_else(|| Error::Parse("LIKE without a relation".into()))?;
         let name = relation_name(rel);
-        let def = lookup(&name).ok_or_else(|| Error::UndefinedTable(name.clone()))?;
+        let Some(def) = lookup(&name) else {
+            // `transformTableLikeClause` takes a composite type's relation
+            // too: its attributes become columns, with nothing else to copy.
+            if is_standalone_composite(&name) {
+                if let Some(fields) = user_composite_fields(&name) {
+                    for (field, ty) in fields {
+                        let sql = format!("create table x ({} {ty})", q(&field));
+                        let tree =
+                            pg_query::parse(&sql).map_err(|e| Error::Parse(e.to_string()))?;
+                        if let Some(N::CreateStmt(cs)) = tree
+                            .protobuf
+                            .stmts
+                            .first()
+                            .and_then(|s| s.stmt.as_ref())
+                            .and_then(|s| s.node.as_ref())
+                        {
+                            elts.extend(cs.table_elts.iter().cloned());
+                        }
+                    }
+                    continue;
+                }
+            }
+            return Err(Error::UndefinedTable(name.clone()));
+        };
         let o = like.options;
         let mut parts: Vec<String> = Vec::new();
         for col in &def.columns {
@@ -41495,8 +41628,15 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
             .or_else(|| user(name, Some(true)))
             // The search path's first schema that holds the name (a table of
             // a schema other than `public` is stored `schema.name`).
-            .or_else(|| user(&schemas::resolve_unqualified(name), Some(false)))
-            .or_else(|| user(name, Some(false)))
+            // `public` keeps its relations under their bare names: they are
+            // found only while the path reaches `public` (RP-1681).
+            .or_else(|| {
+                let key = schemas::resolve_unqualified(name);
+                if key == name && !schemas::search_path().iter().any(|s| s == "public") {
+                    return None;
+                }
+                user(&key, Some(false)).or_else(|| user(name, Some(false)))
+            })
             .or_else(catalog)
             .or_else(|| system_relation("pg_catalog", name)),
         Some("public") => user(name, Some(false)),
@@ -51777,7 +51917,17 @@ fn plan_truncate(
         let Some(N::RangeVar(r)) = rel.node.as_ref() else {
             return Err(Error::Parse("TRUNCATE without a relation".into()));
         };
-        lookup(&r.relname).ok_or_else(|| Error::UndefinedTable(r.relname.clone()))?;
+        if lookup(&r.relname).is_none() {
+            // `truncate_check_rel`: a composite type is a relation, of the
+            // wrong kind.
+            if is_standalone_composite(&r.relname) {
+                return Err(Error::Sqlstate(
+                    "42809",
+                    format!("\"{}\" is not a table", r.relname),
+                ));
+            }
+            return Err(Error::UndefinedTable(r.relname.clone()));
+        }
         if !tables.contains(&r.relname) {
             tables.push(r.relname.clone());
         }

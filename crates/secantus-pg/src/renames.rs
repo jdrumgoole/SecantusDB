@@ -1115,14 +1115,25 @@ impl PgHandler {
         attr: &str,
         to: &str,
     ) -> PgWireResult<Vec<Response>> {
-        if self.lookup(target).is_some() {
-            let mut info = ErrorInfo::new(
-                "ERROR".into(),
-                "42809".into(),
-                format!("\"{target}\" is a table"),
-            );
-            info.hint = Some("Use ALTER TABLE instead.".into());
-            return Err(PgWireError::UserError(Box::new(info)));
+        // `renameatt` takes any relation's name, whichever statement named
+        // it: a table's or a view's attribute is its column.
+        if matches!(
+            self.relation_kind(target)?,
+            Some(
+                crate::drop_kind::RelKind::Table
+                    | crate::drop_kind::RelKind::View
+                    | crate::drop_kind::RelKind::MatView
+                    | crate::drop_kind::RelKind::ForeignTable
+            )
+        ) {
+            let q = secantus_pgplan::scalar::quote_identifier;
+            self.internal_sql(&format!(
+                "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                secantus_pgplan::schemas::key_sql(target),
+                q(attr),
+                q(to)
+            ))?;
+            return done("ALTER TYPE");
         }
         // A composite type's attributes are its relation's columns, found
         // as a relation is (`renameatt`), not as a type.

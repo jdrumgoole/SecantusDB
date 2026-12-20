@@ -24201,10 +24201,10 @@ impl PgHandler {
             Ok((name, def))
         };
         // `get_relation_by_qualified_name`: the relation is of the kind the
-        // statement names. A composite type is RP-1682's.
+        // statement names; a composite type is a relation of another kind.
         let check_kind = |name: &str, right: drop_kind::RelKind| -> PgWireResult<()> {
             match self.relation_kind(name)? {
-                Some(kind) if kind != right && kind != drop_kind::RelKind::CompositeType => {
+                Some(kind) if kind != right => {
                     let bare = secantus_pgplan::schemas::split_key(name).1;
                     Err(Self::user_error("42809", right.nota_msg(&bare)))
                 }
@@ -24494,7 +24494,9 @@ impl PgHandler {
                 self.comment_on_builtin_object(kind, name, oid, comment)
             }
             "type" => self.comment_on_type(names, array, comment),
-            "domain" => self.comment_on_domain(&Self::comment_relation(names), comment),
+            "domain" => {
+                self.comment_on_domain(&Self::comment_relation(names), &names.join("."), comment)
+            }
             "text search configuration" => self.comment_on_ts_config(names, comment),
             "text search dictionary" => self.comment_on_ts_dict(names, comment),
             // A user conversion first, as the search path finds it; then
@@ -24781,6 +24783,19 @@ impl PgHandler {
             out
         } else {
             for t in objects {
+                // `ExecGrant_Relation`: a composite type is a relation that
+                // takes no privileges.
+                if self.lookup(t).is_none()
+                    && self.relation_kind(t)? == Some(drop_kind::RelKind::CompositeType)
+                {
+                    return Err(Self::user_error(
+                        "42809",
+                        format!(
+                            "\"{}\" is a composite type",
+                            secantus_pgplan::schemas::relname_of(t)
+                        ),
+                    ));
+                }
                 if self.lookup(t).is_none() && !self.views()?.iter().any(|(n, _)| n == t) {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -25484,6 +25499,7 @@ impl PgHandler {
     fn alter_domain(
         &self,
         name: &str,
+        written: &str,
         change: secantus_pgplan::domains::DomainChange,
     ) -> PgWireResult<()> {
         use secantus_pgplan::domains::DomainChange as C;
@@ -25491,7 +25507,7 @@ impl PgHandler {
             .domains()?
             .into_iter()
             .find(|x| x.name == name)
-            .ok_or_else(|| Self::undefined_domain(name))?;
+            .ok_or_else(|| Self::undefined_domain(written))?;
         match change {
             C::SetDefault(sql) => {
                 // A column that took the domain's default follows it.
@@ -25771,13 +25787,21 @@ impl PgHandler {
     /// `COMMENT ON DOMAIN`: kept on the domain's document as `comment`, the
     /// Python server's layout, read back by `obj_description(oid,
     /// 'pg_type')` (pgjdbc's getUDTs REMARKS).
-    fn comment_on_domain(&self, name: &str, comment: Option<String>) -> PgWireResult<()> {
+    /// A missing domain is 42704 naming it as written, with no position
+    /// (`get_object_address_type`, `TypeNameToString`).
+    fn comment_on_domain(
+        &self,
+        name: &str,
+        written: &str,
+        comment: Option<String>,
+    ) -> PgWireResult<()> {
         let Some(mut doc) = self.raw_domain_doc(name)? else {
+            secantus_pgplan::set_error_unpositioned();
             return Err(Self::user_error(
                 "42704",
                 format!(
                     "type \"{}\" does not exist",
-                    secantus_pgplan::pgtypes::user_type_catalog_name(name)
+                    secantus_pgplan::pgtypes::user_type_catalog_name(written)
                 ),
             ));
         };
@@ -26230,6 +26254,20 @@ impl PgHandler {
                 format!("relation \"{t}\" does not exist"),
             )))
         };
+        // `RangeVarCallbackForPolicy`: a relation of another kind is no
+        // table.
+        let not_a_table = |t: &str| -> PgWireResult<PgWireError> {
+            if self.relation_kind(t)?.is_some() {
+                return Ok(Self::user_error(
+                    "42809",
+                    format!(
+                        "\"{}\" is not a table",
+                        secantus_pgplan::schemas::relname_of(t)
+                    ),
+                ));
+            }
+            Ok(missing_table(t))
+        };
         let missing_policy = |n: &str, t: &str| {
             PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
@@ -26257,7 +26295,7 @@ impl PgHandler {
                 check,
             } => {
                 if self.lookup(&table).is_none() {
-                    return Err(missing_table(&table));
+                    return Err(not_a_table(&table)?);
                 }
                 for r in &roles {
                     self.grantee_name(r)?;
@@ -26294,7 +26332,7 @@ impl PgHandler {
                 check,
             } => {
                 if self.lookup(&table).is_none() {
-                    return Err(missing_table(&table));
+                    return Err(not_a_table(&table)?);
                 }
                 let mut doc = find(&table, &name).ok_or_else(|| missing_policy(&name, &table))?;
                 if let Some(roles) = roles {
@@ -32471,13 +32509,19 @@ impl PgHandler {
                     if secantus_pgplan::error_unpositioned() {
                         return out;
                     }
-                    let _ = secantus_pgplan::take_error_location();
+                    // The analysis that raised it may have recorded the
+                    // node it was opening (a `nextval('t')` default's
+                    // literal, read before any REFERENCES is looked up).
+                    let location = secantus_pgplan::take_error_location()
+                        .and_then(|l| secantus_pgplan::token_position(sql, l));
                     if literal.is_some() {
                         literal
                     } else if secantus_pgplan::relation_found_by_name(sql, name) {
                         None
+                    } else if location.is_some() {
+                        location
                     } else {
-                        secantus_pgplan::identifier_position(sql, name)
+                        secantus_pgplan::relation_mention_position(sql, name)
                     }
                 }
                 _ if info.code == "42883" => {
@@ -32625,7 +32669,19 @@ impl PgHandler {
                 ["alter" | "drop", "type" | "domain"]
                     | ["drop", "function" | "procedure" | "routine" | "aggregate"]
             );
-            if names_type && info.code == "42704" && info.message.starts_with("type ") {
+            // ... but `ALTER TYPE ... ADD ATTRIBUTE a t` looks `t` up with
+            // the statement's text (`ATExecAddColumn`), at the type.
+            let adds_attribute = sql
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w[0] == "add" && w[1] == "attribute");
+            if names_type
+                && !adds_attribute
+                && info.code == "42704"
+                && info.message.starts_with("type ")
+            {
                 return e;
             }
             let alter_operator = words.first().map(String::as_str) == Some("alter")
@@ -52260,6 +52316,20 @@ impl PgHandler {
                 missing_ok,
             } => {
                 let Some(def) = self.lookup(&table) else {
+                    // `RangeVarCallbackForAlterRelation`: a composite type
+                    // is renamed by ALTER TYPE.
+                    if self.composite_type_doc(&table)?.is_some() {
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "42809".into(),
+                            format!(
+                                "\"{}\" is a composite type",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                        );
+                        info.hint = Some("Use ALTER TYPE instead.".into());
+                        return Err(PgWireError::UserError(Box::new(info)));
+                    }
                     if missing_ok {
                         // `RangeVarGetRelidExtended` names the relation
                         // without its schema (15.20).
@@ -52291,6 +52361,12 @@ impl PgHandler {
                 missing_ok,
             } => {
                 let Some(mut def) = self.lookup(&table) else {
+                    // `renameatt`: a composite type's attribute is its
+                    // relation's column, renamed by ALTER TABLE too.
+                    if self.composite_type_doc(&table)?.is_some() {
+                        self.rename_attribute_cascade(&table, &column, &to, false)?;
+                        return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
+                    }
                     if missing_ok {
                         // `RangeVarGetRelidExtended` names the relation
                         // without its schema (15.20).
@@ -52492,6 +52568,17 @@ impl PgHandler {
             } => {
                 self.ensure_collection(SEQUENCE_COLLECTION)?;
                 let Some(mut doc) = self.sequence_doc(&name)? else {
+                    // `AlterSequence`'s `init_sequence` opens what the name
+                    // finds: a relation of another kind is no sequence.
+                    if self.relation_kind(&name)?.is_some() {
+                        return Err(Self::user_error(
+                            "42809",
+                            format!(
+                                "\"{}\" is not a sequence",
+                                secantus_pgplan::schemas::relname_of(&name)
+                            ),
+                        ));
+                    }
                     if missing_ok {
                         self.notice(
                             "00000",
@@ -57288,8 +57375,12 @@ impl PgHandler {
                 self.create_domain(d)?;
                 Ok(vec![Response::Execution(Tag::new("CREATE DOMAIN"))])
             }
-            Statement::AlterDomain { name, change } => {
-                self.alter_domain(&name, change)?;
+            Statement::AlterDomain {
+                name,
+                written,
+                change,
+            } => {
+                self.alter_domain(&name, &written, change)?;
                 Ok(vec![Response::Execution(Tag::new("ALTER DOMAIN"))])
             }
             Statement::DropDomain {
@@ -57850,11 +57941,48 @@ impl PgHandler {
                 }
                 // `expand_vacuum_rel`: the relations are looked up before
                 // anything runs; a column list is `analyze_rel`'s to check.
-                for (table, _) in &tables {
-                    if self.lookup(table).is_none() {
-                        return Err(Self::relation_missing(table));
+                let named_any = !tables.is_empty();
+                let mut kept = Vec::with_capacity(tables.len());
+                for (table, columns) in tables {
+                    if self.lookup(&table).is_none() {
+                        // A relation of another kind: REINDEX refuses it
+                        // (`RangeVarCallbackForReindexTable`... `reindex_relation`),
+                        // VACUUM and ANALYZE pass it over with a WARNING
+                        // (`vacuum_rel`, `analyze_rel`).
+                        if let Some(kind) = self
+                            .relation_kind(&table)?
+                            .filter(|k| *k != drop_kind::RelKind::Table)
+                        {
+                            let bare = secantus_pgplan::schemas::relname_of(&table);
+                            if command.starts_with("REINDEX") {
+                                return Err(Self::user_error(
+                                    "42809",
+                                    format!("\"{bare}\" is not a table or materialized view"),
+                                ));
+                            }
+                            if kind != drop_kind::RelKind::MatView {
+                                let verb = if command == "ANALYZE" {
+                                    "analyze"
+                                } else {
+                                    "vacuum"
+                                };
+                                self.warning(
+                                    "01000",
+                                    format!(
+                                        "skipping \"{bare}\" --- cannot {verb} non-tables or special system tables"
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                        return Err(Self::relation_missing(&table));
                     }
+                    kept.push((table, columns));
                 }
+                let tables = kept;
+                // Every relation named was passed over: nothing is vacuumed,
+                // not every table, as a bare VACUUM would.
+                let all_skipped = named_any && tables.is_empty();
                 // An index named by its key: `name` in `public`, `s.name` in
                 // schema `s` (the index's own name, its table's schema).
                 let names_index = |ix: &IndexRelation, key: &str| {
@@ -57971,7 +58099,7 @@ impl PgHandler {
                         }
                     }
                 }
-                if command == "VACUUM" || command == "ANALYZE" {
+                if (command == "VACUUM" || command == "ANALYZE") && !all_skipped {
                     self.vacuum(&command, &tables, analyze, full, process_toast)?;
                 }
                 if command == "CHECKPOINT" {
@@ -57996,6 +58124,24 @@ impl PgHandler {
                     }
                     (Some(t), Some(i)) => vec![(t, i)],
                     (Some(t), None) => {
+                        // `cluster_rel`'s relkind check: a relation of
+                        // another kind is no table to cluster.
+                        if self.lookup(&t).is_none()
+                            && self.relation_kind(&t)?.is_some_and(|k| {
+                                !matches!(
+                                    k,
+                                    drop_kind::RelKind::Table | drop_kind::RelKind::MatView
+                                )
+                            })
+                        {
+                            return Err(Self::user_error(
+                                "42809",
+                                format!(
+                                    "\"{}\" is not a table or materialized view",
+                                    secantus_pgplan::schemas::relname_of(&t)
+                                ),
+                            ));
+                        }
                         let def = self.lookup(&t).ok_or_else(|| Self::relation_missing(&t))?;
                         let Ok(i) = def.extra.get_str("clustered_index") else {
                             return Err(Self::user_error(
@@ -58608,6 +58754,7 @@ impl PgHandler {
             }
             Statement::AlterTypeOwner {
                 name,
+                written,
                 owner,
                 domain,
             } => {
@@ -58619,7 +58766,7 @@ impl PgHandler {
                 if !is_type {
                     return Err(Self::user_error(
                         "42704",
-                        format!("type \"{name}\" does not exist"),
+                        format!("type \"{written}\" does not exist"),
                     ));
                 }
                 let owner = self.grantee_name(&owner)?;

@@ -111,7 +111,7 @@ impl PgHandler {
         let Some(mut doc) = self.composite_type_doc(name)? else {
             // A table's row type is not altered here (PostgreSQL's
             // ATSimplePermissions); anything else is not a relation.
-            if self.lookup(name).is_some() {
+            if self.relation_kind(name)?.is_some() {
                 return Err(Self::user_error(
                     "42809",
                     format!("\"{name}\" is not a composite type"),
@@ -186,6 +186,7 @@ impl PgHandler {
                     ty,
                     typmod,
                     ndims: nd,
+                    location,
                     ..
                 } => {
                     if names.contains(&attr) {
@@ -196,6 +197,8 @@ impl PgHandler {
                     }
                     let key = self.function_type_key(&ty)?;
                     if self.type_oid_by_name(&key).is_none() {
+                        // `typenameTypeIdAndMod` points at the type.
+                        secantus_pgplan::set_error_location(location);
                         return Err(Self::user_error(
                             "42704",
                             format!(

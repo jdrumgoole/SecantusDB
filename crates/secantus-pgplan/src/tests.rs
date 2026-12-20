@@ -6414,7 +6414,7 @@ fn a_column_retyped_into_a_domain_is_one_of_it() {
 fn alter_domain_not_valid_and_validate() {
     use domains::DomainChange as C;
     let change = |sql: &str| match plan_ok(sql) {
-        Statement::AlterDomain { name, change } => {
+        Statement::AlterDomain { name, change, .. } => {
             assert_eq!(name, "dnv");
             change
         }

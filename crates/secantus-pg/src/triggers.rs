@@ -135,6 +135,17 @@ impl PgHandler {
     pub(crate) fn create_trigger(&self, def: TriggerDef) -> PgWireResult<()> {
         let is_view = self.views()?.iter().any(|(n, _)| *n == def.table);
         if self.lookup(&def.table).is_none() && !is_view {
+            // `CreateTriggerFiringOn`: a composite type is a relation of a
+            // kind that takes no trigger.
+            if self.relation_kind(&def.table)? == Some(crate::drop_kind::RelKind::CompositeType) {
+                return Err(user_error(
+                    "42809",
+                    format!(
+                        "\"{}\" is a composite type",
+                        secantus_pgplan::schemas::relname_of(&def.table)
+                    ),
+                ));
+            }
             return Err(user_error(
                 "42P01",
                 format!("relation \"{}\" does not exist", def.table),

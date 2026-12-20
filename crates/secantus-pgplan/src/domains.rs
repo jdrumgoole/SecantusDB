@@ -610,7 +610,20 @@ pub(crate) fn plan_alter_domain(a: &pg_query::protobuf::AlterDomainStmt) -> Resu
         },
         _ => return Err(Error::Unsupported("this ALTER DOMAIN".into())),
     };
-    Ok(Statement::AlterDomain { name, change })
+    let written = a
+        .type_name
+        .iter()
+        .filter_map(|n| match n.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    Ok(Statement::AlterDomain {
+        name,
+        written,
+        change,
+    })
 }
 
 /// The `SET DEFAULT` a column inheriting its domain's default takes when the

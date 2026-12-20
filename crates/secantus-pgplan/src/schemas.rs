@@ -1249,6 +1249,26 @@ fn not_on_path(name: &str, location: i32) -> Error {
     Error::NotOnPath(name.to_string())
 }
 
+/// `RangeVarGetRelid`'s `LookupExplicitNamespace`: a by-name lookup
+/// without `missing_ok` whose schema does not exist is 3F000 with no
+/// position, before the relation is looked for (RP-1683). Under
+/// `missing_ok` the namespace lookup does not raise, and the statement
+/// skips the relation as missing.
+fn missing_schema_first(r: &RangeVar, missing_ok: bool) -> Result<()> {
+    if !missing_ok
+        && !r.schemaname.is_empty()
+        && !r.schemaname.starts_with("pg_temp")
+        && r.catalogname.is_empty()
+        && !explicit_schema_exists(&r.schemaname)
+    {
+        return Err(Error::Sqlstate(
+            "3F000",
+            format!("schema \"{}\" does not exist", r.schemaname),
+        ));
+    }
+    Ok(())
+}
+
 /// Rewrite the relation a utility statement finds by name
 /// (`RangeVarGetRelid`), where the general walk does not reach it. One
 /// `public` holds and the path does not reach is not found: 42P01, or under
@@ -1260,6 +1280,7 @@ fn qualify_by_name(
     path: &[String],
     missing_ok: bool,
 ) -> Result<()> {
+    missing_schema_first(r, missing_ok)?;
     if r.schemaname.is_empty() && hidden_in_public(&r.relname, path) {
         if !missing_ok {
             return Err(not_on_path(&r.relname, r.location));
@@ -1602,6 +1623,19 @@ fn qualify_constraint(
         if pk.schemaname == "public" && making == Some(pk.relname.as_str()) {
             return Ok(());
         }
+        // The table a CREATE makes in `public` is not reached by its bare
+        // name while the path leaves `public` out: PostgreSQL's lookup of
+        // the REFERENCES target finds nothing, 42P01 with no position
+        // (RP-1681).
+        if pk.schemaname.is_empty()
+            && making == Some(pk.relname.as_str())
+            && !pk.relname.contains('.')
+            && AS_SENT.with(std::cell::Cell::get)
+            && !path.iter().any(|s| s == "public")
+            && resolve_unqualified(&pk.relname) == pk.relname
+        {
+            return Err(not_on_path(&pk.relname, -1));
+        }
         // A REFERENCES target is not a FROM item; no alias belongs on it.
         qualify_by_name(pk, ctes, path, false)?;
     }
@@ -1751,6 +1785,9 @@ pub fn qualify(node: &mut N) -> Result<()> {
     // ALTER TABLE IF EXISTS skips one the path does not reach; the walk
     // would refuse it.
     if let N::AlterTableStmt(a) = &mut *node {
+        if let Some(r) = a.relation.as_ref() {
+            missing_schema_first(r, a.missing_ok)?;
+        }
         if let Some(r) = a.relation.as_mut().filter(|_| a.missing_ok) {
             if r.schemaname.is_empty() && hidden_in_public(&r.relname, &path) {
                 qualify_by_name(r, &[], &path, true)?;

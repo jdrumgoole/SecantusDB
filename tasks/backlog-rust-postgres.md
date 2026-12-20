@@ -5287,16 +5287,6 @@ rolls back.
       test).
       Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
       Backlog-ID: RP-1668
-- [ ] **A relation's error is placed at the wrong mention, or nowhere.**
-      On PostgreSQL 15.20 `create table n as select * from n` is 42P01 at
-      the second `n` (here the first), `create table c (a int references
-      nosuch, b int default nextval('nosuch'))` at the literal (here at the
-      REFERENCES, looked up later), `select * from public.comp` of a
-      composite type is 42809 at `public` (here at `comp`), and `do $$
-      begin insert into nosuch values (1); end $$` has internal position
-      13 (here none).
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_error_position
-      Backlog-ID: RP-1670
 
 ## Found while working RP-1362 (2026-12-01)
 
@@ -5395,59 +5385,12 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       DROP TABLE nor RENAME touches it.
       Verify: tests/backlog/test_rp_found_rp1369.py::test_policy_follows_its_table
       Backlog-ID: RP-1680
-- [ ] **Some names still reach `public` with `public` off the path.**
-      After `create table public.t (a int); set search_path = s`,
-      `to_regclass('t')` is `public.t` and `pg_relation_size('t')` a size
-      here; PostgreSQL 15.20 answers NULL, and 42P01 `relation "t" does
-      not exist` at the literal. `regclass_literal` (`schemas.rs`) knows
-      only `::regclass` and the sequence functions. A table's own bare
-      name in its REFERENCES (`create table public.n (a int primary key, b
-      int references n)`) is 42P01 there too, and is accepted here.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_name_still_reaching_public_off_path
-      Backlog-ID: RP-1681
-- [ ] **A statement that names a composite type as a relation gets the
-      wrong answer.** With `c` a composite type, `alter table c rename
-      column a to b` and `create table k (like c)` succeed on PostgreSQL
-      15.20; `truncate c`, `comment on table c` and `create policy p on c`
-      are 42809 `"c" is not a table`, `alter sequence c` `"c" is not a
-      sequence`, and `alter table c rename to d` and `grant` `"c" is a
-      composite type`. Here most are 42P01, and LIKE and TRUNCATE 42809
-      `"c" is a composite type`. (`analyze c` and `vacuum c`, `CLUSTER`,
-      `REINDEX`, `CREATE TRIGGER`, `CREATE STATISTICS`' detail and `ALTER
-      TABLE`'s hint `Use ALTER TYPE instead.` differ too; not in the gap
-      test.) The other way round, `alter type t rename attribute a to b`
-      of a table or a view is `ALTER TYPE` there and an error here, `alter
-      type v add attribute` of a view is 42809 `"v" is not a composite
-      type` there and 42P01 here, and an `ADD ATTRIBUTE` of a missing type
-      has the type's position there and none here.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_composite_type_as_a_relation
-      Backlog-ID: RP-1682
-- [ ] **A by-name statement on a missing schema's relation is 42P01, not
-      3F000.** `alter table nosch.t add column z int` (and `rename`,
-      `alter sequence nosch.q restart`, `create policy p on nosch.t`,
-      `alter type nosch.c add attribute z int`) is 3F000 `schema "nosch"
-      does not exist` with no position on PostgreSQL 15.20
-      (`LookupExplicitNamespace`); here it is 42P01 `relation "nosch.t"
-      does not exist`. A FROM item's and a DML target's are 42P01 there.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_by_name_statement_of_a_missing_schema
-      Backlog-ID: RP-1683
 
 ## Found while working RP-1365 (2026-12-01)
 
 Measured on a private PostgreSQL 15.20 cluster. The tests are in
 `tests/backlog/test_rp_found_rp1365.py`.
 
-- [ ] **An `ALTER` or a `COMMENT` of a missing `public.` type loses the
-      qualifier.** `alter domain public.nosuchd set not null`, `alter type
-      public.nosucht owner to postgres` and `comment on domain
-      public.nosuchd is 'x'` are 42704 `type "public.nosuchd" does not
-      exist` (`"public.nosucht"` for the type) with no position on
-      PostgreSQL 15.20 (`TypeNameToString`); here the name is bare, and the
-      COMMENT's has position 19. A DROP's keeps it since RP-1365, whose
-      `TypeTarget` carries the name as written, and `comment on type`'s
-      since RP-1399.
-      Verify: tests/backlog/test_rp_found_rp1365.py::test_alter_of_a_missing_public_type
-      Backlog-ID: RP-1702
 
 ## Found while working RP-1048 (2026-11-25)
 
