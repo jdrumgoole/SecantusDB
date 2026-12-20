@@ -1,0 +1,222 @@
+ID	family	kind	pgfn	summary
+RP-028	4	rows	estimate_num_groups, cost_agg, add_path	Umbrella: cost model for plan choices that decide row order
+RP-2116	X	refuse	varstr_cmp? (_wcscoll_l)	Windows libc-collation ordering refused; needs comparator path
+RP-2129	1	choice	join_search_one_level?	3-table join with expression clause keeps written order, unpriced
+RP-2128	1	rows	add_paths_to_joinrel?	Non-equi 2-table loop executes written order, not plan's
+RP-966	3	draw	show_plan_tlist	VERBOSE prints no Output lists on most joins
+RP-1059	1	choice	standard_join_search?, eqjoinsel_inner, estimate_hash_bucket_stats	3-way join over analysed tables drawn in written order
+RP-2007	3	draw	ExplainScanTarget	VERBOSE names a system catalog's schema public
+RP-2008	4	choice	create_distinct_paths?	DISTINCT with expression WHERE drawn as unpriced Unique, not HashAggregate
+RP-2009	4	choice	create_distinct_paths?	DISTINCT on partially index-ordered columns: unpriced Unique, not HashAggregate
+RP-2010	1	cost	final_cost_hashjoin?	LEFT JOIN ON conjunct over preserved side leaves join unpriced
+RP-2011	2	choice	reduce_outer_joins?, find_nonnullable_vars	IS NULL beside strict operator ON not reduced to anti join
+RP-2012	1	choice	hash_inner_and_outer?	LEFT JOIN IS NULL beside expression conjunct: unpriced Left, not Right
+RP-2013	3	draw	deconstruct_recurse, order_qual_clauses	ON conjunct printed after WHERE's in scan Filter
+RP-2016	5	cost	cost_qual_eval, boolvarsel, simplify_boolean_equality	Boolean-column qual priced as equality; NOT col misestimated
+RP-2017	3	draw	simplify_boolean_equality, booltestsel	col=false not printed as NOT col; IS TRUE unpriced
+RP-2020	X	draw	_bt_killitems	Parameterized inner index scan never marks dead entries (Heap Fetches)
+RP-2021	1	choice	hash_inner_and_outer?	Class-constant join hashes on all equalities beside join filter
+RP-1595	1	choice	mergejoinscansel, match_unsorted_outer?	LEFT JOIN with fixed outer key unpriced where index/merge paths exist
+RP-2022	3	draw	process_equivalence	Constant-fixed keys print in written order, not merged class order
+RP-2023	1	choice	generate_base_implied_equalities_const?	varchar=text class-constant join unpriced Hash Join, not Nested Loop
+RP-2024	2	choice	generate_base_implied_equalities_const	Inner join under LEFT nullable side doesn't propagate ON constant
+RP-2027	1	rows	hash_inner_and_outer?	Join under computed select list returns written order, unpriced
+RP-2028	1	rows	hash_inner_and_outer?	LEFT JOIN planned as Hash Right Join returns rows as written
+RP-2029	1	choice	hash_inner_and_outer?	Computed select list draws Hash Left Join where PG hashes preserved side
+RP-1615	1	choice	paraminfo_get_equal_hashops, cost_memoize_rescan?	PK-probing loop unpriced beside second equality and through Memoize
+RP-2032	3	draw	ExplainNode?	ANALYZE nested loop into PK: no actuals below loop in some shapes
+RP-2033	3	draw	show_plan_tlist?	VERBOSE expression-key PK loop lacks Output; unpriced under LIMIT
+RP-2034	3	draw	show_tidbitmap_info?	ANALYZE LEFT loop over bitmap probe prints no child actuals
+RP-2035	1	choice	match_unsorted_outer?	Join into non-unique index priced as hash, not bitmap nested loop
+RP-2039	1	choice	final_cost_mergejoin?	LEFT join chooses Merge Right via index where PG hashes
+RP-1316	1	choice	process_equivalence, standard_join_search?	Class-constant chain stays Hash Joins beside further equality
+RP-1671	1	choice	join_is_legal, join_search_one_level?	Some 3-table comma joins drawn and run in FROM order
+RP-2038	1	choice	join_search_one_level?	Comma join with 3-table WHERE conjunct planned in another order
+RP-1320	1	choice	get_cheapest_fractional_path	Class-constant join unpriced under small LIMIT, further index, third table
+RP-1703	2	choice	subquery_push_qual, reconsider_outer_join_clauses	Join to security-barrier view planned faithfully only for some shapes
+RP-2041	1	cost	cost_qual_eval	Join with expression in select list is unpriced
+RP-2042	2	cost	subquery_push_qual	Security-barrier view under unpushed qual or duplicate column unpriced
+RP-1706	1	choice	add_partial_path, generate_gather_paths?	Parallel plans modelled only for two-table inner join
+RP-2048	1	cost	initial_cost_hashjoin, final_cost_hashjoin, set_dummy_rel_pathlist	Join to dummy relation is unpriced
+RP-2049	2	choice	make_outerjoininfo, populate_joinrel_with_paths	Outer joins to dummy side not reassociated/made dummy
+RP-2051	3	draw	show_sort_keys?	Sort over CTE Scan keys computed output by bare column
+RP-2050	4	choice	pathkey_is_redundant	Constant-fixed ORDER BY key still sorts CTE Scan
+RP-2052	2	cost	initial_cost_nestloop, cost_rescan	Clauseless join of CTE Scans unpriced
+RP-2053	2	choice	convert_ANY_sublink_to_join?	No semi join for sublink over own table or CTE
+RP-2054	2	choice	make_join_rel?	3-way join over two CTE Scans unpriced, written order
+RP-2055	3	draw	show_plan_tlist?	VERBOSE with CTE prints no Output and no schema
+RP-2056	2	choice	final_cost_hashjoin?	CTE Scan joined to analysed table unpriced, runs written order
+RP-2057	2	choice	clauselist_selectivity?	Join with filtered CTE Scan side unpriced, drawn as written
+RP-2059	2	refuse	ExecSetParamPlan	ANALYZE of qual scalar subquery: no InitPlan, or 0A000
+RP-2131	2	refuse	ExecSetParamPlan?	ANALYZE function scan with subquery WHERE answers 0A000
+RP-2137	3	draw	cost_functionscan?	Plan-time FROM function prints no Filter, zero cost
+RP-2138	2	choice	create_gating_plan	Pseudo-constant WHERE put in scan Filter, not gating Result
+RP-2139	4	choice	pathkey_is_redundant	Function scan sorted by constant-equated column
+RP-2142	4	choice	cost_sort, create_ordered_paths?	Plain aggregate under ORDER BY drawn via Subquery Scan, unpriced
+RP-2145	4	choice	preprocess_minmax_aggregates	VERBOSE min/max not drawn as index InitPlan; unpriced Aggregate
+RP-2144	4	cost	cost_agg?	Aggregate over FROM function unpriced in four shapes
+RP-2136	3	draw	get_parameter?	VERBOSE expression over InitPlan param printed as folded NULL
+RP-2134	2	choice	pull_up_simple_subquery	FROM-less subquery in FROM kept as Subquery Scan
+RP-1743	2	refuse	flatten_simple_union_all, SS_process_sublinks?	No InitPlan for subquery in write/VALUES/UNION arm; 0A000
+RP-2062	3	draw	show_plan_tlist	VERBOSE prints no Output on UNION ALL FROM-less arms
+RP-2063	4	choice	create_limit_path?	No Limit node over FROM-less Result
+RP-2064	3	draw	ExplainNode?	VERBOSE FROM function lacks schema, Output, Function Call
+RP-2060	2	choice	build_minmax_path, make_subplan?	No SubPlan drawn for correlated select-list subquery
+RP-2061	2	choice	make_pathkeys_for_sortclauses	ORDER BY scalar subquery sorts instead of InitPlan pseudoconstant
+RP-2071	4	choice	make_pathkeys_for_sortclauses?	WITH TIES keeps Sort on constant key
+RP-2072	4	choice	create_distinct_paths?	DISTINCT ordered by constant: Unique+Sort, not HashAggregate
+RP-2073	3	draw	build_minmax_path	Nested min/max InitPlan numbered twice
+RP-2094	4	choice	pathkey_is_redundant, ec_has_const	Sorts by column equated with InitPlan output
+RP-2089	4	choice	transformLockingClause, pull_up_subqueries?	Locking select over subquery/view keeps unpriced Subquery Scan
+RP-2090	4	choice	create_lockrows_path?	Locking select over general-path join priced at zeros
+RP-2091	3	draw	use_physical_tlist	VERBOSE locking join prints no ctids
+RP-2092	4	cost	preprocess_rowmarks? (ROW_MARK_COPY)	Locking join doesn't widen CTE Scan by whole row
+RP-2093	3	draw	ExecSetTupleBound	ANALYZE locking select's Sort counts nothing
+RP-2087	4	choice	pull_up_simple_union_all, generate_union_paths?	Every set operation drawn as bare Append
+RP-2098	4	choice	pathkey_is_redundant, create_distinct_paths?	DISTINCT column+constant: unpriced Unique, not HashAggregate
+RP-2099	1	choice	get_cheapest_fractional_path?	LIMIT over multi-equality join unpriced, hashes wrong side
+RP-2100	1	draw	get_cheapest_fractional_path?	LIMIT over FULL table+pair: EXPLAIN draws written plan
+RP-2101	1	rows	distribute_qual_to_rels	FULL join with ON filter: wrong order when hash batches
+RP-2102	2	rows	reduce_outer_joins	FULL join under inner join not reduced to LEFT; row order
+RP-2103	1	rows	join_is_legal?	ON reading three tables: rows in another order
+RP-2105	1	rows	select_mergejoin_clauses	LIMIT over FULL join with ON filter returns other rows
+RP-1119	1	choice	create_ordered_paths, select_outer_pathkeys_for_merge	Key-ordered join unpriced where presorted path wins; DESC
+RP-1099	1	choice	eqjoinsel, mergejoinscansel	ORDER BY+LIMIT over 2-table join with WHERE: unpriced Sort
+RP-2110	4	cost	create_set_projection_path	ProjectSet over FROM unpriced; ANALYZE counts missing
+RP-2111	4	choice	split_pathtarget_at_srfs	ProjectSet surroundings missing: Result, Sort Key, HashAggregate
+RP-390	3	draw	ExplainNode?	ANALYZE prints no counts below most other joins
+RP-978	1	choice	add_paths_to_joinrel, standard_join_search	Join nested in outer join priced only in simplest shapes
+RP-423	5	cost	eqsel, scalarltsel	Scan comparison over non-int/string types unestimated
+RP-1781	3	draw	get_const_expr	tsquery constant printed as written, not output form
+RP-1783	X	draw	evaluate_expr?	Planning tsquery cast emits spurious NOTICEs
+RP-411	2	choice	create_unique_path, final_cost_hashjoin, eqjoinsel_semi	Semi join cheaper unique-ified keeps semi shape; merge/NL unpriced
+RP-440	2	cost	remove_useless_groupby_columns, genericcostestimate	Plans above InitPlan scan still unpriced in many shapes
+RP-1787	5	draw	match_clauses_to_index, order_qual_clauses	Index Cond lists quals in cost order, not written order
+RP-1788	5	choice	build_index_pathkeys?	DESC index read in wrong direction
+RP-1791	4	cost	make_group_input_target	GROUP BY key projected twice is unpriced
+RP-1806	5	choice	convert_string_datum	ICU-collated range unpriced Seq Scan, not Bitmap Heap Scan
+RP-1807	5	choice	match_clause_to_indexcol? (IndexCollMatchesExprColl)	Index under one collation serves comparison under another
+RP-1815	5	choice	create_bitmap_heap_path?	Sort/Aggregate over indexed array = unpriced Seq Scan
+RP-1816	5	choice	transformAExprIn	IN list of arrays one Bitmap Index Scan, not BitmapOr
+RP-1817	5	choice	eval_const_expressions?	2-D array constant unfolded, Seq Scan not Index Scan
+RP-1818	5	cost	eqsel	Array built from a column: scan unpriced
+RP-1819	2	cost	canonicalize_ec_expression	Semi join across two collations unpriced; key not relabelled
+RP-1820	3	draw	show_sortorder_options	Sort Key omits non-default column collation
+RP-1502	5	choice	match_clause_to_indexcol? (IndexCollMatchesExprColl)	Join filter on indexed string key: no parameterized index loop
+RP-1826	4	choice	remove_useless_groupby_columns	GROUP BY keeps key made redundant by primary key
+RP-1827	4	choice	add_paths_to_grouping_rel?	GROUP BY over ordered index range drawn as HashAggregate
+RP-1828	4	cost	add_paths_to_grouping_rel	GROUP BY with index-leading first key unpriced (incremental sort)
+RP-1804	5	draw	show_scan_qual?	Indexed = ANY printed as Filter, no Index Cond
+RP-1792	5	choice	match_index_to_operand?	Expression index not matched through table alias
+RP-1793	5	cost	examine_variable	Expression-index statistics unused for estimate
+RP-1794	X	rows	compute_index_stats?	Index expression avg_width counts 4-byte header
+RP-1796	X	rows	btbuild?	Expression index relpages not its B-tree's
+RP-1797	5	choice	match_index_to_operand?	Index on column+expression serves neither
+RP-1624	X	refuse	select_common_type	Set op of domain array and base array refused
+RP-1628	X	rows	ExecValuesScan?	VALUES evaluated whole past LIMIT
+RP-1734	X	rows	ATRewriteCatalogs, refresh_by_heap_swap	ALTER/REFRESH/CREATE OR REPLACE VIEW count one command id
+RP-1741	X	rows	get_all_vacuum_rels, vacuum_rel	Database-wide VACUUM/ANALYZE lacks per-catalog transactions
+RP-1837	5	choice	check_index_only? (amcanreturn)	Hash index planned as Index Only Scan
+RP-1838	5	choice	hashtext?	Hash index under nondeterministic collation never used
+RP-1844	3	draw	show_instrumentation_count?	ANALYZE index scan under Limit prints no counts
+RP-1315	1	choice	cost_sort	Merge-join input Sorts ignore enable_sort
+RP-1847	3	draw	show_sort_keys?	Window on PK column prints Sort Key: _id
+RP-1296	3	draw	show_sort_info?	ANALYZE Sort lacks Sort Method in several shapes
+RP-1855	3	draw	pull_up_simple_subquery?	ANALYZE of join to pulled-up subquery draws Subquery Scan
+RP-1859	2	cost	match_unsorted_outer	Two-clause LEFT anti join with B-tree key unpriced
+RP-1920	1	choice	examine_variable	Domain-to-base cast planned as no cast; unpriced join
+RP-1937	3	draw	eval_const_expressions	numeric/text operators over constants not folded
+RP-1393	1	choice	reduce_outer_joins, hash_inner_and_outer?	Join on two-column expression or non-strict key unpriced
+RP-1946	3	draw	deparse_expression, appendContextKeyword	CASE printed across lines
+RP-1933	5	cost	cost_qual_eval?	Select-list/ORDER BY coercions and casts not charged
+RP-1934	5	choice	process_equivalence, generate_base_implied_equalities	Expression equalities sharing member not merged into one class
+RP-1935	1	choice	make_fn_arguments, select_mergejoin_clauses?	Join on coerced bare key unpriced, not Merge Join
+RP-1930	2	choice	sort_inner_and_outer, mergejoinscansel	Anti join expression key + second clause: not Merge Anti
+RP-1931	2	choice	match_unsorted_outer	Anti join with B-tree-led preserved key not Merge Anti
+RP-1924	2	choice	reduce_outer_joins?	Cast/expression anti-join key beside column pair stays LEFT
+RP-1952	5	choice	generate_bitmap_or_paths?	Join side OR on indexed join key: no BitmapOr
+RP-1953	5	choice	generate_bitmap_or_paths?	Constant-fixed join side via BitmapOr unpriced Hash Join
+RP-1954	5	choice	create_bitmap_heap_path?	Bitmap side unpriced in semi join and 3-table chain
+RP-1955	5	choice	create_bitmap_heap_path?	Narrow-target join over bitmap side unpriced
+RP-1956	1	cost	initial_cost_hashjoin?	Hash join over index-scan side starts 0.01 early
+RP-1959	5	cost	rowcomparesel, make_row_comparison_op	Row ordering comparison in WHERE unpriced
+RP-1960	5	cost	make_row_distinct_op, negate_clause	IS DISTINCT FROM unpriced; row form drawn (...)
+RP-1961	3	draw	make_row_comparison_op	Nested row comparison drawn as columns
+RP-1416	1	cost	clauselist_selectivity?	Join with WHERE on float8/numeric/timestamp key unpriced
+RP-1769	5	cost	eqsel	Scan filtered by cast-column comparison unpriced
+RP-1981	1	cost	order_qual_clauses, clause_selectivity?	OR over both hash-join sides unpriced in four shapes
+RP-1976	2	choice	pull_up_sublinks_qual_recurse	NOT NOT EXISTS wrongly pulled up, reducing outer join
+RP-1980	2	choice	reduce_outer_joins?	FULL reduced to RIGHT drawn as swapped LEFT join
+RP-1840	X	refuse	transformLimitClause, checkExprIsVarFree	LIMIT with column/text argument: wrong error
+RP-1843	X	refuse	make_op?	integer = text not refused as undefined operator
+RP-1982	4	choice	remove_useless_groupby_columns, add_paths_to_grouping_rel?	GROUP BY over join without constant key: unpriced HashAggregate
+RP-1152	3	draw	show_plan_tlist?	VERBOSE Aggregate over join prints no Output
+RP-1161	2	choice	is_simple_subquery	FROM-less subquery beside table: Subquery Scan, written order
+RP-1984	4	cost	set_dummy_rel_pathlist?	Constant-false dummy relation mispriced (widths, HashAggregate)
+RP-1990	3	draw	ExplainTargetRel	UPDATE/DELETE drops alias; VERBOSE drops Output/schema/Filter
+RP-1347	1	choice	generate_base_implied_equalities?	Expression class beside non-constant restriction unpriced
+RP-1997	1	cost	order_qual_clauses, get_cheapest_fractional_path?	LIMIT without ORDER BY over join unpriced in three shapes
+RP-1999	1	choice	match_unsorted_outer, initial_cost_hashjoin	Join planner ignores enable_hashjoin/mergejoin/nestloop/material
+RP-1465	2	choice	final_cost_nestloop	Anti join probing PK beside preserved-side ON filter
+RP-1468	2	choice	final_cost_mergejoin?	Merge Anti Join of two primary keys unpriced
+RP-1480	1	cost	initial_cost_mergejoin?	Merge join with index-led sorted side starts too early
+RP-1481	1	rows	standard_join_search?	LEFT join to nested pair returns another row order
+RP-1491	1	cost	make_fn_arguments	Join whose = coerces a side is unpriced
+RP-1518	X	rows	compute_array_stats	ANALYZE keeps different tied most-common elements
+RP-1524	X	refuse	findTargetlistEntrySQL92	DISTINCT ON doesn't resolve output column names
+RP-1525	1	rows	match_unsorted_outer?	Clauseless stored-table join runs in FROM order
+RP-1526	1	rows	standard_join_search?	Function joins with WHERE/LATERAL/subquery run in FROM order
+RP-1527	1	cost	initial_cost_nestloop?	Join of functions or VALUES unpriced
+RP-1565	1	choice	hash_inner_and_outer?	LEFT JOIN IS NULL beside expression comparison unpriced
+RP-1567	2	draw	pull_up_subqueries?	Aggregate over joining subquery prints Result
+RP-1568	1	choice	standard_join_search?	Aggregate over 3-table chain keeps written order
+RP-1569	4	cost	get_agg_clause_costs	Aggregate over join reading expression unpriced
+RP-1586	5	cost	cost_qual_eval	char(n) vs text estimated from column statistics
+RP-1587	3	draw	eval_const_expressions?	char(n) cast constant printed unfolded
+RP-1588	5	cost	scalarineqsel?	Unsized bpchar comparison unpriced
+RP-1589	5	cost	clauselist_selectivity?	char(n) bounds differing by blanks estimated alike
+RP-1591	5	cost	scalararraysel	BETWEEN SYMMETRIC and range ANY unpriced
+RP-1593	3	draw	eval_const_expressions?	Bound-parameter Filter omitted from EXPLAIN
+RP-1594	3	refuse	ExplainExecuteQuery?	EXPLAIN EXECUTE of prepared SELECT refused
+RP-1611	3	draw	order_qual_clauses	Subscripted qual printed before cheaper qual
+RP-1631	1	choice	select_mergejoin_clauses? (oprcanmerge)	Non-mergejoinable type drawn as Merge Join
+RP-1633	1	choice	create_ordered_paths?	Multi-clause LEFT join ordered by nullable key unpriced
+RP-1634	1	choice	standard_join_search?	UPDATE FROM join joined before target
+RP-1635	2	choice	convert_EXISTS_sublink_to_join?	EXISTS over join not pulled up; Filter (...)
+RP-1687	X	rows	transformJoinOnClause?	Invalid ON/NATURAL not analysed; returns rows not error
+RP-1688	2	choice	pull_up_simple_subquery, remove_result_refs	LEFT JOIN ON TRUE one-row subquery not removed elsewhere
+RP-1689	2	choice	join_is_removable?	LEFT JOIN to distinct LATERAL/SRF subquery not removed
+RP-1690	2	choice	inline_cte?	CTE named as its own table not inlined
+RP-1864	2	draw	pull_up_subqueries?	Filtered comma-FROM subquery not pulled up in drawing
+RP-1865	1	cost	process_equivalence?	Repeated ON restriction filters nullable scan twice
+RP-1949	5	choice	check_index_predicates, predicate_implied_by	Partial index predicate implication via operator not proved
+RP-1950	5	choice	check_index_predicates	Join side's partial index not used as key index
+RP-1970	3	draw	get_func_expr?	User function call in qual prints (...) or nothing
+RP-1971	3	draw	get_rule_expr?	COLLATE in qual prints (...) or nothing
+RP-1972	X	rows	coerce_record_to_complex	EXPLAIN plans ROW cast PG refuses
+RP-1985	3	draw	pathkey_is_redundant	Sort Key keeps key equated by inner ON
+RP-1986	3	draw	show_sortorder_options	Explicit COLLATE Sort Key prints synthetic __order0
+RP-1987	4	rows	add_paths_to_grouping_rel?	GROUP BY ordered by key prefix returns rest in hash order
+RP-1988	4	cost	create_ordered_paths?	LIMIT over grouped ORDER BY unpriced
+RP-1992	4	choice	create_ordered_paths?	GROUP BY ordered by aggregate drawn via Subquery Scan
+RP-1993	4	choice	add_paths_to_grouping_rel?	Index-led ordered GROUP BY not GroupAggregate over index
+RP-1994	3	draw	show_hashagg_info?	ANALYZE GROUP BY counts nothing below aggregate
+RP-1996	4	choice	add_paths_to_grouping_rel?	GROUP BY over join ordered by keys hashed then sorted
+RP-2000	3	choice	get_cheapest_fractional_path?	ANALYZE LIMIT join runs/prints hash join, no counts
+RP-2018	3	choice	get_cheapest_fractional_path?	ANALYZE class-constant join ORDER BY LIMIT runs hash join
+RP-2019	1	choice	get_cheapest_fractional_path?	Class-constant 3-table chain under LIMIT drawn as Hash Joins
+RP-2044	1	choice	build_join_pathkeys, compare_pathkeys	Merge Right Join under ORDER BY unpriced
+RP-2045	2	choice	reconsider_outer_join_clauses, generate_base_implied_equalities_const	LEFT join with conflicting constants not one-time-false inner
+RP-2046	1	cost	initial_cost_hashjoin	Nested pair hash-join startup rounds a cent low
+RP-2065	4	cost	cost_qual_eval	Aggregate with computed target entry unpriced
+RP-2066	4	choice	create_group_path	Ordered grouping with computed list: Sort over HashAggregate; no Group
+RP-2067	4	choice	make_pathkeys_for_sortclauses	ORDER BY aggregate's constant output sorts via Subquery Scan
+RP-2068	4	choice	create_distinct_paths?	DISTINCT over grouping draws Subquery Scan or nothing
+RP-2069	4	choice	consider_groupingsets_paths	ROLLUP drawn as HashAggregate, not MixedAggregate
+RP-2095	3	draw	show_sort_group_keys, show_plan_tlist	Pulled-up subquery/view keys and outputs unqualified
+RP-2096	2	choice	pull_up_simple_subquery	Subquery/view under WHERE sublink not pulled up
+RP-2107	2	refuse	convert_EXISTS_sublink_to_join?	ANALYZE correlated NOT EXISTS 0A000 or no anti join
+RP-2108	3	choice	generate_base_implied_equalities_const?	ANALYZE contradictory-constant join runs Hash Join, not false Result
+RP-2109	3	draw	ExplainNode?	ANALYZE no counts below several join shapes
+RP-2113	5	cost	scalarineqsel, generate_base_implied_equalities	Volatile Filter unpriced; volatile qual printed last
+RP-2114	1	choice	clause_selectivity, eqjoinsel	ON OR with equality arm unpriced; expression key not hash join
