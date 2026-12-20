@@ -2,8 +2,8 @@
 
 Written 2026-12-19 at `8e91ed162`, from the two Rust backlogs, the platform
 plans (`plan-windows-mdb.md`, `plan-linux-postgres.md`, `plan-cloud-lanes.md`)
-and the last four days of CI. **Status: decided, not started.** Joe settled the eight
-decisions of section 7 on 2026-12-20; no work in it has begun.
+and the last four days of CI. **Status: Phase 0 in progress (2026-12-20).** Joe settled the eight
+decisions of section 7 on 2026-12-20.
 
 This plan replaces "work the backlog one item at a time" with a fixed
 sequence that ends. Its one rule change is Joe's (2026-12-19): **an issue
@@ -107,8 +107,9 @@ Open items by date (`Backlog-ID:` lines on `main`):
 1. **No new backlog items.** What you find while working is fixed in the
    branch that found it, before that branch lands. An item is not done while
    something it uncovered is open.
-2. **The id ranges are frozen at RM-10085 and RP-2136**, and a test enforces
-   it: `tests/test_backlog_markers.py` fails on a higher id, and on an open
+2. **The id ranges are frozen at RM-10085 and RP-2145** (RP-2137..2145 were
+   filed between the plan and the test; open counts 57 RM, 391 RP on
+   2026-12-20), and a test enforces it: `tests/test_backlog_markers.py` fails on a higher id, and on an open
    count above the last recorded one. The `backlog` and `fix-one` skills and
    the `fix_many.sh` prompt change to say so. Without the test the rule is a
    wish; with it, a PR that files an item is red.
