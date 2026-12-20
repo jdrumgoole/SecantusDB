@@ -2,8 +2,8 @@
 
 Written 2026-12-19 at `8e91ed162`, from the two Rust backlogs, the platform
 plans (`plan-windows-mdb.md`, `plan-linux-postgres.md`, `plan-cloud-lanes.md`)
-and the last four days of CI. **Status: proposed. Nothing here has been
-started.** Section 7 lists what Joe has to decide before it can be.
+and the last four days of CI. **Status: decided, not started.** Joe settled the eight
+decisions of section 7 on 2026-12-20; no work in it has begun.
 
 This plan replaces "work the backlog one item at a time" with a fixed
 sequence that ends. Its one rule change is Joe's (2026-12-19): **an issue
@@ -224,7 +224,8 @@ Exit: no measurement item is open; the site's numbers are regenerated.
 
 ### Phase 4 -- release on three platforms
 
-1. Add `x86_64-pc-windows-msvc` to `release-pg-binaries.yml` (decision D5).
+1. Add `x86_64-pc-windows-msvc` to `release-pg-binaries.yml`, once RP-2116
+   is closed (D5).
 2. A dry-run dispatch of both release workflows and `publish-pypi.yml`
    before any tag: the Windows wheel path has never run on Actions.
 3. Release both servers. Install from the published artifacts on each
@@ -232,9 +233,9 @@ Exit: no measurement item is open; the site's numbers are regenerated.
    process) and run the smoke there.
 4. Site, blog post, generated numbers and screenshots (`secantusdb-release`).
 
-Releasing is Joe's go-ahead each time. Section 7, D6 proposes one release at
-the end of Phase 0 as well, so the pipeline is proven before Phase 4 depends
-on it.
+Releasing is Joe's go-ahead each time. **There is a release at the end of
+Phase 0 as well** (D6), by steps 2 to 4, so the pipeline is proven before
+Phase 4 depends on it. That one has no Windows `secantusd-pg` (D5).
 
 Exit: section 3.
 
@@ -290,7 +291,7 @@ One session works one server (CLAUDE.md). The budgets are the machines':
 | --- | --- | --- | --- |
 | macOS | the 12-core Mac; the M1 | Mac: 10 cores, two sessions x two lanes x `CARGO_BUILD_JOBS=3`, `SECANTUS_LOAD_CEILING=7`. M1: six cores, two lanes | Mac: PostgreSQL. M1: MongoDB |
 | Linux | Ubuntu 24.04 on WSL2; `ubuntu-latest` by dispatch; droplets for Phase 3 and RM-004 | two builders x `CARGO_BUILD_JOBS=4`, `SECANTUS_LOAD_CEILING=12` | PostgreSQL, then MongoDB |
-| Windows | the Windows 11 machine; `windows-latest` by dispatch; one VM for W3 | to be set (D7): the WSL2 box and the Windows machine are, as far as the plans say, the same 16 cores | MongoDB, then PostgreSQL |
+| Windows | the Windows 11 machine; `windows-latest` by dispatch; one VM for W3 | the same 16 cores as the WSL2 box (D7). Both running: one Windows builder x `CARGO_BUILD_JOBS=6` beside one WSL2 builder x `CARGO_BUILD_JOBS=4`. One side idle: the other takes two builders | MongoDB, then PostgreSQL |
 
 A platform's CI runner is used to confirm, by `workflow_dispatch`, what the
 local machine shows; a local non-reproduction alone closes nothing
@@ -308,7 +309,8 @@ on a Mac specifically:
 - **M2. The WiredTiger panics seen on macOS** (RM-099 in `test-durable`,
   RP-1344 in a live gate): stage each with `invoke rust-stress` and the
   storage test hook at the open and at the close of a store under two
-  concurrent gates. A panic is found and fixed, or D2 applies.
+  concurrent gates. A panic is a data-integrity item: it closes only on a
+  found cause (D2).
 - **M3. The Mac's own harness faults:** RM-815 (mbuf exhaustion with two
   gates, `netstat -m`), RM-018 and RM-019 (nested pytest), RM-116, RP-1334
   and RP-1136 (a server start past 30 s under load), RP-1132, and the
@@ -370,8 +372,8 @@ it left, and the PostgreSQL server's turn.
   no journal recovery at boot) and, since the VM exists, that an
   acknowledged `j: true` write survives a power-off: crash durability on
   Windows has so far been `TerminateProcess` only.
-- **W4. `secantusd-pg` on Windows as a shipped binary:** the release target
-  (D5), then the weekly lane's PG half stops skipping, the wheel carries it,
+- **W4. `secantusd-pg` on Windows as a shipped binary**, after W5 (D5): the
+  release target, then the weekly lane's PG half stops skipping, the wheel carries it,
   and the PostgreSQL backlog's regression tests run there (#3835 started
   this). What fails is fixed as it is met.
 - **W5. RP-2116:** ordering under a libc collation is refused on Windows
@@ -395,37 +397,47 @@ it left, and the PostgreSQL server's turn.
 Empty. A line here is a finding one platform or server session cannot fix
 itself (rule 3): platform, reproduction, who found it.
 
-## 7. Decisions for Joe
+## 7. Decisions (Joe, 2026-12-20)
 
-The faithful option is first in each, and is the recommendation unless said.
+Each was put with the most faithful option first; these are the answers.
 
-- **D1. The PostgreSQL planner as one port** (families 1 to 5): build paths
-  and costs as `allpaths.c` / `joinpath.c` / `costsize.c` do, and print the
-  chosen plan. The alternative, more per-shape recognisers, is what
-  2026-11-25 to 12-06 measured: 318 closed, 623 filed.
-- **D2. What closes an item nobody can reproduce** (about 25: RP-1729,
-  RP-499, RP-848, RP-1652, RP-571, RP-1530, RP-1344, RM-099, RM-022,
-  RM-765, RM-1095, ...). Today a non-reproduction never closes one, so the
-  backlog can never empty. Proposed: (a) a data-integrity item (a panic, a
-  duplicate key, a wrong answer) closes only on a found cause; (b) any other
-  closes when every interleaving its entry suspects has been forced without
+- **D1. The PostgreSQL planner is one port** (families 1 to 5).
+  `secantus-pgplan` builds paths and costs as PostgreSQL 15's `allpaths.c`,
+  `joinpath.c`, `joinrels.c`, `costsize.c`, `pathkeys.c` and `equivclass.c`
+  do, and EXPLAIN prints the plan that was chosen. Not file by file beside
+  the old recognisers, and not more per-shape fixes (2026-11-25 to 12-06
+  measured those: 318 closed, 623 filed).
+- **D2. What closes an item nobody can reproduce** (about 25). Split by
+  severity. (a) A data-integrity item (a panic, a duplicate key, a wrong
+  answer with no error: RP-1729, RP-499, RP-1344, RM-099, ...) closes only
+  on a found and fixed cause. (b) Any other closes when every interleaving
+  its entry suspects has been forced through the storage test hook without
   a failure, its test prints full diagnostics on a miss, and it has run
-  clean on its platform's CI runner by dispatch. Its entry then moves to a
-  comment on that test. Recommended: (a) and (b) as written.
+  clean on its platform's CI runner by dispatch. Its history then moves to
+  a comment on that test. This replaces decision 4 of
+  `plan-linux-postgres.md` for class (b) only.
 - **D3. Comparisons where mongod's own answer changes between runs**
-  (RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, the yield counts if L2
-  shows it): compare what is stable and record the rest as a `Scope
-  decision` line. There is no mongod answer to match.
-- **D4. Items that need a binary we do not have:** RM-008 (mongocryptd, in
-  MongoDB Enterprise), RM-358 (mongot), RP-013's remainder (LDAP, GSS, PAM,
-  RADIUS). Obtain and test, or a `Scope decision` line. Recommended: obtain
-  mongocryptd and mongot once and close both; scope out RP-013's outside
-  services by name.
-- **D5. Ship `secantusd-pg` for Windows** (W4). Recommended: yes; it builds
-  and its psycopg gauge is green there.
-- **D6. A release at the end of Phase 0**, to prove the three-platform
-  pipeline a month and 2,281 commits after the last one, as well as the one
-  that ends the plan.
-- **D7. The Windows machine's budget** when the WSL2 lanes are running on
-  the same hardware, and confirmation that they are the same hardware.
-- **D8. Droplet spend** for Phase 3 and RM-004.
+  (RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, RM-1082's remainder,
+  and the yield counts if L2 shows mongod's is the one moving). Measure on
+  Linux which part of mongod's answer is stable, compare exactly that, fix
+  what of ours differs in it, and record the rest as a `Scope decision`
+  line with the measurement.
+- **D4. Items that need a binary we do not have.** Obtain mongocryptd and
+  mongot once, compare, and close RM-008 and RM-358. RP-013's login methods
+  that need an outside service (peer, ident, GSS, SSPI, LDAP, RADIUS, PAM,
+  BSD) become a `Scope decision` by name; they stay refused by name.
+- **D5. `secantusd-pg` ships for Windows, after RP-2116.** The libc
+  collation comparator (W5) first; then the release target, the PG server
+  in the `win_amd64` wheel, and the PG half of the weekly Windows lane.
+- **D6. Two releases:** one at the end of Phase 0, after a dry-run dispatch
+  of the release and PyPI workflows, smoked from the published artifacts on
+  all three platforms; and the one that ends the plan.
+- **D7. The Windows machine and the WSL2 box are the same hardware.** When
+  both work: one native Windows builder at `CARGO_BUILD_JOBS=6` beside one
+  WSL2 builder at `CARGO_BUILD_JOBS=4`. Either takes two builders while
+  the other is idle. Harnesses that loop or force without building are
+  cheap on both sides.
+- **D8. Droplets for both RM-004's hard-reset test and the Phase 3
+  campaign, on the current account tier**, each created for its run and
+  destroyed after it. RM-015's writer-scaling chart is measured at the
+  largest size that tier allows, and the page says so; no tier upgrade.
