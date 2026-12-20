@@ -18,7 +18,13 @@
 //! has no peer address, so it is not a loopback one.
 //!
 //! One command at a time on a connection, as on a socket; two connections
-//! (two operators' sessions) do not wait for each other.
+//! (two operators' sessions) do not wait for each other. A live feed of the
+//! console (its change stream viewer, whose `getMore` waits for the next
+//! change) runs on a second connection of the same user
+//! ([`Connection::another`]), so that its waiting does not take the turns
+//! of the session's pages: the same users are authenticated on it, by the
+//! server's own record of who authenticated on the first, and it is
+//! dropped with the feed.
 //!
 //! **The query history is the one exception**, and a narrow one. The
 //! console's query page remembers what was run, and the plan keeps that in
@@ -124,6 +130,27 @@ impl Connection for InProcessConnection {
             .map_err(|e| BackendError(format!("the reply could not be encoded: {e}")))?;
         secantus_commands::bsondoc::from_bytes(&bytes)
             .map_err(|e| BackendError(format!("the reply could not be decoded: {e}")))
+    }
+
+    fn another(&self) -> Arc<dyn Connection> {
+        // A new connection, with an id of its own, on which the same users
+        // are authenticated and nothing else is carried over: no SASL
+        // conversation, no cached privileges (the server works them out for
+        // these users, as it did for the first), no peer address. Every
+        // command on it is checked against those users as on the first.
+        let mut auth = ConnectionAuth::new();
+        auth.authenticated = self
+            .auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .authenticated
+            .clone();
+        Arc::new(InProcessConnection {
+            shared: self.shared.clone(),
+            conn_id: self.shared.next_conn_id.fetch_add(1, Ordering::SeqCst),
+            auth: Arc::new(Mutex::new(auth)),
+            turn: Mutex::new(()),
+        })
     }
 }
 

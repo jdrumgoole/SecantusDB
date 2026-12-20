@@ -5,7 +5,7 @@
    when it initialises ``x-data``, so the attribute ran it a second time —
    two Chart instances fighting over each canvas ("Canvas is already in use",
    then a "Maximum call stack size exceeded" cascade) and two metrics
-   websockets per page load. Guarded by tests/test_admin_asset_order.py. #}
+   feeds per page load. #}
 <div
   x-data="dashboard()"
   class="dashboard"
@@ -81,10 +81,13 @@ function dashboard() {
   const charts = {};
   const series = {insert: [], query: [], update: [], delete: []};
   return {
-    status: "",
-    // One serverStatus, read as the page rendered (see _connect).
+    status: "connecting…",
+    // One serverStatus, read as the page rendered: the tiles have their
+    // figures before the feed's first sample, and keep them if there is
+    // no feed. Its rates read "–": a rate needs two samples.
     latest: {{ snapshot | tojson }},
     backoff: 1000,
+    feed: null,
 
     init() {
       charts.insert = this._mkChart(this.$refs.ch_insert);
@@ -118,13 +121,42 @@ function dashboard() {
       });
     },
 
+    // The live feed: Server-Sent Events, one `tick` a second, each a
+    // sample of serverStatus read as whoever is looking at this page. The
+    // names `open` and `error` are EventSource's own, so the feed's events
+    // are `tick`, `failed` (the server refused: the reason is the data)
+    // and `ended` (the session is over).
     _connect() {
-      // The live feed (Server-Sent Events on /events/metrics) is slice 5 of
-      // tasks/plan-rust-admin-ui.md. Until it exists no connection is
-      // opened: the tiles keep the figures the server read as it rendered
-      // this page, the rates read "–" and the charts stay empty, and the
-      // status line says so rather than "reconnecting…" forever.
-      this.status = "Live feed not in this build yet: figures are from when the page loaded.";
+      const feed = new EventSource("/events/metrics");
+      this.feed = feed;
+      feed.onopen = () => {
+        this.status = "live";
+        this.backoff = 1000;
+      };
+      feed.addEventListener("tick", (event) => {
+        this._handleSample(JSON.parse(event.data), false);
+      });
+      // Said by the server, and final: asking again would get the same.
+      feed.addEventListener("failed", (event) => {
+        feed.close();
+        this.status = `Live feed stopped: ${JSON.parse(event.data).message}`;
+      });
+      feed.addEventListener("ended", (event) => {
+        feed.close();
+        this.status = `Live feed ended: ${JSON.parse(event.data).reason}`;
+      });
+      // The stream broke, or was not given (too many feeds, a server that
+      // is stopping). EventSource would ask again by itself at a fixed
+      // pace; this asks again more and more slowly instead.
+      feed.onerror = () => {
+        if (this.feed !== feed) return;
+        feed.close();
+        this.status = `reconnecting in ${this.backoff}ms…`;
+        setTimeout(() => { if (this.feed === feed) this._connect(); }, this.backoff);
+        this.backoff = Math.min(this.backoff * 2, 15000);
+      };
+      // A page kept by the browser after it is left holds no feed.
+      window.addEventListener("pagehide", () => feed.close(), {once: true});
     },
 
     _handleSample(sample, fromBacklog) {

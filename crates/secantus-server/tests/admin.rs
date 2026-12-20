@@ -143,10 +143,20 @@ fn start_keeping(require_auth: bool) -> (RunningServer, Arc<UsersOnly>) {
 /// [`start_keeping`], with the test commands (`configureFailPoint`) on or
 /// off.
 fn start_configured(require_auth: bool, test_commands: bool) -> (RunningServer, Arc<UsersOnly>) {
+    start_named(require_auth, test_commands, None)
+}
+
+/// [`start_configured`], as a member of the replica set `replica_set`: a
+/// change stream is opened only on one.
+fn start_named(
+    require_auth: bool,
+    test_commands: bool,
+    replica_set: Option<&str>,
+) -> (RunningServer, Arc<UsersOnly>) {
     let kept = Arc::new(UsersOnly::default());
     let storage: Arc<dyn Storage> = kept.clone();
     let config = ServerConfig {
-        replica_set_name: None,
+        replica_set_name: replica_set.map(str::to_string),
         require_auth,
         enable_test_commands: test_commands,
         db_path: Some("/data/store".to_string()),
@@ -1129,4 +1139,209 @@ fn without_auth_a_command_that_takes_long_does_not_hold_up_the_pages() {
     );
     assert_it_was_slow(slow);
     server.stop();
+}
+
+// ------------------------------------------------------------ live feeds --
+
+/// Ask for the feed at `url`; the connection, and what was read so far (the
+/// reply's head at least).
+fn open_feed(address: SocketAddr, url: &str, cookies: &str) -> (TcpStream, String) {
+    let mut sock = TcpStream::connect(address).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let cookie = if cookies.is_empty() {
+        String::new()
+    } else {
+        format!("Cookie: {cookies}\r\n")
+    };
+    sock.write_all(format!("GET {url} HTTP/1.1\r\nHost: {address}\r\n{cookie}\r\n").as_bytes())
+        .unwrap();
+    let mut read = String::new();
+    assert!(read_on(&mut sock, &mut read, "\r\n\r\n"), "{read:?}");
+    (sock, read)
+}
+
+/// Read from `sock` into `read` until it holds `needle`; `false` if the
+/// server closed the connection first.
+fn read_on(sock: &mut TcpStream, read: &mut String, needle: &str) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let mut chunk = [0u8; 4096];
+    while !read.contains(needle) {
+        assert!(
+            std::time::Instant::now() < until,
+            "no {needle:?} within 10 s in {read:?}"
+        );
+        match sock.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => read.push_str(&String::from_utf8_lossy(&chunk[..n])),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// The one event a feed that is refused sends before it closes: its name
+/// and its data (JSON, as text).
+fn only_event(address: SocketAddr, url: &str, cookies: &str) -> (String, String) {
+    let (mut sock, mut read) = open_feed(address, url, cookies);
+    assert!(read.starts_with("HTTP/1.1 200 OK\r\n"), "{url}: {read}");
+    assert!(
+        !read_on(&mut sock, &mut read, "never sent"),
+        "{url}: the feed went on"
+    );
+    let body = read.split_once("\r\n\r\n").unwrap().1;
+    let events: Vec<&str> = body
+        .split("\n\n")
+        .filter(|part| part.starts_with("event: "))
+        .collect();
+    assert_eq!(events.len(), 1, "{url}: {body:?}");
+    let (name, data) = events[0]
+        .strip_prefix("event: ")
+        .unwrap()
+        .split_once("\ndata: ")
+        .unwrap();
+    (name.to_string(), data.to_string())
+}
+
+/// How many cursors the server holds open, asked by `root` over the wire.
+fn open_cursors(server: &RunningServer) -> i64 {
+    let mut wire = Wire::connect(server.address());
+    wire.log_in("root", "root-pw");
+    let status = wire.command(doc! {"serverStatus": 1, "$db": "admin"});
+    let open = status
+        .get_document("metrics")
+        .and_then(|metrics| metrics.get_document("cursor"))
+        .and_then(|cursor| cursor.get_document("open"))
+        .unwrap_or_else(|_| panic!("no metrics.cursor.open in {status}"));
+    match open.get("total") {
+        Some(Bson::Int64(n)) => *n,
+        Some(Bson::Int32(n)) => i64::from(*n),
+        other => panic!("metrics.cursor.open.total is {other:?}"),
+    }
+}
+
+#[test]
+fn under_auth_a_feed_needs_a_session_and_shows_what_its_user_may_see() {
+    let (mut server, _) = start_named(true, false, Some("secantus"));
+    let (address, token) = console_under_auth(&mut server);
+    let token_only = format!("{TOKEN_COOKIE}={token}");
+    // No token: nothing. The token alone: the login, and no feed.
+    for url in ["/events/metrics", "/events/changes/coll?db=shop&coll=c"] {
+        assert_eq!(http(address, url, "", None).status, 401, "{url}");
+        let reply = http(address, url, &token_only, None);
+        assert_eq!(reply.status, 303, "{url}");
+        assert_eq!(reply.header("location"), Some("/login"), "{url}");
+        assert_eq!(reply.body, "", "{url}");
+    }
+    assert_eq!(open_cursors(&server), 0);
+
+    // `reader` may read `shop`, and that is all the server lets its feeds
+    // see: the refusals are the server's own access control's, in its words.
+    let reader = log_in(address, &token, "reader", "reader-pw");
+    for (url, refused) in [
+        ("/events/changes/coll?db=hr&coll=c", "not authorized on hr"),
+        ("/events/changes/db?db=hr", "not authorized on hr"),
+        ("/events/changes/cluster", "not authorized on admin"),
+        ("/events/metrics", "not authorized on admin"),
+    ] {
+        let (name, data) = only_event(address, url, &reader);
+        assert_eq!(name, "failed", "{url}: {data}");
+        assert!(
+            data.starts_with(&format!("{{\"message\":\"{refused}")),
+            "{url}: {data}"
+        );
+    }
+    assert_eq!(open_cursors(&server), 0);
+    let (mut shop, mut read) = open_feed(address, "/events/changes/coll?db=shop&coll=c", &reader);
+    assert!(
+        read_on(&mut shop, &mut read, "event: watching\n"),
+        "reader's own database: {read}"
+    );
+    assert_eq!(open_cursors(&server), 1);
+    drop(shop);
+
+    // `root` is shown the server's figures, and may watch all of it.
+    let root = log_in(address, &token, "root", "root-pw");
+    let (mut figures, mut read) = open_feed(address, "/events/metrics", &root);
+    assert!(
+        read.contains("\r\nContent-Type: text/event-stream\r\n"),
+        "{read}"
+    );
+    assert!(read_on(&mut figures, &mut read, "event: tick\ndata: {"));
+    assert!(read_on(&mut figures, &mut read, "}\n\n"));
+    let sample = read.split("event: tick\ndata: ").nth(1).unwrap();
+    for figure in [
+        "\"uptime\":",
+        "\"connections\":{\"current\":",
+        "\"opcounters\":{\"insert\":",
+        "\"delta\":{\"insert\":0,",
+        "\"requests\":",
+    ] {
+        assert!(sample.contains(figure), "no {figure} in {sample}");
+    }
+    let (mut all, mut read) = open_feed(address, "/events/changes/cluster", &root);
+    assert!(read_on(&mut all, &mut read, "event: watching\n"), "{read}");
+
+    // A feed waits on a connection of its own: the session's pages are
+    // answered at once while it does.
+    let began = std::time::Instant::now();
+    for _ in 0..5 {
+        assert_eq!(http(address, "/db", &root, None).status, 200);
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+
+    // Logged out, the session's feeds end: each says so and is closed, and
+    // the server holds no cursor of theirs.
+    let out = http(address, "/logout", &root, Some(&[("admin_token", &token)]));
+    assert_eq!(out.status, 303);
+    let began = std::time::Instant::now();
+    for (sock, read) in [(&mut all, &mut read), (&mut figures, &mut String::new())] {
+        assert!(
+            read_on(
+                sock,
+                read,
+                "event: ended\ndata: {\"reason\":\"The session ended."
+            ),
+            "{read}"
+        );
+        assert!(!read_on(sock, read, "never sent"), "the feed went on");
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    // (The reader's stream was left by its client, and its cursor killed.)
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while open_cursors(&server) != 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "{} cursor(s) left open",
+            open_cursors(&server)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The cookie that was logged out opens no feed.
+    assert_eq!(http(address, "/events/metrics", &root, None).status, 303);
+
+    // A feed left open does not keep the console from stopping.
+    let (mut left, mut read) = open_feed(address, "/events/changes/coll?db=shop&coll=c", &reader);
+    assert!(read_on(&mut left, &mut read, "event: watching\n"), "{read}");
+    let began = std::time::Instant::now();
+    server.stop();
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "stop took {:?}",
+        began.elapsed()
+    );
+    assert!(!read_on(&mut left, &mut read, "never sent"));
 }

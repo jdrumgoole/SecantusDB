@@ -4,6 +4,11 @@
 //! Synchronous, as the rest of the server is: a thread accepts, and each
 //! connection gets a thread that reads one request, answers it and closes.
 //! No async runtime, and no HTTP library (see [`AdminServer`] for why).
+//!
+//! An answer is a whole [`Response`], or a stream of Server-Sent Events
+//! (an [`Answer::Stream`], for the live feeds): then the connection's
+//! thread writes what the [`Feed`] gives until the client goes away, the
+//! feed ends or the console stops.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -215,6 +220,66 @@ impl Response {
     }
 }
 
+/// One Server-Sent Event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// The event's type: what the page's `EventSource` listens for.
+    pub name: &'static str,
+    /// Its data: JSON, by this console's convention.
+    pub data: String,
+}
+
+impl Event {
+    /// The event as it is sent: each line of the data is a `data:` field
+    /// (a line break inside one would end the field, or the event), and a
+    /// blank line ends the event.
+    fn write_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"event: ");
+        out.extend(
+            self.name
+                .bytes()
+                .filter(|byte| !matches!(byte, b'\r' | b'\n')),
+        );
+        out.push(b'\n');
+        for line in self.data.split('\n') {
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(line.trim_end_matches('\r').replace('\r', " ").as_bytes());
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+    }
+}
+
+/// What one step of a feed gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Events to send, in order.
+    Events(Vec<Event>),
+    /// Nothing happened in the time the step waited.
+    Idle,
+    /// The feed is over: the connection is closed.
+    End,
+}
+
+/// The source of a stream of events (`crate::feeds`). The listener calls
+/// [`Feed::step`] again and again and drops the feed when the stream is
+/// over, for whatever reason: what a feed holds on the server (a cursor) it
+/// lets go of in its `Drop`.
+pub trait Feed: Send {
+    /// Wait a moment for something to send: never much longer than
+    /// [`crate::feeds::STEP`], so that a client that left and a console
+    /// that is stopping are both noticed between two steps.
+    fn step(&mut self) -> Step;
+}
+
+/// The answer to a request.
+pub enum Answer {
+    Whole(Response),
+    /// A stream of events: the reply's status and headers (its body is not
+    /// sent), then what the feed gives.
+    Stream(Response, Box<dyn Feed>),
+}
+
 /// Where the console listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOptions {
@@ -253,6 +318,20 @@ const POLL: Duration = Duration::from_millis(100);
 
 /// How long `stop` waits for the connections in hand.
 const STOP_WAIT: Duration = Duration::from_secs(30);
+
+/// A stream with nothing to send for this long sends a comment line: a
+/// client that is gone without a word (a cable, a sleeping laptop) is found
+/// out by the write that fails.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// A client of a stream has this long to take what one write sends. One
+/// that does not is dropped: nothing is kept for it, so a slow reader
+/// costs the console one thread for this long and no memory.
+const STREAM_WRITE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// A client of a stream has nothing more to say; one that sends this much
+/// anyway is dropped.
+const MOST_STREAM_CHATTER: usize = 64 * 1024;
 
 /// The connections being served: a count, and the condition `stop` waits on.
 #[derive(Default)]
@@ -463,10 +542,92 @@ fn serve(stream: &TcpStream, stop: &AtomicBool, app: &App) -> io::Result<()> {
             return send(stream, &Response::text(status, words), false);
         }
     };
-    let reply = app.handle(&ours);
+    let answer = app.answer(&ours);
     // A form may have carried a password: it is not left in this buffer.
     ours.body.zeroize();
-    send(stream, &reply, ours.method == "HEAD")
+    match answer {
+        Answer::Whole(reply) => send(stream, &reply, ours.method == "HEAD"),
+        Answer::Stream(head, feed) => stream_out(stream, stop, &head, feed),
+    }
+}
+
+/// Whether the client of a stream has gone: it closed its side, the
+/// connection broke, or it keeps talking when it has nothing to say.
+/// Never waits.
+fn client_gone(mut stream: &TcpStream, heard: &mut usize) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut sink = [0u8; 4096];
+    let gone = loop {
+        match stream.read(&mut sink) {
+            Ok(0) => break true,
+            Ok(n) => {
+                *heard += n;
+                if *heard > MOST_STREAM_CHATTER {
+                    break true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break false
+            }
+            Err(_) => break true,
+        }
+    };
+    stream.set_nonblocking(false).is_err() || gone
+}
+
+/// Send `head`, then `feed`'s events as it gives them, until the client is
+/// gone, the feed ends or the console stops. Nothing is queued: an event
+/// is written when it is had, and a client that does not take it within
+/// [`STREAM_WRITE_PATIENCE`] is dropped. The feed is dropped on every way
+/// out, which is where it lets go of what it holds on the server.
+fn stream_out(
+    mut stream: &TcpStream,
+    stop: &AtomicBool,
+    head: &Response,
+    mut feed: Box<dyn Feed>,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(STREAM_WRITE_PATIENCE))?;
+    let mut out = head_of(head, None);
+    // How long a browser waits before it asks again after the stream
+    // breaks. Sent with the head, so the client has its first bytes at once.
+    out.extend_from_slice(b"retry: 2000\n\n");
+    stream.write_all(&out)?;
+    stream.flush()?;
+    let mut wrote = Instant::now();
+    let mut heard = 0usize;
+    while !stop.load(Ordering::SeqCst) && !client_gone(stream, &mut heard) {
+        match feed.step() {
+            Step::End => break,
+            Step::Idle => {
+                if wrote.elapsed() >= HEARTBEAT {
+                    stream.write_all(b": still here\n\n")?;
+                    stream.flush()?;
+                    wrote = Instant::now();
+                }
+            }
+            Step::Events(events) => {
+                out.clear();
+                for event in &events {
+                    event.write_to(&mut out);
+                }
+                stream.write_all(&out)?;
+                stream.flush()?;
+                wrote = Instant::now();
+            }
+        }
+    }
+    // Before the socket is closed: the server's side of the feed first.
+    drop(feed);
+    let _ = stream.shutdown(Shutdown::Both);
+    Ok(())
 }
 
 /// Fill `buffer` from `stream` until `done` says so. `Ok(false)`: the client
@@ -649,10 +810,9 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Write `reply` and close. `head_only`: the answer to a HEAD, which says
-/// how long the body is and does not send it.
-fn send(mut stream: &TcpStream, reply: &Response, head_only: bool) -> io::Result<()> {
-    let bodiless = matches!(reply.status, 204 | 304);
+/// The status line and headers of `reply`, with `length` as its
+/// `Content-Length` when it has one to state.
+fn head_of(reply: &Response, length: Option<usize>) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status)).into_bytes();
     let headers = std::iter::once(("Content-Type", reply.content_type.as_str()))
         .chain(reply.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())));
@@ -669,10 +829,18 @@ fn send(mut stream: &TcpStream, reply: &Response, head_only: bool) -> io::Result
         }
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    if !bodiless {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", reply.body.len()).as_bytes());
+    if let Some(length) = length {
+        out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
     }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
+}
+
+/// Write `reply` and close. `head_only`: the answer to a HEAD, which says
+/// how long the body is and does not send it.
+fn send(mut stream: &TcpStream, reply: &Response, head_only: bool) -> io::Result<()> {
+    let bodiless = matches!(reply.status, 204 | 304);
+    let mut out = head_of(reply, (!bodiless).then_some(reply.body.len()));
     if !bodiless && !head_only {
         out.extend_from_slice(&reply.body);
     }
@@ -698,6 +866,30 @@ fn send(mut stream: &TcpStream, reply: &Response, head_only: bool) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_is_written_so_that_no_data_can_end_it_early() {
+        let written = |name: &'static str, data: &str| {
+            let mut out = Vec::new();
+            Event {
+                name,
+                data: data.to_string(),
+            }
+            .write_to(&mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            written("tick", "{\"a\":1}"),
+            "event: tick\ndata: {\"a\":1}\n\n"
+        );
+        // A line break in the data is a second `data:` line of the same
+        // event, never the end of it or the start of another.
+        assert_eq!(
+            written("change", "one\n\nevent: failed\r\ndata: x\rmore"),
+            "event: change\ndata: one\ndata: \ndata: event: failed\ndata: data: x more\n\n"
+        );
+        assert_eq!(written("a\nb", ""), "event: ab\ndata: \n\n");
+    }
 
     #[test]
     fn a_url_splits_into_path_and_decoded_query() {

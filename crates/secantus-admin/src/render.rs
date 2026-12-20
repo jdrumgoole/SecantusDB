@@ -33,6 +33,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     template!("pages/indexes.html"),
     template!("pages/explain.html"),
     template!("pages/query.html"),
+    template!("pages/changestream.html"),
     template!("partials/_macros.html"),
     template!("partials/doc_row.html"),
     template!("partials/doc_view_modal.html"),

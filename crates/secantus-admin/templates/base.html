@@ -15,7 +15,7 @@
        ``x-data`` / ``x-init`` expression reaches for must already exist by
        then. With Alpine second, the dashboard's ``init()`` threw
        "Chart is not defined" in a real browser, aborting the component
-       before ``_connect()`` ran: no charts, and the live-metrics websocket
+       before ``_connect()`` ran: no charts, and the live-metrics feed
        never opened, so every tile stayed at 0 and the status stuck on
        "connecting…". ``setupModal`` / ``closeModal`` (modal-shell.js) are
        reached from ``x-init`` the same way. Guarded by
@@ -53,7 +53,7 @@
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Databases</span>{% else %}<a href="/db" class="{% if active == 'databases' %}nav-current{% endif %}">Databases</a>{% endif %}</li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Users</span></li>
           <li class="nav-sub"><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Roles</span></li>
-          <li class="nav-ops-start"><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Change stream</span></li>
+          <li class="nav-ops-start">{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Change stream</span>{% else %}<a href="/changestream" class="{% if active == 'changestream' %}nav-current{% endif %}">Change stream</a>{% endif %}</li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Connections</span></li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Cursors</span></li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Profiler</span></li>

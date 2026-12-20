@@ -269,6 +269,21 @@ impl Sessions {
         Some((session.conn.clone(), session.login.clone()))
     }
 
+    /// Whether the session `id` names is alive at `now`, without using it:
+    /// asking does not keep it alive. For a live feed, which goes on only
+    /// as long as its session does and must not itself be what keeps the
+    /// session from ever being idle.
+    pub fn alive(&self, id: &str, now: Instant) -> bool {
+        let live = self.live();
+        let mut found = false;
+        for (known, session) in live.iter() {
+            if bool::from(known.as_bytes().ct_eq(id.as_bytes())) {
+                found = now.saturating_duration_since(session.last_used) < self.idle;
+            }
+        }
+        found
+    }
+
     /// End the session `id` names. Whether there was one.
     pub fn end(&self, id: &str) -> bool {
         self.live().remove(id).is_some()
@@ -381,6 +396,10 @@ mod tests {
     impl Connection for Nothing {
         fn run_command(&self, _db: &str, _command: &Document) -> Result<Document, BackendError> {
             Ok(doc! {"ok": 1.0})
+        }
+
+        fn another(&self) -> Arc<dyn Connection> {
+            Arc::new(Nothing)
         }
     }
 

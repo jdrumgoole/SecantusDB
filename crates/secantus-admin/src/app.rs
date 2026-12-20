@@ -2,7 +2,7 @@
 //! login where the server asks for one, then the route, then the headers
 //! every reply carries.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -10,8 +10,9 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::assets;
 use crate::backend::{Backend, Connection};
+use crate::feeds::{self, Asked, ChangesFeed, MetricsFeed, Says};
 use crate::gate::{self, Gate, Verdict};
-use crate::http::{Request, Response};
+use crate::http::{Answer, Feed, Request, Response, Step};
 use crate::pages::{PageError, Pages, Visit};
 use crate::session::{self, Login, LoginError, LoginLimiter, Sessions};
 
@@ -29,8 +30,73 @@ pub struct App {
     /// life. When it has, a page is served only to a session that logged
     /// in, on that session's connection.
     auth: bool,
-    sessions: Sessions,
+    sessions: Arc<Sessions>,
     limiter: LoginLimiter,
+    /// How many live feeds are being served.
+    streams: Arc<Mutex<usize>>,
+}
+
+/// The most live feeds served at once; one over is answered 503. Well
+/// under the listener's connections, so feeds left open in forgotten tabs
+/// can never be what keeps a page from being served.
+pub const MOST_STREAMS: usize = 16;
+
+/// How often a feed looks whether its session is still alive.
+const SESSION_CHECK: Duration = Duration::from_millis(500);
+
+/// One feed's place among [`MOST_STREAMS`], given back when it is dropped.
+struct StreamPlace(Arc<Mutex<usize>>);
+
+impl StreamPlace {
+    fn take(streams: &Arc<Mutex<usize>>) -> Option<StreamPlace> {
+        let mut open = streams.lock().unwrap_or_else(|e| e.into_inner());
+        if *open >= MOST_STREAMS {
+            return None;
+        }
+        *open += 1;
+        Some(StreamPlace(streams.clone()))
+    }
+}
+
+impl Drop for StreamPlace {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    }
+}
+
+/// A feed as the console serves it: in its place among the streams, and
+/// for only as long as the session it was opened in is alive. A session
+/// that is logged out, has been idle too long or was pushed out by newer
+/// ones ends its feeds within [`SESSION_CHECK`] (and one step): the feed
+/// says so (`ended`) and is dropped, and with it its connection, which was
+/// the user's.
+struct Served {
+    /// Dropped before the place is given back (fields drop in order): a
+    /// feed that is still killing its cursor still counts.
+    feed: Box<dyn Feed>,
+    session: Option<(Arc<Sessions>, String)>,
+    checked: Instant,
+    over: bool,
+    _place: StreamPlace,
+}
+
+impl Feed for Served {
+    fn step(&mut self) -> Step {
+        if self.over {
+            return Step::End;
+        }
+        if let Some((sessions, id)) = &self.session {
+            let now = Instant::now();
+            if now.saturating_duration_since(self.checked) >= SESSION_CHECK {
+                self.checked = now;
+                if !sessions.alive(id, now) {
+                    self.over = true;
+                    return Step::Events(vec![feeds::session_over()]);
+                }
+            }
+        }
+        self.feed.step()
+    }
 }
 
 impl App {
@@ -53,14 +119,20 @@ impl App {
             anonymous: backend.connect(),
             auth: backend.server_info().auth_enabled,
             backend,
-            sessions: Sessions::new(idle, cap),
+            sessions: Arc::new(Sessions::new(idle, cap)),
             limiter: LoginLimiter::new(),
+            streams: Arc::new(Mutex::new(0)),
         })
     }
 
     /// How many sessions are logged in.
     pub fn sessions(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// How many live feeds are being served.
+    pub fn streams(&self) -> usize {
+        *self.streams.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The chrome of a page served to no one in particular: an error
@@ -73,28 +145,46 @@ impl App {
         }
     }
 
-    /// Answer `request`. Always a reply: a handler's error is its error
+    /// Answer `request` with a whole reply: [`App::answer`], for a caller
+    /// that wants no stream. Of a live feed it gets the status and headers
+    /// only, and the feed is closed unread.
+    pub fn handle(&self, request: &Request) -> Response {
+        match self.answer(request) {
+            Answer::Whole(response) | Answer::Stream(response, _) => response,
+        }
+    }
+
+    /// Answer `request`. Always an answer: a handler's error is its error
     /// page and a line in the log, and a handler that panics is a 500, not
     /// a dropped connection.
-    pub fn handle(&self, request: &Request) -> Response {
+    pub fn answer(&self, request: &Request) -> Answer {
         let verdict = self.gate.check(request);
-        let mut response = match verdict {
-            Verdict::Denied => {
-                Response::json(401, &json!({"error": "missing or invalid admin token"}))
-            }
+        let reads = request.method == "GET" || request.method == "HEAD";
+        let (mut response, feed) = match verdict {
+            Verdict::Denied => (
+                Response::json(401, &json!({"error": "missing or invalid admin token"})),
+                None,
+            ),
             Verdict::Open | Verdict::Granted { .. } => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(request)))
-                    .unwrap_or_else(|_| {
-                        log::error!(
-                            "admin console: the handler for {} {} panicked",
-                            request.method,
-                            request.path
-                        );
-                        self.pages.error_page(
-                            &self.nobody(),
-                            &PageError::internal("the handler panicked".to_string()),
-                        )
-                    })
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if reads && request.path.starts_with("/events/") {
+                        self.feed(request)
+                    } else {
+                        (self.route(request), None)
+                    }
+                }))
+                .unwrap_or_else(|_| {
+                    log::error!(
+                        "admin console: the handler for {} {} panicked",
+                        request.method,
+                        request.path
+                    );
+                    let page = self.pages.error_page(
+                        &self.nobody(),
+                        &PageError::internal("the handler panicked".to_string()),
+                    );
+                    (page, None)
+                })
             }
         };
         if verdict == (Verdict::Granted { set_cookie: true }) {
@@ -117,7 +207,62 @@ impl App {
                 .headers
                 .push(("Cache-Control".to_string(), "no-store".to_string()));
         }
-        response
+        match feed {
+            Some(feed) => Answer::Stream(response, feed),
+            None => Answer::Whole(response),
+        }
+    }
+
+    /// `GET /events/...`: a live feed (`crate::feeds`), as Server-Sent
+    /// Events. A `GET`, since a browser's `EventSource` can make no other
+    /// request and set no header: it is admitted as every `GET` is, by the
+    /// token (the cookie, which the browser sends to this console only),
+    /// and on a server with access control by the session.
+    ///
+    /// The feed runs as whoever asked: on a connection of its own that is
+    /// the session's user's (or, with no access control, any client's),
+    /// never one with privileges of the console's. What that user may not
+    /// see, the server refuses, and the feed says so and ends. The feed
+    /// lasts only as long as the session (see [`Served`]).
+    fn feed(&self, request: &Request) -> (Response, Option<Box<dyn Feed>>) {
+        let (conn, session) = if self.auth {
+            let id = request.cookie(session::COOKIE_NAME).unwrap_or_default();
+            match self.sessions.find(&id, Instant::now()) {
+                Some((conn, _)) => (conn.another(), Some((self.sessions.clone(), id))),
+                None => return (to_login(request), None),
+            }
+        } else {
+            (self.backend.connect(), None)
+        };
+        let asked = match feeds::asked(request) {
+            Ok(asked) => asked,
+            Err((status, words)) => return (Response::text(status, words), None),
+        };
+        let head = Response::new(200, "text/event-stream", Vec::new());
+        if request.method == "HEAD" {
+            return (head, None);
+        }
+        let Some(place) = StreamPlace::take(&self.streams) else {
+            log::warn!("admin console: a live feed was refused: {MOST_STREAMS} are being served");
+            return (
+                Response::text(503, "the admin console is serving too many live feeds")
+                    .with_header("Retry-After", "5"),
+                None,
+            );
+        };
+        let feed: Box<dyn Feed> = match asked {
+            Asked::Metrics => Box::new(MetricsFeed::new(conn)),
+            Asked::Changes(watch) => Box::new(ChangesFeed::new(conn, *watch)),
+            Asked::Unreadable(why) => Box::new(Says::failed(&why)),
+        };
+        let served = Served {
+            feed,
+            session,
+            checked: Instant::now(),
+            over: false,
+            _place: place,
+        };
+        (head, Some(Box::new(served)))
     }
 
     fn route(&self, request: &Request) -> Response {
