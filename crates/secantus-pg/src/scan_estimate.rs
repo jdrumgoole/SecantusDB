@@ -11585,7 +11585,7 @@ pub(crate) fn agg_clause_costs_of(items: &[secantus_pgplan::AggItem]) -> Option<
 pub(crate) fn hashed_count_agg_estimate(
     input: Estimate,
     ncols: usize,
-    n: usize,
+    (calls, finals, agg_width): (usize, usize, i64),
     groups: f64,
     width: i64,
 ) -> Estimate {
@@ -11594,9 +11594,9 @@ pub(crate) fn hashed_count_agg_estimate(
         input.2,
         groups,
         ncols,
-        Some(secantus_pgplan::costsize::AggCosts::simple(n, 0)),
+        Some(secantus_pgplan::costsize::AggCosts::simple(calls, finals)),
     );
-    (startup, total, groups, width + 8 * n as i64)
+    (startup, total, groups, width + agg_width)
 }
 
 #[cfg(test)]
@@ -11608,7 +11608,7 @@ mod hashed_agg_tests {
         // PostgreSQL 15.19: `select b, count(*) from e group by b` over a
         // Seq Scan of (0.00..15.00 rows=1000 width=3), ten groups, is
         // (20.00..20.10 rows=10 width=11).
-        let (s, t, r, w) = hashed_count_agg_estimate((0.0, 15.0, 1000.0, 3), 1, 1, 10.0, 3);
+        let (s, t, r, w) = hashed_count_agg_estimate((0.0, 15.0, 1000.0, 3), 1, (1, 0, 8), 10.0, 3);
         assert_eq!(
             (format!("{s:.2}"), format!("{t:.2}"), r, w),
             ("20.00".into(), "20.10".into(), 10.0, 11)

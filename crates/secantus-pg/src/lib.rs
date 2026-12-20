@@ -54923,18 +54923,13 @@ impl PgHandler {
                             .index_relations()
                             .iter()
                             .any(|ix| ix.table.name == agg.table);
-                        let counts = agg.items.iter().all(|it| {
-                            matches!(
-                                it.func,
-                                secantus_pgplan::AggFunc::CountStar
-                                    | secantus_pgplan::AggFunc::Count
-                            ) && it.expr.is_none()
-                                && it.expr2.is_none()
-                                && it.field2.is_none()
-                                && !it.distinct
-                                && it.filter.is_none()
-                                && it.order.is_empty()
-                        });
+                        // Each aggregate's transition and final calls and
+                        // its result's width, over bare columns
+                        // (`get_agg_clause_costs`; any aggregate since
+                        // RP-2146, counts before).
+                        let clause = scan_estimate::agg_clause_costs(&agg.items);
+                        let counts = clause.is_some();
+                        let clause = clause.unwrap_or_default();
                         let keys = &agg.group_by;
                         let parts = scan_estimate::group_key_parts(keys, |f| Some(f.to_string()));
                         // `remove_useless_groupby_columns`: keys holding
@@ -55082,7 +55077,7 @@ impl PgHandler {
                                 scan.1 += parts.cost * scan.2;
                                 scan.3 += parts.width;
                                 let aggs =
-                                    secantus_pgplan::costsize::AggCosts::simple(agg.items.len(), 0);
+                                    secantus_pgplan::costsize::AggCosts::simple(clause.0, clause.1);
                                 if ordered_agg {
                                     // A key a WHERE constant fixes is no
                                     // pathkey (RP-1165): the Sort below the
@@ -55100,7 +55095,7 @@ impl PgHandler {
                                             scan_estimate::hashed_count_agg_estimate(
                                                 scan,
                                                 keys.len(),
-                                                agg.items.len(),
+                                                clause,
                                                 groups,
                                                 keyed.3 + parts.width,
                                             );
@@ -55221,7 +55216,7 @@ impl PgHandler {
                                     let choice = secantus_pgplan::costsize::grouping_choice(
                                         hash, &sorted, groups, false,
                                     );
-                                    let width = keyed.3 + parts.width + 8 * agg.items.len() as i64;
+                                    let width = keyed.3 + parts.width + clause.2;
                                     match choice {
                                         // Past about 50,000 groups the hash
                                         // table spills, which is not priced.
@@ -55237,7 +55232,7 @@ impl PgHandler {
                                                 scan_estimate::hashed_count_agg_estimate(
                                                     scan,
                                                     keys.len(),
-                                                    agg.items.len(),
+                                                    clause,
                                                     groups,
                                                     keyed.3 + parts.width,
                                                 );

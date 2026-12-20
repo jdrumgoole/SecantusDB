@@ -3550,20 +3550,20 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_an_aggregate_over_a_function_reads_its_scan
       Backlog-ID: RP-2144
 
-- [ ] **EXPLAIN of a GROUP BY over one table prices counts only.**
-      `explain select a, sum(a) from e group by a` prints the
-      `HashAggregate` and its `Seq Scan on e` at zeros, as do `select b,
-      max(a) from e group by b` and `select a, string_agg(b, ',') from n
-      group by a`; PostgreSQL 15.20 prints `HashAggregate
-      (cost=20.00..30.00 rows=1000 width=12)`, `(cost=20.00..20.10 rows=10
-      width=7)` and `(cost=1.60..1.73 rows=10 width=36)` over the priced
-      scan. RP-322's grouped pricing (`hashed_count_agg_estimate`) takes
-      only `count` and `count(*)` items: one transition each, no final
-      function, an int8 each; `cost_agg` reads every aggregate's
-      transition and final `procost` and its result type's width, which
-      `agg_clause_costs_of` gives. Found while working RP-2143.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouped sum is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped max is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped string_agg is priced]
-      Backlog-ID: RP-2146
+- [ ] **A GROUP BY of a table's primary key prints every other column
+      the query names in its Group Key.** `explain (costs off) select a, b
+      from k group by a` (`k_pkey` on `a`) prints `Group Key: a, b`, as
+      does `select a, count(b) from k group by a`, where `b` is only an
+      aggregate's argument; PostgreSQL 15.20 prints `Group Key: a` for
+      both. RP-280 accepts a column functionally dependent on the grouped
+      primary key by adding it to the GROUP BY
+      (`secantus-pgplan/src/functional_grouping.rs`), which leaves the
+      groups as they were but not the plan; PostgreSQL only checks the
+      dependency (`check_functional_grouping`, recording the constraint in
+      `query->constraintDeps`) and groups by the written key. The answers
+      already match. Found while working RP-2146.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a primary key grouping keeps its written key under an aggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a primary key grouping keeps its written key]
+      Backlog-ID: RP-2147
 
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs
