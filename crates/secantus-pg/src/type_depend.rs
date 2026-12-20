@@ -358,6 +358,7 @@ impl PgHandler {
                         .map(|name| secantus_pgplan::AlterTableAction::DropColumn {
                             name,
                             if_exists: true,
+                            cascade: true,
                         })
                         .collect(),
                 },

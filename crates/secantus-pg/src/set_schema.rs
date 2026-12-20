@@ -335,6 +335,8 @@ impl PgHandler {
                 self.insert_type_doc(rules::RULE_COLLECTION, &new_id, r)?;
             }
         }
+        // Its policies and row-security flags.
+        self.move_table_policies(table, Some(&to))?;
         // Its statistics objects.
         for mut s in self.catalog_docs(catalog_objects::STATISTICS_COLLECTION) {
             if s.get_str("table") == Ok(table) {

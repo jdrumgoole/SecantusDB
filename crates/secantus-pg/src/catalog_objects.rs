@@ -217,6 +217,7 @@ impl PgHandler {
     pub(crate) fn drop_table_catalog_objects(&self, table: &str) -> PgWireResult<()> {
         self.drop_grants(table)?;
         self.clear_relstats(table)?;
+        self.move_table_policies(table, None)?;
         for d in self.catalog_docs(STATISTICS_COLLECTION) {
             if d.get_str("table") == Ok(table) {
                 let name = d.get_str("_id").unwrap_or_default();

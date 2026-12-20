@@ -5,7 +5,8 @@ reached, and changed, `public`'s), RP-1678 (a statement the server runs
 itself was looked up through the session's path, so it changed another
 table of the name), RP-1679 (`RENAME CONSTRAINT` ignored IF EXISTS),
 RP-1681, RP-1682 (a composite type was not found as the relation it
-is), RP-1683, and the open RP-1680.
+is), RP-1683, and RP-1680 (a policy and the row-security flag stayed with
+the table's old name after its DROP or rename).
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, position)` for an error. The
@@ -331,9 +332,10 @@ def test_other_internal_statements_reach_the_stored_relation(dsn: str, shadow: l
     ]
 
 
-@pytest.mark.backlog("RP-1680")
+@pytest.mark.backlog_fixed("RP-1680")
 def test_policy_follows_its_table(dsn: str) -> None:
-    """A policy goes with its table's DROP and follows its rename."""
+    """A policy went with its table's DROP and followed its rename (it was
+    left keyed by the old name)."""
     policies = "select polrelid::regclass::text from pg_policy where polname = 'pol1369'"
     got = answers(
         dsn,
@@ -449,3 +451,22 @@ def test_composite_type_as_a_relation_more(dsn: str, query: str) -> None:
 def test_by_name_statement_of_a_missing_schema(dsn: str, query: str) -> None:
     """`RangeVarGetRelid` without `missing_ok` found the schema first, as here now."""
     assert answers(dsn, [], [query]) == [("3F000", 'schema "nosch1369" does not exist', None)]
+
+
+@pytest.mark.backlog_fixed("RP-1680")
+def test_row_security_follows_its_table(dsn: str) -> None:
+    """`relrowsecurity` is the table's own `pg_class` column: it follows a
+    rename, and a new table of a dropped one's name starts without it."""
+    flag = "select relrowsecurity from pg_class where oid = to_regclass('{}')"
+    got = answers(
+        dsn,
+        ["create table t1369 (a int)", "alter table t1369 enable row level security"],
+        [
+            "alter table t1369 rename to p1369",
+            flag.format("p1369"),
+            "drop table p1369",
+            "create table p1369 (a int)",
+            flag.format("p1369"),
+        ],
+    )
+    assert got == ["ALTER TABLE", [(True,)], "DROP TABLE", "CREATE TABLE", [(False,)]]

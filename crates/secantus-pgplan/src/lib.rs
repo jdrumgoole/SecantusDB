@@ -758,6 +758,9 @@ pub enum Statement {
         /// The built-in the wrapper names (`textin`).
         body: String,
         volatility: String,
+        /// The schema it is created in (`None` for `public`), which
+        /// `DROP SCHEMA ... CASCADE` drops it with.
+        schema: Option<String>,
     },
     /// `CREATE [OR REPLACE] FUNCTION` in `LANGUAGE sql` or `plpgsql`.
     CreateUserFunction(UserFunctionDef),
@@ -2695,6 +2698,8 @@ pub enum AlterTableAction {
     DropColumn {
         name: String,
         if_exists: bool,
+        /// `DROP COLUMN ... CASCADE`: what reads the column goes too.
+        cascade: bool,
     },
     /// `SET DEFAULT <literal>`, or `DROP DEFAULT` as `None`.
     SetDefault {
@@ -8860,16 +8865,30 @@ fn plan_define_type(d: &pg_query::protobuf::DefineStmt) -> Result<Statement> {
             return Err(Error::Parse("malformed CREATE TYPE option".into()));
         };
         let value = e.arg.as_ref().and_then(|a| type_name_of_node(a));
+        // A support function keeps its schema (`input = s.sh_in`, RP-1942).
+        let func = e.arg.as_ref().and_then(|a| match a.node.as_ref()? {
+            N::List(l) => Some(
+                l.items
+                    .iter()
+                    .filter_map(|n| match n.node.as_ref()? {
+                        N::String(s) => Some(s.sval.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ),
+            _ => type_name_of_node(a),
+        });
         let text = def_elem_string(e);
         match e.defname.to_ascii_lowercase().as_str() {
-            "input" => input = value,
-            "output" => output = value,
-            "receive" => a.receive = value,
-            "send" => a.send = value,
-            "typmod_in" => a.typmod_in = value,
-            "typmod_out" => a.typmod_out = value,
-            "analyze" | "analyse" => a.analyze = value,
-            "subscript" => a.subscript = value,
+            "input" => input = func.clone(),
+            "output" => output = func.clone(),
+            "receive" => a.receive = func.clone(),
+            "send" => a.send = func.clone(),
+            "typmod_in" => a.typmod_in = func.clone(),
+            "typmod_out" => a.typmod_out = func.clone(),
+            "analyze" | "analyse" => a.analyze = func.clone(),
+            "subscript" => a.subscript = func.clone(),
             "element" => a.element = value,
             "like" => a.like = value,
             "internallength" => {
@@ -10218,6 +10237,7 @@ fn plan_create_function(
         return_type,
         body,
         volatility,
+        schema,
     })
 }
 
@@ -11139,6 +11159,8 @@ fn plan_alter_action(
         Ok(AT::AtDropColumn) => Ok(AlterTableAction::DropColumn {
             name: cmd.name.clone(),
             if_exists: cmd.missing_ok,
+            cascade: pg_query::protobuf::DropBehavior::try_from(cmd.behavior)
+                == Ok(pg_query::protobuf::DropBehavior::DropCascade),
         }),
         Ok(AT::AtColumnDefault) => {
             // `DROP DEFAULT` of a column of a domain removes only the

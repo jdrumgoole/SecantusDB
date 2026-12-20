@@ -19,11 +19,11 @@ def conn(rust_pg: object) -> Iterator[psycopg.Connection]:
         yield c
 
 
-@pytest.mark.backlog("RP-1739")
+@pytest.mark.backlog_fixed("RP-1739")
 def test_a_column_a_view_reads_is_not_dropped_without_cascade(conn: psycopg.Connection) -> None:
     """On PostgreSQL 15.20 `alter table t drop column a` is 2BP01 while a
-    view reads the column, and the view still answers. Here the column
-    goes, and the view fails with 42703."""
+    view reads the column, and the view still answers. The column went,
+    and the view failed with 42703."""
     conn.execute("create table dc1420 (a int, c int)")
     conn.execute("create view dcv1420 as select a from dc1420")
     try:
@@ -37,6 +37,22 @@ def test_a_column_a_view_reads_is_not_dropped_without_cascade(conn: psycopg.Conn
         "view dcv1420 depends on column a of table dc1420",
     )
     assert conn.execute("select * from dcv1420").fetchall() == []
+
+
+@pytest.mark.backlog_fixed("RP-1739")
+def test_drop_column_cascade_drops_the_view_that_reads_it(conn: psycopg.Connection) -> None:
+    """With CASCADE, PostgreSQL 15.20 drops the view (`drop cascades to view
+    v`) and the column; a column no view reads is dropped silently."""
+    conn.execute("create table dcc1739 (a int, c int)")
+    conn.execute("create view dccv1739 as select a from dcc1739")
+    notices: list[str] = []
+    conn.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+    conn.execute("alter table dcc1739 drop column c")
+    assert notices == []
+    conn.execute("alter table dcc1739 drop column a cascade")
+    assert notices == ["drop cascades to view dccv1739"]
+    assert conn.execute("select to_regclass('dccv1739')").fetchone() == (None,)
+    assert conn.execute("select count(*) from dcc1739").fetchone() == (0,)
 
 
 @pytest.mark.backlog("RP-1740")

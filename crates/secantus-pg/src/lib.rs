@@ -597,6 +597,12 @@ impl BackendEntry {
 }
 
 thread_local! {
+    /// Set while a DROP TABLE drops a partition its parent's drop already
+    /// reported the dependants of (RP-1968).
+    static TREE_REPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
     /// Set while a locking select reads its FROM-subquery (see
     /// `materialise_with_row_ids`).
     static LOCK_ROW_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -19758,6 +19764,37 @@ impl PgHandler {
         })
     }
 
+    /// Every partition under `table`, at any depth.
+    fn partition_tree(&self, table: &str) -> PgWireResult<Vec<String>> {
+        let mut out = Vec::new();
+        for p in self.partitions_of(table)? {
+            out.push(p.name.clone());
+            out.extend(self.partition_tree(&p.name)?);
+        }
+        Ok(out)
+    }
+
+    /// What a DROP TABLE of partitioned `table` reaches, in PostgreSQL's
+    /// order: each partition's subtree in turn, then the table's own
+    /// dependants (`dropping` aside, the whole tree among them).
+    fn tree_dependants(
+        &self,
+        table: &str,
+        dropping: &[String],
+    ) -> PgWireResult<Vec<(String, String)>> {
+        let children: Vec<String> = self
+            .partitions_of(table)?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let mut lines = Vec::new();
+        for c in &children {
+            lines.extend(self.tree_dependants(c, dropping)?);
+        }
+        lines.extend(self.table_dependants(table, &children, dropping)?.objects);
+        Ok(row_type_depends::last_reached(lines))
+    }
+
     /// A DROP TABLE naming more than one table that exists is one
     /// `performMultipleDeletions`, and `reportDependentObjects` reports the
     /// whole statement at once, reading `targetObjects` backwards: the last
@@ -26023,6 +26060,40 @@ impl PgHandler {
                 self.put_comment_doc(Self::POLICY_COLLECTION, &key(&table, &name), None)
             }
         }
+    }
+
+    /// A table's policies and row-security flags, which PostgreSQL keeps
+    /// by the table's oid (`pg_policy.polrelid`, `pg_class.relrowsecurity`):
+    /// they go with a dropped table (`to` = None) and follow a renamed one.
+    pub(crate) fn move_table_policies(&self, table: &str, to: Option<&str>) -> PgWireResult<()> {
+        for mut doc in self.policy_docs() {
+            if doc.get_str("table") != Ok(table) {
+                continue;
+            }
+            let id = doc.get_str("_id").unwrap_or_default().to_string();
+            self.put_comment_doc(Self::POLICY_COLLECTION, &id, None)?;
+            if let Some(to) = to {
+                let name = doc.get_str("name").unwrap_or_default().to_string();
+                let new_id = format!("{to}\0{name}");
+                doc.insert("_id", &new_id);
+                doc.insert("table", to);
+                self.put_comment_doc(Self::POLICY_COLLECTION, &new_id, Some(doc))?;
+            }
+        }
+        let rls = self
+            .storage
+            .find_matching(self.db(), Self::RLS_COLLECTION, &bson::doc! {"_id": table})
+            .unwrap_or_default()
+            .first()
+            .and_then(|b| decode_doc(b).ok());
+        if let Some(mut doc) = rls {
+            self.put_comment_doc(Self::RLS_COLLECTION, table, None)?;
+            if let Some(to) = to {
+                doc.insert("_id", to);
+                self.put_comment_doc(Self::RLS_COLLECTION, to, Some(doc))?;
+            }
+        }
+        Ok(())
     }
 
     /// A table's `(enabled, forced)` row-security flags.
@@ -36720,6 +36791,8 @@ impl PgHandler {
                     CATALOG_COLLECTION.to_string(),
                     triggers::TRIGGER_COLLECTION.to_string(),
                     rules::RULE_COLLECTION.to_string(),
+                    Self::POLICY_COLLECTION.to_string(),
+                    Self::RLS_COLLECTION.to_string(),
                 ];
                 v.extend(Self::grant_collections().map(String::from));
                 v
@@ -36789,6 +36862,8 @@ impl PgHandler {
                 v.push(Self::COMPOSITE_COLLECTION.to_string());
                 v.push(triggers::TRIGGER_COLLECTION.to_string());
                 v.push(rules::RULE_COLLECTION.to_string());
+                v.push(Self::POLICY_COLLECTION.to_string());
+                v.push(Self::RLS_COLLECTION.to_string());
                 v.extend(Self::grant_collections().map(String::from));
                 v
             }
@@ -36824,6 +36899,8 @@ impl PgHandler {
                 SEQUENCE_COLLECTION.to_string(),
                 triggers::TRIGGER_COLLECTION.to_string(),
                 rules::RULE_COLLECTION.to_string(),
+                Self::POLICY_COLLECTION.to_string(),
+                Self::RLS_COLLECTION.to_string(),
                 Self::ENUM_COLLECTION.to_string(),
                 Self::COMPOSITE_COLLECTION.to_string(),
                 Self::RANGE_COLLECTION.to_string(),
@@ -36868,6 +36945,8 @@ impl PgHandler {
                     Self::MATVIEW_COLLECTION.to_string(),
                     triggers::TRIGGER_COLLECTION.to_string(),
                     rules::RULE_COLLECTION.to_string(),
+                    Self::POLICY_COLLECTION.to_string(),
+                    Self::RLS_COLLECTION.to_string(),
                     catalog_objects::STATISTICS_COLLECTION.to_string(),
                 ];
                 v.extend(Self::grant_collections().map(String::from));
@@ -37632,7 +37711,11 @@ impl PgHandler {
                     ))));
                 }
             }
-            A::DropColumn { name, if_exists } => {
+            A::DropColumn {
+                name,
+                if_exists,
+                cascade,
+            } => {
                 let Some(at) = def.columns.iter().position(|c| c.name == *name) else {
                     if *if_exists {
                         return Ok(None);
@@ -37642,6 +37725,14 @@ impl PgHandler {
                 // `ATExecDropColumn`: a partition key's column stays.
                 Self::refuse_partition_key_change(def, name, "drop")?;
                 let column = i64::from(def.attnum(at));
+                // `reportDependentObjects`: what reads the column by a normal
+                // dependency (a view) refuses the drop under RESTRICT; under
+                // CASCADE it goes when the rows are rewritten (RP-1739).
+                self.normal_dependents_of(
+                    &format!("column {name} of table {table}"),
+                    &self.column_addresses(table, column),
+                    *cascade,
+                )?;
                 self.report_auto_cascades(|| self.column_addresses(table, column))?;
             }
             A::SetDefault { column, .. }
@@ -37952,7 +38043,10 @@ impl PgHandler {
                     Ok(())
                 })
             }
-            A::DropColumn { name, .. } => {
+            A::DropColumn { name, cascade, .. } => {
+                if *cascade {
+                    self.drop_column_dependents(table, before, name)?;
+                }
                 self.move_column_grants(table, name, None)?;
                 // The field goes with the column, so re-adding the name later
                 // starts empty rather than finding the old values.
@@ -50881,9 +50975,15 @@ impl PgHandler {
                     ))));
                 };
                 let functions = self.functions()?;
+                // A support function may be named schema-qualified
+                // (`s.sh_in`): match its schema too (RP-1942).
+                let named = |f: &UserFunction, q: &str| match q.rsplit_once('.') {
+                    Some((sch, n)) => f.schema == sch && f.name == n,
+                    None => f.name == q,
+                };
                 let Some(input_fn) = functions
                     .iter()
-                    .find(|f| f.name == input && f.param_types == ["cstring"])
+                    .find(|f| named(f, &input) && f.param_types == ["cstring"])
                 else {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -50900,7 +51000,7 @@ impl PgHandler {
                 }
                 let Some(output_fn) = functions
                     .iter()
-                    .find(|f| f.name == output && f.param_types == [id_key.clone()])
+                    .find(|f| named(f, &output) && f.param_types == [id_key.clone()])
                 else {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -50917,11 +51017,14 @@ impl PgHandler {
                 }
                 // PostgreSQL warns about a VOLATILE I/O function (the
                 // CREATE FUNCTION default), input first.
-                for (fname, kind) in [(&input, "input"), (&output, "output")] {
+                for (fname, kind, key) in [
+                    (&input, "input", &input_fn.key),
+                    (&output, "output", &output_fn.key),
+                ] {
                     let volatile = self
                         .type_catalog_docs(Self::FUNCTION_COLLECTION)?
                         .iter()
-                        .find(|d| d.get_str("name") == Ok(fname.as_str()))
+                        .find(|d| d.get_str("_id") == Ok(key.as_str()))
                         .is_none_or(|d| {
                             d.get_str("volatility").unwrap_or("volatile") == "volatile"
                         });
@@ -50937,7 +51040,7 @@ impl PgHandler {
                     |f: &Option<String>, sig: &[&str], shown: &str| -> PgWireResult<()> {
                         let Some(f) = f else { return Ok(()) };
                         if functions.iter().any(|x| {
-                            x.name == *f
+                            named(x, f)
                                 && x.param_types.first().map(String::as_str) == sig.first().copied()
                         }) {
                             return Ok(());
@@ -51044,6 +51147,7 @@ impl PgHandler {
                 return_type,
                 body,
                 volatility,
+                schema,
             } => {
                 // A `LANGUAGE internal` wrapper over a built-in: a catalog
                 // row only, which is all a base type's `input = ` / `output =`
@@ -51111,9 +51215,15 @@ impl PgHandler {
                     }
                     param_types.push(key);
                 }
-                let id_key = format!("{name}/{}", param_types.len());
+                // Keyed and recorded in its schema, as a SQL function is
+                // (RP-1942): `s.f` is not `public.f`.
+                let schema_name = schema.clone().unwrap_or_else(|| "public".into());
+                let id_key = Self::routine_key(&schema_name, &name, param_types.len());
                 let functions = self.functions()?;
-                if let Some(existing) = functions.iter().find(|f| f.name == name) {
+                if let Some(existing) = functions
+                    .iter()
+                    .find(|f| f.name == name && f.schema == schema_name)
+                {
                     if existing.param_types == param_types {
                         if replace {
                             self.delete_type_doc(Self::FUNCTION_COLLECTION, &id_key)?;
@@ -51162,6 +51272,9 @@ impl PgHandler {
                     secantus_pgplan::user_ops::internal_call_sql(&body, param_types.len())
                 {
                     doc.insert("call_sql", sql);
+                }
+                if let Some(schema) = schema {
+                    doc.insert("schema", schema);
                 }
                 doc.insert("oid", self.mint_global_oids(1)?);
                 self.insert_type_doc(Self::FUNCTION_COLLECTION, &id_key, doc)?;
@@ -56361,7 +56474,9 @@ impl PgHandler {
                 let present = self.check_drop_kinds(&drop.tables, right, drop.if_exists)?;
                 // A CASCADE of several tables is one notice for the whole
                 // statement, sent before any of them goes (RP-858).
-                let mut noticed = false;
+                // A partition dropped with its parent was reported by the
+                // parent's drop (RP-1968).
+                let mut noticed = TREE_REPORTED.with(|r| r.get());
                 if !drop.cascade {
                     self.refuse_multi_table_drop(&present, &drop.tables)?;
                 } else if let Some(lines) = self.multi_table_dependants(&present, &drop.tables)? {
@@ -56376,16 +56491,56 @@ impl PgHandler {
                     // partition takes its rows out of the tree.
                     let mut children: Vec<String> = Vec::new();
                     if let Some(def) = self.lookup(table) {
-                        for child in self.partitions_of(table)? {
+                        let parts = self.partitions_of(table)?;
+                        // The whole tree is one deletion: its dependants
+                        // are reported once, under the table named, before
+                        // any partition goes (`findDependentObjects`, RP-1968).
+                        if !parts.is_empty() && !noticed {
+                            let mut tree = drop.tables.clone();
+                            tree.extend(self.partition_tree(table)?);
+                            let lines = self.tree_dependants(table, &tree)?;
+                            if !lines.is_empty() {
+                                if !drop.cascade {
+                                    let mut info = ErrorInfo::new(
+                                        "ERROR".into(),
+                                        "2BP01".into(),
+                                        format!(
+                                            "cannot drop table {} because other objects depend on it",
+                                            secantus_pgplan::schemas::relation_visible_name(table)
+                                        ),
+                                    );
+                                    info.detail = Some(
+                                        lines
+                                            .iter()
+                                            .map(|(o, on)| format!("{o} depends on {on}"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    );
+                                    info.hint = Some(
+                                        "Use DROP ... CASCADE to drop the dependent objects too."
+                                            .into(),
+                                    );
+                                    return Err(PgWireError::UserError(Box::new(info)));
+                                }
+                                let descs: Vec<String> =
+                                    lines.into_iter().map(|(o, _)| o).collect();
+                                self.cascade_notice(&descs);
+                                noticed = true;
+                            }
+                        }
+                        for child in parts {
                             children.push(child.name.clone());
-                            self.execute(
+                            let was = TREE_REPORTED.with(|r| r.replace(noticed));
+                            let out = self.execute(
                                 Statement::DropTable(secantus_pgplan::DropTable {
                                     tables: vec![child.name.clone()],
                                     if_exists: false,
                                     cascade: drop.cascade,
                                 }),
                                 max_rows,
-                            )?;
+                            );
+                            TREE_REPORTED.with(|r| r.set(was));
+                            out?;
                         }
                         if partition::parent_of(&def).is_some() {
                             self.delete_partition_rows(&def)?;
@@ -57323,6 +57478,7 @@ impl PgHandler {
                                                 secantus_pgplan::AlterTableAction::DropColumn {
                                                     name,
                                                     if_exists: true,
+                                                    cascade: true,
                                                 }
                                             })
                                             .collect(),

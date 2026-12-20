@@ -5336,17 +5336,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1369.py`.
 
-- [ ] **A policy outlives its table, and does not follow its rename.**
-      After `create policy p on t`, `drop table t` leaves `p` in
-      `pg_policy` here, and a new table `t` has it (`create policy p on t`
-      is then 42710 `policy "p" for table "t" already exists`); after
-      `alter table t rename to u` the policy is `t`'s still, its
-      `polrelid` naming no relation. On PostgreSQL 15.20 the policy goes
-      with the table and follows the rename, being kept by the table's
-      oid. `__sql_policies__` is keyed by the table's name, and neither
-      DROP TABLE nor RENAME touches it.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_policy_follows_its_table
-      Backlog-ID: RP-1680
 
 ## Found while working RP-1365 (2026-12-01)
 
@@ -7185,26 +7174,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[enable_hashjoin off makes a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[enable_material off makes no materialize]
       Backlog-ID: RP-1999
 
-## Found while working RP-1451 (2026-12-03)
-
-Measured on PostgreSQL 15.20. The gap tests are in
-`tests/backlog/test_rp_found_rp1451.py`.
-
-- [ ] **DROP TABLE of a partitioned table reports each partition's
-      dependants on their own.** With a view `xv` over `xk` and `xv2` over
-      its partition `xk2`, PostgreSQL's RESTRICT `drop table xk` is one
-      refusal, `cannot drop table xk because other objects depend on it`,
-      DETAIL `view xv2 depends on table xk2` then `view xv depends on table
-      xk`, and CASCADE is one notice, `drop cascades to 2 other objects`.
-      Here the RESTRICT refusal is the partition's own (`cannot drop table
-      xk2`, `xv` unnamed), and CASCADE sends one notice per table: the DROP
-      TABLE arm drops each partition by a DROP TABLE of its own before it
-      walks the parent's dependants. The fix walks the whole tree first, as
-      DROP SCHEMA now does through `partitions_of` (RP-1451), and settles
-      the order PostgreSQL's `findDependentObjects` reaches them in.
-      Verify: tests/backlog/test_rp_found_rp1451.py::test_drop_table_reports_its_partitions_dependants_once
-      Backlog-ID: RP-1968
-
 ## Found while working RP-1449 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
@@ -7802,19 +7771,6 @@ C.UTF-8).
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1420.py`.
 
-- [ ] **ALTER TABLE DROP COLUMN drops a column a view reads.** `create
-      view v as select a from t; alter table t drop column a` is 2BP01
-      `cannot drop column a of table t because other objects depend on
-      it` on PostgreSQL 15.20, DETAIL `view v depends on column a of
-      table t`, and the view still answers. Here the column goes and
-      `select * from v` is 42703 from then on; with CASCADE PostgreSQL
-      drops the view (`drop cascades to view v`). `dependency.rs`' walk
-      (RP-1420) already finds the view from the column: the targets it
-      reaches by a normal dependency are the ones to refuse or cascade
-      to, as `reportDependentObjects` does.
-      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_column_a_view_reads_is_not_dropped_without_cascade
-      Backlog-ID: RP-1739
-
 - [ ] **A dropped column's UNIQUE index stays in `pg_index`.** `create
       table t (a int, c int unique); alter table t drop column c`: on
       PostgreSQL 15.20 the constraint and its index go with the column
@@ -7996,28 +7952,6 @@ Measured on a private PostgreSQL 15.20 cluster.
       the dozen 42883 sites in `secantus-pgplan` does it is not traced.
       Verify: tests/backlog/test_rp_found_rp1397.py::test_unknown_function_over_a_user_range_constructor
       Backlog-ID: RP-1932
-
-## Found while working RP-1399 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1399.py`.
-
-- [ ] **`DROP SCHEMA ... CASCADE` leaves a `language internal` function of
-      the schema.** After `create function s.g(s.sh) returns cstring
-      language internal ... as 'int4out'`, `drop schema s cascade` lists
-      only the shell here (`drop cascades to 2 other objects` with an
-      ordinary function beside it) and `g` stays in `pg_proc`, printed
-      unqualified; PostgreSQL 15.20 drops it with the schema. An ordinary
-      SQL function of the schema is dropped.
-      Verify: tests/backlog/test_rp_found_rp1399.py::test_drop_schema_cascade_drops_its_internal_functions
-      Backlog-ID: RP-1941
-- [ ] **A shell is not completed with schema-qualified I/O functions.**
-      `create type s.sh (input = s.sh_in, output = s.sh_out, like = int4)`
-      over `s.sh_in(cstring)` and `s.sh_out(s.sh)` is 42883 `function
-      s.sh_in(cstring) does not exist` here and `CREATE TYPE` on
-      PostgreSQL 15.20.
-      Verify: tests/backlog/test_rp_found_rp1399.py::test_shell_completed_with_qualified_io_functions
-      Backlog-ID: RP-1942
 
 ## Found while working RP-1412 (2026-12-03)
 

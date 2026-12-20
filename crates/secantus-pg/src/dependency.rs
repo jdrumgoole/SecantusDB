@@ -122,6 +122,7 @@ fn find_dependent_objects(
     stack: &mut Vec<(Address, u32)>,
     targets: &mut Vec<(Address, u32)>,
     depend: &DependRows,
+    dependees: &mut HashMap<Address, Address>,
 ) {
     if stack_present(&object, objflags, stack) || target_present(&object, objflags, targets) {
         return;
@@ -145,7 +146,7 @@ fn find_dependent_objects(
         }
         // The owner is not being dropped: drop it instead, which takes
         // this object with it.
-        find_dependent_objects(owner, DEPFLAG_REVERSE, stack, targets, depend);
+        find_dependent_objects(owner, DEPFLAG_REVERSE, stack, targets, depend, dependees);
         target_present(&object, objflags, targets);
         return;
     }
@@ -173,20 +174,58 @@ fn find_dependent_objects(
     dependents.sort_by(|a, b| address_order(&a.0, &b.0));
     stack.push((object, objflags));
     for (other, subflags) in dependents {
-        find_dependent_objects(other, subflags, stack, targets, depend);
+        find_dependent_objects(other, subflags, stack, targets, depend, dependees);
     }
     let (_, flags) = stack.pop().expect("the entry pushed above");
+    // `extra.dependee`: the object whose walk reached this one.
+    if let Some((by, _)) = stack.last() {
+        dependees.insert(object, *by);
+    }
     targets.push((object, flags));
 }
 
 /// The targets of dropping `originals`, in the order `targetObjects`
 /// holds them.
 fn drop_targets(originals: &[Address], depend: &DependRows) -> Vec<(Address, u32)> {
+    drop_targets_with_dependees(originals, depend).0
+}
+
+/// [`drop_targets`], with the object each target was reached from.
+fn drop_targets_with_dependees(
+    originals: &[Address],
+    depend: &DependRows,
+) -> (Vec<(Address, u32)>, HashMap<Address, Address>) {
     let mut targets = Vec::new();
+    let mut dependees = HashMap::new();
     for o in originals {
-        find_dependent_objects(*o, DEPFLAG_ORIGINAL, &mut Vec::new(), &mut targets, depend);
+        find_dependent_objects(
+            *o,
+            DEPFLAG_ORIGINAL,
+            &mut Vec::new(),
+            &mut targets,
+            depend,
+            &mut dependees,
+        );
     }
+    (targets, dependees)
+}
+
+/// `reportDependentObjects`' walk, last target first: the objects it
+/// refuses to drop under RESTRICT (`X depends on Y`), each with the
+/// object it was reached from.
+fn normal_dependents(
+    targets: &[(Address, u32)],
+    dependees: &HashMap<Address, Address>,
+) -> Vec<(Address, Address)> {
+    const AUTO: u32 = DEPFLAG_AUTO | DEPFLAG_INTERNAL | DEPFLAG_PARTITION | DEPFLAG_EXTENSION;
     targets
+        .iter()
+        .rev()
+        .filter(|(_, flags)| {
+            flags & (DEPFLAG_ORIGINAL | DEPFLAG_SUBOBJECT) == 0 && flags & AUTO == 0
+        })
+        .filter_map(|(object, _)| Some((*object, *dependees.get(object)?)))
+        .collect()
 }
 
 /// `reportDependentObjects`' walk, last target first: the objects reported
@@ -339,6 +378,105 @@ impl PgHandler {
             .collect()
     }
 
+    /// `reportDependentObjects` under RESTRICT or CASCADE for a DROP of
+    /// `originals`, whose description is `what`: the objects reached by a
+    /// normal dependency (a view reading a column), as `(description,
+    /// address)`, last reached first. RESTRICT refuses with 2BP01 naming
+    /// each; CASCADE returns them for the caller to notice and drop.
+    pub(crate) fn normal_dependents_of(
+        &self,
+        what: &str,
+        originals: &[Address],
+        cascade: bool,
+    ) -> PgWireResult<Vec<(String, Address)>> {
+        let (targets, dependees) = drop_targets_with_dependees(originals, &self.depend_rows());
+        let mut found = Vec::new();
+        let mut lines = Vec::new();
+        for (object, by) in normal_dependents(&targets, &dependees) {
+            let Some(desc) = self.describe_object(object.0, object.1, object.2)? else {
+                continue;
+            };
+            let on = self.describe_object(by.0, by.1, by.2)?.unwrap_or_default();
+            lines.push(format!("{desc} depends on {on}"));
+            found.push((desc, object));
+        }
+        if !cascade && !found.is_empty() {
+            let mut info = pgwire::error::ErrorInfo::new(
+                "ERROR".into(),
+                "2BP01".into(), // dependent_objects_still_exist
+                format!("cannot drop {what} because other objects depend on it"),
+            );
+            info.detail = Some(lines.join("\n"));
+            info.hint = Some("Use DROP ... CASCADE to drop the dependent objects too.".into());
+            return Err(pgwire::error::PgWireError::UserError(Box::new(info)));
+        }
+        Ok(found)
+    }
+
+    /// `DROP COLUMN ... CASCADE`: the views and materialized views that
+    /// read column `name` of `table` (as `def` still describes it) go
+    /// first, last reached first, named in a `drop cascades to` notice
+    /// unless the drop is part of a DROP that names its own (RP-1739).
+    pub(crate) fn drop_column_dependents(
+        &self,
+        table: &str,
+        def: &secantus_pgcatalog::TableDef,
+        name: &str,
+    ) -> PgWireResult<()> {
+        let Some(at) = def.columns.iter().position(|c| c.name == name) else {
+            return Ok(());
+        };
+        let column = i64::from(def.attnum(at));
+        let what = format!("column {name} of table {table}");
+        let found =
+            self.normal_dependents_of(&what, &self.column_addresses(table, column), true)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        if DELETIONS.with(|d| d.get()) == 0 {
+            let descs: Vec<String> = found.iter().map(|(d, _)| d.clone()).collect();
+            self.cascade_notice(&descs);
+        }
+        for (_, (class, oid, _)) in found {
+            if class != 1259 {
+                continue;
+            }
+            let Some(row) = self
+                .run_sql_rows(
+                    &format!(
+                        "select c.relname::text, n.nspname::text, c.relkind::text \
+                     from pg_catalog.pg_class c \
+                     join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                     where c.oid = {oid}"
+                    ),
+                    &[],
+                )?
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let text = |i: usize| {
+                row.get(i)
+                    .and_then(Bson::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let (rel, schema, kind) = (text(0), text(1), text(2));
+            let key = if schema == "public" {
+                rel
+            } else {
+                format!("{schema}.{rel}")
+            };
+            match kind.as_str() {
+                "v" => self.delete_view(&key)?,
+                "m" => self.drop_matview_relation(&key, usize::MAX)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The `pg_class` address of each relation in `keys`.
     pub(crate) fn relation_addresses(&self, keys: &[String]) -> Vec<Address> {
         self.named_addresses((1259, "pg_class", "relname", "relnamespace"), keys)
@@ -447,6 +585,15 @@ mod tests {
         assert_eq!(view.1, DEPFLAG_REVERSE);
         assert!(!auto_cascades(&targets).any(|o| o == VIEW));
         assert!(auto_cascades(&targets).any(|o| o == RULE));
+    }
+
+    #[test]
+    fn a_view_reading_a_column_is_a_normal_dependent_of_the_column() {
+        let column: Address = (1259, 100, 1);
+        let (targets, dependees) = drop_targets_with_dependees(&[column], &catalog());
+        // The view, reached in reverse through its rule, depends on the
+        // column; the rule and the sequence go with it automatically.
+        assert_eq!(normal_dependents(&targets, &dependees), [(VIEW, column)]);
     }
 
     #[test]
