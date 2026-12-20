@@ -780,7 +780,10 @@ OPTIONS:
                                  TransactionRecordMinimumLifetimeMinutes.
                                  Repeatable.
     --cache-size SIZE            WiredTiger cache size, unit-suffixed string like
-                                 '256M', '1G', '8G' (default: 4G)
+                                 '256M', '1G', '8G' (default: mongod's,
+                                 half of the memory left after the first
+                                 1 GB and at least 256M; 4G where the
+                                 memory cannot be read)
     --log-file-max SIZE          WiredTiger WAL log file_max, unit-suffixed like
                                  '128MB', '1GB', '2GB' (default: 128MB; 2GB is
                                  WT's cap. A log file is allocated in full, so

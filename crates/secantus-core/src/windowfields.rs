@@ -3334,8 +3334,10 @@ fn range_dates(slots: &[usize], docs: &[Document], sort_by: Option<&Document>) -
 /// time `unit` scales the offset and pins the x-axis to the date sortBy's epoch
 /// millis (`range_dates`). mongod's rule holds both ways: `unit` requires a date
 /// sortBy, a date sortBy requires `unit`. A variable-length `unit`
-/// (month/quarter/year), a missing single-ascending sort, or a non-numeric bound
-/// → defer.
+/// (month/quarter/year) moves the document's own date by that many calendar
+/// units, as `$dateAdd` does, the day clamped to the month's last (measured
+/// 8.2.11, 2026-12-20: these were refused). A missing single-ascending sort
+/// or a non-numeric bound → defer.
 fn range_window_bounds(
     slot: usize,
     n: usize,
@@ -3343,7 +3345,12 @@ fn range_window_bounds(
     range_vals: Option<&[f64]>,
     range_dates: Option<&[f64]>,
 ) -> R<(i64, i64)> {
+    let mut calendar: Option<&str> = None;
     let (unit_ms, vals): (f64, &[f64]) = match window.get("unit") {
+        Some(Bson::String(u)) if matches!(u.as_str(), "month" | "quarter" | "year") => {
+            calendar = Some(u.as_str());
+            (1.0, range_dates.ok_or(Fallback::Defer)?)
+        }
         Some(Bson::String(u)) => {
             // `unit` requires a date sortBy.
             (
@@ -3370,9 +3377,15 @@ fn range_window_bounds(
         match b {
             // `"current"` is a position, set below, not a value.
             Bson::String(s) if s == "unbounded" || s == "current" => Ok(None),
-            _ => as_number(b)
-                .map(|x| Some(cur + x * unit_ms))
-                .ok_or(Fallback::Defer),
+            _ => match (calendar, as_number(b)) {
+                (Some(unit), Some(x)) => {
+                    crate::expressions::shift_date(cur as i64, unit, x as i128)
+                        .map(|at| Some(at as f64))
+                        .ok_or(Fallback::Defer)
+                }
+                (None, Some(x)) => Ok(Some(cur + x * unit_ms)),
+                (_, None) => Err(Fallback::Defer),
+            },
         }
     };
     let lo = edge(&bounds[0])?;
@@ -3512,8 +3525,13 @@ fn parse_window_bounds(w: &Document, sort_by: Option<&Document>, vars: &Vars) ->
                     .into(),
             ));
         }
-        if !matches!(unit, Bson::String(_)) {
+        let Bson::String(name) = unit else {
             return Err(refuse("'unit' must be a string".into()));
+        };
+        // `parseTimeUnit`, before the bounds are read (measured 8.2.11).
+        if window_unit_ms(name).is_none() && !matches!(name.as_str(), "month" | "quarter" | "year")
+        {
+            return Err(refuse(format!("unknown time unit value: {name}")));
         }
         let whole = |v: Bson| -> R<Bson> {
             if integral_bound(&v).is_some() {

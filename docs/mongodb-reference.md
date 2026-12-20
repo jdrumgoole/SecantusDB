@@ -95,7 +95,7 @@ The 126 commands `listCommands` reports.
 | Group | `$group`, `$bucket`, `$bucketAuto`, `$sortByCount`, `$count`, `$facet` |
 | Arrays | `$unwind` |
 | Joins and unions | `$lookup`, `$graphLookup`, `$unionWith` |
-| Window and gaps | `$setWindowFields`, `$densify` (numeric fields only: a `range` with a `unit`, over dates, is refused with error 2), `$fill` |
+| Window and gaps | `$setWindowFields`, `$densify` (numeric and date fields), `$fill` |
 | Output | `$out`, `$merge` |
 | Geospatial | `$geoNear` |
 | Sources | `$documents`, `$collStats`, `$indexStats`, `$planCacheStats`, `$listCatalog`, `$currentOp`, `$listSessions`, `$listLocalSessions`, `$listSampledQueries`, `$querySettings`, `$queryStats` |

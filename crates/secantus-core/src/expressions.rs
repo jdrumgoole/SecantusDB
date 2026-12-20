@@ -6143,7 +6143,7 @@ fn add_months(start: i64, months: i128) -> Option<i64> {
 }
 
 /// `start` moved by `amount` of a (validated) `unit`; `None` on overflow.
-fn shift_date(start: i64, unit: &str, amount: i128) -> Option<i64> {
+pub(crate) fn shift_date(start: i64, unit: &str, amount: i128) -> Option<i64> {
     match unit {
         "year" => add_months(start, amount.checked_mul(12)?),
         "quarter" => add_months(start, amount.checked_mul(3)?),

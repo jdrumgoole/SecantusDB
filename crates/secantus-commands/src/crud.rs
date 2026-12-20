@@ -18,9 +18,9 @@
 //! and on `update` / replace (the validator is read here and threaded into the
 //! storage update to check the post-apply doc).
 //!
-//! Direct writes to the synthetic read-only views `local.oplog.rs` /
-//! `admin.system.users` are rejected in `dispatch` (`reject_synthetic_view_write`,
-//! code 13); reads on a user view (`find` / `aggregate` / `count`) resolve the
+//! A direct write to `local.oplog.rs` is refused in `dispatch` as mongod
+//! refuses it (`oplog_write_refusal`, code 73), and one to
+//! `admin.system.users` with code 13 (`reject_synthetic_view_write`); reads on a user view (`find` / `aggregate` / `count`) resolve the
 //! view's `viewOn` + pipeline in the aggregate/find command layer
 //! (`aggregate::resolve_view`).
 

@@ -4042,7 +4042,10 @@ fn validate_bucket(spec: Option<&Bson>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// `$densify`'s `range.step` must be strictly positive.
+/// `$densify`'s `range`: a strictly positive `step`; a `unit` that is one of
+/// mongod's time units, with a whole `step`; and `bounds` that are two
+/// ascending numbers without a unit or two ascending dates with one
+/// (measured 8.2.11, 2026-12-20).
 fn validate_densify(spec: Option<&Bson>) -> Result<(), CommandError> {
     let Some(range) = spec
         .and_then(Bson::as_document)
@@ -4051,10 +4054,46 @@ fn validate_densify(spec: Option<&Bson>) -> Result<(), CommandError> {
     else {
         return Ok(());
     };
+    let unit = match range.get("unit") {
+        None | Some(Bson::Null) => None,
+        Some(Bson::String(u)) => {
+            const UNITS: &[&str] = &[
+                "year",
+                "quarter",
+                "month",
+                "week",
+                "day",
+                "hour",
+                "minute",
+                "second",
+                "millisecond",
+            ];
+            if !UNITS.contains(&u.as_str()) {
+                return Err(CommandError::new(
+                    9,
+                    "FailedToParse",
+                    format!("unknown time unit value: {u}"),
+                ));
+            }
+            Some(u.as_str())
+        }
+        Some(other) => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "BSON field '$densify.range.unit' is the wrong type '{}', expected type \
+                     'string'",
+                    secantus_core::query::bson_type_name(other)
+                ),
+            ));
+        }
+    };
     let step = match range.get("step") {
         Some(Bson::Int32(v)) => f64::from(*v),
         Some(Bson::Int64(v)) => *v as f64,
         Some(Bson::Double(v)) => *v,
+        Some(Bson::Decimal128(v)) => v.to_string().parse().unwrap_or(f64::NAN),
         Some(_) => f64::NAN,
         None => return Ok(()),
     };
@@ -4067,6 +4106,55 @@ fn validate_densify(spec: Option<&Bson>) -> Result<(), CommandError> {
             "Location5733401",
             "The step parameter in a range statement must be a strictly positive numeric value",
         ));
+    }
+    if unit.is_some() && step.fract() != 0.0 {
+        return Err(CommandError::new(
+            6586400,
+            "Location6586400",
+            "The step parameter in a range statement must be a whole number when densifying a \
+             date range",
+        ));
+    }
+    if let Some(Bson::Array(bounds)) = range.get("bounds") {
+        let ascending = CommandError::new(
+            5733402,
+            "Location5733402",
+            "A bounding array must be an ascending array of either two dates or two numbers",
+        );
+        let number = |b: &Bson| match b {
+            Bson::Int32(v) => Some(f64::from(*v)),
+            Bson::Int64(v) => Some(*v as f64),
+            Bson::Double(v) => Some(*v),
+            Bson::Decimal128(v) => v.to_string().parse().ok(),
+            _ => None,
+        };
+        match bounds.as_slice() {
+            [Bson::DateTime(lo), Bson::DateTime(hi)] => {
+                if lo > hi {
+                    return Err(ascending);
+                }
+                if unit.is_none() {
+                    return Err(CommandError::new(
+                        5733410,
+                        "Location5733410",
+                        "A bounding array of dates must specify a unit",
+                    ));
+                }
+            }
+            [lo, hi] => match (number(lo), number(hi)) {
+                (Some(lo), Some(hi)) if lo <= hi => {
+                    if unit.is_some() {
+                        return Err(CommandError::new(
+                            5733409,
+                            "Location5733409",
+                            "Numeric bounds may not have unit parameter",
+                        ));
+                    }
+                }
+                _ => return Err(ascending),
+            },
+            _ => {}
+        }
     }
     Ok(())
 }

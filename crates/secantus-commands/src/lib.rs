@@ -1797,21 +1797,65 @@ pub(crate) fn validate_write_concern(doc: &Document, command: &str) -> Option<Co
     None
 }
 
-/// Refuse a direct `insert` / `update` / `delete` on a synthetic read-only view,
-/// mirroring `commands.py::_reject_oplog_rs_write`: `local.oplog.rs` (a view over
-/// the oplog WT table, written only via oplog emission) and `admin.system.users`
-/// (written only via `createUser` / `updateUser` / `dropUser`). A direct write
-/// would land in the wrong table or break the view's invariants, so it's rejected
-/// with code 13 (`Unauthorized`), the same code mongod returns for an RBAC denial.
+/// mongod's refusal of a command that would write the live oplog, drop it,
+/// or drop the database that holds it (measured 8.2.11 as a replica set,
+/// 2026-12-20). The oplog is written by the writes it records and by nothing
+/// else: before this, `findAndModify` on it never returned, `bulkWrite`
+/// inserted into it, and `drop`, `createIndexes` and `dropDatabase` were
+/// acknowledged. `dropIndexes`, `collMod` and `convertToCapped` are
+/// acknowledged by mongod too, and a rename from or onto it is refused in
+/// `ddl_checks::rename`.
+fn oplog_write_refusal(name: &str, doc: &Document, db: &str) -> Option<CommandError> {
+    const OPLOG: &str = "oplog.rs";
+    let on_oplog = |key: &str| db == "local" && doc.get_str(key).ok() == Some(OPLOG);
+    let cannot_write = || {
+        Some(CommandError::new(
+            73,
+            "InvalidNamespace",
+            "cannot write to local.oplog.rs",
+        ))
+    };
+    match name {
+        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "createIndexes"
+            if on_oplog(name) =>
+        {
+            cannot_write()
+        }
+        "bulkWrite" => {
+            let named = doc.get_array("nsInfo").ok()?.iter().any(|ns| {
+                ns.as_document().and_then(|d| d.get_str("ns").ok()) == Some("local.oplog.rs")
+            });
+            if named {
+                cannot_write()
+            } else {
+                None
+            }
+        }
+        "drop" if on_oplog(name) => Some(CommandError::new(
+            5255000,
+            "Location5255000",
+            "can't drop live oplog while replicating",
+        )),
+        "dropDatabase" if db == "local" => Some(CommandError::new(
+            20,
+            "IllegalOperation",
+            "Cannot drop 'local' database while replication is active",
+        )),
+        _ => None,
+    }
+}
+
+/// Refuse a direct `insert` / `update` / `delete` on `admin.system.users`,
+/// which is written only via `createUser` / `updateUser` / `dropUser`. A
+/// direct write would break the view's invariants, so it is rejected with
+/// code 13 (`Unauthorized`). (`local.oplog.rs` answers in
+/// `oplog_write_refusal`, as mongod does.)
 fn reject_synthetic_view_write(name: &str, doc: &Document, db: &str) -> Option<CommandError> {
     let coll = match name {
         "insert" | "update" | "delete" => doc.get_str(name).ok()?,
         _ => return None,
     };
     let detail = match (db, coll) {
-        ("local", "oplog.rs") => {
-            "local.oplog.rs (synthetic read-only view of the SecantusDB oplog)"
-        }
         ("admin", "system.users") => {
             "admin.system.users (synthetic read-only view — use createUser / \
              updateUser / dropUser instead)"
@@ -2215,6 +2259,9 @@ fn dispatch_inner(
             handshake::note_command(name, ctx, received);
             // Refuse a direct insert/update/delete on a synthetic read-only view
             // (local.oplog.rs / admin.system.users), mirroring commands.py.
+            if let Some(e) = oplog_write_refusal(name, doc, &ctx.db_name) {
+                return e.into_reply();
+            }
             if let Some(e) = reject_synthetic_view_write(name, doc, &ctx.db_name) {
                 return e.into_reply();
             }

@@ -556,10 +556,11 @@ pub fn restore_to_timestamp(
 ) -> Result<ReplayStats> {
     // A directory that holds no store has no oplog: opening it would make a
     // new store (whose own initiating no-op would then read as a history).
-    if !std::path::Path::new(source_dir)
-        .join("WiredTiger.wt")
-        .exists()
-    {
+    // A backup extracted and never opened has `WiredTiger.backup` where a
+    // store that has run has `WiredTiger.wt`: WiredTiger makes the one from
+    // the other when it opens the directory.
+    let source = std::path::Path::new(source_dir);
+    if !source.join("WiredTiger.wt").exists() && !source.join("WiredTiger.backup").exists() {
         return Err(StorageError::Internal(format!(
             "source has no oplog to replay: {source_dir} holds no store"
         )));

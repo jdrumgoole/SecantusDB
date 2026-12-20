@@ -441,6 +441,9 @@ pub(crate) fn rename(src: &str, to: &str) -> Option<CommandError> {
     if src == "local.oplog.rs" {
         return illegal("can't rename live oplog while replicating".to_string());
     }
+    if to == "local.oplog.rs" {
+        return illegal("can't rename to live oplog while replicating".to_string());
+    }
     for (which, ns) in [("source", src), ("target", to)] {
         let (db, coll) = ns.split_once('.')?;
         if let Some(e) = crate::admin::invalid_write_namespace(db, coll) {

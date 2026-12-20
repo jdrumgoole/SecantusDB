@@ -45,9 +45,9 @@ print(list(orders.aggregate(pipeline)))   # [{'_id': 'ann', 'spent': 42}]
 | `$unionWith` | `{$unionWith: "coll"}` or `{$unionWith: {coll, pipeline}}`. The input's documents come first, then the other collection's; nothing is deduplicated. |
 | `$merge` | `into` is a collection name or `{db, coll}`. `whenMatched`: `"merge"` (default), `"replace"`, `"keepExisting"`, `"fail"`, or a pipeline that can read `$$new`. `whenNotMatched`: `"insert"` (default), `"discard"`, `"fail"`. An `on` other than `_id` needs a unique index on those fields; without one the error is 51183, `Cannot find index to verify that join fields will be unique`. |
 | `$out` | Replaces the target collection with the pipeline's output. |
-| `$densify` | **Numeric fields only.** A `range` with a `unit` (a date field) is refused with error 2, `aggregation pipeline uses a stage or operator not supported by the Rust server`. |
+| `$densify` | Numeric fields, and date fields with a `range.unit` from `millisecond` to `year`. A date step is added to the previous value, as on `mongod`: a month step from 31 October gives 30 November, 30 December, 30 January, 28 February. |
 | `$fill` | `{value: <expr>}`, `{method: "locf"}` and `{method: "linear"}`, with `partitionBy` / `partitionByFields` and `sortBy`. |
-| `$setWindowFields` | `partitionBy`, `sortBy`, and `output` fields with a `documents` or `range` window. A range window takes a time `unit` up to `week`. A `month`, `quarter` or `year` unit is refused, as on `mongod`, though with error 2 and the generic "not supported by the Rust server" message. |
+| `$setWindowFields` | `partitionBy`, `sortBy`, and `output` fields with a `documents` or `range` window. A range window over a date `sortBy` takes a `unit` from `millisecond` to `year`. |
 | `$sample` | A random subset. See [Repeatable `$sample`](#repeatable-sample). |
 | `$redact` | The expression must evaluate to `$$KEEP`, `$$PRUNE` or `$$DESCEND`; anything else is error 17053. |
 | `$geoNear` | Needs a `2dsphere` or `2d` index, as on `mongod`; without one the error is 291, `unable to find index for $geoNear query`. See [Geospatial](geospatial.md). |
@@ -108,7 +108,6 @@ and error 168 (`Unrecognized expression '<name>'`) in a query `$expr`.
 | `$where` | Error 6108304, `no globalScriptEngine in $where parsing` |
 | `$text`, text indexes | Errors 27 and 67 |
 | `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` | Error 31082 (Atlas only) |
-| `$densify` over dates | Error 2, as above |
 | An unknown stage | Error 40324, `Unrecognized pipeline stage name: '<name>'` |
 
 There is no JavaScript engine in the server; the JavaScript answers are those
