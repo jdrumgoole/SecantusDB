@@ -5265,14 +5265,6 @@ rolls back.
       relation from `schema_refs::check`.
       Verify: tests/backlog/test_rp_found_rp1363.py::test_merge_three_part_reference
       Backlog-ID: RP-1664
-- [ ] **`ALTER TABLE | SEQUENCE IF EXISTS` of a missing relation sends no
-      notice.** `alter table if exists nosuch add column y int` (and
-      `rename to`, `rename column`, and each as `alter foreign table`)
-      and `alter sequence if exists nosuch restart` send `relation
-      "nosuch" does not exist, skipping` on PostgreSQL 15.20, the name
-      without its schema; here nothing.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
-      Backlog-ID: RP-1665
 - [ ] **Some statements accept a missing relation.** `alter sequence sq
       owned by nosuch.a`, `grant usage on sequence nosuch to public`,
       `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER

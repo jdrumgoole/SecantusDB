@@ -323,13 +323,15 @@ ALTER_IF_EXISTS = {
     "alter table if exists public.nosuch rename to zz": "ALTER TABLE",
     "alter table if exists nosuch rename column a to b": "ALTER TABLE",
     "alter sequence if exists s1363.nosuch restart": "ALTER SEQUENCE",
+    "alter foreign table if exists nosuch add column y int": "ALTER FOREIGN TABLE",
+    "alter foreign table if exists s1363.nosuch rename to zz": "ALTER FOREIGN TABLE",
 }
 
 
-@pytest.mark.backlog("RP-1665")
+@pytest.mark.backlog_fixed("RP-1665")
 @pytest.mark.parametrize("query", list(ALTER_IF_EXISTS))
 def test_alter_if_exists_notice(dsn: str, query: str) -> None:
-    """The notice names the relation without its schema."""
+    """The notice named the relation without its schema; nothing was sent."""
     notice = 'relation "nosuch" does not exist, skipping'
     assert answer(dsn, query, notices=True) == (ALTER_IF_EXISTS[query], [notice])
 

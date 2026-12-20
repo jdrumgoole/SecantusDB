@@ -51967,6 +51967,16 @@ impl PgHandler {
                 }
                 let Some(mut def) = self.lookup(&table) else {
                     if missing_ok {
+                        // `RangeVarGetRelidExtended` names the relation
+                        // without its schema (15.20).
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -52099,6 +52109,16 @@ impl PgHandler {
             } => {
                 let Some(def) = self.lookup(&table) else {
                     if missing_ok {
+                        // `RangeVarGetRelidExtended` names the relation
+                        // without its schema (15.20).
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -52120,6 +52140,16 @@ impl PgHandler {
             } => {
                 let Some(mut def) = self.lookup(&table) else {
                     if missing_ok {
+                        // `RangeVarGetRelidExtended` names the relation
+                        // without its schema (15.20).
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&table)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -52311,6 +52341,14 @@ impl PgHandler {
                 self.ensure_collection(SEQUENCE_COLLECTION)?;
                 let Some(mut doc) = self.sequence_doc(&name)? else {
                     if missing_ok {
+                        self.notice(
+                            "00000",
+                            format!(
+                                "relation \"{}\" does not exist, skipping",
+                                secantus_pgplan::schemas::relname_of(&name)
+                            ),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
