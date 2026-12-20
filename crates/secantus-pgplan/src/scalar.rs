@@ -258,6 +258,7 @@ const SCALAR_NAMES: &[&str] = &[
     "__coll_keys",
     "__coll_hash",
     "__coll_hash_extended",
+    "__coll_cmp",
     "__regex_quote",
     "__coll_value",
     "transaction_timestamp",
@@ -940,6 +941,10 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         "__coll_key" => {
             need(2)?;
             crate::collation::sort_key(&s(0), &s(1)).map(Bson::String)
+        }
+        "__coll_cmp" => {
+            need(2)?;
+            crate::collation::comparator_key(&s(0), &s(1)).map(Bson::String)
         }
         "__coll_keyv" => {
             need(2)?;

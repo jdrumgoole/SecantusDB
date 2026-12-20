@@ -453,6 +453,13 @@ impl Sorted {
 
     /// The next row of the merge (no OFFSET, LIMIT or DISTINCT applied).
     pub(crate) fn next_row(&mut self) -> Result<Option<Document>, String> {
+        let row = self.next_row_compared();
+        // A comparator's error, from this sort or the merge (RP-2116).
+        crate::take_compare_error()?;
+        row
+    }
+
+    fn next_row_compared(&mut self) -> Result<Option<Document>, String> {
         if let Some(merge) = self.final_merge.as_mut() {
             return merge.next(&self.order);
         }

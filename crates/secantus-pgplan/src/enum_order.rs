@@ -1681,7 +1681,15 @@ impl Rewriter<'_> {
                     // over no rows too (RP-820).
                     return Err(crate::collation::indeterminate());
                 } else if let Some((collation, _)) = self.coll_of(key) {
-                    sb.node = Some(Box::new(Self::coll_key(key, &collation)));
+                    // A libc collation on Windows is compared, not keyed
+                    // (RP-2116).
+                    sb.node = Some(Box::new(
+                        if crate::collation::orders_by_comparator(&collation) {
+                            Self::coll_call(crate::collation::COMPARATOR_KEY, key, &collation)
+                        } else {
+                            Self::coll_key(key, &collation)
+                        },
+                    ));
                     self.changed = true;
                 } else if let Some(key) = sb.node.as_deref_mut() {
                     self.expr(key)?;

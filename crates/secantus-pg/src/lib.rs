@@ -67485,12 +67485,49 @@ fn materialise_order_exprs(docs: &mut [Document], order: &[OrderKey]) -> Result<
         let Some(expr) = key.expr.as_ref() else {
             continue;
         };
+        // A key compared by a libc collation's comparator is its text
+        // (RP-2116).
+        let compared = secantus_pgplan::collation::comparator_order(expr).is_some();
         for d in docs.iter_mut() {
-            let v = secantus_pgplan::sort_key_value(expr, d)?;
+            let v = if compared {
+                secantus_pgplan::collation::with_comparator_sort(|| {
+                    secantus_pgplan::sort_key_value(expr, d)
+                })?
+            } else {
+                secantus_pgplan::sort_key_value(expr, d)?
+            };
             d.insert(key.field.clone(), v);
         }
     }
     Ok(())
+}
+
+thread_local! {
+    /// The first error a sort's comparator met (RP-2116): `compare_rows`
+    /// answers an `Ordering`, so the sort carries it out by
+    /// [`take_compare_error`] once it ends, as PostgreSQL's `varstr_cmp`
+    /// raises it mid-sort.
+    static COMPARE_ERROR: std::cell::RefCell<Option<secantus_pgplan::Error>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The error a sort's comparator met, taken.
+pub(crate) fn take_compare_error() -> Result<(), String> {
+    match COMPARE_ERROR.with(|e| e.borrow_mut().take()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Two texts under a collation compared by its comparator (RP-2116); an
+/// error is kept for [`take_compare_error`] and the bytes decide meanwhile.
+fn compare_texts(collation: &str, a: &str, b: &str) -> Ordering {
+    secantus_pgplan::collation::compare(collation, a, b).unwrap_or_else(|e| {
+        COMPARE_ERROR.with(|slot| {
+            slot.borrow_mut().get_or_insert(e);
+        });
+        a.as_bytes().cmp(b.as_bytes())
+    })
 }
 
 /// The bound a select's LIMIT passes down to the Sort beneath it
@@ -67540,6 +67577,10 @@ fn sort_rows(docs: &mut [Document], order: &[OrderKey]) {
 fn compare_rows(a: &Document, b: &Document, order: &[OrderKey]) -> Ordering {
     for key in order {
         let (l, r) = (a.get(&key.field), b.get(&key.field));
+        let comparator = key
+            .expr
+            .as_ref()
+            .and_then(secantus_pgplan::collation::comparator_order);
         let l_null = matches!(l, None | Some(Bson::Null));
         let r_null = matches!(r, None | Some(Bson::Null));
         let ord = match (l_null, r_null) {
@@ -67555,6 +67596,10 @@ fn compare_rows(a: &Document, b: &Document, order: &[OrderKey]) -> Ordering {
             (false, false) => {
                 let (l, r) = (l.unwrap(), r.unwrap());
                 let mut cmp = match (key.jsonb, l, r) {
+                    // A libc collation on Windows compares (RP-2116).
+                    (_, Bson::String(a), Bson::String(b)) if comparator.is_some() => {
+                        compare_texts(comparator.as_deref().unwrap_or_default(), a, b)
+                    }
                     // jsonb is stored as its text, which orders differently.
                     (true, Bson::String(a), Bson::String(b)) => {
                         secantus_pgplan::json::jsonb_compare(a, b)

@@ -399,6 +399,11 @@ mod sys {
         (!loc.is_null()).then_some(loc)
     }
 
+    /// `strcoll_l`'s order, as `strxfrm_l`'s keys give it.
+    pub(super) fn compare(loc: &Locale, a: &str, b: &str) -> Result<std::cmp::Ordering> {
+        Ok(key(loc, a)?.cmp(&key(loc, b)?))
+    }
+
     pub(super) fn free(loc: &Locale) {
         // SAFETY: opened by `newlocale`; the handle frees it once. glibc's
         // `freelocale` returns nothing; Darwin's returns an `int` (-1 only for
@@ -473,6 +478,35 @@ mod sys {
         unsafe { _free_locale(*loc) }
     }
 
+    /// `_NLSCMPERROR`: `_wcscoll_l` could not compare.
+    const NLSCMPERROR: c_int = 2_147_483_647;
+
+    extern "C" {
+        fn _wcscoll_l(a: *const u16, b: *const u16, loc: Locale) -> c_int;
+    }
+
+    /// `varstr_cmp`'s WIN32 branch: both strings mapped from UTF-8 to
+    /// UTF-16 (`MultiByteToWideChar`, which valid UTF-8 maps one to one) and
+    /// compared by `wcscoll_l`, `could not compare Unicode strings` where it
+    /// answers `_NLSCMPERROR`. The caller breaks a tie by the bytes.
+    pub(super) fn compare(loc: &Locale, a: &str, b: &str) -> Result<std::cmp::Ordering> {
+        let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
+        let (a, b) = (wide(a), wide(b));
+        // SAFETY: both are NUL-terminated UTF-16 buffers that outlive the
+        // call; `loc` is a live `_create_locale` handle.
+        let r = unsafe { _wcscoll_l(a.as_ptr(), b.as_ptr(), *loc) };
+        if r == NLSCMPERROR {
+            return Err(Error::Sqlstate(
+                "XX000",
+                format!(
+                    "could not compare Unicode strings: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        Ok(r.cmp(&0))
+    }
+
     pub(super) fn key(_: &Locale, _: &str) -> Result<Vec<u8>> {
         Err(Error::FeatureNotSupported(
             "ordering under a libc collation is not supported on Windows: PostgreSQL compares \
@@ -523,6 +557,99 @@ fn libc_locale(locale: &str) -> Result<std::rc::Rc<LocaleHandle>> {
 fn libc_key(locale: &str, text: &str) -> Result<Vec<u8>> {
     let h = libc_locale(locale)?;
     sys::key(&h.0, text)
+}
+
+/// Whether ordering under `collation` compares two values, not their sort
+/// keys: a libc collation on Windows, which `varstr_cmp` compares with
+/// `_wcscoll_l`, an order no Windows sort key reproduces (RP-2116). An
+/// ORDER BY under it is keyed by [`COMPARATOR_KEY`], which the sort
+/// compares by [`compare`]; any other ordering use is still refused.
+pub fn orders_by_comparator(collation: &str) -> bool {
+    cfg!(windows) && matches!(resolve(collation), Ok(Resolved::Libc { .. }))
+}
+
+/// `__coll_cmp(collation, text)`: an ORDER BY key under a collation that
+/// orders by a comparator ([`orders_by_comparator`]).
+pub const COMPARATOR_KEY: &str = "__coll_cmp";
+
+thread_local! {
+    /// An ORDER BY that compares by [`compare`] is evaluating its keys.
+    static COMPARATOR_SORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as the ORDER BY that compares `__coll_cmp` keys by [`compare`]:
+/// only there is the key its text.
+pub fn with_comparator_sort<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMPARATOR_SORT.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(COMPARATOR_SORT.with(|c| c.replace(true)));
+    f()
+}
+
+/// The value of `__coll_cmp(collation, text)`: the text, for the sort that
+/// compares it by [`compare`], its locale opened as `varstr_cmp` opens it
+/// (`could not create locale` first). Anywhere else the order is refused by
+/// name: nothing there compares by the comparator (RP-2116).
+pub fn comparator_key(collation: &str, text: &str) -> Result<String> {
+    if !COMPARATOR_SORT.with(std::cell::Cell::get) {
+        return Err(Error::FeatureNotSupported(
+            "ordering under a libc collation is not supported on Windows here: PostgreSQL \
+             compares with _wcscoll_l, which no Windows sort key reproduces (RP-2116)"
+                .into(),
+        ));
+    }
+    if let Resolved::Libc { locale } = resolve(collation)? {
+        libc_locale(&locale)?;
+    }
+    Ok(text.to_string())
+}
+
+/// `varstr_cmp` of two texts under `collation`: equal bytes are equal;
+/// otherwise a libc collation's own comparison (`_wcscoll_l` on Windows,
+/// `strcoll_l` elsewhere), a tie then broken by the bytes ("we follow
+/// Perl's lead and sort 'equal' strings according to strcmp"). Any other
+/// collation compares by its sort keys.
+pub fn compare(collation: &str, a: &str, b: &str) -> Result<std::cmp::Ordering> {
+    if a == b {
+        return Ok(std::cmp::Ordering::Equal);
+    }
+    let by_locale = match resolve(collation)? {
+        Resolved::Libc { locale } => {
+            let h = libc_locale(&locale)?;
+            sys::compare(&h.0, a, b)?
+        }
+        _ => sort_key(collation, a)?.cmp(&sort_key(collation, b)?),
+    };
+    Ok(by_locale.then_with(|| a.as_bytes().cmp(b.as_bytes())))
+}
+
+/// The collation an ORDER BY key compares under by [`compare`], where the
+/// key is `__coll_cmp('<collation>', ...)`.
+pub fn comparator_order(expr: &crate::ColumnExpr) -> Option<String> {
+    let crate::ColumnExpr::Row { expr, .. } = expr else {
+        return None;
+    };
+    let Some(N::FuncCall(f)) = expr.node.as_ref() else {
+        return None;
+    };
+    let name = f.funcname.last().and_then(|n| match n.node.as_ref() {
+        Some(N::String(s)) => Some(s.sval.as_str()),
+        _ => None,
+    })?;
+    if name != COMPARATOR_KEY {
+        return None;
+    }
+    match f.args.first().and_then(|a| a.node.as_ref()) {
+        Some(N::AConst(c)) => match c.val.as_ref() {
+            Some(pg_query::protobuf::a_const::Val::Sval(s)) => Some(s.sval.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// PostgreSQL 15.19's ICU collations, as `pg_collation` lists them there:
