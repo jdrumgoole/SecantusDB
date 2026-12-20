@@ -13231,6 +13231,75 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a = 3)",
         ],
     ),
+    # A plain `string_agg` over a table, `cost_agg` (AGG_PLAIN) of its
+    # transition and final functions (RP-2143).
+    "a plain string_agg is priced": (
+        "RP-2143:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select string_agg(b, ',') from n",
+        [
+            "Aggregate  (cost=1.50..1.51 rows=1 width=32)",
+            "  ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=3)",
+        ],
+    ),
+    "a plain string_agg is priced under verbose": (
+        "RP-2143:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain verbose select string_agg(b, ',') from n",
+        [
+            "Aggregate  (cost=1.50..1.51 rows=1 width=32)",
+            "  Output: string_agg(b, ','::text)",
+            "  ->  Seq Scan on public.n  (cost=0.00..1.40 rows=40 width=3)",
+            "        Output: a, b",
+        ],
+    ),
+    # A GROUP BY over one table prices counts only: any other aggregate
+    # leaves the HashAggregate and its scan at zeros (RP-2146).
+    "a grouped sum is priced": (
+        "RP-2146",
+        _ANALYSED,
+        "explain select a, sum(a) from e group by a",
+        [
+            "HashAggregate  (cost=20.00..30.00 rows=1000 width=12)",
+            "  Group Key: a",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "a grouped max is priced": (
+        "RP-2146",
+        _ANALYSED,
+        "explain select b, max(a) from e group by b",
+        [
+            "HashAggregate  (cost=20.00..20.10 rows=10 width=7)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a grouped string_agg is priced": (
+        "RP-2146",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select a, string_agg(b, ',') from n group by a",
+        [
+            "HashAggregate  (cost=1.60..1.73 rows=10 width=36)",
+            "  Group Key: a",
+            "  ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=7)",
+        ],
+    ),
     "an aggregate over an analysed hash join with a join filter reads its plan's rows": (
         "RP-2027:fixed",
         _ANALYSED

@@ -657,7 +657,7 @@ def test_an_aggregate_over_a_function_reads_its_scan(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2143")
+@pytest.mark.backlog_fixed("RP-2143")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -668,11 +668,34 @@ def test_an_aggregate_over_a_function_reads_its_scan(
                 "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
             ],
         ),
+        (
+            "explain verbose select string_agg('a', ',')",
+            [
+                "Aggregate  (cost=0.02..0.03 rows=1 width=32)",
+                "  Output: string_agg('a'::text, ','::text)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select string_agg('a', ','), string_agg('a', ';')",
+            [
+                "Aggregate  (cost=0.02..0.03 rows=1 width=64)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select string_agg('a', ',') limit 1",
+            [
+                "Limit  (cost=0.02..0.03 rows=1 width=32)",
+                "  ->  Aggregate  (cost=0.02..0.03 rows=1 width=32)",
+                "        ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
     ],
 )
 def test_a_two_argument_aggregate_is_priced(query: str, expected: list[str], rust_pg: Any) -> None:
-    """The Aggregate is priced at zeros (RP-2143): `agg_clause_costs_of`
-    resolves no aggregate of two arguments."""
+    """The Aggregate was priced at zeros (RP-2143): `agg_clause_costs_of`
+    resolved no `string_agg`, whose separator is its second argument."""
     assert _plan(rust_pg, query) == expected
 
 

@@ -3550,16 +3550,20 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_an_aggregate_over_a_function_reads_its_scan
       Backlog-ID: RP-2144
 
-- [ ] **EXPLAIN of an aggregate of two arguments is unpriced.** `explain
-      select string_agg('a', ',')` prints the `Aggregate` at zeros, as
-      does `select string_agg(b, ',') from n`; PostgreSQL 15.20 prints
-      `(cost=0.02..0.03 rows=1 width=32)` and `(cost=1.50..1.51 rows=1
-      width=32)`: its transition and final functions, `procost` 1 each.
-      `scan_estimate::agg_clause_costs_of` resolves the `pg_aggregate` row
-      of a call of one argument only (and of none of `string_agg`'s
-      names). Found while working RP-2140.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_two_argument_aggregate_is_priced
-      Backlog-ID: RP-2143
+- [ ] **EXPLAIN of a GROUP BY over one table prices counts only.**
+      `explain select a, sum(a) from e group by a` prints the
+      `HashAggregate` and its `Seq Scan on e` at zeros, as do `select b,
+      max(a) from e group by b` and `select a, string_agg(b, ',') from n
+      group by a`; PostgreSQL 15.20 prints `HashAggregate
+      (cost=20.00..30.00 rows=1000 width=12)`, `(cost=20.00..20.10 rows=10
+      width=7)` and `(cost=1.60..1.73 rows=10 width=36)` over the priced
+      scan. RP-322's grouped pricing (`hashed_count_agg_estimate`) takes
+      only `count` and `count(*)` items: one transition each, no final
+      function, an int8 each; `cost_agg` reads every aggregate's
+      transition and final `procost` and its result type's width, which
+      `agg_clause_costs_of` gives. Found while working RP-2143.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a grouped sum is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped max is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped string_agg is priced]
+      Backlog-ID: RP-2146
 
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs

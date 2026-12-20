@@ -11500,6 +11500,12 @@ pub(crate) fn agg_clause_costs_of(items: &[secantus_pgplan::AggItem]) -> Option<
             AggFunc::CountStar => ("count", Vec::new()),
             // `count("any")`.
             AggFunc::Count => ("count", vec![2276]),
+            // `string_agg(text, text)`, or `(bytea, bytea)`: the separator
+            // is the call's second argument (RP-2143).
+            AggFunc::StringAgg => match it.source_type.as_deref() {
+                Some("bytea") => ("string_agg", vec![17, 17]),
+                _ => ("string_agg", vec![25, 25]),
+            },
             f => {
                 let name = match f {
                     AggFunc::Sum => "sum",
@@ -11537,6 +11543,10 @@ pub(crate) fn agg_clause_costs_of(items: &[secantus_pgplan::AggItem]) -> Option<
                 Some(format!("{}|{fields:?}", secantus_pgplan::node_print(expr))),
             ),
             Some(_) => return None,
+            // Calls that differ by separator are two (RP-2143).
+            None if it.func == AggFunc::StringAgg => {
+                (it.func, it.field.as_deref(), Some(format!("{:?}", it.sep)))
+            }
             None => (it.func, it.field.as_deref(), None),
         };
         if !seen.contains(&call) {
