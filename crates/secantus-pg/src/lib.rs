@@ -26442,6 +26442,40 @@ impl PgHandler {
         }
     }
 
+    /// A table's policies and row-security flags, which PostgreSQL keeps
+    /// by the table's oid (`pg_policy.polrelid`, `pg_class.relrowsecurity`):
+    /// they go with a dropped table (`to` = None) and follow a renamed one.
+    pub(crate) fn move_table_policies(&self, table: &str, to: Option<&str>) -> PgWireResult<()> {
+        for mut doc in self.policy_docs() {
+            if doc.get_str("table") != Ok(table) {
+                continue;
+            }
+            let id = doc.get_str("_id").unwrap_or_default().to_string();
+            self.put_comment_doc(Self::POLICY_COLLECTION, &id, None)?;
+            if let Some(to) = to {
+                let name = doc.get_str("name").unwrap_or_default().to_string();
+                let new_id = format!("{to}\0{name}");
+                doc.insert("_id", &new_id);
+                doc.insert("table", to);
+                self.put_comment_doc(Self::POLICY_COLLECTION, &new_id, Some(doc))?;
+            }
+        }
+        let rls = self
+            .storage
+            .find_matching(self.db(), Self::RLS_COLLECTION, &bson::doc! {"_id": table})
+            .unwrap_or_default()
+            .first()
+            .and_then(|b| decode_doc(b).ok());
+        if let Some(mut doc) = rls {
+            self.put_comment_doc(Self::RLS_COLLECTION, table, None)?;
+            if let Some(to) = to {
+                doc.insert("_id", to);
+                self.put_comment_doc(Self::RLS_COLLECTION, to, Some(doc))?;
+            }
+        }
+        Ok(())
+    }
+
     /// A table's `(enabled, forced)` row-security flags.
     fn row_security(&self, table: &str) -> (bool, bool) {
         self.storage
@@ -37137,6 +37171,8 @@ impl PgHandler {
                     CATALOG_COLLECTION.to_string(),
                     triggers::TRIGGER_COLLECTION.to_string(),
                     rules::RULE_COLLECTION.to_string(),
+                    Self::POLICY_COLLECTION.to_string(),
+                    Self::RLS_COLLECTION.to_string(),
                 ];
                 v.extend(Self::grant_collections().map(String::from));
                 v
@@ -37206,6 +37242,8 @@ impl PgHandler {
                 v.push(Self::COMPOSITE_COLLECTION.to_string());
                 v.push(triggers::TRIGGER_COLLECTION.to_string());
                 v.push(rules::RULE_COLLECTION.to_string());
+                v.push(Self::POLICY_COLLECTION.to_string());
+                v.push(Self::RLS_COLLECTION.to_string());
                 v.extend(Self::grant_collections().map(String::from));
                 v
             }
@@ -37241,6 +37279,8 @@ impl PgHandler {
                 SEQUENCE_COLLECTION.to_string(),
                 triggers::TRIGGER_COLLECTION.to_string(),
                 rules::RULE_COLLECTION.to_string(),
+                Self::POLICY_COLLECTION.to_string(),
+                Self::RLS_COLLECTION.to_string(),
                 Self::ENUM_COLLECTION.to_string(),
                 Self::COMPOSITE_COLLECTION.to_string(),
                 Self::RANGE_COLLECTION.to_string(),
@@ -37285,6 +37325,8 @@ impl PgHandler {
                     Self::MATVIEW_COLLECTION.to_string(),
                     triggers::TRIGGER_COLLECTION.to_string(),
                     rules::RULE_COLLECTION.to_string(),
+                    Self::POLICY_COLLECTION.to_string(),
+                    Self::RLS_COLLECTION.to_string(),
                     catalog_objects::STATISTICS_COLLECTION.to_string(),
                 ];
                 v.extend(Self::grant_collections().map(String::from));

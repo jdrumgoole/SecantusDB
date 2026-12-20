@@ -5339,17 +5339,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1369.py`.
 
-- [ ] **A policy outlives its table, and does not follow its rename.**
-      After `create policy p on t`, `drop table t` leaves `p` in
-      `pg_policy` here, and a new table `t` has it (`create policy p on t`
-      is then 42710 `policy "p" for table "t" already exists`); after
-      `alter table t rename to u` the policy is `t`'s still, its
-      `polrelid` naming no relation. On PostgreSQL 15.20 the policy goes
-      with the table and follows the rename, being kept by the table's
-      oid. `__sql_policies__` is keyed by the table's name, and neither
-      DROP TABLE nor RENAME touches it.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_policy_follows_its_table
-      Backlog-ID: RP-1680
 
 ## Found while working RP-1365 (2026-12-01)
 
