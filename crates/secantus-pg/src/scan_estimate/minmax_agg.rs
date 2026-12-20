@@ -86,11 +86,14 @@ impl PgHandler {
                     && it.filter.is_none()
                     && it.order.is_empty()
             });
+        // With no `min` or `max` there is only the plain Aggregate, priced
+        // here where no other path did (`sum`, `avg`: RP-2145).
         if !plain
-            || !agg
+            || (!agg
                 .items
                 .iter()
                 .any(|it| matches!(it.func, AggFunc::Min | AggFunc::Max))
+                && tree.estimate.is_some())
         {
             return None;
         }
