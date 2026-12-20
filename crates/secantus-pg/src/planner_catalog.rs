@@ -68,8 +68,11 @@ impl PlannerCatalog for ServerCatalog<'_> {
                     .analyzed
                     .as_ref()
                     .and_then(|a| a.get(&field)?.as_ref());
+                let entry = pt.analyzed.as_ref().and_then(|a| a.get(&field));
                 ColumnInfo {
                     unique: pt.unique.contains(&field),
+                    facts: h.column_facts(c),
+                    unmodelled: matches!(entry, Some(None)),
                     stats: analyzed.map(|a| a.stats),
                     slots: analyzed.and_then(|a| a.slots.clone()),
                     avg_width: PgHandler::column_avg_width(c, analyzed),
@@ -87,10 +90,36 @@ impl PlannerCatalog for ServerCatalog<'_> {
         })
     }
 
-    fn actual_range(&self, _table: &str, _field: &str) -> Option<(Vec<u8>, Vec<u8>)> {
-        // Read through the index end when an estimate needs it; until the
-        // port's selectivity asks, none is read.
-        None
+    fn actual_range(&self, table: &str, field: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        // The column's least and greatest stats keys among the rows now, as
+        // the old planner reads them (the caller asks only for a column a
+        // B-tree leads with, whose keys order as its comparison does).
+        let h = self.handler;
+        let def = h.lookup(table)?;
+        let c = def.columns.iter().find(|c| c.field() == field)?;
+        let base = c.pg_type.trim_start_matches("pg_catalog.");
+        let mut keys: Vec<Vec<u8>> = h
+            .table_docs(table)
+            .ok()?
+            .iter()
+            .filter_map(|d| PgHandler::stats_key(base, d.get(field)?))
+            .collect();
+        keys.sort();
+        Some((keys.first()?.clone(), keys.last()?.clone()))
+    }
+
+    fn stats_key(&self, pg_type: &str, value: &bson::Bson) -> Option<Vec<u8>> {
+        PgHandler::stats_key(pg_type.trim_start_matches("pg_catalog."), value)
+    }
+
+    fn written_bound(
+        &self,
+        table: &str,
+        field: &str,
+        op: secantus_pgplan::colstats::Op,
+        key: &[u8],
+    ) -> Option<Vec<u8>> {
+        crate::scan_estimate::explain_bpchar_bound(table, field, op, key)
     }
 
     fn settings(&self) -> PlannerSettings {

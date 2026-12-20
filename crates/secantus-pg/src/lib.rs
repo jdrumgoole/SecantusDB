@@ -10039,6 +10039,39 @@ impl PgHandler {
         })
     }
 
+    /// What a column's type and collation tell the selectivity functions
+    /// (`colstats::Column`'s facts other than its statistics).
+    pub(crate) fn column_facts(
+        &self,
+        c: &secantus_pgcatalog::Column,
+    ) -> secantus_pgplan::optimizer::plancat::ColumnFacts {
+        let base = c.pg_type.trim_start_matches("pg_catalog.");
+        let (numeric, ordered) = self.column_key_order(c);
+        secantus_pgplan::optimizer::plancat::ColumnFacts {
+            boolean: base == "bool",
+            numeric,
+            scalar: Self::key_scalar(c),
+            ordered,
+            string: matches!(
+                base,
+                "text"
+                    | "varchar"
+                    | "character varying"
+                    | "bpchar"
+                    | "character"
+                    | "name"
+                    | "char"
+                    | "\"char\""
+            ),
+            c_collation: self.column_is_c_collation(c),
+            pad: if matches!(base, "bpchar" | "character") && c.typmod > 4 {
+                c.typmod as usize - 4
+            } else {
+                0
+            },
+        }
+    }
+
     /// A column's average width (`get_attavgwidth`): the `stawidth`
     /// ANALYZE stored where it is positive, otherwise `get_typavgwidth` of
     /// its type and typmod.
@@ -10847,19 +10880,9 @@ impl PgHandler {
         for f in &fields {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
             let base = c.pg_type.trim_start_matches("pg_catalog.");
-            let (numeric, ordered) = self.column_key_order(c);
-            let string = matches!(
-                base,
-                "text"
-                    | "varchar"
-                    | "character varying"
-                    | "bpchar"
-                    | "character"
-                    | "name"
-                    | "char"
-                    | "\"char\""
-            );
-            let c_collation = self.column_is_c_collation(c);
+            let facts = self.column_facts(c);
+            let (numeric, ordered, string, c_collation) =
+                (facts.numeric, facts.ordered, facts.string, facts.c_collation);
             // A pattern over a column an index holds is also an index path
             // in the `C` collation (`match_pattern_prefix`'s range over the
             // fixed prefix), which is not modelled.
@@ -10892,18 +10915,14 @@ impl PgHandler {
             columns.push(colstats::Column {
                 stats: measured,
                 unique: unique.iter().any(|u| u == f),
-                boolean: base == "bool",
+                boolean: facts.boolean,
                 numeric,
-                scalar: Self::key_scalar(c),
+                scalar: facts.scalar,
                 ordered,
                 string,
                 c_collation,
                 actual,
-                pad: if matches!(base, "bpchar" | "character") && c.typmod > 4 {
-                    c.typmod as usize - 4
-                } else {
-                    0
-                },
+                pad: facts.pad,
                 tuples,
             });
             bases.push(base);
