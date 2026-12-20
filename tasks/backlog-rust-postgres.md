@@ -5789,13 +5789,6 @@ DDL). The gap tests are in `tests/backlog/test_rp_found_rp1436.py`.
       Verify: tests/backlog/test_rp_found_rp1436.py::test_the_hash_functions_hash_under_a_nondeterministic_collation
       Backlog-ID: RP-1836
 
-- [ ] **A hash index is planned as an Index Only Scan.** A hash index
-      returns no tuples (`hashhandler` leaves `amcanreturn` NULL), so
-      `select t from h where t = 'A'` over `using hash (t)` is an `Index
-      Scan` on PostgreSQL; here `EXPLAIN` prints `Index Only Scan`.
-      Verify: tests/backlog/test_rp_found_rp1436.py::test_a_hash_index_scan_is_never_index_only
-      Backlog-ID: RP-1837
-
 - [ ] **A hash index under a nondeterministic collation is never used.**
       PostgreSQL's hash index over a `collate ci` column hashes ICU's sort
       key, so `t = 'A'` is an Index Scan that finds `'a'`. Here the plan is

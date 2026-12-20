@@ -32,3 +32,7 @@ ANALYZE, and the rows a statement returns, are still the old planner's
   part; `tests/backlog/test_rp_explain_costs.py::test_plan[a desc index
   read for an ascending order is read backward]`). A `min` over it is
   still unpriced.
+- A hash index is an Index Scan, never an Index Only Scan: it returns no
+  tuples (`amcanreturn` is NULL), which the port's index paths check
+  (RP-1837,
+  `tests/backlog/test_rp_found_rp1436.py::test_a_hash_index_scan_is_never_index_only`).
