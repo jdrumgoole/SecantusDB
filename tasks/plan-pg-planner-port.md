@@ -1,0 +1,213 @@
+# Plan: the PostgreSQL planner as one port (D1, families 1 to 5)
+
+**Decided (Joe, 2026-12-20, `plan-final.md` D1):** `secantus-pgplan` builds
+paths and costs as PostgreSQL 15's `allpaths.c`, `joinpath.c`,
+`joinrels.c`, `costsize.c`, `pathkeys.c` and `equivclass.c` do, and EXPLAIN
+prints the plan that was chosen. This replaces per-shape fixes: from
+2026-11-25 to 12-06 those closed 318 items and filed 623.
+
+Read the `rust-pg-server` skill before any slice. PostgreSQL 15.20 on port
+5415 is the reference, as is a private 15.x cluster for anything that needs
+DDL (`private-pg15-reference-cluster`). The source to port is
+PostgreSQL's `REL_15_STABLE` `src/backend/optimizer/`.
+
+## What is there today (surveyed 2026-12-20)
+
+The map is from a read of `SecantusDB-final-p0` at `3e8198d88`.
+
+- **No Path or Plan layer.** The planner's output is `Statement`
+  (`secantus-pgplan/src/lib.rs`): a semantic description whose WHERE is
+  lowered to an MQL filter plus a residual expression. General joins are
+  `joins::JoinRows { tree: JoinNode }`, the written order and kind with no
+  method and no cost.
+  - The executor (`secantus-pg` `execute_statement`, `join_rows`,
+    `join_rows_core`) runs every join the same way: hash the right side on
+    the equalities, loop the left, and test ON on each pair. It also has a
+    streamed variant and a grace/spill variant.
+  - Scans go through the storage layer's index router, not a cost model.
+- **EXPLAIN is a second planner.** The `Statement::Explain` arm (about 3,800
+  lines of `secantus-pg/src/lib.rs`) builds a PostgreSQL-shaped `PlanNode`
+  skeleton (`explain.rs` `plan_tree`).
+  - It then patches the skeleton by shape: `apply_join_pick`,
+    `price_hash_join`, `price_merge_join`, `price_nest_loop`,
+    `draw_class_join` and others.
+  - About 60 pre-rendered side channels on `ExplainOptions` feed it.
+  - Several rewrites exist only for EXPLAIN: `join_removal`,
+    `sublink_join`, `initplan`, `subquery_pullup` and `dml_pullup`.
+- **Real path comparison exists, but only inside recognised shapes.**
+  `joincost.rs` already ports `add_path` (fuzzy cost compare, pathkeys,
+  `req_outer`, rows), Memoize, Material and Limit. It is reached only for:
+  - two plain tables;
+  - three-table chains of column equalities (`join_search.rs`);
+  - four- to eight-table chains on one integer equality (`join_order.rs`,
+    `standard_join_search`'s DP).
+
+  Anything else runs as written and is drawn unpriced.
+- **The executor reproduces the chosen plan's row order** by permuting its
+  inputs (`order_general_join_inputs`, `reorder_join_inputs`,
+  `hash_table_order`) rather than by running that plan.
+- **No general PathKeys or EquivalenceClasses.** Pieces exist:
+  - `JoinEc` / `EcPlan`;
+  - the classes in `join_order.rs`;
+  - `expr_class_constant`;
+  - per-path `keyed` / `ordered` flags.
+- **Statistics are good.** There is ANALYZE into `__sql_relstats__` and
+  `pg_statistic`. `colstats.rs` ports `eq_sel`, `ineq_sel`, `in_sel`,
+  `null_sel`, `pattern_sel` and `clauselist`. `joincost.rs` ports
+  `eqjoinsel_*`, `mergejoinscansel` and `estimate_hash_bucket_stats`.
+  `array_selfuncs.rs` ports `arraycontsel`.
+  - The survey found no costing that reads extended statistics (not
+    certain).
+  - `planner_table_*` returns `None` for a table whose statistics came from
+    a VACUUM or from an ANALYZE over a partial sample; such tables are
+    unmodelled today.
+- **Size.** The modules that choose or draw plans are about 92,000 lines:
+
+  | module | lines |
+  | --- | --- |
+  | `scan_estimate.rs` | 18,000 |
+  | `ruleutils.rs` | 12,000 |
+  | `explain.rs` | 10,600 |
+  | `joins.rs` | 8,000 |
+  | `joincost.rs` | 5,300 |
+  | `join_analyze.rs` | 4,200 |
+  | `join_order.rs` | 3,200 |
+  | `join_search.rs` | 3,200 |
+  | the sublink, pullup and removal modules | about 13,000 |
+
+- **The regression net:**
+  - `tests/backlog/test_rp_explain_costs.py`: about 2,133 scenarios against
+    PostgreSQL 15.
+  - `test_rp_explain_join_json.py` and `test_rp_explain_bounds.py`.
+  - `tests/test_sql_explain.py` and `tests/test_explain_shapes.py`.
+  - The 640 `pg_corpora` files (`tests/test_rust_pg_corpora.py`). Few of
+    them EXPLAIN, but the join corpora pin row order, which a planner
+    change moves.
+
+## The design
+
+PostgreSQL's pipeline is `subquery_planner` → `grouping_planner` →
+`query_planner` → `make_one_rel` → `create_plan`, then the executor runs the
+`Plan` and EXPLAIN prints that same `Plan`. The port keeps that shape.
+
+1. **`PlannerInfo`, `RelOptInfo`, `RestrictInfo` and `Path`** in
+   `secantus-pgplan`, from `pathnodes.h`. `Path` is an enum over the 15 path
+   kinds this server can run:
+   - scans: Seq, Index, IndexOnly, Bitmap, Function, Values, Cte, Subquery;
+   - joins: Hash, Merge, NestLoop;
+   - Material, Memoize, Sort, IncrementalSort, Agg, Group, Unique, SetOp,
+     Limit, LockRows, Append and MergeAppend;
+   - ProjectSet, Result and WindowAgg.
+
+   Each path carries `rows`, `startup_cost`, `total_cost`, `pathkeys` and
+   `param_info`, as `Path` does. `RestrictInfo` caches its selectivity
+   (`clause_selectivity`) and its EC membership.
+2. **EquivalenceClasses and PathKeys** from `equivclass.c` and `pathkeys.c`,
+   whole: `process_equivalence`, `generate_base_implied_equalities`,
+   `generate_join_implied_equalities`, `make_pathkeys_for_sortclauses`,
+   `pathkeys_contained_in`, `truncate_useless_pathkeys`. They replace
+   `JoinEc`, `EcPlan`, the `join_order.rs` classes and the `keyed` /
+   `ordered` flags.
+3. **Base relations** from `allpaths.c` `set_base_rel_sizes` /
+   `set_base_rel_pathlists`, `indxpath.c`, `costsize.c` and `plancat.c`.
+   `costsize.rs` and `colstats.rs` already hold most of the formulas; they
+   move under the path builders unchanged. The storage router becomes an
+   implementation of the chosen `IndexPath`, not a second chooser: the
+   executor scans the index the plan names. Family 5 lives here.
+4. **Join search** from `allpaths.c` `make_rel_from_joinlist` /
+   `standard_join_search`, `joinrels.c` `join_search_one_level` /
+   `make_join_rel` / `join_is_legal` with the `SpecialJoinInfo` rules, and
+   `joinpath.c` `add_paths_to_joinrel` (hash, merge, nestloop, Memoize,
+   Material). GEQO stays out: PostgreSQL uses it from 12 FROM items, and a
+   query that reaches it is refused by name until it is ported.
+   `joincost.rs`'s `add_path` and formulas are the start.
+5. **`create_plan`** from `createplan.c`: the cheapest path becomes a `Plan`
+   tree with `setrefs.c`'s target lists. This is what EXPLAIN prints and
+   what the executor runs.
+6. **The executor runs the `Plan`:**
+   - a Hash Join node builds its hash table on the inner side, batches as
+     `nodeHash.c` does, and probes in outer order;
+   - Merge Join merges sorted inputs;
+   - Nested Loop rescans its inner side, parameterised or not.
+
+   That retires `order_general_join_inputs`, `reorder_join_inputs` and
+   `hash_table_order`: rows come out in the plan's order because that plan
+   ran. `join_rows` stays as long as a statement shape still plans the old
+   way, and goes at the end.
+7. **The upper planner** (family 4) from `planner.c` `grouping_planner`:
+   - `create_grouping_paths`, `create_distinct_paths`,
+     `create_ordered_paths`, `create_limit_path`, `create_window_paths`;
+   - `prepunion.c` for set operations;
+   - `LockRows` for FOR UPDATE.
+8. **Before the join search** (family 2): `prepjointree.c`
+   `pull_up_sublinks`, `pull_up_subqueries`, `reduce_outer_joins` and
+   `remove_useless_joins`; `subselect.c` for InitPlan, SubPlan and hashed
+   SubPlans; `initsplan.c` for qual placement and `SpecialJoinInfo`. These
+   then run for execution too, not only for EXPLAIN, so the EXPLAIN-only
+   rewrites go.
+9. **EXPLAIN prints the `Plan`** (family 3) as `explain.c` does: node by
+   node. VERBOSE `Output`, `Sort Key` and quals come from the plan's
+   expressions through the existing `ruleutils.rs`; ANALYZE counts come
+   from instrumenting the executor's nodes (`instrument.c`'s loops, rows
+   and removed counts), not from replaying the statement. The
+   `ExplainOptions` side channels and `explain.rs`'s patchers go.
+
+## Migration
+
+One planner at a time per statement, never two answers. A statement is
+planned by the new planner when every construct in it is covered, and by
+the old path otherwise. Coverage grows by construct, and each slice deletes
+the old code for what it took over. D1 rules out building per-shape
+patches beside the recognisers; a statement-level switch with a shrinking
+old side is how the port reaches the end without breaking `main` between
+slices.
+
+- **Measure first, every slice:**
+  - `test_rp_explain_costs.py`'s pass count;
+  - the backlog verify of families 1 to 5;
+  - the corpora's row-order files;
+  - the psycopg, sqllogictest and SQLAlchemy gauges, which see row order.
+- **A slice lands when it moves no passing scenario to failing**, and
+  closes the family items whose gap tests now pass. A scenario that only
+  passed because a recogniser drew the right picture over a wrong plan is
+  a real regression of the drawing, not of the answer. It is still not
+  allowed to land red: the slice fixes it or does not take that construct
+  yet.
+- **Row order moves** where the old executor emitted a different order
+  from the plan PostgreSQL chooses. PostgreSQL's order is the target, and
+  each corpus change is checked against PostgreSQL 15, never accepted
+  because it is new.
+
+## Slices
+
+| # | slice | takes over | closes, roughly |
+| --- | --- | --- | --- |
+| 0 | inventory: list families 1 to 5's open items exactly, each tagged with the PostgreSQL function its fix needs, and record the baseline pass counts above | nothing | none; this table is corrected from it |
+| 1 | `PlannerInfo` / `RelOptInfo` / `RestrictInfo` / `Path`, ECs and PathKeys, base-rel paths for a single table with no join, `create_plan`, EXPLAIN of that `Plan` | single-table SELECT with WHERE, ORDER BY, LIMIT | family 5 and family 3's single-table items |
+| 2 | executor nodes for scans, Sort, Limit, Result; the router as an IndexPath's implementation | single-table execution | family 5's ordering items |
+| 3 | join search and `add_paths_to_joinrel`, inner joins only; executor Hash / Merge / NestLoop nodes; Memoize and Material | inner joins of any count up to the GEQO threshold | most of family 1 |
+| 4 | `SpecialJoinInfo`, `join_is_legal`, outer, semi and anti joins; `reduce_outer_joins`, `pull_up_sublinks`, `remove_useless_joins` | outer joins and sublinks | family 2, rest of family 1 |
+| 5 | `subselect.c`: InitPlan, SubPlan, hashed SubPlan; subquery and CTE scans; `pull_up_subqueries` | subqueries and CTEs | family 2's remainder |
+| 6 | `grouping_planner`: Agg (hash, sorted, mixed), Group, Unique, DISTINCT, window, set operations, LockRows, ProjectSet | grouped and set-operation queries | family 4 |
+| 7 | EXPLAIN ANALYZE from executor instrumentation; VERBOSE from the plan; delete `explain.rs`'s patchers, `scan_estimate.rs`'s pickers, the side channels and the old join executor | everything | family 3's remainder |
+
+Each slice is several PRs, each one gated (`gate_pg.sh`) and measured as
+above. Slices 1 and 2 are the foundation, and nothing else starts before
+they land. Slices 3 to 6 then go one at a time per lane, in order.
+
+## Risks
+
+- **Row order.** Users and three gauges see the order rows come out in.
+  Slice 3 onwards changes it everywhere a join runs. That is the point of
+  the port, and also the largest blast radius; the gauges run at every
+  slice, not only at the end.
+- **Performance.** The current hash-and-loop join is fast for the common
+  case. A Merge Join or a NestLoop the cost model picks can be slower here
+  than in PostgreSQL, because this server's storage is not PostgreSQL's
+  heap. The cost model prices PostgreSQL's machine, so a plan can be right
+  and slow. The concurrency and latency benchmarks run at slice 3, and a
+  gap is reported to Joe, not tuned away by changing costs.
+- **Statistics this server does not keep the same way:** `relpages` /
+  `reltuples` after VACUUM, partial samples. Today `planner_table_*` returns
+  `None` for them. The port models them as `estimate_rel_size` /
+  `vac_update_relstats` do, before slice 3 depends on them.

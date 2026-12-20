@@ -325,6 +325,11 @@ paths on it.
 Order: 6 (it holds RP-1655) and 1 start together, one per lane; then 2 and
 7; then 3, 4, 5; then 8, 9, 10, 11.
 
+Under D1, families 1 to 5 are one project with its own plan,
+`plan-pg-planner-port.md` (2026-12-20), worked in this session rather than
+by `fix_one` lanes. The lanes take families 6 to 11. The first batch,
+family 6's 36 items, started on `pg-batch` on 2026-12-20.
+
 ### MongoDB
 
 | group | items | approach |
