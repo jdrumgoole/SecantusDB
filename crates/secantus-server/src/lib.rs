@@ -18,12 +18,14 @@
 //! connection registry all ship here; see `tasks/rust-server-plan.md` for the
 //! phase history.
 
+mod admin;
 pub mod args;
 pub mod config;
 pub mod service;
 mod transport;
 
 pub use config::{ConfigOverrides, ResolvedConfig};
+pub use secantus_admin::AdminOptions;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -322,6 +324,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct RunningServer {
     shared: Arc<Shared>,
     accept: Option<JoinHandle<()>>,
+    /// The admin console, once [`RunningServer::start_admin`] has started
+    /// it; stopped with the server.
+    admin: Option<secantus_admin::AdminServer>,
 }
 
 impl RunningServer {
@@ -345,6 +350,37 @@ impl RunningServer {
         format!("mongodb://{}", self.shared.address)
     }
 
+    /// Serve the admin console (`--admin-port`) at `options`, behind a token
+    /// made now, and return its URL, token included. The console is this
+    /// server's own: it administers no other, and its commands run
+    /// in-process, through the same access control as a client's: under
+    /// `require_auth` its operator logs in as a database user (see the
+    /// `admin` module).
+    /// Off until this is called; [`RunningServer::stop`] stops it. An error
+    /// (the port is taken, say) leaves the server as it was, without one.
+    pub fn start_admin(&mut self, options: &AdminOptions) -> io::Result<String> {
+        if self.admin.is_some() {
+            return Err(io::Error::other("the admin console is already started"));
+        }
+        let backend = Arc::new(admin::InProcessBackend::new(self.shared.clone()));
+        let console = secantus_admin::AdminServer::start(options, backend)?;
+        let url = console.url();
+        self.admin = Some(console);
+        Ok(url)
+    }
+
+    /// The admin console's URL, token included, when it is being served.
+    pub fn admin_url(&self) -> Option<String> {
+        self.admin.as_ref().map(secantus_admin::AdminServer::url)
+    }
+
+    /// The admin console's bound address, when it is being served.
+    pub fn admin_address(&self) -> Option<SocketAddr> {
+        self.admin
+            .as_ref()
+            .map(secantus_admin::AdminServer::address)
+    }
+
     /// Signal shutdown, join the accept loop, and **wait for the connection
     /// threads to drain** before returning. Connection threads are detached, but
     /// each holds an `Arc<Storage>`; if `stop` returned while one was still alive,
@@ -355,6 +391,12 @@ impl RunningServer {
     /// teardown synchronous and the data dir quiescent on return. Mirrors the
     /// Python server's "drain active connections before storage.close()".
     pub fn stop(&mut self) {
+        // The admin console first: its listener closes, the requests it has
+        // in hand are answered, and its threads (which reach the storage
+        // through `Shared`) are joined, so none outlives the drain below.
+        if let Some(mut console) = self.admin.take() {
+            console.stop();
+        }
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.accept_wake.wake();
         if let Some(handle) = self.accept.take() {
@@ -948,6 +990,7 @@ pub fn bind(
     Ok(RunningServer {
         shared,
         accept: Some(accept),
+        admin: None,
     })
 }
 
@@ -2106,7 +2149,19 @@ fn run_dispatch(
     conn_auth: &Arc<Mutex<ConnectionAuth>>,
     peer_cert_dn: &Option<String>,
 ) -> (Document, bool, Option<PendingBatch>) {
-    let mut ctx = make_context(conn_id, shared, conn_auth, peer_cert_dn);
+    let ctx = make_context(conn_id, shared, conn_auth, peer_cert_dn);
+    run_dispatch_in(ctx, request, raw_insert_docs, conn_id, shared)
+}
+
+/// [`run_dispatch`] on a context the caller made: a connection's, or the
+/// admin console's internal one (`admin::InProcessBackend`).
+fn run_dispatch_in(
+    mut ctx: CommandContext,
+    request: &Document,
+    raw_insert_docs: Option<RawInsertDocs>,
+    conn_id: i64,
+    shared: &Arc<Shared>,
+) -> (Document, bool, Option<PendingBatch>) {
     ctx.raw_insert_documents = raw_insert_docs;
     if let Ok(db) = request.get_str("$db") {
         ctx.db_name = db.to_string();

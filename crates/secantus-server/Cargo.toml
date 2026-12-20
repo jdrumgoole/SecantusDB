@@ -24,6 +24,9 @@ crate-type = ["rlib"]
 bson = { workspace = true }
 secantus-wire = { version = "=0.5.3-beta.199", path = "../secantus-wire" }
 secantus-commands = { version = "=0.5.3-beta.199", path = "../secantus-commands" }
+# The admin console served on a second port (`--admin-port`); this crate
+# implements its `Backend` over command dispatch.
+secantus-admin = { version = "=0.5.3-beta.199", path = "../secantus-admin" }
 # TLS / mTLS in the accept loop (R5c). `ring` crypto backend (no cmake/nasm
 # build, unlike aws-lc-rs). `rustls-pemfile` loads the PEM cert/key/CA;
 # `x509-parser` extracts the verified client cert's subject DN for MONGODB-X509.

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ title }} — SecantusDB admin</title>
+    {# Inline SVG data-URI favicon: matches the sidebar brand mark (filled
+       dot in --accent) and dodges the auth-middleware 401 a plain
+       ``/favicon.ico`` request would hit. #}
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Ccircle%20cx='16'%20cy='16'%20r='10'%20fill='%2363b3ff'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/static/css/admin.css" />
+    {# Alpine MUST stay last. Deferred scripts execute in document order, and
+       this Alpine build calls ``Alpine.start()`` as soon as its own script
+       runs — it registers no ``DOMContentLoaded`` hook — so every global an
+       ``x-data`` / ``x-init`` expression reaches for must already exist by
+       then. With Alpine second, the dashboard's ``init()`` threw
+       "Chart is not defined" in a real browser, aborting the component
+       before ``_connect()`` ran: no charts, and the live-metrics websocket
+       never opened, so every tile stayed at 0 and the status stuck on
+       "connecting…". ``setupModal`` / ``closeModal`` (modal-shell.js) are
+       reached from ``x-init`` the same way. Guarded by
+       tests/test_admin_asset_order.py. #}
+    <script src="/static/js/htmx.min.js" defer></script>
+    <script src="/static/js/chart.umd.min.js" defer></script>
+    <script src="/static/js/json-pretty.js" defer></script>
+    <script src="/static/js/modal-shell.js" defer></script>
+    <script src="/static/js/alpine.min.js" defer></script>
+  </head>
+  <body>
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">●</span>
+        <span class="brand-name">SecantusDB</span>
+      </div>
+      <nav>
+        <ul>
+          {# A page of a later slice (tasks/plan-rust-admin-ui.md) is listed but
+             not linked, so the sidebar has its final shape and no dead link. #}
+          {# On a server with access control, and until someone has logged
+             in, no page is linked: each would lead back to the login. #}
+          <li class="nav-server">{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Server</span>{% else %}<a href="/server" class="{% if active == 'server' %}nav-current{% endif %}">Server</a>{% endif %}</li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Dashboard</span>{% else %}<a href="/" class="{% if active == 'dashboard' %}nav-current{% endif %}">Dashboard</a>{% endif %}</li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Query</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Insert</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Databases</span>{% else %}<a href="/db" class="{% if active == 'databases' %}nav-current{% endif %}">Databases</a>{% endif %}</li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Users</span></li>
+          <li class="nav-sub"><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Roles</span></li>
+          <li class="nav-ops-start"><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Change stream</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Connections</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Cursors</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Profiler</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Oplog</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Maintenance</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Logs</span></li>
+          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Backup</span></li>
+        </ul>
+      </nav>
+    </aside>
+    <main class="content">
+      <header class="page-header">
+        <h1>{{ title }}</h1>
+        {# The console is the server's own: one badge, naming the server it
+           runs in. The Python console's target switching and its "embedded
+           server" badge have no counterpart here. #}
+        <a class="server-badge" href="/server" title="The server this console runs in">
+          <span class="server-badge-dot" aria-hidden="true"></span>
+          <code>{{ server.uri }}</code>
+        </a>
+        <span class="server-kind server-kind-rust"
+              title="The server this console runs in">{{ server.label }}</span>
+        {# Who is logged in, on a server with access control: the pages show
+           what this user may see. The form carries the console's token, as
+           every form that changes something must (Gate::allows_write). #}
+        {% if login %}
+        <form method="post" action="/logout" class="session-user">
+          <input type="hidden" name="admin_token" value="{{ form_token }}" />
+          <span title="Signed in as this database user">{{ login.user }}@{{ login.db }}</span>
+          <button type="submit" class="btn-secondary">Log out</button>
+        </form>
+        {% endif %}
+      </header>
+      {% block content %}{% endblock %}
+    </main>
+  </body>
+</html>

@@ -33,6 +33,18 @@ session_max = 1000            # default: 1000; concurrent WiredTiger sessions
 ttl_sweep_seconds = 60.0      # default: 60.0; how often TTL-indexed documents are expired (mongod's interval)
 sync_on_commit = false        # default: false, mongod's model: the journal is synced every 100 ms and a write with j:true or w:"majority" waits for its sync. true makes every write wait
 
+# [admin]
+# The admin console: a web page for browsing this server (its databases,
+# collections and documents), served by the server itself on a second port.
+# It is off unless port is set. At startup the server prints the console's
+# address with the token that opens it; the token is made anew each start.
+# With auth = true the token only opens the port: the console then asks for
+# a database user and password (checked by the server, as a driver's are)
+# and shows what that user's roles allow. A session ends after 30 idle
+# minutes.
+# port = 0                    # default: unset (no console); 0 picks a free port, printed at startup
+# bind = "127.0.0.1"          # default: "127.0.0.1". The console is plain HTTP: keep it on loopback
+
 # [tls]
 # Set both cert_file and key_file, or neither (one alone is a startup
 # error). With both set every accepted socket is wrapped in TLS before the

@@ -1,0 +1,400 @@
+//! The console as a function from a request to a reply: the gate, then the
+//! login where the server asks for one, then the route, then the headers
+//! every reply carries.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::assets;
+use crate::backend::{Backend, Connection};
+use crate::gate::{self, Gate, Verdict};
+use crate::http::{Request, Response};
+use crate::pages::{PageError, Pages, Visit};
+use crate::session::{self, Login, LoginError, LoginLimiter, Sessions};
+
+/// The console. [`App::handle`] is the whole of it; the listener in
+/// [`crate::http`] only moves bytes.
+pub struct App {
+    gate: Gate,
+    pages: Pages,
+    backend: Arc<dyn Backend>,
+    /// The console's own connection, on which no one ever logs in: for
+    /// `/healthz`, and for every page of a server without access control,
+    /// where it may do what any client of that server may.
+    anonymous: Arc<dyn Connection>,
+    /// Whether the server has access control (`--auth`): fixed for its
+    /// life. When it has, a page is served only to a session that logged
+    /// in, on that session's connection.
+    auth: bool,
+    sessions: Sessions,
+    limiter: LoginLimiter,
+}
+
+impl App {
+    /// A console over `backend` that admits `token`.
+    pub fn new(token: String, backend: Arc<dyn Backend>) -> Result<App, String> {
+        App::with_session_limits(token, backend, session::IDLE, session::CAP)
+    }
+
+    /// [`App::new`] with the sessions' idle time and number given: for a
+    /// test of either. A server never calls this.
+    pub fn with_session_limits(
+        token: String,
+        backend: Arc<dyn Backend>,
+        idle: Duration,
+        cap: usize,
+    ) -> Result<App, String> {
+        Ok(App {
+            gate: Gate::new(token.clone())?,
+            pages: Pages::new(backend.clone(), token)?,
+            anonymous: backend.connect(),
+            auth: backend.server_info().auth_enabled,
+            backend,
+            sessions: Sessions::new(idle, cap),
+            limiter: LoginLimiter::new(),
+        })
+    }
+
+    /// How many sessions are logged in.
+    pub fn sessions(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// The chrome of a page served to no one in particular: an error
+    /// before or outside any session.
+    fn nobody(&self) -> Visit<'_> {
+        Visit {
+            conn: self.anonymous.as_ref(),
+            login: None,
+            locked: self.auth,
+        }
+    }
+
+    /// Answer `request`. Always a reply: a handler's error is its error
+    /// page and a line in the log, and a handler that panics is a 500, not
+    /// a dropped connection.
+    pub fn handle(&self, request: &Request) -> Response {
+        let verdict = self.gate.check(request);
+        let mut response = match verdict {
+            Verdict::Denied => {
+                Response::json(401, &json!({"error": "missing or invalid admin token"}))
+            }
+            Verdict::Open | Verdict::Granted { .. } => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(request)))
+                    .unwrap_or_else(|_| {
+                        log::error!(
+                            "admin console: the handler for {} {} panicked",
+                            request.method,
+                            request.path
+                        );
+                        self.pages.error_page(
+                            &self.nobody(),
+                            &PageError::internal("the handler panicked".to_string()),
+                        )
+                    })
+            }
+        };
+        if verdict == (Verdict::Granted { set_cookie: true }) {
+            response
+                .headers
+                .push(("Set-Cookie".to_string(), self.gate.cookie_header()));
+        }
+        // No reply is framed by another site, sniffed into another type or
+        // names this URL (which may carry the token) to a site it links to.
+        for (name, value) in [
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "no-referrer"),
+        ] {
+            response.headers.push((name.to_string(), value.to_string()));
+        }
+        if response.header("Cache-Control").is_none() {
+            // A page is the server's state when it was asked for.
+            response
+                .headers
+                .push(("Cache-Control".to_string(), "no-store".to_string()));
+        }
+        response
+    }
+
+    fn route(&self, request: &Request) -> Response {
+        let reads = request.method == "GET" || request.method == "HEAD";
+        if !reads {
+            return self.write(request);
+        }
+        if let Some(name) = request.path.strip_prefix("/static/") {
+            return static_file(name, request);
+        }
+        if request.path == "/healthz" {
+            return self.pages.healthz(self.anonymous.as_ref());
+        }
+        if !self.auth {
+            // No access control: no one to log in as, and the console is
+            // one more client of a server that asks none who they are.
+            if request.path == "/login" {
+                return see_other("/");
+            }
+            return self.page(request, &self.nobody_unlocked());
+        }
+        let session = request
+            .cookie(session::COOKIE_NAME)
+            .and_then(|id| self.sessions.find(&id, Instant::now()));
+        match session {
+            Some(_) if request.path == "/login" => see_other("/"),
+            Some((conn, login)) => self.page(
+                request,
+                &Visit {
+                    conn: conn.as_ref(),
+                    login: Some(&login),
+                    locked: false,
+                },
+            ),
+            None if request.path == "/login" => {
+                self.rendered(
+                    self.pages
+                        .login_page(&self.nobody(), 200, None, "", "admin"),
+                )
+            }
+            None => to_login(request),
+        }
+    }
+
+    fn nobody_unlocked(&self) -> Visit<'_> {
+        Visit {
+            locked: false,
+            ..self.nobody()
+        }
+    }
+
+    /// A page of `visit`'s, or its error page.
+    fn page(&self, request: &Request, visit: &Visit) -> Response {
+        match self.pages.route(request, visit) {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(detail) = &error.detail {
+                    // The path only: the query string can carry the token.
+                    log::error!(
+                        "admin console: {} {} failed ({}): {detail}",
+                        request.method,
+                        request.path,
+                        error.status
+                    );
+                }
+                self.pages.error_page(visit, &error)
+            }
+        }
+    }
+
+    /// A page that was rendered, or the error page for why it was not.
+    fn rendered(&self, page: Result<Response, PageError>) -> Response {
+        page.unwrap_or_else(|error| {
+            log::error!(
+                "admin console: a page did not render: {}",
+                error.detail.as_deref().unwrap_or(&error.summary)
+            );
+            self.pages.error_page(&self.nobody(), &error)
+        })
+    }
+
+    /// A request that changes something. So far those are logging in and
+    /// out; the pages' own writes are slice 2 of the plan and pass this
+    /// same check.
+    fn write(&self, request: &Request) -> Response {
+        let mut form = request.form();
+        let response = self.write_with(request, &mut form);
+        // The form's values may be a password.
+        for (_, value) in &mut form {
+            value.zeroize();
+        }
+        response
+    }
+
+    fn write_with(&self, request: &Request, form: &mut [(String, String)]) -> Response {
+        let field = |form: &[(String, String)], name: &str| {
+            form.iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let form_token = Zeroizing::new(field(form, gate::FORM_FIELD));
+        if let Err(why) = self.gate.allows_write(request, Some(form_token.as_str())) {
+            log::warn!(
+                "admin console: {} {} was refused: {why}",
+                request.method,
+                request.path
+            );
+            return self.pages.error_page(
+                &self.nobody(),
+                &PageError {
+                    status: 403,
+                    summary: format!("This request was refused: {why}."),
+                    detail: None,
+                },
+            );
+        }
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/login") => {
+                let password = Zeroizing::new(field(form, "password"));
+                let user = field(form, "user");
+                let db = Some(field(form, "db"))
+                    .filter(|db| !db.is_empty())
+                    .unwrap_or_else(|| "admin".to_string());
+                self.log_in(request, &user, &password, &db)
+            }
+            ("POST", "/logout") => self.log_out(request),
+            _ => self
+                .pages
+                .error_page(
+                    &self.nobody(),
+                    &PageError {
+                        status: 405,
+                        summary: format!("{} is not supported here.", request.method),
+                        detail: None,
+                    },
+                )
+                .with_header("Allow", "GET, HEAD"),
+        }
+    }
+
+    /// `POST /login`: check `user`'s `password` with the server's own
+    /// SCRAM, on a new connection, and make that connection a session.
+    fn log_in(&self, request: &Request, user: &str, password: &str, db: &str) -> Response {
+        if !self.auth {
+            return see_other("/");
+        }
+        let nobody = self.nobody();
+        let from = request
+            .remote
+            .map_or_else(|| "an unknown address".to_string(), |ip| ip.to_string());
+        let now = Instant::now();
+        if let Some(wait) = self.limiter.must_wait(&from, now) {
+            let seconds = wait.as_secs().max(1);
+            log::warn!(
+                "admin console: a login for user {user:?} on database {db:?} from {from} was \
+                 not looked at: too many failed logins from that address ({seconds}s to wait)"
+            );
+            let message = format!(
+                "Too many failed logins from this address. Try again in {seconds} second{}.",
+                if seconds == 1 { "" } else { "s" }
+            );
+            return self
+                .rendered(
+                    self.pages
+                        .login_page(&nobody, 429, Some(&message), user, db),
+                )
+                .with_header("Retry-After", &seconds.to_string());
+        }
+        if user.is_empty() {
+            return self.rendered(self.pages.login_page(
+                &nobody,
+                400,
+                Some("Enter a user name."),
+                user,
+                db,
+            ));
+        }
+        let conn = self.backend.connect();
+        match session::log_in(conn.as_ref(), user, password, db) {
+            Ok(()) => {
+                self.limiter.succeeded(&from);
+                // A browser that logs in again leaves its old session.
+                if let Some(old) = request.cookie(session::COOKIE_NAME) {
+                    self.sessions.end(&old);
+                }
+                let login = Login {
+                    user: user.to_string(),
+                    db: db.to_string(),
+                };
+                match self.sessions.create(conn, login, now) {
+                    Ok(id) => {
+                        log::info!("admin console: {user:?} of {db:?} logged in from {from}");
+                        see_other("/").with_header("Set-Cookie", &session_cookie(&id))
+                    }
+                    Err(e) => {
+                        log::error!("admin console: no session could be made: {e}");
+                        self.pages
+                            .error_page(&nobody, &PageError::internal(e.to_string()))
+                    }
+                }
+            }
+            Err(LoginError::Refused { shown, detail }) => {
+                self.limiter.failed(&from, now);
+                log::warn!(
+                    "admin console: failed login for user {user:?} on database {db:?} from \
+                     {from}: {detail}"
+                );
+                self.rendered(self.pages.login_page(&nobody, 401, Some(&shown), user, db))
+            }
+            Err(LoginError::Failed(detail)) => {
+                log::error!(
+                    "admin console: the login of user {user:?} on database {db:?} from {from} \
+                     could not be carried out: {detail}"
+                );
+                self.pages.error_page(
+                    &nobody,
+                    &PageError::internal(format!("the login could not be carried out: {detail}")),
+                )
+            }
+        }
+    }
+
+    /// `POST /logout`: the session is over, here and in the browser.
+    fn log_out(&self, request: &Request) -> Response {
+        if let Some(id) = request.cookie(session::COOKIE_NAME) {
+            if self.sessions.end(&id) {
+                log::info!("admin console: a session was logged out");
+            }
+        }
+        see_other(if self.auth { "/login" } else { "/" }).with_header(
+            "Set-Cookie",
+            &format!(
+                "{}=; Max-Age=0; HttpOnly; Path=/; SameSite=Strict",
+                session::COOKIE_NAME
+            ),
+        )
+    }
+}
+
+/// The session cookie: `HttpOnly` so no script reads it, `SameSite=Strict`
+/// so no other site's request carries it, and no `Max-Age`, so the browser
+/// drops it when it closes.
+fn session_cookie(id: &str) -> String {
+    format!(
+        "{}={id}; HttpOnly; Path=/; SameSite=Strict",
+        session::COOKIE_NAME
+    )
+}
+
+fn see_other(location: &str) -> Response {
+    Response::text(303, "").with_header("Location", location)
+}
+
+/// Send a request with no session to the login page. A browser follows the
+/// redirect; htmx, which would put the login page inside the element it
+/// was filling, is told to load it as the page.
+fn to_login(request: &Request) -> Response {
+    if request.header("HX-Request") == Some("true") {
+        return Response::text(401, "").with_header("HX-Redirect", "/login");
+    }
+    see_other("/login")
+}
+
+fn static_file(name: &str, request: &Request) -> Response {
+    let Some(asset) = assets::find(name) else {
+        return Response::text(404, "not found");
+    };
+    let etag = assets::etag(asset.body);
+    // The browser may keep the file but asks before each use, so a new
+    // build's files replace the old at once.
+    let cached = |r: Response| {
+        r.with_header("ETag", &etag)
+            .with_header("Cache-Control", "no-cache")
+    };
+    if request.header("If-None-Match") == Some(etag.as_str()) {
+        return cached(Response::new(304, asset.content_type, Vec::new()));
+    }
+    cached(Response::new(200, asset.content_type, asset.body))
+}

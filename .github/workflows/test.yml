@@ -1248,8 +1248,11 @@ jobs:
             "$bin" --version
             # test_pypi_child_server.py: the PyPI launcher stops a
             # child-process server cleanly (Ctrl+Break on Windows).
+            # test_rust_admin_console.py: the admin console the binary
+            # serves with --admin-port.
             SECANTUSDB_BIN="$bin" python -m pytest tests/test_rust_binary_smoke.py \
               tests/test_pypi_child_server.py \
+              tests/test_rust_admin_console.py \
               -o addopts= -p no:cacheprovider -q
           '
 
@@ -1483,6 +1486,7 @@ jobs:
             tests/test_rust_binary_crash_durability.py \
             tests/test_rust_crash_kill_loop.py \
             tests/test_rust_oplog_matches_mongod.py \
+            tests/test_rust_admin_console.py \
             -o addopts= -p no:cacheprovider -q -rs
 
       - name: Disk watchdog report (RP-312)
@@ -1760,6 +1764,7 @@ jobs:
             tests/test_rust_binary_crash_durability.py \
             tests/test_rust_crash_kill_loop.py \
             tests/test_rust_oplog_matches_mongod.py \
+            tests/test_rust_admin_console.py \
             -o addopts= -p no:cacheprovider -p no:randomly -q -rs
 
       - name: Rust MongoDB server against mongod (the backlog's tests)

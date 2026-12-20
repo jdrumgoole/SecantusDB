@@ -53,6 +53,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 # The crates that make up secantusd-mdb. The PG server's crates, the PyO3
 # bindings, the benches and the bindgen crate are not part of it.
 CRATES = (
+    "secantus-admin",
     "secantus-auth",
     "secantus-commands",
     "secantus-core",

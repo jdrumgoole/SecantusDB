@@ -50,6 +50,7 @@ MDB_ORDER = (
     "secantus-auth",
     "secantus-wire",
     "secantus-commands",
+    "secantus-admin",  # the admin console; secantus-server serves it
     "secantus-server",
     "secantus-storage",
     "secantus-storage-adapter",

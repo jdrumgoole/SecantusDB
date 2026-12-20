@@ -105,6 +105,14 @@ pub struct ResolvedConfig {
 
     /// The Unix domain socket; `None` is `--nounixsocket`.
     pub unix_socket: Option<crate::UnixSocketOptions>,
+
+    // ---- [admin] -----------------------------------------------------
+    /// The admin console's port (`--admin-port`); 0 takes one from the
+    /// operating system. `None`, the default, serves no console.
+    pub admin_port: Option<u16>,
+    /// The address the admin console binds (`--admin-bind`). Loopback by
+    /// default: the console is plain HTTP.
+    pub admin_bind: String,
 }
 
 /// The memory the machine, or the container's limit, gives this process.
@@ -193,6 +201,8 @@ impl Default for ResolvedConfig {
             tls_require_client_cert: false,
             set_parameters: Vec::new(),
             unix_socket: Some(crate::UnixSocketOptions::default()),
+            admin_port: None,
+            admin_bind: "127.0.0.1".to_string(),
         }
     }
 }
@@ -231,6 +241,8 @@ pub struct ConfigOverrides {
     pub set_parameters: Option<Vec<String>>,
     /// The Unix socket the command line asks for (`Some(None)` is none).
     pub unix_socket: Option<Option<crate::UnixSocketOptions>>,
+    pub admin_port: Option<u16>,
+    pub admin_bind: Option<String>,
 }
 
 impl ConfigOverrides {
@@ -306,6 +318,11 @@ impl ConfigOverrides {
         if let Some(v) = &self.unix_socket {
             base.unix_socket = v.clone();
         }
+        // Option-valued in the base too: `Some(port)` turns the console on.
+        if let Some(v) = self.admin_port {
+            base.admin_port = Some(v);
+        }
+        set!(admin_bind);
     }
 }
 
@@ -390,8 +407,8 @@ pub fn parse_file(path: &Path) -> Result<ConfigOverrides, String> {
 
 /// Parse a TOML string into [`ConfigOverrides`]. `label` is used in error
 /// messages (a path, or "<config>" in tests). Faithfully replicates
-/// `config.py::_parse`: only the four known tables and their allowed keys are
-/// accepted; anything else is a hard error.
+/// `config.py::_parse`: only the known tables (its four, and `[admin]`) and
+/// their allowed keys are accepted; anything else is a hard error.
 pub fn parse_str(text: &str, label: &str) -> Result<ConfigOverrides, String> {
     let value: toml::Value =
         toml::from_str(text).map_err(|e| format!("{label}: invalid TOML: {e}"))?;
@@ -401,7 +418,7 @@ pub fn parse_str(text: &str, label: &str) -> Result<ConfigOverrides, String> {
     };
 
     // Known top-level tables (mirrors config.py's _TABLE_FIELDS keys).
-    const KNOWN_TABLES: [&str; 4] = ["server", "oplog", "storage", "tls"];
+    const KNOWN_TABLES: [&str; 5] = ["server", "oplog", "storage", "tls", "admin"];
     let mut unknown_tables: Vec<String> = table
         .keys()
         .filter(|k| !KNOWN_TABLES.contains(&k.as_str()))
@@ -515,6 +532,25 @@ pub fn parse_str(text: &str, label: &str) -> Result<ConfigOverrides, String> {
                     out.tls_require_client_cert = Some(as_bool(val, "tls", key, label)?)
                 }
                 other => return Err(unknown_key("tls", other, label)),
+            }
+        }
+    }
+
+    // ---- [admin] -----------------------------------------------------
+    // The admin console (tasks/plan-rust-admin-ui.md): served only when a
+    // port is given.
+    if let Some(admin) = get_table(&table, "admin", label)? {
+        for (key, val) in admin {
+            match key.as_str() {
+                "port" => out.admin_port = Some(as_u16(val, "admin", key, label)?),
+                "bind" => {
+                    let bind = as_string(val, "admin", key, label)?;
+                    if bind.trim().is_empty() {
+                        return Err(format!("{label}: [admin].bind must not be empty"));
+                    }
+                    out.admin_bind = Some(bind)
+                }
+                other => return Err(unknown_key("admin", other, label)),
             }
         }
     }
@@ -720,6 +756,50 @@ mod tests {
         let err = parse("[storage]\ncache_seize = \"1G\"\n").unwrap_err();
         assert!(err.contains("unknown key"), "{err}");
         assert!(err.contains("cache_seize"), "{err}");
+    }
+
+    #[test]
+    fn the_admin_console_is_off_until_a_port_is_given() {
+        let c = ResolvedConfig::default();
+        assert_eq!(c.admin_port, None);
+        assert_eq!(c.admin_bind, "127.0.0.1");
+
+        // `bind` alone names where a console would listen; it starts none.
+        let mut cfg = ResolvedConfig::default();
+        parse("[admin]\nbind = \"0.0.0.0\"\n")
+            .unwrap()
+            .apply_to(&mut cfg);
+        assert_eq!(cfg.admin_port, None);
+        assert_eq!(cfg.admin_bind, "0.0.0.0");
+
+        let o = parse("[admin]\nport = 0\nbind = \"::1\"\n").unwrap();
+        assert_eq!(o.admin_port, Some(0));
+        assert_eq!(o.admin_bind.as_deref(), Some("::1"));
+        let mut cfg = ResolvedConfig::default();
+        o.apply_to(&mut cfg);
+        assert_eq!(cfg.admin_port, Some(0));
+        // The command line overrides the file, key by key.
+        let cli = ConfigOverrides {
+            admin_port: Some(8081),
+            ..Default::default()
+        };
+        cli.apply_to(&mut cfg);
+        assert_eq!(cfg.admin_port, Some(8081));
+        assert_eq!(cfg.admin_bind, "::1");
+    }
+
+    #[test]
+    fn a_bad_admin_table_is_rejected() {
+        for (text, says) in [
+            ("[admin]\nport = 70000\n", "out of range for a port"),
+            ("[admin]\nport = \"8080\"\n", "port"),
+            ("[admin]\nbind = \"\"\n", "must not be empty"),
+            ("[admin]\nbind = 1\n", "bind"),
+            ("[admin]\ntoken = \"x\"\n", "unknown key"),
+        ] {
+            let err = parse(text).unwrap_err();
+            assert!(err.contains(says), "{text:?}: {err}");
+        }
     }
 
     #[test]

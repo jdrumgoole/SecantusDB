@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import empty_row %}
+{% block content %}
+<nav class="breadcrumb">
+  <a href="/db">Databases</a> <span class="sep">/</span> <span>{{ db_name }}</span>
+</nav>
+
+{% if error %}
+  <div class="error">{{ error }}</div>
+{% endif %}
+
+{# Read-only in this build: creating, modifying and renaming a collection are
+   the next slice of tasks/plan-rust-admin-ui.md, so their controls and the
+   Actions column are left out rather than shown and answered 404. #}
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Name</th>
+      <th class="num">Documents</th>
+      <th class="num">Data size</th>
+      <th class="num">Index size</th>
+      <th>Options</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for c in collections %}
+      <tr>
+        <td><a href="/db/{{ db_name | uri }}/{{ c.name | uri }}">{{ c.name }}</a></td>
+        {% if c.stats %}
+          <td class="num">{{ c.stats.count | format_count }}</td>
+          <td class="num">{{ c.stats.dataSize | humanize_bytes }}</td>
+          <td class="num">{{ c.stats.indexSize | humanize_bytes }}</td>
+        {% else %}
+          {# collStats refused (a view, say): no figure is better than a zero
+             that reads as an empty collection. #}
+          <td class="num muted" title="{{ c.stats_error }}">—</td>
+          <td class="num muted" title="{{ c.stats_error }}">—</td>
+          <td class="num muted" title="{{ c.stats_error }}">—</td>
+        {% endif %}
+        <td>
+          {% if c.capped %}
+            <span class="badge">capped</span>
+          {% endif %}
+          {% if c.validator %}
+            <span class="badge">validator</span>
+          {% endif %}
+          {% if c.view %}
+            <span class="badge">view</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      {{ empty_row(5, "No collections.") }}
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

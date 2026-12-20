@@ -16,6 +16,10 @@
 #                        same `rust` CI job; the WT adapter lands separately.
 #   * secantus-auth    — pure-Rust SCRAM-SHA-256 mechanism (R5). No PyO3 / native
 #                        deps; same `rust` CI job.
+#   * secantus-admin   — the admin console the servers serve on a second port
+#                        (tasks/plan-rust-admin-ui.md): HTTP, token gate,
+#                        templates. Reaches a server only through its `Backend`
+#                        trait; no PyO3 / native deps, same `rust` CI job.
 #   * secantus-pgcatalog — the SQL catalog documents for the PostgreSQL server
 #                        (P1 of tasks/rust-pgserver-plan.md). Pure Rust, no WT:
 #                        the on-disk catalog format is a compatibility contract
@@ -43,6 +47,7 @@ members = [
     "secantus-pg-query",
     "secantus-server",
     "secantus-auth",
+    "secantus-admin",
     "secantus-bench",
 ]
 # secantus-wt (the WiredTiger FFI / storage foundation, Phase 4) is intentionally

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import empty_row %}
+{% block content %}
+{% if error %}
+  <div class="error">Could not list databases: {{ error }}</div>
+{% else %}
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th class="num">Size on disk</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for db in databases %}
+        <tr>
+          <td><a href="/db/{{ db.name | uri }}">{{ db.name }}</a></td>
+          <td class="num">{{ db.sizeOnDisk | humanize_bytes }}</td>
+        </tr>
+      {% else %}
+        {{ empty_row(2, "No databases.") }}
+      {% endfor %}
+    </tbody>
+  </table>
+{% endif %}
+{% endblock %}

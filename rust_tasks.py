@@ -823,14 +823,16 @@ def rust_binary_test(c: Context) -> None:
 
     Builds WiredTiger if needed (``rust-wt-build``), then the WiredTiger-linking
     bin crate, then launches it from tests/test_rust_binary_smoke.py (ephemeral
-    port, pymongo round-trip, clean SIGTERM exit) in an isolated interpreter.
+    port, pymongo round-trip, clean SIGTERM exit) and
+    tests/test_rust_admin_console.py (its admin console) in an isolated
+    interpreter.
     Same WiredTiger / libclang prerequisites as ``rust-wt-test``.
     """
     wt = _build_wiredtiger()
     c.run(f"cd {_RUST_BINARY_DIR} && cargo build", pty=os.name != "nt", env=_rust_env(wt))
     c.run(
         "uv run --no-project --with pymongo --with pytest "
-        "python -m pytest tests/test_rust_binary_smoke.py "
+        "python -m pytest tests/test_rust_binary_smoke.py tests/test_rust_admin_console.py "
         "-o addopts= -p no:cacheprovider -q",
         pty=os.name != "nt",
     )

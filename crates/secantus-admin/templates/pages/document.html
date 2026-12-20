@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+{# The document view opened as a page of its own (its URL typed or
+   bookmarked); from the collection page htmx asks for the modal instead. #}
+<nav class="breadcrumb">
+  <a href="/db">Databases</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}">{{ db_name }}</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">{{ coll_name }}</a>
+  <span class="sep">/</span>
+  <span>{{ doc_id }}</span>
+</nav>
+
+<pre class="doc-body">{{ doc_json }}</pre>
+{% endblock %}
