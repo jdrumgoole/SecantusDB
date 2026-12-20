@@ -997,7 +997,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     let _ingress = admission::ingress::HeldScope::enter();
     let stats = ctx.top_stats.clone();
     if let Some(stats) = &stats {
-        stats.count_op(doc);
+        stats.count_op_of(doc, ctx.raw_insert_documents.as_ref().map(Vec::len));
     }
     let name = command_name(doc);
     let _active = stats

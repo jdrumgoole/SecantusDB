@@ -293,15 +293,13 @@ def test_each_way_of_presenting_the_token_opens_the_console(console: Server) -> 
     assert page(console, "/db").status == 200
 
 
-def test_the_dashboard_is_a_snapshot_with_no_feed(console: Server) -> None:
+def test_the_dashboard_has_its_figures_as_it_loads(console: Server) -> None:
     reply = page(console, "/")
     assert reply.status == 200
     assert f"mongodb://{console.address}" in html.unescape(reply.text)
-    # The tiles' figures come from one serverStatus; nothing opens a socket
-    # to the live feed, which this build does not have.
+    # The tiles' figures come from one serverStatus, read as the page was
+    # made; the feed that then moves them is tested with the feeds, below.
     assert '"totalCreated":' in reply.text
-    assert "WebSocket" not in reply.text
-    assert "Live feed not in this build yet" in reply.text
 
 
 def test_the_databases_page_lists_the_database(console: Server) -> None:
@@ -2729,3 +2727,407 @@ def test_under_auth_a_query_is_the_users_own_and_so_is_its_history(secured: Serv
             with pytest.raises(pymongo.errors.OperationFailure) as refused_wire:
                 wire["local"][HISTORY].insert_one({"owner": "reader@admin"})
             assert refused_wire.value.code == 13
+
+
+# --- slice 5: the live feeds (Server-Sent Events) ---------------------------
+
+
+class Events:
+    """An open feed, read an event at a time."""
+
+    def __init__(self, reply: Any) -> None:
+        self.reply = reply
+        self.status = reply.status
+        self.headers = reply.headers
+
+    def next(self) -> tuple[str, Any] | None:
+        """The next event, its name and its data (JSON); `None` when the
+        server has closed the stream. Comment lines (the heartbeat) and
+        `retry:` are not events."""
+        name, data = None, []
+        while True:
+            raw = self.reply.readline()
+            if not raw:
+                return None
+            line = raw.decode("utf-8").rstrip("\n")
+            if line.startswith("event: "):
+                name = line[len("event: ") :]
+            elif line.startswith("data: "):
+                data.append(line[len("data: ") :])
+            elif line == "":
+                if name is not None:
+                    return name, json.loads("\n".join(data))
+                data = []
+
+    def named(self, name: str) -> Any:
+        """The next event, which must be `name`: its data."""
+        event = self.next()
+        assert event is not None, f"the feed ended before a {name!r}"
+        assert event[0] == name, event
+        return event[1]
+
+
+@contextlib.contextmanager
+def feed(srv: Server, path: str, headers: dict[str, str] | None = None) -> Iterator[Events]:
+    """The feed at `path`, opened as a browser's `EventSource` opens it (a
+    `GET`), with the token as its header unless `headers` says who asks.
+    Leaving the block closes the connection, as leaving the page does."""
+    assert srv.base and srv.token
+    request = urllib.request.Request(
+        srv.base + path, headers=headers or {"X-Admin-Token": srv.token}
+    )
+    reply = _OPENER.open(request, timeout=20)
+    try:
+        yield Events(reply)
+    finally:
+        reply.close()
+
+
+def wait_for_cursors(client: Any, count: int) -> None:
+    """Until the server holds `count` cursors open: a feed's cursor is killed
+    by the console when it finds the client gone, a moment after."""
+    deadline = time.monotonic() + 10
+    while open_cursors(client) != count:
+        assert time.monotonic() < deadline, f"{open_cursors(client)} cursors open, not {count}"
+        time.sleep(0.05)
+
+
+def test_the_dashboard_opens_its_feed(console: Server) -> None:
+    reply = page(console, "/")
+    assert reply.status == 200
+    assert 'new EventSource("/events/metrics")' in reply.text
+    assert "WebSocket" not in reply.text
+    assert "Live feed not in this build yet" not in reply.text
+    # The change stream viewer is linked from every page now.
+    assert '<a href="/changestream" class="">Change stream</a>' in reply.text
+
+
+def test_the_metrics_feed_is_server_status_once_a_second(console: Server) -> None:
+    counted = console.client["feeds"]["counted"]
+    counted.insert_one({"_id": "before"})
+    with feed(console, "/events/metrics") as events:
+        assert events.status == 200
+        assert events.headers["Content-Type"] == "text/event-stream"
+        assert events.headers["Cache-Control"] == "no-store"
+        assert events.headers.get("Content-Length") is None
+        first = events.named("tick")
+        told = console.client.admin.command("serverStatus")
+        assert set(first) == {"ts", "uptime", "connections", "opcounters", "delta", "requests"}
+        assert set(first["opcounters"]) == {
+            "insert",
+            "query",
+            "update",
+            "delete",
+            "getmore",
+            "command",
+        }
+        # The server's own figures: read a moment apart, so no smaller.
+        assert 0 <= told["opcounters"]["insert"] - first["opcounters"]["insert"] <= 1
+        assert first["opcounters"]["insert"] >= 1
+        assert first["connections"]["current"] >= 1
+        assert first["connections"]["totalCreated"] <= told["connections"]["totalCreated"]
+        assert first["requests"] <= told["network"]["numRequests"]
+        assert abs(first["ts"] - time.time()) < 60
+        # No rate from one sample.
+        assert first["delta"]["insert"] == 0
+
+        # (Five inserts of one document each: what `opcounters.insert` counts
+        # for an insert of several is the server's affair, not the feed's.)
+        for n in range(5):
+            counted.insert_one({"n": n})
+        counted.delete_one({"_id": "before"})
+        # The five inserts are in the samples that follow, and each sample's
+        # rate is the difference from the one before.
+        ticks = [first]
+        while ticks[-1]["opcounters"]["insert"] < first["opcounters"]["insert"] + 5:
+            assert len(ticks) < 6, ticks
+            ticks.append(events.named("tick"))
+        for before, after in zip(ticks, ticks[1:], strict=False):
+            for counter in ("insert", "delete", "command"):
+                moved = after["opcounters"][counter] - before["opcounters"][counter]
+                assert after["delta"][counter] == moved, (counter, before, after)
+            assert after["delta"]["requests"] == after["requests"] - before["requests"]
+            assert 0.5 < after["ts"] - before["ts"] < 2.5, (before["ts"], after["ts"])
+        assert sum(tick["delta"]["insert"] for tick in ticks) == 5
+        assert sum(tick["delta"]["delete"] for tick in ticks) == 1
+
+
+def test_a_change_stream_feed_shows_each_write_and_leaves_no_cursor(console: Server) -> None:
+    watched = console.client["feeds"]["watched"]
+    watched.insert_one({"_id": "first"})
+    before = open_cursors(console.client)
+    with feed(console, "/events/changes/coll?db=feeds&coll=watched") as events:
+        assert events.headers["Content-Type"] == "text/event-stream"
+        assert events.named("watching") == {
+            "scope": "coll",
+            "namespace": "feeds.watched",
+            "options": [],
+        }
+        # The stream is a cursor on the server for as long as it is read.
+        assert open_cursors(console.client) == before + 1
+
+        hostile = "</script><script>alert(1)</script>\nline two"
+        watched.insert_one({"_id": 1, "big": 2**40, "note": hostile})
+        inserted = events.named("change")
+        # Canonical Extended JSON: every value names its type.
+        assert inserted["operationType"] == "insert"
+        assert inserted["ns"] == {"db": "feeds", "coll": "watched"}
+        assert inserted["documentKey"] == {"_id": {"$numberInt": "1"}}
+        assert inserted["fullDocument"] == {
+            "_id": {"$numberInt": "1"},
+            "big": {"$numberLong": str(2**40)},
+            "note": hostile,
+        }
+        assert set(inserted["_id"]) == {"_data"}, "the resume token"
+
+        watched.update_one({"_id": 1}, {"$set": {"note": "changed"}})
+        updated = events.named("change")
+        assert updated["operationType"] == "update"
+        assert updated["updateDescription"]["updatedFields"] == {"note": "changed"}
+        assert "fullDocument" not in updated
+        watched.delete_one({"_id": 1})
+        assert events.named("change")["operationType"] == "delete"
+        # Another collection's writes are not this stream's.
+        console.client["feeds"]["other"].insert_one({"_id": 1})
+        watched.insert_one({"_id": 2})
+        assert events.named("change")["documentKey"] == {"_id": {"$numberInt": "2"}}
+    # The page was left: the cursor is killed.
+    wait_for_cursors(console.client, before)
+
+    # The options go to the server: from just after the first insert, with
+    # the document looked up, and without the inserts that followed.
+    query = urllib.parse.urlencode(
+        {
+            "db": "feeds",
+            "coll": "watched",
+            "resumeAfter": json.dumps(inserted["_id"]),
+            "fullDocument": "updateLookup",
+            "pipeline": '[{"$match": {"documentKey._id": 1}}]',
+        }
+    )
+    with feed(console, "/events/changes/coll?" + query) as events:
+        assert events.named("watching")["options"] == ["fullDocument", "resumeAfter", "pipeline"]
+        again = events.named("change")
+        assert again["operationType"] == "update" and again["_id"] == updated["_id"]
+        # Looked up when the stream was read: by then it was deleted.
+        assert again["fullDocument"] is None
+        assert events.named("change")["operationType"] == "delete"
+        # `{_id: 2}` was inserted after, and the pipeline leaves it out.
+        watched.insert_one({"_id": 1, "again": True})
+        assert events.named("change")["fullDocument"]["again"] is True
+    wait_for_cursors(console.client, before)
+
+
+def test_a_database_and_the_whole_server_are_watched(console: Server) -> None:
+    before = open_cursors(console.client)
+    with (
+        feed(console, "/events/changes/db?db=feeds") as of_db,
+        feed(console, "/events/changes/cluster") as of_all,
+    ):
+        assert of_db.named("watching") == {"scope": "db", "namespace": "feeds", "options": []}
+        assert of_all.named("watching")["namespace"] == "<cluster>"
+        assert open_cursors(console.client) == before + 2
+        console.client["elsewhere"]["things"].insert_one({"_id": "not in feeds"})
+        console.client["feeds"]["scoped"].insert_one({"_id": "in feeds"})
+        seen = of_db.named("change")
+        while seen["operationType"] != "insert":  # the collection's `create`
+            seen = of_db.named("change")
+        assert seen["ns"] == {"db": "feeds", "coll": "scoped"}
+        keys = []
+        while len(keys) < 2:
+            seen = of_all.named("change")
+            if seen["operationType"] == "insert":
+                keys.append((seen["ns"]["db"], seen["documentKey"]["_id"]))
+        assert keys == [("elsewhere", "not in feeds"), ("feeds", "in feeds")]
+    wait_for_cursors(console.client, before)
+
+
+def test_a_feed_that_is_refused_or_mistyped_says_why_and_ends(console: Server) -> None:
+    assert console.base and console.token
+    before = open_cursors(console.client)
+    feeds = console.client["feeds"]
+    feeds["refused"].insert_one({"_id": 1})
+
+    def by_driver(stage: dict[str, Any]) -> str:
+        return server_says(
+            lambda: feeds.command(
+                {"aggregate": "refused", "pipeline": [{"$changeStream": stage}], "cursor": {}}
+            )
+        )
+
+    # What the server will not take, it refuses in its own words.
+    for query, stage in (
+        ("fullDocument=sometimes", {"fullDocument": "sometimes"}),
+        ("fullDocumentBeforeChange=never", {"fullDocumentBeforeChange": "never"}),
+        (
+            "resumeAfter=%7B%22_data%22%3A%2200%22%7D&startAfter=%7B%22_data%22%3A%2200%22%7D",
+            {"resumeAfter": {"_data": "00"}, "startAfter": {"_data": "00"}},
+        ),
+        ("resumeAfter=%7B%22_data%22%3A%22zz%22%7D", {"resumeAfter": {"_data": "zz"}}),
+    ):
+        with feed(console, "/events/changes/coll?db=feeds&coll=refused&" + query) as events:
+            assert events.named("failed") == {"message": by_driver(stage)}, query
+            assert events.next() is None, query
+    # What cannot be read is said without asking the server.
+    for query, why in (
+        ("resumeAfter=nope", "resumeAfter is not valid Extended JSON"),
+        ("startAtOperationTime=soon", "startAtOperationTime must be 'secs' or 'secs,ord'"),
+        ("pipeline=%7B%7D", "pipeline must be a JSON array."),
+    ):
+        with feed(console, "/events/changes/db?db=feeds&" + query) as events:
+            assert events.named("failed")["message"].startswith(why), query
+            assert events.next() is None, query
+    assert open_cursors(console.client) == before
+
+    # What names no feed is an ordinary reply, and no stream.
+    for path, status in (
+        ("/events/nothing", 404),
+        ("/events/changes/everything", 404),
+        ("/events/changes/db", 400),
+        ("/events/changes/coll?db=feeds", 400),
+    ):
+        reply = page(console, path)
+        assert reply.status == status, path
+        assert reply.headers["Content-Type"] == "text/plain; charset=utf-8", path
+    # Without the token there is no feed, as there is no page.
+    for path in ("/events/metrics", "/events/changes/cluster"):
+        assert fetch(console.base + path).status == 401
+    headers = {"X-Admin-Token": console.token}
+    for path in ("/events/metrics", "/events/changes/cluster", "/changestream"):
+        reply = fetch(console.base + path, headers=headers, method="POST")
+        assert reply.status == 405, path
+        assert reply.headers["Allow"] == "GET, HEAD", path
+    assert open_cursors(console.client) == before
+
+
+def test_the_change_stream_page_keeps_what_its_address_says(console: Server) -> None:
+    def initial(text: str) -> Any:
+        found = re.search(r"data-initial='([^']*)'", text)
+        assert found, text
+        return json.loads(html.unescape(found.group(1)))
+
+    plain = page(console, "/changestream")
+    assert plain.status == 200
+    assert "<h1>Change stream</h1>" in plain.text
+    assert "new EventSource(`/events/changes/${this.scope}" in plain.text
+    assert "WebSocket" not in plain.text
+    assert initial(plain.text)["watch"] is False
+
+    hostile = "'></script><script>alert(1)</script>"
+    asked = page(
+        console,
+        "/changestream?"
+        + urllib.parse.urlencode(
+            {"scope": "coll", "db": hostile, "coll": "orders", "pipeline": '[{"$match": {}}]'}
+        ),
+    )
+    assert asked.status == 200
+    assert "<script>alert(1)" not in asked.text
+    said = initial(asked.text)
+    assert (said["scope"], said["watch"], said["db"], said["coll"]) == (
+        "coll",
+        True,
+        hostile,
+        "orders",
+    )
+    assert said["pipeline"] == '[{"$match": {}}]'
+
+
+def test_under_auth_a_feed_is_its_sessions_users_and_ends_with_the_session(
+    secured: Server,
+) -> None:
+    assert secured.base and secured.token
+    with pymongo.MongoClient(
+        f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+    ) as root:
+        before = open_cursors(root)
+        # The token alone opens no feed.
+        for path in ("/events/metrics", "/events/changes/coll?db=shop&coll=orders"):
+            reply = fetch(secured.base + path, headers=token_cookie(secured))
+            assert (reply.status, reply.headers["Location"]) == (303, "/login"), path
+            assert fetch(secured.base + path).status == 401, path
+
+        reader = log_in(secured, "reader", "reader-pw")
+        # What `reader` may not see is refused by the server, as it refuses
+        # the same user over the wire.
+        with pymongo.MongoClient(
+            f"mongodb://reader:reader-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+        ) as as_reader:
+            stream = [{"$changeStream": {}}]
+            for path, by_driver in (
+                (
+                    "/events/changes/coll?db=ledger&coll=entries",
+                    lambda: as_reader["ledger"].command(
+                        {"aggregate": "entries", "pipeline": stream, "cursor": {}}
+                    ),
+                ),
+                ("/events/metrics", lambda: as_reader.admin.command({"serverStatus": 1})),
+            ):
+                refusal = server_says(by_driver)
+                assert refusal.startswith("not authorized on "), refusal
+                with feed(secured, path, reader) as events:
+                    told = events.named("failed")["message"]
+                    # (The command a driver sends carries its own extras.)
+                    assert told.split(" { ")[0] == refusal.split(" { ")[0], path
+                    assert events.next() is None, path
+        assert open_cursors(root) == before
+
+        # What it may see, it sees: a write to `shop` by someone else.
+        with feed(secured, "/events/changes/coll?db=shop&coll=orders", reader) as events:
+            assert events.named("watching")["namespace"] == "shop.orders"
+            root["shop"]["orders"].insert_one({"_id": "seen by the reader"})
+            assert events.named("change")["documentKey"] == {"_id": "seen by the reader"}
+            # The feed waits on a connection of its own: the session's pages
+            # are answered meanwhile.
+            started = time.monotonic()
+            assert fetch(secured.base + "/db/shop/orders", headers=reader).status == 200
+            assert time.monotonic() - started < 5
+        root["shop"]["orders"].delete_one({"_id": "seen by the reader"})
+        wait_for_cursors(root, before)
+
+        # Logging out ends the session's feeds: each says so and is closed
+        # by the server, and its cursor is killed.
+        session = log_in(secured, "root", "root-pw")
+        with (
+            feed(secured, "/events/changes/cluster", session) as changes,
+            feed(secured, "/events/metrics", session) as figures,
+        ):
+            assert changes.named("watching")["scope"] == "cluster"
+            assert figures.named("tick")["uptime"] >= 0
+            assert open_cursors(root) == before + 1
+            out = fetch(
+                secured.base + "/logout", headers=session, form={"admin_token": secured.token}
+            )
+            assert out.status == 303
+            ended = {"reason": "The session ended. Log in again to go on."}
+            assert changes.named("ended") == ended
+            assert changes.next() is None
+            event = figures.next()
+            while event is not None and event[0] == "tick":  # one sent meanwhile
+                event = figures.next()
+            assert event == ("ended", ended)
+            assert figures.next() is None
+            wait_for_cursors(root, before)
+        reply = fetch(secured.base + "/events/metrics", headers=session)
+        assert reply.status == 303
+
+
+def test_a_server_stops_cleanly_with_feeds_open(tmp_path: pathlib.Path) -> None:
+    """`server` fails the test if the stop is not clean or takes too long: a
+    feed someone left open must not be what keeps a server from stopping."""
+    with contextlib.ExitStack() as held:
+        with server(tmp_path / "store", "--admin-port", "0") as srv:
+            changes = held.enter_context(feed(srv, "/events/changes/cluster"))
+            figures = held.enter_context(feed(srv, "/events/metrics"))
+            assert changes.named("watching")["namespace"] == "<cluster>"
+            assert figures.named("tick")["uptime"] >= 0
+            assert open_cursors(srv.client) == 1
+            started = time.monotonic()
+        took = time.monotonic() - started
+        # Each stream was closed by the server as it stopped.
+        assert changes.next() is None
+        event = figures.next()
+        while event is not None:
+            assert event[0] == "tick", event
+            event = figures.next()
+    assert took < 30, f"the stop took {took:.1f}s"

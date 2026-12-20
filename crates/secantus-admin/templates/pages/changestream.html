@@ -1,0 +1,300 @@
+{% extends "base.html" %}
+{% block content %}
+{# No ``x-init="init()"``: Alpine runs the component's own ``init()``; the
+   attribute opened a second feed, so every event showed up twice.
+
+   What the address said is handed over as JSON in an attribute, in single
+   quotes: ``tojson`` writes ``'``, ``<``, ``>`` and ``&`` as escapes and
+   leaves ``"`` as it is. #}
+<div x-data="changestreamPage" data-initial='{{ initial | tojson }}'>
+  {# Not a ``<form>`` on purpose: the Watch button doesn't submit, it
+     calls ``reconnect()``, which opens the feed again. A wrapping
+     ``<form method="get">`` would let Enter in any field reload the page
+     and drop the events on it. #}
+  <div class="filter-form" @keydown.enter.prevent="reconnect()">
+    <div class="filter-controls">
+      <label>
+        Scope
+        <select name="scope" x-model="scope">
+          <option value="cluster">cluster</option>
+          <option value="db">db</option>
+          <option value="coll">coll</option>
+        </select>
+      </label>
+      <label x-show="scope !== 'cluster'">
+        Database
+        <input type="text" name="db" x-model="db" autocomplete="off" />
+      </label>
+      <label x-show="scope === 'coll'">
+        Collection
+        <input type="text" name="coll" x-model="coll" autocomplete="off" />
+      </label>
+      <label class="checkbox-label">
+        <input type="checkbox" x-model="ddlOn" /> Show DDL events
+      </label>
+      <button type="button" @click="reconnect()">Watch</button>
+      <button type="button" class="btn-secondary" x-show="feed" @click="stop()">Stop</button>
+      <button type="button" class="btn-secondary" @click="optionsOpen = !optionsOpen">
+        <span x-text="optionsOpen ? 'Hide options' : 'Options'"></span><span
+          x-show="optionCount > 0" x-text="` (${optionCount})`"></span>
+      </button>
+    </div>
+
+    {# The stream's options. Closed until asked for, so that watching a
+       namespace stays two clicks. #}
+    <div class="filter-controls" x-show="optionsOpen" x-cloak>
+      <label>
+        fullDocument
+        <select name="fullDocument" x-model="fullDocument">
+          <option value="default">default</option>
+          <option value="updateLookup">updateLookup</option>
+          <option value="whenAvailable">whenAvailable</option>
+          <option value="required">required</option>
+        </select>
+      </label>
+      <label>
+        fullDocumentBeforeChange
+        <select name="fullDocumentBeforeChange" x-model="fullDocumentBeforeChange">
+          <option value="off">off</option>
+          <option value="whenAvailable">whenAvailable</option>
+          <option value="required">required</option>
+        </select>
+      </label>
+      <label>
+        resumeAfter
+        <input type="text" name="resumeAfter" x-model="resumeAfter"
+               placeholder='{"_data": "…"}' autocomplete="off" />
+      </label>
+      <label>
+        startAfter
+        <input type="text" name="startAfter" x-model="startAfter"
+               placeholder='{"_data": "…"}' autocomplete="off" />
+      </label>
+      <label>
+        startAtOperationTime
+        <input type="text" name="startAtOperationTime" x-model="startAtOperationTime"
+               placeholder="secs or secs,ord" autocomplete="off" />
+      </label>
+      <label class="filter-wide">
+        pipeline
+        <input type="text" name="pipeline" x-model="pipeline"
+               placeholder='[{"$match": {"operationType": "insert"}}]' autocomplete="off" />
+      </label>
+    </div>
+    <p x-show="optionsOpen" x-cloak class="modal-meta">
+      Pre-images require <code>changeStreamPreAndPostImages</code> on the collection.
+      Only one start point may be set: the server refuses more than one of
+      <code>resumeAfter</code> / <code>startAfter</code> / <code>startAtOperationTime</code>.
+    </p>
+  </div>
+
+  <p class="modal-meta">
+    Status: <code id="changestream-status" x-text="status"></code>
+    <span x-show="namespace">· Namespace: <code x-text="namespace"></code></span>
+    <span x-show="appliedOptions.length">· Options:
+      <code x-text="appliedOptions.join(', ')"></code></span>
+  </p>
+
+  <div class="changestream-log">
+    <template x-for="entry in events" :key="entry.id">
+      <div class="cs-event">
+        <div class="cs-event-head">
+          <span class="cs-op" x-text="entry.event.operationType"></span>
+          <span class="cs-ns" x-text="formatNs(entry.event)"></span>
+          <button
+            type="button"
+            class="btn-secondary"
+            @click="copyResume(entry.event._id)"
+          >Copy resume token</button>
+          <button
+            type="button"
+            class="btn-secondary"
+            @click="resumeFrom(entry.event._id)"
+          >Resume from here</button>
+        </div>
+        {# The event as the server sent it, canonical Extended JSON: the
+           text itself, coloured, never the text read into objects and
+           written out again (which would reorder keys that are numbers). #}
+        <pre class="doc-body" data-json-pretty="done" x-html="formatJson(entry.text)"></pre>
+      </div>
+    </template>
+    <p x-show="events.length === 0" class="empty">
+      No events yet. Run a write against
+      <span x-show="namespace"><code x-text="namespace"></code></span>
+      <span x-show="!namespace">the watched scope</span>
+      to see one appear here.
+    </p>
+  </div>
+</div>
+
+<script>
+document.addEventListener("alpine:init", () => {
+  Alpine.data("changestreamPage", () => ({
+    scope: "cluster",
+    db: "",
+    coll: "",
+    fullDocument: "default",
+    fullDocumentBeforeChange: "off",
+    resumeAfter: "",
+    startAfter: "",
+    startAtOperationTime: "",
+    pipeline: "",
+    optionsOpen: false,
+    ddlOn: true,
+    status: "idle",
+    fatal: false,
+    appliedOptions: [],
+    namespace: "",
+    events: [],
+    nextId: 1,
+    feed: null,
+
+    // The options that are not at rest, as [name, value] pairs: the one
+    // source of the address, the feed's query string and the count on the
+    // button, so the link you share is the stream you are watching.
+    activeOptions() {
+      const pairs = [];
+      if (this.fullDocument && this.fullDocument !== "default")
+        pairs.push(["fullDocument", this.fullDocument]);
+      if (this.fullDocumentBeforeChange && this.fullDocumentBeforeChange !== "off")
+        pairs.push(["fullDocumentBeforeChange", this.fullDocumentBeforeChange]);
+      for (const name of ["resumeAfter", "startAfter", "startAtOperationTime", "pipeline"]) {
+        const value = (this[name] || "").trim();
+        if (value) pairs.push([name, value]);
+      }
+      return pairs;
+    },
+
+    get optionCount() { return this.activeOptions().length; },
+
+    init() {
+      const initial = JSON.parse(this.$root.dataset.initial);
+      for (const name of ["scope", "db", "coll", "fullDocument", "fullDocumentBeforeChange",
+                          "resumeAfter", "startAfter", "startAtOperationTime", "pipeline"]) {
+        if (initial[name]) this[name] = initial[name];
+      }
+      // A page kept by the browser after it is left holds no feed.
+      window.addEventListener("pagehide", () => this._close());
+      // Watch at once only if the address named a scope (the sidebar's link
+      // names none).
+      if (initial.watch) this._connect();
+    },
+
+    _params() {
+      const params = new URLSearchParams();
+      if (this.scope !== "cluster") params.set("db", this.db);
+      if (this.scope === "coll") params.set("coll", this.coll);
+      for (const [name, value] of this.activeOptions()) params.set(name, value);
+      return params;
+    },
+
+    reconnect() {
+      // The address follows, so a reload keeps the scope and the options.
+      const params = this._params();
+      params.set("scope", this.scope);
+      window.history.replaceState(null, "", `/changestream?${params.toString()}`);
+      this.events = [];
+      this._connect();
+    },
+
+    stop() {
+      this._close();
+      this.status = "stopped";
+    },
+
+    // Watch again from just after this event. The token goes as Extended
+    // JSON, which is what the server's side reads it back from.
+    resumeFrom(token) {
+      this.resumeAfter = JSON.stringify(token);
+      this.startAfter = "";
+      this.startAtOperationTime = "";
+      this.optionsOpen = true;
+      this.reconnect();
+    },
+
+    _close() {
+      if (this.feed) {
+        this.feed.close();
+        this.feed = null;
+      }
+    },
+
+    // The feed: Server-Sent Events. `open` and `error` are EventSource's
+    // own names, so the feed's events are `watching` (the stream is open),
+    // `change`, `failed` (the server refused, or an option could not be
+    // read) and `ended` (the session is over, or the server closed the
+    // stream).
+    _connect() {
+      this._close();
+      this.fatal = false;
+      this.appliedOptions = [];
+      if (this.scope !== "cluster" && !this.db) {
+        this.status = "error: this scope needs a database";
+        return;
+      }
+      if (this.scope === "coll" && !this.coll) {
+        this.status = "error: this scope needs a collection";
+        return;
+      }
+      const qs = this._params().toString();
+      const feed = new EventSource(`/events/changes/${this.scope}${qs ? "?" + qs : ""}`);
+      this.feed = feed;
+      this.status = "connecting…";
+      feed.onopen = () => { if (this.feed === feed) this.status = "connected"; };
+      feed.addEventListener("watching", (message) => {
+        const said = JSON.parse(message.data);
+        this.namespace = said.namespace;
+        this.appliedOptions = said.options || [];
+        this.status = "tailing";
+      });
+      feed.addEventListener("change", (message) => {
+        const event = JSON.parse(message.data);
+        if (!this.ddlOn && this._isDDL(event)) return;
+        this.events.unshift({id: this.nextId++, event, text: message.data});
+        if (this.events.length > 200) this.events.pop();
+      });
+      // The server's last word: kept on the page, and the feed is not
+      // asked for again (it would be refused again).
+      feed.addEventListener("failed", (message) => {
+        this.fatal = true;
+        this.status = `error: ${JSON.parse(message.data).message}`;
+        if (this.feed === feed) this._close();
+      });
+      feed.addEventListener("ended", (message) => {
+        this.fatal = true;
+        this.status = `ended: ${JSON.parse(message.data).reason}`;
+        if (this.feed === feed) this._close();
+      });
+      // The stream broke. EventSource would open a new one by itself, and
+      // a new change stream starts from now: what happened in between
+      // would be missing without a word. So it is closed, and said.
+      feed.onerror = () => {
+        if (this.feed !== feed) return;
+        this._close();
+        if (!this.fatal) this.status = "disconnected";
+      };
+    },
+
+    _isDDL(event) {
+      const op = event.operationType;
+      return ["create", "drop", "createIndexes", "dropIndexes", "rename", "modify", "invalidate"].includes(op);
+    },
+
+    formatNs(event) {
+      if (event.ns) return event.ns.coll ? `${event.ns.db}.${event.ns.coll}` : `${event.ns.db}`;
+      return "";
+    },
+
+    // Text to HTML: escaped, then coloured (json-pretty.js).
+    formatJson(text) {
+      return window.secantusPrettyJson(text);
+    },
+
+    copyResume(token) {
+      const text = JSON.stringify(token);
+      if (navigator.clipboard) navigator.clipboard.writeText(text);
+    },
+  }));
+});
+</script>
+{% endblock %}

@@ -606,7 +606,7 @@ pub fn run_find(
 
 /// The cursor of a reply: its id, the collection part of its namespace
 /// (what `getMore` and `killCursors` are told), and the batch under `field`.
-fn cursor_batch(
+pub fn cursor_batch(
     reply: &Document,
     field: &str,
 ) -> Result<(i64, String, Vec<Document>), ClientError> {

@@ -298,6 +298,7 @@ impl Pages {
         match segments.as_slice() {
             [] => self.dashboard(visit),
             ["server"] => self.server(visit),
+            ["changestream"] => self.changestream(visit, request),
             ["db"] => self.databases(visit),
             ["db", db] => self.collections_page(visit, db, None, request.query("notice")),
             ["db", db, coll] => self.collection(visit, request, db, coll),
@@ -331,9 +332,47 @@ impl Pages {
         )
     }
 
-    /// `GET /`: the dashboard. Its tiles are one `serverStatus`, read now;
-    /// the live feed that moved them in the Python console is slice 5 of
-    /// the plan, and the page says it is not there.
+    /// `GET /changestream`: the change stream viewer. The page is the
+    /// controls; the events come over `/events/changes/{scope}`
+    /// (`crate::feeds`), which the page opens when Watch is pressed, or at
+    /// once when its address names a scope. What the address says is put
+    /// back in the controls, so a reload or a shared link watches the same
+    /// thing with the same options.
+    fn changestream(&self, visit: &Visit, request: &Request) -> Result<Response, PageError> {
+        let given = |name: &str| request.query(name).unwrap_or_default();
+        let or = |name: &str, resting: &str| match given(name) {
+            "" => resting.to_string(),
+            value => value.to_string(),
+        };
+        self.page(
+            visit,
+            200,
+            "pages/changestream.html",
+            "Change stream",
+            "changestream",
+            json!({
+                "initial": {
+                    "scope": or("scope", "cluster"),
+                    // Whether the address named a scope: then the page
+                    // watches as it loads.
+                    "watch": !given("scope").is_empty(),
+                    "db": given("db"),
+                    "coll": given("coll"),
+                    "fullDocument": or("fullDocument", "default"),
+                    "fullDocumentBeforeChange": or("fullDocumentBeforeChange", "off"),
+                    "resumeAfter": given("resumeAfter"),
+                    "startAfter": given("startAfter"),
+                    "startAtOperationTime": given("startAtOperationTime"),
+                    "pipeline": given("pipeline"),
+                },
+            }),
+        )
+    }
+
+    /// `GET /`: the dashboard. Its tiles are one `serverStatus`, read as
+    /// the page is made, so the page has its figures before any script
+    /// runs; the feed `/events/metrics` (`crate::feeds`) then moves them
+    /// and draws the charts.
     fn dashboard(&self, visit: &Visit) -> Result<Response, PageError> {
         let (status, snapshot, error) = match client::server_status(visit.conn) {
             Ok(status) => (200, status, None),

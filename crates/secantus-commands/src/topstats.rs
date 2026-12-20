@@ -397,6 +397,16 @@ impl TopStats {
     /// by its statements, `find` and `aggregate` as queries, and every other
     /// command as a command.
     pub fn count_op(&self, request: &bson::Document) {
+        self.count_op_of(request, None);
+    }
+
+    /// [`TopStats::count_op`] for a request whose `insert` documents may have
+    /// arrived apart from it, as an `OP_MSG` document sequence the server
+    /// keeps undecoded (`CommandContext::raw_insert_documents`): `sequence`
+    /// is how many. That is how every driver sends a batch, and counted
+    /// from the body alone an `insert_many` of five moved `opcounters.insert`
+    /// by 1 where mongod 8.2.11 moves it by 5 (measured 2026-12-20).
+    pub fn count_op_of(&self, request: &bson::Document, sequence: Option<usize>) {
         let Some((name, _)) = request.iter().next() else {
             return;
         };
@@ -406,7 +416,10 @@ impl TopStats {
                 .map_or(1, |items| items.len().max(1) as i64)
         };
         let (slot, by) = match name.as_str() {
-            "insert" => (0, listed("documents")),
+            "insert" => (
+                0,
+                sequence.map_or_else(|| listed("documents"), |n| n.max(1) as i64),
+            ),
             "find" | "aggregate" => (1, 1),
             "update" => (2, listed("updates")),
             "delete" => (3, listed("deletes")),

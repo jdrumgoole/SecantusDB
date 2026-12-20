@@ -28,13 +28,17 @@
 //!   (a document as text, and back, without changing a type) and `render`
 //!   (the templates, compiled in, auto-escaped).
 //!
-//! What is built so far is slices 1 to 4 of the plan: the pages that
+//! What is built so far is slices 1 to 5 of the plan: the pages that
 //! browse the server; the writes on those pages (create, modify and
 //! rename a collection; insert, edit and delete a document); a
 //! collection's indexes and the plan of a query on it; and the query page
 //! (`find`, `aggregate`, any command) with its history. A request that
 //! changes anything carries the token where a browser does not put it by
 //! itself (`Gate::allows_write`), and runs as whoever logged in.
+//!
+//! Slice 5 is the live feeds ([`feeds`]): the dashboard's figures and the
+//! change stream viewer, each a `GET` answered with Server-Sent Events,
+//! run as whoever asked for it on a connection of that user's.
 //!
 //! One thing is kept that is not a command of whoever logged in: the query
 //! page's [`history`], which the server writes to its own store through
@@ -45,6 +49,7 @@ mod assets;
 mod backend;
 mod client;
 mod extjson;
+pub mod feeds;
 mod format;
 pub mod gate;
 pub mod history;
@@ -56,8 +61,9 @@ pub mod scram;
 pub mod session;
 
 pub use app::App;
+pub use app::MOST_STREAMS;
 pub use backend::{Backend, BackendError, Connection, HistoryEntry, ServerInfo};
-pub use http::{AdminOptions, AdminServer, Request, Response};
+pub use http::{AdminOptions, AdminServer, Answer, Event, Feed, Request, Response, Step};
 
 /// The crate's version: the Rust MongoDB server's lockstep line.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

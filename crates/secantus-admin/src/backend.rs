@@ -98,4 +98,17 @@ pub trait Connection: Send + Sync + 'static {
     /// Commands of one connection take turns, as a socket's do; two
     /// connections do not wait for each other.
     fn run_command(&self, db: &str, command: &Document) -> Result<Document, BackendError>;
+
+    /// A second connection of the same client: whoever is authenticated on
+    /// this one is authenticated on that one, as the same user with the
+    /// same roles, and no one else is; it shares nothing else with this
+    /// one, and does not take this one's turns. For a live feed, whose
+    /// waiting (a `getMore` that waits for the next change) must not hold
+    /// up the pages of the session it belongs to.
+    ///
+    /// This is no way to more than the first connection may do: the server
+    /// checks every command of the second against the same user. It lasts
+    /// as long as it is held, so whoever takes one for a session lets it go
+    /// when the session ends.
+    fn another(&self) -> Arc<dyn Connection>;
 }

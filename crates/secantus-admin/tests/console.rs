@@ -10,11 +10,12 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use bson::{doc, Bson, Document};
 use secantus_admin::{
-    AdminOptions, AdminServer, App, Backend, BackendError, Connection, HistoryEntry, Request,
-    Response, ServerInfo,
+    AdminOptions, AdminServer, Answer, App, Backend, BackendError, Connection, Event, Feed,
+    HistoryEntry, Request, Response, ServerInfo, Step, MOST_STREAMS,
 };
 use secantus_auth::{ScramState, StoredCredentials};
 
@@ -62,6 +63,16 @@ struct Fake {
     /// A `hold` command waits here until it is let go, and says when it
     /// has started waiting.
     hold: (Mutex<(bool, bool)>, Condvar),
+    /// The change streams that are open: their cursors' ids.
+    watching: Mutex<Vec<i64>>,
+    /// The change events the next `getMore` of a change stream returns.
+    changes: Mutex<Vec<Document>>,
+    /// Whether the next `getMore` of a change stream closes it (cursor 0),
+    /// as the server does after an `invalidate`.
+    closing: Mutex<bool>,
+    /// Whether every `getMore` of a change stream returns one large event
+    /// at once: a stream faster than any client.
+    flood: Mutex<bool>,
     /// This fake, for the connections it opens.
     me: Weak<Fake>,
 }
@@ -186,6 +197,15 @@ impl Connection for FakeConnection {
             )));
         }
         self.fake.answer(db, command, reads.as_deref())
+    }
+
+    fn another(&self) -> Arc<dyn Connection> {
+        *self.fake.connections.lock().unwrap() += 1;
+        Arc::new(FakeConnection {
+            fake: self.fake.clone(),
+            scram: Mutex::new(None),
+            user: Mutex::new(self.user.lock().unwrap().clone()),
+        })
     }
 }
 
@@ -338,6 +358,50 @@ impl Fake {
 }
 
 impl Fake {
+    /// The reply to `command` if it opens a change stream or reads one.
+    fn change_stream(&self, db: &str, command: &Document) -> Option<Document> {
+        let (name, target) = command.iter().next()?;
+        match name.as_str() {
+            "aggregate" => {
+                let first = command.get_array("pipeline").ok()?.first()?.as_document()?;
+                first.get_document("$changeStream").ok()?;
+                assert_eq!(command.get_document("cursor"), Ok(&doc! {}));
+                let id = 5000 + self.seen.lock().unwrap().len() as i64;
+                self.watching.lock().unwrap().push(id);
+                let ns = match target {
+                    Bson::String(coll) => format!("{db}.{coll}"),
+                    _ => format!("{db}.$cmd.aggregate"),
+                };
+                Some(doc! {"cursor": {"firstBatch": [], "id": id, "ns": ns}, "ok": 1.0})
+            }
+            "getMore" => {
+                let id = target.as_i64()?;
+                if !self.watching.lock().unwrap().contains(&id) {
+                    return None;
+                }
+                let batch = if *self.flood.lock().unwrap() {
+                    vec![doc! {"_id": {"_data": "82FF"}, "operationType": "insert",
+                    "pad": "x".repeat(256 * 1024)}]
+                } else {
+                    std::mem::take(&mut *self.changes.lock().unwrap())
+                };
+                if batch.is_empty() {
+                    // A moment of the wait a real `getMore` makes.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let next = if *self.closing.lock().unwrap() {
+                    self.watching.lock().unwrap().retain(|open| *open != id);
+                    0
+                } else {
+                    id
+                };
+                let ns = format!("{db}.{}", command.get_str("collection").unwrap());
+                Some(doc! {"cursor": {"nextBatch": batch, "id": next, "ns": ns}, "ok": 1.0})
+            }
+            _ => None,
+        }
+    }
+
     /// The reply to `command`. `reads`: the databases its user may see,
     /// when not all of them.
     fn answer(
@@ -368,6 +432,9 @@ impl Fake {
                 state = changed.wait(state).unwrap();
             }
             return Ok(doc! {"held": true, "ok": 1.0});
+        }
+        if let Some(reply) = self.change_stream(db, command) {
+            return Ok(reply);
         }
         let mut data = self.data.lock().unwrap();
         Ok(match name.as_str() {
@@ -541,7 +608,10 @@ impl Fake {
                 let (mut killed, mut missing) = (Vec::new(), Vec::new());
                 for id in command.get_array("cursors").unwrap() {
                     let id = id.as_i64().expect("killCursors takes 64-bit cursor ids");
-                    if cursors.remove(&id).is_some() {
+                    let mut watching = self.watching.lock().unwrap();
+                    let watched = watching.contains(&id);
+                    watching.retain(|open| *open != id);
+                    if cursors.remove(&id).is_some() || watched {
                         killed.push(id);
                     } else {
                         missing.push(id);
@@ -1029,7 +1099,7 @@ fn every_reply_carries_the_hardening_headers() {
 // ----------------------------------------------------------------- pages --
 
 #[test]
-fn the_dashboard_shows_a_snapshot_and_opens_no_feed() {
+fn the_dashboard_shows_a_snapshot_and_opens_its_feed() {
     let fake = Fake::with(&[]);
     let response = app(&fake).handle(&authed("/"));
     assert_eq!(response.status, 200);
@@ -1047,11 +1117,12 @@ fn the_dashboard_shows_a_snapshot_and_opens_no_feed() {
     ] {
         assert!(html.contains(figure), "{figure} is not in the snapshot");
     }
-    // No socket is opened to a feed that does not exist yet, and the page
-    // says the figures do not move.
+    // The page then opens the feed that moves them: Server-Sent Events,
+    // and no socket of the Python console's.
+    assert!(html.contains("new EventSource(\"/events/metrics\")"));
     assert!(!html.contains("WebSocket"));
     assert!(!html.contains("/ws/metrics"));
-    assert!(html.contains("Live feed not in this build yet"));
+    assert!(!html.contains("not in this build yet:"));
 }
 
 #[test]
@@ -1088,7 +1159,6 @@ fn pages_of_later_slices_are_listed_but_not_linked() {
         for later in [
             "/users",
             "/roles",
-            "/changestream",
             "/connections",
             "/cursors",
             "/profiler",
@@ -1102,8 +1172,9 @@ fn pages_of_later_slices_are_listed_but_not_linked() {
                 "{url} links {later}"
             );
         }
-        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 10, "{url}");
+        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 9, "{url}");
         for link in [
+            "href=\"/changestream\"",
             "href=\"/server\"",
             "href=\"/\"",
             "href=\"/db\"",
@@ -1343,6 +1414,9 @@ fn a_page_whose_next_id_no_token_can_carry_says_so_and_still_shows_its_rows() {
             assert_eq!(command.iter().next().unwrap().0, "find");
             Ok(doc! {"cursor": {"id": 0_i64, "ns": "d.c", "firstBatch": [
             {"_id": 1.5}, {"_id": 2.5}, {"_id": 3.5}]}, "ok": 1.0})
+        }
+        fn another(&self) -> Arc<dyn Connection> {
+            Arc::new(DoublesConnection)
         }
     }
     impl Backend for Doubles {
@@ -1725,6 +1799,9 @@ fn a_reply_of_the_wrong_shape_is_an_error_not_an_empty_page() {
     impl Connection for Shapeless {
         fn run_command(&self, _: &str, _: &Document) -> Result<Document, BackendError> {
             Ok(doc! {"ok": 1.0})
+        }
+        fn another(&self) -> Arc<dyn Connection> {
+            Arc::new(Shapeless)
         }
     }
     impl Backend for Shapeless {
@@ -5332,4 +5409,775 @@ fn hostile_text_on_the_index_explain_and_query_pages_is_escaped() {
     assert!(!page.contains("<script>alert("));
     assert_eq!(listed(&page).len(), 2);
     assert!(page.contains("@click=\"loadHistory($el.dataset.entry, $el.dataset.kind)\""));
+}
+
+// ------------------------------------------------------------ live feeds --
+
+/// The feed `request` is answered with; a whole reply is a failure.
+fn feed_of(app: &App, request: &Request) -> Box<dyn Feed> {
+    match app.answer(request) {
+        Answer::Stream(head, feed) => {
+            assert_eq!(head.status, 200);
+            assert_eq!(head.content_type, "text/event-stream");
+            assert_eq!(head.header("Cache-Control"), Some("no-store"));
+            assert_eq!(head.header("X-Content-Type-Options"), Some("nosniff"));
+            feed
+        }
+        Answer::Whole(reply) => panic!("no feed: {} {}", reply.status, reply.body_text()),
+    }
+}
+
+/// The whole reply `request` is answered with; a feed is a failure.
+fn no_feed(app: &App, request: &Request) -> Response {
+    match app.answer(request) {
+        Answer::Whole(reply) => reply,
+        Answer::Stream(..) => panic!("a feed was opened for {}", request.path),
+    }
+}
+
+/// Step `feed` until it gives events (`Some`) or ends (`None`). No step may
+/// wait long: the listener looks at its stop flag between two.
+fn events_of(feed: &mut dyn Feed) -> Option<Vec<Event>> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let began = Instant::now();
+        let step = feed.step();
+        assert!(
+            began.elapsed() < Duration::from_millis(1000),
+            "a step took {:?}",
+            began.elapsed()
+        );
+        match step {
+            Step::Events(events) => return Some(events),
+            Step::End => return None,
+            Step::Idle => assert!(Instant::now() < until, "the feed gave nothing in 5 s"),
+        }
+    }
+}
+
+fn names(events: &[Event]) -> Vec<&'static str> {
+    events.iter().map(|event| event.name).collect()
+}
+
+fn data(event: &Event) -> serde_json::Value {
+    serde_json::from_str(&event.data).unwrap_or_else(|e| panic!("{e}: {}", event.data))
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < until, "{what}: not within 10 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A change event as a server sends one, with markup in what it carries.
+fn change(n: i32) -> Document {
+    doc! {
+        "_id": {"_data": format!("82{n:06}")},
+        "operationType": "insert",
+        "ns": {"db": "shop", "coll": "orders"},
+        "documentKey": {"_id": n},
+        "fullDocument": {"_id": n, "big": 5_000_000_000_i64,
+                         "note": "</script><script>alert(1)</script>\nsecond line"},
+    }
+}
+
+fn watched(fake: &Fake) -> usize {
+    fake.watching.lock().unwrap().len()
+}
+
+#[test]
+fn the_change_stream_page_puts_the_address_back_in_its_controls() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    // The sidebar's link: nothing is watched until Watch is pressed.
+    let html = app.handle(&authed("/changestream")).body_text();
+    assert_chrome(&html);
+    assert!(html.contains("<h1>Change stream</h1>"));
+    assert!(html.contains("class=\"nav-current\">Change stream</a>"));
+    assert_eq!(
+        initial(&html),
+        serde_json::json!({
+            "scope": "cluster", "watch": false, "db": "", "coll": "",
+            "fullDocument": "default", "fullDocumentBeforeChange": "off",
+            "resumeAfter": "", "startAfter": "", "startAtOperationTime": "", "pipeline": "",
+        })
+    );
+    // Server-Sent Events, and no socket of the Python console's.
+    assert!(html.contains("new EventSource(`/events/changes/${this.scope}"));
+    assert!(!html.contains("WebSocket") && !html.contains("/ws/"));
+    // The page itself asks the server nothing.
+    assert!(fake.ran("aggregate").is_empty());
+
+    let html = app
+        .handle(&authed(
+            "/changestream?scope=coll&db=shop&coll=orders&fullDocument=updateLookup\
+             &resumeAfter=%7B%22_data%22%3A%22AB%22%7D&pipeline=%5B%5D",
+        ))
+        .body_text();
+    let said = initial(&html);
+    assert_eq!(said["scope"], "coll");
+    assert_eq!(said["watch"], true);
+    assert_eq!(said["db"], "shop");
+    assert_eq!(said["coll"], "orders");
+    assert_eq!(said["fullDocument"], "updateLookup");
+    assert_eq!(said["resumeAfter"], "{\"_data\":\"AB\"}");
+    assert_eq!(said["pipeline"], "[]");
+
+    // What the address says is data in the page, whatever it says.
+    let hostile = app
+        .handle(&authed(
+            "/changestream?scope=db&db=%27%3E%3C%2Fscript%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+        ))
+        .body_text();
+    assert!(!hostile.contains("<script>alert(1)"), "{hostile}");
+    assert!(!hostile.contains("'></script>"));
+    assert_eq!(
+        initial(&hostile)["db"],
+        "'></script><script>alert(1)</script>"
+    );
+}
+
+#[test]
+fn the_metrics_feed_sends_a_sample_at_once_and_then_one_a_second() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let began = Instant::now();
+    let mut feed = feed_of(&app, &authed("/events/metrics"));
+    assert_eq!(app.streams(), 1);
+    let first = events_of(feed.as_mut()).unwrap();
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "the first sample waited"
+    );
+    assert_eq!(names(&first), ["tick"]);
+    let sample = data(&first[0]);
+    // The figures of serverStatus, as the dashboard's tiles read them.
+    assert_eq!(sample["uptime"], 185);
+    assert_eq!(
+        sample["connections"],
+        serde_json::json!({"current": 3, "totalCreated": 17})
+    );
+    assert_eq!(
+        sample["opcounters"],
+        serde_json::json!({"insert": 5, "query": 6, "update": 7, "delete": 8, "getmore": 9,
+                           "command": 10})
+    );
+    assert_eq!(sample["requests"], 1234);
+    assert!(sample["ts"].as_f64().unwrap() > 1.7e9);
+    // A rate needs two samples: none yet.
+    assert_eq!(sample["delta"]["insert"], 0);
+    assert_eq!(sample["delta"]["requests"], 0);
+
+    let second = events_of(feed.as_mut()).unwrap();
+    let waited = began.elapsed();
+    assert!(
+        waited > Duration::from_millis(700) && waited < Duration::from_millis(2500),
+        "the second sample came after {waited:?}"
+    );
+    assert_eq!(names(&second), ["tick"]);
+    assert_eq!(fake.ran("serverStatus").len(), 2);
+    // The feed has a connection of its own: not the one the pages share.
+    assert_eq!(*fake.connections.lock().unwrap(), 2);
+    drop(feed);
+    assert_eq!(app.streams(), 0);
+}
+
+#[test]
+fn a_change_stream_feed_says_what_it_watches_then_each_change_and_kills_its_cursor() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let mut feed = feed_of(
+        &app,
+        &authed("/events/changes/coll?db=shop&coll=orders&fullDocument=updateLookup"),
+    );
+    let opened = events_of(feed.as_mut()).unwrap();
+    assert_eq!(names(&opened), ["watching"]);
+    assert_eq!(
+        data(&opened[0]),
+        serde_json::json!({"scope": "coll", "namespace": "shop.orders",
+                           "options": ["fullDocument"]})
+    );
+    assert_eq!(
+        fake.ran("aggregate"),
+        [doc! {"aggregate": "orders",
+        "pipeline": [{"$changeStream": {"fullDocument": "updateLookup"}}], "cursor": {}}]
+    );
+    assert_eq!(watched(&fake), 1);
+    let cursor = fake.watching.lock().unwrap()[0];
+
+    fake.changes.lock().unwrap().extend([change(1), change(2)]);
+    let changes = events_of(feed.as_mut()).unwrap();
+    assert_eq!(names(&changes), ["change", "change"]);
+    // Canonical Extended JSON: every value names its type.
+    let first = data(&changes[0]);
+    assert_eq!(first["operationType"], "insert");
+    assert_eq!(
+        first["documentKey"]["_id"],
+        serde_json::json!({"$numberInt": "1"})
+    );
+    assert_eq!(
+        first["fullDocument"]["big"],
+        serde_json::json!({"$numberLong": "5000000000"})
+    );
+    assert_eq!(first["_id"], serde_json::json!({"_data": "82000001"}));
+    // Text in a document is text in the JSON: its line break is an escape,
+    // so it cannot end the event's data.
+    assert_eq!(
+        first["fullDocument"]["note"],
+        "</script><script>alert(1)</script>\nsecond line"
+    );
+    assert!(changes[0].data.contains("\\nsecond line"));
+
+    // Each wait for more is one step long, on the feed's cursor.
+    let more = fake.ran("getMore");
+    assert!(!more.is_empty());
+    for one in &more {
+        assert_eq!(
+            one,
+            &doc! {"getMore": cursor, "collection": "orders", "maxTimeMS": 100}
+        );
+    }
+    assert!(fake.ran("killCursors").is_empty());
+    drop(feed);
+    assert_eq!(
+        fake.ran("killCursors"),
+        [doc! {"killCursors": "orders", "cursors": [cursor]}]
+    );
+    assert_eq!(watched(&fake), 0);
+    assert_eq!(app.streams(), 0);
+}
+
+#[test]
+fn a_database_and_the_whole_server_are_watched_through_their_own_cursors() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let mut db = feed_of(&app, &authed("/events/changes/db?db=shop"));
+    assert_eq!(
+        data(&events_of(db.as_mut()).unwrap()[0]),
+        serde_json::json!({"scope": "db", "namespace": "shop", "options": []})
+    );
+    let mut cluster = feed_of(&app, &authed("/events/changes/cluster"));
+    assert_eq!(
+        data(&events_of(cluster.as_mut()).unwrap()[0])["namespace"],
+        "<cluster>"
+    );
+    assert_eq!(
+        fake.ran("aggregate"),
+        [
+            doc! {"aggregate": 1, "pipeline": [{"$changeStream": {}}], "cursor": {}},
+            doc! {"aggregate": 1,
+            "pipeline": [{"$changeStream": {"allChangesForCluster": true}}], "cursor": {}},
+        ]
+    );
+    assert_eq!(db.step(), Step::Idle);
+    drop(db);
+    drop(cluster);
+    // What `getMore` and `killCursors` are told such a cursor is on.
+    for kill in fake.ran("killCursors") {
+        assert_eq!(kill.get_str("killCursors"), Ok("$cmd.aggregate"));
+    }
+    assert_eq!(fake.ran("killCursors").len(), 2);
+    assert_eq!(watched(&fake), 0);
+}
+
+#[test]
+fn a_feed_that_is_refused_or_mistyped_says_why_and_ends() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    // The server refuses the stream: its words, and no cursor.
+    fake.fault("aggregate", Fault::Refuse("the <server> says no"));
+    let mut feed = feed_of(&app, &authed("/events/changes/db?db=shop"));
+    let said = events_of(feed.as_mut()).unwrap();
+    assert_eq!(names(&said), ["failed"]);
+    assert_eq!(
+        data(&said[0]),
+        serde_json::json!({"message": "the <server> says no"})
+    );
+    assert_eq!(events_of(feed.as_mut()), None);
+    drop(feed);
+    assert!(fake.ran("killCursors").is_empty());
+    fake.faults.lock().unwrap().clear();
+
+    // An option that cannot be read: said, and the server is not asked.
+    let before = fake.ran("aggregate").len();
+    let mut feed = feed_of(
+        &app,
+        &authed("/events/changes/db?db=shop&resumeAfter=%3Cnope%3E"),
+    );
+    let said = events_of(feed.as_mut()).unwrap();
+    assert_eq!(names(&said), ["failed"]);
+    assert!(data(&said[0])["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("resumeAfter is not valid Extended JSON"));
+    assert_eq!(events_of(feed.as_mut()), None);
+    assert_eq!(fake.ran("aggregate").len(), before);
+    drop(feed);
+
+    // No reply at all is said too, not a stream that never speaks.
+    fake.fault("serverStatus", Fault::Unreachable("the server is <gone>"));
+    let mut feed = feed_of(&app, &authed("/events/metrics"));
+    let said = events_of(feed.as_mut()).unwrap();
+    assert_eq!(names(&said), ["failed"]);
+    assert!(data(&said[0])["message"]
+        .as_str()
+        .unwrap()
+        .contains("the server is <gone>"));
+    assert_eq!(events_of(feed.as_mut()), None);
+    drop(feed);
+    fake.faults.lock().unwrap().clear();
+
+    // A `getMore` the server refuses ends the feed, and the cursor is
+    // still asked to be killed.
+    let mut feed = feed_of(&app, &authed("/events/changes/db?db=shop"));
+    assert_eq!(names(&events_of(feed.as_mut()).unwrap()), ["watching"]);
+    fake.fault("getMore", Fault::Refuse("the cursor is <lost>"));
+    let said = events_of(feed.as_mut()).unwrap();
+    assert_eq!(
+        data(&said[0]),
+        serde_json::json!({"message": "the cursor is <lost>"})
+    );
+    assert_eq!(events_of(feed.as_mut()), None);
+    drop(feed);
+    assert_eq!(fake.ran("killCursors").len(), 1);
+    assert_eq!(app.streams(), 0);
+}
+
+#[test]
+fn a_stream_the_server_closes_is_said_to_have_ended() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let app = app(&fake);
+    let mut feed = feed_of(&app, &authed("/events/changes/coll?db=shop&coll=orders"));
+    assert_eq!(names(&events_of(feed.as_mut()).unwrap()), ["watching"]);
+    // As after the collection is dropped: the last events, and cursor 0.
+    fake.changes.lock().unwrap().push(doc! {
+        "_id": {"_data": "82FF"}, "operationType": "invalidate",
+    });
+    *fake.closing.lock().unwrap() = true;
+    let last = events_of(feed.as_mut()).unwrap();
+    assert_eq!(names(&last), ["change", "ended"]);
+    assert_eq!(data(&last[0])["operationType"], "invalidate");
+    assert_eq!(
+        data(&last[1]),
+        serde_json::json!({"reason": "The server closed the change stream."})
+    );
+    assert_eq!(events_of(feed.as_mut()), None);
+    drop(feed);
+    // There is no cursor left to kill.
+    assert!(fake.ran("killCursors").is_empty());
+}
+
+#[test]
+fn feeds_beyond_the_cap_are_refused_and_a_closed_one_makes_room() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let mut open: Vec<Box<dyn Feed>> = (0..MOST_STREAMS)
+        .map(|_| feed_of(&app, &authed("/events/metrics")))
+        .collect();
+    assert_eq!(app.streams(), MOST_STREAMS);
+    let over = no_feed(&app, &authed("/events/metrics"));
+    assert_eq!(over.status, 503);
+    assert_eq!(over.header("Retry-After"), Some("5"));
+    assert_eq!(
+        over.body_text(),
+        "the admin console is serving too many live feeds"
+    );
+    // The pages are served all the same.
+    assert_eq!(app.handle(&authed("/")).status, 200);
+    open.pop();
+    assert_eq!(app.streams(), MOST_STREAMS - 1);
+    open.push(feed_of(&app, &authed("/events/changes/cluster")));
+    assert_eq!(no_feed(&app, &authed("/events/metrics")).status, 503);
+    drop(open);
+    assert_eq!(app.streams(), 0);
+
+    // What is not a feed takes no place: no such feed, a scope without its
+    // database, a HEAD, and a method a feed does not answer to.
+    for (url, status) in [
+        ("/events/nothing", 404),
+        ("/events/changes/everything", 404),
+        ("/events/changes/db", 400),
+        ("/events/changes/coll?db=shop", 400),
+    ] {
+        let reply = no_feed(&app, &authed(url));
+        assert_eq!(reply.status, status, "{url}");
+        assert_eq!(reply.content_type, "text/plain; charset=utf-8");
+    }
+    let head = no_feed(
+        &app,
+        &Request::new("HEAD", "/events/metrics").with_header("X-Admin-Token", TOKEN),
+    );
+    assert_eq!(
+        (head.status, head.content_type.as_str()),
+        (200, "text/event-stream")
+    );
+    let post = no_feed(
+        &app,
+        &Request::post("/events/metrics", &[]).with_header("X-Admin-Token", TOKEN),
+    );
+    assert_eq!(
+        (post.status, post.header("Allow")),
+        (405, Some("GET, HEAD"))
+    );
+    assert_eq!(app.streams(), 0);
+    // Without the token there is no feed, as there is no page.
+    assert_eq!(no_feed(&app, &Request::get("/events/metrics")).status, 401);
+    assert_eq!(
+        no_feed(&app, &Request::get("/events/changes/cluster")).status,
+        401
+    );
+}
+
+#[test]
+fn with_access_control_a_feed_needs_a_session_and_is_its_users_own() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    // The token alone opens no feed, and asks the server nothing.
+    for url in [
+        "/events/metrics",
+        "/events/changes/coll?db=shop&coll=orders",
+    ] {
+        let reply = no_feed(&app, &Request::get(url).with_header("Cookie", TOKEN_COOKIE));
+        assert_eq!(
+            (reply.status, reply.header("Location")),
+            (303, Some("/login")),
+            "{url}"
+        );
+        let reply = no_feed(&app, &visit(url, "not-a-session"));
+        assert_eq!(reply.status, 303, "{url}");
+        assert_eq!(no_feed(&app, &Request::get(url)).status, 401);
+    }
+    assert!(fake.ran("aggregate").is_empty() && fake.ran("serverStatus").is_empty());
+    assert_eq!(app.streams(), 0);
+
+    // `reader` may read `shop`: that stream opens, as that user.
+    let reader = log_in(&app, "reader", "reader-pw");
+    let connections = *fake.connections.lock().unwrap();
+    let mut shop = feed_of(
+        &app,
+        &visit("/events/changes/coll?db=shop&coll=orders", &reader),
+    );
+    assert_eq!(names(&events_of(shop.as_mut()).unwrap()), ["watching"]);
+    // On a second connection of the same user, so that its waiting does not
+    // take the turns of the session's pages.
+    assert_eq!(*fake.connections.lock().unwrap(), connections + 1);
+    assert_eq!(app.handle(&visit("/db/shop/orders", &reader)).status, 200);
+    fake.changes.lock().unwrap().push(change(7));
+    assert_eq!(names(&events_of(shop.as_mut()).unwrap()), ["change"]);
+
+    // What `reader` may not see is refused by the server, in its words.
+    for (url, refusal) in [
+        (
+            "/events/changes/coll?db=hr&coll=people",
+            "not authorized on hr to execute command { aggregate: 1 }",
+        ),
+        (
+            "/events/changes/cluster",
+            "not authorized on admin to execute command { aggregate: 1 }",
+        ),
+        (
+            "/events/metrics",
+            "not authorized on admin to execute command { serverStatus: 1 }",
+        ),
+    ] {
+        let mut feed = feed_of(&app, &visit(url, &reader));
+        let said = events_of(feed.as_mut()).unwrap();
+        assert_eq!(names(&said), ["failed"], "{url}");
+        assert_eq!(
+            data(&said[0]),
+            serde_json::json!({"message": refusal}),
+            "{url}"
+        );
+        assert_eq!(events_of(feed.as_mut()), None, "{url}");
+    }
+    assert_eq!(watched(&fake), 1);
+
+    // `root` may see all of it.
+    let root = log_in(&app, "root", "root-pw");
+    let mut figures = feed_of(&app, &visit("/events/metrics", &root));
+    assert_eq!(names(&events_of(figures.as_mut()).unwrap()), ["tick"]);
+    let mut all = feed_of(&app, &visit("/events/changes/cluster", &root));
+    assert_eq!(names(&events_of(all.as_mut()).unwrap()), ["watching"]);
+    drop((shop, figures, all));
+    assert_eq!(watched(&fake), 0);
+    assert_eq!(app.streams(), 0);
+}
+
+#[test]
+fn a_feed_ends_with_its_session() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    let id = log_in(&app, "root", "root-pw");
+    let mut feed = feed_of(
+        &app,
+        &visit("/events/changes/coll?db=shop&coll=orders", &id),
+    );
+    assert_eq!(names(&events_of(feed.as_mut()).unwrap()), ["watching"]);
+    let mut figures = feed_of(&app, &visit("/events/metrics", &id));
+    assert_eq!(names(&events_of(figures.as_mut()).unwrap()), ["tick"]);
+    // For as long as the session lasts the feed goes on.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(feed.step(), Step::Idle);
+
+    // Logged out: within a second each feed says so and is over.
+    let out = app.handle(
+        &Request::post("/logout", &[("admin_token", TOKEN)])
+            .with_header("Cookie", &format!("{TOKEN_COOKIE}; {SESSION}={id}")),
+    );
+    assert_eq!(out.status, 303);
+    let began = Instant::now();
+    for feed in [feed.as_mut(), figures.as_mut()] {
+        let last = events_of(feed).unwrap();
+        assert_eq!(names(&last), ["ended"]);
+        assert_eq!(
+            data(&last[0]),
+            serde_json::json!({"reason": "The session ended. Log in again to go on."})
+        );
+        assert_eq!(events_of(feed), None);
+    }
+    assert!(
+        began.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        began.elapsed()
+    );
+    // Not one more command is run as the user who left, but the one that
+    // lets go of the cursor.
+    let ran = fake.seen.lock().unwrap().len();
+    drop((feed, figures));
+    assert_eq!(fake.seen.lock().unwrap().len(), ran + 1);
+    assert_eq!(fake.ran("killCursors").len(), 1);
+    assert_eq!(watched(&fake), 0);
+
+    // A session that is idle ends, and its feed with it: a feed left open
+    // in a tab is not what keeps a session alive.
+    let idle = Duration::from_millis(600);
+    let app = App::with_session_limits(TOKEN.to_string(), fake.clone(), idle, 4).unwrap();
+    let id = log_in(&app, "root", "root-pw");
+    let mut feed = feed_of(&app, &visit("/events/changes/cluster", &id));
+    assert_eq!(names(&events_of(feed.as_mut()).unwrap()), ["watching"]);
+    let began = Instant::now();
+    assert_eq!(names(&events_of(feed.as_mut()).unwrap()), ["ended"]);
+    assert!(
+        began.elapsed() >= Duration::from_millis(400) && began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    drop(feed);
+    assert_eq!(watched(&fake), 0);
+    assert_eq!(app.streams(), 0);
+    let late = app.handle(&visit("/db", &id));
+    assert_eq!(
+        (late.status, late.header("Location")),
+        (303, Some("/login"))
+    );
+}
+
+/// Ask for the feed at `url` on a new connection; the connection, and what
+/// has been read of the reply so far (its head at least).
+fn open_feed(address: std::net::SocketAddr, url: &str) -> (TcpStream, String) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    stream
+        .write_all(
+            format!("GET {url} HTTP/1.1\r\nHost: {address}\r\nX-Admin-Token: {TOKEN}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut read = String::new();
+    read_to(&mut stream, &mut read, "\r\n\r\n");
+    (stream, read)
+}
+
+/// Read from `stream` into `read` until it holds `needle`; `false` if the
+/// server closed the connection first.
+fn read_on(stream: &mut TcpStream, read: &mut String, needle: &str) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut chunk = [0u8; 4096];
+    while !read.contains(needle) {
+        assert!(
+            Instant::now() < until,
+            "no {needle:?} within 10 s in {read:?}"
+        );
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => read.push_str(&String::from_utf8_lossy(&chunk[..n])),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            // Reset by the server's close: closed all the same.
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn read_to(stream: &mut TcpStream, read: &mut String, needle: &str) {
+    assert!(
+        read_on(stream, read, needle),
+        "closed before {needle:?}: {read:?}"
+    );
+}
+
+fn serving(fake: &Arc<Fake>) -> AdminServer {
+    AdminServer::start_with_token(&AdminOptions::default(), fake.clone(), TOKEN.to_string())
+        .unwrap()
+}
+
+#[test]
+fn the_listener_serves_a_feed_as_server_sent_events_until_the_client_leaves() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let mut server = serving(&fake);
+    let address = server.address();
+    let (mut stream, mut read) = open_feed(address, "/events/changes/coll?db=shop&coll=orders");
+    let head = read.split("\r\n\r\n").next().unwrap().to_string();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.contains("\r\nContent-Type: text/event-stream\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nCache-Control: no-store\r\n"), "{head}");
+    assert!(head.ends_with("\r\nConnection: close"), "{head}");
+    // A stream has no length to state.
+    assert!(
+        !head.to_ascii_lowercase().contains("content-length"),
+        "{head}"
+    );
+    read_to(&mut stream, &mut read, "\"scope\":\"coll\"");
+    read_to(&mut stream, &mut read, "}\n\n");
+    assert!(
+        read.contains("\r\n\r\nretry: 2000\n\nevent: watching\ndata: {"),
+        "{read}"
+    );
+    let said = read.split("event: watching\ndata: ").nth(1).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(said.trim_end()).unwrap(),
+        serde_json::json!({"scope": "coll", "namespace": "shop.orders", "options": []})
+    );
+
+    fake.changes.lock().unwrap().push(change(3));
+    read_to(
+        &mut stream,
+        &mut read,
+        "second line\"\ndata:   }\ndata: }\n\n",
+    );
+    let event = read.split("event: change\n").nth(1).unwrap();
+    // Every line of the event's data is a `data:` line of the one event.
+    let body: Vec<&str> = event.trim_end().split('\n').collect();
+    assert!(
+        body.iter().all(|line| line.starts_with("data: ")),
+        "{event}"
+    );
+    let text: Vec<&str> = body.iter().map(|line| &line[6..]).collect();
+    let sent: serde_json::Value = serde_json::from_str(&text.join("\n")).unwrap();
+    assert_eq!(
+        sent["documentKey"]["_id"],
+        serde_json::json!({"$numberInt": "3"})
+    );
+
+    // The pages are served while the feed is open.
+    assert_eq!(get(address, "/healthz", "").0, 200);
+    assert_eq!(watched(&fake), 1);
+    // The client leaves without a word: the cursor is killed.
+    drop(stream);
+    wait_until("the cursor of a client that left is killed", || {
+        watched(&fake) == 0
+    });
+    assert_eq!(fake.ran("killCursors").len(), 1);
+
+    // A feed that is over closes the connection.
+    fake.fault("aggregate", Fault::Refuse("no"));
+    let (mut stream, mut read) = open_feed(address, "/events/changes/cluster");
+    read_to(
+        &mut stream,
+        &mut read,
+        "event: failed\ndata: {\"message\":\"no\"}\n\n",
+    );
+    assert!(!read_on(&mut stream, &mut read, "never sent"));
+    server.stop();
+}
+
+#[test]
+fn stopping_the_console_ends_its_feeds_at_once() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let mut server = serving(&fake);
+    let address = server.address();
+    let mut open: Vec<(TcpStream, String)> = (0..4)
+        .map(|_| open_feed(address, "/events/changes/db?db=shop"))
+        .collect();
+    open.push(open_feed(address, "/events/metrics"));
+    for (stream, read) in &mut open[..4] {
+        read_to(stream, read, "event: watching\n");
+    }
+    assert_eq!(watched(&fake), 4);
+    let began = Instant::now();
+    server.stop();
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(1500), "stop took {took:?}");
+    // On return no thread of the console holds the server: every cursor is
+    // killed already, and every client finds its stream closed.
+    assert_eq!(watched(&fake), 0);
+    assert_eq!(fake.ran("killCursors").len(), 4);
+    for (stream, read) in &mut open {
+        assert!(!read_on(stream, read, "never sent"));
+    }
+}
+
+#[test]
+fn a_quiet_feed_sends_a_comment_so_that_a_dead_client_is_found_out() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let mut server = serving(&fake);
+    let (mut stream, mut read) = open_feed(server.address(), "/events/changes/db?db=shop");
+    let began = Instant::now();
+    read_to(&mut stream, &mut read, "\n\n: still here\n\n");
+    let waited = began.elapsed();
+    assert!(
+        waited > Duration::from_secs(3) && waited < Duration::from_secs(8),
+        "{waited:?}"
+    );
+    server.stop();
+}
+
+#[test]
+fn a_client_that_does_not_read_is_dropped() {
+    let fake = Fake::with(&[("shop", "orders", numbered(1))]);
+    let mut server = serving(&fake);
+    let address = server.address();
+    // Events as fast as they can be had, a quarter of a megabyte each.
+    *fake.flood.lock().unwrap() = true;
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /events/changes/db?db=shop HTTP/1.1\r\nHost: {address}\r\n\
+                 X-Admin-Token: {TOKEN}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    wait_until("the stream is opened", || !fake.ran("aggregate").is_empty());
+    // Nothing is read. The connection's buffers fill, a write waits its
+    // five seconds, and the client is dropped: the feed's cursor is killed
+    // and the events stop being fetched. Nothing was kept for it meanwhile:
+    // an event is fetched only when the last was written.
+    let until = Instant::now() + Duration::from_secs(40);
+    while watched(&fake) != 0 {
+        assert!(
+            Instant::now() < until,
+            "a client that reads nothing was never dropped"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let fetched = fake.ran("getMore").len();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fake.ran("getMore").len(), fetched);
+    // The console is none the worse.
+    assert_eq!(get(address, "/healthz", "").0, 200);
+    drop(stream);
+    server.stop();
 }
