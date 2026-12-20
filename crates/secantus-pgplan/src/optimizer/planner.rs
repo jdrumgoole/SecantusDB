@@ -50,14 +50,35 @@ struct SortKey {
     nulls_first: bool,
 }
 
+/// What the analysis that lowered the statement found about its WHERE
+/// before planning (`ExplainOptions`' fields of the same names).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Analysed<'a> {
+    /// The `false` pseudoconstants a column `=` distinct constants made
+    /// (`generate_base_implied_equalities_const`): the analysis kept the
+    /// first constant's clause, and each other gates the scan.
+    pub one_time_false: usize,
+    /// The WHERE folded to constant FALSE or NULL: the relation is dummy.
+    pub dummy_relation: bool,
+    /// Each top-level `col IN (...)`'s stored field and its list's length,
+    /// NULL elements included: the lowered filter drops the NULLs, which
+    /// select nothing, but `estimate_array_length` counts them in the cost.
+    pub in_lengths: &'a [(String, usize)],
+}
+
 /// Plan `select`, which [`super::routes`] took, over the catalog's picture
 /// of its table; `pattern` gives a lowered pattern match's pattern.
 pub fn plan_select(
     select: &Select,
+    analysed: Analysed<'_>,
     catalog: &dyn PlannerCatalog,
     pattern: &PatternOf,
 ) -> Result<Planned, Decline> {
     let unmodelled = |what: &str| Decline::Unmodelled(what.to_string());
+    if analysed.dummy_relation {
+        return Err(unmodelled("a dummy relation"));
+    }
+    let one_time_false = analysed.one_time_false > 0;
     let table = select.table.as_str();
     let rel_info = catalog.relation_info(table)?;
     let settings = catalog.settings();
@@ -101,13 +122,27 @@ pub fn plan_select(
     // `set_baserel_size_estimates`.
     let selectivity =
         selectivity_of(&clauses, None).ok_or_else(|| unmodelled("the WHERE's selectivity"))?;
-    let rows = costsize::clamp_row_est(rel_info.tuples * selectivity);
-    let quals = clausesel::cost_quals(&clauses).ok_or_else(|| unmodelled("a clause's cost"))?;
+    // A `false` clause's selectivity is 0.
+    let rows =
+        costsize::clamp_row_est(rel_info.tuples * if one_time_false { 0.0 } else { selectivity });
+    let mut quals = clausesel::cost_quals(&clauses).ok_or_else(|| unmodelled("a clause's cost"))?;
+    for (field, q) in &mut quals {
+        if let Qual::In(len, nonnull) = q {
+            if let Some((_, full)) = analysed
+                .in_lengths
+                .iter()
+                .find(|(f, n)| f == field && *n > *len)
+            {
+                *q = Qual::In(*full, *nonnull);
+            }
+        }
+    }
 
     let mut info = PlannerInfo {
         rels: vec![None, None],
         tuple_fraction: 1.0,
         settings,
+        one_time_false,
         ..PlannerInfo::default()
     };
     info.quals = clauses
@@ -199,9 +234,14 @@ pub fn plan_select(
     let mut opt_of = Vec::new();
     for (pos, ix) in rel_info.indexes.iter().enumerate() {
         // A partial index serves only a query that implies its predicate
-        // (`check_index_predicates`), which slice 1 does not prove.
+        // (`check_index_predicates`); `predtest` proves that over printed
+        // quals, which the port does not print yet, so its table is left
+        // to the old planner rather than planned without the index.
         if ix.predicate.is_some() {
-            continue;
+            return Err(Decline::UnsupportedIndex(format!(
+                "partial index {} (its predicate is not proved yet)",
+                ix.name
+            )));
         }
         let names: Vec<String> = ix.columns.iter().map(|c| c.field.clone()).collect();
         let Some(lead) = names.first().cloned() else {
@@ -474,10 +514,22 @@ pub fn plan_select(
     let cheapest_total = cheapest(&pathlist).ok_or_else(|| unmodelled("a scan path"))?;
 
     // `create_ordered_paths`.
+    // The target list's width: each selected column, and once each ORDER
+    // BY column the list does not select, its resjunk entry, which stays
+    // even when a WHERE fixes the key and no Sort reads it.
+    let mut resjunk: Vec<&str> = Vec::new();
+    for k in &select.order {
+        let f = k.field.as_str();
+        if !select.columns.iter().any(|(_, g)| g == f) && !resjunk.contains(&f) {
+            resjunk.push(f);
+        }
+    }
     let width: i64 = select
         .columns
         .iter()
-        .filter_map(|(_, f)| column(f).map(|c| c.avg_width))
+        .map(|(_, f)| f.as_str())
+        .chain(resjunk)
+        .filter_map(|f| column(f).map(|c| c.avg_width))
         .sum();
     let mut ordered: Vec<Path> = Vec::new();
     if info.query_pathkeys.is_empty() {
@@ -488,7 +540,7 @@ pub fn plan_select(
                 add_path(&mut ordered, path.clone(), consider_startup);
             } else if i == cheapest_total {
                 let input = path.common();
-                let sort = crate::joincost::cost_sort_disabled(
+                let sort = crate::joincost::cost_sort_with(
                     input.total_cost,
                     input.rows,
                     width,
@@ -498,6 +550,7 @@ pub fn plan_select(
                     } else {
                         DISABLE_COST
                     },
+                    settings.work_mem_kb as f64 * 1024.0,
                 );
                 let sorted = Path::Sort {
                     common: PathCommon {
@@ -513,10 +566,12 @@ pub fn plan_select(
         }
     }
 
-    // `create_limit_path` over each, then the cheapest in total.
+    // `create_limit_path` over each when `limit_needed` (a LIMIT, or an
+    // OFFSET other than 0), then the cheapest in total.
+    let limit_needed = limit.is_some() || select.offset > 0;
     let mut finals: Vec<Path> = Vec::new();
     for path in ordered {
-        let path = match limit {
+        let path = match limit_needed.then(|| limit.unwrap_or(f64::INFINITY)) {
             Some(count) => {
                 let c = path.common().clone();
                 let (startup, total, out) = crate::joincost::limit_adjusted(
@@ -818,7 +873,7 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
     let all: Vec<u32> = rel.baserestrictinfo.clone();
     let rest =
         |used: &[u32]| -> Vec<u32> { all.iter().copied().filter(|s| !used.contains(s)).collect() };
-    match path {
+    let plan = match path {
         Path::SeqScan(c) => Plan::SeqScan {
             costs: costs(c),
             relid: rel.relid,
@@ -884,24 +939,80 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
         } => Plan::Result {
             costs: costs(common),
             one_time_filter: Vec::new(),
+            one_time_false: false,
+            input: None,
         },
+    };
+    // `create_gating_plan`: a scan under a pseudoconstant is gated by a
+    // Result with the scan's own costs and size.
+    match path {
+        Path::SeqScan(_) | Path::IndexScan { .. } | Path::BitmapHeapScan { .. }
+            if info.one_time_false =>
+        {
+            let costs = match &plan {
+                Plan::SeqScan { costs, .. }
+                | Plan::IndexScan { costs, .. }
+                | Plan::BitmapHeapScan { costs, .. } => *costs,
+                _ => unreachable!("a scan path makes a scan plan"),
+            };
+            Plan::Result {
+                costs,
+                one_time_filter: Vec::new(),
+                one_time_false: true,
+                input: Some(Box::new(plan)),
+            }
+        }
+        _ => plan,
     }
 }
 
 impl Planned {
+    /// The top plan node's estimates.
+    pub fn plan_costs(&self) -> PlanCosts {
+        match &self.plan {
+            Plan::SeqScan { costs, .. }
+            | Plan::IndexScan { costs, .. }
+            | Plan::BitmapHeapScan { costs, .. }
+            | Plan::BitmapIndexScan { costs, .. }
+            | Plan::BitmapAnd { costs, .. }
+            | Plan::BitmapOr { costs, .. }
+            | Plan::Sort { costs, .. }
+            | Plan::IncrementalSort { costs, .. }
+            | Plan::Limit { costs, .. }
+            | Plan::Result { costs, .. } => *costs,
+        }
+    }
+
     /// The plan as EXPLAIN's node lines draw it, without the quals: each
     /// node's name, its relation or index, and `(cost=s..t rows=r
-    /// width=w)`, a child indented under its parent with `->`.
-    pub fn summary(&self) -> String {
+    /// width=w)`, a child indented under its parent with `->`. The
+    /// relation is named as `ExplainTargetRel` names it: bare, or
+    /// schema-qualified under VERBOSE, then its alias where it has one
+    /// that is not its name.
+    pub fn summary(&self, verbose: bool, alias: Option<&str>) -> String {
         let rel = self.info.rels.get(RELID).and_then(Option::as_ref);
+        let stored = rel.map_or("?", |r| r.table.as_str());
+        let relname = stored.rsplit('.').next().unwrap_or(stored);
+        let mut table = if verbose {
+            if stored.contains('.') {
+                stored.to_string()
+            } else {
+                format!("public.{stored}")
+            }
+        } else {
+            relname.to_string()
+        };
+        if let Some(a) = alias.filter(|a| *a != relname) {
+            table.push(' ');
+            table.push_str(a);
+        }
         let mut out = String::new();
-        draw(&self.plan, rel, 0, &mut out);
+        draw(&self.plan, rel, &table, 0, &mut out);
         out
     }
 }
 
-fn draw(plan: &Plan, rel: Option<&RelOptInfo>, depth: usize, out: &mut String) {
-    let table = rel.map_or("?", |r| r.table.as_str());
+fn draw(plan: &Plan, rel: Option<&RelOptInfo>, table: &str, depth: usize, out: &mut String) {
     let index_name = |i: usize| {
         rel.and_then(|r| r.indexes.get(i))
             .map_or("?", |ix| ix.name.as_str())
@@ -948,7 +1059,11 @@ fn draw(plan: &Plan, rel: Option<&RelOptInfo>, depth: usize, out: &mut String) {
             ("Incremental Sort".into(), costs, vec![input.as_ref()])
         }
         Plan::Limit { costs, input, .. } => ("Limit".into(), costs, vec![input.as_ref()]),
-        Plan::Result { costs, .. } => ("Result".into(), costs, vec![]),
+        Plan::Result { costs, input, .. } => (
+            "Result".into(),
+            costs,
+            input.iter().map(|p| p.as_ref()).collect(),
+        ),
     };
     if depth > 0 {
         out.push_str(&" ".repeat(depth * 6 - 4));
@@ -963,6 +1078,269 @@ fn draw(plan: &Plan, rel: Option<&RelOptInfo>, depth: usize, out: &mut String) {
         costs.width
     ));
     for c in children {
-        draw(c, rel, depth + 1, out);
+        draw(c, rel, table, depth + 1, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimizer::plancat::{
+        ColumnFacts, ColumnInfo, IndexColumn, IndexOptInfo, PlannerSettings,
+    };
+    use crate::{Distinct, OrderKey};
+    use bson::{doc, Document};
+
+    /// `e (a int, b text)` never analysed: `estimate_rel_size`'s 10 pages
+    /// at its 36-byte rows' density, 1270 tuples, as PostgreSQL 15 plans
+    /// `select * from e` (`Seq Scan on e (cost=0.00..22.70 rows=1270
+    /// width=36)`).
+    struct Never {
+        indexes: Vec<IndexOptInfo>,
+        settings: PlannerSettings,
+    }
+
+    impl Never {
+        fn new() -> Self {
+            Never {
+                indexes: Vec::new(),
+                settings: PlannerSettings::default(),
+            }
+        }
+    }
+
+    impl PlannerCatalog for Never {
+        fn relation_info(&self, _table: &str) -> Result<RelationInfo, Decline> {
+            let column = |field: &str, pg_type: &str, avg_width: i64, numeric: bool| ColumnInfo {
+                field: field.into(),
+                pg_type: pg_type.into(),
+                avg_width,
+                stats: None,
+                slots: None,
+                unique: false,
+                facts: ColumnFacts {
+                    numeric,
+                    string: !numeric,
+                    ..ColumnFacts::default()
+                },
+                unmodelled: false,
+            };
+            Ok(RelationInfo {
+                pages: 10.0,
+                tuples: 1270.0,
+                allvisfrac: 0.0,
+                columns: vec![column("a", "int4", 4, true), column("b", "text", 32, false)],
+                indexes: self.indexes.clone(),
+            })
+        }
+        fn actual_range(&self, _table: &str, _field: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+            None
+        }
+        fn settings(&self) -> PlannerSettings {
+            self.settings
+        }
+        fn stats_key(&self, _pg_type: &str, value: &Bson) -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            doc! { "v": value.clone() }.to_writer(&mut out).ok()?;
+            Some(out)
+        }
+        fn written_bound(&self, _: &str, _: &str, _: Op, _: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    fn select(columns: &[&str], filter: Document, order: &[&str]) -> Select {
+        Select {
+            table: "e".into(),
+            windows: vec![],
+            sub: None,
+            series: None,
+            join: None,
+            columns: columns
+                .iter()
+                .map(|c| (c.to_string(), c.to_string()))
+                .collect(),
+            casts: vec![None; columns.len()],
+            filter,
+            residual: None,
+            order: order
+                .iter()
+                .map(|f| OrderKey {
+                    field: f.to_string(),
+                    ascending: true,
+                    nulls: Nulls::Last,
+                    jsonb: false,
+                    bpchar: false,
+                    expr: None,
+                })
+                .collect(),
+            limit: None,
+            offset: 0,
+            with_ties: false,
+            distinct: Distinct::None,
+            lock: None,
+            lock_clauses: vec![],
+            sort_input: vec![],
+            order_targets: vec![],
+        }
+    }
+
+    fn no_pattern() -> impl Fn(&str, &str, bool, bool) -> Option<(String, bool, bool)> {
+        |_: &str, _: &str, _: bool, _: bool| None
+    }
+
+    fn plan(s: &Select, analysed: Analysed<'_>, catalog: &Never) -> Planned {
+        plan_select(s, analysed, catalog, &no_pattern()).expect("planned")
+    }
+
+    fn lines(p: &Planned) -> Vec<String> {
+        p.summary(false, None).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn an_offset_alone_is_a_limit_over_the_scan() {
+        // `adjust_limit_rows_costs` with no count: the offset's share of the
+        // run is startup, and the rows past it are returned.
+        let mut s = select(&["a", "b"], doc! {}, &[]);
+        s.offset = 990;
+        let p = plan(&s, Analysed::default(), &Never::new());
+        assert_eq!(
+            lines(&p),
+            [
+                "Limit  (cost=17.70..22.70 rows=280 width=36)",
+                "  ->  Seq Scan on e  (cost=0.00..22.70 rows=1270 width=36)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_order_by_column_not_selected_is_in_the_width() {
+        // Its resjunk target entry: `a` (4) and `b` (32).
+        let s = select(&["a"], doc! {}, &["b"]);
+        let p = plan(&s, Analysed::default(), &Never::new());
+        assert!(lines(&p).iter().all(|l| l.ends_with("width=36)")), "{p:?}");
+        // Even when an `= constant` fixes the key and no Sort reads it.
+        let s = select(&["a"], doc! { "b": "v1" }, &["b"]);
+        let p = plan(&s, Analysed::default(), &Never::new());
+        assert_eq!(lines(&p).len(), 1);
+        assert!(lines(&p)[0].starts_with("Seq Scan on e "));
+        assert!(lines(&p)[0].ends_with("width=36)"));
+    }
+
+    #[test]
+    fn a_false_pseudoconstant_gates_the_scan_with_its_costs() {
+        let s = select(&["a", "b"], doc! { "a": 1 }, &[]);
+        let gated = plan(
+            &s,
+            Analysed {
+                one_time_false: 1,
+                ..Analysed::default()
+            },
+            &Never::new(),
+        );
+        let l = lines(&gated);
+        assert_eq!(l.len(), 2);
+        let scan = l[1].trim_start().trim_start_matches("->  ");
+        assert!(scan.starts_with("Seq Scan on e  (cost=0.00..25.88 rows=1 "));
+        assert_eq!(l[0], scan.replacen("Seq Scan on e", "Result", 1));
+    }
+
+    #[test]
+    fn a_dummy_relation_is_declined() {
+        let s = select(&["a"], doc! {}, &[]);
+        let analysed = Analysed {
+            dummy_relation: true,
+            ..Analysed::default()
+        };
+        assert!(matches!(
+            plan_select(&s, analysed, &Never::new(), &no_pattern()),
+            Err(Decline::Unmodelled(_))
+        ));
+    }
+
+    #[test]
+    fn an_in_lists_nulls_are_costed() {
+        // `a in (1, null, 3)`: 3 elements at half an operator each.
+        let s = select(&["a", "b"], doc! { "a": { "$in": [1, 3] } }, &[]);
+        let without = plan(&s, Analysed::default(), &Never::new());
+        assert!(lines(&without)[0].contains("cost=0.00..25.88 "));
+        let in_lengths = [("a".to_string(), 3)];
+        let with = plan(
+            &s,
+            Analysed {
+                in_lengths: &in_lengths,
+                ..Analysed::default()
+            },
+            &Never::new(),
+        );
+        assert!(lines(&with)[0].contains("cost=0.00..27.46 "), "{with:?}");
+    }
+
+    #[test]
+    fn a_sort_past_work_mem_is_external() {
+        let s = select(&["a", "b"], doc! {}, &["b"]);
+        let in_memory = plan(&s, Analysed::default(), &Never::new());
+        let mut small = Never::new();
+        small.settings.work_mem_kb = 64;
+        let external = plan(&s, Analysed::default(), &small);
+        let startup = |p: &Planned| p.plan_costs().startup;
+        assert!(startup(&external) > startup(&in_memory));
+        assert_eq!(
+            format!("{:.2}", startup(&in_memory)),
+            format!(
+                "{:.2}",
+                crate::joincost::cost_sort(22.70, 1270.0, 36, None).0
+            )
+        );
+    }
+
+    #[test]
+    fn a_partial_index_declines_the_table() {
+        let mut catalog = Never::new();
+        catalog.indexes.push(IndexOptInfo {
+            name: "e_part".into(),
+            kind: IndexKind::Btree,
+            columns: vec![IndexColumn {
+                field: "a".into(),
+                descending: false,
+                nulls_first: false,
+            }],
+            include: vec![],
+            unique: false,
+            pages: 2.0,
+            tuples: 100.0,
+            tree_height: 0,
+            predicate: Some("b = 'v1'".into()),
+        });
+        let s = select(&["a"], doc! { "b": "v1" }, &[]);
+        assert!(matches!(
+            plan_select(&s, Analysed::default(), &catalog, &no_pattern()),
+            Err(Decline::UnsupportedIndex(_))
+        ));
+    }
+
+    #[test]
+    fn the_relation_is_named_as_explain_names_it() {
+        let s = select(&["a"], doc! {}, &[]);
+        let p = plan(&s, Analysed::default(), &Never::new());
+        let first = |p: &Planned, verbose, alias| {
+            p.summary(verbose, alias)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert!(first(&p, false, None).starts_with("Seq Scan on e  "));
+        assert!(first(&p, true, None).starts_with("Seq Scan on public.e  "));
+        assert!(first(&p, false, Some("x")).starts_with("Seq Scan on e x  "));
+        assert!(first(&p, true, Some("x")).starts_with("Seq Scan on public.e x  "));
+        assert!(first(&p, false, Some("e")).starts_with("Seq Scan on e  "));
+        // A temporary table, or one in another schema on the search path, is
+        // named bare and qualified under VERBOSE.
+        let mut t = select(&["a"], doc! {}, &[]);
+        t.table = "pg_temp_3.e".into();
+        let p = plan(&t, Analysed::default(), &Never::new());
+        assert!(first(&p, false, None).starts_with("Seq Scan on e  "));
+        assert!(first(&p, true, None).starts_with("Seq Scan on pg_temp_3.e  "));
     }
 }

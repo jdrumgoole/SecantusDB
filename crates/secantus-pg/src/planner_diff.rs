@@ -52,28 +52,60 @@ fn sink() -> Option<&'static Mutex<std::fs::File>> {
     .as_ref()
 }
 
+thread_local! {
+    /// Set while an EXPLAIN recorded by [`PgHandler::planner_diff`] runs.
+    static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held for the rest of an EXPLAIN whose diff line was written: the old
+/// planner re-enters EXPLAIN for some statements (a `security_barrier`
+/// view read alone, an aggregate under a LIMIT) with a rewritten inner
+/// statement, which is not the statement the client sent and records
+/// nothing.
+pub(crate) struct Recording(());
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        RECORDING.with(|r| r.set(false));
+    }
+}
+
 impl PgHandler {
     /// Under `diff`, record the port's plan of the EXPLAINed `inner`: its
-    /// plan as EXPLAIN's node lines, or why the port did not plan it.
+    /// plan as EXPLAIN's node lines, or why the port did not plan it. The
+    /// caller holds what this returns until its EXPLAIN is answered.
+    #[must_use]
     pub(crate) fn planner_diff(
         &self,
         inner: &Statement,
         options: &secantus_pgplan::ExplainOptions,
-    ) {
+    ) -> Option<Recording> {
         let analyze = options.analyze;
-        if mode() != PlannerMode::Diff {
-            return;
+        if mode() != PlannerMode::Diff || RECORDING.with(|r| r.get()) {
+            return None;
         }
         let Statement::Select(select) = inner else {
-            return;
+            return None;
         };
-        let Some(sink) = sink() else {
-            return;
+        let sink = sink()?;
+        RECORDING.with(|r| r.set(true));
+        let recording = Recording(());
+        // A `security_barrier` view stays the subquery it is (slice 5).
+        let barrier = options.barrier_read.is_some() || options.barrier_join.is_some();
+        let routed = if barrier {
+            Err(optimizer::NotRouted::Source)
+        } else {
+            optimizer::routes(select, true, analyze)
         };
-        let new = match optimizer::routes(select, true, analyze) {
+        let new = match routed {
             Err(why) => bson::doc! { "not_routed": format!("{why:?}") },
             Ok(()) => match planner::plan_select(
                 select,
+                planner::Analysed {
+                    one_time_false: options.one_time_false,
+                    dummy_relation: options.dummy_relation,
+                    in_lengths: &options.scan_in_lengths,
+                },
                 &ServerCatalog::new(self),
                 // The pattern behind each lowered `$regex`, from this
                 // EXPLAIN's own list (`scan_estimate::explain_pattern` reads
@@ -91,7 +123,9 @@ impl PgHandler {
                         .map(|p| (p.pattern.clone(), p.insensitive, p.is_regex))
                 },
             ) {
-                Ok(planned) => bson::doc! { "plan": planned.summary() },
+                Ok(planned) => bson::doc! {
+                    "plan": planned.summary(options.verbose, options.scan_alias.as_deref())
+                },
                 Err(decline) => bson::doc! { "declined": format!("{decline:?}") },
             },
         };
@@ -110,5 +144,6 @@ impl PgHandler {
         if let Err(e) = writeln!(f, "{text}") {
             eprintln!("secantusd-pg: writing the planner diff: {e}");
         }
+        Some(recording)
     }
 }

@@ -121,8 +121,8 @@ fn sort_cost(input_total: f64, rows: f64) -> (f64, f64) {
 
 /// `tuplesort_merge_order` for `work_mem`: the tapes a merge pass reads,
 /// a tape's buffer and a merge buffer (32 blocks) each, at least 6.
-fn tuplesort_merge_order() -> f64 {
-    let order = (WORK_MEM_BYTES / (2.0 * 8192.0 + 32.0 * 8192.0)).floor();
+fn tuplesort_merge_order(work_mem_bytes: f64) -> f64 {
+    let order = (work_mem_bytes / (2.0 * 8192.0 + 32.0 * 8192.0)).floor();
     order.clamp(6.0, 500.0)
 }
 
@@ -147,6 +147,19 @@ pub fn cost_sort_disabled(
     limit: Option<f64>,
     disable: f64,
 ) -> (f64, f64) {
+    cost_sort_with(input_total, tuples, width, limit, disable, WORK_MEM_BYTES)
+}
+
+/// [`cost_sort_disabled`] under a `work_mem` of `work_mem_bytes`
+/// (`sort_mem`), as the session sets it.
+pub fn cost_sort_with(
+    input_total: f64,
+    tuples: f64,
+    width: i64,
+    limit: Option<f64>,
+    disable: f64,
+    work_mem_bytes: f64,
+) -> (f64, f64) {
     let input_bytes = relation_byte_size(tuples, width);
     let n = tuples.max(2.0);
     let comparison = 2.0 * CPU_OPERATOR_COST;
@@ -154,10 +167,10 @@ pub fn cost_sort_disabled(
         Some(l) if l > 0.0 && l < n => (l, relation_byte_size(l, width)),
         _ => (n, input_bytes),
     };
-    let startup = if output_bytes > WORK_MEM_BYTES {
+    let startup = if output_bytes > work_mem_bytes {
         let npages = (input_bytes / 8192.0).ceil();
-        let nruns = input_bytes / WORK_MEM_BYTES;
-        let order = tuplesort_merge_order();
+        let nruns = input_bytes / work_mem_bytes;
+        let order = tuplesort_merge_order(work_mem_bytes);
         let log_runs = if nruns > order {
             (nruns.ln() / order.ln()).ceil()
         } else {
@@ -165,7 +178,7 @@ pub fn cost_sort_disabled(
         };
         let accesses = 2.0 * npages * log_runs;
         comparison * n * crate::costsize::pg_log2(n) + accesses * (0.75 + RANDOM_PAGE_COST * 0.25)
-    } else if n > 2.0 * output_tuples || input_bytes > WORK_MEM_BYTES {
+    } else if n > 2.0 * output_tuples || input_bytes > work_mem_bytes {
         comparison * n * crate::costsize::pg_log2(2.0 * output_tuples)
     } else {
         comparison * n * crate::costsize::pg_log2(n)

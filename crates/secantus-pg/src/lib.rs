@@ -52238,7 +52238,7 @@ impl PgHandler {
                 "a join or CTE source reached execution on its own".into(),
             ))),
             Statement::Explain { inner, options } => {
-                self.planner_diff(&inner, &options);
+                let _recording = self.planner_diff(&inner, &options);
                 let limit_over = explain::take_limit_over();
                 // A plain aggregate returns one row: under a LIMIT or an
                 // OFFSET it is drawn and priced as without them, under a
