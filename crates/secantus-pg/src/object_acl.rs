@@ -331,8 +331,22 @@ impl PgHandler {
         Bson::Array(items)
     }
 
-    /// The owner a schema's catalog row names: the one CREATE SCHEMA recorded,
-    /// `pg_database_owner` for `public`, the bootstrap superuser otherwise.
+    /// The owner a schema's catalog row names (`nspowner`): the one CREATE
+    /// SCHEMA (or ALTER SCHEMA ... OWNER TO) recorded, else `pg_database_owner`
+    /// for `public` (since PostgreSQL 15) and the bootstrap superuser for
+    /// the schemas initdb makes.
+    pub(crate) fn schema_owner(&self, name: &str) -> String {
+        self.schema_owner_name(name).unwrap_or_else(|| {
+            if name == "public" {
+                "pg_database_owner".to_string()
+            } else {
+                "postgres".to_string()
+            }
+        })
+    }
+
+    /// The owner CREATE SCHEMA or ALTER SCHEMA recorded for a schema, if
+    /// any ([`Self::schema_owner`] has the built-in schemas' too).
     pub(crate) fn schema_owner_name(&self, name: &str) -> Option<String> {
         self.type_catalog_docs(Self::SCHEMA_COLLECTION)
             .ok()
@@ -347,14 +361,7 @@ impl PgHandler {
     /// function at CREATE; the login role for one made before that was.
     fn object_owner(&self, kind: &str, name: &str) -> String {
         let recorded = match kind {
-            "schema" => self
-                .type_catalog_docs(Self::SCHEMA_COLLECTION)
-                .ok()
-                .and_then(|docs| {
-                    docs.iter()
-                        .find(|d| d.get_str("_id") == Ok(name))
-                        .and_then(|d| d.get_str("owner").ok().map(str::to_string))
-                }),
+            "schema" => Some(self.schema_owner(name)),
             "sequence" => self
                 .sequence_doc(name)
                 .ok()

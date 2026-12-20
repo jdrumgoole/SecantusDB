@@ -128,9 +128,7 @@ impl PgHandler {
             return Ok(());
         }
         let (schema, _) = secantus_pgplan::schemas::split_key(key);
-        let schema_owner = self
-            .schema_owner_name(&schema)
-            .unwrap_or_else(|| self.session_user_name());
+        let schema_owner = self.schema_owner(&schema);
         if self.current_role_owns(&schema_owner) {
             return Ok(());
         }

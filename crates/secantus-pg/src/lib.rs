@@ -29411,13 +29411,7 @@ impl PgHandler {
                         d.insert(f("oid"), Bson::Int64(oid));
                         // `public` belongs to `pg_database_owner` since 15; a
                         // schema CREATE SCHEMA made, to the role it names.
-                        let owner = self.schema_owner_name(&name).unwrap_or_else(|| {
-                            if name == "public" {
-                                "pg_database_owner".to_string()
-                            } else {
-                                "postgres".to_string()
-                            }
-                        });
+                        let owner = self.schema_owner(&name);
                         let owner_oid = roles
                             .iter()
                             .find(|r| r.name == owner)
@@ -57586,9 +57580,7 @@ impl PgHandler {
                     }
                     if let (Some(schema), "REINDEX SCHEMA") = (&schema, command.as_str()) {
                         if secantus_pgplan::schemas::schema_exists(schema) {
-                            let owner = self
-                                .schema_owner_name(schema)
-                                .unwrap_or_else(|| self.session_user_name());
+                            let owner = self.schema_owner(schema);
                             if !self.current_role_owns(&owner) {
                                 return Err(Self::user_error(
                                     "42501",

@@ -35,3 +35,10 @@ CASCADE), and `REVOKE GRANT OPTION FOR` keeps the privilege.
   the session went on acting as that role, where PostgreSQL puts back the
   role in effect before the block (ROLLBACK TO SAVEPOINT already did).
   (`tests/backlog/test_rp_owner_checks.py::test_a_set_role_ends_with_its_block`)
+- A schema with no recorded owner (`public`, and the schemas initdb makes)
+  was owned, for the ownership and grantor checks, by whoever was logged
+  in. It is `pg_database_owner` for `public` and the bootstrap superuser
+  otherwise, as `pg_namespace` already showed, so a superuser's
+  `grant create on schema public to public` records `pg_database_owner`
+  as its grantor, as PostgreSQL's does.
+  (`tests/backlog/test_rp_batch26.py::test_scenario[schema privileges]`)
