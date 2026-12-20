@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+{# What `currentOp` (with `$all`) answers to whoever is logged in: the
+   connections, and the operation each is running. The table fetches itself
+   again every five seconds, and when an operation was killed. #}
+<p class="modal-meta">
+  What the server is doing now, from <code>currentOp</code>. The table
+  refreshes every 5 seconds. <strong>Kill</strong> sends <code>killOp</code>
+  for one operation: the server interrupts it at its next check, and the
+  connection it ran on stays open. Rows marked
+  <span class="badge">this console</span> are the console's own pages and
+  feeds.
+</p>
+
+{% if error %}
+  <div class="error">{{ error }}</div>
+{% endif %}
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Connection</th>
+      <th>Client</th>
+      <th>User</th>
+      <th>Operation</th>
+      <th>Running</th>
+      <th>opid</th>
+      <th class="doc-actions-col">Actions</th>
+    </tr>
+  </thead>
+  {% include "partials/connections_rows.html" %}
+</table>
+
+<div id="modal"></div>
+{% endblock %}

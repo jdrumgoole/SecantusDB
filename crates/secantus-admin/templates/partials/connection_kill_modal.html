@@ -1,0 +1,66 @@
+{# The kill confirmation. htmx loads it into ``#modal``. What to type is
+   read from ``data-confirm``, never written into the Alpine expression. #}
+<div
+  class="modal-overlay"
+  x-data="{ confirm: '' }"
+  data-confirm="{{ opid }}"
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Kill operation</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <div class="modal-body">
+      {% if row %}
+      <p>
+        About to send <code>killOp</code> for operation <code>{{ opid }}</code>
+        on <code>{{ row.desc }}</code>{% if row.client %} from <code>{{ row.client }}</code>{% endif %}{% if row.command %}
+        (<code>{{ row.command }}</code>{% if row.ns %} on <code>{{ row.ns }}</code>{% endif %}){% endif %}.
+        The server interrupts it at its next check; the connection stays open.
+      </p>
+      {% if row.own %}
+      <div class="flash flash-warn">
+        This is one of the admin console's own operations: killing it ends the
+        page or the live feed that is running it.
+      </div>
+      {% endif %}
+      {% else %}
+      <p>
+        Operation <code>{{ opid }}</code> is no longer running. <code>killOp</code>
+        can still be sent; the server answers the same either way.
+      </p>
+      {% endif %}
+      <p>Type the opid <code>{{ opid }}</code> to confirm:</p>
+      <input
+        type="text"
+        class="confirm-input"
+        x-model="confirm"
+        autocomplete="off"
+        autofocus
+      />
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Cancel</button>
+        <button
+          type="button"
+          class="btn-danger"
+          x-bind:disabled="confirm !== $root.dataset.confirm"
+          hx-delete="/connections/{{ opid }}"
+          hx-swap="none"
+          hx-on::after-request="if(event.detail.successful) closeModal()"
+        >Kill operation</button>
+      </div>
+    </div>
+  </div>
+</div>

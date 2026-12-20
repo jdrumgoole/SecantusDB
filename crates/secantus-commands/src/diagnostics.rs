@@ -1625,7 +1625,8 @@ mod tests {
         assert_eq!(during.get_str("op").unwrap(), "bulkWrite");
         assert_eq!(during.get_str("ns").unwrap(), "d.c");
         assert_eq!(during.get_document("command").unwrap(), &doc! {"update": 0});
-        assert_eq!(during.get_i64("opid"), before.get_i64("opid"));
+        assert!(before.get("opid").is_some());
+        assert_eq!(during.get("opid"), before.get("opid"));
         assert!(during.get_i64("microsecs_running").unwrap() < 20_000);
         drop(listed);
         let after = row(&ops);

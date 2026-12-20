@@ -30,7 +30,9 @@ use crate::render::Templates;
 use crate::session::Login;
 
 mod indexes;
+mod ops;
 mod query;
+mod users;
 mod writes;
 
 /// mongod's `Unauthorized`: the server's access control said no.

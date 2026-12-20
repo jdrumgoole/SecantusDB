@@ -1,0 +1,48 @@
+{# A role's own privileges and the roles it inherits, to replace
+   (``updateRole``). A refusal comes back as this modal again, with what
+   was typed and the server's reason. #}
+<div
+  class="modal-overlay"
+  x-data
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Edit role</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <form
+      class="modal-body"
+      hx-post="/roles/{{ db_name | uri }}/{{ role_name | uri }}"
+      hx-swap="none"
+    >
+      <p class="modal-meta">Role: <code>{{ role_name }}@{{ db_name }}</code></p>
+      {% if error %}
+        <div class="error">{{ error }}</div>
+      {% endif %}
+      <label class="filter-label">
+        Privileges (Extended JSON array)
+        <textarea name="privileges" rows="8">{{ privileges }}</textarea>
+      </label>
+      <label class="filter-label">
+        Inherited roles (Extended JSON array)
+        <textarea name="roles" rows="4">{{ roles }}</textarea>
+      </label>
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+</div>

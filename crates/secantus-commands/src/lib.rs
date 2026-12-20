@@ -3432,15 +3432,23 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
     if !ctx.require_auth {
         return Ok(());
     }
-    let authenticated = ctx
-        .conn_auth
-        .as_ref()
-        .map(|a| {
+    let logged_in = || {
+        ctx.conn_auth.as_ref().is_some_and(|a| {
             a.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_authenticated()
         })
-        .unwrap_or(false);
+    };
+    // Working out a user's privileges is also what finds that its record
+    // is gone, which logs it out: so before the login check, and for a
+    // command that needs no login too (`connectionStatus` then lists no
+    // user, as mongod's does).
+    let az = if logged_in() {
+        Some(rbac::effective(ctx)?)
+    } else {
+        None
+    };
+    let authenticated = logged_in();
 
     if !authenticated {
         if is_pre_auth_command(name)
@@ -3456,7 +3464,10 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
             format!("Command {name} requires authentication"),
         ));
     }
-    let az = rbac::effective(ctx)?;
+    let az = match az {
+        Some(az) => az,
+        None => rbac::effective(ctx)?,
+    };
     authz::check(name, doc, &ctx.db_name, ctx, &az)
 }
 

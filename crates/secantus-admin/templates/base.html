@@ -51,15 +51,15 @@
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Query</span>{% else %}<a href="/query" class="{% if active == 'query' %}nav-current{% endif %}">Query</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Insert</span>{% else %}<a href="/insert" class="{% if active == 'insert' %}nav-current{% endif %}">Insert</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Databases</span>{% else %}<a href="/db" class="{% if active == 'databases' %}nav-current{% endif %}">Databases</a>{% endif %}</li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Users</span></li>
-          <li class="nav-sub"><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Roles</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Users</span>{% else %}<a href="/users" class="{% if active == 'users' %}nav-current{% endif %}">Users</a>{% endif %}</li>
+          <li class="nav-sub">{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Roles</span>{% else %}<a href="/roles" class="{% if active == 'roles' %}nav-current{% endif %}">Roles</a>{% endif %}</li>
           <li class="nav-ops-start">{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Change stream</span>{% else %}<a href="/changestream" class="{% if active == 'changestream' %}nav-current{% endif %}">Change stream</a>{% endif %}</li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Connections</span></li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Cursors</span></li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Profiler</span></li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Oplog</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Connections</span>{% else %}<a href="/connections" class="{% if active == 'connections' %}nav-current{% endif %}">Connections</a>{% endif %}</li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Cursors</span>{% else %}<a href="/cursors" class="{% if active == 'cursors' %}nav-current{% endif %}">Cursors</a>{% endif %}</li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Profiler</span>{% else %}<a href="/profiler" class="{% if active == 'profiler' %}nav-current{% endif %}">Profiler</a>{% endif %}</li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Oplog</span>{% else %}<a href="/oplog" class="{% if active == 'oplog' %}nav-current{% endif %}">Oplog</a>{% endif %}</li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Maintenance</span></li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Logs</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Logs</span>{% else %}<a href="/logs" class="{% if active == 'logs' %}nav-current{% endif %}">Logs</a>{% endif %}</li>
           <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Backup</span></li>
         </ul>
       </nav>

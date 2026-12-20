@@ -123,6 +123,16 @@ impl Request {
         self
     }
 
+    /// Every value of the query parameter `name`, in order: a form's
+    /// checkboxes of one name.
+    pub fn query_all(&self, name: &str) -> Vec<&str> {
+        self.query
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
     /// The first value of the query parameter `name`.
     pub fn query(&self, name: &str) -> Option<&str> {
         self.query

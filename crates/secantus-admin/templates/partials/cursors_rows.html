@@ -1,0 +1,50 @@
+{% from "partials/_macros.html" import empty_row %}
+<tbody
+  id="cursors-tbody"
+  {% if refresh %}
+  hx-get="/cursors/_rows"
+  hx-trigger="every 5s, cursors-changed from:body"
+  hx-swap="outerHTML"
+  {% endif %}
+>
+  {% if poll_error %}
+    <tr><td colspan="7"><div class="error">{{ poll_error }}</div></td></tr>
+  {% else %}
+  {% for r in rows %}
+    <tr>
+      <td>
+        <code>{{ r.id }}</code>
+        {% if r.own %}<span class="badge" title="A change stream the admin console is showing">this console</span>{% endif %}
+      </td>
+      <td>{% if r.ns %}<code>{{ r.ns }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>{% if r.opened_by %}<code>{{ r.opened_by }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>
+        {% if r.tailable %}<span class="badge">tailable</span>{% endif %}
+        {% if r.await_data %}<span class="badge">awaitData</span>{% endif %}
+        {% if r.no_timeout %}<span class="badge">noCursorTimeout</span>{% endif %}
+        {% if r.in_use %}<span class="badge">in use</span>{% endif %}
+      </td>
+      <td class="num">
+        {% if r.returned is not none %}{{ r.returned }}{% else %}<span class="muted">—</span>{% endif %}
+        {% if r.batches is not none %}<span class="muted">in {{ r.batches }}</span>{% endif %}
+      </td>
+      <td>{% if r.last_used %}<code>{{ r.last_used }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td class="doc-actions">
+        {% if r.killable %}
+          <button
+            type="button"
+            class="btn-danger"
+            hx-get="/cursors/{{ r.id }}/kill-confirm?ns={{ r.ns | uri }}"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+          >Kill</button>
+        {% else %}
+          <span class="muted">—</span>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    {{ empty_row(7, "No cursors are open.") }}
+  {% endfor %}
+  {% endif %}
+</tbody>

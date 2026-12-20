@@ -229,6 +229,9 @@ impl Watch {
         let mut command = doc! {"aggregate": target};
         command.insert("pipeline", pipeline);
         command.insert("cursor", doc! {});
+        // The feed says what it is, as any client may of a command: the
+        // cursors page marks its cursor by this.
+        command.insert("comment", FEED_COMMENT);
         (db, command)
     }
 
@@ -373,6 +376,11 @@ struct Cursor {
     /// What `getMore` and `killCursors` are told the cursor is on.
     collection: String,
 }
+
+/// The `comment` of a change stream feed's `aggregate`: what the server's
+/// list of cursors (`$currentOp`'s `originatingCommand`), its profiler and
+/// its log show the feed's cursor as.
+pub const FEED_COMMENT: &str = "SecantusDB admin console: change stream viewer";
 
 /// The change stream viewer's feed: `aggregate` with `$changeStream`, then
 /// `getMore` for as long as anyone listens. The cursor is the feed's own
@@ -646,7 +654,8 @@ mod tests {
             coll.command(),
             (
                 "shop",
-                doc! {"aggregate": "orders", "pipeline": [{"$changeStream": {}}], "cursor": {}}
+                doc! {"aggregate": "orders", "pipeline": [{"$changeStream": {}}], "cursor": {},
+                "comment": FEED_COMMENT}
             )
         );
         assert_eq!(coll.namespace(), "shop.orders");
@@ -655,7 +664,8 @@ mod tests {
             db.command(),
             (
                 "shop",
-                doc! {"aggregate": 1, "pipeline": [{"$changeStream": {}}], "cursor": {}}
+                doc! {"aggregate": 1, "pipeline": [{"$changeStream": {}}], "cursor": {},
+                "comment": FEED_COMMENT}
             )
         );
         assert_eq!(db.namespace(), "shop");
@@ -665,7 +675,8 @@ mod tests {
             (
                 "admin",
                 doc! {"aggregate": 1,
-                "pipeline": [{"$changeStream": {"allChangesForCluster": true}}], "cursor": {}}
+                "pipeline": [{"$changeStream": {"allChangesForCluster": true}}], "cursor": {},
+                "comment": FEED_COMMENT}
             )
         );
         assert_eq!(cluster.namespace(), "<cluster>");

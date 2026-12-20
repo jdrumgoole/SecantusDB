@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumb">
+  <span>Database</span>
+  <span class="sep">/</span>
+  <form method="get" action="/profiler" class="inline-form">
+    <input type="text" name="db" value="{{ db_name }}" class="confirm-input inline-db-input" autocomplete="off" />
+    <button type="submit">Switch</button>
+  </form>
+</nav>
+
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
+{% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+{# The ``profile`` command. The level is this database's; the threshold and
+   the sample rate are the server's, as on mongod, whichever database the
+   command is run on. #}
+<form
+  class="filter-form"
+  method="post"
+  action="/profiler?db={{ db_name | uri }}"
+>
+  <input type="hidden" name="admin_token" value="{{ form_token }}" />
+  <div class="filter-controls">
+    <label>
+      Level (of <code>{{ db_name }}</code>)
+      <select name="level">
+        <option value="0" {% if level == "0" %}selected{% endif %}>0 — off</option>
+        <option value="1" {% if level == "1" %}selected{% endif %}>1 — slow operations</option>
+        <option value="2" {% if level == "2" %}selected{% endif %}>2 — every operation</option>
+      </select>
+    </label>
+    <label>
+      slowms (ms, the server's)
+      <input type="text" name="slowms" inputmode="numeric" value="{{ slowms }}" autocomplete="off" />
+    </label>
+    <label>
+      sampleRate (0 to 1, the server's)
+      <input type="text" name="sample_rate" inputmode="decimal" value="{{ sample_rate }}" autocomplete="off" />
+    </label>
+  </div>
+  <div class="modal-actions">
+    <button type="submit">Apply</button>
+  </div>
+</form>
+
+<h2 class="section-title">
+  Recent entries
+  <span class="modal-meta">— the newest {{ shown }} of <code>{{ db_name }}.system.profile</code></span>
+</h2>
+
+{% if rows %}
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ts</th>
+        <th>op</th>
+        <th>ns</th>
+        <th class="num">millis</th>
+        <th>user</th>
+        <th>result</th>
+        <th>entry</th>
+      </tr>
+    </thead>
+    <tbody id="profile-tbody">
+      {% for r in rows %}
+        <tr>
+          <td>{% if r.ts %}<code>{{ r.ts }}</code>{% endif %}</td>
+          <td>{% if r.op %}<span class="badge">{{ r.op }}</span>{% endif %}</td>
+          <td>{% if r.ns %}<code>{{ r.ns }}</code>{% endif %}</td>
+          <td class="num">{% if r.millis is not none %}{{ r.millis }}{% endif %}</td>
+          <td>{% if r.user %}<code>{{ r.user }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td>
+            {% if r.failed %}<span class="badge badge-error" title="{{ r.error or '' }}">err</span>{% else %}<span class="badge">ok</span>{% endif %}
+          </td>
+          <td>
+            <details>
+              <summary>view</summary>
+              <pre class="doc-body">{{ r.json }}</pre>
+            </details>
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <p class="empty">
+    {% if known and level == "0" %}
+      Profiling is off for this database and it has no entries. Set the level to 1 or 2 above to start recording.
+    {% else %}
+      No entries. Run an operation against this database to see one here.
+    {% endif %}
+  </p>
+{% endif %}
+{% endblock %}

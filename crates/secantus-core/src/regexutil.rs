@@ -590,6 +590,10 @@ fn pcre_rewrite(pat: &str, multiline: bool, boundary: Boundary) -> Rewritten {
                         (true, false, _) => out.push_str(set),
                     }
                 }
+                // PCRE reads an escaped `<` or `>` as the character; to the
+                // Rust engines `\<` and `\>` are word boundaries, so
+                // `a\<b` missed "a<b" (measured mongod 8.2.11, 2026-12-20).
+                Some(n @ ('<' | '>')) => out.push(n),
                 Some(n) => {
                     out.push('\\');
                     out.push(n);
@@ -675,6 +679,16 @@ mod pcre_anchor_tests {
         assert_eq!(hits("[$]", "", &["$", "a"]), [true, false]);
         assert_eq!(hits("a\\$", "", &["a$", "a"]), [true, false]);
         assert_eq!(hits("foo\\z", "", &subjects), [true, false, false, false]);
+    }
+
+    /// mongod 8.2.11, 2026-12-20.
+    #[test]
+    fn an_escaped_angle_bracket_is_the_character() {
+        let s = ["a<b", "a>b", "ab", "a b"];
+        assert_eq!(hits("a\\<b", "", &s), [true, false, false, false]);
+        assert_eq!(hits("a\\>b", "", &s), [false, true, false, false]);
+        assert_eq!(hits("a[\\<\\>]b", "", &s), [true, true, false, false]);
+        assert_eq!(hits("\\<b", "", &s), [true, false, false, false]);
     }
 
     #[test]

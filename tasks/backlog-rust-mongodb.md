@@ -2172,6 +2172,13 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       - a well-formed `importCollection` entry is refused (115; mongod
         imports the WiredTiger files it names -- with an empty
         `catalogEntry` 8.2.11 exits, so its answer is unmeasured).
+      - `test_a_db_check_makes_mongods_interrupt_checks` compares a count
+        of interrupt checks between two of a run's waits, and on the
+        Windows box it is one more here than on mongod in some runs
+        (2026-12-20: 63 to 62 for `fsync`, 65 to 64 for `journal`; 5 of
+        18 runs of its five cases, 2 of them in 6 runs of a build without
+        that day's `currentOp` change, so not that change's). Which
+        server's count moves between runs is unmeasured;
       Carried over from RM-416, 2026-11-14.
       Verify: none -- each part left was seen once, waits on a decision, or has no mongod answer to assert
       Backlog-ID: RM-688

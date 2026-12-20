@@ -199,11 +199,18 @@ pub(crate) fn effective(ctx: &CommandContext) -> Result<Arc<Authz>, CommandError
         .as_ref()
         .map(|p| p.user_cache_generation());
     let principals = {
-        let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(generation), Some(cached)) = (generation, &guard.privileges) {
             if cached.generation == generation && cached.authz.principals == guard.authenticated {
                 return Ok(cached.authz.clone());
             }
+        }
+        // A user or role changed since this was last worked out: a user
+        // dropped meanwhile, or dropped and made again, is no longer
+        // logged in here (measured mongod 8.2.11, 2026-12-20: its next
+        // command "requires authentication", whatever the new user's roles).
+        if guard.drop_stale_users(|db, user| crate::auth::stored_user_id(ctx, db, user)) {
+            guard.privileges = None;
         }
         guard.authenticated.clone()
     };
