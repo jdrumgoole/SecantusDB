@@ -1,44 +1,44 @@
 # Feature comparison
 
-A feature matrix: **MongoDB** (real `mongod`, the conformance target —
-SecantusDB vendors the same WiredTiger storage engine) against SecantusDB's
-**Rust MongoDB server**, `secantusd-mdb` (see [The servers](servers.md)).
+A feature matrix: **MongoDB** (`mongod` 8.2, the reference) against
+SecantusDB's MongoDB server, **`secantusd-mdb`**. Both run on the WiredTiger
+storage engine; SecantusDB vendors the version `mongod` 8.2 ships.
 
-The honest, machine-checked statement of conformance is the
-[validation reports](validation-summary.md) — the official driver test
-suites (pymongo, Go, Node, Java, Kotlin, Ruby, Rust, PHP library +
-extension, C, C++, .NET) run unmodified against SecantusDB. This page is
-the human-readable decomposition: which features the server implements,
-and where it diverges from `mongod`.
+The machine-checked statement of conformance is the
+[validation reports](validation-summary.md): the MongoDB drivers' own test
+suites (pymongo, Go, Node, Java, Kotlin, Ruby, Rust, PHP library and
+extension, C, C++, .NET) run unmodified against the server. This page is the
+readable summary: which features the server implements and where it differs
+from `mongod`. The complete lists of commands, operators and stages are in the
+[MongoDB server reference](mongodb-reference.md).
 
 Legend: ✅ supported · ⚠️ partial (see note) · ❌ not supported.
-The MongoDB column describes `mongod` 7.0 itself and is the reference.
 
 ## At a glance
 
-| | MongoDB | Rust server |
+| | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| What it is | the real thing | self-contained Rust server, GIL-free request path |
-| Install | external `mongod` process | `pip install SecantusDB`, the `secantus-mdb` crate (crates.io), or a release archive |
-| Run | daemon | `secantusd-mdb` daemon, or in-process from Rust (`secantus_mdb::Server`) |
+| What it is | `mongod` | a single-node MongoDB-protocol database server, written in Rust, in one self-contained binary (a beta) |
+| Install | a `mongod` installation | `pip install SecantusDB`, the `secantus-mdb` crate (crates.io), or a release archive |
+| Run | daemon | `secantusd-mdb` daemon; in-process from Rust (`secantus_mdb::Server`) or from Python (`secantusdb.MongoServer()`) |
 | pymongo's own suite | 100% by definition | **99.5%** (1020 pass / 5 fail) |
-| Version line | 7.0.x | `0.5.3-beta.N` (crates, `buildInfo.secantusVersion`) |
+| Version | 8.2.x | reports `8.2.11` in `buildInfo.version`; its own version line is `0.5.3-beta.N` (`buildInfo.secantusVersion`) |
 
 ## Deployment and topology
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| Single-node standalone | ✅ | ✅ |
-| Embedded in-process (no external process) | ❌ | ✅ in-process from Rust (`secantus_mdb::Server`); from Python, `secantusdb.MongoServer` starts the binary |
-| Storage engine | WiredTiger | WiredTiger (vendored, same version line) |
-| In-memory mode | enterprise only | ✅ |
-| Replica sets (multi-node, elections) | ✅ | ❌ — same persona |
+| Single node | ✅ | ✅ answers as the primary of a one-member replica set named `secantus`; `--standalone` answers as a standalone |
+| Embedded in-process (no separate process) | ❌ | ✅ from Rust (`secantus_mdb::Server`) and from Python (`MongoServer()` runs in-process by default; `MongoServer(embedded=False)` runs the binary as a child process) |
+| Storage engine | WiredTiger | WiredTiger (vendored, the version `mongod` 8.2 ships) |
+| In-memory mode | enterprise only | ❌ |
+| Replica sets (several members, elections) | ✅ | ❌ single node by design |
 | Sharding / `mongos` | ✅ | ❌ |
-| Windows / macOS / Linux | ✅ | ✅ binaries for Linux x86_64, macOS arm64 and Windows x86_64; any platform via `cargo install` |
+| Windows / macOS / Linux | ✅ | ✅ binaries for Linux x86_64, macOS arm64 and Windows x86_64; other platforms through `cargo install` |
 
 ## Wire protocol
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
 | `OP_MSG` (incl. kind-1 document sequences) | ✅ | ✅ |
 | Legacy `OP_QUERY` handshake | ✅ | ✅ |
@@ -48,156 +48,103 @@ The MongoDB column describes `mongod` 7.0 itself and is the reference.
 
 ## Commands
 
-Both servers implement the same core dispatch surface: CRUD
-(`insert` / `find` / `update` / `delete` / `count` / `distinct` /
-`findAndModify` / `getMore` / `killCursors` / `aggregate` / `explain`), DDL
-(`create` / `drop` / `collMod` / `dropDatabase` / `renameCollection` /
-`listCollections` / `listDatabases` / index commands), diagnostics
-(`hello` / `ping` / `buildInfo` / `serverStatus` / `dbStats` / `collStats` /
-`validate` / `getLog` / `currentOp` / `killOp` / `fsync` / `profile` /
-`configureFailPoint`), sessions / transactions, and the full auth / RBAC
-command set. The divergences:
+`listCommands` reports 126 commands: CRUD, cursors, `aggregate`, `explain`,
+collection and index DDL, diagnostics, sessions and transactions, users and
+roles, and the replica-set commands of the one-member set. The
+[reference](mongodb-reference.md#commands) lists them all. An unknown command
+gets error 59 (`CommandNotFound`). The differences from `mongod`:
 
-| Command | MongoDB | Rust server |
+| Command | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| `mapReduce` | ⚠️ deprecated | ⚠️ `{out: {inline: 1}}` only; canonical emit/count patterns translated (no JS runtime) |
-| `top` | ✅ | ⚠️ correct shape, counters always 0 |
-| `serverStatus` | ✅ | ⚠️ smaller subset still |
-| `dbStats` / `collStats` | ✅ | ⚠️ `dataSize` used for size fields |
-| `replSetGetStatus` | ✅ | ⚠️ single-node persona reply |
-| `replSetStepDown` | ✅ | ⚠️ same |
-| `getParameter` / `setParameter` | ✅ | ⚠️ same |
-| Atlas Search index commands (`createSearchIndexes`, …) | Atlas only | ❌ rejected |
-| `secantusAdmin.*` (backup / PITR / prune — SecantusDB-proprietary) | — | ✅ (`restoreToTimestamp` via the `secantusd-mdb restore` CLI rather than a wire command) |
+| `mapReduce` | ⚠️ deprecated | ❌ with JavaScript functions: error 31264, as `mongod --noscripting` |
+| `replSetGetStatus`, `replSetStepDown` and the other `replSet*` commands | ✅ | ⚠️ answer for the one-member set |
+| Atlas Search index commands (`createSearchIndexes`, …) | Atlas only | ❌ answer as a `mongod` without Atlas |
+| Sharding commands | ✅ | ❌ error 59 |
+| `secantusAdmin.*` (backup archives, oplog and TTL pruning; SecantusDB's own) | n/a | ✅ see [Backup and recovery](recovery.md) |
 
 ## Query operators
 
-Supported: all comparison (`$eq` `$ne` `$gt` `$gte`
-`$lt` `$lte` `$in` `$nin`), logical (`$and` `$or` `$nor` `$not`), element
-(`$exists` `$type`), evaluation (`$mod` `$regex` `$expr` `$jsonSchema`
-`$comment`), array (`$all` `$elemMatch` `$size`), bitwise (`$bitsAllSet`
-`$bitsAnySet` `$bitsAllClear` `$bitsAnyClear`), and geo (`$geoWithin`
-`$geoIntersects` `$near` `$nearSphere` with `$geometry` / `$box` / `$center` /
-`$centerSphere` / `$polygon` / `$maxDistance` / `$minDistance`) operators.
+Supported: every comparison, logical, element, evaluation, array, bitwise and
+geospatial operator in the [reference](mongodb-reference.md#query-operators).
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| `$where` (JavaScript) | ✅ | ❌ |
-| `$text` | ✅ | ❌ |
-| `$jsonSchema` | ✅ | ⚠️ same |
+| `$where` (JavaScript) | ✅ | ❌ error 6108304 |
+| `$text` | ✅ | ❌ error 27 |
+| `$jsonSchema` | ✅ | ✅ |
+| An unknown operator | error 2 | error 2 |
 
 ## Update operators
 
-No known divergences from `mongod`'s operator list, in either server: `$set`
-`$setOnInsert` `$unset` `$inc` `$mul` `$min` `$max` `$rename` `$bit`
-`$currentDate` `$push` (with `$each` / `$position` / `$slice` / `$sort`)
-`$addToSet` (with `$each`) `$pull` `$pullAll` `$pop`; positional `$` / `$[]` /
-`$[<identifier>]` with `arrayFilters`; and pipeline-form updates (`$set` /
-`$addFields` / `$unset` / `$project` / `$replaceRoot` / `$replaceWith`).
+No known differences from `mongod`'s operator list: the field and array
+operators, the `$each` / `$position` / `$slice` / `$sort` modifiers,
+positional `$` / `$[]` / `$[<identifier>]` with `arrayFilters`, and
+pipeline-form updates. See the
+[reference](mongodb-reference.md#update-operators).
 
 ## Aggregation stages
 
-Both servers: `$match` `$project` `$addFields`/`$set` `$unset` `$replaceRoot`
-`$replaceWith` `$redact` `$limit` `$skip` `$sort` `$count` `$unwind` `$group`
-`$sortByCount` `$bucket` `$bucketAuto` `$densify` (incl. `month` / `quarter` /
-`year` calendar units) `$fill` `$setWindowFields` `$lookup` `$graphLookup`
-`$facet` `$sample` `$out` `$merge` `$unionWith` `$geoNear` `$documents`
-`$collStats` `$indexStats` `$changeStream` `$changeStreamSplitLargeEvent`
-`$currentOp` `$listLocalSessions` `$listSessions` (the session/op stages emit
-synthesized rows on both).
+Supported stages are listed in the
+[reference](mongodb-reference.md#aggregation-stages); [Aggregation](aggregation.md)
+has notes on the ones with options worth knowing.
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| `$search` / `$searchMeta` / `$vectorSearch` / `$listSearchIndexes` | Atlas only | ❌ rejected cleanly |
-| Leading-`$match` index acceleration | ✅ | ✅ |
-| `$lookup` index-driven join | ✅ | ✅ |
+| `$search` / `$searchMeta` / `$vectorSearch` / `$listSearchIndexes` | Atlas only | ❌ error 31082, as a `mongod` without Atlas |
+| `$shardedDataDistribution` / `$listClusterCatalog` | ✅ | ❌ error 40324 |
+| `$densify` over a numeric field | ✅ | ✅ |
+| `$densify` over a date field (`range.unit`) | ✅ | ❌ error 2, `aggregation pipeline uses a stage or operator not supported by the Rust server` |
+| A leading `$match` served by an index | ✅ | ✅ |
+| `$sort` + `$limit` as one top-k sort | ✅ | ✅ |
+| `$lookup` through an index on the foreign field | ✅ | ✅ |
+| An unknown stage | error 40324 | error 40324 |
 
 ## `$group` accumulators and window functions
 
-Both servers: `$sum` `$avg` `$min` `$max` `$first` `$last` `$push` `$addToSet`
-`$count` `$stdDevPop` `$stdDevSamp` `$mergeObjects` `$top` `$bottom` `$topN`
-`$bottomN` `$firstN` `$lastN` `$maxN` `$minN`; window functions `$rank`
-`$denseRank` `$documentNumber` `$shift` `$expMovingAvg` `$locf` `$linearFill`
-`$derivative` `$integral` plus the accumulators over document- and range-based
-windows (fixed-duration time units; calendar units `month` / `quarter` /
-`year` are not accepted in window bounds on either server).
+Supported accumulators and window functions are listed in the
+[reference](mongodb-reference.md#group-accumulators).
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| `$median` / `$percentile` | ✅ | ❌ |
-| `$accumulator` (JS) | ✅ | ❌ |
+| `$median` / `$percentile` (`method: "approximate"`) | ✅ | ✅ `mongod`'s t-digest |
+| `$accumulator` (JavaScript) | ✅ | ❌ error 31264 |
+| Range windows with a time unit up to `week` | ✅ | ✅ |
+| An unknown accumulator | error 15952 | error 15952 |
 
 ## Expression operators
 
-Both servers implement the expression language near-completely: arithmetic
-(incl. `$rand`, `$log10`, all trigonometry `$sin` … `$atan2` / `$sinh` … and
-`$degreesToRadians` / `$radiansToDegrees`), comparison (incl. `$cmp`),
-logical, conditional (`$cond` `$ifNull` `$switch`), type introspection
-(`$type` `$isNumber` `$isArray`), string (incl. `$replaceOne` /
-`$replaceAll`, `$regexMatch` / `$regexFind` / `$regexFindAll`, byte and
-code-point variants), array (incl. `$sortArray` `$zip` `$reduce`
-`$firstN` / `$lastN` / `$maxN` / `$minN`), set (`$setUnion`
-`$setIntersection` `$setDifference` `$setEquals` `$setIsSubset`
-`$anyElementTrue` `$allElementsTrue`), object (`$mergeObjects`
-`$objectToArray` `$arrayToObject` `$getField` `$setField`), date
-(`$dateAdd` `$dateSubtract` `$dateDiff` `$dateTrunc` `$dateFromParts`
-`$dateToParts` `$dateToString` `$dateFromString` and every getter incl.
-`$millisecond` / `$week` / `$dayOfYear` / the ISO family), conversion
-(`$convert`, `$toInt` / `$toDouble` / `$toBool` / `$toDecimal` /
-`$toString` / `$toDate`), timestamps (`$tsSecond` `$tsIncrement`), BSON
-introspection (`$binarySize` `$bsonSize`), bitwise (`$bitAnd` `$bitOr`
-`$bitXor` `$bitNot`), and `$let` / `$literal` with the system variables
-(`$$ROOT` `$$CURRENT` `$$NOW` `$$REMOVE`, `$redact`'s `$$KEEP` / `$$PRUNE` /
-`$$DESCEND`).
+Supported operators and variables are listed in the
+[reference](mongodb-reference.md#expression-operators).
 
-Missing from **both** servers (error cleanly). Re-measured against mongod
-8.2.11 on 2026-09-01, because a list like this goes stale silently and hides
-features that already work — most of what used to be here did:
-
-- `$meta` in an AGGREGATION stage. It works in a `find` projection
-  (`recordId` / `sortKey` / `indexKey` all compute); inside a pipeline mongod's
-  answer depends on its metadata *dependency analysis*, which is not a rule
-  that can be inferred — `$project` returns `recordId` where `$addFields`
-  silently omits it, and `recordId` survives a `$match` but not a `$limit`.
-- `$function` (no JS runtime).
-
-Previously listed here and **since verified working**: the accumulator family
-in expression position (`$sum` / `$avg` / `$min` / `$max` / `$stdDevPop` /
-`$stdDevSamp` over an array argument), `$median` / `$percentile` in expression
-form, `$toLong` and `$toObjectId`.
-
-Rust-server-only limitations: a handful of edge cases the Rust engine
-rejects rather than risk diverging from `mongod` — some
-`$dateFromString` / `$dateToString` format directives, Decimal128 arithmetic
-edges, and sorts over non-totally-orderable value mixes (NaN / bool /
-Decimal128).
-
-Unknown expression operators report mongod's error codes: a query `$expr`
-returns `InvalidPipelineOperator` (168), as mongod does; a `$project`
-still returns a generic `BadValue` where mongod returns `Location31325`.
+| Feature | MongoDB | `secantusd-mdb` |
+| --- | --- | --- |
+| `$function` (JavaScript) | ✅ | ❌ error 31325, `Unknown expression $function` |
+| `$meta: "textScore"` | ✅ with a text index | ❌ no text indexes |
+| An unknown operator in `$project` | error 31325 | error 31325 |
+| An unknown operator in a query `$expr` | error 168 | error 168 |
 
 ## Indexes
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| Single-field + compound, mixed ASC/DESC | ✅ | ✅ |
-| Unique (E11000 dup-key message shape) | ✅ | ✅ |
+| Single-field and compound, mixed ascending / descending | ✅ | ✅ |
+| Unique (E11000 duplicate-key message) | ✅ | ✅ |
 | Sparse | ✅ | ✅ |
-| Partial (`partialFilterExpression` + planner implication) | ✅ | ✅ |
-| TTL (`expireAfterSeconds`, background sweeper) | ✅ | ✅ |
+| Partial (`partialFilterExpression`) | ✅ | ✅ |
+| TTL (`expireAfterSeconds`, 60-second monitor) | ✅ | ✅ |
 | Multikey (array) | ✅ | ✅ |
-| Per-index collation | ✅ | ⚠️ same |
-| Hidden indexes | ✅ | ✅ |
-| Geo `2dsphere` (S2 coverings) / `2d` (geohash) | ✅ | ✅ |
-| Text | ✅ | ❌ rejected |
+| Collation, including `numericOrdering` and locale tailoring | ✅ | ✅ the ICU 57.1 `mongod` links |
+| Hidden | ✅ | ✅ |
+| `2dsphere` (S2 cells) / `2d` (geohash) | ✅ | ✅ |
 | Hashed | ✅ | ✅ |
-| Wildcard (`$**`) | ✅ | ❌ |
-| `hint` (name, key spec, `{$natural: ±1}`) | ✅ | ✅ |
-| `explain` (IXSCAN/COLLSCAN + `winningPlan` shape) | ✅ | ✅ |
+| Wildcard (`$**`, `wildcardProjection`) | ✅ | ✅ |
+| Text | ✅ | ❌ error 67 |
+| `hint` (name, key pattern, `{$natural: ±1}`) | ✅ | ✅ |
+| `explain` (`winningPlan`, `rejectedPlans`, `executionStats`) | ✅ | ✅ see [Indexes](indexes.md#explain) |
 
 ## Collections
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
 | Capped collections (FIFO eviction, tailable cursors) | ✅ | ✅ |
 | Timeseries collections | ✅ | ✅ |
@@ -207,82 +154,64 @@ still returns a generic `BadValue` where mongod returns `Location31325`.
 
 ## Change streams
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
 | Collection / database / cluster scope | ✅ | ✅ |
 | `fullDocument: updateLookup` / `whenAvailable` / `required` | ✅ | ✅ |
 | Pre-images (`fullDocumentBeforeChange`) | ✅ | ✅ |
 | `resumeAfter` / `startAfter` / `startAtOperationTime` | ✅ | ✅ |
 | `showExpandedEvents` (DDL events) | ✅ | ✅ |
-| `splitLargeChangeStreamEvents` / `$changeStreamSplitLargeEvent` | ✅ | ✅ |
+| `$changeStreamSplitLargeEvent` | ✅ | ✅ |
 | Invalidate on drop / dropDatabase / rename | ✅ | ✅ |
-| Resume tokens interchangeable with real mongod | ✅ | ⚠️ mongod 8.2's own KeyString form, byte for byte; this server resumes from mongod's, mongod resuming from ours is not yet tested (it needs mongod to open the store) |
+| Resume token format | KeyString | ✅ `mongod` 8.2's KeyString form; the server resumes from a token `mongod` made |
 
 ## Transactions and sessions
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| Multi-document transactions (WT-backed, single-node) | ✅ | ✅ |
-| `commitTransaction` / `abortTransaction` (idempotency, error labels, `NoSuchTransaction`, write conflicts) | ✅ | ✅ |
-| Read/write concern | ✅ | ⚠️ same |
-| `readConcern: snapshot` timestamp pinning | ✅ | ⚠️ same |
-| Retryable writes | ✅ | ⚠️ same |
-| Logical sessions (`lsid` tracking, 30-min TTL, kill/refresh) | ✅ | ⚠️ `startSession` real; end/refresh/kill acknowledged as no-ops |
+| Multi-document transactions | ✅ | ✅ with the default replica-set persona (not `--standalone`) |
+| `commitTransaction` / `abortTransaction` | ✅ | ✅ |
+| Write concern | ✅ | ⚠️ `w: 1`, `w: "majority"` and `j` for the one member; `w: 2` or more is error 100 |
+| Read concern | ✅ | ✅ `local`, `available`, `majority`, `linearizable`, `snapshot`; see the [reference](mongodb-reference.md#sessions-transactions-and-concerns) |
+| Retryable writes | ✅ | ✅ |
+| Logical sessions (`startSession`, `endSessions`, `refreshSessions`, `killSessions`) | ✅ | ✅ |
 
 ## Authentication and transport security
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| SCRAM-SHA-256 / SCRAM-SHA-1 | ✅ | ✅ |
+| SCRAM-SHA-256 / SCRAM-SHA-1 | ✅ | ✅ both created for every user by default |
 | MONGODB-X509 | ✅ | ✅ |
-| TLS / mTLS (client-cert verification) | ✅ | ✅ (rustls) |
-| RBAC: built-in roles, custom roles, grant/revoke, privileges | ✅ | ✅ |
+| TLS / mutual TLS (client-certificate verification) | ✅ | ✅ (rustls) |
+| RBAC: built-in roles, custom roles, grant / revoke, privileges | ✅ | ✅ |
 | LDAP / Kerberos / PLAIN / MONGODB-AWS / MONGODB-OIDC | ✅ (some enterprise) | ❌ |
-| Internal cluster auth (keyfile) | ✅ | ❌ |
+| Internal cluster authentication (keyfile) | ✅ | ❌ |
+| Queryable Encryption | ✅ | ❌ |
 
 ## Backup and point-in-time recovery
 
-| Feature | MongoDB | Rust server |
+| Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| Oplog (single-node, retention + pruning) | ✅ | ✅ |
-| Hot backup archive | ✅ (backup cursor / ops tooling) | ✅ same commands |
-| Restore an archive | ✅ | ✅ |
-| Point-in-time restore (oplog replay) | ✅ (ops tooling) | ⚠️ `secantusd-mdb restore` CLI; no wire command yet |
+| Oplog (single node, held to a size, pruned) | ✅ | ✅ |
+| Hot backup archive | ✅ (backup cursor / ops tooling) | ✅ `secantusAdmin.backupArchive` |
+| Restore an archive | ✅ | ✅ `secantusAdmin.restoreArchive` |
+| Point-in-time restore (oplog replay) | ✅ (ops tooling) | ✅ the `secantusd-mdb restore` command line; there is no wire command for it |
 
-## Beyond MongoDB: the SQL/PostgreSQL frontend
+See [Backup and recovery](recovery.md).
+
+## The PostgreSQL server
 
 The PostgreSQL wire protocol is served by a separate binary,
-**`secantusd-pg`**, over the same WiredTiger storage format. See
-[SQL / PostgreSQL interface](sql.md).
+**`secantusd-pg`**, over the same WiredTiger storage format. `secantusd-mdb`
+speaks no SQL. See [SQL / PostgreSQL interface](sql.md).
 
-The **"Rust server" column below is the Rust MONGODB server** (`secantusd-mdb`),
-which speaks no SQL — so its ❌ is about that binary, not about the Rust side.
-`secantusd-pg` is a separate deliverable with its own version line and is not
-represented here.
+## Out of scope by design
 
-What `secantusd-pg` does, measured rather than claimed (2026-09-29): psycopg
-3's own unmodified suite runs against it with **5,544 passed and none failed**
-(149 skipped, 58 deselected, 34 xfailed), and the differential corpora in
-`tools/probes/pg_corpora/` compare its answers to a live PostgreSQL 14.13. Subqueries and CTEs, window functions,
-`ALTER TABLE`, sequences and identity columns, and `information_schema` all
-landed on 2026-09-28. `CREATE INDEX`, `CREATE VIEW`, `EXPLAIN` and correlated
-subqueries are still refused, by name; `tasks/backlog.md` carries the measured
-remainder.
-
-| Feature | MongoDB | Rust server |
-| --- | --- | --- |
-| PostgreSQL v3 wire protocol (simple + extended query) | ❌ | ❌ |
-| SQL engine (planner / executor / catalog / window functions / `EXPLAIN`) | ❌ | ❌ |
-| PG types & features (bytea, ranges, intervals, hstore, jsonpath, tsvector/tsquery FTS, LISTEN/NOTIFY, RLS, GRANT/REVOKE, plpgsql functions) | ❌ | ❌ |
-| PG SCRAM-SHA-256 auth + TLS | ❌ | ❌ |
-
-## Out of scope for all SecantusDB servers
-
-Anything that depends on real cluster topology or an embedded JavaScript
-runtime is out of scope by design: multi-node replica sets,
-elections, sharding, cross-node oplog; `$where`, `$function`, `$accumulator`,
-JS `mapReduce`; text / wildcard indexes; Atlas
-Search / Vector Search; LDAP / Kerberos / AWS / OIDC auth. See
-[Compatibility](compatibility.md) for the per-feature detail and
+Anything that depends on a cluster is out of scope: replica sets of more than
+one member, elections, sharding, a cross-node oplog. Not implemented:
+server-side JavaScript (`$where`, `$function`, `$accumulator`, `mapReduce`
+with JavaScript functions), text indexes and `$text`, Atlas Search and Vector
+Search, and LDAP / Kerberos / AWS / OIDC authentication. See
+[Compatibility](compatibility.md) for the error each one gets and
 [the validation reports](validation-summary.md) for the machine-checked
-conformance numbers this page summarizes.
+conformance numbers.

@@ -11,16 +11,27 @@ Rust-server surface.
 The `secantusAdmin.*` commands work while the server is running:
 
 ```python
-admin.command("secantusAdmin.backupArchive", archivePath="/backups/db.tar.gz")
-admin.command("secantusAdmin.archiveBaseSnapshot")   # PITR v2 base snapshot
-admin.command("secantusAdmin.restoreArchive", ...)
+admin = client.admin
+admin.command("secantusAdmin.backupArchive", outputPath="/backups/db.tar.gz")
+admin.command("secantusAdmin.archiveBaseSnapshot", archiveDir="/backups/pitr")
+admin.command("secantusAdmin.restoreArchive",
+              archivePath="/backups/db.tar.gz", targetDir="/restore/db")
 admin.command("secantusAdmin.pruneOplog")
 admin.command("secantusAdmin.pruneTtl")
 ```
 
-Pair `--oplog-archive-dir` (or `[oplog] archive_dir` in `secantusd.toml`)
-with `archiveBaseSnapshot` to keep pruned oplog rows recoverable beyond the
-live oplog.
+| Command | Arguments | Does |
+| --- | --- | --- |
+| `secantusAdmin.backupArchive` | `outputPath` (required) | Writes a consistent `.tar.gz` of the store to that path on the server. |
+| `secantusAdmin.restoreArchive` | `archivePath`, `targetDir` (required); `allowExisting` (default `false`) | Extracts an archive into `targetDir`, a fresh directory to start a server on. |
+| `secantusAdmin.archiveBaseSnapshot` | `archiveDir` (required) | Writes a base snapshot, `base-<head>.tar.gz`, into the archive directory. |
+| `secantusAdmin.pruneOplog` | | Truncates the oplog to its size and retention now. |
+| `secantusAdmin.pruneTtl` | | Expires TTL-indexed documents now. |
+
+All paths are on the server's file system. Pair `--oplog-archive-dir` (a
+command-line flag; it has no `secantusd.toml` key) with
+`archiveBaseSnapshot` to keep pruned oplog rows recoverable beyond the live
+oplog.
 
 ## Point-in-time restore (CLI)
 
@@ -80,6 +91,7 @@ name, and `mongod` can open the directory again afterwards (and opens one
 SecantusDB wrote). Never both at once: WiredTiger's lock makes the second
 server exit. What it cannot serve yet is refused by name before anything is
 written: a set of more than one member, a time-series collection, an index
-build `mongod` left unfinished, `2d`, `2dsphere`, `hashed`, text and
-wildcard indexes, users and roles, and a feature compatibility version
-other than 8.2.
+build `mongod` left unfinished, `hashed` and text indexes, a `2dsphere`
+index of version 1 or 2, users and roles, and a feature compatibility
+version other than 8.2. (`2d`, version 3 `2dsphere` and wildcard indexes are
+served.)

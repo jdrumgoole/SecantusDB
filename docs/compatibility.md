@@ -1,165 +1,117 @@
 # Compatibility
 
-SecantusDB's conformance target is **`pymongo`**: a `pymongo` client should
-not be able to tell SecantusDB apart from a real `mongod` for the operations
-it supports. This page lists the divergences that exist anyway.
+The MongoDB server, `secantusd-mdb`, is held to **`mongod` 8.2** and measured
+against `mongod` 8.2.11. The conformance target is **`pymongo`**: for an
+operation the server supports, a `pymongo` client should not be able to tell
+it apart from `mongod`, including error codes and messages.
 
-:::{note}
-This page was written against the original **Python server** and still lists
-its divergences from `mongod`; the Rust MongoDB server, `secantusd-mdb`, is the
-product and is held to `mongod` directly. Its remaining feature gaps are
-delineated in [The servers](servers.md), and the full matrix against real
-`mongod` is in the
-[Feature comparison](feature-comparison.md). The separate
-**PostgreSQL server** (`secantusd-pg`) has its own
-conformance target (`psql` + `psycopg`) and its own supported-SQL matrix in
-[SQL / PostgreSQL interface](sql.md).
-:::
+This page says where the server differs from a `mongod` deployment. It does
+not repeat the lists of what is supported:
 
-## Stubs and partial replies
+- [MongoDB server reference](mongodb-reference.md): every command, operator,
+  stage, index kind and collection kind the server accepts, and the error each
+  unsupported one gets.
+- [Feature comparison](feature-comparison.md): the same surface as a matrix
+  against `mongod`.
+- [Validation reports](validation-summary.md): the MongoDB drivers' own test
+  suites, run unmodified against the server.
+- [`tasks/backlog-rust-mongodb.md`](https://github.com/jdrumgoole/SecantusDB/blob/main/tasks/backlog-rust-mongodb.md):
+  the open divergences, each with a failing test.
 
-Most diagnostics commands now return real data; the remaining fabrications:
+The PostgreSQL server, `secantusd-pg`, is a separate binary with its own
+conformance target; see [SQL / PostgreSQL interface](sql.md).
+
+## Single node by design
+
+The server is one process serving one store. It answers `hello` as the
+primary of a one-member replica set named `secantus`, which is what lets
+drivers open change streams and run transactions against it. There are no
+other members, no elections and no sharding.
+
+| Consequence | Behaviour |
+| --- | --- |
+| Write concern `w: 1`, `w: "majority"`, `j: true` | Honoured for the one member. |
+| Write concern `w: 2` or more | Error 100, `Not enough data-bearing nodes`, as on a one-member `mongod` set. |
+| `replSetGetStatus` | Reports one member, in state `PRIMARY`. |
+| The oplog | A real collection, `local.oplog.rs`; see [Change streams](change-streams.md). |
+| Sharding stages and commands | Refused; see the reference. |
+
+## Not supported
+
+| Feature | What the server answers |
+| --- | --- |
+| Server-side JavaScript: `$where` | Error 6108304, `no globalScriptEngine in $where parsing` |
+| `$function` | Error 31325, `Unknown expression $function` |
+| `$accumulator`, `mapReduce` with JavaScript functions | Error 31264, `Cannot run server-side javascript without the javascript engine enabled` |
+| Text indexes | Error 67 on `createIndexes`: `text indexes (field "<f>") are not supported by the Rust storage engine yet` |
+| `$text` | Error 27, `text index required for $text query` |
+| `$search`, `$searchMeta`, `$vectorSearch`, search indexes | Error 31082, as on a self-managed `mongod` without Atlas |
+| `$densify` over a date field (a `range` with a `unit`) | Error 2, `aggregation pipeline uses a stage or operator not supported by the Rust server`. Numeric `$densify` works. |
+| LDAP, Kerberos (GSSAPI), `MONGODB-AWS`, `MONGODB-OIDC`, keyfile cluster authentication | Not offered. SCRAM-SHA-256, SCRAM-SHA-1 and `MONGODB-X509` are; see [Authentication](authentication.md). |
+| Queryable Encryption (`encryptedFields`) | `create` refuses the field (40415) |
+
+The JavaScript answers are the ones `mongod --noscripting` gives: there is no
+JavaScript engine in the server.
+
+An unknown command gets error 59 (`CommandNotFound`), an unknown aggregation
+stage 40324, an unknown expression operator 31325 in a `$project` and 168 in a
+query `$expr`, an unknown query operator 2, and an unknown accumulator 15952.
+The connection stays open after each.
+
+## Diagnostic commands
 
 | Command | Behaviour |
 | --- | --- |
-| `top` | Correct shape, but every per-namespace `{time, count}` counter is 0 (no per-ns instrumentation) |
-| `buildInfo` | `version` deliberately reports `"7.0.0"` (the MongoDB compatibility level drivers key feature gates on); the real package version is in `secantusVersion` |
-| `serverStatus` | Real uptime / connections / opcounters / network metrics on the production server path; zeroed only for embedded callers that drive `CommandContext` directly without a metrics instance |
-| `connectionStatus` | Real `authenticatedUsers` and `authenticatedUserRoles`; `authenticatedUserPrivileges` is left empty (mongod gates the per-action expansion behind a `showPrivileges` toggle we don't honour) |
+| `buildInfo` | `version` is `"8.2.11"`, the `mongod` version the server is held to; drivers gate features on it. The server's own version is in `secantusVersion` (for example `"0.5.3-beta.199"`). |
+| `serverStatus` | Real values, in `mongod`'s sections: `connections`, `opcounters`, `opLatencies`, `network`, `metrics`, `transactions`, `wiredTiger`, `globalLock`, `locks`, `mem` and others, plus a `secantus` section of the server's own. |
+| `top` | Real per-namespace counts and times. |
+| `dbStats`, `collStats` | Real counts and sizes, read from the WiredTiger tables. |
+| `explain` | The plan `mongod` 8.2 reports; see [Indexes](indexes.md#explain). |
 
-`getLog`, `hostInfo`, and `whatsmyuri` return real data (in-memory log ring,
-actual host OS/CPU/RAM, the requesting client's actual peer address). Logical
-sessions are tracked in a real registry (`lsid` registration on every
-command, 30-minute idle TTL, `endSessions` / `killSessions` honoured);
-cursor → session affinity isn't tracked, so killing a session doesn't kill
-its cursors — they age out under their own idle TTL.
+## Behaviour worth knowing
 
-`dbStats` and `collStats` return real `count`, `size`, `storageSize`,
-`avgObjSize`, `indexSize`, `indexSizes`, `totalIndexSize`, and `totalSize`
-computed from the WT tables.
+- **Sessions.** `startSession`, `endSessions`, `refreshSessions` and
+  `killSessions` are real commands working on a real session table.
+- **Transactions.** Multi-document transactions commit and abort as
+  WiredTiger transactions. They need the default replica-set persona (not
+  `--standalone`).
+- **Idle cursors** time out after 10 minutes, as on `mongod`
+  (`cursorTimeoutMillis`, default 600000).
+- **TTL indexes** expire documents on a 60-second monitor pass, as on
+  `mongod`; see [Indexes](indexes.md#ttl-indexes).
+- **`_id` values** compare as BSON values do: `1`, `1.0` and
+  `Decimal128("1")` are the same `_id`, so the second insert is a duplicate
+  key error (11000).
+- **BSON types are kept.** Documents are stored as the BSON the client sent,
+  so an `Int64` reads back as an `Int64` and matches `$type: "long"`, not
+  `"int"`.
+- **`$lookup`** reads an index on the foreign field when there is one;
+  `explain` then reports the `EQ_LOOKUP` stage with `strategy:
+  "IndexedLoopJoin"`. `localField` / `foreignField` may be combined with a
+  `pipeline`, as on `mongod`.
+- **`$sample`** draws from fresh entropy on every call. Starting the server
+  with the environment variable `SECANTUS_SAMPLE_SEED` set to an unsigned
+  integer makes each `$sample` use that seed, so a program that needs a
+  repeatable sample gets one.
+- **`$median` and `$percentile`** use `mongod`'s `"approximate"` method (a
+  t-digest), the only method `mongod` 8.2 accepts.
+- **`$setWindowFields`** range windows take time units up to `week`, as on
+  `mongod`. A `month`, `quarter` or `year` unit is refused, but with error 2
+  and the generic message `aggregation pipeline uses a stage or operator not
+  supported by the Rust server` where `mongod` names the unit.
 
-`explain` reports `IXSCAN` when an index would be used and `COLLSCAN`
-otherwise, with `indexName`, `keyPattern`, and `direction` populated.
+## Security
 
-## Stopgaps (functional but with limitations)
+SCRAM-SHA-256 and SCRAM-SHA-1 credentials are both created for every user by
+default, as on `mongod` 8.2. `MONGODB-X509` authenticates a client by its
+certificate over mutual TLS. Role-based access control, with built-in and
+custom roles, is enforced when the server runs with `--auth`. TLS and mutual
+TLS are configured in the `[tls]` section; see
+[Authentication](authentication.md) and [Configuration](configuration.md).
 
-### `$lookup` join strategy
+## Maturity
 
-When the foreign collection has an index whose leading field is
-`foreignField` (single-field, compound leading-prefix, or multikey), each
-outer document's lookup rides that index (IXSCAN). Without a matching index
-the join falls back to an O(N+M) in-memory hash table built once over the
-foreign collection (array-valued local/foreign fields are covered via
-element expansion). Both simple (`localField`/`foreignField`) and
-`let`/`pipeline` forms work.
-
-### `_id` numeric type bridge
-
-Works for finite int / float / Decimal128 (they collide on equal value).
-`bool` is deliberately not numeric. NaN and infinity `_id` values fall
-through to the BSON-blob path; behaviour is unspecified.
-
-### Date format strings
-
-`$dateFromString` and `$dateToString` support mongod's format-token set —
-`%Y %m %d %H %M %S %L %j %w %u %U %V %G %z %Z %%` — including the ISO-week
-family and mongod's Sunday-first `%w` numbering. The `timezone` argument is
-supported (IANA, UTC offsets, `GMT`/`UTC`).
-
-### `$merge` `whenMatched: "merge"`
-
-Recursive sub-document merge implemented (matches MongoDB). Arrays are
-replaced as a whole on overlapping keys.
-
-### `renameCollection`
-
-Atomic per the storage `RLock`, but no protection against concurrent
-writers across processes. Tests are single-process so this is fine.
-
-### `createIndexes` options
-
-| Option | Status |
-| --- | --- |
-| `unique` | Honoured |
-| `sparse` | Honoured |
-| `expireAfterSeconds` | Honoured — a background sweeper prunes on a 60-second cadence (mongod's default; `ttl_sweep_seconds` configures it), and `Storage.prune_ttl` is callable directly with an injectable clock for deterministic tests |
-| `partialFilterExpression` | Honoured at write time and at picker time |
-| `collation` | Honoured at index-write and at picker time — strings are stored under collation-normalised bytes so a query carrying a matching `collation` lights up the index at IXSCAN. Strength 1/2/3 + `caseLevel` supported; `numericOrdering` not (needs a length-prefixed digit-run encoding — query falls back to COLLSCAN, results stay correct via `matches()`). See [Indexes](indexes.md) |
-
-### Cursor TTL
-
-Cursors idle longer than 600s are pruned opportunistically (matches
-MongoDB's 10-minute cursor TTL). The clock is injectable via
-`time_func` for deterministic tests.
-
-## Deferred
-
-(No entries — geo, native TLS / mTLS, MONGODB-X509, native checkpoint
-backups, configuration file, per-write `j:true` routing, and
-per-index collation all shipped in earlier slices. See the
-sub-pages for the detail.)
-
-## Out of scope
-
-These are explicit non-goals:
-
-- **Replica sets / sharding** — depend on multi-node cluster topology.
-  SecantusDB is single-process. (Change streams *are* supported —
-  oplog-backed and single-node — see [Change streams](change-streams.md).
-  The oplog is queryable at `local.oplog.rs` like real mongod.)
-- **Authentication mechanisms beyond SCRAM and MONGODB-X509** —
-  LDAP, Kerberos, GSSAPI, MONGODB-AWS, MONGODB-OIDC. `SCRAM-SHA-256`,
-  `SCRAM-SHA-1` (per-user opt-in), and `MONGODB-X509` (cert-as-username,
-  over mTLS) *are* implemented, and authorization (RBAC — built-in and
-  custom roles) is enforced when `--auth` is on. See
-  [Authentication](authentication.md).
-- **Native TLS + mTLS** are supported as of v0.5.1b21/b22.
-  Configure via `[tls] cert_file` / `key_file` (server-side TLS)
-  and optionally `[tls] ca_file` / `require_client_cert` (mTLS);
-  see [Configuration](configuration.md). The `MONGODB-X509`
-  cert-as-username auth mechanism shipped on top of the mTLS
-  slice — see [Authentication](authentication.md).
-- **Text search** (`$text`, `$meta: "textScore"`, text indexes) —
-  would need a full-text index implementation.
-- **`$where` / `$function` / `$accumulator` / `mapReduce`** — all
-  four evaluate user-supplied JavaScript and would need an embedded
-  JS engine + sandbox + BSON↔JS shim layer. `mapReduce` is also
-  explicitly deprecated by MongoDB; the canonical
-  `emit(this.<field>, 1)` + `values.length` count pattern is
-  recognised and translated to `$group`, but anything else needs
-  real `mongod`.
-What HAS shipped that's worth calling out (was previously listed as
-"deferred" or "out of scope"): multi-document transactions (real
-`commitTransaction` / `abortTransaction` with WT-native rollback,
-snapshot isolation, write-conflict detection, and
-`TransientTransactionError` labels — divergences in
-`tasks/backlog.md` §3.4); geo operators + `2d` / `2dsphere`
-indexes; capped collections (`create capped: true`) with FIFO
-eviction; profiling (`profile` command + `<db>.system.profile`);
-SCRAM-SHA-256 authentication; the oplog as a queryable
-`local.oplog.rs` collection. See the [changelog](changelog.md) for
-the full inventory and [aggregation](aggregation.md) /
-[indexes](indexes.md) / [change streams](change-streams.md) for the
-detail.
-
-## Known edge cases
-
-- **`$sample`** uses `random.sample` against fresh entropy per call
-  by default. For deterministic test results set
-  `SECANTUS_SAMPLE_SEED=<int_or_string>` in the environment — at
-  module-import time `$sample` then uses a dedicated
-  `random.Random(seed)` so the seed doesn't leak into the
-  process-shared `random` state.
-- **`$type: "number"`** in queries handles `int`, `float`, `Decimal128`,
-  but the int32-vs-int64 distinction depends on the Python value range,
-  not the original BSON type tag (which is dropped on decode). A doc
-  inserted as `Int64(5)` reads back as a small Python int and matches
-  `$type: "int"`, not `"long"`.
-- **`$lookup` simple-form-plus-pipeline** — when both `localField` /
-  `foreignField` and `pipeline` are present, we pre-filter by the simple
-  form and then run the pipeline. Real MongoDB does this in modern
-  versions; documentation isn't crystal clear on the order. If a test
-  breaks here, this is the place to look.
-- **Aggregation `$group` stable order** — group buckets are emitted in
-  first-seen order, not sorted. Matches unsharded MongoDB; sharded
-  behaviour isn't modelled.
+SecantusDB is a beta. The driver test suites in the
+[validation reports](validation-summary.md) and the differential tests against
+`mongod` 8.2.11 are the evidence for the behaviour described here; there is no
+claim of production-proven operation.

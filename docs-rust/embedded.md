@@ -21,6 +21,28 @@ documents every 60 seconds. To get an expiry sooner, set
 server started this way advertises a
 single-node replica set named `secantus` and enables test commands.
 
+### `Server` and `Builder`
+
+`Server::start()` is `Server::builder().start()`. Every `Builder` setting:
+
+| Method | Default | Sets |
+| --- | --- | --- |
+| `storage_path(path)` | a temporary directory, removed when the server is dropped | Keep the store at `path` (created if missing) and leave it there. |
+| `host(host)` | `"127.0.0.1"` | The interface to bind. |
+| `port(port)` | `0`, an OS-assigned free port | The port to bind. |
+| `replica_set(Some(name))` / `replica_set(None)` | `Some("secantus")` | The replica-set name to advertise, or a plain standalone. Change streams and transactions need a replica set. |
+| `auth(bool)` | `false` | Require authentication. |
+| `tls(TlsOptions)` | none | Serve TLS. |
+| `cache_size(size)` | `"256M"` | The WiredTiger cache cap (`"256M"`, `"1G"`). The daemon's default is larger, `mongod`'s. |
+| `test_commands(bool)` | `true` | Accept test-only commands such as `configureFailPoint`. The daemon's default is off. |
+| `ttl_sweep(Some(duration))` / `ttl_sweep(None)` | 60 seconds | How often TTL-indexed documents are expired; `None` starts the monitor switched off. |
+| `noop_heartbeat(Some(duration))` | `None` | Write a no-op oplog entry this often, which keeps a quiet change stream's resume token advancing. |
+| `start()` | | Open the store and start serving: `Result<Server, Error>`. |
+
+A running `Server` has `uri()` (`mongodb://host:port/?directConnection=true`),
+`address()`, `port()`, `storage_path()` and `stop()`. Dropping it stops the
+server and, for a temporary store, removes the directory.
+
 ## From Python
 
 `pip install SecantusDB` provides the `secantusdb` package. Its

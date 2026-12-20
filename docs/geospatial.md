@@ -1,27 +1,30 @@
 # Geospatial
 
-SecantusDB ships full geo support — operators, the `$geoNear`
-aggregation stage, and both `2d` and `2dsphere` index acceleration.
-This page is the operator-by-operator and index-by-index reference;
-the [Indexes](indexes.md) page covers the rest of the index
-machinery.
+`secantusd-mdb` supports MongoDB's geospatial query operators, the `$geoNear`
+aggregation stage, and `2dsphere` and `2d` indexes, as `mongod` 8.2 does. This
+page is the reference for them; [Indexes](indexes.md) covers the other index
+kinds.
 
 ## Operators
 
-| Operator | Doc-side data | Notes |
-|---|---|---|
-| `$geoWithin` | GeoJSON, legacy `[x, y]`, `{x, y}`, `{lng, lat}` | Containment test. Accepts `$geometry` (GeoJSON), `$box`, `$polygon`, `$center` (planar disk), `$centerSphere` (great-circle cap) |
-| `$geoIntersects` | GeoJSON | `$geometry` only — mongod restricts to GeoJSON |
-| `$near` | GeoJSON or legacy pair | Containment + sort by distance. `$maxDistance` / `$minDistance` are bounds; without `$maxDistance` against a geo index, falls through to full scan |
-| `$nearSphere` | GeoJSON or legacy pair | Same as `$near` but always spherical; legacy form treats `$maxDistance` as radians on the unit sphere (mongod's convention) |
+| Operator | Shapes it takes | Needs a geo index | Notes |
+|---|---|---|---|
+| `$geoWithin` | `$geometry` (GeoJSON), `$box`, `$polygon`, `$center`, `$centerSphere` | no | Containment. Uses a geo index when there is one. |
+| `$geoIntersects` | `$geometry` only | no | Any other shape is error 2, `$geoIntersect not supported with provided geometry`. |
+| `$near` | GeoJSON point or legacy pair, with `$maxDistance` / `$minDistance` | **yes** | Results are ordered nearest first. |
+| `$nearSphere` | GeoJSON point or legacy pair, with `$maxDistance` / `$minDistance` | **yes** | As `$near`, always spherical. |
 
-All four are reachable through pymongo, mongo-go-driver,
-mongo-node-driver, mongo-java-driver (`Filters.geoWithin` /
-`Filters.geoIntersects` / `Filters.near` / `Filters.nearSphere`), and
-mongo-ruby-driver. The mongo-java-driver gauge's
-`GeoJsonFiltersFunctionalSpecification` and
-`GeoFiltersFunctionalSpecification` exercise the full driver-side
-`Filters` builder path against SecantusDB and pass 10/10.
+`$near` and `$nearSphere` without a geo index on the field are error 291,
+`unable to find index for $geoNear query`, as on `mongod`.
+
+`explain` shows which path a query took:
+
+| Query | Winning plan |
+|---|---|
+| `$near` / `$nearSphere` on a `2dsphere` index | `GEO_NEAR_2DSPHERE` |
+| `$near` on a `2d` index | `GEO_NEAR_2D` |
+| `$geoWithin` / `$geoIntersects` with a geo index | `FETCH` over `IXSCAN` |
+| `$geoWithin` / `$geoIntersects` without one | `COLLSCAN` |
 
 ## `$geoNear` aggregation stage
 
@@ -29,137 +32,96 @@ mongo-ruby-driver. The mongo-java-driver gauge's
 pipeline = [
     {
         "$geoNear": {
-            "near": {"type": "Point", "coordinates": [0.0, 0.0]},
+            "near": {"type": "Point", "coordinates": [0.0, 51.5]},
             "distanceField": "distance",
             "key": "loc",
-            "maxDistance": 500,        # meters (GeoJSON)
-            "query": {"category": "A"}, # pre-filter
-            "includeLocs": "matchedLoc", # echo raw doc geometry under this field
+            "maxDistance": 500,          # metres, for a GeoJSON point
+            "query": {"category": "A"},  # an ordinary filter
+            "includeLocs": "matchedLoc", # copy the matched location to this field
         }
     }
 ]
 ```
 
-`$geoNear` auto-picks a `2d` or `2dsphere` index on the named field
-when one exists; falls back to a full-scan distance computation
-otherwise. Output is sorted ascending by distance and `distanceField`
-carries the value. `includeLocs` echoes the raw doc geometry under a
-named field so the client can plot the matched points without a
-second round-trip.
+`$geoNear` needs a `2dsphere` or `2d` index on the `key` field (error 291
+without one). Its output is ordered by distance, nearest first, with the
+distance in `distanceField`.
 
 ## Index types
 
-### `2dsphere` — modern spherical
+### `2dsphere`
 
 ```python
 coll.create_index([("loc", "2dsphere")])
 ```
 
-Best for GeoJSON data and any computation that should be
-geodesically correct on a sphere. Doc-side geometries must be valid
-GeoJSON (or legacy pairs interpreted as `[lng, lat]`).
+For GeoJSON data and calculations on a sphere. An indexed field holds a
+GeoJSON object (`Point`, `LineString`, `Polygon` and the multi- and
+collection types) or a legacy coordinate pair read as `[longitude, latitude]`.
 
-Implementation:
+The index keys are `mongod`'s: S2 cell ids, a point by its leaf cell and any
+other shape by a covering of cells. The server uses the same S2 algorithms
+`mongod` 8.2 does, so an index scan returns documents in the order `mongod`
+returns them.
 
-- Each indexed geometry's S2 cell covering is computed via
-  `s2sphere.RegionCoverer` (min level 4, max level 16, max 64 cells),
-  and every covering cell **plus every ancestor back to level 0** is
-  written as an index entry. The ancestor expansion is what lets a
-  query at any level — a coarse covering, a leaf point cell, anything
-  in between — find the doc.
-- Query-side coverings expand the same way. The storage layer does
-  exact point-lookups against the entries table; Shapely (planar) and
-  haversine (spherical) verify candidates.
-- Cell IDs are encoded as fixed-width 8-byte big-endian uint64 so the
-  WT B-tree's lex byte ordering aligns with S2 cell-ID ordering.
-
-### `2d` — legacy planar
+### `2d`
 
 ```python
 coll.create_index([("loc", "2d")])
 ```
 
-For legacy `[x, y]` coordinate pairs (lng/lat by default). Useful
-when working with non-geographic 2D data (game-world positions, plot
-coordinates, etc.) where the spherical assumption is wrong.
+For legacy `[x, y]` coordinate pairs on a plane. This is the index for flat
+coordinates that are not longitude and latitude, such as positions on a game
+map. A `2d` index holds points only; each is keyed by its geohash.
 
-Implementation:
-
-- Each indexed point gets one bit-interleaved geohash entry at the
-  configured precision (`bits`, default 26; `min` / `max`, default
-  -180 / 180).
-- Query-side: the bbox is decomposed into a list of tight Z-order
-  ranges via a quadtree (each 2^k × 2^k power-of-2-aligned cell that
-  lands fully inside the bbox yields one contiguous Z-range). Falls
-  back to a single coarse range over `max_ranges=32` for very
-  tortuous bboxes. The Shapely / haversine verifier filters false
-  positives.
-- 2d indexes are point-only on the doc side — mongod itself doesn't
-  index arbitrary shapes against a 2d index.
-
-### Compound geo + scalar
-
-```python
-coll.create_index([("loc", "2dsphere"), ("category", 1)])
-```
-
-The geo column drives the cell-covering scan; the trailing scalar
-column gets filtered at the verifier step. Useful when most queries
-combine a geo predicate with a category / status filter — the
-combined index cuts down the scan from "all geo matches" to "geo
-matches in category X."
-
-### Custom 2d range
+| Option | Default | Meaning |
+|---|---|---|
+| `min`, `max` | -180, 180 | The coordinate range. A point outside it is refused with error 13027, `point not in interval of [ min, max ]`. |
+| `bits` | 26 | Geohash precision, 1 to 32 |
 
 ```python
 coll.create_index([("pos", "2d")], min=0, max=1000, bits=20)
 ```
 
-Override the default lng / lat range when storing non-geographic
-coords. `bits` sets the geohash precision per axis (1–32; default
-26). The grid is `2^bits × 2^bits` buckets.
+### Compound geo and scalar
 
-## Distance units — the gotcha
+```python
+coll.create_index([("loc", "2dsphere"), ("category", 1)])
+```
 
-Three different conventions are in play depending on the spec shape
-and index type. SecantusDB matches mongod's rules:
+Useful when queries combine a geo predicate with an equality on another
+field.
 
-| Spec shape | Operator | `$maxDistance` unit |
+## Distance units
+
+The unit of `$maxDistance` and `$minDistance` depends on how the point is
+written, as on `mongod`:
+
+| Point given as | Operator | Unit |
 |---|---|---|
-| GeoJSON `$geometry` | `$near` / `$nearSphere` | Meters (great-circle on Earth) |
-| Legacy `[x, y]` pair | `$near` | Input units (planar Pythagoras) |
-| Legacy `[x, y]` pair | `$nearSphere` | Radians on the unit sphere |
+| GeoJSON `$geometry` | `$near` / `$nearSphere` | metres |
+| Legacy `[x, y]` pair | `$near` (a `2d` index) | the coordinates' own units |
+| Legacy `[x, y]` pair | `$nearSphere` | radians |
 
-The legacy + spherical case is the most surprising — the bound is in
-**radians**, not meters. To convert: meters / 6_378_100 ≈ radians.
+The legacy spherical case is the surprising one. To convert metres to
+radians, divide by the Earth's radius in metres (6,378,100). `$centerSphere`
+takes its radius in radians too. Use the GeoJSON form to work in metres
+throughout.
 
-Internally, SecantusDB's `distance(spherical=True)` returns meters
-(Earth-radius scaled), so the matcher converts legacy+spherical
-bounds via `* EARTH_RADIUS_METERS`. The 2d-index picker for the same
-shape converts via `* 180 / π` to get degrees (matching mongod's
-behaviour against a 2d index).
+## Stored shapes
 
-This isn't usually a problem if you use the GeoJSON form everywhere
-(unambiguously meters). The legacy forms only come up when a driver
-builder API like Java's `Filters.nearSphere(field, x, y, max, min)`
-serializes to the legacy shape on the wire.
-
-## Doc-side geometry shapes accepted
-
-| Shape | Example | Notes |
+| Shape | Example | Index |
 |---|---|---|
-| GeoJSON `Point` | `{type: "Point", coordinates: [lng, lat]}` | The canonical form for both index types |
-| GeoJSON `Polygon` | `{type: "Polygon", coordinates: [[[lng, lat], …]]}` | 2dsphere only (2d indexes don't index polygons) |
-| GeoJSON `LineString` | `{type: "LineString", coordinates: [[lng, lat], …]}` | 2dsphere only |
-| Legacy `[x, y]` pair | `[10.0, 20.0]` | Treated as `[lng, lat]` for 2dsphere |
-| Legacy `{x, y}` map | `{x: 10.0, y: 20.0}` | Treated as `[lng, lat]` |
-| Legacy `{lng, lat}` map | `{lng: 10.0, lat: 20.0}` | Explicit aliases |
+| GeoJSON `Point` | `{type: "Point", coordinates: [lng, lat]}` | `2dsphere` |
+| GeoJSON `LineString` | `{type: "LineString", coordinates: [[lng, lat], …]}` | `2dsphere` |
+| GeoJSON `Polygon` | `{type: "Polygon", coordinates: [[[lng, lat], …]]}` | `2dsphere` |
+| Legacy pair | `[10.0, 20.0]` | `2d`, `2dsphere` (read as `[lng, lat]`) |
+| Legacy embedded document | `{lng: 10.0, lat: 20.0}` | `2d`, `2dsphere` |
 
-Malformed geometries reject at insert / update / upsert /
-createIndex time with mongod's documented code `16572`
-(`"Can't extract geo keys"`). Stored bad geometry is tolerated by
-the operators (treated as "no match") without raising — mirrors
-mongod.
+With a geo index on the field, a document whose value there is not a valid
+shape is refused at insert, update or index build. On a `2dsphere` index the
+error is 16755, `Can't extract geo keys`, followed by the reason, for example
+`Longitude/latitude is out of bounds, lng: 500 lat: 1`.
 
 ## Worked example
 
@@ -216,41 +178,10 @@ with MongoServer() as srv:
     inside = list(coll.find({"loc": {"$geoWithin": {"$geometry": westminster}}}))
 ```
 
-## Validation coverage
+## Not supported
 
-| Surface | Tests |
-|---|---|
-| Unit tests (parser, distance, containment) | `tests/test_geo.py` — 30 tests |
-| Operator integration via pymongo | `tests/test_geo_query.py` — 24 tests |
-| Index acceleration + explain | `tests/test_geo_index.py` — 25 tests |
-| Cross-driver smoke (mongosh / node / go) | `tests/test_geo_cross_driver.py` — 3 tests |
-| pymongo conformance gauge | `test_collection.py`'s built-in geo tests at 100% |
-| mongo-java-driver gauge | `:driver-core:test` runs `GeoJsonFiltersFunctionalSpecification` + `GeoFiltersFunctionalSpecification` at 10/10 |
-
-## Out of scope
-
-- **Exact mongod error-string matching** — we surface mongod's error
-  codes (`16572` for bad geo extraction, `2` for bad operator args)
-  but not the exact `errmsg` wording. Driver tests that pin specific
-  English strings fall here; tests that key on the code pass.
-- **Geo-haystack indexes** — deprecated in MongoDB 5.0; no point.
-- **The `geoSearch` command** — superseded by `$geoNear`.
-
-## Where the code lives
-
-- [`src/secantus/geo.py`](https://github.com/jdrumgoole/SecantusDB/blob/main/src/secantus/geo.py)
-  — geometry primitives, GeoJSON parsing, Shapely / haversine
-  distance + containment. Pure module, no storage import.
-- [`src/secantus/geo_index.py`](https://github.com/jdrumgoole/SecantusDB/blob/main/src/secantus/geo_index.py)
-  — S2 cell coverings (2dsphere), bit-interleaved geohash + quadtree
-  Z-order range decomposition (2d), cell-ID encoding for the WT
-  entries table.
-- [`src/secantus/storage.py`](https://github.com/jdrumgoole/SecantusDB/blob/main/src/secantus/storage.py)
-  `_pick_geo_index_for_filter` / `_try_geo_index_id_keys` /
-  `_geo_query_cells` — picker integration.
-- [`src/secantus/query.py`](https://github.com/jdrumgoole/SecantusDB/blob/main/src/secantus/query.py)
-  `_op_geo_within` / `_op_geo_intersects` / `_op_geo_near` /
-  `_parse_near_spec` — operator matcher (also handles the legacy
-  mongod sibling-form `$maxDistance` / `$minDistance`).
-- [`src/secantus/aggregate.py`](https://github.com/jdrumgoole/SecantusDB/blob/main/src/secantus/aggregate.py)
-  `_stage_geoNear` — the aggregation stage.
+- **`geoHaystack` indexes.** Removed from MongoDB in 5.0; `createIndexes`
+  answers error 67, `GeoHaystack indexes cannot be created in version 5.0 and
+  above`.
+- **The `geoSearch` command.** Removed from MongoDB with them; error 59,
+  `no such command: 'geoSearch'`.

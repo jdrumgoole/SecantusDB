@@ -61,6 +61,9 @@ import os as _os  # noqa: E402
 
 _ON_RTD = _os.environ.get("READTHEDOCS") == "True"
 html_static_path = ["_static"]
+# Files copied to the root of the built docs as they are: llms.txt, the
+# plain-text index of these docs for AI tools (https://llmstxt.org).
+html_extra_path = ["_extra"]
 # Brand assets — see brandkit/ at the repo root for the full kit and
 # brandkit/brand.html for the guided tour. The light/dark wordmark
 # pair gives furo a logo per colour scheme; the favicon is one inline
@@ -86,11 +89,11 @@ html_theme_options = {
         else {
             "announcement": (
                 '<a href="https://secantusdb.com/"><strong>SecantusDB</strong></a> &nbsp;·&nbsp; '
-                '<a href="https://secantusdb.com/python-db.html">Python DB</a> &nbsp;·&nbsp; '
-                '<a href="https://secantusdb.com/rust-db.html">Rust DB</a> &nbsp;·&nbsp; '
+                '<a href="https://secantusdb.com/rust-db.html">MongoDB server</a> &nbsp;·&nbsp; '
+                '<a href="https://secantusdb.com/rust-pg.html">PostgreSQL server</a> &nbsp;·&nbsp; '
                 '<a href="https://secantusdb.com/blog.html">Blog</a> &nbsp;·&nbsp; '
-                '<a href="https://secantusdb.com/docs/index.html">Python docs</a> &nbsp;·&nbsp; '
-                '<a href="https://secantusdb.com/docs/rust/index.html">Rust docs</a>'
+                '<a href="https://secantusdb.com/docs/index.html">Docs</a> &nbsp;·&nbsp; '
+                '<a href="https://secantusdb.com/docs/rust/index.html">MongoDB server docs</a>'
             )
         }
     ),

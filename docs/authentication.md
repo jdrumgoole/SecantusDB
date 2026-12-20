@@ -12,6 +12,12 @@ admin command set (`createUser` / `updateUser` / `dropUser` / `usersInfo` /
 authenticated principal issues is checked against its role bindings — see
 [Authorization](#authorization-rbac) below.
 
+```{note}
+This page is about `secantusd-mdb`. The PostgreSQL server's logins
+(`pg_hba.conf`, SCRAM passwords, client certificates) are in
+[The PostgreSQL server](postgres-server.md#users-and-passwords).
+```
+
 ## Off by default
 
 Auth is opt-in. A vanilla `secantusd-mdb` daemon accepts commands from any
@@ -29,9 +35,9 @@ Two equivalent switches:
   `secantusd.toml`)
 - Rust library: `secantus_mdb::Server::builder().auth(true)`
 
-(The `secantusdb.MongoServer` launcher takes only `storage_path` and `port`,
-so to run an authenticated server from Python, start `secantusd-mdb --auth`
-yourself.)
+(The `secantusdb.MongoServer` launcher has no authentication option, so to
+run an authenticated server from Python, start `secantusd-mdb --auth`
+yourself: see [Python launcher API](launcher-api.md#what-the-servers-are-started-with).)
 
 With auth on, only the handshake and the SCRAM exchange run on an
 unauthenticated connection. Everything else (`find`, `insert`,
@@ -179,7 +185,7 @@ The flow:
 
 ```python
 # Connect to the bootstrap server (no auth yet, mTLS optional).
-admin = MongoClient(server.uri).get_database("$external")
+admin = MongoClient("mongodb://127.0.0.1:27017").get_database("$external")
 
 # The username MUST equal the cert's subject DN, exactly as the
 # server will see it (RFC 4514 string, most-specific first).
@@ -242,9 +248,10 @@ standard MongoDB wire protocol works. Verified end-to-end:
 - `mongo-java-driver`, `mongo-node-driver`, `mongo-ruby-driver` (the
   same SCRAM / X509 wire flow they use against real mongod)
 
-`SCRAM-SHA-1` (the pre-MongoDB-4.0 default) is implemented but **not
-advertised by default**. Pass `mechanisms=["SCRAM-SHA-1"]` to
-`createUser` if a legacy client pins to it.
+`createUser` makes `SCRAM-SHA-1` credentials for every user alongside
+`SCRAM-SHA-256`, as `mongod` 8.2 does, so a legacy client that pins to
+`SCRAM-SHA-1` connects. Pass `mechanisms=["SCRAM-SHA-256"]` to `createUser`
+to make a user without them.
 
 ## What's not here yet
 

@@ -1,169 +1,134 @@
 # Aggregation
 
-`aggregate` runs MongoDB pipeline stages against the collection. Stages are
-applied in order; each stage gets the documents emitted by the previous one.
+`aggregate` runs a MongoDB pipeline against a collection (or, with
+`aggregate: 1`, against the database for `$documents`, `$currentOp` and
+`$changeStream`). Stages run in order; each receives the documents the
+previous one produced. Behaviour is held to `mongod` 8.2, including error
+codes and messages.
 
-## Pipeline stages
+The complete lists are in the [MongoDB server reference](mongodb-reference.md):
+[stages](mongodb-reference.md#aggregation-stages),
+[`$group` accumulators](mongodb-reference.md#group-accumulators),
+[window functions](mongodb-reference.md#window-functions-setwindowfields) and
+[expression operators](mongodb-reference.md#expression-operators). This page
+covers what is worth knowing beyond the names.
+
+```python
+from pymongo import MongoClient
+
+client = MongoClient("mongodb://127.0.0.1:27017/")
+orders = client["shop"]["orders"]
+orders.insert_many([
+    {"customer": "ann", "total": 30, "status": "paid"},
+    {"customer": "ann", "total": 12, "status": "paid"},
+    {"customer": "bob", "total": 50, "status": "open"},
+])
+
+pipeline = [
+    {"$match": {"status": "paid"}},
+    {"$group": {"_id": "$customer", "spent": {"$sum": "$total"}}},
+    {"$sort": {"spent": -1}},
+]
+print(list(orders.aggregate(pipeline)))   # [{'_id': 'ann', 'spent': 42}]
+```
+
+## Stage notes
 
 | Stage | Notes |
 | --- | --- |
-| `$match` | Same matcher as `find()`; can be lifted into the initial fetch's filter for index acceleration when it's the first stage |
-| `$count` | Single-doc result with the named field |
-| `$limit` / `$skip` | Standard semantics |
-| `$sort` | Multi-field BSON cross-type sort; uses index acceleration for single-field sorts where possible |
-| `$project` | Inclusion / exclusion / computed fields. `$elemMatch` projection supported |
-| `$addFields` / `$set` | Add / overwrite fields (computed via expressions) |
-| `$unset` | Remove paths (string or array) |
-| `$unwind` | Path string or doc form (`preserveNullAndEmptyArrays`, `includeArrayIndex`) |
-| `$densify` | Numeric ranges and all date units (`week` / `day` / `hour` / `minute` / `second` / `millisecond` via timedelta; `month` / `quarter` / `year` via `dateutil.relativedelta`, so day-snap on month/year roll-overs matches mongod) |
-| `$fill` | `{value: <expr>}` evaluates per-doc; `{method: "locf"}` carries last observation forward; `{method: "linear"}` interpolates between bracketing non-null anchors along `sortBy` (numbers + datetimes). Partition via `partitionBy` / `partitionByFields`; `sortBy` required when any output uses `method` |
-| `$replaceRoot` / `$replaceWith` | Replace the root with a sub-document |
-| `$group` | See accumulators below |
-| `$lookup` | Both simple (`localField`/`foreignField`) and `let`/`pipeline` forms. Uses an index-driven path when the foreign collection has an index whose leading field is `foreignField`; otherwise an O(N+M) hash-join (foreign array values expanded element-wise) |
-| `$sample` | `random.sample` — deterministic only if the test calls `random.seed(...)` first |
-| `$sortByCount` | Equivalent to `$group` + `$sort` |
-| `$facet` | Run multiple sub-pipelines in parallel |
-| `$bucket` / `$bucketAuto` | `groupBy`, `boundaries`, `default`, `output` (bucket); `groupBy`, `buckets`, `output` (bucketAuto) |
-| `$merge` | `into` is a string or `{db, coll}`. `whenMatched`: `"merge"` (deep recursive merge, default), `"replace"`, `"keepExisting"`, `"fail"`, `"delete"` (5.0+), or `[<sub-pipeline>]` with `$$new` binding + user `let` vars. `whenNotMatched`: `"insert"` (default), `"discard"`, `"fail"`. `on` non-`_id` fields require a `unique: true` index covering them (mongod's rule) |
-| `$out` | Replace target collection with pipeline output |
-| `$collStats` / `$indexStats` | Count + size metrics; capped bounds (`storageStats.{capped, max, maxSize}`) surface for capped collections |
-| `$currentOp` / `$listLocalSessions` / `$listSessions` | Session and operation enumeration |
-| `$geoNear` | Spherical (`2dsphere`) or planar (`2d`); auto-picks the geo index when one exists, falls back to a full-scan distance computation otherwise. See [Indexes](indexes.md) for the geo-index path |
-| `$graphLookup` | Recursive lookup with `maxDepth` |
-| `$documents` | Inline document source (5.1+) |
-| `$changeStream` | Pipeline-form change-stream entry point |
-| `$unionWith` | Concatenate docs from another collection. Shorthand `{$unionWith: "coll"}` or full form `{$unionWith: {coll, pipeline}}` with an optional sub-pipeline that runs in a fresh context (outer `let`/vars are not visible). Outer docs first, then union docs; no deduplication |
-| `$redact` | Content-based document / sub-document pruning. Expression must return `"$$KEEP"`, `"$$PRUNE"`, or `"$$DESCEND"`. Top-level `$$PRUNE` drops the doc; `$$DESCEND` recurses into every dict-valued field and every dict-valued list element; `$$KEEP` short-circuits descent. Non-sentinel return raises `AggregateError` |
-| `$setWindowFields` | Partition + sort + per-row windowed functions. `partitionBy` (expression, optional), `sortBy` (sort spec, optional), `output: {<field>: {<function>: <arg>, window: {documents: [<lower>, <upper>]} or {range: [<lower>, <upper>], unit: <unit>}}}`. Functions: the `$group` accumulators, the rank functions (`$rank` / `$denseRank` / `$documentNumber`), `$shift`, `$expMovingAvg`, `$locf`, `$linearFill`, `$derivative`, `$integral` and `$covariancePop` / `$covarianceSamp`. Default window (missing `window`) = whole partition. Run, and explained, as mongod parses it: a `$sort` on the partition and `sortBy`, then `$_internalSetWindowFields` |
-| `$_internalSetWindowFields` | The windows without their sort: documents are taken in the order they come, and a partition is a run of documents with one key |
+| `$match` | The same matcher as `find`. A leading `$match` is planned like a `find` filter and can use an index (`IXSCAN` in `explain`). |
+| `$sort` | An index that provides the order is walked instead of sorting. `$sort` followed by `$limit` runs as one top-k sort (`explain` shows a `SORT` stage with `limitAmount`). |
+| `$project`, `$addFields` / `$set`, `$unset` | Inclusion, exclusion and computed fields. `"$$REMOVE"` as a computed value removes the field. |
+| `$unwind` | Path string, or the document form with `preserveNullAndEmptyArrays` and `includeArrayIndex`. |
+| `$group` | See [`$group` accumulators](#group-accumulators) below. |
+| `$lookup` | The `localField` / `foreignField` form, the `let` / `pipeline` form, and both together. With an index on the foreign field, `explain` reports `EQ_LOOKUP` with `strategy: "IndexedLoopJoin"`. |
+| `$unionWith` | `{$unionWith: "coll"}` or `{$unionWith: {coll, pipeline}}`. The input's documents come first, then the other collection's; nothing is deduplicated. |
+| `$merge` | `into` is a collection name or `{db, coll}`. `whenMatched`: `"merge"` (default), `"replace"`, `"keepExisting"`, `"fail"`, or a pipeline that can read `$$new`. `whenNotMatched`: `"insert"` (default), `"discard"`, `"fail"`. An `on` other than `_id` needs a unique index on those fields; without one the error is 51183, `Cannot find index to verify that join fields will be unique`. |
+| `$out` | Replaces the target collection with the pipeline's output. |
+| `$densify` | **Numeric fields only.** A `range` with a `unit` (a date field) is refused with error 2, `aggregation pipeline uses a stage or operator not supported by the Rust server`. |
+| `$fill` | `{value: <expr>}`, `{method: "locf"}` and `{method: "linear"}`, with `partitionBy` / `partitionByFields` and `sortBy`. |
+| `$setWindowFields` | `partitionBy`, `sortBy`, and `output` fields with a `documents` or `range` window. A range window takes a time `unit` up to `week`. A `month`, `quarter` or `year` unit is refused, as on `mongod`, though with error 2 and the generic "not supported by the Rust server" message. |
+| `$sample` | A random subset. See [Repeatable `$sample`](#repeatable-sample). |
+| `$redact` | The expression must evaluate to `$$KEEP`, `$$PRUNE` or `$$DESCEND`; anything else is error 17053. |
+| `$geoNear` | Needs a `2dsphere` or `2d` index, as on `mongod`; without one the error is 291, `unable to find index for $geoNear query`. See [Geospatial](geospatial.md). |
+| `$collStats`, `$indexStats` | Real counts and sizes. |
+| `$changeStream` | See [Change streams](change-streams.md). |
 
-### `$group` accumulators
+## `$group` accumulators
 
-`$sum`, `$count`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
-`$addToSet`, `$median`, `$percentile`. Group buckets are emitted in
-first-seen order (matches unsharded MongoDB; sharded behaviour isn't
-modelled).
+All of `mongod` 8.2's accumulators except `$accumulator` (JavaScript); the
+[reference](mongodb-reference.md#group-accumulators) lists them.
 
-`$median` and `$percentile` take mongod's `{input, method: "approximate"}`
-form (`$percentile` additionally takes `p: [<fractions>]`). Values are
-computed exactly over the collected input rather than via a t-digest —
-the answers land inside mongod's approximation contract, and no sketch
-state is kept.
+`$median` and `$percentile` take `{input, method: "approximate"}`
+(`$percentile` also takes `p: [<fractions>]`) and are computed with
+`mongod`'s t-digest. `"approximate"` is the only method `mongod` 8.2 accepts;
+any other gets error 2, `Currently only 'approximate' can be used as a
+percentile 'method'.`
 
-`$sum`, `$avg`, `$min`, and `$max` also work as **expression** operators
-outside `$group` — e.g. `{$project: {total: {$sum: "$scores"}}}` — taking
-either an array-valued expression or a variadic argument list.
+```python
+orders.aggregate([{"$group": {
+    "_id": None,
+    "median": {"$median": {"input": "$total", "method": "approximate"}},
+    "p90": {"$percentile": {"input": "$total", "p": [0.9], "method": "approximate"}},
+}}])
+```
 
-## Expression operators
+`$sum`, `$avg`, `$min`, `$max`, `$stdDevPop`, `$stdDevSamp`, `$median` and
+`$percentile` also work as expression operators outside `$group`, for example
+`{$project: {total: {$sum: "$scores"}}}`.
 
-The `$expr` operator inside `$match`, plus computed fields in `$project` /
-`$addFields`, runs through a single expression evaluator
-(`secantus.expressions.evaluate`).
+## Expressions
 
-### Field paths and variables
+`$expr` in a query, and computed fields in `$project`, `$addFields`, `$group`
+and the other stages, use one expression language. The
+[reference](mongodb-reference.md#expression-operators) lists every operator
+and variable.
 
-- `"$x.y"` — path into the current doc.
-- `"$$ROOT"` / `"$$CURRENT"` — current doc.
-- `"$$varname"` — user variable (set via `$let`, `$lookup`'s `let`, or
-  `$merge`'s `let`).
-- `"$$ROOT.field.path"` / `"$$varname.field.path"` — walk a dotted path
-  into a resolved variable (useful inside `$merge`'s `whenMatched`
-  sub-pipeline for `$$new.field`).
-- `{$literal: ...}` — bypass field-path / operator interpretation.
-- `"$$REMOVE"` — sentinel that removes the field when used as a
-  computed-field value in `$project` / `$addFields` / `$setField`.
+- **Types are BSON's.** `$type` reports the stored type: an `Int64` is
+  `"long"`, an `int32` is `"int"`, a `Decimal128` is `"decimal"`.
+- **Conversions check their range.** `$toInt` of a value outside int32 is
+  error 241 (`ConversionFailure`) unless `$convert` is given an `onError`.
+- **Time zones.** The date operators accept IANA names
+  (`"Europe/Dublin"`) and UTC offsets (`"+05:30"`). An unknown name is error
+  40485, `unrecognized time zone identifier`.
+- **`$meta`.** `{$meta: "recordId"}`, `"indexKey"` and `"sortKey"` work in a
+  `find` projection. In a pipeline they follow `mongod`'s rules for where
+  document metadata is still available. `{$meta: "textScore"}` is error 40218,
+  because there are no text indexes.
 
-### Arithmetic and comparison
+An unknown operator is error 31325 (`Unknown expression <name>`) in a stage
+and error 168 (`Unrecognized expression '<name>'`) in a query `$expr`.
 
-`$add`, `$subtract`, `$multiply`, `$divide`, `$mod`, `$abs`, `$ceil`,
-`$floor`, `$exp`, `$ln`, `$log`, `$log10`, `$pow`, `$sqrt`, `$round`,
-`$trunc`. Comparison: `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$cmp`.
+## What is not supported
 
-### Logical and conditional
+| Feature | Answer |
+| --- | --- |
+| `$function` | Error 31325, `Unknown expression $function` |
+| `$accumulator`, `mapReduce` with JavaScript functions | Error 31264, `Cannot run server-side javascript without the javascript engine enabled` |
+| `$where` | Error 6108304, `no globalScriptEngine in $where parsing` |
+| `$text`, text indexes | Errors 27 and 67 |
+| `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` | Error 31082 (Atlas only) |
+| `$densify` over dates | Error 2, as above |
+| An unknown stage | Error 40324, `Unrecognized pipeline stage name: '<name>'` |
 
-`$and`, `$or`, `$not`, `$cond` (dict or array form), `$ifNull`, `$switch`,
-`$let`.
+There is no JavaScript engine in the server; the JavaScript answers are those
+of `mongod --noscripting`.
 
-### Strings
+## Repeatable `$sample`
 
-`$concat`, `$split`, `$trim`, `$ltrim`, `$rtrim`, `$substrCP`, `$strLenCP`,
-`$indexOfCP`, `$toLower`, `$toUpper`, `$toString`, `$regexMatch`,
-`$regexFind`, `$regexFindAll`.
+`$sample` draws from fresh entropy on each call. To get the same sample on
+every run, start the server with the environment variable
+`SECANTUS_SAMPLE_SEED` set to an unsigned integer:
 
-### Arrays
-
-`$size`, `$arrayElemAt`, `$first`, `$last`, `$slice`, `$concatArrays`,
-`$reverseArray`, `$in`, `$filter`, `$map`, `$reduce`, `$range`, `$zip`,
-`$arrayToObject`, `$objectToArray`.
-
-### Documents
-
-`$mergeObjects`, `$objectToArray`, `$arrayToObject`, `$setField`,
-`$getField`, `$unsetField`.
-
-### Dates
-
-`$year`, `$month`, `$dayOfMonth`, `$dayOfWeek`, `$hour`, `$minute`,
-`$second`, `$millisecond`, `$dateToString`, `$dateFromString`.
-
-`$dateToString` and `$dateFromString` accept a **timezone** argument:
-
-- IANA names: `"Europe/Dublin"`, `"America/New_York"` (via `zoneinfo`).
-- UTC offsets: `"+05:30"`, `"-04:00"`, `"+0530"` (fixed-offset tzinfo).
-- Aliases: `"UTC"`, `"GMT"`, `"Etc/UTC"`, `"Etc/GMT"`.
-
-`$dateToString`: input datetime is treated as UTC if naive (matching BSON
-Date semantics) and converted to the requested zone before formatting.
-
-`$dateFromString`: when the parsed string has no zone info, the requested
-timezone becomes the input's tzinfo, so the returned datetime represents
-the correct UTC instant.
-
-Unknown timezone names raise an error (no silent misinterpretation).
-
-### Type checks and conversions
-
-`$type`, `$convert`, `$toInt`, `$toLong`, `$toDouble`, `$toBool`,
-`$toDecimal`, `$toString`, `$toDate` (`$toObjectId` is not implemented —
-use `$convert` where a supported target type fits). `$toInt` and
-`$convert` enforce int32 / int64 overflow bounds rather than silently
-wrapping. The `$type` operator returns the
-BSON type alias for a value; the int32-vs-int64 distinction depends on
-Python value range rather than the original BSON tag (which we throw away
-on decode).
-
-## What's not supported
-
-- `$where` / `$function` / `$accumulator` — all three evaluate
-  user-supplied JavaScript and would need an embedded JS engine,
-  sandbox, and BSON↔JS shim layer. SecantusDB doesn't ship a JS
-  runtime; not on the roadmap (see `tasks/backlog.md` §4 for the
-  rejected `lang: "python"` alternative and the trusted-plugin
-  escape hatch).
-- `mapReduce` — same JS-runtime dependency; also explicitly
-  deprecated by MongoDB (removed from the Stable API in 5.0). The
-  canonical `emit(this.<field>, 1)` + `values.length` "count by
-  field" pattern is recognised and translated to an equivalent
-  `$group` aggregation; non-canonical bodies return
-  `{results: [], ok: 1}` so wire-shape probes pass.
-- Text search (`$text`, `$meta: "textScore"`) — would need a full-text
-  index implementation.
+```bash
+SECANTUS_SAMPLE_SEED=42 secantusd-mdb --port 27017 --storage-path ./data
+```
 
 ## Pipeline tips
 
-- Put `$match` first so it can be lifted into the initial fetch's filter
-  and benefit from index acceleration.
-- `$lookup` rides an index on the foreign collection when one exists whose
-  leading field is `foreignField` (IXSCAN per outer document); without one it
-  falls back to an O(N+M) in-memory hash join. Either way, `$match` before
-  `$lookup` shrinks the outer side.
-- `$sort` followed by `$limit` is NOT yet a single optimised stage — sort
-  runs the full collection then limit truncates. For test workloads this
-  is fine; for large simulated datasets, prefer to sort by an indexed
-  field so the sort itself is index-walked.
-- For deterministic `$sample` results in tests, set
-  `SECANTUS_SAMPLE_SEED=<int_or_string>` in the environment. The seed
-  is captured at module import; `$sample` then uses a dedicated
-  `random.Random(seed)` instead of the process-shared `random`
-  module, so seeding here doesn't leak into other code in the same
-  process.
+- Put `$match` first, so it is planned against the collection's indexes.
+- Put `$match` before `$lookup` to shrink the outer side, and index the
+  foreign field so each lookup is an index read.
+- Use `explain` to see the plan:
+  `db.command("explain", {"aggregate": "orders", "pipeline": pipeline, "cursor": {}})`.
+  [Indexes](indexes.md#explain) describes the output.

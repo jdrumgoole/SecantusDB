@@ -1,0 +1,53 @@
+# SecantusDB
+
+> SecantusDB is two single-node database servers written in Rust over the WiredTiger storage engine: `secantusd-mdb` speaks the MongoDB wire protocol and behaves as mongod 8.2; `secantusd-pg` (beta) speaks the PostgreSQL wire protocol and behaves as PostgreSQL 15. Any MongoDB or PostgreSQL driver connects to them unchanged. Install with `pip install SecantusDB` (Python package `secantusdb`: `MongoServer`, `PostgresServer`), `cargo install secantus-mdb` / `cargo install secantus-pg` (pre-releases: pass `--version`), or a release archive.
+
+Key facts:
+
+- Single-node by design: no replication, sharding or failover. The MongoDB server answers `hello` as a one-member replica set named `secantus`, so change streams and transactions work.
+- An unsupported feature is refused with the real product's error (MongoDB: e.g. 59 CommandNotFound, 40324 unknown stage; PostgreSQL: SQLSTATE 0A000). Nothing is accepted and ignored.
+- Not supported on the MongoDB server: text indexes and `$text`, server-side JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas Search and vector search, LDAP / Kerberos / AWS / OIDC authentication.
+- PostgreSQL extensions available: plpgsql, hstore, citext, pgcrypto, pg_trgm, btree_gin, btree_gist, postgis.
+- Defaults: `secantusd-mdb` listens on 127.0.0.1:27017 and stores in ./secantus-data; `secantusd-pg` listens on 127.0.0.1:25434 and stores in ./secantus-pg-data, user `postgres` with no password, database `postgres`.
+- One server per data directory at a time.
+- The Python package is `secantusdb`. `import secantus` / `SecantusDBServer` are deprecated Python servers that are not published.
+
+## Start here
+
+- [For AI assistants](https://secantusdb.com/docs/ai.html): the rules and connection details on one page
+- [Quickstart](https://secantusdb.com/docs/quickstart.html): run each server and connect
+- [Installation](https://secantusdb.com/docs/installation.html): PyPI wheel, crates, release archives, platforms
+- [Examples](https://secantusdb.com/docs/examples.html): pymongo and psycopg examples that run as written
+
+## MongoDB server (secantusd-mdb)
+
+- [MongoDB server reference](https://secantusdb.com/docs/mongodb-reference.html): every supported command, query and update operator, aggregation stage, expression operator, accumulator, window function, index and collection type; what is refused and with which error
+- [Configuration](https://secantusdb.com/docs/configuration.html): every command-line flag, `secantusd.toml` key, environment variable and exit code; durability; cache sizing; TLS
+- [Authentication](https://secantusdb.com/docs/authentication.html): SCRAM, MONGODB-X509, users, roles
+- [Indexes](https://secantusdb.com/docs/indexes.html): index types, the query planner, `explain`
+- [Aggregation](https://secantusdb.com/docs/aggregation.html): pipeline behaviour
+- [Change streams](https://secantusdb.com/docs/change-streams.html): scopes, resume tokens, pre- and post-images
+- [Geospatial](https://secantusdb.com/docs/geospatial.html): `2dsphere` and `2d` indexes and queries
+- [Backup and recovery](https://secantusdb.com/docs/recovery.html): backup archives, point-in-time recovery
+- [Running in production](https://secantusdb.com/docs/production.html): a single-node deployment
+- [Concurrency](https://secantusdb.com/docs/concurrency.html): how the server handles concurrent clients
+
+## PostgreSQL server (secantusd-pg)
+
+- [The PostgreSQL server](https://secantusdb.com/docs/postgres-server.html): command line, databases, connecting, extensions, durability, backup with pg_dump, TLS, pg_hba.conf, users, embedding in Rust
+- [SQL / PostgreSQL interface](https://secantusdb.com/docs/sql.html): the SQL it runs: types, statements, functions, indexes, transactions, PL/pgSQL, what is not supported
+
+## Embedding
+
+- [Python launcher API](https://secantusdb.com/docs/launcher-api.html): `MongoServer`, `PostgresServer`, signatures and errors
+- [Embedding the MongoDB server](https://secantusdb.com/docs/rust/embedded.html): `secantus_mdb::Server` and its `Builder`, from Rust and Python
+
+## Optional
+
+- [The servers](https://secantusdb.com/docs/servers.html): versions, distribution, what each server does not support
+- [Architecture](https://secantusdb.com/docs/architecture.html): the layers and the on-disk format
+- [Feature comparison](https://secantusdb.com/docs/feature-comparison.html): feature by feature against MongoDB
+- [Conformance validation](https://secantusdb.com/docs/validation-summary.html): official drivers' own test suites run against the servers
+- [Benchmarks](https://secantusdb.com/docs/benchmark.html): measured against mongod
+- [Changelog](https://secantusdb.com/docs/changelog.html)
+- [Open differences from mongod](https://github.com/jdrumgoole/SecantusDB/blob/main/tasks/backlog-rust-mongodb.md) and [from PostgreSQL](https://github.com/jdrumgoole/SecantusDB/blob/main/tasks/backlog-rust-postgres.md)

@@ -1,10 +1,10 @@
-//! A surrogate PostgreSQL server you can start from a test.
+//! A single-node PostgreSQL server you can run inside your own process.
 //!
 //! SecantusDB speaks the real PostgreSQL wire protocol on a real TCP socket,
 //! parses SQL with PostgreSQL's own grammar (libpg_query), and stores rows in
-//! WiredTiger, scoped to a single node. [`PgServer`] runs one in-process: an
-//! application's tests connect to it with `tokio-postgres`, `sqlx` or any other
-//! PostgreSQL client instead of standing up a `postgres`.
+//! WiredTiger, scoped to a single node. [`PgServer`] runs one in-process: a
+//! program, or its tests, connects to it with `tokio-postgres`, `sqlx` or any
+//! other PostgreSQL client, with no `postgres` to install or manage.
 //!
 //! ```
 //! let server = secantus_pg::PgServer::start()?;

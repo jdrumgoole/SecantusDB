@@ -29,17 +29,17 @@ doesn't pretend to compete in that space.
 |---|---|---|
 | Storage engine maturity | PG MVCC, 25+ years | WiredTiger, used in `mongod` prod for a decade+ |
 | Crash recovery from journal | WAL replay on start | WT log replay on `wiredtiger_open` |
-| Per-commit durability | `synchronous_commit=on` default | `sync_on_commit=true` opt-in (see [Configuration](configuration.md)) |
+| Per-commit durability | `synchronous_commit=on` default | as `mongod`: the journal is synced every 100 ms, and a write with `j: true` or `w: "majority"` waits for its sync; `sync_on_commit = true` makes every write wait (see [Configuration](configuration.md)) |
 | Full snapshot backup | `pg_basebackup` | `secantusAdmin.backupArchive` (`.tar.gz`) |
-| Restore | swap dbpath + start | `secantusd-mdb restore` → start fresh server |
+| Restore | swap dbpath + start | extract the archive into a fresh directory, start a server on it |
 | Point-in-time recovery | WAL archiving + `recovery_target_time` | oplog replay to a timestamp — `secantusd-mdb restore --to-timestamp` (see [Recovery](recovery.md)) |
 | Native TLS | `ssl=on` | server-side TLS via `[tls] cert_file` / `key_file` |
 | Auth methods | md5 / scram / cert / peer / ldap / gss / pam | SCRAM-SHA-256 / SCRAM-SHA-1 / MONGODB-X509 (mTLS), with enforced RBAC |
 | Constraints / triggers / FKs / views | rich | schema validators (`$jsonSchema`), views (`viewOn` + pipeline); FKs/triggers via the [SQL frontend](sql.md), not the document store |
 | Replication | streaming + logical | none (single-node by design) |
-| Indexing | B-tree / partial / multikey / GIN / GIST / BRIN | B-tree / compound / unique / partial / multikey / sparse / TTL / 2d / 2dsphere |
-| Profiling | `log_min_duration_statement` + `pg_stat_*` | `profile` command + admin UI |
-| Maturity | production-hardened | beta (b20 at time of writing) |
+| Indexing | B-tree / partial / multikey / GIN / GIST / BRIN | B-tree / compound / unique / partial / multikey / sparse / TTL / hashed / wildcard / 2d / 2dsphere |
+| Profiling | `log_min_duration_statement` + `pg_stat_*` | `profile` command, `system.profile`, `currentOp`, `serverStatus` |
+| Maturity | production-hardened | beta |
 
 The headline gaps you must accept up front are **offline-only PITR**
 (a restore is a stopped-server operation, and without oplog archiving
@@ -233,11 +233,17 @@ client doesn't already trust. Use Let's Encrypt for a public host
 or your internal CA for an intranet deployment; the daemon doesn't
 care which issued the cert — it reads any PEM-format chain.
 
-The daemon reads the certificate and key at startup and has no reload
-signal for them, so cert rotation takes a restart. Bake `certbot renew
---post-hook 'systemctl restart secantusd-mdb'` into your renewal cron so
-renewed certs take effect. (`secantusd-pg` is different: it reads its TLS
-files again on SIGHUP.)
+The daemon reads the certificate and key at startup, and again when it is
+sent `mongod`'s `rotateCertificates` command: new connections get the new
+certificate and open ones are not dropped, so rotation needs no restart.
+Bake it into the renewal cron:
+
+```bash
+certbot renew --post-hook \
+  'mongosh "mongodb://admin:<pwd>@db.example.com:27017/?tls=true" --eval "db.adminCommand({rotateCertificates: 1})"'
+```
+
+(`secantusd-pg` reads its TLS files again on SIGHUP.)
 
 For deployments that want stronger client-identity guarantees, add
 `[tls] ca_file` + `[tls] require_client_cert = true` for mTLS — the
@@ -282,20 +288,17 @@ For the native path, a simple hourly cron + off-host sync:
     /var/lib/secantus/backups/ backup-host:/srv/secantus-backups/
 ```
 
-**Restore lives in the offline CLI**:
+**Restoring a backup** is extracting the archive into a fresh directory and
+starting the server on it:
 
 ```bash
-secantusd-mdb restore \
-    --source /srv/secantus-backups/archive-2026-05-18T03.tar.gz \
-    --target-dir /var/lib/secantus/data-restored
+mkdir /var/lib/secantus/data-restored
+tar xzf /srv/secantus-backups/archive-2026-05-18T03.tar.gz -C /var/lib/secantus/data-restored
 sudo systemctl stop secantusd-mdb
 sudo mv /var/lib/secantus/data /var/lib/secantus/data-old
 sudo mv /var/lib/secantus/data-restored /var/lib/secantus/data
 sudo systemctl start secantusd-mdb
 ```
-
-This is also reachable from the admin UI's `/backup` page (per-row
-**Extract** button on `.tar.gz` rows).
 
 **Test your restore.** A backup you have never restored is not a
 backup. Schedule a quarterly drill: pull the latest archive, extract
@@ -305,11 +308,11 @@ to work.
 
 ### Monitoring
 
-The admin UI (`secantus-admin --no-window --uri mongodb://...`)
-runs headless behind the same TLS proxy and gives you a dashboard
-with insert / query / update / delete rate sparklines, the live
-connection list, slow-query profiler, and oplog window inspector.
-See [Admin web UI](admin.md) for the full page tour.
+The server answers `mongod`'s own diagnostics, so the tools that monitor a
+`mongod` work: `serverStatus`, `currentOp`, `top`, `dbStats`, `collStats`,
+and the `profile` command with `system.profile`.
+(The [admin web UI](admin.md) is a browser dashboard over the same
+commands; it runs from a source checkout and is not in the PyPI wheel.)
 
 For Prometheus / Datadog, scrape `serverStatus` over the wire on a
 1-second interval and pull the counters you care about:
@@ -344,9 +347,14 @@ is.
 | Working set | `cache_size` |
 |---|---|
 | ~100 MB or less | `"256M"` |
-| Single small app, ~1 GB | `"1G"` (default) |
+| Single small app, ~1 GB | `"1G"` |
 | Modest internal app, a few GB | `"4G"` |
 | Larger working sets | `"8G"`+, up to ~70% of host RAM |
+
+The default is `mongod`'s: half of the memory left after the first
+gigabyte, and never under 256 MB (see
+[Configuration](configuration.md)). Set it when the host runs anything
+else.
 
 `session_max = 1000` (the default) gives generous headroom for
 concurrent client connections plus change-stream tailers. If you're
@@ -382,8 +390,8 @@ small or internal-scale applications, with the same shape of
 deployment a single-node Postgres would take. The deployment story
 is straightforward: a `systemd` unit, a `secantusd.toml` with
 `sync_on_commit = true` and a right-sized cache, SCRAM auth,
-periodic native backups synced off-host, a TLS-terminating reverse
-proxy, and a quarterly restore drill.
+periodic native backups synced off-host, the server's own TLS, and a
+quarterly restore drill.
 
 The features that make SecantusDB worth choosing — embeddability,
 WiredTiger-class storage, the same wire protocol your apps already

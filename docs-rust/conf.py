@@ -45,11 +45,11 @@ html_title = f"SecantusDB Rust DB {release}"
 html_theme_options = {
     "announcement": (
         '<a href="https://secantusdb.com/"><strong>SecantusDB</strong></a> &nbsp;·&nbsp; '
-        '<a href="https://secantusdb.com/python-db.html">Python DB</a> &nbsp;·&nbsp; '
-        '<a href="https://secantusdb.com/rust-db.html">Rust DB</a> &nbsp;·&nbsp; '
+        '<a href="https://secantusdb.com/rust-db.html">MongoDB server</a> &nbsp;·&nbsp; '
+        '<a href="https://secantusdb.com/rust-pg.html">PostgreSQL server</a> &nbsp;·&nbsp; '
         '<a href="https://secantusdb.com/blog.html">Blog</a> &nbsp;·&nbsp; '
         '<a href="https://secantusdb.com/docs/index.html">Docs</a> &nbsp;·&nbsp; '
-        '<a href="https://secantusdb.com/docs/rust/index.html">Rust docs</a>'
+        '<a href="https://secantusdb.com/docs/rust/index.html">MongoDB server docs</a>'
     ),
 }
 html_static_path: list[str] = []

@@ -7,7 +7,7 @@ binaries.
 
 | Channel | Gives you | Needs |
 | --- | --- | --- |
-| [PyPI](#from-pypi) — `pip install SecantusDB` | both servers, prebuilt, plus the `secantusdb` Python launcher | Python 3.10+; Linux x86_64 or macOS arm64 |
+| [PyPI](#from-pypi) — `pip install SecantusDB` | both servers, prebuilt, plus the `secantusdb` Python package, which runs them from Python | Python 3.10+; Linux x86_64 or macOS arm64 |
 | [crates.io](#from-cratesio) — `cargo install` | each server built from source, and each as a Rust library | a Rust toolchain, CMake, a C compiler |
 | [GitHub Releases](#prebuilt-binaries) | prebuilt archives of each server | nothing |
 
@@ -17,8 +17,9 @@ binaries.
 pip install SecantusDB
 ```
 
-The wheel carries the two Rust servers as prebuilt binaries and a small
-Python launcher. It needs Python 3.10 or newer and is published for:
+The wheel carries the two Rust servers as prebuilt binaries and the
+`secantusdb` Python package, whose `MongoServer` runs the MongoDB server
+inside your Python process ([Python launcher API](launcher-api.md)). It needs Python 3.10 or newer and is published for:
 
 - Linux x86_64 (glibc; the wheel tag names the minimum glibc version)
 - macOS arm64 (Apple Silicon)
@@ -85,7 +86,7 @@ it in-process:
 
 ```toml
 [dependencies]
-secantus-mdb = "0.5.3-beta.199"     # or secantus-pg = { version = "0.1.0-beta.19", default-features = false }
+secantus-mdb = "0.5.3-beta.199"     # or secantus-pg = { version = "0.1.0-beta.21", default-features = false }
 ```
 
 ```rust
@@ -94,10 +95,11 @@ let uri = server.uri();                        // hand this to the mongodb drive
 ```
 
 `Server::builder()` sets a persistent store, a port, authentication, TLS and
-the WiredTiger cache; `secantus_pg::PgServer` has the same shape (`start()`,
-`builder()`, `dsn()`, `url()`). See
-[Embedded in your application](https://secantusdb.com/docs/rust/embedded.html)
-and the crate READMEs.
+the WiredTiger cache: see
+[Embedded in your application](https://secantusdb.com/docs/rust/embedded.html).
+`secantus_pg::PgServer` has the same shape (`start()`, `builder()`, `dsn()`,
+`url()`): see
+[The PostgreSQL server](postgres-server.md#embedding-in-a-rust-program).
 
 ## Prebuilt binaries
 
@@ -127,32 +129,35 @@ tar xzf secantusdb-<version>-x86_64-unknown-linux-gnu.tar.gz
 The Rust server docs have the full walk-through, including Windows
 ([installation](https://secantusdb.com/docs/rust/installation.html)).
 
-On a platform none of these cover (Linux on arm64, say), build from crates.io.
+On a platform none of these cover (Linux on arm64; `secantusd-pg` on
+Windows), build from crates.io.
 
 ## Development install
 
-For working on SecantusDB itself, clone the repo and use `uv`:
+For working on SecantusDB itself, clone the repository. `uv` manages the
+Python environment the build and test tasks run in, and `./inv` runs them:
 
 ```bash
 git clone https://github.com/jdrumgoole/SecantusDB.git
 cd SecantusDB
 git submodule update --init --recursive   # vendor/wiredtiger
-uv sync --extra dev                       # also builds vendored WT
-uv run python -m pytest                   # full parallel suite
+./inv sync                                # the Python environment; builds the vendored WiredTiger
+./inv rust-binary-build                   # secantusd-mdb (debug)
+./inv rust-pgserver-build                 # secantusd-pg (debug)
 ```
 
-A development clone always builds WiredTiger from source (the same
-build cibuildwheel runs in CI), so `cmake` / `ninja` / `swig` / a C/C++
-compiler must be on `PATH`.
+A development clone builds WiredTiger from source, so a Rust toolchain,
+`cmake`, `ninja`, `swig`, a C/C++ compiler and libclang must be installed.
 
 Common workflows:
 
 ```bash
-uv run python -m invoke fmt    # ruff format
-uv run python -m invoke lint   # ruff check
-uv run python -m invoke test   # pytest, parallel
-uv run python -m invoke docs   # build Sphinx docs (warnings as errors)
+./inv rust-gate            # fmt, clippy and tests for the Rust servers
+./inv fmt                  # ruff format (the Python test and tool code)
+./inv lint                 # ruff check
+./inv docs                 # build these docs (warnings are errors)
 ```
 
-The test suite runs in parallel via `pytest-xdist`. Tests use `port=0`
-and `:memory:` storage so they don't share state across workers.
+Tests start real servers on real WiredTiger storage: each uses port `0` and
+its own temporary data directory, so they run in parallel without sharing
+state.

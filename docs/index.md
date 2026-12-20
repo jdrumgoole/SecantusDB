@@ -3,17 +3,13 @@
 :::{warning}
 **Beta software.**
 
-SecantusDB is past initial proving but its interfaces (command-line
-flags, the `secantusdb` launcher, the Rust crates' public API) may still
-shift before 1.0. **The on-disk format is WiredTiger's** — the same
-engine MongoDB uses — and the schema we layer on top (collection / index
-/ oplog tables) has been stable across releases; the test suite runs
-against real on-disk WiredTiger storage and the persistence tests
-explicitly verify close-and-reopen round-trips. That said, we don't yet
-ship a migration tool or a formal compatibility guarantee, so please
-don't put production data here yet — production deployments that need
-durable data across upgrades should still run a real `mongod` or
-`postgres`.
+SecantusDB is a beta. Its interfaces (command-line flags, the `secantusdb`
+launcher, the Rust crates' public API) may still change before 1.0. **The
+on-disk format is `mongod` 8.2's own**, on the WiredTiger engine MongoDB
+ships: `mongod` 8.2 opens a store `secantusd-mdb` wrote, and `secantusd-mdb`
+opens one `mongod` wrote. It has not been proven in production: keep backups,
+and run a real `mongod` or `postgres` where you need a production track
+record.
 :::
 
 **A single-node MongoDB and PostgreSQL database, written in Rust.**
@@ -21,167 +17,165 @@ SecantusDB is two real database servers over the same
 [WiredTiger](https://github.com/wiredtiger/wiredtiger) storage engine
 `mongod` ships:
 
-- **`secantusd-mdb`** speaks the MongoDB wire protocol on a real TCP
-  socket, so any standard MongoDB driver or tool —
-  [`pymongo`](https://pymongo.readthedocs.io/en/stable/),
+- **`secantusd-mdb`** speaks the MongoDB wire protocol and behaves as
+  `mongod` 8.2, so any MongoDB driver or tool
+  ([`pymongo`](https://pymongo.readthedocs.io/en/stable/),
   [`mongo-go-driver`](https://github.com/mongodb/mongo-go-driver),
-  `mongosh`, `mongodump` / `mongorestore` — connects unchanged.
-- **`secantusd-pg`** (beta) speaks the PostgreSQL wire protocol, so
-  `psql`, `psycopg`, SQLAlchemy and other PostgreSQL clients connect
-  unchanged.
+  `mongosh`, `mongodump` / `mongorestore`) connects unchanged.
+- **`secantusd-pg`** (beta) speaks the PostgreSQL wire protocol and behaves
+  as PostgreSQL 15, so `psql`, `psycopg`, SQLAlchemy, `pg_dump` and other
+  PostgreSQL clients connect unchanged.
 
-Point a client at either and your application code doesn't know the
-difference, as long as it only needs single-node behaviour.
+Each is one self-contained binary. Run it as a daemon, in a container, or
+start it from your own program; within single-node scope the client cannot
+tell it from the real product: same handshake, same wire frames, same error
+codes.
 
-Three ways to get them (see [Installation](installation.md)):
+## Get it
+
+Three ways (see [Installation](installation.md)):
 
 - **PyPI** — `pip install SecantusDB` puts both prebuilt binaries on
   `PATH` and adds the `secantusdb` Python launcher (Linux x86_64, macOS
   arm64).
 - **crates.io** — `cargo install secantus-mdb --version 0.5.3-beta.199` and
-  `cargo install secantus-pg --version 0.1.0-beta.21` build each server from source; each crate is also a Rust
-  library (`secantus_mdb::Server`, `secantus_pg::PgServer`).
+  `cargo install secantus-pg --version 0.1.0-beta.21` build each server from
+  source; each crate is also a Rust library (`secantus_mdb::Server`,
+  `secantus_pg::PgServer`).
 - **GitHub Releases** — prebuilt archives of each server.
 
-Run either one as a daemon, or start it from your own program:
+## Run it
 
 ```bash
 secantusd-mdb --host 127.0.0.1 --port 27017 --storage-path ./secantus-data
 secantusd-pg ./secantus-pg-data 127.0.0.1:5432
 ```
 
+```bash
+mongosh mongodb://127.0.0.1:27017
+psql "host=127.0.0.1 port=5432 dbname=postgres user=postgres"
+```
+
+Or start one from your own code, on a free port with a temporary data
+directory:
+
 ```python
 from pymongo import MongoClient
 from secantusdb import MongoServer
 
-with MongoServer() as server:        # a free port and a temporary data directory
+with MongoServer() as server:
     client = MongoClient(server.uri)
     db = client["mydb"]
     db["users"].insert_one({"_id": 1, "name": "Joe"})
     assert db["users"].find_one({"_id": 1})["name"] == "Joe"
 ```
 
-Single-node only by design. Replica sets, sharding, and anything that
-depends on real cluster topology are out of scope — but within the
-single-node scope, SecantusDB is the database your driver thinks it's
-talking to: same handshake, same wire frames, same error codes.
-
-The Rust server also has its own documentation tree, covering running the
-daemon, configuration, TLS, recovery and embedding, at
-[secantusdb.com/docs/rust](https://secantusdb.com/docs/rust/index.html).
-
-Connect with **any** MongoDB driver or tool, unchanged:
-
-```bash
-mongosh mongodb://127.0.0.1:27017
-mongodump --uri mongodb://127.0.0.1:27017 --out ./dump
-```
-
 ```python
-from pymongo import MongoClient
-client = MongoClient("mongodb://127.0.0.1:27017")  # same code as for mongod
-```
+import psycopg
+from secantusdb import PostgresServer
 
-The conformance evidence: the official test suites for **pymongo**,
-**mongo-go-driver**, **mongo-node-driver**, **mongo-java-driver**,
-**mongo-ruby-driver**, **mongo-rust-driver**, and the **PHP**
-library + extension all run against
-SecantusDB **unmodified** — see the
-[pymongo](validation-report-rust-server.md),
-[pymongo-async](validation-report-pymongo-async-rust-server.md),
-[Go-driver](validation-report-go-rust-server.md),
-[Node-driver](validation-report-node-rust-server.md),
-[Java-driver](validation-report-java-rust-server.md),
-[Kotlin-driver](validation-report-kotlin-rust-server.md),
-[Ruby-driver](validation-report-ruby-rust-server.md),
-[Rust-driver](validation-report-rust-rust-server.md),
-[PHP-library](validation-report-php-lib-rust-server.md),
-[PHP-extension](validation-report-php-ext-rust-server.md),
-[C-driver](validation-report-c-rust-server.md),
-[C++-driver](validation-report-cxx-rust-server.md), and
-[.NET-driver](validation-report-dotnet-rust-server.md) validation reports for
-current pass-rates per feature category.
+with PostgresServer() as server, psycopg.connect(server.dsn, autocommit=True) as conn:
+    conn.execute("CREATE TABLE users (id int PRIMARY KEY, name text)")
+    conn.execute("INSERT INTO users VALUES (1, 'Joe')")
+    assert conn.execute("SELECT name FROM users WHERE id = 1").fetchone() == ("Joe",)
+```
 
 ## What's in scope
 
-Everything a single-node application needs from the wire:
+**MongoDB server.** What a single-node application uses, behaving as `mongod`
+8.2 does: CRUD and bulk writes, cursors, aggregation pipelines with the
+expression language, multi-document transactions and retryable writes,
+change streams (collection, database and cluster scope; resume tokens;
+pre- and post-images), indexes (single-field, compound, multikey, unique,
+sparse, partial, TTL, hashed, wildcard, geospatial) with `mongod`'s query
+planner and `explain` output, views, capped, clustered and time-series
+collections, schema validation, SCRAM and X.509 authentication with enforced
+role-based access control, TLS, and backup with point-in-time recovery. The
+complete lists are in the [MongoDB server reference](mongodb-reference.md).
 
-- Connection handshake (`hello` / `isMaster` / `ping` / `buildInfo` / ...).
-- CRUD: `insert`, `find`, `update`, `delete`, `findAndModify`, `count`, `drop`.
-- Cursors with `getMore` / `killCursors` (with a 10-minute idle TTL).
-- Aggregation pipelines and the expression language they need.
-- Indexes — single-field, compound, mixed-direction, partial, TTL — with a
-  real query planner that chooses the right index and reports it through
-  `explain`.
-- Change streams — single-node, oplog-backed; collection / db / cluster
-  scope; resume tokens; `fullDocument: "updateLookup"`; pre-images via
-  `fullDocumentBeforeChange`; blocking `awaitData` getMore.
-- **Authentication and authorization** — SCRAM-SHA-256 / SCRAM-SHA-1 and
-  MONGODB-X509 over the standard wire protocol, the full user / role admin
-  command set, and enforced RBAC (built-in and custom roles). Off by
-  default; flip on with `--auth`. See
-  [Authentication](authentication.md).
+**PostgreSQL server.** The wire protocol real clients use (the simple and
+extended query protocols, prepared statements and portals, text and binary
+formats, `COPY`, server-side cursors, `LISTEN` / `NOTIFY`), SQL parsed with
+PostgreSQL's own grammar, transactions with savepoints, the catalogs clients
+introspect, SCRAM logins, `pg_hba.conf` and TLS. See
+[The PostgreSQL server](postgres-server.md) and the
+[SQL / PostgreSQL interface](sql.md).
 
-See [Indexes](indexes.md) and [Aggregation](aggregation.md) for the full
-inventory, and [Compatibility](compatibility.md) for what's intentionally
-not supported.
+The conformance evidence is the official drivers' own test suites, run
+unmodified against the servers: see the
+[validation summary](validation-summary.md) and its per-driver reports.
 
 ## What's out of scope
 
-Anything that depends on **real** cluster topology — multi-node replica
-sets, sharding, election, cross-node oplog — and the infrastructure
-features tangential to single-node operation:
+Anything that needs more than one node: replica sets of more than one
+member, sharding and elections on the MongoDB side; streaming replication
+and hot standby on the PostgreSQL side.
 
-- Authentication mechanisms beyond SCRAM and MONGODB-X509 (LDAP,
-  Kerberos, GSSAPI, MONGODB-AWS, MONGODB-OIDC). SCRAM-SHA-256 /
-  SCRAM-SHA-1, MONGODB-X509, and enforced RBAC **are** supported — see
-  [Authentication](authentication.md).
-- Text search (no full-text index).
-- `$where` (no JS runtime).
+Not implemented on the MongoDB server: text indexes and `$text`, server-side
+JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas
+Search, and authentication mechanisms beyond SCRAM and MONGODB-X509 (LDAP,
+Kerberos, MONGODB-AWS, MONGODB-OIDC).
 
-If your application depends on those features, run a real `mongod`.
-SecantusDB is the right tool when you need a single-node MongoDB server —
-embedded in a process, run as a daemon, or shared across multiple language
-runtimes — without the clustering and infrastructure that `mongod` brings.
+A feature a server does not implement is refused with the error the real
+product gives, never accepted and ignored. [The servers](servers.md) says
+what each one does not support.
 
 ## Quick links
 
+Start:
+
 - [Installation](installation.md) — PyPI, crates.io and prebuilt binaries.
-- [Quickstart](quickstart.md) — run either server as a daemon or start it from your own code.
-- [Examples](examples.md) — connect, insert, index, query, drop.
-- [The servers](servers.md) — the two Rust servers, their versions and what
-  each doesn't support yet.
-- [Rust server docs](https://secantusdb.com/docs/rust/index.html) — running,
-  configuring, securing, recovering and embedding `secantusd-mdb`.
-- [Architecture](architecture.md) — wire / commands / query / aggregate /
-  storage layers.
-- [Indexes](indexes.md) — single-field, compound, mixed-direction, partial,
-  TTL, hint, sort acceleration, `explain`.
-- [Geospatial](geospatial.md) — `2d` and `2dsphere` indexes,
-  `$geoWithin` / `$geoIntersects` / `$near` / `$nearSphere`,
-  `$geoNear`, distance-unit conventions across spec forms.
-- [Aggregation](aggregation.md) — supported pipeline stages and expression
-  operators.
-- [Change streams](change-streams.md) — `watch()` against SecantusDB,
-  resume tokens, pre-images, retention.
-- [Authentication](authentication.md) — SCRAM-SHA-256, `--auth`,
-  `createUser` / `dropUser` / `usersInfo`.
-- [Admin web UI](admin.md) — `secantus-admin` console, page tour,
-  security model, programmatic use.
-- [Backup & point-in-time recovery](recovery.md) — how PITR works
-  (oplog model, the applier, manifests), snapshot backups, restoring to
-  a target timestamp, arbitrary-window archiving, change-stream resume
-  continuity, and cross-server compatibility — for both servers.
-- [Running in production](production.md) — honest comparison vs
-  single-node Postgres, what's missing for production use, and a
-  concrete `systemd` / TLS / backup / monitoring deployment shape.
-- [Concurrency](concurrency.md) — what scales, what doesn't, and why
-  multi-writer throughput is capped by WiredTiger.
-- [Compatibility](compatibility.md) — known divergences from real MongoDB.
-- [Feature comparison](feature-comparison.md) — MongoDB vs the Rust server,
-  feature by feature.
+- [Quickstart](quickstart.md) — run either server as a daemon or start it
+  from your own code.
+- [Examples](examples.md) — `pymongo` and `psycopg` examples that run as
+  written.
+- [The servers](servers.md) — the two servers, their versions and what each
+  doesn't support yet.
+- [For AI assistants](ai.md) — the facts a coding assistant needs, on one
+  page, and [`llms.txt`](https://secantusdb.com/docs/llms.txt).
+
+Reference:
+
+- [Configuration](configuration.md) — every `secantusd-mdb` flag, config
+  key, environment variable and exit code.
+- [MongoDB server reference](mongodb-reference.md) — every supported
+  command, operator, stage and index type, and how an unsupported one
+  answers.
+- [The PostgreSQL server](postgres-server.md) — `secantusd-pg`'s command
+  line, databases, logins, TLS, durability, backups and embedding API.
+- [SQL / PostgreSQL interface](sql.md) — the SQL `secantusd-pg` runs.
 - [Python launcher API](launcher-api.md) — `MongoServer` / `PostgresServer`
   from `pip install SecantusDB`.
+- [MongoDB server operator's guide](https://secantusdb.com/docs/rust/index.html)
+  — a shorter tree on running, securing, recovering and embedding
+  `secantusd-mdb`.
+
+MongoDB server topics:
+
+- [Indexes](indexes.md) — index types, the planner, hints, `explain`.
+- [Aggregation](aggregation.md) — how pipelines behave.
+- [Geospatial](geospatial.md) — `2d` and `2dsphere` indexes,
+  `$geoWithin` / `$geoIntersects` / `$near` / `$nearSphere`, `$geoNear`.
+- [Change streams](change-streams.md) — `watch()`, resume tokens,
+  pre-images, retention.
+- [Authentication](authentication.md) — SCRAM, X.509, users and roles.
+- [Backup & point-in-time recovery](recovery.md) — backup archives, oplog
+  replay to a timestamp, oplog archiving.
+- [Running in production](production.md) — a single-node deployment:
+  `systemd`, TLS, backups, monitoring.
+- [Concurrency](concurrency.md) — what scales with clients and what
+  doesn't.
+- [Compatibility](compatibility.md) — known differences from `mongod`.
+- [Feature comparison](feature-comparison.md) — MongoDB against the server,
+  feature by feature.
+
+Project:
+
+- [Architecture](architecture.md) — the layers and the on-disk format.
+- [Benchmarks](benchmark.md) and
+  [conformance validation](validation-summary.md).
+- [Admin web UI](admin.md) — a browser console for a running server. It
+  runs from a source checkout only; it is not in the PyPI wheel.
 
 ## License
 
@@ -207,6 +201,9 @@ examples
 servers
 launcher-api
 configuration
+mongodb-reference
+postgres-server
+ai
 architecture
 indexes
 geospatial

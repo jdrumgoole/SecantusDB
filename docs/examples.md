@@ -25,8 +25,8 @@ with MongoServer() as server:
 ```
 
 `server.uri` is a `mongodb://127.0.0.1:<port>` string — pass it straight
-to `MongoClient`. The context manager handles the listener thread, the
-WiredTiger cleanup, and the `:memory:` temp directory.
+to `MongoClient`. The context manager starts the server and, on exit, stops
+it, closes WiredTiger and removes the temporary data directory.
 
 ## Insert
 
@@ -256,3 +256,52 @@ finally:
 
 Reopening the same `storage_path` later restores all collections, indexes, and
 documents.
+
+## The PostgreSQL server
+
+The same shape with `secantusd-pg` and `psycopg` (`pip install "psycopg[binary]"`).
+`PostgresServer` runs the binary as a child process; `server.dsn` is a
+`postgresql://postgres@127.0.0.1:<port>/postgres` URL. (The Windows wheel
+carries no `secantusd-pg`: there, start the binary yourself as in
+[The PostgreSQL server](postgres-server.md) and connect to its address.)
+
+```python
+import psycopg
+from secantusdb import PostgresServer
+
+with PostgresServer() as server, psycopg.connect(server.dsn) as conn:
+    conn.execute("""
+        CREATE TABLE bottles (
+            id      serial PRIMARY KEY,
+            name    text NOT NULL,
+            region  text NOT NULL,
+            vintage int  CHECK (vintage > 1900),
+            notes   jsonb
+        )""")
+    conn.execute("CREATE INDEX bottles_region ON bottles (region)")
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO bottles (name, region, vintage, notes) VALUES (%s, %s, %s, %s)",
+            [
+                ("Barolo", "Piedmont", 2016, '{"score": 95}'),
+                ("Barbaresco", "Piedmont", 2018, '{"score": 93}'),
+                ("Chablis", "Burgundy", 2020, None),
+            ],
+        )
+    conn.commit()
+
+    rows = conn.execute(
+        """SELECT region, count(*), max((notes->>'score')::int)
+           FROM bottles GROUP BY region ORDER BY region"""
+    ).fetchall()
+    print(rows)   # [('Burgundy', 1, None), ('Piedmont', 2, 95)]
+
+    # A constraint violation is PostgreSQL's error, with its SQLSTATE.
+    try:
+        with conn.transaction():
+            conn.execute("UPDATE bottles SET vintage = 1800 WHERE name = 'Chablis'")
+    except psycopg.errors.CheckViolation as exc:
+        print(exc.sqlstate)   # 23514
+```
+
+The SQL the server runs is in the [SQL / PostgreSQL interface](sql.md).

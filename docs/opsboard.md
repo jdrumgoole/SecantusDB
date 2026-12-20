@@ -1,5 +1,12 @@
 # Ops Board
 
+:::{warning}
+The Ops Board is a tool for people working on SecantusDB itself. It is part
+of the repository's Python package, runs only from a source checkout, is not
+in the PyPI wheel and is not tested in CI. Parts of this page describe the
+deprecated Python servers.
+:::
+
 The Ops Board is an optional local web app — a FastAPI app served behind
 a [pywebview](https://pywebview.flowrl.com) window — that drives and
 observes the **build → test → release** cycle for all three SecantusDB
