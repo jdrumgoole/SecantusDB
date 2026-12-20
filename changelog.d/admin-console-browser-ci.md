@@ -17,3 +17,16 @@ was once refused in Chromium while those tests passed.
 - The `mdb-binary (live)` CI job installs Chromium and runs it on every pull
   request, with `SECANTUS_REQUIRE_BROWSER=1`, under which a missing browser
   is a failure and not a skip.
+
+#### Fixed
+
+- A page of the admin console could stall in a browser. The console's HTTP
+  library (`tiny_http` 0.12) could hand two connections that arrived
+  together to one thread of its pool, and the second was answered only when
+  some other connection closed; a browser opens six at once and keeps them
+  open (measured: eight connections held for 3 s, one answer took 3.011 s;
+  a page load timed out in CI's Chromium). The console now has a listener of
+  its own, a thread for each connection, one request a connection: the same
+  measurement's slowest answer is 23 ms. It refuses what it cannot read
+  exactly (a chunked body, two `Content-Length`s, a folded header, a head
+  over 64 KiB) rather than guess. `tiny_http` is no longer a dependency.

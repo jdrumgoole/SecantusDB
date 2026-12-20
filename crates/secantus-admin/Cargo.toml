@@ -9,8 +9,8 @@ repository = "https://github.com/jdrumgoole/SecantusDB"
 # Pure Rust, no PyO3 / native deps and no storage: it builds in the WT-less
 # `rust` CI job. The console reaches the server it runs in only through the
 # `Backend` trait, which `secantus-server` implements over command dispatch
-# (tasks/plan-rust-admin-ui.md). Synchronous on purpose: `tiny_http` and a
-# few worker threads, so no async runtime enters the server.
+# (tasks/plan-rust-admin-ui.md). Synchronous on purpose: its own listener, a
+# thread for each connection, so no async runtime enters the server.
 rust-version = "1.98"
 readme = "README.md"
 keywords = ["mongodb", "database", "admin", "console"]
@@ -22,9 +22,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 bson = { workspace = true }
-# The HTTP server: synchronous, no TLS feature (the console is loopback by
-# default).
-tiny_http = "0.12"
 # Renders the Jinja templates the Python console used, compiled in.
 minijinja = { version = "2.5", default-features = false, features = ["builtins", "macros", "multi_template", "serde", "json"] }
 serde = "1"
