@@ -7121,17 +7121,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       command runs).
       Verify: tests/backlog/test_rp_found_rp1380.py::test_shell_type_refused_by_alter_column_type_and_composite
       Backlog-ID: RP-1869
-- [ ] **A type named `database.schema.type` does not exist.**
-      `1::postgres.pg_catalog.int4` and a column `x postgres.pg_catalog.int4`
-      are 42704 `type "postgres.pg_catalog.int4" does not exist` here.
-      PostgreSQL 15.20 takes the current database's name
-      (`DeconstructQualifiedName`) and refuses another's with 0A000
-      `cross-database references are not implemented: other.pg_catalog.int4`;
-      a shell named so is `type "postgres.s.sh" is only a shell`. DROP TYPE
-      already deconstructs the three parts (`drop_type_target`); the type
-      lookups in casts and column definitions do not.
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_three_part_type_name
-      Backlog-ID: RP-1870
 - [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
       `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
       does not exist` here; PostgreSQL 15.20 transforms the table elements

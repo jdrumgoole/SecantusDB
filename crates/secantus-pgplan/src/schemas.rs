@@ -751,10 +751,18 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
     let path = search_path();
     let public_on_path = path.iter().any(|s| s == "public");
     let temp = temp_schema_in_use();
+    // A `database.schema.type` naming the current database (checked by
+    // `check_type_schemas`) is looked up as `schema.type`.
+    let strip_db = |tn: &mut pg_query::protobuf::TypeName| {
+        if tn.names.len() == 3 && crate::db_qualified(tn.location) {
+            tn.names.remove(0);
+        }
+    };
     if public_on_path
         && temp.is_none()
         && path.iter().all(|s| !is_user_schema(s))
         && !has_catalog_user_types()
+        && !crate::any_db_qualified()
     {
         return Ok(());
     }
@@ -780,6 +788,9 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         |tn: &mut pg_query::protobuf::TypeName, hidden_is_error: bool| -> Result<()> {
             if tn.pct_type {
                 return Ok(());
+            }
+            if hidden_is_error {
+                strip_db(tn);
             }
             // `pg_temp.t` is the session's temporary schema's `t`
             // (`LookupExplicitNamespace`), keyed under the schema's own name.

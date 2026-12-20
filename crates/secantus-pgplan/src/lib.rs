@@ -6574,6 +6574,7 @@ thread_local! {
 /// analyses the call, after the FROM clause, the call's arguments and the
 /// target entries before it.
 fn check_type_schemas(node: &N) -> Result<()> {
+    DB_QUALIFIED_TYPES.with(|d| d.borrow_mut().clear());
     let (types, call) = statement_type_names(node);
     if let Some(call) = call {
         REFUSED_CALL_NAME.with(|m| {
@@ -6590,6 +6591,22 @@ fn check_type_schemas(node: &N) -> Result<()> {
                     _ => None,
                 })
                 .collect();
+            // `DeconstructQualifiedName`: a three-part name's first part is
+            // a database, which must be the current one (0A000, with no
+            // position, before its schema is looked up). The current one's
+            // is dropped from the name by `resolve_type_names`, and
+            // messages print it as written ([`db_qualified`]).
+            if let [db, _, _] = parts.as_slice() {
+                let current = session_database();
+                if !current.is_empty() && *db != current {
+                    set_error_unpositioned();
+                    return Err(Error::FeatureNotSupported(format!(
+                        "cross-database references are not implemented: {}",
+                        parts.join(".")
+                    )));
+                }
+                DB_QUALIFIED_TYPES.with(|d| d.borrow_mut().push(tn.location));
+            }
             if let [schema, _] | [_, schema, _] = parts.as_slice() {
                 if !type_schema_exists(schema) {
                     set_error_location(tn.location);
@@ -9499,6 +9516,23 @@ thread_local! {
     /// wrote it.
     static TYPES_AS_WRITTEN: std::cell::RefCell<Vec<(i32, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The parse locations of the statement's type names written
+    /// `database.schema.type` with the current database
+    /// ([`check_type_schemas`]), whose database part
+    /// `resolve_type_names` drops.
+    static DB_QUALIFIED_TYPES: std::cell::RefCell<Vec<i32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the statement wrote any type name `database.schema.type`.
+pub(crate) fn any_db_qualified() -> bool {
+    DB_QUALIFIED_TYPES.with(|d| !d.borrow().is_empty())
+}
+
+/// Whether the type name at `location` was written with the current
+/// database's name in front, which `TypeNameToString` prints.
+pub(crate) fn db_qualified(location: i32) -> bool {
+    DB_QUALIFIED_TYPES.with(|d| d.borrow().contains(&location))
 }
 
 /// Note the bare names among a CREATE FUNCTION's parameter and result
@@ -9587,6 +9621,8 @@ fn shell_as_written(tn: &pg_query::protobuf::TypeName) -> Option<String> {
     let bare = parts.last()?;
     Some(if written_bare(tn, bare) {
         bare.clone()
+    } else if parts.len() == 2 && db_qualified(tn.location) {
+        format!("{}.{}", session_database(), parts.join("."))
     } else {
         parts.join(".")
     })

@@ -161,9 +161,9 @@ def test_shell_type_refused_by_alter_column_type_and_composite(dsn: str) -> None
     ]
 
 
-@pytest.mark.backlog("RP-1870")
+@pytest.mark.backlog_fixed("RP-1870")
 def test_three_part_type_name(dsn: str) -> None:
-    """A type named `database.schema.type` is 42704 `does not exist` here,
+    """A type named `database.schema.type` was 42704 `does not exist`,
     whatever the database. PostgreSQL takes the current database's name
     and refuses another's (`DeconstructQualifiedName`, 0A000)."""
     got, _ = answers(
