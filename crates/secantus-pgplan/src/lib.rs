@@ -30611,6 +30611,59 @@ fn foreign_qualifier(s: &pg_query::protobuf::SelectStmt) -> Option<String> {
     if found.is_some() {
         return found;
     }
+    // An ON sees only its own join's sides, never a sibling FROM item (an
+    // earlier one is `p_lateral_only` while it is transformed): a qualifier
+    // only a sibling or a later item binds there is the enclosing query's,
+    // when one has it (RP-1637). With none it stays the planner's 42P01.
+    fn scoped_on(
+        item: &pg_query::protobuf::Node,
+        outer_has: &dyn Fn(&str) -> bool,
+        found: &mut Option<String>,
+    ) {
+        let Some(N::JoinExpr(j)) = item.node.as_ref() else {
+            return;
+        };
+        for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+            scoped_on(side, outer_has, found);
+        }
+        let Some(q) = j.quals.as_deref() else {
+            return;
+        };
+        let mut sides = Vec::new();
+        let mut hidden = Vec::new();
+        for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+            collect_visible_names(side, &mut sides);
+            collect_from_names(side, &mut hidden);
+        }
+        sides.extend(hidden.into_iter().filter(|h| !outer_has(h)));
+        let mut q = q.clone();
+        let _ = walk_expr(&mut q, &mut |node| {
+            if found.is_some() {
+                return Ok(());
+            }
+            if let Some(N::ColumnRef(c)) = node.node.as_ref() {
+                if let Some(N::String(qual)) = c
+                    .fields
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|i| c.fields[i].node.as_ref())
+                {
+                    if !sides.contains(&qual.sval) && outer_has(&qual.sval) {
+                        let col = column_ref_name(c).unwrap_or_default();
+                        *found = Some(format!("{}.{col}", qual.sval));
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut on_found = None;
+    for item in &s.from_clause {
+        scoped_on(item, &outer_has, &mut on_found);
+    }
+    if on_found.is_some() {
+        return on_found;
+    }
     // A derived table in FROM (not LATERAL) sees only its own FROM and the
     // queries ENCLOSING this subquery -- so a qualifier its own FROM does not
     // define reads the enclosing row. Its names follow PostgreSQL: an

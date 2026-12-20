@@ -7700,16 +7700,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       other side of a JOIN.
       Verify: tests/backlog/test_rp_found_rp1314.py::test_a_sibling_items_name_is_an_invalid_reference
       Backlog-ID: RP-1636
-- [ ] **An ON naming an outer query's table that a later item shadows is
-      42P01.** `select e.a, (select count(*) from (f join k on e.a = k.a)
-      join (select 7 as a) e on e.a = k.a) from e where e.a in (7, 8)` is
-      42P01 `missing FROM-clause entry for table "e"`; PostgreSQL 15.20
-      reads the inner ON's `e` as the outer query's, the only `e` in view
-      there, and the outer ON's as the subquery's, and answers (7, 1000)
-      and (8, 0). Where the name is taken for the local one is not yet
-      known.
-      Verify: tests/backlog/test_rp_found_rp1314.py::test_an_on_names_the_outer_table_a_later_item_shadows
-      Backlog-ID: RP-1637
 - [ ] **An equality repeated with and without its table's name is two
       clauses.** Over an analysed `g (x int, y text)`, `explain select g.y,
       k.b from g join k on g.x = k.a and x = k.a` prints `Hash Cond: ((g.x
