@@ -268,18 +268,24 @@ def test_rename_carries_what_hangs_off_the_table(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1851")
+@pytest.mark.backlog_fixed("RP-1851")
 def test_unique_index_named_without_schema(dsn: str) -> None:
-    """An unnamed UNIQUE constraint's index is named for the bare table."""
+    """An unnamed UNIQUE constraint's index was named with its table's schema.
+
+    Column-level, table-level and ALTER TABLE ADD UNIQUE all name it for
+    the bare relation, as PostgreSQL 15.20 does.
+    """
     got = answers(
         dsn,
         [
-            "create table s1376.u (a int unique)",
+            "create table s1376.u (a int unique, b int, c int, unique (b, c))",
+            "alter table s1376.u add unique (c)",
             "select relname::text from pg_class"
-            " where relnamespace = 's1376'::regnamespace and relkind = 'i'",
+            " where relnamespace = 's1376'::regnamespace and relkind = 'i'"
+            " order by 1",
         ],
     )
-    assert got[1] == [("u_a_key",)]
+    assert got[2] == [("u_a_key",), ("u_b_c_key",), ("u_c_key",)]
 
 
 @pytest.mark.backlog("RP-1852")

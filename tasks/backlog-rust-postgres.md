@@ -7146,16 +7146,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1376.py`.
 
-- [ ] **An unnamed UNIQUE constraint's index keeps its table's schema in
-      its name.** `create table s.u (a int unique)` makes the constraint
-      `u_a_key`, but its index's `pg_class.relname` (and its regclass)
-      is `s.u_a_key` here; PostgreSQL 15.20 names both `u_a_key`
-      (`ChooseConstraintName` over the bare relation name). The
-      `{table}_{cols}_key` names in `secantus-pgplan` are built from the
-      relation's catalog key, schema and all; `pg_constraint` and
-      `pg_indexes` strip it, `pg_class` does not.
-      Verify: tests/backlog/test_rp_found_rp1376.py::test_unique_index_named_without_schema
-      Backlog-ID: RP-1851
 - [ ] **A PL/pgSQL assignment written with `=` assigns the comparison.**
       `x = 5` (and `new.a = 42` in a trigger) is evaluated as the boolean
       `x = 5` and assigned: `x int` gets 22P02 `invalid input syntax for

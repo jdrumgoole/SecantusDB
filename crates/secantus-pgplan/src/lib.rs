@@ -11391,7 +11391,7 @@ fn plan_alter_action(
                 Ok(CT::ConstrUnique) => {
                     let cols = string_list(&k.keys);
                     let name = if k.conname.is_empty() {
-                        format!("{table}_{}_key", cols.join("_"))
+                        format!("{}_{}_key", schemas::split_key(table).1, cols.join("_"))
                     } else {
                         k.conname.clone()
                     };
@@ -16145,7 +16145,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                             // PostgreSQL names an unnamed one
                             // `<table>_<column>_key` (probed 14.13).
                             let name = if k.conname.is_empty() {
-                                format!("{table}_{}_key", cd.colname)
+                                format!("{}_{}_key", schemas::split_key(&table).1, cd.colname)
                             } else {
                                 k.conname.clone()
                             };
@@ -16226,7 +16226,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                     // `<table>_<col>_<col>_key` for a multi-column one
                     // (probed 14.13: `UNIQUE (a,b)` -> `u3_a_b_key`).
                     let name = if k.conname.is_empty() {
-                        format!("{table}_{}_key", cols.join("_"))
+                        format!("{}_{}_key", schemas::split_key(&table).1, cols.join("_"))
                     } else {
                         k.conname.clone()
                     };

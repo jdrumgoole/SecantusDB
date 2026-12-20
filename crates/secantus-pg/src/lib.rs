@@ -33520,7 +33520,13 @@ impl PgHandler {
                 .iter()
                 .find(|u| u.columns == columns)
                 .map(|u| u.name.clone())
-                .unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")))
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}_{}_key",
+                        secantus_pgplan::schemas::split_key(table).1,
+                        columns.join("_")
+                    )
+                })
         };
         let shown = match self.shown_key(def, key_pattern, key_value, row) {
             Ok(shown) => shown,
