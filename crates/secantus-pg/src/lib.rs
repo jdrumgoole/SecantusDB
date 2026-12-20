@@ -7443,6 +7443,30 @@ impl PgHandler {
                         args.join(","),
                     )
                 })
+                // An aggregate is a `pg_proc` row too, in its schema.
+                .chain(
+                    self.user_aggregates()
+                        .or_incomplete(&complete)
+                        .iter()
+                        .map(|a| {
+                            let name = match &a.schema {
+                                Some(schema) => {
+                                    secantus_pgplan::schemas::relation_key(schema, &a.name)
+                                }
+                                None => a.name.clone(),
+                            };
+                            let args: Vec<String> = a
+                                .arg_types
+                                .iter()
+                                .map(|t| self.display_type_name(t))
+                                .collect();
+                            (
+                                name,
+                                Self::index_oid(&format!("agg:{}", Self::aggregate_key(a))),
+                                args.join(","),
+                            )
+                        }),
+                )
                 // An extension's functions (RP-105).
                 .chain(self.extension_procs())
                 // A range's constructors are functions too.
@@ -19286,9 +19310,14 @@ impl PgHandler {
         Ok(vec![Response::Execution(Tag::new(tag))])
     }
 
-    /// The `__sql_aggregates__` key: the name and the argument types.
-    fn aggregate_key(name: &str, arg_types: &[String]) -> String {
-        format!("{name}/{}", arg_types.join(","))
+    /// The `__sql_aggregates__` key: the schema (none for `public`), the
+    /// name and the argument types.
+    fn aggregate_key(a: &secantus_pgplan::user_agg::UserAggregate) -> String {
+        let name = match &a.schema {
+            Some(s) => format!("{s}.{}", a.name),
+            None => a.name.clone(),
+        };
+        format!("{name}/{}", a.arg_types.join(","))
     }
 
     /// Whether two argument-type lists name the same types (`int` and
@@ -19308,6 +19337,7 @@ impl PgHandler {
         Ok(docs
             .iter()
             .map(|d| secantus_pgplan::user_agg::UserAggregate {
+                schema: d.get_str("schema").ok().map(str::to_string),
                 name: d.get_str("name").unwrap_or_default().to_string(),
                 arg_types: d
                     .get_array("arg_types")
@@ -19331,10 +19361,11 @@ impl PgHandler {
         replace: bool,
     ) -> PgWireResult<Vec<Response>> {
         self.ensure_collection(Self::AGGREGATE_COLLECTION)?;
-        let existing = self
-            .user_aggregates()?
-            .into_iter()
-            .find(|a| a.name == def.name && Self::same_types(&a.arg_types, &def.arg_types));
+        let existing = self.user_aggregates()?.into_iter().find(|a| {
+            a.schema == def.schema
+                && a.name == def.name
+                && Self::same_types(&a.arg_types, &def.arg_types)
+        });
         if let Some(old) = existing {
             if !replace {
                 return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -19346,12 +19377,9 @@ impl PgHandler {
                     ),
                 ))));
             }
-            self.delete_type_doc(
-                Self::AGGREGATE_COLLECTION,
-                &Self::aggregate_key(&old.name, &old.arg_types),
-            )?;
+            self.delete_type_doc(Self::AGGREGATE_COLLECTION, &Self::aggregate_key(&old))?;
         }
-        let key = Self::aggregate_key(&def.name, &def.arg_types);
+        let key = Self::aggregate_key(&def);
         let mut doc = bson::doc! {
             "_id": &key,
             "name": &def.name,
@@ -19361,6 +19389,9 @@ impl PgHandler {
         };
         if let Some(f) = &def.finalfunc {
             doc.insert("finalfunc", f);
+        }
+        if let Some(schema) = &def.schema {
+            doc.insert("schema", schema);
         }
         if let Some(i) = &def.initcond {
             doc.insert("initcond", i);
@@ -19402,10 +19433,7 @@ impl PgHandler {
                 format!("aggregate {sig} does not exist"),
             ))));
         };
-        self.delete_type_doc(
-            Self::AGGREGATE_COLLECTION,
-            &Self::aggregate_key(&agg.name, &agg.arg_types),
-        )?;
+        self.delete_type_doc(Self::AGGREGATE_COLLECTION, &Self::aggregate_key(&agg))?;
         Ok(vec![Response::Execution(Tag::new("DROP AGGREGATE"))])
     }
 
@@ -30757,13 +30785,18 @@ impl PgHandler {
                         // An aggregate is a pg_proc row of kind `a`, its
                         // body `aggregate_dummy`.
                         let mut row = Document::new();
-                        let key = Self::aggregate_key(&a.name, &a.arg_types);
+                        let key = Self::aggregate_key(&a);
                         row.insert(
                             f("oid"),
                             Bson::Int64(Self::index_oid(&format!("agg:{key}"))),
                         );
                         row.insert(f("proname"), a.name.clone());
-                        row.insert(f("pronamespace"), Bson::Int64(Self::PUBLIC_NAMESPACE_OID));
+                        let namespace = a
+                            .schema
+                            .as_deref()
+                            .and_then(|s| namespaces.iter().find(|(n, _)| n == s))
+                            .map_or(Self::PUBLIC_NAMESPACE_OID, |(_, o)| *o);
+                        row.insert(f("pronamespace"), Bson::Int64(namespace));
                         row.insert(f("proowner"), Bson::Int64(10));
                         row.insert(f("prolang"), Bson::Int64(12));
                         row.insert(f("prokind"), "a");
@@ -50823,6 +50856,29 @@ impl PgHandler {
                         _ => self.relation_oid(key).unwrap_or(i64::MAX),
                     }));
                     let mut order: Vec<(i64, String)> = oids.into_iter().zip(descs).collect();
+                    // Its aggregates, which `getObjectDescription` names as
+                    // functions (`function s.agg(integer)`).
+                    for a in self.user_aggregates()? {
+                        if a.schema.as_deref() != Some(name.as_str()) {
+                            continue;
+                        }
+                        let key = Self::aggregate_key(&a);
+                        let args: Vec<String> = a
+                            .arg_types
+                            .iter()
+                            .map(|t| self.display_type_name(t))
+                            .collect();
+                        order.push((
+                            Self::index_oid(&format!("agg:{key}")),
+                            format!(
+                                "function {}.{}({})",
+                                secantus_pgplan::scalar::quote_identifier(name),
+                                secantus_pgplan::scalar::quote_identifier(&a.name),
+                                args.join(",")
+                            ),
+                        ));
+                        members.push((Self::AGGREGATE_COLLECTION, key));
+                    }
                     order.sort_by_key(|(o, _)| *o);
                     let descs: Vec<String> = order.into_iter().map(|(_, d)| d).collect();
                     held.push((
@@ -51900,10 +51956,7 @@ impl PgHandler {
                     }
                     self.cascade_notice(&descs);
                     for a in &aggs {
-                        self.delete_type_doc(
-                            Self::AGGREGATE_COLLECTION,
-                            &Self::aggregate_key(&a.name, &a.arg_types),
-                        )?;
+                        self.delete_type_doc(Self::AGGREGATE_COLLECTION, &Self::aggregate_key(a))?;
                     }
                 }
                 // A trigger depends on the function it executes.

@@ -620,7 +620,7 @@ impl PgHandler {
             .unwrap_or_default()
             .into_iter()
             .map(|a| {
-                let key = Self::aggregate_key(&a.name, &a.arg_types);
+                let key = Self::aggregate_key(&a);
                 let mut d = Document::new();
                 let mut put = |k: &str, v: Bson| {
                     if let Some(field) = f(k) {

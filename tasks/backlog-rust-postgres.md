@@ -1740,26 +1740,24 @@ per query.
       Verify: tests/backlog/test_rp_sort_ties.py::test_a_join_of_no_equality_runs_in_the_plans_order
       Backlog-ID: RP-2128
 
-- [ ] **A user aggregate has no schema.** `create aggregate s.agg(int)
-      (sfunc = int4pl, stype = int, initcond = '0')` stores the aggregate
-      by its bare name (`plan_create_aggregate` drops the schema
-      `split_qualified_type_name` reads), so `'s.agg'::regproc` is 42883,
-      `pg_aggregate.aggfnoid::text` prints a number, and `drop schema s
-      cascade` leaves the aggregate behind: making it again is 42723
-      `function "agg" already exists`. PostgreSQL 15.20 finds it, prints
-      `s.agg`, and drops it with its schema. The same cascade drops an
-      aggregate's state or final function in that schema and leaves the
-      aggregate naming a function that is gone (`aggtransfn::text` then the
-      stored text); PostgreSQL drops the aggregate with it. A dependency
-      message names an aggregate, and a function off the path, bare
-      (`function addsq(integer,integer)`) where PostgreSQL qualifies it
-      (`q2.addsq(integer,integer)`, `getObjectDescription`). And a bare
-      `sfunc = f` is found in any schema, on the path or not: PostgreSQL's
-      `LookupFuncName` searches the path (42883 otherwise) and records the
-      function's oid, so a later `search_path` does not move it; the
-      faithful fix keys the aggregate, and its state and final functions,
-      by schema as `pg_proc` does. Found working RP-1513 (2026-12-04).
-      Verify: tests/backlog/test_rp_aggregate_states.py::test_a_user_aggregate_lives_in_its_schema
+- [ ] **A user aggregate does not depend on its state or final function.**
+      Since 2026-12-20 an aggregate lives in its schema (`'s.agg'::regproc`
+      finds it, `pg_proc.pronamespace` is its schema's, and `drop schema s
+      cascade` drops it). What is left: a `DROP SCHEMA ... CASCADE` of the
+      schema holding its state or final function leaves the aggregate
+      behind, naming a function that is gone (`aggtransfn::text` then the
+      stored text); PostgreSQL 15.20 drops the aggregate with it
+      (`pg_depend`, normal). A dependency message names a function off the
+      path bare (`function addsq(integer,integer)`) where PostgreSQL
+      qualifies it (`q2.addsq(integer,integer)`, `getObjectDescription`).
+      A bare `sfunc = f` is found in any schema, on the path or not:
+      PostgreSQL's `LookupFuncName` searches the path (42883 otherwise) and
+      records the function's oid, so a later `search_path` does not move it.
+      And `DROP AGGREGATE s.agg(int)` matches by the bare name, in any
+      schema. The faithful fix records the aggregate's state and final
+      functions by oid, as `pg_aggregate` does. Found working RP-1513
+      (2026-12-04).
+      Verify: tests/backlog/test_rp_aggregate_states.py::test_an_aggregate_goes_with_its_state_functions_schema
       Backlog-ID: RP-2002
 
 ## Found by a CI run (2026-11-07)
