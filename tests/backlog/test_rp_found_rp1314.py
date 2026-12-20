@@ -124,7 +124,7 @@ def test_a_repeat_above_an_outer_join_is_applied(dsn: str, sql: str, answer: Any
     assert _ask(dsn, sql) == answer
 
 
-@pytest.mark.backlog("RP-1636")
+@pytest.mark.backlog_fixed("RP-1636")
 @pytest.mark.parametrize(
     "sql",
     [
@@ -134,7 +134,7 @@ def test_a_repeat_above_an_outer_join_is_applied(dsn: str, sql: str, answer: Any
     ],
 )
 def test_a_sibling_items_name_is_an_invalid_reference(dsn: str, sql: str) -> None:
-    """42P01 for a name another FROM item has says so, with a HINT."""
+    """42P01 for a name another FROM item had said so, with a HINT."""
     assert _ask(dsn, sql) == _HIDDEN
 
 

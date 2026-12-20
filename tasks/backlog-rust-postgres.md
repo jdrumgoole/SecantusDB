@@ -7691,15 +7691,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       pulled up here read one table (RP-411).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an exists over a join is pulled up]
       Backlog-ID: RP-1635
-- [ ] **A name a sibling FROM item hides has no HINT.** `select 1 from e
-      join k on e.a = k.a, f join k k2 on e.a = k2.a` is 42P01 `missing
-      FROM-clause entry for table "e"`; PostgreSQL 15.20's is `invalid
-      reference to FROM-clause entry for table "e"`, with the HINT `There
-      is an entry for table "e", but it cannot be referenced from this
-      part of the query.` (`errorMissingRTE`). So is a join nested on the
-      other side of a JOIN.
-      Verify: tests/backlog/test_rp_found_rp1314.py::test_a_sibling_items_name_is_an_invalid_reference
-      Backlog-ID: RP-1636
 - [ ] **An equality repeated with and without its table's name is two
       clauses.** Over an analysed `g (x int, y text)`, `explain select g.y,
       k.b from g join k on g.x = k.a and x = k.a` prints `Hash Cond: ((g.x

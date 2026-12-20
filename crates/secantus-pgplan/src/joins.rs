@@ -3454,7 +3454,16 @@ fn build_join(
             let side_scope = Scope {
                 cols: scope.cols.clone(),
                 aliases: scope.aliases.clone(),
-                hidden: scope.hidden.clone(),
+                // An entry the range table already holds that this join's
+                // sides do not (a sibling FROM item, the other side of an
+                // enclosing JOIN) is PostgreSQL's "invalid reference", with
+                // its HINT (`errorMissingRTE`, RP-1636).
+                hidden: scope
+                    .hidden
+                    .iter()
+                    .chain(aliases.iter().filter(|a| !scope.aliases.contains(a)))
+                    .cloned()
+                    .collect(),
                 using_aliases: scope.using_aliases.clone(),
                 rows: scope.rows.clone(),
             };
