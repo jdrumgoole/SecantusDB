@@ -211,6 +211,9 @@ impl PgHandler {
         let pgwire::error::PgWireError::UserError(mut info) = e else {
             return e;
         };
+        if KEEP_QUALIFIED.with(|k| k.replace(false)) {
+            return pgwire::error::PgWireError::UserError(info);
+        }
         if info.code == "42P01" && info.message.starts_with("relation ")
             || info.code == "42704" && info.message.starts_with("type ")
             || info.code == "42809" && info.message.ends_with(" is not a domain")
@@ -255,4 +258,19 @@ pub(crate) fn unqualify_text(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+thread_local! {
+    static KEEP_QUALIFIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The error being raised names an object as the statement wrote it
+/// (`NameListToString`): `unqualify_error` passes it through once.
+pub(crate) fn keep_error_qualified() {
+    KEEP_QUALIFIED.with(|k| k.set(true));
+}
+
+/// Forget a [`keep_error_qualified`] no error consumed.
+pub(crate) fn reset_keep_qualified() {
+    KEEP_QUALIFIED.with(|k| k.set(false));
 }

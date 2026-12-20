@@ -24183,6 +24183,7 @@ impl PgHandler {
         names: &[String],
         array: bool,
         comment: Option<String>,
+        written: Option<&str>,
     ) -> PgWireResult<()> {
         let missing_relation = |name: &str| {
             PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -24242,11 +24243,15 @@ impl PgHandler {
                 let (col, rel) = names.split_last().expect("a column name");
                 // `get_object_address_attribute` looks the column up by
                 // name, outside any expression: no position (RP-1692).
-                let missing_column = |name: &str| {
+                // ... and names the relation as written, by
+                // `NameListToString` (RP-1694): `unqualify_error` leaves it.
+                let written = written.map_or_else(|| rel.join("."), str::to_string);
+                let missing_column = |_: &str| {
                     secantus_pgplan::set_error_unpositioned();
+                    schema_rows::keep_error_qualified();
                     Self::user_error(
                         "42703",
-                        format!("column \"{col}\" of relation \"{name}\" does not exist"),
+                        format!("column \"{col}\" of relation \"{written}\" does not exist"),
                     )
                 };
                 let name = Self::comment_relation(rel);
@@ -24262,6 +24267,42 @@ impl PgHandler {
                         .ok_or_else(|| missing_column(&name));
                 }
                 let (name, mut def) = table_of(rel)?;
+                // A system column takes a comment too, under its negative
+                // attnum (`heap.c`'s `SysAtt`; RP-1694).
+                if Self::system_attnum(col).is_some() && !def.columns.iter().any(|c| c.name == *col)
+                {
+                    self.check_owns_relation(&name, Some("relation"))?;
+                    if self.relation_kind(&name)? == Some(drop_kind::RelKind::Sequence) {
+                        let bare = secantus_pgplan::schemas::split_key(&name).1;
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "42809".into(),
+                            format!("cannot set comment on relation \"{bare}\""),
+                        );
+                        info.detail = Some(drop_kind::RelKind::Sequence.not_supported_detail());
+                        return Err(PgWireError::UserError(Box::new(info)));
+                    }
+                    let mut map = def
+                        .extra
+                        .get_document(SYSTEM_COLUMN_COMMENTS)
+                        .cloned()
+                        .unwrap_or_default();
+                    match comment {
+                        Some(text) => {
+                            map.insert(col.as_str(), text);
+                        }
+                        None if !map.contains_key(col) => return Ok(()),
+                        None => {
+                            map.remove(col);
+                        }
+                    }
+                    if map.is_empty() {
+                        def.extra.remove(SYSTEM_COLUMN_COMMENTS);
+                    } else {
+                        def.extra.insert(SYSTEM_COLUMN_COMMENTS, map);
+                    }
+                    return self.rewrite_catalog(&name, &def);
+                }
                 if !def.columns.iter().any(|c| c.name == *col) {
                     return Err(missing_column(&name));
                 }
@@ -27186,7 +27227,9 @@ impl PgHandler {
                 fn column_comment(c: &Column) -> Option<&str> {
                     c.extra.get_str("comment").ok()
                 }
+                let system = def.extra.get_document(SYSTEM_COLUMN_COMMENTS).ok();
                 if def.comment().is_none()
+                    && system.is_none()
                     && !def.columns.iter().any(|c| column_comment(c).is_some())
                 {
                     continue;
@@ -27200,6 +27243,11 @@ impl PgHandler {
                 for (i, col) in def.columns.iter().enumerate() {
                     if let Some(c) = column_comment(col) {
                         out.push((oid, i32::from(def.attnum(i)), c.to_string()));
+                    }
+                }
+                for (col, c) in system.into_iter().flatten() {
+                    if let (Some(attnum), Bson::String(c)) = (Self::system_attnum(col), c) {
+                        out.push((oid, attnum, c.clone()));
                     }
                 }
             }
@@ -34188,6 +34236,13 @@ impl PgHandler {
     /// modifier or default. The columns the fill derives from the type
     /// (`attlen`, `attbyval`, `attalign`, `attstorage`) come out as
     /// PostgreSQL's, and `attstattarget` is 0 for a negative attnum.
+    fn system_attnum(name: &str) -> Option<i32> {
+        ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"]
+            .iter()
+            .position(|c| *c == name)
+            .map(|i| -(i as i32) - 1)
+    }
+
     fn system_attribute_rows(def: &TableDef, relid: i64) -> Vec<Document> {
         const SYSTEM_COLUMNS: [(&str, i64, i32); 6] = [
             ("ctid", 27, -1),
@@ -49552,6 +49607,7 @@ impl PgHandler {
 
     fn execute_inner(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
         let _deletion = dependency::Deletion::enter(&stmt);
+        schema_rows::reset_keep_qualified();
         self.execute_inner_keys(stmt, max_rows)
             .map_err(|e| self.unqualify_error(e))
     }
@@ -57324,8 +57380,9 @@ impl PgHandler {
                 names,
                 array,
                 comment,
+                written,
             } => {
-                self.comment_on(&kind, &names, array, comment)?;
+                self.comment_on(&kind, &names, array, comment, written.as_deref())?;
                 Ok(vec![Response::Execution(Tag::new("COMMENT"))])
             }
             Statement::DropExtension {
@@ -71201,3 +71258,7 @@ pub(crate) fn save_oid_counter(storage: &Arc<Storage>) -> secantus_storage::Resu
         None => Ok(()),
     }
 }
+
+/// A table definition's key for its system columns' comments, by column
+/// name (`COMMENT ON COLUMN t.ctid`; RP-1694).
+const SYSTEM_COLUMN_COMMENTS: &str = "system_column_comments";

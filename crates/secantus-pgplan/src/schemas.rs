@@ -2143,6 +2143,11 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 (rest, c.object.as_mut().and_then(|o| o.node.as_mut()))
             {
                 if let Some(parts) = strings(l) {
+                    if rest == 1 && c.objtype == ObjectType::ObjectColumn as i32 {
+                        COMMENT_WRITTEN.with(|w| {
+                            *w.borrow_mut() = Some(parts[..parts.len().saturating_sub(1)].join("."))
+                        });
+                    }
                     if parts.len() == 1 + rest && hidden_in_public(&parts[0], &path) {
                         return Err(not_on_path(&parts[0], -1));
                     }
@@ -2626,4 +2631,15 @@ mod relation_keys_tests {
             assert!(!keys.any_with_prefix("s2."));
         }
     }
+}
+
+thread_local! {
+    /// The relation a `COMMENT ON COLUMN` wrote, before qualification.
+    static COMMENT_WRITTEN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The relation the `COMMENT ON COLUMN` being planned wrote, once.
+pub(crate) fn take_comment_written() -> Option<String> {
+    COMMENT_WRITTEN.with(|w| w.borrow_mut().take())
 }

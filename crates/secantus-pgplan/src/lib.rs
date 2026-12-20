@@ -1144,6 +1144,9 @@ pub enum Statement {
         names: Vec<String>,
         array: bool,
         comment: Option<String>,
+        /// A column's relation as the statement wrote it, before the
+        /// search path qualified it (`NameListToString`; RP-1694).
+        written: Option<String>,
     },
     /// `SET name = value`.
     Set {
@@ -32220,6 +32223,7 @@ fn plan_comment(c: &pg_query::protobuf::CommentStmt) -> Result<Statement> {
         names,
         array,
         comment: (!c.comment.is_empty()).then(|| c.comment.clone()),
+        written: schemas::take_comment_written(),
     })
 }
 

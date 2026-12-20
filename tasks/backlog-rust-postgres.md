@@ -5353,15 +5353,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       there.
       Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
       Backlog-ID: RP-1693
-- [ ] **`COMMENT ON COLUMN`'s missing column does not name the relation as
-      written, and a system column is missing.** `comment on column s.t.z
-      is 'x'` is 42703 `column "z" of relation "s.t" does not exist` on
-      PostgreSQL 15.20 (`NameListToString`, so `public.t` too, and for a
-      composite type or a sequence); here it is `relation "t"`, by
-      `unqualify_error`. `comment on column t.ctid is 'x'` of a table is
-      `COMMENT` there and 42703 here.
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_comment_on_column_name_as_written
-      Backlog-ID: RP-1694
 - [ ] **A view's, materialized view's or sequence's comment is kept by its
       name.** After `comment on view v is 'old'`, `drop view v` and a new
       `create view v`, `obj_description('v'::regclass)` is `old` here and
