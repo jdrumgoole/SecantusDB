@@ -20,6 +20,8 @@
 use bson::{Bson, Document};
 use pgwire::error::{PgWireError, PgWireResult};
 
+use crate::acl::{self, AclItem};
+use crate::grant_checks::GrantObject;
 use crate::{decode_doc, PgHandler};
 
 pub(crate) const OBJECT_ACL_COLLECTION: &str = "__sql_object_acl__";
@@ -144,12 +146,56 @@ impl PgHandler {
         }
     }
 
+    /// The grantor of each of [`Self::object_grants`]' entries, in order: the
+    /// one recorded, else the object's owner.
+    pub(crate) fn object_grantors(&self, kind: &str, name: &str) -> Vec<String> {
+        let owner = self.object_owner(kind, name);
+        let recorded: Vec<Option<String>> = self
+            .object_acl_doc(kind, name)
+            .and_then(|d| d.get_array("grants").ok().cloned())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| g.as_document())
+                    .map(|g| g.get_str("grantor").ok().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (0..self.object_grants(kind, name).len())
+            .map(|i| {
+                recorded
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| owner.clone())
+            })
+            .collect()
+    }
+
+    /// `(kind, name)`'s ACL as aclitems.
+    pub(crate) fn object_acl_items(&self, kind: &str, name: &str) -> Vec<AclItem> {
+        let all = kind_privileges(kind);
+        self.object_grants(kind, name)
+            .into_iter()
+            .zip(self.object_grantors(kind, name))
+            .map(|((grantee, privs, options), grantor)| AclItem {
+                grantee,
+                grantor,
+                privs: privs.iter().filter_map(|p| acl::intern(p, all)).collect(),
+                goptions: options.iter().filter_map(|p| acl::intern(p, all)).collect(),
+            })
+            .collect()
+    }
+
     /// A schema's `nspacl`: initdb's for the built-in schemas until a GRANT or
     /// REVOKE records one, NULL (the default) for any other until then; a
     /// recorded one is the owner's `UC` and each grantee's privileges, granted
     /// by the owner.
     pub(crate) fn schema_acl(&self, name: &str, owner: &str) -> Bson {
-        let item = |grantee: &str, privs: &[String], options: &[String]| -> Option<String> {
+        let item = |grantee: &str,
+                    privs: &[String],
+                    options: &[String],
+                    grantor: &str|
+         -> Option<String> {
             let mut letters = String::new();
             for (word, letter) in [("USAGE", 'U'), ("CREATE", 'C')] {
                 if privs.iter().any(|p| p == word) {
@@ -165,7 +211,7 @@ impl PgHandler {
                 } else {
                     grantee
                 };
-                format!("{grantee}={letters}/{owner}")
+                format!("{grantee}={letters}/{grantor}")
             })
         };
         let Some(_) = self.object_acl_doc("schema", name) else {
@@ -178,11 +224,14 @@ impl PgHandler {
             };
         };
         let mut items = vec![Bson::String(format!("{owner}=UC/{owner}"))];
-        for (grantee, privs, options) in self.object_grants("schema", name) {
-            if grantee == owner {
+        let grantors = self.object_grantors("schema", name);
+        for ((grantee, privs, options), grantor) in
+            self.object_grants("schema", name).into_iter().zip(grantors)
+        {
+            if grantee == owner && grantor == owner {
                 continue;
             }
-            if let Some(i) = item(&grantee, &privs, &options) {
+            if let Some(i) = item(&grantee, &privs, &options, &grantor) {
                 items.push(Bson::String(i));
             }
         }
@@ -206,21 +255,26 @@ impl PgHandler {
         };
         let owner_q = quoted(owner);
         let grants = self.object_grants("function", key);
-        let item = |grantee: &str, privs: &[String], options: &[String]| -> Option<Bson> {
-            privs.iter().any(|p| p == "EXECUTE").then(|| {
-                let star = if options.iter().any(|p| p == "EXECUTE") {
-                    "*"
-                } else {
-                    ""
-                };
-                Bson::String(format!("{}=X{star}/{owner_q}", quoted(grantee)))
-            })
-        };
+        let grantors = self.object_grantors("function", key);
+        let item =
+            |grantee: &str, privs: &[String], options: &[String], grantor: &str| -> Option<Bson> {
+                privs.iter().any(|p| p == "EXECUTE").then(|| {
+                    let star = if options.iter().any(|p| p == "EXECUTE") {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    Bson::String(format!("{}=X{star}/{}", quoted(grantee), quoted(grantor)))
+                })
+            };
         // In the ACL's own order; one recorded before the owner's entry was
         // kept shows the owner where `acldefault` puts it.
         let mut items: Vec<Bson> = grants
             .iter()
-            .filter_map(|(grantee, privs, options)| item(grantee, privs, options))
+            .zip(grantors.iter())
+            .filter_map(|((grantee, privs, options), grantor)| {
+                item(grantee, privs, options, grantor)
+            })
             .collect();
         if !grants.iter().any(|(g, _, _)| g == owner) {
             let public_first = grants
@@ -248,8 +302,13 @@ impl PgHandler {
         };
         let owner_q = quoted(owner);
         let mut items = vec![Bson::String(format!("{owner_q}=rwU/{owner_q}"))];
-        for (grantee, privs, options) in self.object_grants("sequence", name) {
-            if grantee == owner {
+        let grantors = self.object_grantors("sequence", name);
+        for ((grantee, privs, options), grantor) in self
+            .object_grants("sequence", name)
+            .into_iter()
+            .zip(grantors)
+        {
+            if grantee == owner && grantor == owner {
                 continue;
             }
             let mut letters = String::new();
@@ -263,16 +322,31 @@ impl PgHandler {
             }
             if !letters.is_empty() {
                 items.push(Bson::String(format!(
-                    "{}={letters}/{owner_q}",
-                    quoted(&grantee)
+                    "{}={letters}/{}",
+                    quoted(&grantee),
+                    quoted(&grantor)
                 )));
             }
         }
         Bson::Array(items)
     }
 
-    /// The owner a schema's catalog row names: the one CREATE SCHEMA recorded,
-    /// `pg_database_owner` for `public`, the bootstrap superuser otherwise.
+    /// The owner a schema's catalog row names (`nspowner`): the one CREATE
+    /// SCHEMA (or ALTER SCHEMA ... OWNER TO) recorded, else `pg_database_owner`
+    /// for `public` (since PostgreSQL 15) and the bootstrap superuser for
+    /// the schemas initdb makes.
+    pub(crate) fn schema_owner(&self, name: &str) -> String {
+        self.schema_owner_name(name).unwrap_or_else(|| {
+            if name == "public" {
+                "pg_database_owner".to_string()
+            } else {
+                "postgres".to_string()
+            }
+        })
+    }
+
+    /// The owner CREATE SCHEMA or ALTER SCHEMA recorded for a schema, if
+    /// any ([`Self::schema_owner`] has the built-in schemas' too).
     pub(crate) fn schema_owner_name(&self, name: &str) -> Option<String> {
         self.type_catalog_docs(Self::SCHEMA_COLLECTION)
             .ok()
@@ -287,14 +361,7 @@ impl PgHandler {
     /// function at CREATE; the login role for one made before that was.
     fn object_owner(&self, kind: &str, name: &str) -> String {
         let recorded = match kind {
-            "schema" => self
-                .type_catalog_docs(Self::SCHEMA_COLLECTION)
-                .ok()
-                .and_then(|docs| {
-                    docs.iter()
-                        .find(|d| d.get_str("_id") == Ok(name))
-                        .and_then(|d| d.get_str("owner").ok().map(str::to_string))
-                }),
+            "schema" => Some(self.schema_owner(name)),
             "sequence" => self
                 .sequence_doc(name)
                 .ok()
@@ -350,6 +417,7 @@ impl PgHandler {
         objects: &[String],
         grantees: &[String],
         grant_option: bool,
+        cascade: bool,
     ) -> PgWireResult<()> {
         let all = kind_privileges(kind);
         // A name that is no privilege at all is the grammar's error; one
@@ -378,7 +446,8 @@ impl PgHandler {
                 format!("unrecognized privilege type \"{}\"", p.to_ascii_lowercase()),
             ));
         }
-        let wanted: Vec<&'static str> =
+        let all_privs = privileges.is_empty() || privileges.iter().any(|p| p == "ALL");
+        let requested: Vec<&'static str> =
             if privileges.is_empty() || privileges.iter().any(|p| p == "ALL") {
                 all.to_vec()
             } else {
@@ -415,48 +484,68 @@ impl PgHandler {
                     key
                 }
             };
-            let mut grants = self.object_grants(kind, &name);
-            for grantee in grantees {
-                let at = match grants.iter().position(|(g, _, _)| g == grantee) {
-                    Some(i) => i,
-                    None => {
-                        grants.push((grantee.clone(), Vec::new(), Vec::new()));
-                        grants.len() - 1
-                    }
-                };
-                let (_, held, options) = &mut grants[at];
-                for p in &wanted {
-                    let p = p.to_string();
-                    if is_grant {
-                        if !held.contains(&p) {
-                            held.push(p.clone());
-                        }
-                        if grant_option && !options.contains(&p) {
-                            options.push(p);
-                        }
-                    } else if grant_option {
-                        // `REVOKE GRANT OPTION FOR` keeps the privilege.
-                        options.retain(|o| *o != p);
-                    } else {
-                        held.retain(|h| *h != p);
-                        options.retain(|o| *o != p);
-                    }
+            // `ExecGrant_Function` / `_Namespace` / `_Relation` (RP-1655):
+            // only what the grantor `select_best_grantor` picks holds grant
+            // options for is granted or revoked, on that grantor's items.
+            let owner = self.object_owner(kind, &name);
+            let mut acl = self.object_acl_items(kind, &name);
+            let (grantor, avail) = self.best_grantor(&requested, &acl, &owner);
+            let me = self.current_role_name();
+            let holds_any = !avail.is_empty()
+                || all
+                    .iter()
+                    .any(|p| self.object_privilege_held(&me, kind, &name, p, false));
+            let shown = match kind {
+                "schema" => name.clone(),
+                "sequence" => secantus_pgplan::schemas::relname_of(&name),
+                _ => {
+                    let proname = name.split(['/', '(']).next().unwrap_or_default();
+                    secantus_pgplan::schemas::split_key(proname).1
                 }
-                let order = |v: &mut Vec<String>| {
-                    v.sort_by_key(|p| all.iter().position(|a| a == p));
-                };
-                order(held);
-                order(options);
-            }
-            grants.retain(|(_, held, _)| !held.is_empty());
-            let grants: Vec<Bson> = grants
-                .into_iter()
-                .map(|(grantee, privs, options)| {
-                    Bson::Document(bson::doc! {
-                        "grantee": grantee,
-                        "privileges": privs,
-                        "option_privileges": options,
-                    })
+            };
+            let word = match kind {
+                "schema" => "schema",
+                "sequence" => "sequence",
+                _ => "function",
+            };
+            let wanted = self.restrict_grant(
+                is_grant,
+                &avail,
+                all_privs,
+                &requested,
+                holds_any,
+                GrantObject::Object { word, name: &shown },
+            )?;
+            let has_privs = |m: &str, r: &str| self.has_privs(m, r);
+            acl::merge_acl_with_grant(
+                &mut acl,
+                is_grant,
+                grant_option,
+                cascade,
+                grantees,
+                &wanted,
+                &grantor,
+                &owner,
+                &has_privs,
+            )?;
+            let grants: Vec<Bson> = acl
+                .iter()
+                .map(|i| {
+                    let list = |ps: &[&'static str]| -> Vec<Bson> {
+                        acl::ordered(ps, all)
+                            .into_iter()
+                            .map(|p| Bson::String(p.to_string()))
+                            .collect()
+                    };
+                    let mut d = bson::doc! {
+                        "grantee": &i.grantee,
+                        "privileges": list(&i.privs),
+                        "option_privileges": list(&i.goptions),
+                    };
+                    if i.grantor != owner {
+                        d.insert("grantor", &i.grantor);
+                    }
+                    Bson::Document(d)
                 })
                 .collect();
             let id = format!("{kind}\0{name}");

@@ -3,8 +3,9 @@
 `test_rp_found_rp1217.py`): a rule on a relation that takes none was stored
 or misreported (RP-1653, fixed); `ALTER RULE` looked for the rule before
 its relation (RP-1654, fixed); the other DDL on a system catalog is
-accepted (RP-1656); a role that does not own a table may change or drop
-it (RP-1655); `public` cannot hold a table of a catalog's name (RP-1657);
+accepted (RP-1656); a role that did not own a table could change or drop
+it (RP-1655, fixed: `test_rp_owner_checks.py` holds the rest); `public`
+cannot hold a table of a catalog's name (RP-1657);
 `CREATE RULE` does not find every relation of PostgreSQL's own, nor its
 rules (RP-1658); and `COMMENT ON TABLE` of a catalog is a 42P01
 (RP-1659).
@@ -188,7 +189,7 @@ NOT_OWNER = {
 }
 
 
-@pytest.mark.backlog("RP-1655")
+@pytest.mark.backlog_fixed("RP-1655")
 @pytest.mark.parametrize("query", list(NOT_OWNER))
 def test_ddl_needs_the_tables_owner(dsn: str, query: str) -> None:
     """A role that neither owns the relation nor is a superuser is 42501

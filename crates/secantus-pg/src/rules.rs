@@ -479,6 +479,9 @@ impl PgHandler {
             }
             return Err(Self::user_error("42704", message));
         }
+        // `check_object_ownership(OBJECT_RULE)`, once the rule is found
+        // (RP-1655).
+        self.check_owns_relation(table, Some("relation"))?;
         self.delete_type_doc(RULE_COLLECTION, &key)?;
         Ok(vec![Response::Execution(Tag::new("DROP RULE"))])
     }

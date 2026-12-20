@@ -31,6 +31,7 @@
 //! PostgreSQL SQLSTATE, never a wrong row.
 
 mod access_methods;
+mod acl;
 mod advisory;
 mod agg_state;
 mod aggregates;
@@ -83,6 +84,7 @@ mod fsm;
 mod gin_index;
 mod gist_index;
 mod grace_join;
+mod grant_checks;
 mod guc_values;
 mod hash_batches;
 mod hash_index;
@@ -106,6 +108,7 @@ mod objaddr;
 mod object_acl;
 mod opclasses;
 mod owned;
+mod owner_checks;
 mod parallel_paths;
 mod parameter_acl;
 mod partition;
@@ -4871,7 +4874,9 @@ impl PgHandler {
         }
         for g in grants {
             let grantee = g.get_str("grantee").unwrap_or_default();
-            if grantee == owner {
+            // The item's grantor: the one recorded, else the owner (RP-1655).
+            let grantor = g.get_str("grantor").unwrap_or(&owner).to_string();
+            if grantee == owner && grantor == owner {
                 continue;
             }
             let strs = |k: &str| -> Option<Vec<String>> {
@@ -4912,7 +4917,7 @@ impl PgHandler {
             items.push(Bson::String(format!(
                 "{}={privs}/{}",
                 name(grantee),
-                name(&owner)
+                name(&grantor)
             )));
         }
         Bson::Array(items)
@@ -21146,6 +21151,7 @@ impl PgHandler {
 
     fn check_sql_privileges_inner(&self, sql: &str) -> PgWireResult<()> {
         self.check_matviews_populated(sql)?;
+        self.check_lookup_owner(sql)?;
         let role = self.current_role_name();
         self.check_schema_create(&role, sql)?;
         self.check_builtin_execute(&role, sql)?;
@@ -23160,13 +23166,17 @@ impl PgHandler {
     ) -> PgWireResult<()> {
         use std::sync::atomic::Ordering::Relaxed;
         let vacuum = command == "VACUUM";
+        // `vacuum_is_relation_owner` (RP-1655): a relation the role may not
+        // process is skipped with a WARNING.
         let named: Vec<(String, Vec<String>)> = if tables.is_empty() {
+            let every = self.vacuum_all_warnings(vacuum);
             self.all_table_defs()?
                 .into_iter()
+                .filter(|d| every || self.current_role_owns(&self.table_owner(d)))
                 .map(|d| (d.name, Vec::new()))
                 .collect()
         } else {
-            tables.to_vec()
+            self.vacuum_owned_named(vacuum, tables)?
         };
         // `expand_vacuum_rel`: a partitioned table brings its partitions,
         // each a relation of its own. (Every table already is, when none
@@ -24132,6 +24142,8 @@ impl PgHandler {
                 };
                 check_kind(&Self::comment_relation(names), right)?;
                 let (name, mut def) = table_of(names)?;
+                // `check_object_ownership`, once the object is found (RP-1655).
+                self.check_owns_relation(&name, Some(kind))?;
                 // `CreateComments` of a NULL where there is none writes
                 // nothing.
                 if comment.is_none() && def.comment().is_none() {
@@ -24158,6 +24170,11 @@ impl PgHandler {
                         .ok_or_else(|| missing_column(&name));
                 }
                 let (name, mut def) = table_of(rel)?;
+                if !def.columns.iter().any(|c| c.name == *col) {
+                    return Err(missing_column(&name));
+                }
+                // `check_object_ownership(OBJECT_COLUMN)` (RP-1655).
+                self.check_owns_relation(&name, Some("relation"))?;
                 let Some(c) = def.columns.iter_mut().find(|c| c.name == *col) else {
                     return Err(missing_column(&name));
                 };
@@ -24230,6 +24247,8 @@ impl PgHandler {
                         format!("constraint \"{con}\" for table \"{name}\" does not exist"),
                     ))));
                 }
+                // `check_object_ownership(OBJECT_TABCONSTRAINT)` (RP-1655).
+                self.check_owns_relation(&name, Some("relation"))?;
                 self.rewrite_catalog(&name, &def)
             }
             "index" => {
@@ -24264,6 +24283,11 @@ impl PgHandler {
                 let Some(ix) = found else {
                     return Err(missing_relation(&names.join(".")));
                 };
+                // `check_object_ownership(OBJECT_INDEX)`: the index's table's
+                // owner (RP-1655).
+                if !self.current_role_owns(&self.table_owner(&ix.table)) {
+                    return Err(owner_checks::not_owner("index", &ix.name));
+                }
                 let key = Self::index_comment_key(ix);
                 self.put_comment_doc(
                     Self::INDEX_COMMENT_COLLECTION,
@@ -24432,6 +24456,23 @@ impl PgHandler {
                         format!("schema \"{name}\" does not exist"),
                     ));
                 }
+                // `check_object_ownership` (RP-1655): a view, materialized
+                // view or sequence by its own word; a trigger by its
+                // relation's.
+                match kind {
+                    "view" | "materialized view" | "sequence" => {
+                        self.check_owns_relation(&name, Some(kind))?
+                    }
+                    "trigger" => {
+                        if let Some((_, rel)) = names.split_last() {
+                            self.check_owns_relation(
+                                &Self::comment_relation(rel),
+                                Some("relation"),
+                            )?
+                        }
+                    }
+                    _ => {}
+                }
                 let id = format!("{kind}\0{name}");
                 // A schema's removed comment is kept as a record without
                 // one, so `public` does not take initdb's back.
@@ -24480,6 +24521,7 @@ impl PgHandler {
         all_in_schema: bool,
         grantees: &[String],
         grant_option: bool,
+        cascade: bool,
     ) -> PgWireResult<()> {
         let grantees = grantees
             .iter()
@@ -24534,6 +24576,7 @@ impl PgHandler {
                     objects,
                     &grantees,
                     grant_option,
+                    cascade,
                 )?;
             }
             return Ok(());
@@ -24562,17 +24605,47 @@ impl PgHandler {
             out
         };
         let tables: Vec<String> = if all_in_schema {
+            // `objectsInSchemaToOids(OBJECT_TABLE)`: schema by schema, its
+            // tables, then its views, materialized views, foreign tables and
+            // partitioned tables, each kind in creation order.
             let defs = self.all_table_defs()?;
-            defs.into_iter()
-                .filter(|d| !d.temp)
-                .filter(|d| {
-                    objects.iter().any(|schema| match d.name.split_once('.') {
-                        Some((s, _)) => s == schema,
-                        None => schema == "public",
-                    })
-                })
-                .map(|d| d.name)
-                .collect()
+            let views = self.views()?;
+            let in_schema = |name: &str, schema: &str| match name.split_once('.') {
+                Some((s, _)) => s == schema,
+                None => schema == "public",
+            };
+            let mut out: Vec<String> = Vec::new();
+            for schema in objects {
+                use drop_kind::RelKind as K;
+                // (kind, partitioned): a partitioned table is a table here.
+                for (kind, partitioned) in [
+                    (K::Table, false),
+                    (K::View, false),
+                    (K::MatView, false),
+                    (K::ForeignTable, false),
+                    (K::Table, true),
+                ] {
+                    let named: Vec<String> = if kind == K::View {
+                        views
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .filter(|n| in_schema(n, schema))
+                            .collect()
+                    } else {
+                        defs.iter()
+                            .filter(|d| !d.temp && in_schema(&d.name, schema))
+                            .filter(|d| partition::is_partitioned(d) == partitioned)
+                            .map(|d| d.name.clone())
+                            .collect()
+                    };
+                    for name in named {
+                        if self.relation_kind(&name)? == Some(kind) && !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+            out
         } else {
             for t in objects {
                 if self.lookup(t).is_none() && !self.views()?.iter().any(|(n, _)| n == t) {
@@ -24585,190 +24658,38 @@ impl PgHandler {
             }
             objects.to_vec()
         };
-        self.ensure_collection(Self::GRANT_COLLECTION)?;
+        let all_privs = (privileges.is_empty() && column_privileges.is_empty())
+            || privileges.iter().any(|p| p == "ALL");
         for table in &tables {
-            if !wanted.is_empty() {
-                self.materialize_catalog_public_select(table)?;
-            }
-            for grantee in &grantees {
-                let id = format!("{table}\0{grantee}");
-                let existing = self
-                    .storage
-                    .find_matching(self.db(), Self::GRANT_COLLECTION, &bson::doc! {"_id": &id})
-                    .map_err(|e| Self::storage_err("could not read the grants", e))?
-                    .first()
-                    .and_then(|b| decode_doc(b).ok());
-                let mut held: Vec<String> = existing
-                    .as_ref()
-                    .and_then(|d| d.get_array("privileges").ok())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let option = existing
-                    .as_ref()
-                    .and_then(|d| d.get_bool("grant_option").ok())
-                    .unwrap_or(false);
-                if is_grant {
-                    for p in &wanted {
-                        if !held.iter().any(|h| h == p) {
-                            held.push(p.to_string());
-                        }
-                    }
-                } else {
-                    held.retain(|h| !wanted.contains(&h.as_str()));
-                }
-                let ordered: Vec<Bson> = Self::TABLE_PRIVILEGES
-                    .iter()
-                    .filter(|p| held.iter().any(|h| h == *p))
-                    .map(|p| Bson::String(p.to_string()))
-                    .collect();
-                // Which privileges are held WITH GRANT OPTION: per privilege,
-                // as PostgreSQL keeps it. A grant recorded before this list
-                // existed had one flag for all of them.
-                let mut with_option: Vec<String> = match existing
-                    .as_ref()
-                    .and_then(|d| d.get_array("option_privileges").ok())
-                {
-                    Some(a) => a
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                    None if option => held.clone(),
-                    None => Vec::new(),
-                };
-                if is_grant && grant_option {
-                    for p in &wanted {
-                        if !with_option.iter().any(|h| h == p) {
-                            with_option.push(p.to_string());
-                        }
-                    }
-                }
-                with_option.retain(|p| held.iter().any(|h| h == p));
-                let doc = (!ordered.is_empty()).then(|| {
-                    bson::doc! {
-                        "_id": &id,
-                        "table": table,
-                        "grantee": grantee,
-                        "privileges": ordered,
-                        "grant_option": !with_option.is_empty(),
-                        "option_privileges": with_option,
-                    }
-                });
-                self.put_comment_doc(Self::GRANT_COLLECTION, &id, doc)?;
-            }
-            // A table-level GRANT or REVOKE makes the ACL explicit: from
-            // then on `relacl` shows the owner's retained privileges even
-            // with every grant revoked, as PostgreSQL's does.
-            if !wanted.is_empty() {
-                self.materialize_relation_acl(table, is_grant, &wanted, &grantees)?;
-            }
-            self.grant_columns(table, is_grant, &wanted, column_privileges, &grantees)?;
-        }
-        Ok(())
-    }
-
-    /// Column privileges (`GRANT SELECT (a) ON t TO r`), one document per
-    /// `(table, grantee, column)`. A table-level REVOKE also takes back the
-    /// column-level grants of the privileges it names, as PostgreSQL's does.
-    fn grant_columns(
-        &self,
-        table: &str,
-        is_grant: bool,
-        table_wanted: &[&'static str],
-        column_privileges: &[(String, Vec<String>)],
-        grantees: &[String],
-    ) -> PgWireResult<()> {
-        let def = self.lookup(table);
-        let mut edits: Vec<(String, String, Vec<String>)> = Vec::new();
-        for (privilege, cols) in column_privileges {
-            if !matches!(
-                privilege.as_str(),
-                "SELECT" | "INSERT" | "UPDATE" | "REFERENCES"
-            ) {
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".into(),
-                    "0LP01".into(),
-                    format!("invalid privilege type {privilege} for column"),
-                ))));
-            }
-            for col in cols {
-                if let Some(def) = &def {
-                    if def.column(col).is_none() {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "42703".into(),
-                            format!("column \"{col}\" of relation \"{table}\" does not exist"),
-                        ))));
-                    }
-                }
-                for grantee in grantees {
-                    edits.push((grantee.clone(), col.clone(), vec![privilege.clone()]));
-                }
-            }
-        }
-        if !is_grant && !table_wanted.is_empty() {
-            for d in self.column_grant_docs(table) {
-                let (Ok(grantee), Ok(col)) = (d.get_str("grantee"), d.get_str("column")) else {
-                    continue;
-                };
-                if grantees.iter().any(|g| g == grantee) {
-                    edits.push((
-                        grantee.to_string(),
-                        col.to_string(),
-                        table_wanted.iter().map(|p| p.to_string()).collect(),
-                    ));
-                }
-            }
-        }
-        for (grantee, col, privs) in edits {
-            let id = format!("{table}\0{grantee}\0{col}");
-            self.ensure_collection(Self::COLUMN_GRANT_COLLECTION)?;
-            let existing = self
-                .storage
-                .find_matching(
-                    self.db(),
-                    Self::COLUMN_GRANT_COLLECTION,
-                    &bson::doc! {"_id": &id},
-                )
-                .map_err(|e| Self::storage_err("could not read the grants", e))?
-                .first()
-                .and_then(|b| decode_doc(b).ok());
-            let mut held: Vec<String> = existing
-                .as_ref()
-                .and_then(|d| d.get_array("privileges").ok())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if is_grant {
-                for p in privs {
-                    if !held.contains(&p) {
-                        held.push(p);
-                    }
-                }
-            } else {
-                held.retain(|h| !privs.contains(h));
-            }
-            let ordered: Vec<Bson> = Self::TABLE_PRIVILEGES
-                .iter()
-                .filter(|p| held.iter().any(|h| h == *p))
-                .map(|p| Bson::String(p.to_string()))
-                .collect();
-            let doc = (!ordered.is_empty()).then(|| {
-                bson::doc! {
-                    "_id": &id,
-                    "table": table,
-                    "grantee": &grantee,
-                    "column": &col,
-                    "privileges": ordered,
-                }
-            });
-            self.put_comment_doc(Self::COLUMN_GRANT_COLLECTION, &id, doc)?;
+            // `ExecGrant_Relation` (RP-1655): the relation-level privileges,
+            // then the columns'.
+            let rel_kind = self
+                .relation_kind(table)?
+                .unwrap_or(drop_kind::RelKind::Table);
+            let owner = self.relation_owner_of(table, rel_kind)?;
+            let old_rel_acl = self.grant_on_relation(
+                table,
+                rel_kind,
+                &owner,
+                is_grant,
+                all_privs,
+                &wanted,
+                &grantees,
+                grant_option,
+                cascade,
+            )?;
+            self.grant_on_columns(
+                table,
+                rel_kind,
+                &owner,
+                &old_rel_acl,
+                is_grant,
+                &wanted,
+                column_privileges,
+                &grantees,
+                grant_option,
+                cascade,
+            )?;
         }
         Ok(())
     }
@@ -24823,64 +24744,6 @@ impl PgHandler {
         Ok(())
     }
 
-    /// Record that a table-level GRANT / REVOKE touched `table`'s ACL: the
-    /// owner's retained privileges start as all of them, and move only when
-    /// the statement names the owner.
-    fn materialize_relation_acl(
-        &self,
-        table: &str,
-        is_grant: bool,
-        wanted: &[&'static str],
-        grantees: &[String],
-    ) -> PgWireResult<()> {
-        self.ensure_collection(Self::RELATION_ACL_COLLECTION)?;
-        let owner = match self.lookup(table) {
-            Some(def) => self.table_owner(&def),
-            None => self
-                .view_owner(table)
-                .unwrap_or_else(|| self.session_user_name()),
-        };
-        let existing = self
-            .grant_docs_in(Self::RELATION_ACL_COLLECTION, table)
-            .into_iter()
-            .next();
-        let mut held: Vec<String> = match &existing {
-            Some(d) => d
-                .get_array("owner_privs")
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            None => Self::TABLE_PRIVILEGES
-                .iter()
-                .map(|p| p.to_string())
-                .collect(),
-        };
-        if grantees.contains(&owner) {
-            if is_grant {
-                for p in wanted {
-                    if !held.iter().any(|h| h == p) {
-                        held.push(p.to_string());
-                    }
-                }
-            } else {
-                held.retain(|h| !wanted.contains(&h.as_str()));
-            }
-        }
-        let ordered: Vec<Bson> = Self::TABLE_PRIVILEGES
-            .iter()
-            .filter(|p| held.iter().any(|h| h == *p))
-            .map(|p| Bson::String(p.to_string()))
-            .collect();
-        self.put_comment_doc(
-            Self::RELATION_ACL_COLLECTION,
-            table,
-            Some(bson::doc! {"_id": table, "owner": &owner, "owner_privs": ordered}),
-        )
-    }
-
     /// `pg_attribute.attacl`: the column-level grants on one column, as
     /// aclitems in `ACL_ALL_RIGHTS_COLUMN` order (`arwx`), granted by the
     /// table's owner; NULL when there are none.
@@ -24898,12 +24761,7 @@ impl PgHandler {
             .into_iter()
             .filter(|g| g.get_str("column") == Ok(column))
             .filter_map(|g| {
-                let held: Vec<String> = g
-                    .get_array("privileges")
-                    .ok()?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
+                let item = grant_checks::acl_item_of(&g, &owner, &grant_checks::COLUMN_RIGHTS);
                 let privs: String = [
                     ("INSERT", 'a'),
                     ("SELECT", 'r'),
@@ -24911,14 +24769,20 @@ impl PgHandler {
                     ("REFERENCES", 'x'),
                 ]
                 .iter()
-                .filter(|(p, _)| held.iter().any(|h| h == p))
-                .map(|(_, c)| *c)
+                .filter(|(p, _)| item.privs.contains(p))
+                .map(|(p, c)| {
+                    if item.goptions.contains(p) {
+                        format!("{c}*")
+                    } else {
+                        c.to_string()
+                    }
+                })
                 .collect();
                 (!privs.is_empty()).then(|| {
                     Bson::String(format!(
                         "{}={privs}/{}",
-                        name(g.get_str("grantee").unwrap_or_default()),
-                        name(&owner)
+                        name(&item.grantee),
+                        name(&item.grantor)
                     ))
                 })
             })
@@ -24940,8 +24804,12 @@ impl PgHandler {
             let id = g.get_str("_id").unwrap_or_default().to_string();
             self.put_comment_doc(Self::COLUMN_GRANT_COLLECTION, &id, None)?;
             if let Some(to) = to {
-                let grantee = g.get_str("grantee").unwrap_or_default().to_string();
-                let new_id = format!("{table}\0{grantee}\0{to}");
+                // `<table>\0<grantee>\0<column>[\0<grantor>]`.
+                let mut parts: Vec<&str> = id.split('\0').collect();
+                if parts.len() > 2 {
+                    parts[2] = to;
+                }
+                let new_id = parts.join("\0");
                 g.insert("column", to);
                 g.insert("_id", new_id.clone());
                 self.put_comment_doc(Self::COLUMN_GRANT_COLLECTION, &new_id, Some(g))?;
@@ -26163,7 +26031,7 @@ impl PgHandler {
     }
 
     /// Every recorded policy document.
-    fn policy_docs(&self) -> Vec<Document> {
+    pub(crate) fn policy_docs(&self) -> Vec<Document> {
         self.storage
             .find_matching(self.db(), Self::POLICY_COLLECTION, &Document::new())
             .unwrap_or_default()
@@ -26297,6 +26165,9 @@ impl PgHandler {
                     }
                     return Err(missing_policy(&name, &table));
                 }
+                // `check_object_ownership(OBJECT_POLICY)`, once the policy
+                // is found (RP-1655).
+                self.check_owns_relation(&table, Some("relation"))?;
                 self.put_comment_doc(Self::POLICY_COLLECTION, &key(&table, &name), None)
             }
         }
@@ -29540,13 +29411,7 @@ impl PgHandler {
                         d.insert(f("oid"), Bson::Int64(oid));
                         // `public` belongs to `pg_database_owner` since 15; a
                         // schema CREATE SCHEMA made, to the role it names.
-                        let owner = self.schema_owner_name(&name).unwrap_or_else(|| {
-                            if name == "public" {
-                                "pg_database_owner".to_string()
-                            } else {
-                                "postgres".to_string()
-                            }
-                        });
+                        let owner = self.schema_owner(&name);
                         let owner_oid = roles
                             .iter()
                             .find(|r| r.name == owner)
@@ -49507,6 +49372,9 @@ impl PgHandler {
         // is threaded into the row encoder explicitly rather than read from
         // session state at encode time. `ClientEncoding` is `Copy`.
         let row_cenc = self.client_encoding();
+        // The owner checks PostgreSQL makes in the lookup callbacks, before
+        // the statement's own work (RP-1655, `owner_checks`).
+        self.check_owner_for(&stmt)?;
         match stmt {
             // Reached only from a statement another runs (a function body's):
             // the session-level path handles them before `execute`.
@@ -57158,7 +57026,7 @@ impl PgHandler {
                 all_in_schema,
                 grantees,
                 grant_option,
-                ..
+                cascade,
             } => {
                 self.grant(
                     is_grant,
@@ -57169,6 +57037,7 @@ impl PgHandler {
                     all_in_schema,
                     &grantees,
                     grant_option,
+                    cascade,
                 )?;
                 Ok(vec![Response::Execution(Tag::new(if is_grant {
                     "GRANT"
@@ -57694,6 +57563,46 @@ impl PgHandler {
                         return Err(Self::relation_missing(index));
                     }
                 }
+                // Who may REINDEX (RP-1655): a table's owner
+                // (`RangeVarCallbackOwnsTable`), an index's table's owner
+                // (`RangeVarCallbackForReindexIndex`), the schema's or the
+                // database's owner for REINDEX SCHEMA / DATABASE / SYSTEM
+                // (`ReindexMultipleTables`).
+                if command.starts_with("REINDEX") {
+                    for (table, _) in &tables {
+                        self.check_owns_relation(table, None)?;
+                    }
+                    for index in &indexes {
+                        if let Some(ix) = self
+                            .index_relations()
+                            .into_iter()
+                            .find(|ix| names_index(ix, index))
+                        {
+                            if !self.current_role_owns(&self.table_owner(&ix.table)) {
+                                return Err(owner_checks::not_owner("index", &ix.name));
+                            }
+                        }
+                    }
+                    if let (Some(schema), "REINDEX SCHEMA") = (&schema, command.as_str()) {
+                        if secantus_pgplan::schemas::schema_exists(schema) {
+                            let owner = self.schema_owner(schema);
+                            if !self.current_role_owns(&owner) {
+                                return Err(Self::user_error(
+                                    "42501",
+                                    format!("must be owner of schema {schema}"),
+                                ));
+                            }
+                        }
+                    }
+                    if matches!(command.as_str(), "REINDEX DATABASE" | "REINDEX SYSTEM")
+                        && !self.current_role_owns_database()
+                    {
+                        return Err(Self::user_error(
+                            "42501",
+                            format!("must be owner of database {}", self.db()),
+                        ));
+                    }
+                }
                 // An index a failed CONCURRENTLY build left is built and
                 // made ready, or passed over by CONCURRENTLY (RP-1454).
                 if command.starts_with("REINDEX") {
@@ -57830,6 +57739,27 @@ impl PgHandler {
                 for t in &tables {
                     if self.lookup(t).is_none() {
                         return Err(Self::relation_missing(t));
+                    }
+                    // `LockTableAclCheck` (RP-1655): SELECT for ACCESS SHARE;
+                    // INSERT, UPDATE, DELETE or TRUNCATE for ROW EXCLUSIVE;
+                    // UPDATE, DELETE or TRUNCATE for anything stronger.
+                    let role = self.current_role_name();
+                    let wanted: &[&str] = match mode {
+                        table_locks::ACCESS_SHARE => &["SELECT"],
+                        table_locks::ROW_EXCLUSIVE => &["INSERT", "UPDATE", "DELETE", "TRUNCATE"],
+                        _ => &["UPDATE", "DELETE", "TRUNCATE"],
+                    };
+                    if !wanted
+                        .iter()
+                        .any(|p| self.privilege_held(&role, t, p, "table", false))
+                    {
+                        return Err(Self::user_error(
+                            "42501",
+                            format!(
+                                "permission denied for table {}",
+                                secantus_pgplan::schemas::relname_of(t)
+                            ),
+                        ));
                     }
                     self.log_access_exclusive_lock(t, mode);
                     let got = table_locks::acquire(
@@ -58125,6 +58055,10 @@ impl PgHandler {
                             ));
                         }
                     }
+                    // Kept by a COMMIT and undone by a ROLLBACK, as any
+                    // plain SET in a block is: without it a block's
+                    // `SET ROLE` outlived its ROLLBACK.
+                    self.note_txn_guc(&key, false, &wanted);
                     let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
                     settings.insert("role".into(), wanted);
                     settings.mark_session("role");
