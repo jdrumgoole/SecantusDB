@@ -55487,13 +55487,12 @@ impl PgHandler {
                     }
                 }
                 // A plain aggregate of `min`s and `max`s over one relation
-                // (RP-1494): `preprocess_minmax_aggregates`' Result over an
+                // (RP-1494, under VERBOSE RP-2145): `preprocess_minmax_aggregates`' Result over an
                 // InitPlan per aggregate, each a Limit over an index scan in
                 // its order, where that beats the plain Aggregate, which is
                 // priced over the cheapest scan otherwise. Its quals are on
                 // the InitPlans' scans already.
                 if !options.analyze
-                    && !options.verbose
                     && tree.name == "Aggregate"
                     && tree.details.is_empty()
                     && options.target_init_plans.is_empty()
@@ -55511,7 +55510,14 @@ impl PgHandler {
                             options.scan_alias.as_deref(),
                             &index_columns,
                         ) {
-                            Some(scan_estimate::MinMaxPlan::InitPlans(result)) => tree = *result,
+                            // VERBOSE prints each InitPlan's Output, which
+                            // the drawing here does not carry: that plan is
+                            // left as it was (RP-2145).
+                            Some(scan_estimate::MinMaxPlan::InitPlans(result)) => {
+                                if !options.verbose {
+                                    tree = *result;
+                                }
+                            }
                             Some(scan_estimate::MinMaxPlan::Plain(scan, index, estimate)) => {
                                 explain::scan_path_node(&mut tree.children[0], index, &agg.table);
                                 tree.children[0].estimate = Some(scan);

@@ -13197,10 +13197,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Output: a, b",
         ],
     ),
-    # Under VERBOSE a plain aggregate other than `count` is unpriced
-    # (RP-2145); without it the same plan is priced.
+    # A plain `min` or `max` was unpriced under VERBOSE, and a plain `sum` or
+    # `avg` always: `cost_agg` (AGG_PLAIN) over the cheapest scan (RP-2145).
     "a plain max is priced under verbose": (
-        "RP-2145",
+        "RP-2145:fixed",
         _ANALYSED
         + [
             "create table n (a int, b text)",
@@ -13213,6 +13213,69 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Output: max(a)",
             "  ->  Seq Scan on public.n  (cost=0.00..1.40 rows=40 width=4)",
             "        Output: a, b",
+        ],
+    ),
+    "a plain sum is priced": (
+        "RP-2145:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select sum(a) from n",
+        [
+            "Aggregate  (cost=1.50..1.51 rows=1 width=8)",
+            "  ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=4)",
+        ],
+    ),
+    "a plain avg beside a count is priced under verbose": (
+        "RP-2145:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain verbose select avg(a), count(b) from n",
+        [
+            "Aggregate  (cost=1.60..1.61 rows=1 width=40)",
+            "  Output: avg(a), count(b)",
+            "  ->  Seq Scan on public.n  (cost=0.00..1.40 rows=40 width=7)",
+            "        Output: a, b",
+        ],
+    ),
+    "a filtered plain sum is priced": (
+        "RP-2145:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select sum(a) from n where a > 3",
+        [
+            "Aggregate  (cost=1.56..1.57 rows=1 width=8)",
+            "  ->  Seq Scan on n  (cost=0.00..1.50 rows=24 width=4)",
+            "        Filter: (a > 3)",
+        ],
+    ),
+    # Under VERBOSE a `max` an index returns first is still drawn as the
+    # plain Aggregate, unpriced (RP-2145).
+    "a verbose max over an index is its initplan": (
+        "RP-2145",
+        _ANALYSED,
+        "explain verbose select max(a) from k",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  Output: $0",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          Output: k.a",
+            "          ->  Index Only Scan Backward using k_pkey on public.k"
+            "  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Output: k.a",
+            "                Index Cond: (k.a IS NOT NULL)",
         ],
     ),
     "a filtered plain aggregate's limit is priced": (

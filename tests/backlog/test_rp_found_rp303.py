@@ -50,10 +50,6 @@ def test_a_from_less_subquery_alone_is_pulled_up(
         ("explain (costs off) select * from (values (1,2)) s(a,b)", ["Result"]),
         ("explain (costs off) select s from (select 1 as a) s", ["Result"]),
         (
-            "explain (costs off) select count(*) from (select 1 as a) s",
-            ["Aggregate", "  ->  Result"],
-        ),
-        (
             "explain (costs off) select a, count(*) from (select 1 as a) s group by a",
             ["GroupAggregate", "  Group Key: 1", "  ->  Result"],
         ),
@@ -77,6 +73,14 @@ def test_a_from_less_subquery_of_another_shape_is_pulled_up(
     """Each is a `Subquery Scan` (an unpriced one), a `Nested Loop` of two,
     or, beside a function, `Filter: false` on its scan (RP-2134)."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2134")
+def test_a_from_less_subquery_under_an_aggregate_is_pulled_up(rust_pg: Any) -> None:
+    """The Aggregate read the subquery through a `Subquery Scan`
+    (RP-2134); it reads its Result since RP-2140."""
+    query = "explain (costs off) select count(*) from (select 1 as a) s"
+    assert _plan(rust_pg, query) == ["Aggregate", "  ->  Result"]
 
 
 _ANALYZE = "explain (costs off, analyze, timing off, summary off)"
