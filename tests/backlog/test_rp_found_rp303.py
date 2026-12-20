@@ -625,7 +625,7 @@ def test_a_plain_aggregate_under_an_order_by_is_priced(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2144")
+@pytest.mark.backlog_fixed("RP-2144")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -645,10 +645,82 @@ def test_a_plain_aggregate_under_an_order_by_is_priced(
             ],
         ),
         (
+            "explain select count(*) from generate_series(1,3) g where g > 1",
+            [
+                "Aggregate  (cost=0.04..0.05 rows=1 width=8)",
+                "  ->  Function Scan on generate_series g  (cost=0.00..0.04 rows=1 width=0)",
+                "        Filter: (g > 1)",
+            ],
+        ),
+        (
+            "explain select avg(x) from generate_series(1,100) as t(x)",
+            [
+                "Aggregate  (cost=1.25..1.26 rows=1 width=32)",
+                "  ->  Function Scan on generate_series t  (cost=0.00..1.00 rows=100 width=4)",
+            ],
+        ),
+        (
+            "explain select count(*) from generate_series(1::bigint,5) g",
+            [
+                "Aggregate  (cost=0.07..0.07 rows=1 width=8)",
+                "  ->  Function Scan on generate_series g  (cost=0.00..0.05 rows=5 width=0)",
+            ],
+        ),
+        (
+            "explain select sum(g) from generate_series(1,10) g where g > 3 and g < 8",
+            [
+                "Aggregate  (cost=0.15..0.17 rows=1 width=8)",
+                "  ->  Function Scan on generate_series g  (cost=0.00..0.15 rows=1 width=4)",
+                "        Filter: ((g > 3) AND (g < 8))",
+            ],
+        ),
+    ],
+)
+def test_an_aggregate_over_a_series_reads_its_scan(
+    query: str, expected: list[str], rust_pg: Any
+) -> None:
+    """The Aggregate was priced at zeros over `generate_series` read through
+    a `Subquery Scan` of the series (RP-2144): it reads the Function Scan,
+    `cost_functionscan`, itself."""
+    assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog("RP-2144")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
             "explain select count(*) from unnest(array[1,2])",
             [
                 "Aggregate  (cost=0.03..0.04 rows=1 width=8)",
                 "  ->  Function Scan on unnest  (cost=0.00..0.02 rows=2 width=0)",
+            ],
+        ),
+        (
+            "explain select g, count(*) from generate_series(1,3) g group by g",
+            [
+                "HashAggregate  (cost=0.05..0.08 rows=3 width=12)",
+                "  Group Key: g",
+                "  ->  Function Scan on generate_series g  (cost=0.00..0.03 rows=3 width=4)",
+            ],
+        ),
+        (
+            "explain verbose select sum(g) from generate_series(1,3) g",
+            [
+                "Aggregate  (cost=0.04..0.05 rows=1 width=8)",
+                "  Output: sum(g)",
+                "  ->  Function Scan on pg_catalog.generate_series g"
+                "  (cost=0.00..0.03 rows=3 width=4)",
+                "        Output: g",
+                "        Function Call: generate_series(1, 3)",
+            ],
+        ),
+        (
+            "explain select count(*) from generate_series(1,10) g where g % 2 = 0",
+            [
+                "Aggregate  (cost=0.15..0.17 rows=1 width=8)",
+                "  ->  Function Scan on generate_series g  (cost=0.00..0.15 rows=1 width=0)",
+                "        Filter: ((g % 2) = 0)",
             ],
         ),
     ],
@@ -656,12 +728,13 @@ def test_a_plain_aggregate_under_an_order_by_is_priced(
 def test_an_aggregate_over_a_function_reads_its_scan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The Aggregate is priced at zeros, over `generate_series` through a
-    `Subquery Scan` of the series (RP-2144)."""
+    """The Aggregate is priced at zeros: over `unnest`, grouped or under
+    VERBOSE over a series, or over a series whose WHERE is not priced, which
+    reads it through a `Subquery Scan` (RP-2144)."""
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2143")
+@pytest.mark.backlog_fixed("RP-2143")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -672,11 +745,34 @@ def test_an_aggregate_over_a_function_reads_its_scan(
                 "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
             ],
         ),
+        (
+            "explain verbose select string_agg('a', ',')",
+            [
+                "Aggregate  (cost=0.02..0.03 rows=1 width=32)",
+                "  Output: string_agg('a'::text, ','::text)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select string_agg('a', ','), string_agg('a', ';')",
+            [
+                "Aggregate  (cost=0.02..0.03 rows=1 width=64)",
+                "  ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
+        (
+            "explain select string_agg('a', ',') limit 1",
+            [
+                "Limit  (cost=0.02..0.03 rows=1 width=32)",
+                "  ->  Aggregate  (cost=0.02..0.03 rows=1 width=32)",
+                "        ->  Result  (cost=0.00..0.01 rows=1 width=0)",
+            ],
+        ),
     ],
 )
 def test_a_two_argument_aggregate_is_priced(query: str, expected: list[str], rust_pg: Any) -> None:
-    """The Aggregate is priced at zeros (RP-2143): `agg_clause_costs_of`
-    resolves no aggregate of two arguments."""
+    """The Aggregate was priced at zeros (RP-2143): `agg_clause_costs_of`
+    resolved no `string_agg`, whose separator is its second argument."""
     assert _plan(rust_pg, query) == expected
 
 

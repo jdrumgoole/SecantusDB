@@ -3538,31 +3538,28 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a verbose max over an index is its initplan]
       Backlog-ID: RP-2145
 
-- [ ] **EXPLAIN of an aggregate over a FROM function is unpriced.**
-      `explain select sum(g) from generate_series(1,3) g` draws the
-      `Aggregate` over a `Subquery Scan on g` over `Function Scan on
-      generate_series g_1`, every node zeros, and `select count(*) from
-      unnest(array[1,2])` its Function Scan at zeros; PostgreSQL 15.20
-      prints `Aggregate (cost=0.04..0.05 rows=1 width=8)` straight over
-      `Function Scan on generate_series g (cost=0.00..0.03 rows=3
-      width=4)`, and `(cost=0.03..0.04 ...)` over `Function Scan on unnest
-      (cost=0.00..0.02 rows=2 width=0)`. The series is read as a FROM
-      subquery under an aggregate (RP-847's `attach_series_scan` names the
-      scan, not the wrapper), and a function answered at plan time is
-      RP-2137's VALUES list. Found while working RP-2142.
+- [ ] **EXPLAIN of an aggregate over a FROM function is unpriced in four
+      shapes.** A plain aggregate over `generate_series` reads its Function
+      Scan since this item's first part, where its WHERE is one
+      `series_qual` prices. Left, against PostgreSQL 15.20:
+      - `explain select count(*) from unnest(array[1,2])`: the Aggregate
+        and `Function Scan on unnest` at zeros; there `(cost=0.03..0.04
+        rows=1 width=8)` over `(cost=0.00..0.02 rows=2 width=0)`
+        (RP-2137's VALUES list of a function answered at plan time);
+      - grouped, `select g, count(*) from generate_series(1,3) g group by
+        g`: a zero `HashAggregate` over `Subquery Scan on g` over
+        `Function Scan on generate_series g_1`; there `HashAggregate
+        (cost=0.05..0.08 rows=3 width=12)` over the Function Scan;
+      - under VERBOSE, which `explain::series_aggregate` declines: there
+        the scan is `Function Scan on pg_catalog.generate_series g` with
+        `Output: g` and `Function Call: generate_series(1, 3)`;
+      - a WHERE `series_qual` does not price (`g % 2 = 0`, `g::text =
+        '3'`), read through two Subquery Scans; there `Aggregate
+        (cost=0.15..0.17 ...)` over the filtered Function Scan.
+      (`where false` there is a `Result` with `One-Time Filter: false`,
+      RP-2138.) Found while working RP-2142.
       Verify: tests/backlog/test_rp_found_rp303.py::test_an_aggregate_over_a_function_reads_its_scan
       Backlog-ID: RP-2144
-
-- [ ] **EXPLAIN of an aggregate of two arguments is unpriced.** `explain
-      select string_agg('a', ',')` prints the `Aggregate` at zeros, as
-      does `select string_agg(b, ',') from n`; PostgreSQL 15.20 prints
-      `(cost=0.02..0.03 rows=1 width=32)` and `(cost=1.50..1.51 rows=1
-      width=32)`: its transition and final functions, `procost` 1 each.
-      `scan_estimate::agg_clause_costs_of` resolves the `pg_aggregate` row
-      of a call of one argument only (and of none of `string_agg`'s
-      names). Found while working RP-2140.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_two_argument_aggregate_is_priced
-      Backlog-ID: RP-2143
 
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs

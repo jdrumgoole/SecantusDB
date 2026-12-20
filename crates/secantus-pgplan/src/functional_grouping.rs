@@ -199,3 +199,14 @@ pub(crate) fn rewrite(
     }
     Ok(Some(out))
 }
+
+/// Mark the GROUP BY keys [`rewrite`] added -- those after the `written`
+/// ones -- as functionally dependent ([`crate::GroupKey::dependent`]) in
+/// the plan of the rewritten statement.
+pub(crate) fn mark_dependent(plan: &mut crate::Statement, written: usize) {
+    if let crate::Statement::Aggregate(agg) = plan {
+        for k in agg.group_by.iter_mut().skip(written) {
+            k.dependent = true;
+        }
+    }
+}

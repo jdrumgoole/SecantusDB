@@ -3455,6 +3455,27 @@ pub struct GroupKey {
     pub pg_type: String,
     /// A bare column key's modifier (`char(n)` pads on output); -1 otherwise.
     pub typmod: i32,
+    /// A column functionally dependent on a grouped primary key, which the
+    /// query names but its GROUP BY does not (RP-280, `functional_grouping`):
+    /// grouped by as any key, which leaves the groups as they are, but not
+    /// a key PostgreSQL's plan has -- `check_functional_grouping` only
+    /// records the dependency -- so EXPLAIN neither prints it nor sorts or
+    /// estimates by it (RP-2147). Such keys follow the written ones.
+    pub dependent: bool,
+}
+
+impl Aggregate {
+    /// The GROUP BY keys the query wrote, a prefix of `group_by`: every key but
+    /// the functionally dependent columns added after them
+    /// ([`GroupKey::dependent`]).
+    pub fn written_group_keys(&self) -> &[GroupKey] {
+        let n = self
+            .group_by
+            .iter()
+            .position(|k| k.dependent)
+            .unwrap_or(self.group_by.len());
+        &self.group_by[..n]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25128,6 +25149,7 @@ fn resolve_group_key(
                     explain: None,
                     pg_type: column.pg_type.clone(),
                     typmod: column.typmod,
+                    dependent: false,
                 },
                 print,
             ))
@@ -25156,6 +25178,7 @@ fn resolve_group_key(
                     },
                     pg_type,
                     typmod: -1,
+                    dependent: false,
                 },
                 print,
             ))
@@ -32955,7 +32978,9 @@ fn plan_select(
     cancel::check()?;
     // A column of a table whose primary key is grouped by (RP-280).
     if let Some(rewritten) = functional_grouping::rewrite(s, lookup)? {
-        return plan_select(&rewritten, lookup, params);
+        let mut planned = plan_select(&rewritten, lookup, params)?;
+        functional_grouping::mark_dependent(&mut planned, s.group_clause.len());
+        return Ok(planned);
     }
     cancel::check()?;
     if let Some(rewritten) = distinct_on_over_groups(s) {
