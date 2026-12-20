@@ -2768,6 +2768,10 @@ pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[
     "lo_get",
     "lo_put",
     "lo_from_bytea",
+    // Signalling another backend reaches the executor's proc array, from
+    // any expression and over any rows (RP-2006).
+    "pg_terminate_backend",
+    "pg_cancel_backend",
 ];
 
 /// The result type of an executor-answered function other than the
@@ -2784,7 +2788,7 @@ pub fn executor_function_type(name: &str) -> Option<&'static str> {
             "bool"
         }
         n if n.contains("advisory") => "void",
-        "pg_has_role" => "bool",
+        "pg_has_role" | "pg_terminate_backend" | "pg_cancel_backend" => "bool",
         n if n.starts_with("pg_") && n.ends_with("_is_visible") => "bool",
         "set_limit" => "float4",
         "set_config" => "text",

@@ -4438,8 +4438,8 @@ def test_a_fresh_servers_collations_and_comments_are_the_recorded_ones(tmp_path:
 
 # The idiomatic `select pg_terminate_backend(pid) from pg_stat_activity
 # where ...` signals each row's backend; so does a call inside an
-# expression. Here both are 0A000 "is not supported yet".
-@pytest.mark.backlog("RP-2006")
+# expression. Both were 0A000 "is not supported yet" until RP-2006.
+@pytest.mark.backlog_fixed("RP-2006")
 def test_a_signal_function_over_rows(rust_pg: Any) -> None:
     def ask(conn: Any, sql: str) -> Any:
         try:

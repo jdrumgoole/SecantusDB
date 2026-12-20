@@ -39920,6 +39920,17 @@ impl PgHandler {
         if name == "pg_has_role" {
             return self.has_role_call(args);
         }
+        if name == "pg_terminate_backend" || name == "pg_cancel_backend" {
+            // The same call the bare select list makes, reached from any
+            // expression and once per row (RP-2006).
+            let inner = ConstCol::Value(args.first().cloned().unwrap_or(Bson::Null));
+            let col = if name == "pg_terminate_backend" {
+                ConstCol::TerminateBackend(Box::new(inner))
+            } else {
+                ConstCol::CancelBackend(Box::new(inner))
+            };
+            return self.resolve_const_col(&col);
+        }
         if name == "pg_describe_object" {
             return self.within_block(|| self.describe_object_call(args));
         }

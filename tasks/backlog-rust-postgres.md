@@ -2301,17 +2301,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **`pg_terminate_backend` and `pg_cancel_backend` work only as a bare
-      select-list call.** PostgreSQL 15.19 (2026-12-04): the idiomatic
-      `select pg_terminate_backend(pid) from pg_stat_activity where ...`
-      signals each row's backend, and a call inside an expression
-      (`select pg_terminate_backend(pid) is true`) answers too. Here both
-      are 0A000 `function pg_terminate_backend(integer) is not supported
-      yet`: the call is answered by the executor (`ConstCol::
-      TerminateBackend` / `CancelBackend`), which only the FROM-less select
-      list reaches. Found while working RP-1537.
-      Verify: tests/backlog/test_rp_catalog_reads.py::test_a_signal_function_over_rows
-      Backlog-ID: RP-2006
 - [ ] **`pg_terminate_backend` ignores its `timeout` argument.** PostgreSQL
       15.20 (private cluster, 2026-11-30) refuses a negative one before
       it signals anything (22003 `"timeout" must not be negative`, the
