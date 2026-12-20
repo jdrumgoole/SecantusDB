@@ -104,14 +104,10 @@ def _ensure_test_binary() -> int:
     if TEST_BIN.is_file():
         return 0
 
-    cmake = shutil.which("cmake")
+    # A pinned CMake 3.31: CMake 4 refuses the driver's configure
+    # (gauge_common.PINNED_CMAKE says why).
+    cmake = gauge_common.pinned_cmake("c_validation")
     if cmake is None:
-        print(
-            "c_validation: `cmake` not found on PATH; install it to build "
-            "test-libmongoc (`brew install cmake openssl@3` on macOS, "
-            "`apt-get install -y cmake libssl-dev` on Debian/Ubuntu)",
-            file=sys.stderr,
-        )
         return 2
     if shutil.which("cc") is None and shutil.which("clang") is None and shutil.which("gcc") is None:
         print(

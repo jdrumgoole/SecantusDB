@@ -177,7 +177,9 @@ jobs:
         if: matrix.driver.name == 'c-rust-server'
         uses: ./.github/actions/apt-install
         with:
-          packages: cmake libssl-dev
+          # No apt cmake: the runners build with a pinned CMake 3.31 from uv
+          # (gauge_common.PINNED_CMAKE; CMake 4 refuses the C driver).
+          packages: libssl-dev
 
       - name: Cache test-libmongoc build
         if: matrix.driver.name == 'c-rust-server'
@@ -198,7 +200,9 @@ jobs:
         if: matrix.driver.name == 'cxx-rust-server'
         uses: ./.github/actions/apt-install
         with:
-          packages: cmake libssl-dev
+          # No apt cmake: the runners build with a pinned CMake 3.31 from uv
+          # (gauge_common.PINNED_CMAKE; CMake 4 refuses the C driver).
+          packages: libssl-dev
 
       - name: Cache libmongoc install + mongocxx build
         if: matrix.driver.name == 'cxx-rust-server'

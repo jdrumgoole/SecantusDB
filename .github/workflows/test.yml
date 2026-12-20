@@ -1876,6 +1876,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.pg == 'true'
     runs-on: ubuntu-latest
+    # packages: read pulls the mirrored postgres image (services, below).
+    permissions:
+      contents: read
+      packages: read
     # 45 until 2026-10-21, when the differential suite, every corpus, every
     # secantus-pg cargo test and the backlog's PG tests joined a lane that
     # took about 11 minutes.
@@ -1913,7 +1917,13 @@ jobs:
         # CLAUDE.md). 14.13 is the build the local reference server runs, so CI
         # and the dev box compare against the same wording. Moving this pin is
         # a deliberate act: re-probe the suites first.
-        image: postgres:14.13
+        # Mirrored to ghcr.io by mirror-ci-images.yml (rerun it when the pin
+        # moves): Docker Hub refused the anonymous pull in December 2026 and
+        # four of these jobs ran nothing (tasks/plan-final.md, Phase 0).
+        image: ghcr.io/jdrumgoole/secantus-ci-postgres:14.13
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
