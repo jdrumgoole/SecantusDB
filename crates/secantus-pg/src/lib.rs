@@ -26444,10 +26444,16 @@ impl PgHandler {
             // no database has (`calculate_database_size` finds no
             // directory), and both are strict (RP-1536).
             let databases = self.databases.all(&self.storage)?;
-            let exists = match args.first() {
+            let target = match args.first() {
                 None | Some(Bson::Null) => return Ok(Bson::Null),
-                Some(Bson::Int32(oid)) => databases.iter().any(|d| d.oid == i64::from(*oid)),
-                Some(Bson::Int64(oid)) => databases.iter().any(|d| d.oid == *oid),
+                Some(Bson::Int32(oid)) => databases
+                    .iter()
+                    .find(|d| d.oid == i64::from(*oid))
+                    .map(|d| d.name.clone()),
+                Some(Bson::Int64(oid)) => databases
+                    .iter()
+                    .find(|d| d.oid == *oid)
+                    .map(|d| d.name.clone()),
                 Some(other) => {
                     let wanted = secantus_pgplan::value_text(other);
                     if !databases.iter().any(|d| d.name == wanted) {
@@ -26457,15 +26463,42 @@ impl PgHandler {
                             format!("database \"{wanted}\" does not exist"),
                         ));
                     }
-                    true
+                    Some(wanted)
                 }
             };
-            if !exists {
+            let Some(target) = target else {
                 return Ok(Bson::Null);
-            }
+            };
+            // Each database's size is its own (`calculate_database_size`
+            // sums the database's own directory): the current one's tables
+            // through this session's catalog, another's through the
+            // catalog its own namespace keeps (RP-2004).
             let mut total = 7 * 1024 * 1024;
-            for def in self.shared_table_defs()?.iter() {
-                total += pages(table_bytes(&def.name)?);
+            if target == self.db() {
+                for def in self.shared_table_defs()?.iter() {
+                    total += pages(table_bytes(&def.name)?);
+                }
+            } else {
+                let raw = self
+                    .storage
+                    .find_matching(&target, CATALOG_COLLECTION, &Document::new())
+                    .map_err(|e| Self::user_error("XX000", e.to_string()))?;
+                for b in raw {
+                    let Some(def) = decode_doc(&b)
+                        .ok()
+                        .and_then(|d| TableDef::from_document(&d))
+                    else {
+                        continue;
+                    };
+                    let bytes: i64 = self
+                        .storage
+                        .find_matching(&target, &def.name, &Document::new())
+                        .map_err(|e| Self::user_error("XX000", e.to_string()))?
+                        .iter()
+                        .map(|b| b.len() as i64)
+                        .sum();
+                    total += pages(bytes);
+                }
             }
             return Ok(Bson::Int64(total));
         }

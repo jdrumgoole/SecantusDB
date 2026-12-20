@@ -2301,20 +2301,6 @@ a regression test.
       are 15.19's page for page, which is what this slice was measured on.
       Backlog-ID: RP-291
       Verify: tests/backlog/test_rp_catalog_reads.py::test_a_placed_row_is_read_from_the_heap_after_a_restart
-- [ ] **`pg_database_size` of another database answers the current one's
-      size.** PostgreSQL 15.20 sums each database's own directory
-      (`calculate_database_size`): on a fresh cluster `template0` is
-      7,684,611 bytes and `postgres` 7,847,271, and a table written in
-      `postgres` moves only `postgres`'s. Here `size_call_here` answers
-      every existing database with 7 MiB plus the CURRENT database's
-      tables' encoded bytes in 8 kB pages (`shared_table_defs`), so
-      `template0`, `template1` and `postgres` all read the same, and none
-      follows PostgreSQL's arithmetic (its heap and index pages, the
-      free-space and visibility maps, `pg_internal.init`, `PG_VERSION`).
-      A faithful size reads the named database's own namespace and sums
-      its relations as `pg_relation_size` already pages them.
-      Verify: tests/backlog/test_rp_database_size.py::test_another_database_has_its_own_size
-      Backlog-ID: RP-2004
 - [ ] **`pg_terminate_backend` and `pg_cancel_backend` work only as a bare
       select-list call.** PostgreSQL 15.19 (2026-12-04): the idiomatic
       `select pg_terminate_backend(pid) from pg_stat_activity where ...`
