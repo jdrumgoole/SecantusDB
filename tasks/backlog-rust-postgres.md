@@ -5720,12 +5720,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_a_locking_cursor_locks_a_row_as_it_is_fetched
       Backlog-ID: RP-1723
 
-- [ ] **`CREATE SCHEMA public` succeeds.** PostgreSQL 15.20 answers
-      42P06, and does nothing with IF NOT EXISTS. Here `public` has no row in
-      `__sql_schemas__`, the one place CREATE SCHEMA looks, so it makes one.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_the_public_schema_exists_to_create_schema
-      Backlog-ID: RP-1724
-
 - [ ] **`pg_stat_activity.client_addr` and `client_port` are NULL.**
       PostgreSQL shows the connection's. The addresses are on the backend's
       entry (`BackendEntry::addrs`), which `inet_client_addr()` reads.

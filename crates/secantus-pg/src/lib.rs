@@ -50562,10 +50562,20 @@ impl PgHandler {
                         &bson::doc! {"_id": &name},
                     )
                     .map_err(|e| Self::storage_err("could not read schemas", e))?
-                    .is_empty();
+                    .is_empty()
+                    // The schemas initdb makes (`public`, `pg_catalog`,
+                    // ...) and a session's temp namespace have no row in
+                    // `__sql_schemas__`, but exist all the same (RP-1724).
+                    || self.namespaces().iter().any(|(n, _)| *n == name);
                 if exists {
-                    // `IF NOT EXISTS` is a no-op; a bare CREATE is 42P06.
+                    // `IF NOT EXISTS` is a no-op with a notice; a bare
+                    // CREATE is 42P06.
                     if if_not_exists {
+                        self.notice(
+                            "42P06",
+                            format!("schema \"{name}\" already exists, skipping"),
+                            None,
+                        );
                         return Ok(vec![Response::Execution(Tag::new("CREATE SCHEMA"))]);
                     }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(

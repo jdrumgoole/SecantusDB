@@ -339,12 +339,15 @@ def test_pg_stat_activity_shows_the_client(rust_pg: Any) -> None:
     assert got is True
 
 
-@pytest.mark.backlog("RP-1724")
+@pytest.mark.backlog_fixed("RP-1724")
 def test_the_public_schema_exists_to_create_schema(rust_pg: Any) -> None:
     """CREATE SCHEMA public is 42P06, and with IF NOT EXISTS it makes
-    nothing. Here both make a row for it."""
+    nothing but a notice. Both made a row for it."""
     with rust_pg.connect() as c:
+        notices: list[str] = []
+        c.add_notice_handler(lambda d: notices.append(d.message_primary))
         got: list[object] = [_after(c, "create schema if not exists public")]
+        assert notices == ['schema "public" already exists, skipping']
         c.execute("begin")
         try:
             c.execute("create schema public")
