@@ -6559,14 +6559,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
 
-- [ ] **A correlated reference in a subquery's JOIN ON beside one in its
-      WHERE raises 42P02.** `select count(*) from e where exists (select
-      1 from e e9 join e e8 on e8.a = e.a where e9.a = e.a)` raises `there
-      is no parameter $1`; PostgreSQL 15.20 answers 1000. Either reference
-      alone is answered.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_subquery_reads_the_outer_row_in_its_on_and_its_where
-      Backlog-ID: RP-1977
-
 - [ ] **`anyarray || NULL` of the element type drops the element.**
       `select array['v1'] || null::text` is `{v1}` here and `{v1,NULL}` on
       PostgreSQL 15.20: `text[] || text` is `array_append`, which appends

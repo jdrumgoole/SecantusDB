@@ -694,11 +694,12 @@ def test_a_double_not_exists_is_not_pulled_up(conn: psycopg.Connection) -> None:
     assert _kind_and_count(conn, tail) == ("left", 300)
 
 
-@pytest.mark.backlog("RP-1977")
+@pytest.mark.backlog_fixed("RP-1977")
 def test_a_subquery_reads_the_outer_row_in_its_on_and_its_where(
     conn: psycopg.Connection,
 ) -> None:
-    """PostgreSQL 15.20's answer; here 42P02 `there is no parameter $1`."""
+    """PostgreSQL 15.20's answer; this raised 42P02 `there is no parameter $1`
+    when the run-once rewrite missed the `$1` in the JOIN ON."""
     query = (
         "select count(*) from e where exists"
         " (select 1 from e e9 join e e8 on e8.a = e.a where e9.a = e.a)"
