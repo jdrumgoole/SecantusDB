@@ -550,9 +550,10 @@ def test_login_role_does_not_own_catalogs(rust_pg: Any) -> None:
             c.execute("drop role l22z")
 
 
-@pytest.mark.backlog("RP-1923")
+@pytest.mark.backlog_fixed("RP-1923")
 def test_has_table_privilege_on_catalog(rust_pg: Any) -> None:
-    """`has_table_privilege` on a system catalog answers from its ACL: PUBLIC's
+    """`has_table_privilege` on a system catalog answered from its ACL (it was
+    true for any role and privilege): PUBLIC's
     SELECT on `pg_class`, none on `pg_authid`, no INSERT anywhere, and nothing
     on `pg_class` once PUBLIC's SELECT is revoked."""
     check(

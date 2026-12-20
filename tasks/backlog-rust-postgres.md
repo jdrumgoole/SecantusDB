@@ -7195,26 +7195,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **`has_table_privilege` on a system catalog is true for any role and
-      any privilege.** As a role that is not a superuser,
-      `has_table_privilege('pg_class', 'select')`, `('pg_authid',
-      'select')` and `('pg_class', 'insert')` are all true; PostgreSQL 15.20
-      answers true, false, false, and false for `pg_class` once PUBLIC's
-      SELECT on it is revoked. The planner answers every catalog oid true
-      itself (`has_table_privilege` in `secantus-pgplan/src/lib.rs`: "a
-      catalog relation is readable by everyone") and sends only a user
-      relation to the executor's `has_table_privilege_call`. The fix maps a
-      catalog oid back to its key (`CATALOG_RELATIONS`, `SYSTEM_RELATIONS`)
-      and asks `privilege_held`, which since RP-1395 knows a catalog's
-      PUBLIC SELECT and owner; `privilege_held` also needs the restricted
-      catalogs' predefined-role grants (`restricted_system_relation`). It is
-      a per-row executor call wherever a catalog scan asks it
-      (`xml_catalog.rs`), so measure that. The same early answer skips the
-      role check: `has_table_privilege('nobody', 'pg_class', 'select')`
-      is true here, 42704 `role "nobody" does not exist` (no position) on
-      PostgreSQL 15.20; a user table's call checks it.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_has_table_privilege_on_catalog
-      Backlog-ID: RP-1923
 - [ ] **CREATE / DROP OPERATOR and CREATE / DROP AGGREGATE do not find a
       type on a non-public path.** With `e` an enum of `s` and `s` on the
       path, `create operator ### (leftarg = e, rightarg = e, function = eq)`

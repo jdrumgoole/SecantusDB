@@ -5004,6 +5004,13 @@ impl PgHandler {
         if self.role_is_member(role, &owner) {
             return true;
         }
+        // A restricted catalog's SELECT is its predefined role's
+        // (`pg_statistic`'s none, `pg_authid`'s none: superusers only).
+        if let Some((_, Some(granted))) = restricted_system_relation(table) {
+            if privilege == "SELECT" && !with_option && self.role_is_member(role, granted) {
+                return true;
+            }
+        }
         if privilege == "SELECT" && !with_option && self.catalog_public_select_default(table) {
             return true;
         }

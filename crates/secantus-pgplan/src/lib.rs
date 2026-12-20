@@ -41385,6 +41385,21 @@ pub(crate) fn not_a_pg_catalog_relation(name: &str) -> bool {
     SYSTEM_RELATIONS.get().is_some() && !is_pg_catalog_relation(name)
 }
 
+/// The `pg_catalog` relation whose oid is `oid`, by its bare name.
+fn pg_catalog_relation_by_oid(oid: i64) -> Option<String> {
+    CATALOG_RELATIONS
+        .iter()
+        .find(|(_, o)| *o == oid)
+        .map(|(n, _)| (*n).to_string())
+        .or_else(|| {
+            SYSTEM_RELATIONS
+                .get()?
+                .iter()
+                .find(|(s, _, o)| s == "pg_catalog" && *o == oid)
+                .map(|(_, n, _)| n.clone())
+        })
+}
+
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
     SYSTEM_RELATIONS
         .get()?
@@ -53977,7 +53992,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         // `has_*_privilege`: the privilege names are validated here, and a
         // table must exist, as on PostgreSQL; the answer for a user table,
         // column, schema, sequence or function is the executor's (its
-        // GRANTs and owners). A catalog relation is readable by everyone.
+        // GRANTs and owners), and a `pg_catalog` relation's too.
         if let Some(name) =
             func_name(f).filter(|n| n.starts_with("has_") && n.ends_with("_privilege"))
         {
@@ -54032,8 +54047,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     other => regclass_oid(other),
                 };
                 // A user table's privileges are the executor's to answer
-                // (its GRANTs and owners); a catalog relation is readable by
-                // everyone, as PostgreSQL's are.
+                // (its GRANTs and owners).
                 let key = oid.and_then(|oid| {
                     crate::deferred::read(&PLAN_USER_RELATIONS, |t| {
                         t.iter()
@@ -54041,6 +54055,10 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                             .map(|(k, _, _)| k.clone())
                     })
                 });
+                // A `pg_catalog` relation answers from its ACL too: PUBLIC's
+                // SELECT from initdb, none on the restricted catalogs, and no
+                // other privilege but a superuser's or a GRANT's (RP-1923).
+                let key = key.or_else(|| oid.and_then(pg_catalog_relation_by_oid));
                 if let (Some(key), true) = (key, correlated::executor_hook_installed()) {
                     let mut call = args.clone();
                     let at = call.len() - if name == "has_column_privilege" { 3 } else { 2 };
