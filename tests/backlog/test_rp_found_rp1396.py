@@ -137,11 +137,11 @@ def test_path_type_in_routine_signatures(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1927")
+@pytest.mark.backlog_fixed("RP-1927")
 def test_path_type_in_operator_and_aggregate(rust_pg: Any) -> None:
-    """CREATE OPERATOR and CREATE AGGREGATE find a bare type of a schema on
-    the path, as do DROP OPERATOR and DROP AGGREGATE, whose IF EXISTS names a
-    `public` type the path does not reach as the type that is missing."""
+    """CREATE OPERATOR and CREATE AGGREGATE found a bare type of a schema on
+    the path, as did DROP OPERATOR and DROP AGGREGATE, whose IF EXISTS named a
+    `public` type the path did not reach as the type that was missing."""
     check(
         rust_pg,
         SETUP

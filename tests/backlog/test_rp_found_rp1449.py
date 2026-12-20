@@ -98,9 +98,9 @@ def test_a_partitions_inherited_column_is_refused_by_name(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1964")
+@pytest.mark.backlog_fixed("RP-1964")
 def test_alter_column_type_to_an_unknown_type_is_42704(dsn: str) -> None:
-    """`ATPrepAlterColumnType` looks the type up: 42704; here it is 42804
+    """`ATPrepAlterColumnType` looked the type up: 42704; here it was 42804
     `column "x" cannot be cast automatically to type nosuchtype`."""
     assert _answers(
         dsn,
@@ -114,6 +114,29 @@ def test_alter_column_type_to_an_unknown_type_is_42704(dsn: str) -> None:
         "DROP TABLE",
         "CREATE TABLE",
         ("42704", 'type "nosuchtype" does not exist'),
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1964")
+def test_alter_partition_key_to_an_unknown_type_is_42p16(dsn: str) -> None:
+    """`ATPrepAlterColumnType` refuses a partition key column before it looks
+    the new type up, so the 42P16 wins over the 42704."""
+    assert _answers(
+        dsn,
+        [
+            "drop table if exists k1449",
+            "create table k1449 (x int) partition by range (x)",
+            "alter table k1449 alter column x type nosuchtype",
+            "drop table k1449",
+        ],
+    ) == [
+        "DROP TABLE",
+        "CREATE TABLE",
+        (
+            "42P16",
+            'cannot alter column "x" because it is part of the partition key of relation "k1449"',
+        ),
         "DROP TABLE",
     ]
 

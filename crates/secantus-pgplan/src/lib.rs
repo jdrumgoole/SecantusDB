@@ -11311,14 +11311,6 @@ fn plan_alter_action(
             let Some(N::ColumnDef(cd)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else {
                 return Err(Error::Parse("ALTER COLUMN TYPE without a type".into()));
             };
-            // `USING <expr>` computes the new value from the row instead of
-            // casting the old one, so the automatic-cast rule does not apply.
-            // `ATPrepAlterColumnType` transforms it whatever rows the table
-            // holds (RP-815).
-            if let Some(raw) = cd.raw_default.as_deref() {
-                optype::table_expression(raw, &schemas::split_key(table).1, def)?;
-            }
-            let using = cd.raw_default.as_deref().map(deparse_expr).transpose()?;
             let ty = cd
                 .type_name
                 .as_ref()
@@ -11328,6 +11320,33 @@ fn plan_alter_action(
             let current = def
                 .column(&cmd.name)
                 .ok_or_else(|| Error::UndefinedColumn(cmd.name.clone()))?;
+            // `ATPrepAlterColumnType` refuses a partition key column (42P16)
+            // and then looks the new type up (`typenameTypeIdAndMod`), before
+            // the collation, the USING clause and the cast: 42704.
+            if partitions::key_uses_column(def, &cmd.name) {
+                return Err(Error::Sqlstate(
+                    "42P16",
+                    format!(
+                        "cannot alter column \"{}\" because it is part of the partition key of relation \"{}\"",
+                        cmd.name,
+                        schemas::split_key(&def.name).1
+                    ),
+                ));
+            }
+            if domains::user_domain(&ty).is_none() && !column_type_exists(&ty) {
+                return Err(Error::UndefinedObject(format!(
+                    "type \"{}\" does not exist",
+                    pgtypes::user_type_catalog_name(&ty)
+                )));
+            }
+            // `USING <expr>` computes the new value from the row instead of
+            // casting the old one, so the automatic-cast rule does not apply.
+            // `ATPrepAlterColumnType` transforms it whatever rows the table
+            // holds (RP-815).
+            if let Some(raw) = cd.raw_default.as_deref() {
+                optype::table_expression(raw, &schemas::split_key(table).1, def)?;
+            }
+            let using = cd.raw_default.as_deref().map(deparse_expr).transpose()?;
             // `ATPrepAlterColumnType` takes the new `attcollation` from
             // `GetColumnDefCollation(NULL, def, targettype)`: the clause's
             // collation, looked up first (42704) and refused over a type with
@@ -41386,6 +41405,21 @@ pub(crate) fn not_a_pg_catalog_relation(name: &str) -> bool {
     SYSTEM_RELATIONS.get().is_some() && !is_pg_catalog_relation(name)
 }
 
+/// The `pg_catalog` relation whose oid is `oid`, by its bare name.
+fn pg_catalog_relation_by_oid(oid: i64) -> Option<String> {
+    CATALOG_RELATIONS
+        .iter()
+        .find(|(_, o)| *o == oid)
+        .map(|(n, _)| (*n).to_string())
+        .or_else(|| {
+            SYSTEM_RELATIONS
+                .get()?
+                .iter()
+                .find(|(s, _, o)| s == "pg_catalog" && *o == oid)
+                .map(|(_, n, _)| n.clone())
+        })
+}
+
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
     SYSTEM_RELATIONS
         .get()?
@@ -50319,6 +50353,10 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
             Ok(ObjectType::ObjectTrigger) => return Ok(Statement::DropSkipped("DROP TRIGGER")),
             Ok(ObjectType::ObjectRule) => return Ok(Statement::DropSkipped("DROP RULE")),
             Ok(ObjectType::ObjectPolicy) => return Ok(Statement::DropSkipped("DROP POLICY")),
+            // Every operand list named a type the path does not reach, each
+            // noticed and skipped under IF EXISTS (RP-1927).
+            Ok(ObjectType::ObjectOperator) => return Ok(Statement::DropSkipped("DROP OPERATOR")),
+            Ok(ObjectType::ObjectAggregate) => return Ok(Statement::DropSkipped("DROP AGGREGATE")),
             _ => {}
         }
     }
@@ -53978,7 +54016,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         // `has_*_privilege`: the privilege names are validated here, and a
         // table must exist, as on PostgreSQL; the answer for a user table,
         // column, schema, sequence or function is the executor's (its
-        // GRANTs and owners). A catalog relation is readable by everyone.
+        // GRANTs and owners), and a `pg_catalog` relation's too.
         if let Some(name) =
             func_name(f).filter(|n| n.starts_with("has_") && n.ends_with("_privilege"))
         {
@@ -54033,8 +54071,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     other => regclass_oid(other),
                 };
                 // A user table's privileges are the executor's to answer
-                // (its GRANTs and owners); a catalog relation is readable by
-                // everyone, as PostgreSQL's are.
+                // (its GRANTs and owners).
                 let key = oid.and_then(|oid| {
                     crate::deferred::read(&PLAN_USER_RELATIONS, |t| {
                         t.iter()
@@ -54042,6 +54079,10 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                             .map(|(k, _, _)| k.clone())
                     })
                 });
+                // A `pg_catalog` relation answers from its ACL too: PUBLIC's
+                // SELECT from initdb, none on the restricted catalogs, and no
+                // other privilege but a superuser's or a GRANT's (RP-1923).
+                let key = key.or_else(|| oid.and_then(pg_catalog_relation_by_oid));
                 if let (Some(key), true) = (key, correlated::executor_hook_installed()) {
                     let mut call = args.clone();
                     let at = call.len() - if name == "has_column_privilege" { 3 } else { 2 };

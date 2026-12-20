@@ -7195,42 +7195,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **`has_table_privilege` on a system catalog is true for any role and
-      any privilege.** As a role that is not a superuser,
-      `has_table_privilege('pg_class', 'select')`, `('pg_authid',
-      'select')` and `('pg_class', 'insert')` are all true; PostgreSQL 15.20
-      answers true, false, false, and false for `pg_class` once PUBLIC's
-      SELECT on it is revoked. The planner answers every catalog oid true
-      itself (`has_table_privilege` in `secantus-pgplan/src/lib.rs`: "a
-      catalog relation is readable by everyone") and sends only a user
-      relation to the executor's `has_table_privilege_call`. The fix maps a
-      catalog oid back to its key (`CATALOG_RELATIONS`, `SYSTEM_RELATIONS`)
-      and asks `privilege_held`, which since RP-1395 knows a catalog's
-      PUBLIC SELECT and owner; `privilege_held` also needs the restricted
-      catalogs' predefined-role grants (`restricted_system_relation`). It is
-      a per-row executor call wherever a catalog scan asks it
-      (`xml_catalog.rs`), so measure that. The same early answer skips the
-      role check: `has_table_privilege('nobody', 'pg_class', 'select')`
-      is true here, 42704 `role "nobody" does not exist` (no position) on
-      PostgreSQL 15.20; a user table's call checks it.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_has_table_privilege_on_catalog
-      Backlog-ID: RP-1923
-- [ ] **CREATE / DROP OPERATOR and CREATE / DROP AGGREGATE do not find a
-      type on a non-public path.** With `e` an enum of `s` and `s` on the
-      path, `create operator ### (leftarg = e, rightarg = e, function = eq)`
-      and `create aggregate ag(e) (sfunc = sf, stype = int)` are 42883 on
-      their support function, `drop operator ### (e, e)` and `drop aggregate
-      ag(e)` 42883; PostgreSQL 15.20 makes and drops each. And with a type
-      only `public` holds and `public` off the path, DROP OPERATOR / DROP
-      AGGREGATE IF EXISTS notice `operator ... does not exist, skipping`
-      where PostgreSQL notices `type "h" does not exist, skipping`.
-      `resolve_type_names` (`schemas.rs`) resolves a routine's signature
-      since RP-1396, not a DefineStmt's `leftarg` / `rightarg` / argument
-      types or an operator's / aggregate's ObjectWithArgs; the executor's
-      operator and aggregate catalogs would then key the resolved names, as
-      functions' do.
-      Verify: tests/backlog/test_rp_found_rp1396.py::test_path_type_in_operator_and_aggregate
-      Backlog-ID: RP-1927
 - [ ] **CREATE OPERATOR does not check its FUNCTION's signature.**
       `create operator #-# (leftarg = text, rightarg = text, function =
       int4eq)` is made; PostgreSQL 15.20 refuses it 42883 `function
@@ -7248,33 +7212,12 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       `type_oid_by_name`.
       Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
       Backlog-ID: RP-1929
-- [ ] **DROP ... CASCADE's notice names its dependents unquoted.** `drop
-      schema s cascade` over `s."Qy"` and `s."T"` notices `drop cascades to
-      type s.Qy` / `table s.T`; PostgreSQL 15.20 quotes each part as an
-      identifier needs (`getObjectDescription`,
-      `quote_qualified_identifier`): `type s."Qy"`, `table s."T"`. The
-      dependents' descriptions are built in `secantus-pg` (DROP SCHEMA's
-      walk), each kind by its own `format!`, so every object kind's
-      description needs the quoting, not only these two.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_drop_cascade_detail_quotes_names
-      Backlog-ID: RP-1945
 
 ## Found while working RP-1394 (2026-12-03)
 
 Measured on PostgreSQL 15.20. The gap tests are in
 `tests/backlog/test_rp_found_rp1394.py`.
 
-- [ ] **A view of `information_schema` is not found by its bare name on the
-      path.** After `set search_path = information_schema` (or `public,
-      information_schema`), `select count(*) > 0 from tables` is 42P01
-      `relation "tables" does not exist`; PostgreSQL 15.20 reads the view.
-      `resolve_unqualified` (`schemas.rs`) looks only for user relation
-      keys on the path, and `path_is_trivial` reads `public,
-      information_schema` as a path with nothing to rewrite; the system
-      view is reached only as `information_schema.tables`. Resolving it has
-      to keep the path's order (a `public.tables` first on the path wins).
-      Verify: tests/backlog/test_rp_found_rp1394.py::test_information_schema_view_by_bare_name
-      Backlog-ID: RP-1875
 
 ## Found while working RP-1444 (2026-12-04)
 
@@ -7330,18 +7273,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       the view over its parent it is installed as.
       Verify: tests/backlog/test_rp_found_rp1449.py::test_a_partitions_inherited_column_is_refused_by_name
       Backlog-ID: RP-1963
-
-- [ ] **ALTER COLUMN TYPE to a type that does not exist is 42804.** `alter
-      table t alter column x type nosuchtype` is 42804 `column "x" cannot
-      be cast automatically to type nosuchtype` here; PostgreSQL 15.20
-      looks the type up in `ATPrepAlterColumnType` and says 42704 `type
-      "nosuchtype" does not exist`. The lookup comes after the inherited
-      and partition-key checks there, so over a partition key column the
-      42P16 wins (`refuse_partition_key_change` runs in the executor, after
-      the planner's 42804 today). The shell-type case is RP-1380's find
-      beside it.
-      Verify: tests/backlog/test_rp_found_rp1449.py::test_alter_column_type_to_an_unknown_type_is_42704
-      Backlog-ID: RP-1964
 
 - [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
       by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
