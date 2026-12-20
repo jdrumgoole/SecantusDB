@@ -178,6 +178,30 @@ slices.
   each corpus change is checked against PostgreSQL 15, never accepted
   because it is new.
 
+## Slice 0, done (2026-12-20)
+
+`plan-pg-planner-port-items.tsv` lists the 221 planner candidates. Each
+entry was read in full and tagged with its family, its kind and the
+PostgreSQL 15 function its faithful fix lives in (a `?` marks an
+inference).
+
+| family | items | kind | items |
+| --- | --- | --- | --- |
+| 1 join paths | 55 | choice (the wrong plan is chosen) | 106 |
+| 2 sublinks and outer joins | 39 | draw (the plan is right, printed wrong) | 46 |
+| 3 what EXPLAIN prints | 43 | cost (a number is wrong) | 39 |
+| 4 the upper planner | 36 | rows (row order or result is wrong) | 20 |
+| 5 index and base-rel paths | 33 | refuse | 10 |
+| X not planner work | 15 | | |
+
+- Almost half are `choice`: the case a cost-compared path search fixes and
+  a recogniser cannot.
+- The 13 single-table estimate items sit in family 5, the base-rel paths of
+  slice 1.
+- The X items go to the `fix_one` lanes with families 6 to 11.
+- The baseline pass counts are still to record. They need a build, so they
+  wait for a free builder (two lanes are running).
+
 ## Slices
 
 | # | slice | takes over | closes, roughly |
