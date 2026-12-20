@@ -29683,10 +29683,10 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (numnode(ts_rewrite((c)::tsquery, '''a'''::tsquery, '''b'''::tsquery)) = 1)",
         ],
     ),
-    # Still open: `length(tsvector)` prints with its argument cast to text,
-    # the `length(text)` overload, though it runs the tsvector one (15.20).
+    # Fixed: `length(tsvector)` printed with its argument cast to text,
+    # the `length(text)` overload, though it ran the tsvector one (15.20).
     "a call over a tsvector prints no cast to text": (
-        "RP-1782",
+        "RP-1782:fixed",
         _ANALYSED_STRINGS,
         "explain select * from w where length(c::tsvector) = 1",
         [

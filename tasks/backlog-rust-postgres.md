@@ -4352,16 +4352,6 @@ a regression test.
       RP-423. Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a tsquery constant prints as its output]
       Backlog-ID: RP-1781
-- [ ] **A call of `length` over a tsvector prints its argument cast to
-      text.** `explain select * from w where length(c::tsvector) = 1`
-      prints `Filter: (length(((c)::tsvector)::text) = 1)`, and EXPLAIN
-      VERBOSE's `Output:` the same, though the call runs
-      `length(tsvector)` (it answers 1 a row, as 15.20 does); PostgreSQL
-      15.20 prints `length((c)::tsvector)`. The deparse
-      (`secantus-pgplan/src/ruleutils.rs`) takes the text overload. The
-      estimate matches since RP-423. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a call over a tsvector prints no cast to text]
-      Backlog-ID: RP-1782
 - [ ] **Planning a cast to tsquery sends the empty-query NOTICE.**
       EXPLAIN or PREPARE of `select * from w where numnode(c::tsquery) =
       1`, and EXPLAIN of `select numnode(c::tsquery) from w`, send four
