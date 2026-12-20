@@ -327,6 +327,31 @@ matched PostgreSQL), a fix (new matches), or both wrong.
 | 5 | the executor's scan follows the routed plan; corpora and gauges | ~0.5k | row order |
 | 6 | delete the single-relation side channels no unrouted statement reads | negative | none |
 
+**PR 3's baseline (2026-12-20).** `tools/probes/planner_port_baseline.py`
+runs the 325 single-table scenarios of `test_rp_explain_costs.py` under
+`diff` and compares node lines (quals are PR 4's).
+
+| result | scenarios |
+| --- | --- |
+| planned, PostgreSQL's plan | 149 (1 of them a fix the old planner misses: RP-1788) |
+| planned, both wrong | 2 (RP-2016: a bare boolean column; the lowering loses the bare form) |
+| regressions | 0 |
+| declined: partial index | 8 (its predicate needs `predtest` over printed quals: PR 4) |
+| declined: not a plain table, or unmodelled | 16 |
+| not routed (residual, computed column or order, source) | 112 |
+| not a SELECT | 38 |
+
+Six mechanisms were missing from the first run, which had 37 regressions,
+and are now built:
+- the resjunk ORDER BY column's width;
+- an OFFSET with no LIMIT is a Limit;
+- `work_mem` in the sort cost;
+- the false gate from the analysis's constant classes;
+- an IN list's NULLs in its cost;
+- the relation named as `ExplainTargetRel` names it.
+
+The partial indexes are declined, not planned wrong.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

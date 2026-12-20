@@ -239,6 +239,10 @@ pub struct PlannerInfo {
     /// A LIMIT's count plus offset, where there is one (`limit_tuples`).
     pub limit_tuples: Option<f64>,
     pub settings: PlannerSettings,
+    /// A `false` pseudoconstant, from a column `=` two different constants
+    /// (`generate_base_implied_equalities_const`): the scan is gated by a
+    /// Result whose One-Time Filter is `false`.
+    pub one_time_false: bool,
 }
 
 /// A plan node's estimates, as EXPLAIN prints them.
@@ -306,9 +310,13 @@ pub enum Plan {
         count: Option<i64>,
         input: Box<Plan>,
     },
+    /// A Result: gating `input` by its One-Time Filter
+    /// (`create_gating_plan`), or with no input.
     Result {
         costs: PlanCosts,
         one_time_filter: Vec<u32>,
+        one_time_false: bool,
+        input: Option<Box<Plan>>,
     },
 }
 

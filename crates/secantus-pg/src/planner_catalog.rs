@@ -127,6 +127,7 @@ impl PlannerCatalog for ServerCatalog<'_> {
             enable_bitmapscan: on("enable_bitmapscan"),
             enable_sort: on("enable_sort"),
             enable_incremental_sort: on("enable_incremental_sort"),
+            work_mem_kb: self.handler.kb_setting("work_mem", 4096),
         }
     }
 }

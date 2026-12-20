@@ -151,6 +151,8 @@ pub struct PlannerSettings {
     pub enable_bitmapscan: bool,
     pub enable_sort: bool,
     pub enable_incremental_sort: bool,
+    /// `work_mem`, in kB.
+    pub work_mem_kb: usize,
 }
 
 impl Default for PlannerSettings {
@@ -163,6 +165,7 @@ impl Default for PlannerSettings {
             enable_bitmapscan: true,
             enable_sort: true,
             enable_incremental_sort: true,
+            work_mem_kb: 4096,
         }
     }
 }
