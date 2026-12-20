@@ -13534,13 +13534,27 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     # Measured on PostgreSQL 15.20: an integer literal past `int4` is an
-    # `int8` Const, labelled, whatever the column (RP-2031).
+    # `int8` Const, labelled, whatever the column (fixed, RP-2031).
     "an integer column default past int4 prints as a bigint": (
-        "RP-2031",
+        "RP-2031:fixed",
         ["create table ty (a int default 5000000000)"],
         "select pg_get_expr(adbin, adrelid) from pg_attrdef",
         [
             "'5000000000'::bigint",
+        ],
+    ),
+    # Measured on PostgreSQL 15.20: a literal past int8 keeps its
+    # `numeric` Const, and SET DEFAULT prints as CREATE TABLE's does.
+    "an integer column default past int8 or set by alter prints its const": (
+        "RP-2031:fixed",
+        [
+            "create table ty (b int default 99999999999999999999, c int)",
+            "alter table ty alter c set default 6000000000",
+        ],
+        "select pg_get_expr(adbin, adrelid) from pg_attrdef order by adnum",
+        [
+            "'99999999999999999999'::numeric",
+            "'6000000000'::bigint",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster: a WHERE equality

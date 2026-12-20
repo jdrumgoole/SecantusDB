@@ -39197,6 +39197,11 @@ impl PgHandler {
             return Bson::String(format!("nextval('{seq}'::regclass)"));
         }
         if let Some(expr) = c.default_expr() {
+            // A number literal kept as an expression prints as its Const
+            // (RP-2031).
+            if let Some(sql) = c.default_sql() {
+                return Bson::String(sql.to_string());
+            }
             return Bson::String(Self::render_default_expr(expr));
         }
         if let (Some(sql), Some(_)) = (c.default_sql(), c.default.as_ref()) {

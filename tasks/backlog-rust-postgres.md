@@ -2916,19 +2916,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a fixed outer key under a computed select list hashes the preserved side]
       Backlog-ID: RP-2029
 
-- [ ] **`pg_get_expr` of an integer column's DEFAULT past `int4`'s range
-      prints a bare number.** `create table ty (a int default 5000000000)`
-      prints `'5000000000'::bigint` on PostgreSQL 15.20 (`make_const` types
-      the literal `int8`, and the assignment coercion to `int4` is not
-      printed) and `5000000000` here. The value does not fold into the
-      column's type, so this server keeps it as an EXPRESSION default
-      (`default_expr`), which `pg_attrdef` prints as stored; RP-1599's
-      `const_default_sql` covers only defaults that folded. An INSERT
-      taking it is `integer out of range` on both. Found while working
-      RP-1599.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an integer column default past int4 prints as a bigint]
-      Backlog-ID: RP-2031
-
 - [ ] **A join that probes a primary key is unpriced beside a second
       equality, and through a Memoize.** RP-1317 draws the `Nested Loop
       Left Join` into `k_pkey` for one column equality, and since
