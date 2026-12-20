@@ -18,7 +18,7 @@
 //! (`name(types)`).
 
 use bson::{Bson, Document};
-use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::acl::{self, AclItem};
 use crate::grant_checks::GrantObject;
@@ -31,6 +31,9 @@ fn kind_privileges(kind: &str) -> &'static [&'static str] {
     match kind {
         "schema" => &["USAGE", "CREATE"],
         "sequence" => &["USAGE", "SELECT", "UPDATE"],
+        "type" | "language" => &["USAGE"],
+        // `ACL_ALL_RIGHTS_DATABASE`, in `ACL_ALL_RIGHTS_STR` order (`CTc`).
+        "database" => &["CREATE", "TEMPORARY", "CONNECT"],
         _ => &["EXECUTE"],
     }
 }
@@ -42,6 +45,9 @@ pub(crate) fn acl_kind(kind: &str) -> Option<&'static str> {
         "schema" => Some("schema"),
         "sequence" => Some("sequence"),
         "function" | "procedure" | "routine" => Some("function"),
+        "type" | "domain" => Some("type"),
+        "language" => Some("language"),
+        "database" => Some("database"),
         _ => None,
     }
 }
@@ -142,8 +148,98 @@ impl PgHandler {
                     vec![],
                 ),
             ],
+            // `acldefault(OBJECT_TYPE / OBJECT_LANGUAGE)`: PUBLIC's USAGE,
+            // then the owner's.
+            ("type" | "language", _) => vec![
+                ("PUBLIC".into(), vec!["USAGE".into()], vec![]),
+                (self.object_owner(kind, name), vec!["USAGE".into()], vec![]),
+            ],
+            // `acldefault(OBJECT_DATABASE)`: PUBLIC's TEMPORARY and CONNECT,
+            // then the owner's every right.
+            ("database", _) => vec![
+                (
+                    "PUBLIC".into(),
+                    vec!["TEMPORARY".into(), "CONNECT".into()],
+                    vec![],
+                ),
+                (
+                    self.object_owner(kind, name),
+                    kind_privileges("database")
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect(),
+                    vec![],
+                ),
+            ],
             _ => Vec::new(),
         }
+    }
+
+    /// The `typacl` / `lanacl` / `datacl` of a type, language or database:
+    /// NULL (the default) until a GRANT or REVOKE records one, then every
+    /// item in the ACL's order, as `aclitemout` prints it.
+    pub(crate) fn kind_acl(&self, kind: &str, name: &str) -> Bson {
+        if self.object_acl_doc(kind, name).is_none() {
+            return Bson::Null;
+        }
+        let quoted = |n: &str| {
+            if n.eq_ignore_ascii_case("PUBLIC") {
+                String::new()
+            } else {
+                secantus_pgplan::scalar::quote_identifier(n)
+            }
+        };
+        let letter = |p: &str| match p {
+            "USAGE" => 'U',
+            "CREATE" => 'C',
+            "TEMPORARY" => 'T',
+            _ => 'c',
+        };
+        Bson::Array(
+            self.object_acl_items(kind, name)
+                .into_iter()
+                .filter(|i| !i.privs.is_empty())
+                .map(|i| {
+                    let mut letters = String::new();
+                    for p in acl::ordered(&i.privs, kind_privileges(kind)) {
+                        letters.push(letter(p));
+                        if i.goptions.contains(&p) {
+                            letters.push('*');
+                        }
+                    }
+                    Bson::String(format!(
+                        "{}={letters}/{}",
+                        quoted(&i.grantee),
+                        quoted(&i.grantor)
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    /// The bootstrap superuser's name (oid 10), owner of what initdb makes.
+    fn bootstrap_superuser(&self) -> String {
+        self.roles()
+            .ok()
+            .and_then(|rs| rs.into_iter().find(|r| r.oid == 10).map(|r| r.name))
+            .unwrap_or_else(|| "postgres".to_string())
+    }
+
+    /// The row of `catalog` whose `column` is `name`, if it lists one,
+    /// keyed by column name (only `lanpltrusted` is carried).
+    fn acl_catalog_row(&self, catalog: &str, column: &str, name: &str) -> Option<Document> {
+        let def = Self::virtual_table(catalog)?;
+        let f = def.field_of(column)?;
+        let rows = self.virtual_rows(catalog, &Document::new())?;
+        let row = rows.into_iter().find(|r| r.get_str(&f) == Ok(name))?;
+        let mut out = Document::new();
+        if let Some(v) = def
+            .field_of("lanpltrusted")
+            .and_then(|k| row.get(&k).cloned())
+        {
+            out.insert("lanpltrusted", v);
+        }
+        Some(out)
     }
 
     /// The grantor of each of [`Self::object_grants`]' entries, in order: the
@@ -362,6 +458,29 @@ impl PgHandler {
     fn object_owner(&self, kind: &str, name: &str) -> String {
         let recorded = match kind {
             "schema" => Some(self.schema_owner(name)),
+            "language" => Some(self.bootstrap_superuser()),
+            "type" => Some(
+                self.storage
+                    .find_matching(
+                        self.db(),
+                        Self::TYPE_OWNER_COLLECTION,
+                        &bson::doc! {"_id": name},
+                    )
+                    .ok()
+                    .and_then(|v| v.first().and_then(|b| decode_doc(b).ok()))
+                    .and_then(|d| d.get_str("owner").ok().map(str::to_string))
+                    .unwrap_or_else(|| self.bootstrap_superuser()),
+            ),
+            "database" => Some(
+                self.databases
+                    .all(&self.storage)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|d| d.name == name)
+                    .map(|d| d.owner)
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or_else(|| self.bootstrap_superuser()),
+            ),
             "sequence" => self
                 .sequence_doc(name)
                 .ok()
@@ -446,6 +565,18 @@ impl PgHandler {
                 format!("unrecognized privilege type \"{}\"", p.to_ascii_lowercase()),
             ));
         }
+        // `TEMP` is `TEMPORARY`'s other spelling.
+        let privileges: Vec<String> = privileges
+            .iter()
+            .map(|p| {
+                if p == "TEMP" {
+                    "TEMPORARY".to_string()
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        let privileges = &privileges[..];
         let all_privs = privileges.is_empty() || privileges.iter().any(|p| p == "ALL");
         let requested: Vec<&'static str> =
             if privileges.is_empty() || privileges.iter().any(|p| p == "ALL") {
@@ -478,6 +609,53 @@ impl PgHandler {
                 }
                 // Already the catalog key: the planner resolved the RangeVar.
                 "sequence" => object.clone(),
+                "type" => {
+                    if self.acl_catalog_row("pg_type", "typname", object).is_none() {
+                        return Err(Self::user_error(
+                            "42704",
+                            format!("type \"{object}\" does not exist"),
+                        ));
+                    }
+                    object.clone()
+                }
+                "language" => {
+                    let Some(row) = self.acl_catalog_row("pg_language", "lanname", object) else {
+                        return Err(Self::user_error(
+                            "42704",
+                            format!("language \"{object}\" does not exist"),
+                        ));
+                    };
+                    // `ExecGrant_Language`: an untrusted language has no ACL.
+                    if row.get_bool("lanpltrusted") == Ok(false) {
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "42809".into(),
+                            format!("language \"{object}\" is not trusted"),
+                        );
+                        info.detail = Some(
+                            "GRANT and REVOKE are not allowed on untrusted languages, \
+                             because only superusers can use untrusted languages."
+                                .into(),
+                        );
+                        return Err(PgWireError::UserError(Box::new(info)));
+                    }
+                    object.clone()
+                }
+                "database" => {
+                    if !self
+                        .databases
+                        .all(&self.storage)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|d| d.name == *object)
+                    {
+                        return Err(Self::user_error(
+                            "3D000",
+                            format!("database \"{object}\" does not exist"),
+                        ));
+                    }
+                    object.clone()
+                }
                 _ => {
                     let key = self.function_acl_key(object, written_kind)?;
                     self.check_routine_kind(&key, written_kind)?;
@@ -496,7 +674,7 @@ impl PgHandler {
                     .iter()
                     .any(|p| self.object_privilege_held(&me, kind, &name, p, false));
             let shown = match kind {
-                "schema" => name.clone(),
+                "schema" | "type" | "language" | "database" => name.clone(),
                 "sequence" => secantus_pgplan::schemas::relname_of(&name),
                 _ => {
                     let proname = name.split(['/', '(']).next().unwrap_or_default();
@@ -505,6 +683,9 @@ impl PgHandler {
             };
             let word = match kind {
                 "schema" => "schema",
+                "type" => "type",
+                "language" => "language",
+                "database" => "database",
                 "sequence" => "sequence",
                 _ => "function",
             };

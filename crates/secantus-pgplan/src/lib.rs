@@ -32112,6 +32112,12 @@ fn plan_grant(g: &pg_query::protobuf::GrantStmt) -> Result<Statement> {
                 Some(N::String(st)) => Some(st.sval.clone()),
                 _ => None,
             }),
+            // `ON TYPE` / `ON DOMAIN`: an `any_name`, a list of strings; the
+            // type is named by its last.
+            Some(N::List(l)) => l.items.last().and_then(|n| match n.node.as_ref() {
+                Some(N::String(st)) => Some(st.sval.clone()),
+                _ => None,
+            }),
             _ => None,
         })
         .collect();

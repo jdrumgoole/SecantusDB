@@ -31526,7 +31526,7 @@ impl PgHandler {
                     .map(|info| {
                         let mut d = Document::new();
                         d.insert(field("oid"), Bson::Int64(info.oid));
-                        d.insert(field("datname"), info.name);
+                        d.insert(field("datname"), info.name.clone());
                         let owner = if info.owner.is_empty() {
                             10
                         } else {
@@ -31556,7 +31556,7 @@ impl PgHandler {
                         d.insert(field("datctype"), info.ctype.as_str());
                         d.insert(field("daticulocale"), Bson::Null);
                         d.insert(field("datcollversion"), Bson::Null);
-                        d.insert(field("datacl"), Bson::Null);
+                        d.insert(field("datacl"), self.kind_acl("database", &info.name));
                         d
                     })
                     .collect()

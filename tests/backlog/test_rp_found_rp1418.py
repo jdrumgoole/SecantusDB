@@ -438,9 +438,9 @@ def test_alter_table_takes_the_lock_its_actions_need(rust_pg: Any) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1720")
+@pytest.mark.backlog_fixed("RP-1720")
 def test_a_grant_on_a_type_a_language_or_a_database_is_recorded(rust_pg: Any) -> None:
-    """Each is in its catalog's ACL. Here the GRANT succeeds and records
+    """Each is in its catalog's ACL. The GRANT succeeded and recorded
     nothing."""
     with rust_pg.connect() as c:
         c.execute("drop type if exists gt1418")

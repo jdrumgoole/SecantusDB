@@ -5695,12 +5695,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_table_takes_the_lock_its_actions_need
       Backlog-ID: RP-1719
 
-- [ ] **GRANT on a type, a language or a database records
-      nothing.** It answers GRANT, and `typacl`, `lanacl` and `datacl` stay
-      NULL where PostgreSQL 15.20 adds the role.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_grant_on_a_type_a_language_or_a_database_is_recorded
-      Backlog-ID: RP-1720
-
 - [ ] **`ALTER STATISTICS ... SET STATISTICS` changes nothing.** It
       answers ALTER STATISTICS, and `stxstattarget` does not change.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_statistics_records_its_target
