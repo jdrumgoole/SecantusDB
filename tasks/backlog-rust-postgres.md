@@ -5332,18 +5332,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       there.
       Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
       Backlog-ID: RP-1693
-- [ ] **A view's, materialized view's or sequence's comment is kept by its
-      name.** After `comment on view v is 'old'`, `drop view v` and a new
-      `create view v`, `obj_description('v'::regclass)` is `old` here and
-      NULL on PostgreSQL 15.20; a dropped materialized view's is on a new
-      table of its name too, and `alter view v rename to w` loses it
-      (`old` there). A sequence's is never read back: `relation_oids_of`,
-      which resolves the names in `COMMENT_COLLECTION`, lists none.
-      PostgreSQL keeps each by the relation's oid (`pg_description`), and
-      deletes it with the relation; an index's comment is kept so here
-      (RP-923), and a user-defined type's on its catalog document (RP-1399).
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_sequence_comment_is_read_back, tests/backlog/test_rp_found_rp1370.py::test_comment_follows_its_relation
-      Backlog-ID: RP-1695
 - [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
       `create type pg_temp.c as (a int)`, `'pg_temp.c'::regclass` is 42P01
       `relation "pg_temp.c" does not exist` and `to_regclass('pg_temp.c')`

@@ -24643,6 +24643,20 @@ impl PgHandler {
                     }
                     _ => {}
                 }
+                // A view's, materialized view's or sequence's comment is
+                // kept by the relation's oid, as `pg_description` keeps it
+                // (RP-1695): it follows a rename and is not a new
+                // relation's of the name.
+                let relid = match kind {
+                    "view" | "materialized view" => self.relation_oid(&name),
+                    "sequence" => Some(self.sequence_relid(&name)),
+                    _ => None,
+                };
+                if let Some(oid) = relid {
+                    let id = format!("relation\0{oid}");
+                    let doc = comment.map(|c| bson::doc! {"_id": &id, "oid": oid, "comment": c});
+                    return self.put_comment_doc(Self::COMMENT_COLLECTION, &id, doc);
+                }
                 let id = format!("{kind}\0{name}");
                 // A schema's removed comment is kept as a record without
                 // one, so `public` does not take initdb's back.
@@ -27266,12 +27280,35 @@ impl PgHandler {
             }
         }
         // The rest, by relation name: resolved with the tables' oids.
-        let named: Vec<(String, String)> = self
+        let stored: Vec<Document> = self
             .storage
             .find_matching(self.db(), Self::COMMENT_COLLECTION, &Document::new())
             .map_err(|e| Self::storage_err("could not read the comments", e))?
             .iter()
             .filter_map(|b| decode_doc(b).ok())
+            .collect();
+        // By a relation's oid (RP-1695): read while the relation lives.
+        let by_oid: Vec<(i64, String)> = stored
+            .iter()
+            .filter_map(|d| {
+                Some((
+                    d.get("oid").and_then(bson_i64)?,
+                    d.get_str("comment").ok()?.to_string(),
+                ))
+            })
+            .collect();
+        let sequence_oids: HashSet<i64> = if by_oid.is_empty() {
+            HashSet::new()
+        } else {
+            self.all_sequence_docs()?
+                .iter()
+                .filter_map(|d| d.get_str("_id").ok())
+                .map(|n| self.sequence_relid(n))
+                .collect()
+        };
+        let named: Vec<(String, String)> = stored
+            .iter()
+            .filter(|d| d.get("oid").is_none())
             .filter_map(|d| {
                 Some((
                     d.get_str("name").ok()?.to_string(),
@@ -27333,6 +27370,14 @@ impl PgHandler {
             for (name, c) in named {
                 if let Some(oid) = Self::oid_in(&oids, &name) {
                     out.push((oid, 0, c));
+                }
+            }
+            if !by_oid.is_empty() {
+                let live: HashSet<i64> = oids.values().copied().collect();
+                for (oid, c) in by_oid {
+                    if live.contains(&oid) || sequence_oids.contains(&oid) {
+                        out.push((oid, 0, c));
+                    }
                 }
             }
             out

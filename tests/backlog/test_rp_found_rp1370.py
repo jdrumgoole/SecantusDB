@@ -269,9 +269,9 @@ def test_system_column_comment_is_read_back(dsn: str) -> None:
     assert got == ["CREATE TABLE", "COMMENT", "COMMENT", [("x", "y")], "COMMENT", [(1,)]]
 
 
-@pytest.mark.backlog("RP-1695")
+@pytest.mark.backlog_fixed("RP-1695")
 def test_sequence_comment_is_read_back(dsn: str) -> None:
-    """A sequence's comment is in `pg_description`, as a view's is."""
+    """A sequence's comment was in `pg_description`, as a view's is."""
     got = answers(
         dsn,
         [
@@ -283,7 +283,7 @@ def test_sequence_comment_is_read_back(dsn: str) -> None:
     assert got == ["CREATE SEQUENCE", "COMMENT", [("x",)]]
 
 
-@pytest.mark.backlog("RP-1695")
+@pytest.mark.backlog_fixed("RP-1695")
 @pytest.mark.parametrize(
     "statements, relation, comment",
     [
@@ -313,8 +313,8 @@ def test_sequence_comment_is_read_back(dsn: str) -> None:
                 "comment on view w is 'old'",
                 "alter view w rename to renamed",
             ],
-            # A name no other case comments on: while the item is open, a
-            # comment outlives its relation.
+            # A name no other case comments on, so a comment outliving its
+            # relation could not pass for this one's.
             "renamed",
             "old",
         ),
@@ -324,8 +324,8 @@ def test_sequence_comment_is_read_back(dsn: str) -> None:
 def test_comment_follows_its_relation(
     dsn: str, statements: list[str], relation: str, comment: str | None
 ) -> None:
-    """The comment goes when the relation is dropped, and stays when it is
-    renamed."""
+    """The comment went when the relation was dropped, and stayed when it
+    was renamed."""
     got = answers(dsn, [*statements, f"select obj_description('{relation}'::regclass)"])
     assert got[-1] == [(comment,)]
 
