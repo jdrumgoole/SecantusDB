@@ -4,7 +4,8 @@
 or misreported (RP-1653, fixed); `ALTER RULE` looked for the rule before
 its relation (RP-1654, fixed); the other DDL on a system catalog is
 accepted (RP-1656); a role that did not own a table could change or drop
-it (RP-1655, fixed: `test_rp_owner_checks.py` holds the rest); `public` cannot hold a table of a catalog's name (RP-1657);
+it (RP-1655, fixed: `test_rp_owner_checks.py` holds the rest); `public`
+cannot hold a table of a catalog's name (RP-1657);
 `CREATE RULE` does not find every relation of PostgreSQL's own, nor its
 rules (RP-1658); and `COMMENT ON TABLE` of a catalog is a 42P01
 (RP-1659).
