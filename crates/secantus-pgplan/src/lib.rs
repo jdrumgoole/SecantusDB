@@ -73,6 +73,7 @@ mod like_match;
 pub mod misc_alter;
 mod multi_assign;
 pub mod opclasses;
+pub mod optimizer;
 mod record_fields;
 mod returning_star;
 pub mod schemas;
