@@ -28,6 +28,11 @@ pub enum Decline {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnInfo {
     pub field: String,
+    /// Its declared type, by name.
+    pub pg_type: String,
+    /// Its average width in bytes (`get_attavgwidth`): ANALYZE's `stawidth`
+    /// where it stored one, otherwise `get_typavgwidth` of its type.
+    pub avg_width: i64,
     /// `pg_statistic`'s scalars, where ANALYZE recorded them.
     pub stats: Option<ColumnStats>,
     /// Its most common values, histogram and correlation.

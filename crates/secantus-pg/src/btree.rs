@@ -149,6 +149,21 @@ impl IndexShape {
         &self.fields[..self.nkey.min(self.fields.len())]
     }
 
+    /// Its INCLUDE columns' stored fields, after the keys.
+    pub(crate) fn include_fields(&self) -> &[String] {
+        &self.fields[self.nkey.min(self.fields.len())..]
+    }
+
+    /// Key column `i` is `DESC`.
+    pub(crate) fn descending(&self, i: usize) -> bool {
+        self.desc.get(i).copied().unwrap_or(false)
+    }
+
+    /// Key column `i` is `NULLS FIRST`.
+    pub(crate) fn nulls_first(&self, i: usize) -> bool {
+        self.nulls_first.get(i).copied().unwrap_or(false)
+    }
+
     /// Is it partial, or over an expression? (A scan of it the SSI model
     /// does not follow.)
     /// A partial index's predicate as a storage filter, when it is no more
