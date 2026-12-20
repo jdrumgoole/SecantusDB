@@ -202,7 +202,16 @@ and take a minute or two; still run both, as the branch moved.
   links the change, and verify that server's backlog too (step 6).
 - Add a regression test beside the code where one fits (a crate test, a
   `tests/` file), as well as the gap test.
-- **Anything else you find: fix it here when it is small, file it when it
+- **The backlog is frozen** (`tasks/plan-final.md` rules 1-2, Joe,
+  2026-12-19): **anything you find is fixed in this branch before it
+  lands, with a plain regression test and no ID.** Filing is refused
+  (`tools/backlog.py ids` exits 1; `tests/test_backlog_markers.py` fails
+  on a new ID). A fix that must happen on another platform or the other
+  server is a hand-off line in section 6 of the plan, nothing else. If a
+  find is too big for this PR, stop and say so in the report rather than
+  landing the item with the find open. The paragraph below is the
+  pre-freeze rule, kept for its history.
+- **(Before the freeze) Anything else you find: fix it here when it is small, file it when it
   is not** (Joe, 2026-11-28; `backlog`, "Found while working"). Small
   means in the code this fix already touches or beside it, no design
   question, and about 30 minutes or less. A small find gets a reserved ID (add it to

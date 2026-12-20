@@ -102,6 +102,17 @@ the helpers (`mongo_answer`, `pg_answer`) that turn an error into a value.
 
 ## Filing an item
 
+**The backlog is frozen** (`tasks/plan-final.md`, rules 1 and 2; Joe,
+2026-12-19). No new item is filed: what you find while working is fixed in
+the branch that found it, with a plain regression test, before that branch
+lands, and an item is not done while something it uncovered is open.
+`tools/backlog.py ids` refuses, and `tests/test_backlog_markers.py` fails
+on an ID above RM-10085 / RP-2145 or an open count above the recorded one
+(lower `OPEN_CEILING` there as items close; never raise either). The one
+exception is a hand-off line in section 6 of the plan, for a fix that must
+happen on another platform or the other server. The steps below are how
+items were filed before the freeze.
+
 1. Reproduce it against the real product and the Rust server -- a probe,
    a query (`differential-probe` has the method).
 2. Write the gap test and run it; it must fail on an assertion:
@@ -187,6 +198,9 @@ Then:
    to be ICU4X's collator, not its data.
 
 ## Found while working
+
+**Under the freeze (above) every find is fixed in the change that found it,
+small or not**; what follows describes the practice before 2026-12-19.
 
 A divergence found in passing -- by a probe, a matrix, a corpus -- gets an
 ID and a gap test the moment it is confirmed, even if it is fixed in the

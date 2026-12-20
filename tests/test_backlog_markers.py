@@ -143,3 +143,51 @@ def test_every_verify_entry_is_a_node_id() -> None:
         if not NODE_ID.match(test)
     ]
     assert not bad, "Verify entries that are not node ids:\n" + "\n".join(bad)
+
+
+# The freeze (tasks/plan-final.md, rule 2; Joe, 2026-12-19): no new backlog
+# items. What a change finds is fixed in the branch that found it, so the
+# highest ID either file may hold is the one it held when the rule was
+# enforced, and the open count only goes down. The plan was written at
+# RP-2136; RP-2137..2145 were filed before this test landed, so the freeze
+# is at the IDs `main` held then. Lower OPEN_CEILING as items close; never
+# raise either number -- a red here means an item was filed, and the fix is
+# to fix that finding in the branch, not to move the ceiling.
+ID_CEILING = {"RM": 10085, "RP": 2145}
+OPEN_CEILING = {"backlog-rust-mongodb.md": 57, "backlog-rust-postgres.md": 391}
+
+
+def _rust_items():
+    import sys
+
+    sys.path.insert(0, str(TASKS.parent))
+    from tools import backlog
+
+    return {name: backlog.parse(name) for name in backlog.FILES}
+
+
+def test_no_item_is_filed_past_the_freeze() -> None:
+    """No `Backlog-ID:` above the frozen ceiling (plan-final rule 2)."""
+    over = [
+        f"{name}:{item.line} {item.id}"
+        for name, items in _rust_items().items()
+        for item in items
+        if item.id and int(item.id.split("-")[1]) > ID_CEILING[item.id.split("-")[0]]
+    ]
+    assert not over, (
+        "backlog items filed past the freeze (tasks/plan-final.md rule 1: fix what "
+        "you find in the branch that found it, do not file it):\n  " + "\n  ".join(over)
+    )
+
+
+def test_the_open_count_does_not_grow() -> None:
+    """Each Rust backlog holds no more open items than when last recorded."""
+    grown = {
+        name: (len(items), OPEN_CEILING[name])
+        for name, items in _rust_items().items()
+        if len(items) > OPEN_CEILING[name]
+    }
+    assert not grown, (
+        "open backlog items above the recorded count (tasks/plan-final.md rule 2): "
+        + ", ".join(f"{n}: {have} > {cap}" for n, (have, cap) in grown.items())
+    )

@@ -589,13 +589,15 @@ def main() -> int:
     )
     args = ap.parse_args()
     if args.cmd == "ids":
-        try:
-            print(f"assigned {assign_ids()} IDs")
-        except ReservationError as exc:
-            # No unreserved ID is ever written: that is how duplicates happen.
-            print(f"backlog.py ids: could not reserve an ID: {exc}", file=sys.stderr)
-            return 1
-        return 0
+        # The freeze (tasks/plan-final.md, rules 1 and 2; Joe, 2026-12-19):
+        # nothing new is filed. A finding is fixed in the branch that found
+        # it, with a plain regression test, and needs no ID.
+        print(
+            "backlog.py ids: the backlog is frozen (tasks/plan-final.md rule 1): fix "
+            "what you found in this branch, with a regression test; do not file it",
+            file=sys.stderr,
+        )
+        return 1
     if args.cmd == "check-ids":
         try:
             problems = check_ids(args.file or list(FILES))

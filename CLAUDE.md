@@ -325,7 +325,13 @@ The backlog is the canonical list of commands that are stubbed, features with si
 | `tasks/backlog-rust-postgres.md` | the Rust PostgreSQL server |
 | `tasks/backlog-python-*.md` | the deprecated Python servers and admin UI -- **a record, not worked** |
 
-**Update the right file whenever you stub something, defer a slice, or discover a limitation; an item about more than one server goes in each file it concerns** (do not add new items to the two deprecated Python files). When you fix an item, delete its lines** — the files hold open work only, and git history and `changelog.d/` hold what is finished (`tests/test_backlog_markers.py` fails on a ticked `- [x]` item). Future sessions should treat these files as load-bearing — they are the only honest record of where SecantusDB's behaviour diverges from the real products. A section number (`7.077`, `§3.1`) means the same section it did in the single file.
+**The backlog is frozen** (Joe, 2026-12-19; `tasks/plan-final.md` rules
+1-2): no new item is filed. What you find is fixed in the branch that found
+it; `tests/test_backlog_markers.py` fails on an ID above RM-10085 / RP-2145
+or on a growing open count. The only written-down finding is a hand-off
+line in the plan's section 6, for a fix on another platform or server.
+
+**Before the freeze: update the right file whenever you stub something, defer a slice, or discover a limitation; an item about more than one server goes in each file it concerns** (do not add new items to the two deprecated Python files). When you fix an item, delete its lines** — the files hold open work only, and git history and `changelog.d/` hold what is finished (`tests/test_backlog_markers.py` fails on a ticked `- [x]` item). Future sessions should treat these files as load-bearing — they are the only honest record of where SecantusDB's behaviour diverges from the real products. A section number (`7.077`, `§3.1`) means the same section it did in the single file.
 
 **Working items unattended: `scripts/fix_one.sh -p postgres [RP-nnn]`** runs one
 `/fix-one` in a fresh headless session; `scripts/fix_many.sh -j 2 -i pg-batch

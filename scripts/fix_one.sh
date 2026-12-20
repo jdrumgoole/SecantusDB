@@ -64,7 +64,10 @@ if [[ $headless -eq 1 && -z $lane ]]; then
     set -- "$@" lane "$lane"
 fi
 
-prompt="/fix-one $*"
+# The freeze (tasks/plan-final.md rules 1-2; Joe, 2026-12-19): a session
+# files nothing. What it finds is fixed in its own branch before it lands;
+# tests/test_backlog_markers.py fails a PR that files an item.
+prompt="/fix-one $* -- the backlog is frozen (tasks/plan-final.md): file no new item; fix anything you find in this branch"
 stamp() { date '+%Y-%m-%d %H:%M:%S %Z'; }
 
 # Bracket the session with timestamps so a log shows when it ran and how
