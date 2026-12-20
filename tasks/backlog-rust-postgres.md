@@ -7976,19 +7976,6 @@ Measured on a private PostgreSQL 15.20 cluster.
       Verify: tests/backlog/test_rp_found_rp1397.py::test_unknown_function_over_a_user_range_constructor
       Backlog-ID: RP-1932
 
-## Found while working RP-1399 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1399.py`.
-
-- [ ] **A shell is not completed with schema-qualified I/O functions.**
-      `create type s.sh (input = s.sh_in, output = s.sh_out, like = int4)`
-      over `s.sh_in(cstring)` and `s.sh_out(s.sh)` is 42883 `function
-      s.sh_in(cstring) does not exist` here and `CREATE TYPE` on
-      PostgreSQL 15.20.
-      Verify: tests/backlog/test_rp_found_rp1399.py::test_shell_completed_with_qualified_io_functions
-      Backlog-ID: RP-1942
-
 ## Found while working RP-1412 (2026-12-03)
 
 - [ ] **A clause a partial index's predicate implies through an operator

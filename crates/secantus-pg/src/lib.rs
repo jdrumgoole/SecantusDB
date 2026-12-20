@@ -51377,9 +51377,15 @@ impl PgHandler {
                     ))));
                 };
                 let functions = self.functions()?;
+                // A support function may be named schema-qualified
+                // (`s.sh_in`): match its schema too (RP-1942).
+                let named = |f: &UserFunction, q: &str| match q.rsplit_once('.') {
+                    Some((sch, n)) => f.schema == sch && f.name == n,
+                    None => f.name == q,
+                };
                 let Some(input_fn) = functions
                     .iter()
-                    .find(|f| f.name == input && f.param_types == ["cstring"])
+                    .find(|f| named(f, &input) && f.param_types == ["cstring"])
                 else {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -51396,7 +51402,7 @@ impl PgHandler {
                 }
                 let Some(output_fn) = functions
                     .iter()
-                    .find(|f| f.name == output && f.param_types == [id_key.clone()])
+                    .find(|f| named(f, &output) && f.param_types == [id_key.clone()])
                 else {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -51413,11 +51419,14 @@ impl PgHandler {
                 }
                 // PostgreSQL warns about a VOLATILE I/O function (the
                 // CREATE FUNCTION default), input first.
-                for (fname, kind) in [(&input, "input"), (&output, "output")] {
+                for (fname, kind, key) in [
+                    (&input, "input", &input_fn.key),
+                    (&output, "output", &output_fn.key),
+                ] {
                     let volatile = self
                         .type_catalog_docs(Self::FUNCTION_COLLECTION)?
                         .iter()
-                        .find(|d| d.get_str("name") == Ok(fname.as_str()))
+                        .find(|d| d.get_str("_id") == Ok(key.as_str()))
                         .is_none_or(|d| {
                             d.get_str("volatility").unwrap_or("volatile") == "volatile"
                         });
@@ -51433,7 +51442,7 @@ impl PgHandler {
                     |f: &Option<String>, sig: &[&str], shown: &str| -> PgWireResult<()> {
                         let Some(f) = f else { return Ok(()) };
                         if functions.iter().any(|x| {
-                            x.name == *f
+                            named(x, f)
                                 && x.param_types.first().map(String::as_str) == sig.first().copied()
                         }) {
                             return Ok(());
@@ -51608,9 +51617,15 @@ impl PgHandler {
                     }
                     param_types.push(key);
                 }
-                let id_key = format!("{name}/{}", param_types.len());
+                // Keyed and recorded in its schema, as a SQL function is
+                // (RP-1942): `s.f` is not `public.f`.
+                let schema_name = schema.clone().unwrap_or_else(|| "public".into());
+                let id_key = Self::routine_key(&schema_name, &name, param_types.len());
                 let functions = self.functions()?;
-                if let Some(existing) = functions.iter().find(|f| f.name == name) {
+                if let Some(existing) = functions
+                    .iter()
+                    .find(|f| f.name == name && f.schema == schema_name)
+                {
                     if existing.param_types == param_types {
                         if replace {
                             self.delete_type_doc(Self::FUNCTION_COLLECTION, &id_key)?;

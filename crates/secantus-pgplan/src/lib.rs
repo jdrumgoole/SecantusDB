@@ -8862,16 +8862,30 @@ fn plan_define_type(d: &pg_query::protobuf::DefineStmt) -> Result<Statement> {
             return Err(Error::Parse("malformed CREATE TYPE option".into()));
         };
         let value = e.arg.as_ref().and_then(|a| type_name_of_node(a));
+        // A support function keeps its schema (`input = s.sh_in`, RP-1942).
+        let func = e.arg.as_ref().and_then(|a| match a.node.as_ref()? {
+            N::List(l) => Some(
+                l.items
+                    .iter()
+                    .filter_map(|n| match n.node.as_ref()? {
+                        N::String(s) => Some(s.sval.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ),
+            _ => type_name_of_node(a),
+        });
         let text = def_elem_string(e);
         match e.defname.to_ascii_lowercase().as_str() {
-            "input" => input = value,
-            "output" => output = value,
-            "receive" => a.receive = value,
-            "send" => a.send = value,
-            "typmod_in" => a.typmod_in = value,
-            "typmod_out" => a.typmod_out = value,
-            "analyze" | "analyse" => a.analyze = value,
-            "subscript" => a.subscript = value,
+            "input" => input = func.clone(),
+            "output" => output = func.clone(),
+            "receive" => a.receive = func.clone(),
+            "send" => a.send = func.clone(),
+            "typmod_in" => a.typmod_in = func.clone(),
+            "typmod_out" => a.typmod_out = func.clone(),
+            "analyze" | "analyse" => a.analyze = func.clone(),
+            "subscript" => a.subscript = func.clone(),
             "element" => a.element = value,
             "like" => a.like = value,
             "internallength" => {

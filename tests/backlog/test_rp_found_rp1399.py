@@ -181,10 +181,10 @@ def test_drop_schema_cascade_drops_its_internal_functions(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1942")
+@pytest.mark.backlog_fixed("RP-1942")
 def test_shell_completed_with_qualified_io_functions(rust_pg: Any) -> None:
     """A shell of a schema is completed by `CREATE TYPE` naming its I/O
-    functions schema-qualified, and keeps its comment."""
+    functions schema-qualified, and kept its comment."""
     check(
         rust_pg,
         [
