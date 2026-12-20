@@ -31,3 +31,7 @@ CASCADE), and `REVOKE GRANT OPTION FOR` keeps the privilege.
   `aclupdate`, `recursive_revoke` and `check_circularity`; column grant
   options are kept, and `ALL TABLES IN SCHEMA` takes views, materialized
   views, foreign and partitioned tables.
+- A `SET ROLE` inside a transaction block outlived the block's ROLLBACK:
+  the session went on acting as that role, where PostgreSQL puts back the
+  role in effect before the block (ROLLBACK TO SAVEPOINT already did).
+  (`tests/backlog/test_rp_owner_checks.py::test_a_set_role_ends_with_its_block`)

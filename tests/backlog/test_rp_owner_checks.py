@@ -515,3 +515,34 @@ def test_vacuum_skips_a_relation_the_role_does_not_own(dsn: str, command: str) -
     assert notices == [
         ("WARNING", "01000", f'skipping "tvac1655" --- only table or database owner can {verb} it')
     ]
+
+
+# Measured on PostgreSQL 15.20: the role in effect after each sequence, the
+# session's own role being the superuser `postgres` that `dsn` connects as.
+SET_ROLE_ENDS = {
+    "begin; set role r; rollback": False,
+    "begin; set role r; savepoint p; rollback to p; rollback": False,
+    "begin; savepoint p; set role r; rollback to p; commit": False,
+    "begin; set local role r; commit": False,
+    "begin; set role r; commit": True,
+}
+
+
+@pytest.mark.backlog_fixed("RP-1655")
+@pytest.mark.parametrize("steps", list(SET_ROLE_ENDS))
+def test_a_set_role_ends_with_its_block(dsn: str, steps: str) -> None:
+    """A plain `SET ROLE` in a block is undone by its ROLLBACK and kept by
+    its COMMIT, as any SET is (the GUC stack): one that outlived a ROLLBACK
+    left the session acting as a role that owns nothing, and the owner
+    checks refused its next DROP."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        session = c.execute("select session_user::text").fetchone()[0]
+        c.execute("create role rset1655")
+        try:
+            for step in steps.split("; "):
+                c.execute(step.replace("role r", "role rset1655"))
+            got = c.execute("select current_user::text").fetchone()[0]
+        finally:
+            c.execute("reset role")
+            c.execute("drop role rset1655")
+    assert got == ("rset1655" if SET_ROLE_ENDS[steps] else session)

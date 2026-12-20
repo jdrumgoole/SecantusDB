@@ -58058,6 +58058,10 @@ impl PgHandler {
                             ));
                         }
                     }
+                    // Kept by a COMMIT and undone by a ROLLBACK, as any
+                    // plain SET in a block is: without it a block's
+                    // `SET ROLE` outlived its ROLLBACK.
+                    self.note_txn_guc(&key, false, &wanted);
                     let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
                     settings.insert("role".into(), wanted);
                     settings.mark_session("role");
