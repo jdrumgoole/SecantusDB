@@ -79,7 +79,8 @@ The map is from a read of `SecantusDB-final-p0` at `3e8198d88`.
   - `tests/backlog/test_rp_explain_costs.py`: about 2,133 scenarios against
     PostgreSQL 15.
   - `test_rp_explain_join_json.py` and `test_rp_explain_bounds.py`.
-  - `tests/test_sql_explain.py` and `tests/test_explain_shapes.py`.
+  - (Not `tests/test_sql_explain.py`, which drives the deprecated Python
+    SQL layer, nor `tests/test_explain_shapes.py`, which is MongoDB's.)
   - The 640 `pg_corpora` files (`tests/test_rust_pg_corpora.py`). Few of
     them EXPLAIN, but the join corpora pin row order, which a planner
     change moves.
@@ -218,6 +219,128 @@ inference).
 Each slice is several PRs, each one gated (`gate_pg.sh`) and measured as
 above. Slices 1 and 2 are the foundation, and nothing else starts before
 they land. Slices 3 to 6 then go one at a time per lane, in order.
+
+## Slice 1 design (2026-12-20)
+
+Read at `41a00bb5c`; nothing was built for it.
+
+**What routes.** A `Statement::Select` takes the new planner when all of
+these hold:
+- `sub`, `series` and `join` are all `None`, and `table` is a user table:
+  not a catalog, a view, a partitioned or inheritance parent, or a table
+  with RLS;
+- it has no windows, no DISTINCT, no locking and no WITH TIES;
+- it has no casts, and its ORDER BY keys are plain columns;
+- it has no `residual`, no InitPlan params, and no volatile conjunct;
+- every conjunct prints and `clausesel` estimates it;
+- it is top level and not ANALYZE.
+
+**Runtime decline.** `get_relation_info` declines, and the old path runs
+(counted), in two cases:
+- `planner_table_sized` is `None`, which covers VACUUM and partial-sample
+  statistics;
+- the table has an index other than a plain-column btree or hash: GIN,
+  GiST, BRIN or an expression index.
+
+That covers about 350 non-ANALYZE single-table scenarios of
+`test_rp_explain_costs.py` (a heuristic count).
+
+**Where it lives.** `secantus-pgplan/src/optimizer/`, one file per
+PostgreSQL file:
+
+| file | contents |
+| --- | --- |
+| `pathnodes.rs` | `PlannerInfo`, `RelOptInfo`, `RestrictInfo` (cached selectivity and `QualCost`), `EquivalenceClass`, `PathKey`, `Path` (Seq, Index, BitmapHeap, Sort, IncrementalSort, Limit, Result) and `Plan` |
+| `plancat.rs` | the `PlannerCatalog` trait |
+| `relnode.rs` | building the rel |
+| `initsplan.rs` | qual distribution |
+| `restrictinfo.rs` | `RestrictInfo` |
+| `clausesel.rs` | lifted from secantus-pg |
+| `equivclass.rs` | ECs |
+| `pathkeys.rs` | PathKeys |
+| `allpaths.rs` | base-rel sizes and paths |
+| `indxpath.rs` | index and bitmap paths |
+| `pathnode.rs` | a generic `add_path` over PathKeys and Relids, `set_cheapest` |
+| `planner.rs` | ordered, limit and fractional paths |
+| `createplan.rs` | `create_plan` |
+| `explain_node.rs` | `ExplainNode` labels and quals |
+| `predtest.rs` | moved from secantus-pg, where it is pure |
+
+The cost formulas are reused unchanged and wrapped as `cost_*`:
+- costsize.rs: the seq, index and bitmap formulas and `choose_bitmap_and`;
+- joincost.rs: `cost_sort`, `cost_incremental_sort` and `limit_choice_of`;
+- colstats.rs: the selectivity functions.
+
+`WhereClause`, `where_clauses` and `analyzed_where_with`'s conjunction
+logic move into `clausesel.rs`, and the old path calls the moved code, so
+the two cannot drift.
+
+**Purity.** pgplan builds an analysed `optimizer::Query` at plan time.
+Path building runs at execute time, because statistics change and
+`plan_cache` templates must not freeze them. It reads through a trait
+that secantus-pg implements over `planner_table_sized`, `cost_indexes`,
+`planner_index_relations` and `setting_is`:
+
+```rust
+pub trait PlannerCatalog {
+    fn relation_info(&self, table: &str) -> Result<RelationInfo, Decline>;
+    fn actual_range(&self, table: &str, field: &str) -> Option<(Vec<u8>, Vec<u8>)>; // lazy
+    fn settings(&self) -> PlannerSettings;
+}
+```
+
+**EXPLAIN.** `explain_node.rs` turns the `Plan` into a neutral tree:
+- Index Cond in index-column order;
+- Filter after `predtest` drops what the index quals imply, ordered by
+  `order_qual_clauses`;
+- Sort Key, One-Time Filter, and VERBOSE `Output`.
+
+secantus-pg maps that tree onto `PlanNode` with every patch field at its
+default, and prints it with the existing renderers. A new
+`Statement::ExplainPlanned { query, flags, old }` arm runs before
+`Statement::Explain`. A first refactor gives the renderers `RenderFlags`
+in place of `ExplainOptions`, so the compiler proves no side channel
+reaches a routed tree.
+
+**Execution.** Slice 1 has no new executor nodes (that is slice 2). It
+must, though, make the executor's scan follow the routed `Plan`, or EXPLAIN
+and row order become two answers again (RP-1120). The plan's scan maps to
+the `PricedScan` that `scan_table` → `in_scan_order` already takes, and
+`portal_stream`'s `executor_scan` call does the same. SERIALIZABLE lock
+granularity stays on the old chooser for now.
+
+**Switch.** `SECANTUS_PG_PLANNER=old|auto|new|diff`:
+- `old` is the baseline;
+- `new` turns a decline into an error, which counts coverage;
+- `diff` plans both, runs the old one, and appends `{sql, old, new}` to a
+  JSONL file.
+
+Each diff on the scenarios is sorted into one of three: a regression (old
+matched PostgreSQL), a fix (new matches), or both wrong.
+
+| PR | content | size | behaviour |
+| --- | --- | --- | --- |
+| 1 | types, `PlannerCatalog` and its secantus-pg impl, the `predtest` move, the switch, the `RenderFlags` refactor, the routing predicate (dark) | ~1.5k lines | none |
+| 2 | `clausesel` lift (old path moved onto it), `RestrictInfo`, `initsplan`, ECs (constant classes; contradictory constants become a `false` pseudoconstant), PathKeys (`build_index_pathkeys` with DESC / NULLS, `pathkeys_contained_in`, `truncate_useless_pathkeys`) | ~2.5k | none |
+| 3 | `allpaths`, `indxpath` (plain, index-only, bitmap And / Or), `add_path`, `set_cheapest`, ordered / limit / fractional paths, `createplan`; `diff` works and the baseline is recorded | ~3k | none |
+| 4 | `explain_node`, `ExplainPlanned`, `auto` routes non-ANALYZE EXPLAIN; closes the family 3 and 5 items whose gap tests pass | ~1.5k | EXPLAIN |
+| 5 | the executor's scan follows the routed plan; corpora and gauges | ~0.5k | row order |
+| 6 | delete the single-relation side channels no unrouted statement reads | negative | none |
+
+**Slice-1 risks:**
+- **Selectivity drift** between lowering each conjunct and lowering the
+  whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
+  thread-local).
+- **Real `add_path` fuzz.** It can flip exact-tie scenarios that today's
+  "cheapest total, then startup" chooser pins.
+- **Declines.** Every `planner_table` `None` declines until `estimate_rel_size`
+  is modelled.
+- **EXPLAIN against EXPLAIN ANALYZE.** They may print different plans until
+  slice 2.
+- **Planning cost on every driver SELECT.** It is kept under today's guard.
+- **Plan-cache templates.** They must substitute parameters into `Query`
+  too.
+- **Sort ties** fed in a new scan order.
 
 ## Risks
 
