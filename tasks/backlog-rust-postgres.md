@@ -5303,18 +5303,6 @@ rolls back.
       as there, since RP-1363.)
       Verify: tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name
       Backlog-ID: RP-1657
-- [ ] **`CREATE RULE` does not find some of PostgreSQL's own relations, or their rules.**
-      A rule on `information_schema.tables` is `CREATE RULE` on PostgreSQL
-      15.20, on `pg_class_oid_index` 42809 `"pg_class_oid_index" is an
-      index`, and on `pg_toast.pg_toast_1255` 42809 `relation
-      "pg_toast_1255" cannot have rules`; here each is 42P01
-      (`plan_create_rule` keeps only the relation's `relname`). The rules
-      `initdb` makes, which `pg_rewrite` lists, are not found by name
-      either: `create rule pg_settings_u ... to pg_settings` is 42710 there
-      and `CREATE RULE` here, and `drop rule pg_settings_u on pg_settings`
-      is `DROP RULE` there and 42704 here.
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_rule_on_postgresqls_own_relation
-      Backlog-ID: RP-1658
 
 ## Found while working RP-1370 (2026-12-01)
 

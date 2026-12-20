@@ -249,12 +249,34 @@ SYSTEM_RELATIONS = {
 }
 
 
-@pytest.mark.backlog("RP-1658")
+@pytest.mark.backlog_fixed("RP-1658")
 @pytest.mark.parametrize("query", list(SYSTEM_RELATIONS))
 def test_rule_on_postgresqls_own_relation(dsn: str, query: str) -> None:
     """`information_schema`'s views, the catalogs' indexes and TOAST tables
-    are relations a rule can name, and `pg_settings` has rules."""
+    were relations no rule could name (42P01), and `pg_settings`' rules
+    were not found by name."""
     assert answer(dsn, query) == SYSTEM_RELATIONS[query]
+
+
+@pytest.mark.backlog_fixed("RP-1658")
+def test_system_rule_drop_and_recreate_in_pg_rewrite(dsn: str) -> None:
+    """A dropped `initdb` rule leaves `pg_rewrite`, one recreated in its
+    place is listed as written, and a rule on `information_schema.tables`
+    names it, as on PostgreSQL 15.20."""
+    q = (
+        "select rulename, is_instead from pg_rewrite"
+        " where ev_class = 'pg_settings'::regclass order by 1"
+    )
+    drop = "drop rule pg_settings_u on pg_settings"
+    assert rows(dsn, q, drop) == [("_RETURN", True), ("pg_settings_n", True)]
+    assert rows(
+        dsn, q, drop, "create rule pg_settings_u as on update to pg_settings do also nothing"
+    ) == [("_RETURN", True), ("pg_settings_n", True), ("pg_settings_u", False)]
+    assert rows(
+        dsn,
+        "select ev_class::regclass::text from pg_rewrite where rulename = 'r'",
+        "create rule r as on insert to information_schema.tables do instead nothing",
+    ) == [("information_schema.tables",)]
 
 
 @pytest.mark.backlog_fixed("RP-1659")

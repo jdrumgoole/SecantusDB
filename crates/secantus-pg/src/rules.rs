@@ -38,6 +38,24 @@ fn rule_key(table: &str, name: &str) -> String {
     format!("{table}/{name}")
 }
 
+/// PostgreSQL's own relation that catalog key `table` names, as
+/// `pg_class_system.tsv` lists it: its oid and `relkind` (RP-1658).
+fn system_class(table: &str) -> Option<(i64, char)> {
+    let (nsp, rel) = table.split_once('.').unwrap_or(("pg_catalog", table));
+    crate::catalog_meta::system_class_lines().find_map(|l| {
+        let mut c = l.split('\t');
+        let oid = c.next()?.parse().ok()?;
+        (c.next()? == rel && c.next()? == nsp).then_some(())?;
+        Some((oid, c.next()?.chars().next()?))
+    })
+}
+
+/// A stored document that records one of `initdb`'s rules as dropped
+/// (`DROP RULE pg_settings_u ON pg_settings`), not a rule (RP-1658).
+fn is_dropped_system_rule(d: &Document) -> bool {
+    d.get_bool("dropped_system").unwrap_or(false)
+}
+
 fn rule_of(d: &Document) -> (Rule, bool, i64) {
     let s = |k: &str| d.get_str(k).unwrap_or_default().to_string();
     (
@@ -63,6 +81,15 @@ fn rule_of(d: &Document) -> (Rule, bool, i64) {
 
 impl PgHandler {
     pub(crate) fn rule_docs(&self) -> Vec<Document> {
+        self.stored_rule_docs()
+            .into_iter()
+            .filter(|d| !is_dropped_system_rule(d))
+            .collect()
+    }
+
+    /// Every document of the rules' collection, the records of dropped
+    /// `initdb` rules included.
+    fn stored_rule_docs(&self) -> Vec<Document> {
         self.type_catalog_docs(RULE_COLLECTION)
             .map(|d| {
                 d.iter()
@@ -70,6 +97,40 @@ impl PgHandler {
                     .collect::<Vec<Document>>()
             })
             .unwrap_or_default()
+    }
+
+    /// The oid of the relation a rule's catalog key names: a user's, else
+    /// PostgreSQL's own.
+    fn rule_relid(&self, table: &str) -> Option<i64> {
+        self.relation_oid(table)
+            .or_else(|| system_class(table).map(|(oid, _)| oid))
+    }
+
+    /// `(relid, name)` of every stored rule document: the `initdb` rules
+    /// these drop or replace.
+    fn replaced_system_rules(&self) -> Vec<(i64, String)> {
+        self.stored_rule_docs()
+            .iter()
+            .filter_map(|d| {
+                let table = d.get_str("table").ok()?;
+                let relid = d.get_i64("relid").ok().or_else(|| self.rule_relid(table))?;
+                Some((relid, d.get_str("name").ok()?.to_string()))
+            })
+            .collect()
+    }
+
+    /// `initdb`'s rules on `relid` that no `DROP RULE` (or a rule of the
+    /// same name created since) has replaced: their names.
+    fn system_rule_names(&self, relid: i64) -> Vec<String> {
+        let def = pg_rewrite_def();
+        let f = |name: &str| def.field_of(name).expect("column");
+        let replaced = self.replaced_system_rules();
+        self.static_rows("pg_rewrite", &def)
+            .iter()
+            .filter(|d| d.get(f("ev_class")).and_then(crate::bson_i64) == Some(relid))
+            .filter_map(|d| d.get_str(f("rulename")).ok().map(str::to_string))
+            .filter(|n| !replaced.iter().any(|(r, m)| *r == relid && m == n))
+            .collect()
     }
 
     /// Does any table have a rule?
@@ -89,11 +150,42 @@ impl PgHandler {
         // `DefineRule` finds the relation first, by name (`RangeVarGetRelid`,
         // outside any expression): before the actions are analysed, and
         // with no position (RP-1217).
-        let Some(kind) = self.rule_relation_kind(&rule.table)? else {
-            return Err(self.rule_relation_missing(&rule));
+        // PostgreSQL's own relations are found too: `information_schema`'s
+        // views, the catalogs' indexes and TOAST tables (RP-1658).
+        // The key is bare for a schema the search-path walk leaves alone
+        // (`information_schema.tables` arrives as `tables`): the schema as
+        // written names which one.
+        let mut rule = rule;
+        let mut own = system_class(&rule.table);
+        if own.is_none() && self.rule_relation_kind(&rule.table)?.is_none() {
+            if let Some((schema, rel)) = self
+                .rule_relation_as_written(&rule)
+                .filter(|(schema, _)| !schema.is_empty() && schema != "public")
+            {
+                let key = format!("{schema}.{rel}");
+                own = system_class(&key);
+                if own.is_some() {
+                    rule.table = key;
+                }
+            }
+        }
+        let (kind, toast) = match self.rule_relation_kind(&rule.table)? {
+            Some(kind) => (kind, false),
+            None => match own.map(|(_, k)| k) {
+                Some('r') => (RelKind::Table, false),
+                Some('v') => (RelKind::View, false),
+                Some('m') => (RelKind::MatView, false),
+                Some('S') => (RelKind::Sequence, false),
+                Some('i') => (RelKind::Index, false),
+                Some('t') => (RelKind::Table, true),
+                _ => return Err(self.rule_relation_missing(&rule)),
+            },
         };
+        let is_view = is_view || (own.is_some() && kind == RelKind::View);
         let bare = rule.table.rsplit('.').next().unwrap_or(&rule.table);
-        let system = self.system_relid(&rule.table)?;
+        let system = self
+            .system_relid(&rule.table)?
+            .or_else(|| own.map(|(oid, _)| oid));
         // `public.pg_class` is not the catalog, whose key is also bare.
         if system.is_some()
             && self
@@ -115,7 +207,9 @@ impl PgHandler {
         }
         // transformRuleStmt and DefineQueryRewrite's checks come before the
         // rule's name is looked up (RP-282).
-        let relid = if is_view {
+        let relid = if own.is_some() && system.is_some() {
+            system
+        } else if is_view {
             Some(self.view_relid(&rule.table))
         } else if kind == RelKind::Sequence {
             Some(self.sequence_relid(&rule.table))
@@ -124,6 +218,15 @@ impl PgHandler {
         };
         if let Some(r) = relid {
             self.statement_rule_refusal('r', bare, &rule.name, r)?;
+        }
+        if toast {
+            let mut info = ErrorInfo::new(
+                "ERROR".into(),
+                "42809".into(),
+                format!("relation \"{bare}\" cannot have rules"),
+            );
+            info.detail = Some("This operation is not supported for TOAST tables.".into());
+            return Err(PgWireError::UserError(Box::new(info)));
         }
         Self::require_rule_relkind(
             bare,
@@ -141,7 +244,8 @@ impl PgHandler {
         let exists = self
             .rule_docs()
             .iter()
-            .any(|d| d.get_str("_id") == Ok(&key));
+            .any(|d| d.get_str("_id") == Ok(&key))
+            || relid.is_some_and(|r| self.system_rule_names(r).contains(&rule.name));
         if exists && !replace {
             return Err(Self::user_error(
                 "42710",
@@ -161,6 +265,9 @@ impl PgHandler {
             "enabled": true,
             "oid": Self::index_oid(&format!("rule:{key}")),
         };
+        if let Some(r) = relid.filter(|_| own.is_some()) {
+            doc.insert("relid", r);
+        }
         if let Some(w) = &rule.condition {
             doc.insert("where", w);
         }
@@ -456,13 +563,34 @@ impl PgHandler {
         if_exists: bool,
     ) -> PgWireResult<Vec<Response>> {
         let key = rule_key(table, name);
+        // One of `initdb`'s rules (`pg_settings_u`): dropped as any rule is,
+        // recorded so `pg_rewrite` no longer lists it (RP-1658).
+        let system_rule = (!self
+            .rule_docs()
+            .iter()
+            .any(|d| d.get_str("_id") == Ok(&key)))
+        .then(|| self.rule_relid(table))
+        .flatten()
+        .filter(|r| self.system_rule_names(*r).iter().any(|n| n == name));
+        if let Some(relid) = system_rule {
+            self.check_owns_relation(table, Some("relation"))?;
+            let doc = bson::doc! {
+                "_id": &key,
+                "table": table,
+                "name": name,
+                "relid": relid,
+                "dropped_system": true,
+            };
+            self.put(RULE_COLLECTION, &key, doc)?;
+            return Ok(vec![Response::Execution(Tag::new("DROP RULE"))]);
+        }
         if !self
             .rule_docs()
             .iter()
             .any(|d| d.get_str("_id") == Ok(&key))
         {
             // `get_object_address_relobject` opens the relation first.
-            if self.rule_relation_kind(table)?.is_none() {
+            if self.rule_relation_kind(table)?.is_none() && system_class(table).is_none() {
                 if if_exists {
                     let message = format!("relation \"{written_table}\" does not exist, skipping");
                     self.notice("00000", message, None);
@@ -617,6 +745,14 @@ impl PgHandler {
         // The system views' rules as `initdb` leaves them (RP-203), then the
         // database's.
         let mut rows = self.static_rows("pg_rewrite", def);
+        // Less those a `DROP RULE` removed, or a rule of the same name
+        // replaced (RP-1658).
+        let replaced = self.replaced_system_rules();
+        rows.retain(|d| {
+            let relid = d.get(f("ev_class")).and_then(crate::bson_i64).unwrap_or(0);
+            let name = d.get_str(f("rulename")).unwrap_or_default();
+            !replaced.iter().any(|(r, n)| *r == relid && n == name)
+        });
         let trees = self.system_rule_trees();
         for d in rows.iter_mut() {
             let relid = d.get(f("ev_class")).and_then(crate::bson_i64).unwrap_or(0);
@@ -653,7 +789,12 @@ impl PgHandler {
                     d.insert(f("rulename"), r.name.as_str());
                     d.insert(
                         f("ev_class"),
-                        Bson::Int64(self.relation_oid(&r.table).unwrap_or(0)),
+                        Bson::Int64(
+                            doc.get_i64("relid")
+                                .ok()
+                                .or_else(|| self.rule_relid(&r.table))
+                                .unwrap_or(0),
+                        ),
                     );
                     d.insert(
                         f("ev_type"),
