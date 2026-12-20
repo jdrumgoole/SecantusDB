@@ -3789,6 +3789,19 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       several draws of this shape, then say whether ours may differ or the
       test needs a comparison that holds for every count mongod gives
       (RM-10035 is the same kind of item).
+      Third sighting (PR #3894's run, job `mdb-binary (live)`, 2026-12-20,
+      a change that touched no server code):
+      `test_a_sub_pipeline_left_part_way_by_a_limit_counts_only_the_loads_it_asked_for`,
+      shape local 2, foreign 96: the `command` line gave `85, 182, 40` on
+      this server and `86, 182, 40` on mongod 8.2.11, again the first line,
+      mongod one yield above, interrupt checks equal. The failure's own
+      print-out: mongod's line had `numYields` 86 with `locks.Global.r` 92
+      and `queues.execution.admissions` 93, load average 3.8 on 4 cpus, and
+      in the same window mongod logged other tests' DDL (about 550 each of
+      `createCollection`, `dropDatabase - dropping collection` and
+      `Deferring table drop`, 377 index builds). That is the catalog
+      changing under the reader, the `~SnapshotAttempt` route above, which
+      the macOS hammer did not reproduce.
       Verify: none -- a Linux-only run-to-run variance of mongod's yield count, not reproduced on macOS (25 of 25 runs under load); no gap test can fail while it cannot be drawn
       Backlog-ID: RM-10082
 
