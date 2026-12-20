@@ -1,0 +1,41 @@
+name: Mirror CI images
+
+# Copies the Docker Hub images CI depends on to ghcr.io, so a job does not
+# hang on an anonymous Docker Hub pull: on 2026-12-1x Docker Hub refused
+# `postgres:14.13` ("authentication required") and four pg-oracle jobs ran
+# nothing (tasks/plan-final.md, Phase 0). The image is unchanged apart from
+# the source label, which links the package to this repository so the
+# repository's jobs can read it with their own token. Rerun it (dispatch)
+# only when a pin moves; the pin's tag is the source tag.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/mirror-ci-images.yml
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image:
+          - { source: "postgres:14.13", target: "secantus-ci-postgres:14.13" }
+    steps:
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Mirror ${{ matrix.image.source }}
+        env:
+          SOURCE: ${{ matrix.image.source }}
+          TARGET: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.target }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do docker pull "$SOURCE" && break; sleep 30; done
+          docker image inspect "$SOURCE" --format '{{index .RepoDigests 0}}'
+          printf 'FROM %s\nLABEL org.opencontainers.image.source=https://github.com/%s\n' \
+            "$SOURCE" "${{ github.repository }}" | docker build -t "$TARGET" -
+          docker push "$TARGET"
