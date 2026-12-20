@@ -311,11 +311,22 @@ THREE_PART = [
 ]
 
 
-@pytest.mark.backlog("RP-1664")
+@pytest.mark.backlog_fixed("RP-1664")
 @pytest.mark.parametrize("query", THREE_PART)
 def test_merge_three_part_reference(dsn: str, query: str) -> None:
-    """`schema.table.column` names the unaliased target."""
+    """`schema.table.column` named the unaliased target."""
     assert answer(dsn, query) == "MERGE 1"
+
+
+@pytest.mark.backlog_fixed("RP-1664")
+def test_merge_three_part_reference_in_not_matched_insert(dsn: str) -> None:
+    """A WHEN NOT MATCHED action cannot see the target (PostgreSQL 15.20)."""
+    q = (
+        "merge into public.w1363 using (values (1)) q (a) on public.w1363.id = q.a"
+        " when not matched then insert (id) values (public.w1363.id)"
+    )
+    msg = 'invalid reference to FROM-clause entry for table "w1363"'
+    assert answer(dsn, q)[:2] == ("42P01", msg)
 
 
 ALTER_IF_EXISTS = {

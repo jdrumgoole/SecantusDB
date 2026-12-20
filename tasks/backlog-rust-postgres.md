@@ -5254,15 +5254,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1363.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **`MERGE` refuses a three-part column reference to its target.**
-      `merge into w using (values (1)) q(a) on public.w.id = q.a when
-      matched then delete` is `MERGE 1` on PostgreSQL 15.20; here it is
-      42P01 `invalid reference to FROM-clause entry for table "w"`, and
-      the same for `s.w.id` after `merge into s.w`. `merge::plan` gives
-      the target an alias in the queries it builds, which hides the
-      relation from `schema_refs::check`.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_merge_three_part_reference
-      Backlog-ID: RP-1664
 - [ ] **Some statements accept a missing relation.** `alter sequence sq
       owned by nosuch.a`, `grant usage on sequence nosuch to public`,
       `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER

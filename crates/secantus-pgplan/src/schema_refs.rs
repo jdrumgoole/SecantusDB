@@ -112,6 +112,7 @@ fn statement(node: &mut N, outer: &[Level]) -> Step {
         N::InsertStmt(i) => insert(i, outer),
         N::UpdateStmt(u) => update(u, outer),
         N::DeleteStmt(d) => delete(d, outer),
+        N::MergeStmt(m) => merge(m, outer),
         N::ExplainStmt(e) => query(e.query.as_deref_mut(), outer),
         N::ViewStmt(v) => query(v.query.as_deref_mut(), outer),
         N::CreateTableAsStmt(c) => query(c.query.as_deref_mut(), outer),
@@ -394,6 +395,43 @@ fn delete(d: &mut pb::DeleteStmt, outer: &[Level]) -> Step {
     let levels = with_level(outer, &level);
     clauses(d.where_clause.as_deref_mut().into_iter(), &levels)?;
     clauses(d.returning_list.iter_mut(), &levels)
+}
+
+/// `transformMergeStmt`: the target and the source are both in the
+/// namespace for the join condition and a WHEN MATCHED action; a WHEN NOT
+/// MATCHED action sees the source alone (`setNamespaceForMergeWhen`).
+fn merge(m: &mut pb::MergeStmt, outer: &[Level]) -> Step {
+    let mut level = Level::default();
+    with_clause(m.with_clause.as_mut(), outer, &mut level)?;
+    let target = target_entry(m.relation.as_ref(), outer, &level, true)?;
+    level.entries.push(target);
+    if let Some(source) = m.source_relation.as_deref_mut() {
+        from_item(source, outer, &mut level)?;
+    }
+    let levels = with_level(outer, &level);
+    clauses(m.join_condition.as_deref_mut().into_iter(), &levels)?;
+    let mut unmatched = level.clone();
+    unmatched.entries[0].visible = false;
+    let unmatched = with_level(outer, &unmatched);
+    for w in &mut m.merge_when_clauses {
+        let Some(N::MergeWhenClause(w)) = w.node.as_mut() else {
+            continue;
+        };
+        let scope = if w.match_kind == pb::MergeMatchKind::MergeWhenMatched as i32 {
+            &levels
+        } else {
+            &unmatched
+        };
+        clauses(
+            w.condition
+                .as_deref_mut()
+                .into_iter()
+                .chain(w.target_list.iter_mut())
+                .chain(w.values.iter_mut()),
+            scope,
+        )?;
+    }
+    Ok(())
 }
 
 /// Read each clause's expressions; a subquery's body is its own level.
