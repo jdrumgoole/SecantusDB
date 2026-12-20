@@ -364,6 +364,14 @@ channel the drawing does not draw stays with the old planner
 output, `auto` against `old`, on 401 scenarios: 366 unchanged and right,
 34 unchanged and wrong, 1 fix (RP-1788's ORDER BY), 0 regressions.
 
+**PR 5 (2026-12-20).** The client's routed SELECT is kept while it runs
+(`enter_statement`, outermost statement only), and `client_scan` maps its
+plan's scan to the `PricedScan` that `in_scan_order` and `portal_stream`
+already take. That plan is made from the statement alone
+(`plan_for_executor`). EXPLAIN routes only where that plan reads the table
+the way EXPLAIN's plan does: the whole-output baseline is unchanged
+(366 / 34 / 1 fix / 0 regressions).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

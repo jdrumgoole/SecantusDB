@@ -8799,7 +8799,10 @@ impl PgHandler {
         }
         if rows.len() > 1 && !filter.is_empty() && self.has_heap(table) {
             use serializable::{PricedScan, ScanIndex};
-            match self.executor_scan(table, filter) {
+            let scan = self
+                .client_scan(table, filter, None)
+                .or_else(|| self.executor_scan(table, filter));
+            match scan {
                 Some(PricedScan::Seq) => return Ok(heap::in_ctid_order(rows)),
                 Some(PricedScan::Bitmap(_)) => return self.in_root_order(table, rows),
                 Some(PricedScan::Index(ScanIndex::Btree(shape))) => {
@@ -49010,6 +49013,7 @@ impl PgHandler {
                 | Statement::Delete(_)
                 | Statement::Merge(_)
         );
+        let _statement = self.enter_statement(&stmt);
         let out = xids::writing_catalogs(&self.storage, pid, || {
             self.execute_statement_here(stmt, max_rows)
         });

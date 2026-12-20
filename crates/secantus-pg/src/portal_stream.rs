@@ -515,7 +515,10 @@ impl PgHandler {
         let mut priced = false;
         if order.is_empty() && !sel.filter.is_empty() && self.has_heap(&sel.table) {
             use crate::serializable::{PricedScan, ScanIndex};
-            match self.executor_scan(&sel.table, &sel.filter) {
+            let scan = self
+                .client_scan(&sel.table, &sel.filter, Some(sel))
+                .or_else(|| self.executor_scan(&sel.table, &sel.filter));
+            match scan {
                 Some(PricedScan::Seq) => {
                     priced = true;
                     if !seq || self.heap_scan_disordered(&sel.table) {

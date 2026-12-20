@@ -13,7 +13,7 @@
 use secantus_pgplan::optimizer::pathnodes::{Plan, PlanCosts, ScanDirection};
 use secantus_pgplan::optimizer::planner::{self, Planned};
 use secantus_pgplan::optimizer::{self, PlannerMode};
-use secantus_pgplan::{ExplainOptions, Statement};
+use secantus_pgplan::{ExplainOptions, Select, Statement};
 
 use crate::explain::{self, PlanNode};
 use crate::planner_catalog::ServerCatalog;
@@ -247,6 +247,14 @@ impl PgHandler {
             }
             Err(_) => return Ok(None),
         };
+        // The executor reads the table with the scan it plans from the
+        // statement alone (`client_scan`), which knows no IN list's NULLs
+        // and no pattern: where that plan reads it another way, the old
+        // planner draws this EXPLAIN, and EXPLAIN and the rows returned
+        // cannot be two answers (RP-1120).
+        if self.plan_for_executor(select).as_ref().and_then(scan_of) != scan_of(&planned) {
+            return Ok(None);
+        }
         // Each ORDER BY key as the analysis printed it.
         let written: Vec<String> = match &options.sort_keys {
             Some(keys) if keys.len() == select.order.len() => keys.clone(),
@@ -308,6 +316,157 @@ fn draw_planned(
         gate.details.push(("One-Time Filter".into(), filter));
     }
     Some(tree)
+}
+
+/// How a plan reads its one relation, which is what decides the order its
+/// rows come back in.
+#[derive(Debug, PartialEq)]
+enum ScanOf {
+    Seq,
+    /// A plain or index-only scan of the named index, in its order.
+    Index {
+        name: String,
+        backward: bool,
+    },
+    /// A bitmap heap scan, its first index's name: heap order.
+    Bitmap(String),
+}
+
+fn scan_of(planned: &Planned) -> Option<ScanOf> {
+    fn walk(planned: &Planned, plan: &Plan) -> Option<ScanOf> {
+        match plan {
+            Plan::SeqScan { .. } => Some(ScanOf::Seq),
+            Plan::IndexScan {
+                index, direction, ..
+            } => Some(ScanOf::Index {
+                name: planned.index_name(*index)?.to_string(),
+                backward: *direction == ScanDirection::Backward,
+            }),
+            Plan::BitmapHeapScan { bitmap, .. } => {
+                let mut b = bitmap.as_ref();
+                loop {
+                    match b {
+                        Plan::BitmapIndexScan { index, .. } => {
+                            return Some(ScanOf::Bitmap(planned.index_name(*index)?.to_string()));
+                        }
+                        Plan::BitmapAnd { inputs, .. } | Plan::BitmapOr { inputs, .. } => {
+                            b = inputs.first()?;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Plan::BitmapIndexScan { .. } | Plan::BitmapAnd { .. } | Plan::BitmapOr { .. } => None,
+            Plan::Sort { input, .. }
+            | Plan::IncrementalSort { input, .. }
+            | Plan::Limit { input, .. } => walk(planned, input),
+            Plan::Result { input, .. } => walk(planned, input.as_deref()?),
+        }
+    }
+    walk(planned, &planned.plan)
+}
+
+thread_local! {
+    /// The SELECT the client sent, while it runs, where the port routes
+    /// it: the executor reads its table with the scan the port plans.
+    static CLIENT_SELECT: std::cell::RefCell<Option<Select>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many statements are running on this thread, one inside another.
+    static STATEMENT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held while one statement runs ([`PgHandler::enter_statement`]).
+pub(crate) struct Statementing(());
+
+impl Drop for Statementing {
+    fn drop(&mut self) {
+        let depth = STATEMENT_DEPTH.with(|d| {
+            d.set(d.get().saturating_sub(1));
+            d.get()
+        });
+        if depth == 0 {
+            CLIENT_SELECT.with(|c| c.borrow_mut().take());
+        }
+    }
+}
+
+impl PgHandler {
+    /// Enter `stmt`: where it is the outermost statement, a SELECT the
+    /// port routes, it is kept for [`Self::client_scan`] until it ends.
+    pub(crate) fn enter_statement(&self, stmt: &Statement) -> Statementing {
+        let depth = STATEMENT_DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get()
+        });
+        if depth == 1 {
+            let routed = match stmt {
+                Statement::Select(sel) if Self::routes_for_executor(sel) => Some(sel.clone()),
+                _ => None,
+            };
+            CLIENT_SELECT.with(|c| *c.borrow_mut() = routed);
+        }
+        Statementing(())
+    }
+
+    fn routes_for_executor(sel: &Select) -> bool {
+        matches!(
+            crate::planner_diff::mode(),
+            PlannerMode::Auto | PlannerMode::New
+        ) && optimizer::routes(sel, true, false).is_ok()
+    }
+
+    /// The port's plan of `select` from the statement alone, as the
+    /// executor plans it: no analysis' facts (an IN list's NULLs, a
+    /// pattern) beside it.
+    fn plan_for_executor(&self, select: &Select) -> Option<Planned> {
+        planner::plan_select(
+            select,
+            planner::Analysed::default(),
+            &ServerCatalog::new(self),
+            &|_: &str, _: &str, _: bool, _: bool| None,
+        )
+        .ok()
+    }
+
+    /// The scan the executor reads `table` through `filter` with, where
+    /// they are the routed SELECT the client sent (`select`, or the one
+    /// [`Self::enter_statement`] kept): the port plan's scan, as the
+    /// executor's scans are named. `None` leaves the choice to the old
+    /// planner's [`Self::executor_scan`] (a plan the port declines, a
+    /// backward scan, an index other than a B-tree).
+    pub(crate) fn client_scan(
+        &self,
+        table: &str,
+        filter: &bson::Document,
+        select: Option<&Select>,
+    ) -> Option<crate::serializable::PricedScan> {
+        use crate::serializable::{PricedScan, ScanIndex};
+        let kept = match select {
+            Some(sel) if STATEMENT_DEPTH.with(|d| d.get()) == 0 => {
+                Self::routes_for_executor(sel).then(|| sel.clone())
+            }
+            _ => CLIENT_SELECT.with(|c| c.borrow().clone()),
+        }?;
+        if kept.table != table || kept.filter != *filter {
+            return None;
+        }
+        let planned = self.plan_for_executor(&kept)?;
+        let btree = |name: &str| {
+            self.btree_shapes(table)
+                .into_iter()
+                .find(|s| s.name == name)
+                .map(ScanIndex::Btree)
+        };
+        match scan_of(&planned)? {
+            ScanOf::Seq => Some(PricedScan::Seq),
+            ScanOf::Index {
+                name,
+                backward: false,
+            } => btree(&name).map(PricedScan::Index),
+            ScanOf::Index { backward: true, .. } => None,
+            ScanOf::Bitmap(name) => btree(&name).map(PricedScan::Bitmap),
+        }
+    }
 }
 
 /// The gating Result of a drawn plan.
