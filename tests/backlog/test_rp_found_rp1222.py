@@ -736,9 +736,9 @@ def test_shell_regtype_as_parse_type_string_finds_it(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1945")
+@pytest.mark.backlog_fixed("RP-1945")
 def test_drop_cascade_detail_quotes_names(rust_pg: Any) -> None:
-    """DROP SCHEMA ... CASCADE names its dependents unquoted here
+    """DROP SCHEMA ... CASCADE named its dependents unquoted
     (`type s22z.Qy`, `table s22z.T`). PostgreSQL's `getObjectDescription`
     quotes each part as an identifier needs (`quote_qualified_identifier`):
     `type s22z."Qy"`, `table s22z."T"`."""

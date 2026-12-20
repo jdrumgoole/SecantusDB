@@ -50728,15 +50728,16 @@ impl PgHandler {
                         }
                     }
                     // What PostgreSQL names each dependant: `type s.t`.
+                    // Each part quoted as an identifier needs
+                    // (`quote_qualified_identifier`): `type s."Qy"`.
+                    let qualified = |key: &str| {
+                        let q = secantus_pgplan::scalar::quote_identifier;
+                        let bare = key.strip_prefix(prefix.as_str()).unwrap_or(key);
+                        format!("{}.{}", q(name), q(bare))
+                    };
                     let mut descs: Vec<String> = members
                         .iter()
-                        .map(|(_, id)| {
-                            if id.contains('.') {
-                                format!("type {id}")
-                            } else {
-                                format!("type {name}.{id}")
-                            }
-                        })
+                        .map(|(_, id)| format!("type {}", qualified(id)))
                         .collect();
                     // Its text-search configurations.
                     let mut configs = self.ts_configs_in(name);
@@ -50783,7 +50784,11 @@ impl PgHandler {
                         .into_iter()
                         .filter(|(_, k)| !goes_with_owner.contains(k))
                         .collect();
-                    descs.extend(relations.iter().map(|(kind, key)| format!("{kind} {key}")));
+                    descs.extend(
+                        relations
+                            .iter()
+                            .map(|(kind, key)| format!("{kind} {}", qualified(key))),
+                    );
                     // PostgreSQL lists them in the order pg_depend holds
                     // them, which is the order they were made: by oid, one
                     // counter for every kind (RP-137, measured on 15.19).
@@ -50834,11 +50839,14 @@ impl PgHandler {
                 let members: Vec<String> = dropped_relations.iter().cloned().collect();
                 let mut tree: Vec<(String, String)> = Vec::new();
                 for (name, h) in &held {
+                    let q = secantus_pgplan::scalar::quote_identifier;
+                    let prefix = format!("{name}.");
                     for d in &h.descs {
-                        tree.push((d.clone(), format!("{d} depends on schema {name}")));
-                        if let Some((kind, key)) =
-                            h.relations.iter().find(|(k, r)| format!("{k} {r}") == *d)
-                        {
+                        tree.push((d.clone(), format!("{d} depends on schema {}", q(name))));
+                        if let Some((kind, key)) = h.relations.iter().find(|(k, r)| {
+                            let bare = r.strip_prefix(prefix.as_str()).unwrap_or(r);
+                            format!("{k} {}.{}", q(name), q(bare)) == *d
+                        }) {
                             let mut reached = self.member_dependants(kind, key, &members)?;
                             let mut stack: Vec<String> = vec![key.clone()];
                             while let Some(parent) = stack.pop() {
@@ -50863,7 +50871,10 @@ impl PgHandler {
                 if !depends.is_empty() && !cascade {
                     let message = match present.as_slice() {
                         [one] => {
-                            format!("cannot drop schema {one} because other objects depend on it")
+                            format!(
+                                "cannot drop schema {} because other objects depend on it",
+                                secantus_pgplan::scalar::quote_identifier(one)
+                            )
                         }
                         _ => "cannot drop desired object(s) because other objects depend on them"
                             .to_string(),

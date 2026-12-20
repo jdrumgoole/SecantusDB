@@ -7228,16 +7228,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       `type_oid_by_name`.
       Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
       Backlog-ID: RP-1929
-- [ ] **DROP ... CASCADE's notice names its dependents unquoted.** `drop
-      schema s cascade` over `s."Qy"` and `s."T"` notices `drop cascades to
-      type s.Qy` / `table s.T`; PostgreSQL 15.20 quotes each part as an
-      identifier needs (`getObjectDescription`,
-      `quote_qualified_identifier`): `type s."Qy"`, `table s."T"`. The
-      dependents' descriptions are built in `secantus-pg` (DROP SCHEMA's
-      walk), each kind by its own `format!`, so every object kind's
-      description needs the quoting, not only these two.
-      Verify: tests/backlog/test_rp_found_rp1222.py::test_drop_cascade_detail_quotes_names
-      Backlog-ID: RP-1945
 
 ## Found while working RP-1394 (2026-12-03)
 
