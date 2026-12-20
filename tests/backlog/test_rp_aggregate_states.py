@@ -5,7 +5,8 @@ that overflows is an error (RP-1509). Those three, and the order of a
 streamed join over a searched one (RP-1510), interval arithmetic past its
 range (RP-1511), a timestamp `array_agg` collects (RP-1512) and a qualified
 state function (RP-1513) were found working RP-1227; a user aggregate
-with no schema of its own (RP-2002, open) was found working RP-1513. Every answer is
+with no schema of its own (RP-2002, the part still open: an
+aggregate dropped with its state function's schema) was found working RP-1513. Every answer is
 PostgreSQL 15.20's, measured on a private cluster."""
 
 from __future__ import annotations
@@ -261,12 +262,12 @@ def test_a_qualified_state_or_final_function_is_a_dependency(pg: Any) -> None:
         pg.execute("drop schema rp1513b cascade")
 
 
-@pytest.mark.backlog("RP-2002")
+@pytest.mark.backlog_fixed("RP-2002")
 def test_a_user_aggregate_lives_in_its_schema(pg: Any) -> None:
     """PostgreSQL 15.20 finds `rp1513c.agg` by `regproc`, and `DROP SCHEMA
     ... CASCADE` drops the aggregate with its schema, so it can be made
-    again. Here an aggregate has no schema: the cast is 42883, and the
-    aggregate outlives its schema, so making it again is 42723."""
+    again. An aggregate had no schema: the cast was 42883, and the
+    aggregate outlived its schema, so making it again was 42723."""
     pg.execute("drop schema if exists rp1513c cascade")
     make = "create aggregate rp1513c.agg(int) (sfunc = int4pl, stype = int, initcond = '0')"
     for _ in range(2):
@@ -277,3 +278,31 @@ def test_a_user_aggregate_lives_in_its_schema(pg: Any) -> None:
             assert got == ("ok", [("rp1513c.agg",)])
         finally:
             pg.execute("drop schema rp1513c cascade")
+
+
+@pytest.mark.backlog("RP-2002")
+def test_an_aggregate_goes_with_its_state_functions_schema(pg: Any) -> None:
+    """An aggregate depends on its state function (`pg_depend`, normal), so
+    PostgreSQL 15.20's `DROP SCHEMA q CASCADE` of the function's schema
+    drops the aggregate too, and it can be made again. Here the aggregate
+    stays behind, naming a function that is gone."""
+    pg.execute("drop schema if exists rp2002q cascade")
+    pg.execute("drop aggregate if exists rp2002_agg(int)")
+    pg.execute("create schema rp2002q")
+    pg.execute(
+        "create function rp2002q.addsq(int, int) returns int"
+        " language sql immutable as 'select $1 + $2 * $2'"
+    )
+    try:
+        pg.execute(
+            "create aggregate rp2002_agg(int) (sfunc = rp2002q.addsq, stype = int, initcond = '0')"
+        )
+        pg.execute("drop schema rp2002q cascade")
+        left = pg_answer(
+            pg,
+            "select count(*)::int from pg_aggregate where aggfnoid::text = 'rp2002_agg'",
+        )
+        assert left == ("ok", [(0,)])
+    finally:
+        pg.execute("drop schema if exists rp2002q cascade")
+        pg.execute("drop aggregate if exists rp2002_agg(int)")

@@ -9032,8 +9032,9 @@ fn plan_create_operator(d: &pg_query::protobuf::DefineStmt) -> Result<Statement>
 /// moving-aggregate functions) is accepted and has nothing to do here; what
 /// would change an answer and is not implemented is refused by name.
 fn plan_create_aggregate(d: &pg_query::protobuf::DefineStmt) -> Result<Statement> {
-    let (_, name) = split_qualified_type_name(&d.defnames)?;
+    let (schema, name) = split_qualified_type_name(&d.defnames)?;
     let mut def = user_agg::UserAggregate {
+        schema,
         name,
         ..Default::default()
     };

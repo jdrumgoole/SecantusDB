@@ -1607,8 +1607,18 @@ fn tables_only(n: &pg_query::protobuf::Node) -> bool {
                     })
                 })
         }
+        // A join's ON is checked here too: `walk_expr` does not descend
+        // into a FROM item, so `on e8.a = $1` went unseen and the body ran
+        // once with no parameters (42P02 `there is no parameter $1`).
         Some(N::JoinExpr(j)) => {
-            j.larg.as_deref().is_some_and(tables_only) && j.rarg.as_deref().is_some_and(tables_only)
+            j.larg.as_deref().is_some_and(tables_only)
+                && j.rarg.as_deref().is_some_and(tables_only)
+                && !j.quals.as_deref().is_some_and(|q| {
+                    contains(q, &|n| {
+                        matches!(n, N::ParamRef(_) | N::SubLink(_))
+                            || (matches!(n, N::FuncCall(_)) && !immutable_call(n))
+                    })
+                })
         }
         _ => false,
     }
@@ -1762,6 +1772,12 @@ mod tests {
         assert_eq!(Late::Avg.over(&[], SumOf::Int), Some(Bson::Null));
         // Only 32-bit integers are summed here.
         assert_eq!(Late::Sum.over(&[&Bson::Int64(1)], SumOf::Int), None);
+    }
+
+    #[test]
+    fn a_join_on_reading_the_outer_row_is_left_alone() {
+        assert!(rewrite("select 1 from e e9 join e e8 on e8.a = $1 where e9.a = $1").is_none());
+        assert!(rewrite("select 1 from e e9 join e e8 on e8.a = e9.a where e9.a = $1").is_some());
     }
 
     #[test]

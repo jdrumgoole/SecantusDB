@@ -25,6 +25,8 @@ use crate::{Error, Result};
 /// One aggregate, as `CREATE AGGREGATE` declared it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UserAggregate {
+    /// The schema it lives in; `None` is `public` (`pg_proc.pronamespace`).
+    pub schema: Option<String>,
     pub name: String,
     /// The declared argument types (`int4`, `anyelement`).
     pub arg_types: Vec<String>,

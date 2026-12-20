@@ -1740,26 +1740,24 @@ per query.
       Verify: tests/backlog/test_rp_sort_ties.py::test_a_join_of_no_equality_runs_in_the_plans_order
       Backlog-ID: RP-2128
 
-- [ ] **A user aggregate has no schema.** `create aggregate s.agg(int)
-      (sfunc = int4pl, stype = int, initcond = '0')` stores the aggregate
-      by its bare name (`plan_create_aggregate` drops the schema
-      `split_qualified_type_name` reads), so `'s.agg'::regproc` is 42883,
-      `pg_aggregate.aggfnoid::text` prints a number, and `drop schema s
-      cascade` leaves the aggregate behind: making it again is 42723
-      `function "agg" already exists`. PostgreSQL 15.20 finds it, prints
-      `s.agg`, and drops it with its schema. The same cascade drops an
-      aggregate's state or final function in that schema and leaves the
-      aggregate naming a function that is gone (`aggtransfn::text` then the
-      stored text); PostgreSQL drops the aggregate with it. A dependency
-      message names an aggregate, and a function off the path, bare
-      (`function addsq(integer,integer)`) where PostgreSQL qualifies it
-      (`q2.addsq(integer,integer)`, `getObjectDescription`). And a bare
-      `sfunc = f` is found in any schema, on the path or not: PostgreSQL's
-      `LookupFuncName` searches the path (42883 otherwise) and records the
-      function's oid, so a later `search_path` does not move it; the
-      faithful fix keys the aggregate, and its state and final functions,
-      by schema as `pg_proc` does. Found working RP-1513 (2026-12-04).
-      Verify: tests/backlog/test_rp_aggregate_states.py::test_a_user_aggregate_lives_in_its_schema
+- [ ] **A user aggregate does not depend on its state or final function.**
+      Since 2026-12-20 an aggregate lives in its schema (`'s.agg'::regproc`
+      finds it, `pg_proc.pronamespace` is its schema's, and `drop schema s
+      cascade` drops it). What is left: a `DROP SCHEMA ... CASCADE` of the
+      schema holding its state or final function leaves the aggregate
+      behind, naming a function that is gone (`aggtransfn::text` then the
+      stored text); PostgreSQL 15.20 drops the aggregate with it
+      (`pg_depend`, normal). A dependency message names a function off the
+      path bare (`function addsq(integer,integer)`) where PostgreSQL
+      qualifies it (`q2.addsq(integer,integer)`, `getObjectDescription`).
+      A bare `sfunc = f` is found in any schema, on the path or not:
+      PostgreSQL's `LookupFuncName` searches the path (42883 otherwise) and
+      records the function's oid, so a later `search_path` does not move it.
+      And `DROP AGGREGATE s.agg(int)` matches by the bare name, in any
+      schema. The faithful fix records the aggregate's state and final
+      functions by oid, as `pg_aggregate` does. Found working RP-1513
+      (2026-12-04).
+      Verify: tests/backlog/test_rp_aggregate_states.py::test_an_aggregate_goes_with_its_state_functions_schema
       Backlog-ID: RP-2002
 
 ## Found by a CI run (2026-11-07)
@@ -5256,15 +5254,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1363.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **`MERGE` refuses a three-part column reference to its target.**
-      `merge into w using (values (1)) q(a) on public.w.id = q.a when
-      matched then delete` is `MERGE 1` on PostgreSQL 15.20; here it is
-      42P01 `invalid reference to FROM-clause entry for table "w"`, and
-      the same for `s.w.id` after `merge into s.w`. `merge::plan` gives
-      the target an alias in the queries it builds, which hides the
-      relation from `schema_refs::check`.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_merge_three_part_reference
-      Backlog-ID: RP-1664
 - [ ] **Some statements accept a missing relation.** `alter sequence sq
       owned by nosuch.a`, `grant usage on sequence nosuch to public`,
       `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
@@ -5314,18 +5303,6 @@ rolls back.
       as there, since RP-1363.)
       Verify: tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name
       Backlog-ID: RP-1657
-- [ ] **`CREATE RULE` does not find some of PostgreSQL's own relations, or their rules.**
-      A rule on `information_schema.tables` is `CREATE RULE` on PostgreSQL
-      15.20, on `pg_class_oid_index` 42809 `"pg_class_oid_index" is an
-      index`, and on `pg_toast.pg_toast_1255` 42809 `relation
-      "pg_toast_1255" cannot have rules`; here each is 42P01
-      (`plan_create_rule` keeps only the relation's `relname`). The rules
-      `initdb` makes, which `pg_rewrite` lists, are not found by name
-      either: `create rule pg_settings_u ... to pg_settings` is 42710 there
-      and `CREATE RULE` here, and `drop rule pg_settings_u on pg_settings`
-      is `DROP RULE` there and 42704 here.
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_rule_on_postgresqls_own_relation
-      Backlog-ID: RP-1658
 
 ## Found while working RP-1370 (2026-12-01)
 
@@ -5343,18 +5320,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       there.
       Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
       Backlog-ID: RP-1693
-- [ ] **A view's, materialized view's or sequence's comment is kept by its
-      name.** After `comment on view v is 'old'`, `drop view v` and a new
-      `create view v`, `obj_description('v'::regclass)` is `old` here and
-      NULL on PostgreSQL 15.20; a dropped materialized view's is on a new
-      table of its name too, and `alter view v rename to w` loses it
-      (`old` there). A sequence's is never read back: `relation_oids_of`,
-      which resolves the names in `COMMENT_COLLECTION`, lists none.
-      PostgreSQL keeps each by the relation's oid (`pg_description`), and
-      deletes it with the relation; an index's comment is kept so here
-      (RP-923), and a user-defined type's on its catalog document (RP-1399).
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_sequence_comment_is_read_back, tests/backlog/test_rp_found_rp1370.py::test_comment_follows_its_relation
-      Backlog-ID: RP-1695
 - [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
       `create type pg_temp.c as (a int)`, `'pg_temp.c'::regclass` is 42P01
       `relation "pg_temp.c" does not exist` and `to_regclass('pg_temp.c')`
@@ -6560,14 +6525,6 @@ a bare expression. The gap tests are in
       pulled up and the join made inner (the rows are the same, 300).
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
-
-- [ ] **A correlated reference in a subquery's JOIN ON beside one in its
-      WHERE raises 42P02.** `select count(*) from e where exists (select
-      1 from e e9 join e e8 on e8.a = e.a where e9.a = e.a)` raises `there
-      is no parameter $1`; PostgreSQL 15.20 answers 1000. Either reference
-      alone is answered.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_subquery_reads_the_outer_row_in_its_on_and_its_where
-      Backlog-ID: RP-1977
 
 - [ ] **`anyarray || NULL` of the element type drops the element.**
       `select array['v1'] || null::text` is `{v1}` here and `{v1,NULL}` on
