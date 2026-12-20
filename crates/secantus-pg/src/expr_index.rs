@@ -174,11 +174,13 @@ impl PgHandler {
 
     /// `table`'s expression indexes, planned. One a failed CONCURRENTLY
     /// build left is not among them: no write keys it, and no plan reads
-    /// it (RP-1454).
+    /// it (RP-1454). They are what a write keys, so they are read from the
+    /// catalog a write sees -- the committed one with the transaction's own
+    /// changes, not its data snapshot (RP-1775).
     pub(crate) fn expr_indexes(&self, def: &TableDef) -> PgWireResult<Vec<ExprIndex>> {
         let indexes = self
             .storage
-            .list_indexes_shared(self.db(), &def.name)
+            .list_write_indexes(self.db(), &def.name)
             .map_err(|e| Self::storage_err("could not list the indexes", e))?;
         let mut out = Vec::new();
         for ix in indexes
