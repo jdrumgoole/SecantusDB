@@ -187,8 +187,11 @@ weekly validation green on a dispatch.
      The test now prints the cancel's trace window when the bound is
      missed, so a red run says where the time went;
    - the two memory tests: 6 of 6 each (run 50559357470), on RP-2133's fix
-     (#3856). The slope at 24,000 sessions is being measured
-     (`loop/p0-memory2`): it decides leak or allocator retention;
+     (#3856). Retention, not a leak (run 50565065405, three rounds): the
+     server's growth over its start was 1.6-3.1 MB at 1,500 sessions and
+     4.6-5.8 MB at 24,000, flat from 4,500 on (16x the sessions, about 2x
+     the memory); `array_agg` rose 37-41 on the first rounds, then 0-2 a
+     round;
    - the yield counts: the four sighted parametrisations 30 of 30 each
      (run 50559421065) and the whole file 8 of 8 under xdist (run
      50559424351), mongod 8.2.12. Not reproduced in 152 rounds; the MongoDB
