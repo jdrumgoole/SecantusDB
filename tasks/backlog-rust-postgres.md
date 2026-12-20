@@ -7274,18 +7274,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1449.py::test_a_partitions_inherited_column_is_refused_by_name
       Backlog-ID: RP-1963
 
-- [ ] **ALTER COLUMN TYPE to a type that does not exist is 42804.** `alter
-      table t alter column x type nosuchtype` is 42804 `column "x" cannot
-      be cast automatically to type nosuchtype` here; PostgreSQL 15.20
-      looks the type up in `ATPrepAlterColumnType` and says 42704 `type
-      "nosuchtype" does not exist`. The lookup comes after the inherited
-      and partition-key checks there, so over a partition key column the
-      42P16 wins (`refuse_partition_key_change` runs in the executor, after
-      the planner's 42804 today). The shell-type case is RP-1380's find
-      beside it.
-      Verify: tests/backlog/test_rp_found_rp1449.py::test_alter_column_type_to_an_unknown_type_is_42704
-      Backlog-ID: RP-1964
-
 - [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
       by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
       `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints

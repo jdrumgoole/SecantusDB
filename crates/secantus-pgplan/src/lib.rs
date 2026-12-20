@@ -11310,14 +11310,6 @@ fn plan_alter_action(
             let Some(N::ColumnDef(cd)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else {
                 return Err(Error::Parse("ALTER COLUMN TYPE without a type".into()));
             };
-            // `USING <expr>` computes the new value from the row instead of
-            // casting the old one, so the automatic-cast rule does not apply.
-            // `ATPrepAlterColumnType` transforms it whatever rows the table
-            // holds (RP-815).
-            if let Some(raw) = cd.raw_default.as_deref() {
-                optype::table_expression(raw, &schemas::split_key(table).1, def)?;
-            }
-            let using = cd.raw_default.as_deref().map(deparse_expr).transpose()?;
             let ty = cd
                 .type_name
                 .as_ref()
@@ -11327,6 +11319,33 @@ fn plan_alter_action(
             let current = def
                 .column(&cmd.name)
                 .ok_or_else(|| Error::UndefinedColumn(cmd.name.clone()))?;
+            // `ATPrepAlterColumnType` refuses a partition key column (42P16)
+            // and then looks the new type up (`typenameTypeIdAndMod`), before
+            // the collation, the USING clause and the cast: 42704.
+            if partitions::key_uses_column(def, &cmd.name) {
+                return Err(Error::Sqlstate(
+                    "42P16",
+                    format!(
+                        "cannot alter column \"{}\" because it is part of the partition key of relation \"{}\"",
+                        cmd.name,
+                        schemas::split_key(&def.name).1
+                    ),
+                ));
+            }
+            if domains::user_domain(&ty).is_none() && !column_type_exists(&ty) {
+                return Err(Error::UndefinedObject(format!(
+                    "type \"{}\" does not exist",
+                    pgtypes::user_type_catalog_name(&ty)
+                )));
+            }
+            // `USING <expr>` computes the new value from the row instead of
+            // casting the old one, so the automatic-cast rule does not apply.
+            // `ATPrepAlterColumnType` transforms it whatever rows the table
+            // holds (RP-815).
+            if let Some(raw) = cd.raw_default.as_deref() {
+                optype::table_expression(raw, &schemas::split_key(table).1, def)?;
+            }
+            let using = cd.raw_default.as_deref().map(deparse_expr).transpose()?;
             // `ATPrepAlterColumnType` takes the new `attcollation` from
             // `GetColumnDefCollation(NULL, def, targettype)`: the clause's
             // collation, looked up first (42704) and refused over a type with
