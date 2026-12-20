@@ -476,15 +476,15 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                 // ORDER BY's first, then the rest in their own order
                 // (RP-1162).
                 let mut at: Vec<usize> = Vec::new();
+                // Not a functionally dependent column (RP-2147): the plan
+                // groups by the written keys.
+                let written = agg.written_group_keys().len();
                 for o in &agg.order {
-                    if o.group_index < agg.group_by.len() && !at.contains(&o.group_index) {
+                    if o.group_index < written && !at.contains(&o.group_index) {
                         at.push(o.group_index);
                     }
                 }
-                at.extend(
-                    (0..agg.group_by.len())
-                        .filter(|i| !agg.order.iter().any(|o| o.group_index == *i)),
-                );
+                at.extend((0..written).filter(|i| !agg.order.iter().any(|o| o.group_index == *i)));
                 let joined = source_sub.as_ref().and_then(|sub| match sub.plan.as_ref() {
                     Statement::JoinRows(j) => Some(&j.tree),
                     _ => None,
@@ -959,6 +959,10 @@ pub(crate) fn group_aggregate_over_sort(
     let mut sort_keys: Vec<String> = Vec::new();
     for (i, o) in agg.order.iter().enumerate() {
         let g = &agg.group_by[o.group_index];
+        // A functionally dependent column is no key of the plan (RP-2147).
+        if g.dependent {
+            continue;
+        }
         match texts {
             Some(t) => {
                 let text = &t[i];
@@ -982,7 +986,7 @@ pub(crate) fn group_aggregate_over_sort(
             }
         }
     }
-    for (i, g) in agg.group_by.iter().enumerate() {
+    for (i, g) in agg.written_group_keys().iter().enumerate() {
         if !agg.order.iter().any(|o| o.group_index == i) {
             group_keys.push(plain(g));
             if !fixed(i) {

@@ -5136,7 +5136,9 @@ impl PgHandler {
         // then (`pathkey_is_redundant`), so the Sort leaves it out, and
         // where every key is fixed the join's own path is in their order.
         let mut fixed = Vec::new();
-        for k in &agg.group_by {
+        // The written keys: a functionally dependent column is no key of
+        // the plan (RP-2147).
+        for k in agg.written_group_keys() {
             let (alias, column) = k.field.split_once(secantus_pgplan::joins::SEP)?;
             let i = scans.iter().position(|s| s.alias == alias)?;
             let scan = &scans[i];
@@ -5184,7 +5186,7 @@ impl PgHandler {
             }
         }
         let parts: Vec<&str> = by.split(", ").collect();
-        if parts.len() != agg.group_by.len() {
+        if parts.len() != agg.written_group_keys().len() {
             return None;
         }
         let sort_by: Vec<&str> = parts
@@ -5213,7 +5215,7 @@ impl PgHandler {
         }
         let mut aggs = costsize::AggCosts::simple(clause.calls, clause.finals);
         aggs.trans_per_tuple += costsize::CPU_OPERATOR_COST * f64::from(clause.arg_ops);
-        let nkeys = agg.group_by.len();
+        let nkeys = agg.written_group_keys().len();
         let hash = costsize::hashed_grouping_cost(join.1, rows, groups, nkeys, Some(aggs));
         let sort = sort_estimate(join, self.sort_gucs());
         let input = if sort_by.is_empty() { join } else { sort };
@@ -9469,7 +9471,8 @@ impl PgHandler {
             .planner_index_relations()
             .iter()
             .any(|ix| ix.table.name == sel.table);
-        let keys = &agg.group_by;
+        // The written keys, not a functionally dependent column (RP-2147).
+        let keys = agg.written_group_keys();
         // Each bare key's stored field.
         let stored = |k: &secantus_pgplan::GroupKey| stored_field(sel, &k.field);
         // A key an InitPlan's equality fixes is no pathkey: the parameter
