@@ -124,7 +124,7 @@ def test_a_repeat_above_an_outer_join_is_applied(dsn: str, sql: str, answer: Any
     assert _ask(dsn, sql) == answer
 
 
-@pytest.mark.backlog("RP-1636")
+@pytest.mark.backlog_fixed("RP-1636")
 @pytest.mark.parametrize(
     "sql",
     [
@@ -134,13 +134,13 @@ def test_a_repeat_above_an_outer_join_is_applied(dsn: str, sql: str, answer: Any
     ],
 )
 def test_a_sibling_items_name_is_an_invalid_reference(dsn: str, sql: str) -> None:
-    """42P01 for a name another FROM item has says so, with a HINT."""
+    """42P01 for a name another FROM item had said so, with a HINT."""
     assert _ask(dsn, sql) == _HIDDEN
 
 
-@pytest.mark.backlog("RP-1637")
+@pytest.mark.backlog_fixed("RP-1637")
 def test_an_on_names_the_outer_table_a_later_item_shadows(dsn: str) -> None:
-    """The inner ON's `e` is the outer query's, the only one in view there."""
+    """The inner ON's `e` was read as the outer query's, the only one in view there."""
     sql = (
         "select e.a, (select count(*) from (f1314 f join k1314 k on e.a = k.a)"
         " join (select 7 as a) e on e.a = k.a) from e1314 e where e.a in (7, 8) order by 1"

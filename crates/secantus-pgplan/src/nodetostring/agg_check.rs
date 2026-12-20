@@ -611,10 +611,11 @@ impl<'a> Analyzer<'a> {
             )
         });
         if qry.has_aggs && self_ref {
-            return pg_error(
+            return Err(AnalysisError::pg(
                 "42P19",
                 "aggregate functions are not allowed in a recursive query's recursive term",
-            );
+            )
+            .at(crate::nodetostring::nodefuncs::locate_agg_of_level(qry, 0)));
         }
         Ok(())
     }

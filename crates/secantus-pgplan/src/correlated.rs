@@ -463,8 +463,23 @@ pub(crate) fn walk_select_scoped(
                 {
                     from(side, outside, here, visit)?;
                 }
+                // An ON sees only its own join's sides and the levels
+                // around this one: `transformFromClauseItem` transforms it
+                // over the join's own namespace, and an earlier sibling is
+                // `p_lateral_only` there, so a qualifier only a sibling
+                // binds is an outer query's (RP-1637).
                 if let Some(q) = j.quals.as_deref_mut() {
-                    expr(q, here, visit)?;
+                    let sides = pg_query::protobuf::SelectStmt {
+                        from_clause: [j.larg.as_deref(), j.rarg.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .collect(),
+                        ..Default::default()
+                    };
+                    let mut on_scope = outside.to_vec();
+                    on_scope.extend(level_names(&sides));
+                    expr(q, &on_scope, visit)?;
                 }
                 Ok(())
             }

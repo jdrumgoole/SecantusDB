@@ -7263,17 +7263,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1449.py`.
 
-- [ ] **ALTER TABLE on a partition is refused as an ALTER VIEW.** `alter
-      table p1449a drop column y` (and `alter column y type bigint`) on a
-      partition of `p1449` is 0A000 `ALTER VIEW ... this action is not
-      supported yet` here; PostgreSQL 15.20 says 42P16 `cannot drop
-      inherited column "y"` (`cannot alter inherited column "y"`).
-      `refuse_partition_shape_change` in `partition.rs` has those messages,
-      but the statement never reaches it: the planner sees the partition as
-      the view over its parent it is installed as.
-      Verify: tests/backlog/test_rp_found_rp1449.py::test_a_partitions_inherited_column_is_refused_by_name
-      Backlog-ID: RP-1963
-
 - [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
       by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
       `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints
@@ -7702,25 +7691,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       pulled up here read one table (RP-411).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an exists over a join is pulled up]
       Backlog-ID: RP-1635
-- [ ] **A name a sibling FROM item hides has no HINT.** `select 1 from e
-      join k on e.a = k.a, f join k k2 on e.a = k2.a` is 42P01 `missing
-      FROM-clause entry for table "e"`; PostgreSQL 15.20's is `invalid
-      reference to FROM-clause entry for table "e"`, with the HINT `There
-      is an entry for table "e", but it cannot be referenced from this
-      part of the query.` (`errorMissingRTE`). So is a join nested on the
-      other side of a JOIN.
-      Verify: tests/backlog/test_rp_found_rp1314.py::test_a_sibling_items_name_is_an_invalid_reference
-      Backlog-ID: RP-1636
-- [ ] **An ON naming an outer query's table that a later item shadows is
-      42P01.** `select e.a, (select count(*) from (f join k on e.a = k.a)
-      join (select 7 as a) e on e.a = k.a) from e where e.a in (7, 8)` is
-      42P01 `missing FROM-clause entry for table "e"`; PostgreSQL 15.20
-      reads the inner ON's `e` as the outer query's, the only `e` in view
-      there, and the outer ON's as the subquery's, and answers (7, 1000)
-      and (8, 0). Where the name is taken for the local one is not yet
-      known.
-      Verify: tests/backlog/test_rp_found_rp1314.py::test_an_on_names_the_outer_table_a_later_item_shadows
-      Backlog-ID: RP-1637
 - [ ] **An equality repeated with and without its table's name is two
       clauses.** Over an analysed `g (x int, y text)`, `explain select g.y,
       k.b from g join k on g.x = k.a and x = k.a` prints `Hash Cond: ((g.x
@@ -7768,23 +7738,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       (`cte_walk::dependency_order`); the planner does not.
       Verify: tests/backlog/test_rp_found_rp1361.py::test_with_recursive_forward_reference
       Backlog-ID: RP-1646
-- [ ] **A recursive query's own errors have no position.** A recursive
-      term that changes a column's type (42804) or holds an aggregate
-      (42P19), and an item not of the recursive form (42P19), are
-      positioned on PostgreSQL (at the column, the aggregate and the item's
-      name); here they have none. `recursive_select_refusal` sends the
-      location an analysis error has, so what is missing is `.at(...)` in
-      `analyze_cte_target_list`, `agg_check.rs` and `cte_walk.rs`.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_recursive_query_errors_positioned
-      Backlog-ID: RP-1647
-- [ ] **An error in a PL/pgSQL block's own DDL may lack its internal
-      query.** `do $$ begin create table t2(x nosuchtype); end $$` reports
-      internal query `create table t2(x nosuchtype)` and internal position
-      19 on PostgreSQL; here the 42704 has neither. A `CREATE RULE`
-      statement's refusal is the same, though one run by `EXECUTE` has
-      both, and so does a `CREATE VIEW` statement's.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_plpgsql_ddl_error_internal_query
-      Backlog-ID: RP-1648
 - [ ] **A view over a temporary table is made permanent.** `create temp
       table tt(p int); create view v as select p from tt` makes a temporary
       view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a

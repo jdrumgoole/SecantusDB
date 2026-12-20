@@ -7688,7 +7688,7 @@ fn plan_node(
                     resolve_signature_types(ow, lookup)?;
                 }
             }
-            plan_rename(&r)
+            plan_rename(&r, lookup)
         }
         N::AlterDatabaseStmt(a) => {
             let mut options = Vec::new();
@@ -10557,9 +10557,12 @@ fn plan_alter_table(
         .ok_or_else(|| Error::Parse("ALTER TABLE without a relation".into()))?;
     let table = relation.relname.clone();
     // `ALTER VIEW`, and `ALTER TABLE` naming a view (PostgreSQL takes the
-    // forms that make sense for one either way).
+    // forms that make sense for one either way). A partition is read as a
+    // view over its parent, but it is a table: its ALTER TABLE is planned
+    // as one, and the executor refuses the shape changes by name (RP-1963).
+    let partition = || lookup(&table).is_some_and(|d| d.extra.get_str("partition_of").is_ok());
     if a.objtype == ObjectType::ObjectView as i32
-        || (a.objtype == ObjectType::ObjectTable as i32 && is_view(&table))
+        || (a.objtype == ObjectType::ObjectTable as i32 && is_view(&table) && !partition())
     {
         return plan_alter_view(a, &table);
     }
@@ -12827,7 +12830,10 @@ fn constraint_mentions(expression: &str, column: &str) -> bool {
 }
 
 /// `ALTER TABLE ... RENAME TO` and `... RENAME COLUMN ... TO`.
-fn plan_rename(r: &pg_query::protobuf::RenameStmt) -> Result<Statement> {
+fn plan_rename(
+    r: &pg_query::protobuf::RenameStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Result<Statement> {
     if let Some(routine) = alter_routine::plan_rename(r) {
         return routine;
     }
@@ -12908,9 +12914,12 @@ fn plan_rename(r: &pg_query::protobuf::RenameStmt) -> Result<Statement> {
         .as_ref()
         .ok_or_else(|| Error::Parse("RENAME without a relation".into()))?;
     let table = relation.relname.clone();
+    // A partition is read as a view over its parent, but it is a table: its
+    // renames, and its columns', are a table's (RP-1963).
+    let partition = lookup(&table).is_some_and(|d| d.extra.get_str("partition_of").is_ok());
     let on_view = ObjectType::try_from(r.relation_type) == Ok(ObjectType::ObjectView)
         || ObjectType::try_from(r.rename_type) == Ok(ObjectType::ObjectView)
-        || is_view(&table);
+        || (is_view(&table) && !partition);
     let table_form = ObjectType::try_from(r.rename_type) == Ok(ObjectType::ObjectTable)
         || (ObjectType::try_from(r.rename_type) == Ok(ObjectType::ObjectColumn)
             && ObjectType::try_from(r.relation_type) == Ok(ObjectType::ObjectTable));
@@ -30602,6 +30611,59 @@ fn foreign_qualifier(s: &pg_query::protobuf::SelectStmt) -> Option<String> {
     }
     if found.is_some() {
         return found;
+    }
+    // An ON sees only its own join's sides, never a sibling FROM item (an
+    // earlier one is `p_lateral_only` while it is transformed): a qualifier
+    // only a sibling or a later item binds there is the enclosing query's,
+    // when one has it (RP-1637). With none it stays the planner's 42P01.
+    fn scoped_on(
+        item: &pg_query::protobuf::Node,
+        outer_has: &dyn Fn(&str) -> bool,
+        found: &mut Option<String>,
+    ) {
+        let Some(N::JoinExpr(j)) = item.node.as_ref() else {
+            return;
+        };
+        for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+            scoped_on(side, outer_has, found);
+        }
+        let Some(q) = j.quals.as_deref() else {
+            return;
+        };
+        let mut sides = Vec::new();
+        let mut hidden = Vec::new();
+        for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+            collect_visible_names(side, &mut sides);
+            collect_from_names(side, &mut hidden);
+        }
+        sides.extend(hidden.into_iter().filter(|h| !outer_has(h)));
+        let mut q = q.clone();
+        let _ = walk_expr(&mut q, &mut |node| {
+            if found.is_some() {
+                return Ok(());
+            }
+            if let Some(N::ColumnRef(c)) = node.node.as_ref() {
+                if let Some(N::String(qual)) = c
+                    .fields
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|i| c.fields[i].node.as_ref())
+                {
+                    if !sides.contains(&qual.sval) && outer_has(&qual.sval) {
+                        let col = column_ref_name(c).unwrap_or_default();
+                        *found = Some(format!("{}.{col}", qual.sval));
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut on_found = None;
+    for item in &s.from_clause {
+        scoped_on(item, &outer_has, &mut on_found);
+    }
+    if on_found.is_some() {
+        return on_found;
     }
     // A derived table in FROM (not LATERAL) sees only its own FROM and the
     // queries ENCLOSING this subquery -- so a qualifier its own FROM does not

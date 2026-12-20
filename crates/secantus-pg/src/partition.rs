@@ -1414,15 +1414,19 @@ impl PgHandler {
         action: &secantus_pgplan::AlterTableAction,
     ) -> PgWireResult<()> {
         use secantus_pgplan::AlterTableAction as A;
-        let message = match action {
-            A::AddColumn { .. } => "cannot add column to a partition".to_string(),
-            A::DropColumn { name, .. } => format!("cannot drop inherited column \"{name}\""),
-            A::AlterType { column, .. } => {
-                format!("cannot alter inherited column \"{column}\"")
+        let (code, message) = match action {
+            // `ATPrepAddColumn`: ERRCODE_WRONG_OBJECT_TYPE.
+            A::AddColumn { .. } => ("42809", "cannot add column to a partition".to_string()),
+            A::DropColumn { name, .. } => {
+                ("42P16", format!("cannot drop inherited column \"{name}\""))
             }
+            A::AlterType { column, .. } => (
+                "42P16",
+                format!("cannot alter inherited column \"{column}\""),
+            ),
             _ => return Ok(()),
         };
-        Err(user_err("42P16", message))
+        Err(user_err(code, message))
     }
 
     /// RENAME COLUMN on a partitioned table: PostgreSQL's key holds the
