@@ -766,6 +766,9 @@ pub enum Statement {
     DropTrigger {
         name: String,
         table: String,
+        /// The table as written, schema included (`NameListToString`), for
+        /// the `IF EXISTS` notice.
+        written_table: String,
         if_exists: bool,
     },
     /// `CREATE [OR REPLACE] AGGREGATE name (args) (SFUNC = ..., STYPE = ...)`.
@@ -858,6 +861,9 @@ pub enum Statement {
     DropRule {
         table: String,
         name: String,
+        /// The table as written, schema included (`NameListToString`), for
+        /// the `IF EXISTS` notice.
+        written_table: String,
         if_exists: bool,
     },
     /// `DROP CAST [IF EXISTS] (source AS target)`.
@@ -31988,6 +31994,9 @@ pub enum PolicyChange {
     Drop {
         name: String,
         table: String,
+        /// The table as written, schema included (`NameListToString`), for
+        /// the `IF EXISTS` notice.
+        written_table: String,
         if_exists: bool,
     },
 }
@@ -50123,6 +50132,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
         return Ok(Statement::DropRule {
             table: table.clone(),
             name: name.clone(),
+            written_table: parts[..parts.len() - 1].join("."),
             if_exists: d.missing_ok,
         });
     }
@@ -50191,13 +50201,20 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
                 _ => None,
             })
             .unwrap_or_default();
-        let (name, table) = parts
+        let (name, table, written_table) = parts
             .split_last()
-            .map(|(n, t)| (n.clone(), t.last().cloned().unwrap_or_default()))
+            .map(|(n, t)| {
+                (
+                    n.clone(),
+                    t.last().cloned().unwrap_or_default(),
+                    t.join("."),
+                )
+            })
             .unwrap_or_default();
         return Ok(Statement::Policy(PolicyChange::Drop {
             name,
             table,
+            written_table,
             if_exists: d.missing_ok,
         }));
     }
@@ -50441,6 +50458,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
         return Ok(Statement::DropTrigger {
             name: name.clone(),
             table: table.clone(),
+            written_table: parts[..parts.len() - 1].join("."),
             if_exists: d.missing_ok,
         });
     }

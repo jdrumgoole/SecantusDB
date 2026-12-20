@@ -26186,13 +26186,14 @@ impl PgHandler {
             P::Drop {
                 name,
                 table,
+                written_table,
                 if_exists,
             } => {
                 if self.rule_relation_kind(&table)?.is_none() {
                     if if_exists {
                         self.notice(
                             "00000",
-                            format!("relation \"{table}\" does not exist, skipping"),
+                            format!("relation \"{written_table}\" does not exist, skipping"),
                             None,
                         );
                         return Ok(());
@@ -26203,9 +26204,9 @@ impl PgHandler {
                     if if_exists {
                         self.notice(
                             "00000",
+                            // `NameListToString`: the table as written.
                             format!(
-                                "policy \"{name}\" for relation \"{}\" does not exist, skipping",
-                                secantus_pgplan::schemas::relname_of(&table)
+                                "policy \"{name}\" for relation \"{written_table}\" does not exist, skipping"
                             ),
                             None,
                         );
@@ -51281,8 +51282,9 @@ impl PgHandler {
             Statement::DropRule {
                 table,
                 name,
+                written_table,
                 if_exists,
-            } => self.drop_rule(&table, &name, if_exists),
+            } => self.drop_rule(&table, &name, &written_table, if_exists),
             Statement::DropSkipped(tag) => Ok(vec![Response::Execution(Tag::new(tag))]),
             Statement::CreateEventTrigger {
                 name,
@@ -56231,9 +56233,10 @@ impl PgHandler {
             Statement::DropTrigger {
                 name,
                 table,
+                written_table,
                 if_exists,
             } => {
-                self.drop_trigger(&name, &table, if_exists)?;
+                self.drop_trigger(&name, &table, &written_table, if_exists)?;
                 Ok(vec![Response::Execution(Tag::new("DROP TRIGGER"))])
             }
             Statement::CreateIndex(ci) => {

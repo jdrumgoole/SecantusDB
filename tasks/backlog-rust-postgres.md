@@ -5273,14 +5273,6 @@ rolls back.
       without its schema; here nothing.
       Verify: tests/backlog/test_rp_found_rp1363.py::test_alter_if_exists_notice
       Backlog-ID: RP-1665
-- [ ] **A `DROP ... IF EXISTS` notice loses the schema its table was
-      written with.** `drop trigger if exists zz on s.w` sends `trigger
-      "zz" for relation "s.w" does not exist, skipping` on PostgreSQL
-      15.20 (`NameListToString`, so as written; `DROP RULE` and `DROP
-      POLICY` the same); here it is `relation "w"`. The plan carries only
-      the table's key, which a name the path resolved has too.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_drop_if_exists_notice_names_the_table_as_written
-      Backlog-ID: RP-1666
 - [ ] **Some statements accept a missing relation.** `alter sequence sq
       owned by nosuch.a`, `grant usage on sequence nosuch to public`,
       `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
