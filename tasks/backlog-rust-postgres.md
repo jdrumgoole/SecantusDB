@@ -3522,17 +3522,20 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_a_plain_aggregate_under_an_order_by_is_priced
       Backlog-ID: RP-2142
 
-- [ ] **EXPLAIN VERBOSE of a plain aggregate other than `count` is
-      unpriced.** `explain verbose select max(a) from n` prints the
-      `Aggregate` and its `Seq Scan on public.n` at zeros, as does
-      `count(*), max(a)`; PostgreSQL 15.20 prints `Aggregate
-      (cost=1.50..1.51 rows=1 width=4)` over `Seq Scan on public.n
-      (cost=0.00..1.40 rows=40 width=4)`. Without VERBOSE the same plan is
-      priced, and `explain verbose select count(*) from n` is too: the
-      pricing of a plain aggregate other than a count reads the tree
-      before, or without, VERBOSE's `Output` lines. Found while working
-      RP-2142.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a plain max is priced under verbose]
+- [ ] **EXPLAIN VERBOSE of a `min` or `max` an index returns first is the
+      plain Aggregate, unpriced.** `explain verbose select max(a) from k`
+      (`k_pkey` on `a`) prints `Aggregate (cost=0.00..0.00 rows=0
+      width=0)` with `Output: max(a)` over a zero `Seq Scan on public.k`;
+      PostgreSQL 15.20 prints `preprocess_minmax_aggregates`' `Result
+      (cost=0.32..0.33 rows=1 width=4)`, `Output: $0`, over `InitPlan 1
+      (returns $0)`: a `Limit` with `Output: k.a` over `Index Only Scan
+      Backward using k_pkey on public.k`, `Output: k.a`, `Index Cond: (k.a
+      IS NOT NULL)`. Without VERBOSE the InitPlan form is drawn
+      (RP-1494); under VERBOSE it is declined, since the drawing carries
+      none of its nodes' `Output` lines or qualified names. A plain `min`,
+      `max`, `sum` or `avg` over the cheapest scan is priced under VERBOSE
+      since this item's first part. Found while working RP-2142.
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a verbose max over an index is its initplan]
       Backlog-ID: RP-2145
 
 - [ ] **EXPLAIN of an aggregate over a FROM function is unpriced.**
@@ -3585,8 +3588,6 @@ a regression test.
       - a set-returning function: `ProjectSet` over `Result`;
       - `(values (1,2)) s(a,b)`: `Result`;
       - the whole row, `select s`: `Result`;
-      - `count(*)` over it: `Aggregate` over `Result` (here over `Subquery
-        Scan on *one*`);
       - `group by a`: `GroupAggregate`, `Group Key: 1`, over `Result`;
       - a CTE with column aliases, `with c(x) as (select 1)`: `Result`;
       - two of them, `(select 1 as a) s, (select 2 as b) t`: `Result`
