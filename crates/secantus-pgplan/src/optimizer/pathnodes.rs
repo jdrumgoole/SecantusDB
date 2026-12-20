@@ -233,6 +233,9 @@ pub struct PlannerInfo {
     pub eq_classes: Vec<EquivalenceClass>,
     /// The ORDER BY, as pathkeys (`query_pathkeys`).
     pub query_pathkeys: Vec<PathKey>,
+    /// The place in the ORDER BY of each of [`Self::query_pathkeys`]: the
+    /// keys `pathkey_is_redundant` did not drop, which a Sort prints.
+    pub order_kept: Vec<usize>,
     /// The fraction of the rows the query is expected to fetch
     /// (`tuple_fraction`): 1 for all, below 1 under a LIMIT.
     pub tuple_fraction: f64,

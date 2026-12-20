@@ -1282,6 +1282,11 @@ pub(crate) fn cte_plans_cost() -> Option<f64> {
     })
 }
 
+/// Whether a CTE's plan was drawn for the EXPLAIN running.
+pub(crate) fn cte_plans_pending() -> bool {
+    CTE_PLANS.with(|p| !p.borrow().is_empty())
+}
+
 /// Run `explain`, an EXPLAIN that leaves its tree with [`capture_tree`].
 pub(crate) fn capturing_tree(explain: impl FnOnce()) -> Option<PlanNode> {
     let outer = CAPTURED_TREE.with(|c| c.borrow_mut().replace(None));

@@ -70,7 +70,7 @@ def test_the_hash_functions_hash_under_a_nondeterministic_collation(dsn: str) ->
     ) == ["CREATE COLLATION", [(True, 6114878613555879726, True)]]
 
 
-@pytest.mark.backlog("RP-1837")
+@pytest.mark.backlog_fixed("RP-1837")
 def test_a_hash_index_scan_is_never_index_only(dsn: str) -> None:
     """A hash index returns no tuples (`amcanreturn` is NULL), so the plan
     is an Index Scan; here it is an Index Only Scan."""

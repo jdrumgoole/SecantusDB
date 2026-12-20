@@ -17,7 +17,7 @@ use crate::planner_catalog::ServerCatalog;
 use crate::PgHandler;
 
 /// The mode the server runs in, read once.
-fn mode() -> PlannerMode {
+pub(crate) fn mode() -> PlannerMode {
     static MODE: OnceLock<PlannerMode> = OnceLock::new();
     *MODE.get_or_init(|| match PlannerMode::from_env() {
         Ok(m) => m,
