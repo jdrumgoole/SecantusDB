@@ -1,0 +1,61 @@
+{# The document editor. htmx loads it into ``#modal``.
+
+   The text is canonical Extended JSON: every value says its type
+   ({"$numberInt": "5"}, {"$numberLong": "5"}, {"$numberDouble": "5.0"}), so
+   a document saved untouched is stored exactly as it was. The relaxed form
+   ({"n": 5}) may be typed too.
+
+   ``loaded`` says which document this editor was opened on; a save is
+   refused if the stored document is no longer that one. The request's
+   token is the ``X-Admin-Token`` header htmx adds (``hx-headers`` on the
+   body). #}
+<div
+  class="modal-overlay"
+  x-data
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Edit document</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <form
+      {% if editable %}
+      hx-post="/db/{{ db_name | uri }}/{{ coll_name | uri }}/docs/{{ id_token | uri }}"
+      hx-target="#row-{{ id_token }}"
+      hx-swap="outerHTML"
+      hx-on::after-request="if(event.detail.successful) closeModal()"
+      {% endif %}
+    >
+      <input type="hidden" name="loaded" value="{{ loaded }}" />
+      <p class="modal-meta">
+        <code>{{ db_name }}.{{ coll_name }}</code> · _id: <code>{{ doc_id }}</code> (immutable)
+      </p>
+      {% if error %}
+        <div class="error">{{ error }}</div>
+      {% endif %}
+      <textarea name="body" rows="20" spellcheck="false"{% if not editable %} readonly{% endif %}>{{ doc_json }}</textarea>
+      <p class="modal-meta">
+        Canonical Extended JSON: each value names its type, so what is not
+        changed is stored as it was.
+      </p>
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >{% if editable %}Cancel{% else %}Close{% endif %}</button>
+        {% if editable %}
+        <button type="submit">Save</button>
+        {% endif %}
+      </div>
+    </form>
+  </div>
+</div>

@@ -26,6 +26,22 @@
     }
   });
 
+  // A refusal bound for ``#modal`` (the editor again with why the save
+  // did nothing, or an error modal) is swapped in like any other reply:
+  // htmx on its own drops a 4xx/5xx body, and the user would see nothing
+  // happen. The reply is still an error to htmx (``successful`` stays
+  // false), so the ``after-request`` handlers that close a modal on
+  // success leave it open. The event is raised on the element the request
+  // was first aimed at; ``detail.target`` is where the server's
+  // ``HX-Retarget`` sent it.
+  document.addEventListener("htmx:beforeSwap", (evt) => {
+    const detail = evt.detail || {};
+    const bound = detail.target;
+    if (bound && bound.id === "modal" && detail.xhr && detail.xhr.status >= 400) {
+      detail.shouldSwap = true;
+    }
+  });
+
   function focusableWithin(root) {
     return Array.from(
       root.querySelectorAll(

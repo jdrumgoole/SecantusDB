@@ -24,17 +24,21 @@
 //! * [`App`]: gate, then login, then route, then the headers every reply
 //!   carries.
 //! * `pages`: one handler per route, over `client` (the commands a page
-//!   runs), `pagination` (the collection browser's page tokens) and `render`
+//!   runs), `pagination` (the collection browser's page tokens), `extjson`
+//!   (a document as text, and back, without changing a type) and `render`
 //!   (the templates, compiled in, auto-escaped).
 //!
-//! What is built so far is slice 1 of the plan: read-only pages. Nothing
-//! here writes to the server's data; logging in and out are the only
-//! requests that change anything.
+//! What is built so far is slices 1 and 2 of the plan: the pages that
+//! browse the server, and the writes on those pages (create, modify and
+//! rename a collection; insert, edit and delete a document). A request
+//! that changes anything carries the token where a browser does not put
+//! it by itself (`Gate::allows_write`), and runs as whoever logged in.
 
 mod app;
 mod assets;
 mod backend;
 mod client;
+mod extjson;
 mod format;
 pub mod gate;
 pub mod http;

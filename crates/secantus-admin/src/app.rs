@@ -171,20 +171,57 @@ impl App {
 
     /// A page of `visit`'s, or its error page.
     fn page(&self, request: &Request, visit: &Visit) -> Response {
+        if !method_allowed(request) {
+            // An address that only takes a form (`.../rename`), read.
+            return self.method_not_allowed(request, visit);
+        }
         match self.pages.route(request, visit) {
             Ok(response) => response,
-            Err(error) => {
-                if let Some(detail) = &error.detail {
-                    // The path only: the query string can carry the token.
-                    log::error!(
-                        "admin console: {} {} failed ({}): {detail}",
-                        request.method,
-                        request.path,
-                        error.status
-                    );
-                }
-                self.pages.error_page(visit, &error)
-            }
+            Err(error) => self.failed(request, visit, &error),
+        }
+    }
+
+    /// The reply to a request that ended in `error`: logged, then the
+    /// error page, or for a request htmx made (a modal's button) the error
+    /// as a modal, since htmx would put a whole page inside the element it
+    /// was filling, or drop it.
+    fn failed(&self, request: &Request, visit: &Visit, error: &PageError) -> Response {
+        if let Some(detail) = &error.detail {
+            // The path only: the query string can carry the token.
+            log::error!(
+                "admin console: {} {} failed ({}): {detail}",
+                request.method,
+                request.path,
+                error.status
+            );
+        }
+        if request.header("HX-Request") == Some("true") {
+            return self.pages.error_modal(error);
+        }
+        self.pages.error_page(visit, error)
+    }
+
+    /// 405, naming the methods the address does answer to.
+    fn method_not_allowed(&self, request: &Request, visit: &Visit) -> Response {
+        self.failed(
+            request,
+            visit,
+            &PageError {
+                status: 405,
+                summary: format!("{} is not supported here.", request.method),
+                detail: None,
+            },
+        )
+        .with_header("Allow", Pages::allowed_methods(request))
+    }
+
+    /// The largest body read for `request`: a login form's few fields for
+    /// anyone, and room for documents (the insert page, the editor) only
+    /// for a request that carries the console's token.
+    pub fn most_body(&self, request: &Request) -> u64 {
+        match self.gate.check(request) {
+            Verdict::Granted { .. } => MOST_DOCUMENT_BODY,
+            Verdict::Open | Verdict::Denied => MOST_FORM_BODY,
         }
     }
 
@@ -199,9 +236,9 @@ impl App {
         })
     }
 
-    /// A request that changes something. So far those are logging in and
-    /// out; the pages' own writes are slice 2 of the plan and pass this
-    /// same check.
+    /// A request that changes something: logging in and out, and the
+    /// pages' own writes (`pages/writes.rs`). Every one passes
+    /// `Gate::allows_write` first.
     fn write(&self, request: &Request) -> Response {
         let mut form = request.form();
         let response = self.write_with(request, &mut form);
@@ -226,7 +263,8 @@ impl App {
                 request.method,
                 request.path
             );
-            return self.pages.error_page(
+            return self.failed(
+                request,
                 &self.nobody(),
                 &PageError {
                     status: 403,
@@ -234,6 +272,11 @@ impl App {
                     detail: None,
                 },
             );
+        }
+        if !method_allowed(request) {
+            // No such write: an address that is only read, the wrong
+            // method for one that is written, or no address at all.
+            return self.method_not_allowed(request, &self.nobody());
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("POST", "/login") => {
@@ -245,17 +288,39 @@ impl App {
                 self.log_in(request, &user, &password, &db)
             }
             ("POST", "/logout") => self.log_out(request),
-            _ => self
-                .pages
-                .error_page(
-                    &self.nobody(),
-                    &PageError {
-                        status: 405,
-                        summary: format!("{} is not supported here.", request.method),
-                        detail: None,
-                    },
-                )
-                .with_header("Allow", "GET, HEAD"),
+            _ => self.write_page(request, form),
+        }
+    }
+
+    /// A write to one of the pages, as whoever is asking: anyone on a
+    /// server without access control, the session's user on one with it.
+    /// No session, no write: the console has no privileges of its own.
+    fn write_page(&self, request: &Request, form: &[(String, String)]) -> Response {
+        if !self.auth {
+            return self.written(request, &self.nobody_unlocked(), form);
+        }
+        let session = request
+            .cookie(session::COOKIE_NAME)
+            .and_then(|id| self.sessions.find(&id, Instant::now()));
+        match session {
+            Some((conn, login)) => self.written(
+                request,
+                &Visit {
+                    conn: conn.as_ref(),
+                    login: Some(&login),
+                    locked: false,
+                },
+                form,
+            ),
+            None => to_login(request),
+        }
+    }
+
+    fn written(&self, request: &Request, visit: &Visit, form: &[(String, String)]) -> Response {
+        match self.pages.write(request, visit, form) {
+            Some(Ok(response)) => response,
+            Some(Err(error)) => self.failed(request, visit, &error),
+            None => self.method_not_allowed(request, visit),
         }
     }
 
@@ -361,6 +426,23 @@ impl App {
 /// The session cookie: `HttpOnly` so no script reads it, `SameSite=Strict`
 /// so no other site's request carries it, and no `Max-Age`, so the browser
 /// drops it when it closes.
+/// The largest body read from a request that does not carry the token: a
+/// login form.
+pub const MOST_FORM_BODY: u64 = 64 * 1024;
+
+/// The largest body read from a request that carries the token: a form
+/// with documents in it. A document is at most 16 MiB of BSON; as Extended
+/// JSON in a form it is longer, so the largest documents cannot be edited
+/// or inserted from the console and are refused with 413.
+pub const MOST_DOCUMENT_BODY: u64 = 32 * 1024 * 1024;
+
+/// Whether `request`'s address answers to its method.
+fn method_allowed(request: &Request) -> bool {
+    Pages::allowed_methods(request)
+        .split(", ")
+        .any(|method| method == request.method)
+}
+
 fn session_cookie(id: &str) -> String {
     format!(
         "{}={id}; HttpOnly; Path=/; SameSite=Strict",

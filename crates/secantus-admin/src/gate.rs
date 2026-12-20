@@ -131,9 +131,22 @@ impl Gate {
             }
         }
         if let Some(origin) = request.header("Origin") {
+            // A browser hides the origin of a form it submits from a page
+            // served with `Referrer-Policy: no-referrer`, as every page of
+            // this console is: Chrome sends `Origin: null` with
+            // `Sec-Fetch-Site: same-origin` (measured, Chromium 1228,
+            // 2026-12-20; refusing it refused every form of the console,
+            // the login among them). `null` is taken on the word of
+            // `Sec-Fetch-Site`, which a page cannot set, and never alone.
+            let same_origin_by_fetch_metadata = origin == "null"
+                && request
+                    .header("Sec-Fetch-Site")
+                    .is_some_and(|site| site.eq_ignore_ascii_case("same-origin"));
             let host = request.header("Host").unwrap_or_default();
             let authority = origin.split_once("://").map(|(_, rest)| rest);
-            if host.is_empty() || !authority.is_some_and(|a| a.eq_ignore_ascii_case(host)) {
+            if !same_origin_by_fetch_metadata
+                && (host.is_empty() || !authority.is_some_and(|a| a.eq_ignore_ascii_case(host)))
+            {
                 return Err("the request came from another origin".to_string());
             }
         }
@@ -169,6 +182,37 @@ mod tests {
 
     fn gate() -> Gate {
         Gate::new("s3cret".to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_hidden_origin_is_taken_only_with_same_origin_fetch_metadata() {
+        let g = gate();
+        let post = || {
+            Request::get("/login")
+                .with_header("Host", "127.0.0.1:1")
+                .with_header("Origin", "null")
+        };
+        // What Chrome sends for a form on a `no-referrer` page.
+        assert!(g
+            .allows_write(
+                &post().with_header("Sec-Fetch-Site", "same-origin"),
+                Some("s3cret")
+            )
+            .is_ok());
+        // `null` alone, or with any other site, is another origin.
+        assert!(g.allows_write(&post(), Some("s3cret")).is_err());
+        assert!(g
+            .allows_write(
+                &post().with_header("Sec-Fetch-Site", "none"),
+                Some("s3cret")
+            )
+            .is_err());
+        assert!(g
+            .allows_write(
+                &post().with_header("Sec-Fetch-Site", "cross-site"),
+                Some("s3cret")
+            )
+            .is_err());
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! * the server refused a command the page needs: the page, with the
 //!   server's message on it and a line in the log. Status 403 when the
 //!   refusal is the server's access control (the user who logged in may
-//!   not run it), 502 for any other;
+//!   not run it), 502 for any other. (A write the server refused is the
+//!   operator's request refused, 400: see `writes`);
 //! * anything else (no reply at all, a reply of the wrong shape, a template
 //!   that does not render): the error page, status 500, and a line in the
 //!   log, written by [`crate::App`].
@@ -27,6 +28,8 @@ use crate::http::{Request, Response};
 use crate::pagination;
 use crate::render::Templates;
 use crate::session::Login;
+
+mod writes;
 
 /// mongod's `Unauthorized`: the server's access control said no.
 const UNAUTHORIZED: i32 = 13;
@@ -294,10 +297,12 @@ impl Pages {
             [] => self.dashboard(visit),
             ["server"] => self.server(visit),
             ["db"] => self.databases(visit),
-            ["db", db] => self.collections(visit, db),
+            ["db", db] => self.collections_page(visit, db, None, request.query("notice")),
             ["db", db, coll] => self.collection(visit, request, db, coll),
             ["db", db, coll, "docs", token] => self.document(visit, request, db, coll, token),
-            _ => Err(nowhere()),
+            other => self
+                .write_pages(request, visit, other)
+                .unwrap_or_else(|| Err(nowhere())),
         }
     }
 
@@ -404,17 +409,36 @@ impl Pages {
         )
     }
 
-    /// `GET /db/{db}`: the database's collections, with their figures.
-    fn collections(&self, visit: &Visit, db: &str) -> Result<Response, PageError> {
+    /// `GET /db/{db}`: the database's collections, with their figures and
+    /// the forms that create, modify and rename one. `refused` is why one
+    /// of those forms did nothing (the page's status and the message), and
+    /// `notice` what one of them did, from the address it redirected to.
+    ///
+    /// The list is shown even under a refusal: a rejected `create` leaves
+    /// the collections perfectly readable, and a blank page would lose
+    /// what the operator needs to correct the input.
+    fn collections_page(
+        &self,
+        visit: &Visit,
+        db: &str,
+        refused: Option<(u16, String)>,
+        notice: Option<&str>,
+    ) -> Result<Response, PageError> {
         let listed = client::list_collections_with_stats(visit.conn, db);
-        let (status, rows, error) = match listed {
-            Ok(rows) => (200, rows, None),
+        let (mut status, rows, mut errors) = match listed {
+            Ok(rows) => (200, rows, Vec::new()),
             Err(e) => {
                 let (status, message) = refusal(e)?;
                 log::warn!("admin console: listing {db:?}'s collections was refused: {message}");
-                (status, Vec::new(), Some(message))
+                (status, Vec::new(), vec![message])
             }
         };
+        if let Some((refused_status, message)) = refused {
+            // The form's refusal is what was asked about: first, and the
+            // page's status.
+            status = refused_status;
+            errors.insert(0, message);
+        }
         let collections: Vec<Value> = rows
             .iter()
             .map(|row| {
@@ -445,7 +469,12 @@ impl Pages {
             "pages/collections.html",
             &format!("Collections in {db}"),
             "databases",
-            json!({"db_name": db, "collections": collections, "error": error}),
+            json!({
+                "db_name": db,
+                "collections": collections,
+                "errors": errors,
+                "notice": notice.filter(|notice| !notice.is_empty()),
+            }),
         )
     }
 

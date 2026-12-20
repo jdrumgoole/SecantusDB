@@ -2,9 +2,10 @@
   <td class="doc-id">{{ row.id }}</td>
   <td><pre class="doc-body">{{ row.json }}</pre></td>
   <td class="doc-actions">
-    {# Read-only in this build: Edit and Delete are the next slice of
-       tasks/plan-rust-admin-ui.md. A document whose _id has no URL token
-       (a document or array _id, say) has no view of its own. #}
+    {# A document whose _id has no URL token (a document or array _id, say)
+       has no address of its own, so no view, edit or delete from here.
+       Edit and Delete only open a modal (a GET); what the modal submits
+       carries the console's token, from ``hx-headers`` on the body. #}
     {% if row.id_token %}
       <button
         type="button"
@@ -13,6 +14,20 @@
         hx-target="#modal"
         hx-swap="innerHTML"
       >View</button>
+      <button
+        type="button"
+        class="btn-secondary"
+        hx-get="/db/{{ db_name | uri }}/{{ coll_name | uri }}/docs/{{ row.id_token | uri }}/edit"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+      >Edit</button>
+      <button
+        type="button"
+        class="btn-danger"
+        hx-get="/db/{{ db_name | uri }}/{{ coll_name | uri }}/docs/{{ row.id_token | uri }}/delete-confirm"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+      >Delete</button>
     {% else %}
       <span class="muted">—</span>
     {% endif %}
