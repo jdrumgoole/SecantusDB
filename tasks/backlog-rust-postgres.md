@@ -5402,15 +5402,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       has the type's position there and none here.
       Verify: tests/backlog/test_rp_found_rp1369.py::test_composite_type_as_a_relation
       Backlog-ID: RP-1682
-- [ ] **A by-name statement on a missing schema's relation is 42P01, not
-      3F000.** `alter table nosch.t add column z int` (and `rename`,
-      `alter sequence nosch.q restart`, `create policy p on nosch.t`,
-      `alter type nosch.c add attribute z int`) is 3F000 `schema "nosch"
-      does not exist` with no position on PostgreSQL 15.20
-      (`LookupExplicitNamespace`); here it is 42P01 `relation "nosch.t"
-      does not exist`. A FROM item's and a DML target's are 42P01 there.
-      Verify: tests/backlog/test_rp_found_rp1369.py::test_by_name_statement_of_a_missing_schema
-      Backlog-ID: RP-1683
 
 ## Found while working RP-1365 (2026-12-01)
 

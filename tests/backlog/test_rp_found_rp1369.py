@@ -406,7 +406,7 @@ def test_composite_type_as_a_relation(dsn: str, query: str) -> None:
     assert got == [COMPOSITE[query]]
 
 
-@pytest.mark.backlog("RP-1683")
+@pytest.mark.backlog_fixed("RP-1683")
 @pytest.mark.parametrize(
     "query",
     [
@@ -419,5 +419,5 @@ def test_composite_type_as_a_relation(dsn: str, query: str) -> None:
     ],
 )
 def test_by_name_statement_of_a_missing_schema(dsn: str, query: str) -> None:
-    """`RangeVarGetRelid` without `missing_ok` finds the schema first."""
+    """`RangeVarGetRelid` without `missing_ok` found the schema first, as here now."""
     assert answers(dsn, [], [query]) == [("3F000", 'schema "nosch1369" does not exist', None)]
