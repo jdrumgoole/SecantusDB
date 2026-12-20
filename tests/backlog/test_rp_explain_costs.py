@@ -13294,6 +13294,140 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "              Filter: (a = 3)",
         ],
     ),
+    # A plain `string_agg` over a table, `cost_agg` (AGG_PLAIN) of its
+    # transition and final functions (RP-2143).
+    "a plain string_agg is priced": (
+        "RP-2143:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select string_agg(b, ',') from n",
+        [
+            "Aggregate  (cost=1.50..1.51 rows=1 width=32)",
+            "  ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=3)",
+        ],
+    ),
+    "a plain string_agg is priced under verbose": (
+        "RP-2143:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain verbose select string_agg(b, ',') from n",
+        [
+            "Aggregate  (cost=1.50..1.51 rows=1 width=32)",
+            "  Output: string_agg(b, ','::text)",
+            "  ->  Seq Scan on public.n  (cost=0.00..1.40 rows=40 width=3)",
+            "        Output: a, b",
+        ],
+    ),
+    # A GROUP BY over one table priced counts only: any other aggregate left
+    # the HashAggregate and its scan at zeros (RP-2146).
+    "a grouped count shares a repeated call": (
+        "RP-2146:fixed",
+        _ANALYSED,
+        "explain select b, count(*), count(*) from e group by b",
+        [
+            "HashAggregate  (cost=20.00..20.10 rows=10 width=19)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a grouped avg beside a count is priced": (
+        "RP-2146:fixed",
+        _ANALYSED,
+        "explain select b, avg(a), count(*) from e group by b",
+        [
+            "HashAggregate  (cost=22.50..22.62 rows=10 width=43)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a grouped min and max under an order by are priced": (
+        "RP-2146:fixed",
+        _ANALYSED,
+        "explain select b, min(a), max(a) from e group by b order by b",
+        [
+            "Sort  (cost=22.77..22.79 rows=10 width=11)",
+            "  Sort Key: b",
+            "  ->  HashAggregate  (cost=22.50..22.60 rows=10 width=11)",
+            "        Group Key: b",
+            "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a filtered grouped sum is priced": (
+        "RP-2146:fixed",
+        _ANALYSED,
+        "explain select b, sum(a) from e where a < 500 group by b",
+        [
+            "HashAggregate  (cost=19.99..20.09 rows=10 width=11)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=499 width=7)",
+            "        Filter: (a < 500)",
+        ],
+    ),
+    "a grouped sum is priced": (
+        "RP-2146:fixed",
+        _ANALYSED,
+        "explain select a, sum(a) from e group by a",
+        [
+            "HashAggregate  (cost=20.00..30.00 rows=1000 width=12)",
+            "  Group Key: a",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=4)",
+        ],
+    ),
+    "a grouped max is priced": (
+        "RP-2146:fixed",
+        _ANALYSED,
+        "explain select b, max(a) from e group by b",
+        [
+            "HashAggregate  (cost=20.00..20.10 rows=10 width=7)",
+            "  Group Key: b",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a grouped string_agg is priced": (
+        "RP-2146:fixed",
+        _ANALYSED
+        + [
+            "create table n (a int, b text)",
+            "insert into n select g % 10, 'v' || g from generate_series(1, 40) g",
+            "analyze n",
+        ],
+        "explain select a, string_agg(b, ',') from n group by a",
+        [
+            "HashAggregate  (cost=1.60..1.73 rows=10 width=36)",
+            "  Group Key: a",
+            "  ->  Seq Scan on n  (cost=0.00..1.40 rows=40 width=7)",
+        ],
+    ),
+    # A column of a table grouped by its primary key is added to the GROUP
+    # BY, which the Group Key prints, even inside an aggregate (RP-2147).
+    "a primary key grouping keeps its written key under an aggregate": (
+        "RP-2147",
+        _ANALYSED,
+        "explain (costs off) select a, count(b) from k group by a",
+        [
+            "HashAggregate",
+            "  Group Key: a",
+            "  ->  Seq Scan on k",
+        ],
+    ),
+    "a primary key grouping keeps its written key": (
+        "RP-2147",
+        _ANALYSED,
+        "explain (costs off) select a, b from k group by a",
+        [
+            "HashAggregate",
+            "  Group Key: a",
+            "  ->  Seq Scan on k",
+        ],
+    ),
     "an aggregate over an analysed hash join with a join filter reads its plan's rows": (
         "RP-2027:fixed",
         _ANALYSED
