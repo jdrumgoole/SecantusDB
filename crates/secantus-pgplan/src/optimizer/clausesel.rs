@@ -1,0 +1,392 @@
+//! `clausesel.c`'s inputs: a WHERE as the conjunction of clauses the
+//! planner estimates one by one, with each `OR` as `canonicalize_qual`
+//! leaves it.
+//!
+//! Moved here from `secantus-pg` (planner port slice 1) so the old planner
+//! and this one read a WHERE through the same code. The WHERE is still read
+//! from its lowered filter; a pattern match's pattern, which lowering does
+//! not keep, comes through a [`PatternOf`].
+
+use bson::{Bson, Document};
+
+/// The LIKE / ILIKE or regex pattern behind a lowered `$regex` clause:
+/// `(field, regex, insensitive, negated)` to `(pattern, insensitive,
+/// is_regex)`, or `None` where none lowers to it.
+pub type PatternOf<'a> = dyn Fn(&str, &str, bool, bool) -> Option<(String, bool, bool)> + 'a;
+
+/// One clause of a lowered WHERE over a measured table (`where_clauses`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WhereClause {
+    /// A column compared with a constant.
+    Cmp(String, crate::colstats::Op, Bson),
+    /// `col IN (...)` of these constants (NULLs already dropped).
+    In(String, Vec<Bson>),
+    /// `col IS NULL` (`true`) or `col IS NOT NULL`.
+    Null(String, bool),
+    /// `col NOT IN (...)` of these constants.
+    NotIn(String, Vec<Bson>),
+    /// `col LIKE pattern` (`ILIKE` when the first flag is set; `NOT` when
+    /// the second is; a regex match, `~` and its kin, when the third is),
+    /// its pattern read from the EXPLAIN's own
+    /// (a [`PatternOf`]: the old planner's `scan_estimate::explain_pattern`).
+    Pattern(String, String, bool, bool, bool),
+    /// An `OR` of conjunctions.
+    Or(Vec<Vec<WhereClause>>),
+    /// A column compared with an InitPlan's output, a value unknown at
+    /// plan time (RP-440), and which operand is coerced.
+    Param(String, crate::colstats::Op, crate::Coercion),
+}
+
+/// The conjunction a lowered WHERE holds (`lower_where`): `$and` arrays
+/// flattened, `$or` arms kept as conjunctions of their own, then each `OR`
+/// as `canonicalize_qual` leaves it (`where_or`). A `$ne: null` guard sits
+/// beside each `<>` and each `NOT IN`; one more than those is an `IS NOT
+/// NULL`. `None` for any other operator or shape.
+pub fn where_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<WhereClause>> {
+    canonical(lowered_clauses(filter, pattern)?)
+}
+
+/// A conjunction with each `OR` in it canonicalized (`where_or`), and
+/// flattened (`pull_ands`).
+pub fn canonical(clauses: Vec<WhereClause>) -> Option<Vec<WhereClause>> {
+    let mut out = Vec::with_capacity(clauses.len());
+    for c in clauses {
+        match c {
+            WhereClause::Or(arms) => out.extend(where_or(arms)?),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// An `OR` of conjunctions as `canonicalize_qual` leaves it: an arm that is
+/// itself an `OR` spliced in (`pull_ors`), then `process_duplicate_ors` --
+/// the clauses every arm holds (from the shortest arm, a lone clause being
+/// shortest) taken out beside the `OR`, which keeps the rest of each arm,
+/// and goes when an arm has nothing left. The result is the clauses that
+/// replace the `OR` in its conjunction. Each arm is canonicalized first.
+pub fn where_or(arms: Vec<Vec<WhereClause>>) -> Option<Vec<WhereClause>> {
+    let mut flat: Vec<Vec<WhereClause>> = Vec::new();
+    for arm in arms {
+        let arm = canonical(arm)?;
+        match arm.as_slice() {
+            [WhereClause::Or(inner)] => flat.extend(inner.iter().cloned()),
+            _ => flat.push(arm),
+        }
+    }
+    if flat.len() == 1 {
+        return flat.pop();
+    }
+    let mut reference: &[WhereClause] = &flat[0];
+    for arm in &flat {
+        if arm.len() == 1 {
+            reference = arm;
+            break;
+        }
+        if arm.len() < reference.len() {
+            reference = arm;
+        }
+    }
+    let mut winners: Vec<WhereClause> = Vec::new();
+    for c in reference {
+        if !winners.contains(c) && flat.iter().all(|a| a.contains(c)) {
+            winners.push(c.clone());
+        }
+    }
+    if winners.is_empty() {
+        return Some(vec![WhereClause::Or(flat)]);
+    }
+    let mut rest: Vec<Vec<WhereClause>> = Vec::new();
+    for arm in &flat {
+        let left: Vec<WhereClause> = arm
+            .iter()
+            .filter(|c| !winners.contains(c))
+            .cloned()
+            .collect();
+        match left.as_slice() {
+            [] => return Some(winners),
+            [WhereClause::Or(inner)] => rest.extend(inner.iter().cloned()),
+            _ => rest.push(left),
+        }
+    }
+    winners.push(WhereClause::Or(rest));
+    Some(winners)
+}
+
+/// What a comparison with an InitPlan's output costs a row
+/// (`cost_qual_eval`): the operator, and the coercion's call; the
+/// parameter it reads costs nothing. `None` where the coercion is not
+/// modelled.
+pub fn param_operators(coercion: crate::Coercion) -> Option<f64> {
+    use crate::Coercion;
+    match coercion {
+        Coercion::None => Some(1.0),
+        Coercion::Column | Coercion::Param => Some(2.0),
+        Coercion::Unknown => None,
+    }
+}
+
+/// How many operators a conjunction costs a row (`cost_qual_eval`), each
+/// arm of an `OR` in it counted: `None` for a hashed list (nine or more
+/// values), whose startup is not modelled here.
+pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
+    items
+        .iter()
+        .map(|c| {
+            // A field holding an expression's value evaluates the
+            // expression too (an expression index's hidden field).
+            let computed = crate::costsize::computed_ops;
+            match c {
+                WhereClause::Cmp(f, ..) => Some(1.0 + computed(f)),
+                WhereClause::Param(_, _, coercion) => param_operators(*coercion),
+                WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
+                WhereClause::In(f, v) | WhereClause::NotIn(f, v) => {
+                    Some(v.len() as f64 * 0.5 + computed(f))
+                }
+                WhereClause::Null(..) => Some(0.0),
+                // `textlike`, `textregexeq` and their kin, `procost` 1.
+                WhereClause::Pattern(f, ..) => Some(1.0 + computed(f)),
+                WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
+            }
+        })
+        .sum()
+}
+
+/// `where_clauses` before the `OR`s are canonicalized.
+pub fn lowered_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<WhereClause>> {
+    use crate::colstats::Op;
+    // A comparison lowered to its column's storage forms is that one
+    // comparison (`crate::storage_comparison`).
+    fn stored(d: &Document) -> Option<WhereClause> {
+        let (field, op, v) = crate::storage_comparison(d)?;
+        let op = match op {
+            "$eq" => Op::Eq,
+            "$ne" => Op::Ne,
+            "$lt" => Op::Lt,
+            "$lte" => Op::Le,
+            "$gt" => Op::Gt,
+            "$gte" => Op::Ge,
+            _ => return None,
+        };
+        Some(WhereClause::Cmp(field, op, v))
+    }
+    // A list compared over a column whose values are several storage
+    // forms (a timestamp's), as `= ANY` / `<> ALL` and `IN` / `NOT IN`
+    // lower it: the `$or` of each value's `=` (the `$and` of its `<>`s),
+    // then the guard no NULL passes, which a user's own `OR` does not have.
+    fn storage_list(items: &[Bson]) -> Option<WhereClause> {
+        let (guard, arms) = items.split_last()?;
+        let guard = guard.as_document()?;
+        let (field, g) = guard.iter().next()?;
+        if guard.len() != 1 || g.as_document()? != &bson::doc! { "$ne": Bson::Null } {
+            return None;
+        }
+        let same = |d: &Document, want: Op| match stored(d)? {
+            WhereClause::Cmp(f, op, v) if &f == field && op == want => Some(v),
+            _ => None,
+        };
+        if let [one] = arms {
+            let ors = one.as_document()?.get_array("$or").ok()?;
+            let values = ors
+                .iter()
+                .map(|a| same(a.as_document()?, Op::Eq))
+                .collect::<Option<Vec<_>>>()?;
+            return (values.len() > 1).then(|| WhereClause::In(field.clone(), values));
+        }
+        let values = arms
+            .iter()
+            .map(|a| same(a.as_document()?, Op::Ne))
+            .collect::<Option<Vec<_>>>()?;
+        (values.len() > 1).then(|| WhereClause::NotIn(field.clone(), values))
+    }
+    fn flatten(
+        doc: &Document,
+        out: &mut Vec<WhereClause>,
+        guards: &mut Vec<String>,
+        pattern: &PatternOf,
+    ) -> Option<()> {
+        if let Some(c) = stored(doc) {
+            out.push(c);
+            return Some(());
+        }
+        // A numeric's `IN` / `NOT IN`, one list per storage form.
+        if let Some((field, values, negated)) = crate::storage_in(doc) {
+            out.push(if negated {
+                guards.push(field.clone());
+                WhereClause::NotIn(field, values)
+            } else {
+                WhereClause::In(field, values)
+            });
+            return Some(());
+        }
+        // A timestamp's `=` keeps its column and its companion side by side.
+        let mut paired: Vec<&str> = Vec::new();
+        for (key, value) in doc {
+            let companion = crate::companion_field(key);
+            if let Some(rem) = doc.get(&companion) {
+                let pair = bson::doc! { key: value.clone(), &companion: rem.clone() };
+                out.push(stored(&pair)?);
+                paired.push(key);
+            }
+        }
+        for (key, value) in doc {
+            if paired.contains(&key.as_str())
+                || paired.iter().any(|f| crate::companion_field(f) == *key)
+            {
+                continue;
+            }
+            match (key.as_str(), value) {
+                // `<>` over a timestamp: not its `=` (the `$ne: null` beside
+                // it is the guard every `<>` has).
+                ("$nor", Bson::Array(items)) if items.len() == 1 => {
+                    match stored(items[0].as_document()?)? {
+                        WhereClause::Cmp(f, Op::Eq, v) => out.push(WhereClause::Cmp(f, Op::Ne, v)),
+                        _ => return None,
+                    }
+                }
+                ("$and", Bson::Array(items)) => {
+                    if let Some(c) = storage_list(items) {
+                        if let WhereClause::NotIn(f, _) = &c {
+                            guards.push(f.clone());
+                        }
+                        out.push(c);
+                        continue;
+                    }
+                    for item in items {
+                        flatten(item.as_document()?, out, guards, pattern)?;
+                    }
+                }
+                ("$or", Bson::Array(items)) if items.len() > 1 => {
+                    let alone = bson::doc! { "$or": items.clone() };
+                    if let Some(c) = stored(&alone) {
+                        out.push(c);
+                        continue;
+                    }
+                    if let Some((field, values, false)) = crate::storage_in(&alone) {
+                        out.push(WhereClause::In(field, values));
+                        continue;
+                    }
+                    let arms = items
+                        .iter()
+                        .map(|i| lowered_clauses(i.as_document()?, pattern))
+                        .collect::<Option<Vec<_>>>()?;
+                    out.push(WhereClause::Or(arms));
+                }
+                (k, _) if k.starts_with('$') => return None,
+                (field, Bson::Null) => out.push(WhereClause::Null(field.to_string(), true)),
+                (field, Bson::Document(ops)) if ops.contains_key("$regex") => {
+                    out.push(pattern_clause(field, ops, false, pattern)?);
+                }
+                (field, Bson::Document(ops))
+                    if ops.len() == 2
+                        && ops.get("$ne") == Some(&Bson::Null)
+                        && ops
+                            .get_document("$not")
+                            .is_ok_and(|d| d.contains_key("$regex")) =>
+                {
+                    guards.push(field.to_string());
+                    out.push(pattern_clause(
+                        field,
+                        ops.get_document("$not").ok()?,
+                        true,
+                        pattern,
+                    )?);
+                }
+                (field, Bson::Document(ops)) if ops.keys().any(|k| k.starts_with('$')) => {
+                    for (op, operand) in ops {
+                        if op == "$ne" && operand == &Bson::Null {
+                            guards.push(field.to_string());
+                            continue;
+                        }
+                        if operand == &Bson::Null {
+                            return None;
+                        }
+                        let op = match op.as_str() {
+                            "$eq" => Op::Eq,
+                            "$ne" => Op::Ne,
+                            "$lt" => Op::Lt,
+                            "$lte" => Op::Le,
+                            "$gt" => Op::Gt,
+                            "$gte" => Op::Ge,
+                            "$in" => {
+                                out.push(WhereClause::In(
+                                    field.to_string(),
+                                    operand.as_array()?.clone(),
+                                ));
+                                continue;
+                            }
+                            "$nin" => {
+                                out.push(WhereClause::NotIn(
+                                    field.to_string(),
+                                    operand.as_array()?.clone(),
+                                ));
+                                continue;
+                            }
+                            _ => return None,
+                        };
+                        out.push(WhereClause::Cmp(field.to_string(), op, operand.clone()));
+                    }
+                }
+                (_, Bson::Document(_)) => return None,
+                // An array is an array column's `=` (`stats_key` keys it
+                // only for one).
+                (field, v) => out.push(WhereClause::Cmp(field.to_string(), Op::Eq, v.clone())),
+            }
+        }
+        Some(())
+    }
+    let (mut out, mut guards) = (Vec::new(), Vec::new());
+    flatten(filter, &mut out, &mut guards, pattern)?;
+    let mut fields: Vec<&String> = guards.iter().collect();
+    fields.sort();
+    fields.dedup();
+    let mut extra = Vec::new();
+    for f in fields {
+        let given = guards.iter().filter(|g| *g == f).count();
+        let ne = out
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    WhereClause::Cmp(g, Op::Ne, _)
+                    | WhereClause::NotIn(g, _)
+                    | WhereClause::Pattern(g, _, _, true, _)
+                    if g == f
+                )
+            })
+            .count();
+        extra.extend(std::iter::repeat_n(
+            WhereClause::Null(f.clone(), false),
+            given.saturating_sub(ne),
+        ));
+    }
+    out.extend(extra);
+    Some(out)
+}
+
+/// A lowered pattern match (`{$regex, $options}`) on `field` as the LIKE,
+/// ILIKE or regex match its EXPLAIN holds; `None` for any other regex.
+pub fn pattern_clause(
+    field: &str,
+    spec: &Document,
+    negated: bool,
+    pattern: &PatternOf,
+) -> Option<WhereClause> {
+    let regex = spec.get_str("$regex").ok()?;
+    let insensitive = match spec.get("$options") {
+        None => false,
+        Some(Bson::String(o)) if o == "i" => true,
+        Some(_) => return None,
+    };
+    if spec.keys().any(|k| k != "$regex" && k != "$options") {
+        return None;
+    }
+    let (pattern, insensitive, is_regex) = pattern(field, regex, insensitive, negated)?;
+    Some(WhereClause::Pattern(
+        field.to_string(),
+        pattern,
+        insensitive,
+        negated,
+        is_regex,
+    ))
+}

@@ -7530,7 +7530,7 @@ impl PgHandler {
             }
             let mut read = Vec::new();
             crate::filter_fields(&c, &mut read)?;
-            let clauses = crate::where_clauses(&c)?;
+            let clauses = crate::where_clauses(&c, &explain_pattern)?;
             if indexes
                 .iter()
                 .any(|ix| ix.columns.iter().any(|f| read.contains(f)))
@@ -10081,7 +10081,7 @@ impl PgHandler {
         // no statistics (`DEFAULT_MATCH_SEL` for a fixed prefix, the rest
         // of the pattern's guess), the other clauses their defaults
         // (RP-423).
-        if crate::where_clauses(filter).is_some_and(|cs| {
+        if crate::where_clauses(filter, &explain_pattern).is_some_and(|cs| {
             fn has_pattern(cs: &[crate::WhereClause]) -> bool {
                 cs.iter().any(|c| match c {
                     crate::WhereClause::Pattern(..) => true,
