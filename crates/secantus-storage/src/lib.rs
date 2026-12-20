@@ -1171,11 +1171,14 @@ fn index_ident(session: &Session, db: &str, coll: &str, name: &str) -> Result<Op
     Ok(effective_placement(session, db, coll)?.and_then(|p| p.indexes.get(name).cloned()))
 }
 
+/// `(db, collection, index name -> index table ident)`.
+type CommittedIndexTables = (String, String, BTreeMap<String, String>);
+
 thread_local! {
     /// The committed index tables of the collections a write on this thread
     /// maintains by the committed catalog ([`Storage::write_index_descs`]),
     /// innermost last.
-    static WRITE_CATALOG: std::cell::RefCell<Vec<(String, String, BTreeMap<String, String>)>> =
+    static WRITE_CATALOG: std::cell::RefCell<Vec<CommittedIndexTables>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
