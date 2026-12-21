@@ -438,10 +438,10 @@ def test_alter_sequence_no_maxvalue_removes_the_bound(rust_pg: Any) -> None:
     assert got == 9223372036854775807
 
 
-@pytest.mark.backlog("RP-1718")
+@pytest.mark.backlog_fixed("RP-1718")
 def test_on_conflict_checks_its_arbiter_before_it_writes(rust_pg: Any) -> None:
-    """A row DO NOTHING skips is never written, so it takes no xid. Here it
-    is stamped and inserted first, and taken back."""
+    """A row DO NOTHING skips is never written, so it takes no xid. It was
+    stamped and inserted first, and taken back."""
     with rust_pg.connect() as c:
         c.execute("drop table if exists o1418")
         c.execute("create table o1418 (a int primary key)")

@@ -5321,12 +5321,6 @@ tests are in `tests/backlog/test_rp_found_rp860.py`.
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, where
 every test in `tests/backlog/test_rp_found_rp1418.py` passes.
 
-- [ ] **A row `INSERT ... ON CONFLICT` skips takes an xid.**
-      PostgreSQL checks the arbiter (`ExecCheckIndexConstraints`) before it
-      writes anything. Here `insert_on_conflict` stamps the row and inserts
-      it, then takes it back when that conflicts.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_on_conflict_checks_its_arbiter_before_it_writes
-      Backlog-ID: RP-1718
 
 - [ ] **A `FOR UPDATE` cursor locks its rows before they are
       fetched.** PostgreSQL locks each row as FETCH reaches it (`ExecLockRows`),

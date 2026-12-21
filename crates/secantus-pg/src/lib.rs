@@ -33047,7 +33047,11 @@ impl PgHandler {
             // holds the proposed row's key, found before the insert (RP-236).
             let conflicting = match &computed {
                 Some(ix) => self.computed_unique_holder(table, ix, &row)?,
-                None => None,
+                // `ExecCheckIndexConstraints`: the arbiters are checked
+                // BEFORE anything is written, so a row they find is never
+                // stamped and takes no xid (RP-1718). The speculative
+                // insert below stays the backstop for what this misses.
+                None => self.arbiter_holder(table, def, oc, &row, &index_filter, &expr_arbiter)?,
             };
             let existing = match conflicting {
                 Some(existing) => existing,
@@ -33204,6 +33208,65 @@ impl PgHandler {
             affected.push(after);
         }
         Ok((written, affected))
+    }
+
+    /// The stored row an arbiter already holds the proposed row's key in,
+    /// looked up before the insert, as `ExecCheckIndexConstraints` does.
+    /// Without a target every unique constraint and the primary key arbitrate.
+    /// A key with a NULL in it conflicts with nothing.
+    fn arbiter_holder(
+        &self,
+        table: &str,
+        def: &TableDef,
+        oc: &secantus_pgplan::OnConflict,
+        row: &Document,
+        index_filter: &Option<Option<Document>>,
+        expr_arbiter: &Option<(String, Vec<crate::expr_index::ExprIndex>)>,
+    ) -> PgWireResult<Option<Document>> {
+        let mut probes: Vec<Document> = Vec::new();
+        if let Some((field, indexes)) = expr_arbiter {
+            let mut filled = row.clone();
+            Self::fill_expr_fields(indexes, &mut filled)?;
+            if let Some(v) = filled.get(field) {
+                probes.push(bson::doc! { field.clone(): v.clone() });
+            }
+        } else if let Some(target) = oc.target.as_ref() {
+            if let Some(k) = Self::arbiter_key(def, Some(target), row, &Document::new()) {
+                probes.push(k);
+            }
+        } else {
+            let mut names: Vec<String> = Vec::new();
+            if def.columns.iter().any(|c| c.pk) {
+                names.push(pk_constraint_name(def));
+            }
+            names.extend(def.unique_constraints.iter().map(|u| u.name.clone()));
+            for name in names {
+                let target = secantus_pgplan::ConflictTarget::Constraint(name);
+                if let Some(k) = Self::arbiter_key(def, Some(&target), row, &Document::new()) {
+                    probes.push(k);
+                }
+            }
+        }
+        for probe in probes {
+            if probe.is_empty() || probe.values().any(|v| matches!(v, Bson::Null)) {
+                continue;
+            }
+            let probe = match index_filter {
+                Some(Some(partial)) => bson::doc! { "$and": [probe, partial.clone()] },
+                _ => probe,
+            };
+            let found = self
+                .storage
+                .find_matching(self.db(), table, &probe)
+                .map_err(|e| Self::storage_err("could not read", e))?;
+            if let Some(bytes) = found.first() {
+                return Ok(Some(
+                    decode_doc(bytes)
+                        .map_err(|e| Self::storage_err("could not decode a row", e))?,
+                ));
+            }
+        }
+        Ok(None)
     }
 
     fn on_conflict_twice() -> PgWireError {
