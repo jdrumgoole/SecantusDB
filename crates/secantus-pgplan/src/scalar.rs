@@ -256,6 +256,8 @@ const SCALAR_NAMES: &[&str] = &[
     "__coll_key",
     "__coll_keyv",
     "__coll_keys",
+    "__coll_hash",
+    "__coll_hash_extended",
     "__regex_quote",
     "__coll_value",
     "transaction_timestamp",
@@ -942,6 +944,16 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         "__coll_keyv" => {
             need(2)?;
             crate::collation::sort_key_with_value(&s(0), &s(1)).map(Bson::String)
+        }
+        "__coll_hash" | "__coll_hash_extended" => {
+            // (collation, hash function, its arguments): the function run
+            // under that input collation.
+            if args.len() < 3 {
+                return Err(Error::Internal("__coll_hash arguments".into()));
+            }
+            let rest: Vec<Bson> = (2..args.len()).map(arg).collect();
+            crate::hashfn::call_collated(&s(1), &rest, "", Some(&s(0)))
+                .unwrap_or_else(|| Err(Error::Internal(format!("__coll_hash({})", s(1)))))
         }
         "__coll_keys" => {
             // (collation, array): each element's key, a NULL kept NULL.
@@ -3014,8 +3026,11 @@ pub fn static_result_type(name: &str) -> &'static str {
     if name == "__net_arith" {
         return "inet";
     }
-    if name == "__net_diff" {
+    if name == "__net_diff" || name == "__coll_hash_extended" {
         return "int8";
+    }
+    if name == "__coll_hash" {
+        return "int4";
     }
     if let Some(t) = crate::correlated::executor_function_type(name) {
         return t;

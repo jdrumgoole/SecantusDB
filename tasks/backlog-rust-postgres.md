@@ -5349,16 +5349,6 @@ gap tests are in `tests/backlog/test_rp_found_rp1437.py`.
 Measured on PostgreSQL 15.20 (ICU 79, a private cluster, as each needs
 DDL). The gap tests are in `tests/backlog/test_rp_found_rp1436.py`.
 
-- [ ] **The hash functions ignore a nondeterministic collation.**
-      `hashtext('A' collate ci)` equals `hashtext('a' collate ci)` on
-      PostgreSQL, `ci` case-insensitive: `hashtext` / `hashtextextended`
-      / `hashbpchar` take the call's collation (`PG_GET_COLLATION`) and
-      hash ICU's sort key (`collation::hash_key`, which a hash partition
-      key uses since RP-1436). `hashfn::call` gets the argument's type but
-      not its collation, so it hashes the bytes. The fix carries the
-      call's input collation to the builtin.
-      Verify: tests/backlog/test_rp_found_rp1436.py::test_the_hash_functions_hash_under_a_nondeterministic_collation
-      Backlog-ID: RP-1836
 
 - [ ] **A hash index under a nondeterministic collation is never used.**
       PostgreSQL's hash index over a `collate ci` column hashes ICU's sort

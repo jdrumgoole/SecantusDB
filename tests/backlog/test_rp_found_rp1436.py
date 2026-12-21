@@ -54,11 +54,11 @@ def _hash_index(collate: str) -> list[str]:
     ]
 
 
-@pytest.mark.backlog("RP-1836")
+@pytest.mark.backlog_fixed("RP-1836")
 def test_the_hash_functions_hash_under_a_nondeterministic_collation(dsn: str) -> None:
     """`hashtext` and `hashbpchar` take the call's collation
     (`PG_GET_COLLATION`) and hash ICU's sort key under a nondeterministic
-    one, as a hash partition key does; here they hash the bytes."""
+    one, as a hash partition key does; they used to hash the bytes."""
     assert _run(
         dsn,
         [

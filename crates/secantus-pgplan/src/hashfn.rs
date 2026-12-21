@@ -657,6 +657,19 @@ fn declared(name: &str) -> Option<&'static str> {
 
 /// `name(args)`, the first argument's static type being `ty`.
 pub(crate) fn call(name: &str, args: &[Bson], ty: &str) -> Option<Result<Bson>> {
+    call_collated(name, args, ty, None)
+}
+
+/// `name(args)` called under `collation` (the call's input collation,
+/// `PG_GET_COLLATION`): `hashtext` / `hashbpchar` and their extended forms
+/// hash ICU's sort key under a nondeterministic collation, so that values
+/// it calls equal hash alike, as PostgreSQL's do.
+pub(crate) fn call_collated(
+    name: &str,
+    args: &[Bson],
+    ty: &str,
+    collation: Option<&str>,
+) -> Option<Result<Bson>> {
     let out_type = result_type(name, args.len())?;
     if args.contains(&Bson::Null) {
         return Some(Ok(Bson::Null));
@@ -713,6 +726,17 @@ pub(crate) fn call(name: &str, args: &[Bson], ty: &str) -> Option<Result<Bson>> 
             let bytes: Vec<u8> = oids.iter().flat_map(|o| o.to_ne_bytes()).collect();
             h.bytes(&bytes)
         }),
+        "hashtext" | "hashbpchar" if collation.is_some() => (|| {
+            let mut text = value_text(&args[0]);
+            if base == "hashbpchar" {
+                // `bcTruelen`: a bpchar's trailing blanks are not hashed.
+                text.truncate(text.trim_end_matches(' ').len());
+            }
+            match crate::collation::hash_key(collation.unwrap_or_default(), &text)? {
+                Some(key) => Ok(h.bytes(&key)),
+                None => hash_value(&args[0], declared(base).unwrap_or("text"), h),
+            }
+        })(),
         other => {
             let d = declared(other).unwrap_or("text");
             hash_value(&args[0], d, h)
