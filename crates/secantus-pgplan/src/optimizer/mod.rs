@@ -104,6 +104,20 @@ pub enum NotRouted {
 /// ([`plancat::PlannerCatalog::relation_info`]), since only the server
 /// knows that.
 pub fn routes(select: &Select, top_level: bool, analyze: bool) -> Result<(), NotRouted> {
+    routes_with(select, top_level, analyze, false)
+}
+
+/// [`routes`], with a residual WHERE taken where `exprs_cover`: the
+/// analysis read each of its conjuncts as an expression clause
+/// (`ExplainOptions::scan_expr_quals`), which the planner estimates and
+/// costs (`planner::Analysed::expr_quals`). The executor's own plan has
+/// no such analysis, so it takes no residual.
+pub fn routes_with(
+    select: &Select,
+    top_level: bool,
+    analyze: bool,
+    exprs_cover: bool,
+) -> Result<(), NotRouted> {
     if select.sub.is_some() || select.series.is_some() || select.join.is_some() {
         return Err(NotRouted::Source);
     }
@@ -125,7 +139,7 @@ pub fn routes(select: &Select, top_level: bool, analyze: bool) -> Result<(), Not
     if select.order.iter().any(|k| k.expr.is_some()) {
         return Err(NotRouted::ComputedOrder);
     }
-    if select.residual.is_some() {
+    if select.residual.is_some() && !exprs_cover {
         return Err(NotRouted::Residual);
     }
     if !top_level {
@@ -221,6 +235,7 @@ mod tests {
             result_type: "integer".into(),
         });
         assert_eq!(routes(&s, true, false), Err(NotRouted::Residual));
+        assert_eq!(routes_with(&s, true, false, true), Ok(()));
 
         assert_eq!(routes(&plain(), false, false), Err(NotRouted::NotTopLevel));
         assert_eq!(routes(&plain(), true, true), Err(NotRouted::Analyze));

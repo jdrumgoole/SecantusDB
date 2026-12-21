@@ -12,7 +12,7 @@
 //! The costs are `costsize`'s, the functions the old planner prices with,
 //! so both answer the same where they choose the same path.
 
-use bson::Bson;
+use bson::{Bson, Document};
 
 use super::clausesel::{self, PatternOf, WhereClause};
 use super::pathnodes::{
@@ -64,6 +64,10 @@ pub struct Analysed<'a> {
     /// NULL elements included: the lowered filter drops the NULLs, which
     /// select nothing, but `estimate_array_length` counts them in the cost.
     pub in_lengths: &'a [(String, usize)],
+    /// The WHERE's conjuncts that run per row as its residual, each an
+    /// expression `clause_selectivity` reads with no statistics of its own
+    /// (`ExplainOptions::scan_expr_quals`); `None` where it has none.
+    pub expr_quals: Option<&'a [crate::ExprQual]>,
 }
 
 /// Plan `select`, which [`super::routes`] took, over the catalog's picture
@@ -150,8 +154,26 @@ pub fn plan_select(
     };
 
     // `set_baserel_size_estimates`.
-    let selectivity =
+    let mut selectivity =
         selectivity_of(&clauses, None).ok_or_else(|| unmodelled("the WHERE's selectivity"))?;
+    // The residual's expression clauses: `clauselist_selectivity` finds no
+    // statistics for an expression (`examine_variable`), so each takes its
+    // estimator's default, two bounds on one expression pairing as a range;
+    // none pairs with a column's clause, so the two lists multiply.
+    let exprs = analysed.expr_quals.unwrap_or_default();
+    if !exprs.is_empty() {
+        let lowered = |d: &Document| {
+            let items = clausesel::where_clauses(d, pattern)?;
+            let mut inner = Vec::new();
+            fields_of(&items, &mut inner);
+            if inner.iter().any(|f| at(f).is_none()) {
+                return None;
+            }
+            selectivity_of(&items, None)
+        };
+        selectivity *= clausesel::expr_selectivity(exprs, rel_info.tuples, &lowered)
+            .ok_or_else(|| unmodelled("an expression clause's selectivity"))?;
+    }
     // A `false` clause's selectivity is 0.
     let rows =
         costsize::clamp_row_est(rel_info.tuples * if one_time_false { 0.0 } else { selectivity });
@@ -167,6 +189,14 @@ pub fn plan_select(
             }
         }
     }
+    // Each expression clause filters the rows a path fetches: no index
+    // holds an expression this plans (`get_relation_info` declines one),
+    // so `cost_qual_eval` charges its operators per row as a qpqual.
+    quals.extend(
+        exprs
+            .iter()
+            .map(|q| (String::new(), Qual::Filter(f64::from(q.operators)))),
+    );
 
     let mut info = PlannerInfo {
         rels: vec![None, None],
@@ -247,6 +277,7 @@ pub fn plan_select(
     let mut read: Vec<String> = select.columns.iter().map(|(_, f)| f.clone()).collect();
     read.extend(select.order.iter().map(|k| k.field.clone()));
     read.extend(fields.iter().cloned());
+    read.extend(exprs.iter().flat_map(|q| q.fields.iter().cloned()));
 
     // Each full index as the cost functions take it.
     let index_sel = |f: &str| -> Option<f64> {
@@ -1343,6 +1374,60 @@ mod tests {
             &Never::new(),
         );
         assert!(lines(&with)[0].contains("cost=0.00..27.46 "), "{with:?}");
+    }
+
+    fn expr(text: &str, op: Op, operators: u32) -> crate::ExprQual {
+        crate::ExprQual {
+            expr: text.into(),
+            op,
+            operators,
+            fields: vec!["a".into()],
+            pattern: None,
+            no_constant: false,
+            clause: None,
+        }
+    }
+
+    #[test]
+    fn an_expression_clause_takes_its_estimators_default() {
+        // `(a)::numeric = 5.0`: no statistics for the cast (`eqsel`'s
+        // 0.005), its two operators charged per row: 22.70 + 1270 x 0.005.
+        let mut s = select(&["a"], doc! {}, &[]);
+        s.residual = Some(crate::ColumnExpr::Const {
+            value: Bson::Boolean(true),
+            result_type: "boolean".into(),
+        });
+        let exprs = [expr("(a)::numeric", Op::Eq, 2)];
+        let p = plan(
+            &s,
+            Analysed {
+                expr_quals: Some(&exprs),
+                ..Analysed::default()
+            },
+            &Never::new(),
+        );
+        assert!(lines(&p)[0].contains("cost=0.00..29.05 rows=6 "), "{p:?}");
+        // Two bounds on one expression are a range
+        // (`DEFAULT_RANGE_INEQ_SEL`), beside a column's own clause.
+        let mut s = select(&["a"], doc! { "b": "x" }, &[]);
+        s.residual = Some(crate::ColumnExpr::Const {
+            value: Bson::Boolean(true),
+            result_type: "boolean".into(),
+        });
+        let exprs = [
+            expr("(a)::numeric", Op::Gt, 2),
+            expr("(a)::numeric", Op::Lt, 2),
+        ];
+        let p = plan(
+            &s,
+            Analysed {
+                expr_quals: Some(&exprs),
+                ..Analysed::default()
+            },
+            &Never::new(),
+        );
+        // 1270 x 0.005 (`b = 'x'`) x 0.005: one row.
+        assert!(lines(&p)[0].contains("rows=1 "), "{p:?}");
     }
 
     #[test]

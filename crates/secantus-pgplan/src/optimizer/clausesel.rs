@@ -893,6 +893,120 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
         .collect::<Option<_>>()
 }
 
+/// `clauselist_selectivity` over comparisons of expressions with
+/// constants, none with statistics (`examine_variable`): each expression a
+/// column of `tuples` rows with no `pg_statistic` row, so two bounds on one
+/// expression pair as a range does.
+pub fn expr_selectivity(
+    quals: &[crate::ExprQual],
+    tuples: f64,
+    lowered: &dyn Fn(&Document) -> Option<f64>,
+) -> Option<f64> {
+    let (clauses, comparisons): (Vec<_>, Vec<_>) =
+        quals.iter().cloned().partition(|q| q.clause.is_some());
+    let mut sel = match comparisons.is_empty() {
+        true => 1.0,
+        false => comparison_selectivity(&comparisons, tuples)?,
+    };
+    for q in &clauses {
+        sel *= expr_clause_selectivity(q.clause.as_ref()?, tuples, lowered)?;
+    }
+    Some(sel)
+}
+
+/// `clause_selectivity` of an [`crate::ExprClause`] (RP-1432):
+/// a null test's or a boolean test's default, a lowered filter's estimate
+/// from the table's statistics (`lowered`), a boolean test's clause or its
+/// complement (`booltestsel` with no statistics), or an OR's arms combined
+/// `s1 + s2 - s1 * s2` (`clauselist_selectivity_or`).
+pub fn expr_clause_selectivity(
+    clause: &crate::ExprClause,
+    tuples: f64,
+    lowered: &dyn Fn(&Document) -> Option<f64>,
+) -> Option<f64> {
+    use crate::ExprClause;
+    Some(match clause {
+        ExprClause::Fixed(s) => *s,
+        ExprClause::Lowered(filter) => lowered(filter)?,
+        ExprClause::Group { quals, negated } => {
+            let s = expr_selectivity(quals, tuples, lowered)?;
+            if *negated {
+                1.0 - s
+            } else {
+                s
+            }
+        }
+        ExprClause::Or(arms) => {
+            let mut s1 = 0.0;
+            for arm in arms {
+                let s2 = expr_selectivity(arm, tuples, lowered)?;
+                s1 = s1 + s2 - s1 * s2;
+            }
+            s1
+        }
+    })
+}
+
+/// `clauselist_selectivity` over comparisons of expressions with
+/// constants (see [`expr_selectivity`]).
+fn comparison_selectivity(quals: &[crate::ExprQual], tuples: f64) -> Option<f64> {
+    use crate::colstats::Column;
+    // A restriction with no constant side is `eqsel`'s `colstats::DEFAULT_EQ_SEL`
+    // (RP-1117), `neqsel`'s complement of it or `scalarineqsel`'s
+    // `DEFAULT_INEQ_SEL` (RP-1390), a clause of its own.
+    let (fixed, quals): (Vec<_>, Vec<_>) = quals.iter().partition(|q| q.no_constant);
+    let mut exprs: Vec<&str> = Vec::new();
+    for q in &quals {
+        if !exprs.contains(&q.expr.as_str()) {
+            exprs.push(&q.expr);
+        }
+    }
+    let columns: Vec<Column> = exprs
+        .iter()
+        .map(|_| Column {
+            stats: None,
+            unique: false,
+            boolean: false,
+            numeric: false,
+            scalar: None,
+            ordered: false,
+            string: false,
+            c_collation: false,
+            actual: None,
+            pad: 0,
+            tuples,
+        })
+        .collect();
+    // A pattern match is `patternsel` over an expression with no
+    // statistics (RP-423).
+    let mut others: Vec<f64> = fixed
+        .iter()
+        .map(|q| match q.op {
+            crate::colstats::Op::Eq => colstats::DEFAULT_EQ_SEL,
+            crate::colstats::Op::Ne => 1.0 - colstats::DEFAULT_EQ_SEL,
+            _ => crate::colstats::DEFAULT_INEQ_SEL,
+        })
+        .collect();
+    for q in &quals {
+        if let Some((pattern, insensitive, negated, regex)) = &q.pattern {
+            let column = Column {
+                string: true,
+                ..columns[0].clone()
+            };
+            others.push(column.pattern_sel(pattern, *insensitive, *negated, *regex)?);
+        }
+    }
+    let clauses: Vec<(&Column, crate::colstats::Op, Vec<u8>)> = quals
+        .iter()
+        .filter(|q| q.pattern.is_none())
+        .map(|q| {
+            let i = exprs.iter().position(|e| *e == q.expr)?;
+            Some((&columns[i], q.op, Vec::new()))
+        })
+        .collect::<Option<_>>()?;
+    crate::colstats::clauselist_with(&clauses, &others)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,6 +14,10 @@ use crate::hashagg::{ColumnStats, Sampled};
 
 /// `DEFAULT_INEQ_SEL`, the selectivity of a range with no statistics.
 pub const DEFAULT_INEQ_SEL: f64 = 0.333_333_333_333_333_3;
+
+/// `eqsel`'s answer where it finds no variable compared with a constant
+/// (`selfuncs.h`).
+pub const DEFAULT_EQ_SEL: f64 = 0.005;
 /// `DEFAULT_RANGE_INEQ_SEL`, a range bounded on both sides.
 const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
 /// `DEFAULT_UNK_SEL`, `IS NULL` with no statistics (`IS NOT NULL` is its
