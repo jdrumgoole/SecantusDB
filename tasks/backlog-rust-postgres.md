@@ -6287,17 +6287,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1293.py::test_a_limit_with_a_variable_or_a_text_argument_is_refused
       Backlog-ID: RP-1840
 
-- [ ] **VALUES rows and ARRAY elements of types `select_common_type`
-      cannot match are cast row by row instead of refused.** `values (1),
-      (1 + 1.5), ('a' || 'b')` is 22P02 (`invalid input syntax for type
-      numeric: "ab"`) here; PostgreSQL 15.20 refuses it in parse analysis
-      as 42804 "VALUES types numeric and text cannot be matched" at 25.
-      `select array[a, t || 'x'] from pt` is 22P02 over a row and no error
-      over an empty table here, 42804 "ARRAY types integer and text cannot
-      be matched" at 17 there either way.
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_values_and_array_of_unmatched_types_are_refused
-      Backlog-ID: RP-1841
-
 - [ ] **A CASE/WHEN condition that is not boolean is accepted.** `select
       case when a then 1 end from pt` (`a int`) returns a NULL per row
       here; PostgreSQL 15.20 refuses it as 42804 "argument of CASE/WHEN

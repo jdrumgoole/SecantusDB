@@ -9315,3 +9315,31 @@ fn explain_analyze_runs_a_select_lists_initplan_as_written() {
     assert!(o.analyzed.is_none());
     assert_eq!(ran.get(), 1);
 }
+
+/// `select_common_type` refuses a VALUES column or ARRAY constructor whose
+/// parts are of two categories, in parse analysis, at the first part that
+/// does not match (PostgreSQL 15.20 messages and positions, RP-1841).
+#[test]
+fn values_and_array_parts_of_two_categories_are_refused() {
+    for (sql, msg, want) in [
+        (
+            "values (1), (1 + 1.5), ('a' || 'b')",
+            "VALUES types numeric and text cannot be matched",
+            25,
+        ),
+        (
+            "select array[1, 'x'::text]",
+            "ARRAY types integer and text cannot be matched",
+            17,
+        ),
+    ] {
+        take_error_location();
+        let err = analysed(sql)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} planned"));
+        assert_eq!(err.sqlstate(), "42804", "{sql}: {err}");
+        assert_eq!(err.to_string(), msg, "{sql}");
+        assert_eq!(error_position(sql, "42804", msg), Some(want), "{sql}");
+    }
+    take_error_location();
+}

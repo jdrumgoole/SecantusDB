@@ -94,7 +94,7 @@ def test_a_limit_with_a_variable_or_a_text_argument_is_refused(
     assert _answer(dsn, query) == ("error", sqlstate, position)
 
 
-@pytest.mark.backlog("RP-1841")
+@pytest.mark.backlog_fixed("RP-1841")
 @pytest.mark.parametrize(
     ("query", "position"),
     [
@@ -108,7 +108,7 @@ def test_values_and_array_of_unmatched_types_are_refused(
     """`select_common_type` refuses numeric beside text as 42804 ("VALUES
     types numeric and text cannot be matched", "ARRAY types integer and
     text cannot be matched") at the first expression that does not match.
-    Here the text is cast to the other type as each row is computed: 22P02,
+    The text was cast to the other type as each row was computed: 22P02,
     or no error at all over an empty table."""
     assert _answer(dsn, query) == ("error", "42804", position)
 
