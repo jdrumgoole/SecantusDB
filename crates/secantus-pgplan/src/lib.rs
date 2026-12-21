@@ -16068,6 +16068,8 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     // `CONSTRAINT name PRIMARY KEY`: the key's name, when it was given one.
     let mut pk_name: Option<String> = None;
     let mut pk_reloptions: Vec<String> = Vec::new();
+    // A table-level `PRIMARY KEY (a) INCLUDE (v)`'s INCLUDE columns.
+    let mut pk_include: Vec<String> = Vec::new();
     // `PRIMARY KEY ... DEFERRABLE [INITIALLY DEFERRED]` (RP-281).
     let mut pk_deferrable = false;
     let mut pk_initially_deferred = false;
@@ -16318,6 +16320,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                 }
                 Ok(CT::ConstrPrimary) => {
                     table_pk = string_list(&k.keys);
+                    pk_include = string_list(&k.including);
                     if !k.conname.is_empty() {
                         pk_name = Some(k.conname.clone());
                     }
@@ -16461,6 +16464,9 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     }
     if !pk_reloptions.is_empty() {
         def.extra.insert("pk_reloptions", pk_reloptions);
+    }
+    if !pk_include.is_empty() {
+        def.extra.insert("pk_include", pk_include);
     }
     // A table-level PRIMARY KEY keeps its declared column order for the
     // catalog (`conkey`, `indkey`, `pg_get_constraintdef`), as the Python

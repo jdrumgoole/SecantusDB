@@ -344,6 +344,23 @@ def test_a_cascade_rekeys_a_bpchar_child_key(conn: psycopg.Connection) -> None:
     assert got[4:] == ["UPDATE 1", [("m|", 3, 1)]]
 
 
+@pytest.mark.backlog_fixed("RP-1585")
+def test_a_create_table_primary_keys_include_reaches_the_catalog(
+    conn: psycopg.Connection,
+) -> None:
+    """15.20: a deferrable key prints its INCLUDE before DEFERRABLE, and the
+    key's index counts the INCLUDE column in indnatts, not indnkeyatts."""
+    got = _run(
+        conn,
+        "create table e (a int, v int, primary key (a) include (v) deferrable)",
+        "select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'e'::regclass",
+        "create table c (a int, v int, primary key (a) include (v))",
+        "select indnatts, indnkeyatts from pg_index where indrelid = 'c'::regclass",
+    )
+    assert got[1] == [("PRIMARY KEY (a) INCLUDE (v) DEFERRABLE",)]
+    assert got[3] == [(2, 1)]
+
+
 @pytest.mark.backlog_fixed("RP-1581")
 def test_a_parent_key_changed_only_in_its_blanks_cascades(conn: psycopg.Connection) -> None:
     """`ri_KeysEqual` compares the parent's key bytewise on 15.20; the
@@ -463,9 +480,10 @@ def test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks(conn: psycopg.Connect
     assert got[2] == [(2, 2)]
 
 
-@pytest.mark.backlog("RP-1585")
+@pytest.mark.backlog_fixed("RP-1585")
 def test_a_primary_keys_definition_prints_its_include(conn: psycopg.Connection) -> None:
-    """15.20 prints the INCLUDE columns, whichever statement made the key."""
+    """15.20 printed the INCLUDE columns, whichever statement made the key;
+    CREATE TABLE's were not recorded, and the text read neither."""
     got = _run(
         conn,
         "create table c (a int, v int, primary key (a) include (v))",

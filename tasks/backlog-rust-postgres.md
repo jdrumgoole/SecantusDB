@@ -4720,14 +4720,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1341.py::test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks
       Backlog-ID: RP-1583
 
-- [ ] **pg_get_constraintdef leaves out a PRIMARY KEY's INCLUDE.** Over
-      `primary key (a) include (v)`, in CREATE TABLE or ALTER TABLE, it is
-      `PRIMARY KEY (a) INCLUDE (v)` on 15.20 and `PRIMARY KEY (a)` here.
-      The columns an ALTER TABLE records are in `pk_include`, which the
-      constraint's text does not read; CREATE TABLE's were not traced.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_primary_keys_definition_prints_its_include
-      Backlog-ID: RP-1585
-
 ## Found while working RP-1340 (2026-12-01)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the

@@ -16469,17 +16469,7 @@ impl PgHandler {
             let name = pk_constraint_name(t);
             // `ADD PRIMARY KEY USING INDEX` over an index with INCLUDE
             // columns keeps them (by column name).
-            let include: Vec<i32> = t
-                .extra
-                .get_array("pk_include")
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Bson::as_str)
-                        .filter_map(|c| t.columns.iter().position(|x| x.name == c))
-                        .map(|i| (i + 1) as i32)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let include = pk_include_attnums(t);
             out.push(IndexRelation {
                 oid: t
                     .extra
@@ -16574,7 +16564,11 @@ impl PgHandler {
                 name: u.name.clone(),
                 table: t.clone(),
                 keys,
-                include: Vec::new(),
+                include: if u.primary {
+                    pk_include_attnums(t)
+                } else {
+                    Vec::new()
+                },
                 unique: !u.exclusion,
                 primary: u.primary,
                 exclusion: u.exclusion,
@@ -19967,8 +19961,20 @@ impl PgHandler {
                 .iter()
                 .map(|c| q(&c.name))
                 .collect();
+            // `PRIMARY KEY (a) INCLUDE (v)` prints its INCLUDE columns, as
+            // `pg_get_constraintdef` does over the index.
+            let include: Vec<String> = t
+                .extra
+                .get_array("pk_include")
+                .map(|a| a.iter().filter_map(Bson::as_str).map(q).collect())
+                .unwrap_or_default();
             if !pk.is_empty() {
-                push(format!("PRIMARY KEY ({})", pk.join(", ")));
+                let include = if include.is_empty() {
+                    String::new()
+                } else {
+                    format!(" INCLUDE ({})", include.join(", "))
+                };
+                push(format!("PRIMARY KEY ({}){include}", pk.join(", ")));
             }
             for u in &t.unique_constraints {
                 if u.exclusion {
@@ -19991,7 +19997,7 @@ impl PgHandler {
                     ));
                 } else {
                     push(format!(
-                        "{} {}({}){}",
+                        "{} {}({}){}{}",
                         if u.primary { "PRIMARY KEY" } else { "UNIQUE" },
                         if u.nulls_not_distinct {
                             "NULLS NOT DISTINCT "
@@ -19999,6 +20005,13 @@ impl PgHandler {
                             ""
                         },
                         qlist(&u.columns),
+                        // A DEFERRABLE key is kept as a primary unique
+                        // constraint; its INCLUDE is the table's.
+                        if u.primary && !include.is_empty() {
+                            format!(" INCLUDE ({})", include.join(", "))
+                        } else {
+                            String::new()
+                        },
                         deferral(u.deferrable, u.initially_deferred)
                     ));
                 }
@@ -71497,3 +71510,17 @@ pub(crate) fn save_oid_counter(storage: &Arc<Storage>) -> secantus_storage::Resu
 /// A table definition's key for its system columns' comments, by column
 /// name (`COMMENT ON COLUMN t.ctid`; RP-1694).
 const SYSTEM_COLUMN_COMMENTS: &str = "system_column_comments";
+
+/// The attribute numbers of a primary key's `INCLUDE` columns.
+fn pk_include_attnums(t: &TableDef) -> Vec<i32> {
+    t.extra
+        .get_array("pk_include")
+        .map(|a| {
+            a.iter()
+                .filter_map(Bson::as_str)
+                .filter_map(|c| t.columns.iter().position(|x| x.name == c))
+                .map(|i| (i + 1) as i32)
+                .collect()
+        })
+        .unwrap_or_default()
+}
