@@ -40387,6 +40387,22 @@ impl PgHandler {
             }
             doc.insert("data_type", ty);
         }
+        // `NO MAXVALUE` / `NO MINVALUE`: the default for the sequence's type
+        // and direction as they now stand (`init_params`).
+        if options.no_max_value || options.no_min_value {
+            let (type_min, type_max) = match doc.get_str("data_type").unwrap_or("int8") {
+                "int2" => (i64::from(i16::MIN), i64::from(i16::MAX)),
+                "int4" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+                _ => (i64::MIN, i64::MAX),
+            };
+            let ascending = doc.get("increment").and_then(bson_i64).unwrap_or(1) > 0;
+            if options.no_max_value {
+                doc.insert("max_value", if ascending { type_max } else { -1 });
+            }
+            if options.no_min_value {
+                doc.insert("min_value", if ascending { 1 } else { type_min });
+            }
+        }
         // RESTART last, and it un-calls the sequence: the next `nextval`
         // returns the restart value itself rather than one past it. Bare
         // `RESTART` goes back to the sequence's START.
@@ -50433,6 +50449,8 @@ impl PgHandler {
                                 .to_string(),
                             ),
                             cache: None,
+                            no_min_value: false,
+                            no_max_value: false,
                         };
                         let mut doc = Self::new_sequence_doc(seq, &options)?;
                         doc.insert("oid", self.mint_global_oids(1)?);
@@ -53226,6 +53244,8 @@ impl PgHandler {
                 let reallocates = options.increment.is_some()
                     || options.min_value.is_some()
                     || options.max_value.is_some()
+                    || options.no_min_value
+                    || options.no_max_value
                     || options.cycle.is_some()
                     || options.cache.is_some()
                     || options.data_type.is_some()

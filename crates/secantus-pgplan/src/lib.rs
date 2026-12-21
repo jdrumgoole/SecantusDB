@@ -13047,6 +13047,11 @@ pub struct SequenceOptions {
     pub increment: Option<i64>,
     pub min_value: Option<i64>,
     pub max_value: Option<i64>,
+    /// `NO MINVALUE` / `NO MAXVALUE`: the bound goes back to its default
+    /// (`init_params`), which an ALTER must tell apart from the option not
+    /// being given at all.
+    pub no_min_value: bool,
+    pub no_max_value: bool,
     pub cycle: Option<bool>,
     /// `RESTART` / `RESTART WITH n`: sets the current value and un-calls the
     /// sequence, so the NEXT `nextval` returns it rather than one past it.
@@ -13102,11 +13107,16 @@ fn plan_sequence_options(options: &[pg_query::protobuf::Node]) -> Result<Sequenc
             "start" => out.start = value()?,
             "increment" => out.increment = value()?,
             // `NO MINVALUE` / `NO MAXVALUE` arrive as the same option with no
-            // argument, which is what `None` from `value()` means -- so the
-            // bound falls back to the type's limit rather than being left as
-            // it was.
-            "minvalue" => out.min_value = value()?,
-            "maxvalue" => out.max_value = value()?,
+            // argument: the bound goes back to its default, which ALTER
+            // SEQUENCE must tell apart from the option being absent.
+            "minvalue" => {
+                out.min_value = value()?;
+                out.no_min_value = out.min_value.is_none();
+            }
+            "maxvalue" => {
+                out.max_value = value()?;
+                out.no_max_value = out.max_value.is_none();
+            }
             "cycle" => {
                 out.cycle = Some(match d.arg.as_ref().and_then(|n| n.node.as_ref()) {
                     None => true,

@@ -5331,13 +5331,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_hands_out_its_cache
       Backlog-ID: RP-1716
 
-- [ ] **`ALTER SEQUENCE ... NO MAXVALUE` / `NO MINVALUE` changes
-      nothing.** PostgreSQL puts the type's bound back (and forgets the
-      values already logged). Here `SequenceOptions` cannot tell it from the
-      option not being given.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_sequence_no_maxvalue_removes_the_bound
-      Backlog-ID: RP-1717
-
 - [ ] **A row `INSERT ... ON CONFLICT` skips takes an xid.**
       PostgreSQL checks the arbiter (`ExecCheckIndexConstraints`) before it
       writes anything. Here `insert_on_conflict` stamps the row and inserts

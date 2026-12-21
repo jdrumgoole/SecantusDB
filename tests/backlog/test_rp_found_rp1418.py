@@ -390,9 +390,9 @@ def test_a_sequence_hands_out_its_cache(rust_pg: Any) -> None:
     assert got == [1, 6, 2, 7]
 
 
-@pytest.mark.backlog("RP-1717")
+@pytest.mark.backlog_fixed("RP-1717")
 def test_alter_sequence_no_maxvalue_removes_the_bound(rust_pg: Any) -> None:
-    """NO MAXVALUE puts the type's bound back. Here it changes nothing."""
+    """NO MAXVALUE put the type's bound back. It used to change nothing."""
     with rust_pg.connect() as c:
         c.execute("drop sequence if exists m1418")
         c.execute("create sequence m1418 maxvalue 5")
