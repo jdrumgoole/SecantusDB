@@ -1144,3 +1144,105 @@ pub fn archive_base_snapshot(
     )?;
     written(&reply)
 }
+
+// ---- sampling: the schema and geo pages ------------------------------------
+
+/// How long the server may work on one sample (`maxTimeMS`), in
+/// milliseconds: past it the server ends the command itself, with
+/// `MaxTimeMSExpired`, as it would for a driver that asked the same.
+pub const SAMPLE_MAX_TIME_MS: i64 = 30_000;
+
+/// How many documents a sample is fetched at a time. Small, so that what
+/// the console holds at once is a batch and never the whole sample.
+const SAMPLE_BATCH: i32 = 50;
+
+/// A random sample of at most `size` documents of a collection (`$sample`,
+/// what the Python console ran), each handed to `each` as it arrives;
+/// `projection`, when there is one, is a `$project` after it. `each`
+/// answers whether it wants more: when it does not, the cursor is killed
+/// and the rest is never fetched. Whether the sample was read to its end.
+///
+/// A collection that is not there has no documents: the server answers an
+/// empty batch, as mongod does.
+pub fn sample_each(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    size: i64,
+    projection: Option<&Document>,
+    each: &mut dyn FnMut(&Document) -> bool,
+) -> Result<bool, ClientError> {
+    let mut pipeline = vec![doc! {"$sample": {"size": size}}];
+    if let Some(projection) = projection {
+        pipeline.push(doc! {"$project": projection.clone()});
+    }
+    let first = run(
+        backend,
+        db,
+        doc! {
+            "aggregate": coll,
+            "pipeline": pipeline,
+            "cursor": {"batchSize": SAMPLE_BATCH},
+            "maxTimeMS": SAMPLE_MAX_TIME_MS,
+        },
+    )?;
+    let (mut id, collection, mut docs) = cursor_batch(&first, "firstBatch")?;
+    let mut wanted = true;
+    let mut failed = None;
+    loop {
+        for doc in &docs {
+            if !each(doc) {
+                wanted = false;
+                break;
+            }
+        }
+        if id == 0 || !wanted {
+            break;
+        }
+        let more = run(
+            backend,
+            db,
+            doc! {"getMore": id, "collection": collection.as_str(), "batchSize": SAMPLE_BATCH},
+        )
+        .and_then(|more| cursor_batch(&more, "nextBatch"));
+        match more {
+            Ok((next, _, batch)) => {
+                docs = batch;
+                id = next;
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if id != 0 {
+        // Not read to its end: not left open. (After a failed `getMore`
+        // the server has usually closed it already, and says so.)
+        let killed = run(
+            backend,
+            db,
+            doc! {"killCursors": collection.as_str(), "cursors": [id]},
+        );
+        match (&failed, killed) {
+            (None, Err(e)) => return Err(e),
+            (None, Ok(reply)) => {
+                let gone = |field: &str| {
+                    reply
+                        .get_array(field)
+                        .is_ok_and(|ids| ids.iter().any(|c| as_i64(Some(c)) == id))
+                };
+                if !gone("cursorsKilled") && !gone("cursorsNotFound") {
+                    return Err(ClientError::Shape(format!(
+                        "the cursor the sample opened was not closed: {reply}"
+                    )));
+                }
+            }
+            (Some(_), _) => {}
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(wanted),
+    }
+}

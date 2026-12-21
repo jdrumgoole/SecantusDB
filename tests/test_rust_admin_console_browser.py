@@ -1698,3 +1698,231 @@ def test_under_auth_a_reader_is_refused_maintenance_and_backup_on_the_page(
         f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
     ) as root:
         assert root["shop"]["orders"].count_documents({}) == 3
+
+
+# --- slice 9: schema sampling and the geo plot ------------------------------
+
+#: A field name and an `_id` that would run if either were ever markup.
+PWN_FIELD = '<img src=x onerror="window.__pwned=1">'
+PWN_ID = '"></title></svg><script>window.__pwned=1</script><img src=x onerror="window.__pwned=1">'
+
+
+def requests_of(tab: Tab) -> list[str]:
+    """Record the address of every request the tab makes from now on."""
+    asked: list[str] = []
+    tab.page.on("request", lambda request: asked.append(request.url))
+    return asked
+
+
+def only_the_console(asked: list[str], srv: Server) -> None:
+    """Every request went to the console: no tile server, no CDN, no font."""
+    assert asked, "the page made no request at all"
+    elsewhere = [url for url in asked if not url.startswith(f"{srv.base}/")]
+    assert elsewhere == [], elsewhere
+
+
+def schema_paths(tab: Tab) -> dict[str, str]:
+    """Each row of the schema table: its path as shown, to its types."""
+    rows = tab.page.locator("#schema-paths tbody tr")
+    found = {}
+    for index in range(rows.count()):
+        cells = rows.nth(index).locator("td")
+        path = " ".join(cells.nth(0).text_content().replace("›", " › ").split())
+        found[path] = " ".join(cells.nth(2).text_content().split())
+    return found
+
+
+def test_the_schema_page_samples_a_collection_and_the_size_is_chosen(
+    tab: Tab, console: Server
+) -> None:
+    from bson.decimal128 import Decimal128
+    from bson.int64 import Int64
+
+    things = console.client["surveyed"]["things"]
+    things.insert_many(
+        [
+            {"_id": 1, "n": 1, "at": {"city": "x"}, "tags": ["a", Int64(2)]},
+            {"_id": 2, "n": Int64(2), PWN_FIELD: {"a.b": 1}},
+            {"_id": 3, "n": 2.5},
+            {"_id": 4, "n": Decimal128("1.5"), "</td><script>window.__pwned=1</script>": 1},
+        ]
+    )
+    page = tab.page
+    asked = requests_of(tab)
+    open_console(tab, console, "/db/surveyed/things")
+    with page.expect_navigation():
+        page.get_by_role("link", name="Schema", exact=True).click()
+    assert page.url == f"{console.base}/db/surveyed/things/schema"
+    assert page.locator("#schema-summary strong").first.text_content() == "4"
+    assert schema_paths(tab) == {
+        "</td><script>window.__pwned=1</script>": "int (1)",
+        f"{PWN_FIELD}": "object (1)",
+        f"{PWN_FIELD} › a.b": "int (1)",
+        "_id": "int (4)",
+        "at": "object (1)",
+        "at › city": "string (1)",
+        # BSON's four numbers, not JavaScript's one.
+        "n": "decimal (1) double (1) int (1) long (1)",
+        "tags": "array (1)",
+        "tags › [ ]": "long (1) string (1)",
+    }
+    # The names are text: no element was made of one.
+    assert page.locator("#schema-paths img, #schema-paths script").count() == 0
+    not_pwned(tab)
+
+    # The size is one of a short list, and "Sample again" asks for it.
+    size = page.locator("#schema-sample select[name=size]")
+    assert size.input_value() == "100"
+    assert [option.get_attribute("value") for option in size.locator("option").all()] == [
+        "100",
+        "500",
+        "1000",
+    ]
+    size.select_option("500")
+    with page.expect_navigation():
+        page.locator("#schema-sample").get_by_role("button", name="Sample again").click()
+    assert page.url == f"{console.base}/db/surveyed/things/schema?size=500"
+    assert page.locator("#schema-sample select[name=size]").input_value() == "500"
+    assert len(schema_paths(tab)) == 9
+    # The page's links: back to the documents, and on to the plot.
+    with page.expect_navigation():
+        page.locator(".page-actions").get_by_role("link", name="Geo", exact=True).click()
+    assert page.url == f"{console.base}/db/surveyed/things/geo"
+    assert page.locator("#geo-no-index").count() == 1 and page.locator("svg#geo-plot").count() == 0
+    not_pwned(tab)
+    assert tab.writes == []
+    only_the_console(asked, console)
+
+
+def test_the_geo_page_plots_the_geometries_and_asks_nothing_of_anywhere_else(
+    tab: Tab, console: Server
+) -> None:
+    places = console.client["surveyed"]["places"]
+    places.create_index([("loc", "2dsphere")])
+    places.create_index([("legacy", "2d")])
+    places.insert_many(
+        [
+            {"_id": 1, "loc": {"type": "Point", "coordinates": [-73.97, 40.77]}},
+            {
+                "_id": 2,
+                "loc": {"type": "LineString", "coordinates": [[-74.0, 40.7], [-73.9, 40.8]]},
+            },
+            {
+                "_id": 3,
+                "loc": {
+                    "type": "Polygon",
+                    "coordinates": [[[-74.0, 40.7], [-74.0, 40.8], [-73.9, 40.8], [-74.0, 40.7]]],
+                },
+            },
+            {
+                "_id": PWN_ID,
+                "loc": {
+                    "type": "Point",
+                    "coordinates": [-73.95, 40.75],
+                    "name": "</script><script>window.__pwned=1</script>",
+                    "onload": "window.__pwned=1",
+                },
+            },
+            {"_id": 5, "legacy": [10, 20]},
+            {"_id": 6, "legacy": {"x": 11, "y": 21}},
+        ]
+    )
+    page = tab.page
+    asked = requests_of(tab)
+    open_console(tab, console, "/db/surveyed/places")
+    with page.expect_navigation():
+        page.get_by_role("link", name="Geo", exact=True).click()
+    assert page.url == f"{console.base}/db/surveyed/places/geo"
+    assert "This is a plot, not a map." in page.locator("#geo-not-a-map").text_content()
+    plot = page.locator("svg#geo-plot")
+    assert plot.is_visible()
+    assert plot.locator("circle.geo-point").count() == 2
+    assert plot.locator("polyline.geo-line").count() == 1
+    assert plot.locator("path.geo-polygon").count() == 1
+    assert plot.locator("line.geo-grid").count() > 0
+    # The plot holds shapes, grid lines, labels and titles, and nothing a
+    # document brought with it.
+    kinds = plot.evaluate("svg => [...new Set([...svg.querySelectorAll('*')].map(e => e.tagName))]")
+    assert sorted(kinds) == ["circle", "line", "path", "polyline", "text", "title"]
+    handlers = plot.evaluate(
+        "svg => [svg, ...svg.querySelectorAll('*')].flatMap(e => e.getAttributeNames())"
+        ".filter(name => name.startsWith('on') || name === 'href')"
+    )
+    assert handlers == []
+    # A shape says whose it is, as text.
+    titles = [title.text_content() for title in plot.locator("title").all()]
+    assert titles == ["3", "2", "1", PWN_ID]
+    assert page.locator("main script, main img, main iframe").count() == 0
+    not_pwned(tab)
+
+    # The table lists the documents drawn, each a link to its page.
+    listed = page.locator("#geo-features tbody tr")
+    assert listed.count() == 4
+    assert [" ".join(listed.nth(i).text_content().split()) for i in range(4)] == [
+        "1 Point 1",
+        "2 LineString 2",
+        "3 Polygon 4",
+        f"{PWN_ID} Point 1",
+    ]
+
+    # The field is one of the collection's geo indexes; the size, one of a
+    # short list. "Sample again" asks for both.
+    field_choice = page.locator("#geo-sample select[name=field]")
+    assert [option.get_attribute("value") for option in field_choice.locator("option").all()] == [
+        "loc",
+        "legacy",
+    ]
+    size = page.locator("#geo-sample select[name=size]")
+    assert size.input_value() == "200"
+    assert [option.get_attribute("value") for option in size.locator("option").all()] == [
+        "100",
+        "200",
+        "500",
+        "1000",
+    ]
+    field_choice.select_option("legacy")
+    size.select_option("1000")
+    with page.expect_navigation():
+        page.locator("#geo-sample").get_by_role("button", name="Sample again").click()
+    assert page.url == f"{console.base}/db/surveyed/places/geo?field=legacy&size=1000"
+    assert page.locator("#geo-sample select[name=field]").input_value() == "legacy"
+    assert page.locator("#geo-sample select[name=size]").input_value() == "1000"
+    assert page.locator("svg#geo-plot circle.geo-point").count() == 2
+    assert page.locator("#geo-summary strong").first.text_content() == "6"
+
+    # A listed document's link is its page.
+    with page.expect_navigation():
+        page.locator("#geo-features tbody tr").first.get_by_role("link").click()
+    assert "/db/surveyed/places/docs/" in page.url
+    assert page.locator("aside.sidebar").count() == 1
+    not_pwned(tab)
+    assert tab.writes == []
+    only_the_console(asked, console)
+
+
+def test_under_auth_a_reader_is_refused_the_schema_and_geo_of_what_it_cannot_read(
+    tab: Tab, secured: Server
+) -> None:
+    with pymongo.MongoClient(
+        f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+    ) as root:
+        for name in ("shop", "ledger"):
+            root[name]["sites"].create_index([("loc", "2dsphere")])
+            root[name]["sites"].insert_one({"_id": 1, "loc": [1, 2], "hidden-field": 1})
+    page = tab.page
+    asked = requests_of(tab)
+    log_in(tab, secured, "reader", "reader-pw")
+    assert page.goto(f"{secured.base}/db/shop/sites/schema").status == 200
+    assert "hidden-field" in schema_paths(tab)
+    assert page.goto(f"{secured.base}/db/shop/sites/geo").status == 200
+    assert page.locator("svg#geo-plot circle.geo-point").count() == 1
+    for kind, command in (("schema", "aggregate"), ("geo", "listIndexes")):
+        assert page.goto(f"{secured.base}/db/ledger/sites/{kind}").status == 403
+        refusal = page.locator("div.error").text_content().strip()
+        assert refusal.startswith(
+            f'not authorized on ledger to execute command {{ {command}: "sites"'
+        ), refusal
+        assert page.locator("aside.sidebar").count() == 1
+        assert page.locator("svg#geo-plot, #schema-paths").count() == 0
+        assert "hidden-field" not in page.content()
+    only_the_console(asked, secured)

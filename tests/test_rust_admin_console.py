@@ -4975,3 +4975,349 @@ def test_under_auth_maintenance_and_backup_are_the_users_own_commands(
             "/maintenance?notice=Dropped"
         )
         assert "scratch8" not in root["shop"].list_collection_names()
+
+
+# --- slice 9: schema sampling and the geo plot ------------------------------
+
+#: A field name that is markup.
+MARKUP_FIELD = "<img src=x onerror=alert(1)>"
+#: An `_id` that tries to leave the element it is written in.
+BREAKOUT_ID = '"></title></svg><script>alert(1)</script><img src=x onerror=alert(2)>'
+
+
+@pytest.fixture(scope="module")
+def sampled(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
+    """A server of this slice's own: `survey.types` (one field of each BSON
+    type a driver can store), `survey.many` (150 documents), `survey.odd`
+    (field names nobody should have chosen) and `survey.places` (geometries
+    under a 2dsphere and a 2d index)."""
+    import datetime
+
+    import bson
+    from bson.decimal128 import Decimal128
+    from bson.int64 import Int64
+
+    with server(tmp_path_factory.mktemp("admin-sampled"), "--admin-port", "0") as srv:
+        survey = srv.client["survey"]
+        survey["types"].insert_many(
+            [
+                {
+                    "_id": 1,
+                    "n": 1,
+                    "double": 1.5,
+                    "string": "s",
+                    "object": {"inner": {"deep": Int64(1)}},
+                    "array": [1, Int64(2), 2.5, "x", {"k": Decimal128("1.0")}, [True]],
+                    "binData": bson.Binary(b"\x00\x01"),
+                    "objectId": bson.ObjectId(),
+                    "bool": True,
+                    "date": datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
+                    "null": None,
+                    "regex": bson.Regex("^a", "i"),
+                    "javascript": bson.Code("function() {}"),
+                    "int": 7,
+                    "timestamp": bson.Timestamp(1, 2),
+                    "long": Int64(7),
+                    "decimal": Decimal128("7.0"),
+                    "minKey": bson.MinKey(),
+                    "maxKey": bson.MaxKey(),
+                },
+                {"_id": 2, "n": Int64(2)},
+                {"_id": 3, "n": 2.0},
+                {"_id": 4, "n": Decimal128("2")},
+                {"_id": 5, "n": 3, "string": None},
+            ]
+        )
+        survey["many"].insert_many([{"_id": i, "v": i} for i in range(150)])
+        survey["odd"].insert_one(
+            {
+                "_id": 1,
+                "a.b": 1,
+                "a": {"b": "x", "$dollar": 1},
+                MARKUP_FIELD: {"</td><script>alert(2)</script>": [1]},
+                "long-" * 60: True,
+                "x" * 600: 1,
+            }
+        )
+        places = survey["places"]
+        places.create_index([("loc", "2dsphere")])
+        places.create_index([("legacy", "2d")])
+        places.insert_many(
+            [
+                {"_id": 1, "loc": {"type": "Point", "coordinates": [-73.97, 40.77]}},
+                {
+                    "_id": 2,
+                    "loc": {"type": "LineString", "coordinates": [[-74.0, 40.7], [-73.9, 40.8]]},
+                },
+                {
+                    "_id": 3,
+                    "loc": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [[-74.0, 40.7], [-74.0, 40.8], [-73.9, 40.8], [-74.0, 40.7]]
+                        ],
+                    },
+                },
+                {
+                    "_id": BREAKOUT_ID,
+                    "loc": {
+                        "type": "Point",
+                        "coordinates": [-73.95, 40.75],
+                        "name": "</script><script>alert(3)</script>",
+                        "onload": "alert(4)",
+                    },
+                },
+                {"_id": 5, "legacy": [10, 20]},
+                {"_id": 6, "legacy": {"x": 11, "y": 21}},
+                {"_id": 7, "note": "no geometry at all"},
+            ]
+        )
+        yield srv
+
+
+def schema_rows(text: str) -> dict[str, tuple[str, dict[str, int]]]:
+    """The schema page's table: a path (its steps joined by ` > `, a step
+    that is not a field's name between stars) to its presence and its types
+    with their counts."""
+    rows: dict[str, tuple[str, dict[str, int]]] = {}
+    for path, presence, badges in re.findall(
+        r'<td class="schema-path">(.*?)</td>\s*<td class="num">([^<]*)<br>.*?</td>'
+        r"\s*<td>(.*?)</td>",
+        text,
+        flags=re.DOTALL,
+    ):
+        steps = []
+        for step in path.split('<span class="sep">›</span>'):
+            name = html.unescape(re.sub(r"<[^>]+>", "", step))
+            steps.append(f"*{name}*" if "schema-element" in step else name)
+        types = {
+            name: int(count)
+            for name, count in re.findall(r'data-type="([^"]+)">[^<(]*\((\d+)\)</span>', badges)
+        }
+        rows[" > ".join(steps)] = (presence, types)
+    return rows
+
+
+def no_other_origin(text: str) -> None:
+    """Nothing on the page is fetched from anywhere but the console, and
+    nothing on it is a script of the page's own."""
+    for address in re.findall(r'(?:src|href|action|poster|data)="([^"]*)"', text):
+        assert address.startswith(("/", "data:image/svg+xml,")) and not address.startswith("//"), (
+            address
+        )
+    assert "url(" not in text and "@import" not in text
+    assert re.findall(r"<script(?![^>]* src=)[^>]*>", text) == []
+    assert re.findall(r"<[^>]*\son[a-z]+\s*=", text) == []
+
+
+def test_the_schema_page_names_each_type_as_the_server_does(sampled: Server) -> None:
+    types = sampled.client["survey"]["types"]
+    before = open_cursors(sampled.client)
+    reply = page(sampled, "/db/survey/types/schema")
+    assert reply.status == 200 and error_of(reply) == []
+    assert '<aside class="sidebar">' in reply.text
+    rows = schema_rows(reply.text)
+    assert "<strong>5</strong> sampled" in reply.text
+    # Each top-level field: the types `$type` gives its values, and the
+    # documents it is in, both as the server itself counts them.
+    fields = sorted({name for doc in types.find() for name in doc})
+    assert len(fields) == 19
+    for name in fields:
+        counted = {
+            row["_id"]: row["n"]
+            for row in types.aggregate(
+                [
+                    {"$match": {name: {"$exists": True}}},
+                    {"$group": {"_id": {"$type": f"${name}"}, "n": {"$sum": 1}}},
+                ]
+            )
+        }
+        present = types.count_documents({name: {"$exists": True}})
+        presence, shown_types = rows[name]
+        assert shown_types == counted, name
+        assert presence == f"{present * 100 // 5}%", name
+    # A field named for its type holds that type: BSON's names, not a
+    # driver's or JavaScript's.
+    for name in fields:
+        if name not in ("_id", "n"):
+            assert name in rows[name][1], (name, rows[name])
+    # The four numbers are four types.
+    assert rows["n"][1] == {"int": 2, "long": 1, "double": 1, "decimal": 1}
+    assert rows["string"] == ("40%", {"string": 1, "null": 1})
+    # Nested documents and arrays, element by element.
+    assert rows["object > inner > deep"] == ("20%", {"long": 1})
+    assert rows["array > *[ ]*"][1] == {
+        "int": 1,
+        "long": 1,
+        "double": 1,
+        "string": 1,
+        "object": 1,
+        "array": 1,
+    }
+    assert rows["array > *[ ]* > k"][1] == {"decimal": 1}
+    assert rows["array > *[ ]* > *[ ]*"][1] == {"bool": 1}
+    no_other_origin(reply.text)
+    assert open_cursors(sampled.client) == before
+
+
+def test_the_schema_sample_is_bounded_by_the_size_chosen(sampled: Server) -> None:
+    before = open_cursors(sampled.client)
+    for asked, size, seen in (
+        ("", 100, 100),
+        ("500", 500, 150),
+        ("1000", 1000, 150),
+        ("7", 100, 100),
+    ):
+        reply = page(sampled, f"/db/survey/many/schema?size={asked}")
+        assert reply.status == 200, asked
+        assert f'<option value="{size}" selected>' in reply.text, asked
+        assert f"<strong>{seen}</strong> sampled" in reply.text, asked
+        rows = schema_rows(reply.text)
+        assert rows["_id"] == ("100%", {"int": seen}) and rows["v"][1] == {"int": seen}
+    assert open_cursors(sampled.client) == before
+    # A collection with nothing in it, and one that is not there.
+    sampled.client["survey"].create_collection("empty")
+    for name in ("empty", "no-such"):
+        reply = page(sampled, f"/db/survey/{name}/schema")
+        assert reply.status == 200 and "No documents were sampled" in reply.text, name
+    for method in ("POST", "DELETE"):
+        refused = fetch(
+            sampled.base + "/db/survey/many/schema",  # type: ignore[operator]
+            headers={"X-Admin-Token": sampled.token or ""},
+            method=method,
+        )
+        assert refused.status == 405 and refused.headers["Allow"] == "GET, HEAD", method
+
+
+def test_a_field_name_on_the_schema_page_is_text(sampled: Server) -> None:
+    reply = page(sampled, "/db/survey/odd/schema")
+    assert reply.status == 200 and error_of(reply) == []
+    assert "<img src=x" not in reply.text and "<script>alert(" not in reply.text
+    assert list(schema_rows(reply.text)) == [
+        MARKUP_FIELD,
+        f"{MARKUP_FIELD} > </td><script>alert(2)</script>",
+        f"{MARKUP_FIELD} > </td><script>alert(2)</script> > *[ ]*",
+        "_id",
+        "a",
+        "a > $dollar",
+        # The field `b` of `a`, and the field named `a.b`: two rows.
+        "a > b",
+        "a.b",
+        "long-" * 60,
+    ]
+    # The name of 600 bytes is counted and not listed.
+    assert "x" * 600 not in reply.text
+    assert "longer than 512 bytes together was seen and not listed." in reply.text
+    no_other_origin(reply.text)
+
+
+def plot_of(text: str) -> str:
+    found = re.search(r"<svg.*?</svg>", text, flags=re.DOTALL)
+    assert found, html.unescape(text)
+    return found.group(0)
+
+
+def test_the_geo_page_plots_the_sampled_geometries(sampled: Server) -> None:
+    places = sampled.client["survey"]["places"]
+    before = open_cursors(sampled.client)
+    collection = page(sampled, "/db/survey/places")
+    for name in ("schema", "geo"):
+        assert f'href="/db/survey/places/{name}"' in collection.text
+    reply = page(sampled, "/db/survey/places/geo")
+    assert reply.status == 200 and error_of(reply) == []
+    assert '<option value="loc" selected>loc (2dsphere)</option>' in reply.text
+    assert '<option value="legacy" >legacy (2d)</option>' in reply.text
+    assert "This is a plot, not a map." in reply.text
+    drawn = places.count_documents({"loc": {"$exists": True}})
+    assert f"7 sampled, {drawn} documents drawn" in shown(reply.text)
+    assert "3 sampled documents have nothing at the field." in reply.text
+    svg = plot_of(reply.text)
+    assert (svg.count("<circle "), svg.count("<polyline "), svg.count("<path ")) == (2, 1, 1)
+    # Each shape says whose it is, as text.
+    titles = [html.unescape(title) for title in re.findall(r"<title>(.*?)</title>", svg)]
+    assert titles == ["3", "2", "1", BREAKOUT_ID]
+    # Nothing of a geometry but its numbers is on the page.
+    for never in ("<script>alert(", "<img src=x", "alert(3)", "alert(4)", "onload"):
+        assert never not in reply.text, never
+    assert set(re.findall(r"<([a-z]+)", svg)) == {
+        "svg",
+        "line",
+        "text",
+        "path",
+        "polyline",
+        "circle",
+        "title",
+    }
+    for value in re.findall(r' (?:cx|cy|x1|y1|x2|y2|x|y|points|d)="([^"]*)"', svg):
+        assert re.fullmatch(r"[-0-9., MLZ]+", value), value
+    no_other_origin(reply.text)
+
+    # The other index's field: legacy pairs, as an array and as a document.
+    legacy = page(sampled, "/db/survey/places/geo?field=legacy&size=500")
+    assert '<option value="legacy" selected>legacy (2d)</option>' in legacy.text
+    assert '<option value="500" selected>' in legacy.text
+    assert plot_of(legacy.text).count("<circle ") == 2
+    assert legacy.text.count("<td>legacy point</td>") == 2
+    # A field with no geo index is not one the address can choose.
+    other = page(sampled, "/db/survey/places/geo?field=note&size=3")
+    assert '<option value="loc" selected>' in other.text
+    assert '<option value="200" selected>' in other.text
+    assert open_cursors(sampled.client) == before
+
+    # No geo index: nothing is drawn, and the page says what it needs.
+    plain = page(sampled, "/db/survey/many/geo")
+    assert plain.status == 200 and 'id="geo-no-index"' in plain.text and "<svg" not in plain.text
+    assert 'href="/db/survey/many/indexes"' in plain.text
+    refused = fetch(
+        sampled.base + "/db/survey/places/geo",  # type: ignore[operator]
+        headers={"X-Admin-Token": sampled.token or ""},
+        method="POST",
+    )
+    assert refused.status == 405 and refused.headers["Allow"] == "GET, HEAD"
+
+
+def test_the_schema_and_geo_pages_need_the_token(sampled: Server) -> None:
+    assert sampled.base
+    for path in ("/db/survey/types/schema", "/db/survey/places/geo"):
+        assert fetch(sampled.base + path).status == 401, path
+
+
+def test_under_auth_the_schema_and_geo_pages_are_reads_of_the_user(secured: Server) -> None:
+    assert secured.base and secured.token
+    with as_root(secured) as root:
+        for name in ("shop", "ledger"):
+            root[name]["spots"].create_index([("loc", "2dsphere")])
+            root[name]["spots"].insert_one({"_id": 1, "loc": [1, 2], "secret-field": 1})
+    pages = [
+        f"/db/{name}/spots/{kind}" for name in ("shop", "ledger") for kind in ("schema", "geo")
+    ]
+    for path in pages:
+        reply = fetch(secured.base + path, headers=token_cookie(secured))
+        assert reply.status == 303 and reply.headers["Location"] == "/login", path
+
+    # `reader` reads `shop`: its pages are served. `ledger` is not its to
+    # read: the server's refusal of the page's own command, with a 403.
+    session = log_in(secured, "reader", "reader-pw")
+    for path in pages[:2]:
+        reply = fetch(secured.base + path, headers=session)
+        assert reply.status == 200 and error_of(reply) == [], path
+        assert "<strong>1</strong> sampled" in reply.text, path
+    for path, command in zip(pages[2:], ("aggregate", "listIndexes"), strict=True):
+        reply = fetch(secured.base + path, headers=session)
+        assert reply.status == 403, (path, error_of(reply))
+        (error,) = error_of(reply)
+        assert error.startswith(
+            f'not authorized on ledger to execute command {{ {command}: "spots"'
+        ), error
+        assert '<aside class="sidebar">' in reply.text and "reader@admin" in reply.text
+        assert "secret-field" not in reply.text and "<svg" not in reply.text, path
+    with as_reader(secured) as reader:
+        # The server's words: what it says to a driver that asks the same.
+        with pytest.raises(pymongo.errors.OperationFailure) as refused:
+            list(reader["ledger"]["spots"].aggregate([{"$sample": {"size": 100}}]))
+        assert refused.value.code == 13
+
+    admin_session = log_in(secured, "root", "root-pw")
+    for path in pages:
+        reply = fetch(secured.base + path, headers=admin_session)
+        assert reply.status == 200 and error_of(reply) == [], path

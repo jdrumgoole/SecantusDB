@@ -32,6 +32,8 @@ const TEMPLATES: &[(&str, &str)] = &[
     template!("pages/insert.html"),
     template!("pages/indexes.html"),
     template!("pages/explain.html"),
+    template!("pages/schema.html"),
+    template!("pages/geo.html"),
     template!("pages/query.html"),
     template!("pages/changestream.html"),
     template!("pages/connections.html"),

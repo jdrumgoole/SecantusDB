@@ -1772,3 +1772,53 @@ fn under_auth_maintenance_and_backup_are_the_users_own_commands() {
     );
     server.stop();
 }
+
+#[test]
+fn under_auth_the_schema_and_geo_pages_are_reads_of_the_sessions_user() {
+    let mut server = start(true);
+    let (address, token) = console_under_auth(&mut server);
+    let pages = [
+        "/db/shop/c/schema",
+        "/db/shop/c/geo",
+        "/db/hr/c/schema",
+        "/db/hr/c/geo",
+    ];
+    // The token and no session: the login. The console samples nothing
+    // for anyone: it has no privileges.
+    for page in pages {
+        let reply = http(address, page, &format!("{TOKEN_COOKIE}={token}"), None);
+        assert_eq!(reply.status, 303, "{page}: {}", reply.body);
+        assert_eq!(reply.header("location"), Some("/login"), "{page}");
+        assert_eq!(reply.body, "", "{page}");
+    }
+    // `reader` reads `shop`: its pages are served. Not `hr`: the server's
+    // refusal of the page's own command, on the page, with a 403.
+    let reader = log_in(address, &token, "reader", "reader-pw");
+    for page in &pages[..2] {
+        let reply = http(address, page, &reader, None);
+        assert_eq!(reply.status, 200, "{page}: {}", reply.body);
+        assert!(reply.body.contains("reader@admin"), "{page}");
+        assert!(!reply.body.contains("<div class=\"error\">"), "{page}");
+    }
+    for (page, command) in [(pages[2], "aggregate"), (pages[3], "listIndexes")] {
+        let reply = http(address, page, &reader, None);
+        assert_eq!(reply.status, 403, "{page}: {}", reply.body);
+        assert!(
+            reply.body.contains(&format!(
+                "<div class=\"error\">not authorized on hr to execute command {{ {command}: &quot;c&quot;"
+            )),
+            "{page}: {}",
+            reply.body
+        );
+        assert!(reply.body.contains(r#"<aside class="sidebar">"#), "{page}");
+        assert!(reply.body.contains("reader@admin"), "{page}");
+        assert!(!reply.body.contains("<svg") && !reply.body.contains("id=\"schema-paths\""));
+    }
+    // `root` reads both.
+    let root = log_in(address, &token, "root", "root-pw");
+    for page in pages {
+        let reply = http(address, page, &root, None);
+        assert_eq!(reply.status, 200, "{page}: {}", reply.body);
+    }
+    server.stop();
+}

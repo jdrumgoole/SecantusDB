@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumb">
+  <a href="/db">Databases</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}">{{ db_name }}</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">{{ coll_name }}</a>
+  <span class="sep">/</span>
+  <span>geo</span>
+</nav>
+
+<div class="page-actions">
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">← Documents</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes">Indexes</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/schema">Schema</a>
+</div>
+
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+{% if not fields %}
+  {% if not errors %}
+    <p class="empty" id="geo-no-index">
+      No <code>2dsphere</code> or <code>2d</code> index on
+      <code>{{ db_name }}.{{ coll_name }}</code>. This page draws the field
+      such an index is on: create one on the
+      <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes">indexes page</a>.
+    </p>
+  {% endif %}
+{% else %}
+  <form class="filter-form" method="get" action="/db/{{ db_name | uri }}/{{ coll_name | uri }}/geo" id="geo-sample">
+    <div class="filter-controls">
+      <label>
+        Geometry field
+        <select name="field">
+          {% for f in fields %}
+            <option value="{{ f.name }}" {% if f.name == field %}selected{% endif %}>{{ f.name }} ({{ f.kind }})</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        Sample size
+        <select name="size">
+          {% for n in sizes %}
+            <option value="{{ n }}" {% if n == size %}selected{% endif %}>{{ n }} documents</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit">Sample again</button>
+    </div>
+  </form>
+
+  <p class="modal-meta" id="geo-summary">
+    The field <code>{{ field }}</code> (<code>{{ field_kind }}</code> index) of a
+    random sample (<code>$sample</code>) of up to <code>{{ size }}</code>
+    documents, which the server is given {{ max_seconds }} seconds to
+    produce: <strong>{{ sampled }}</strong> sampled, {{ drawn }} drawn,
+    {{ vertices }}.
+  </p>
+  {% for note in notes %}
+    <div class="flash flash-warn geo-note">{{ note }}</div>
+  {% endfor %}
+
+  {% if plot %}
+    <p class="modal-meta" id="geo-not-a-map">
+      <strong>This is a plot, not a map.</strong> The console fetches nothing
+      from anywhere but this server, so there are no tiles, coastlines or
+      place names: longitude (or x) runs across and latitude (or y) up, on
+      one scale, over a plain grid, from {{ plot.west }} to {{ plot.east }}
+      and from {{ plot.south }} to {{ plot.north }}. A shape that crosses
+      the antimeridian is drawn the long way round. Hover over a shape for
+      its <code>_id</code>.
+    </p>
+    {# Written by the server from numbers it read out of the documents.
+       Nothing of a document is here but its `_id`, as text. #}
+    <svg
+      id="geo-plot"
+      class="geo-plot"
+      viewBox="0 0 {{ plot.width }} {{ plot.height }}"
+      role="img"
+      aria-label="Plot of the sampled geometries"
+    >
+      {% for line in plot.grid %}
+        {% if line.upright %}
+          <line class="geo-grid" x1="{{ line.at }}" y1="0" x2="{{ line.at }}" y2="{{ plot.height }}" />
+          <text class="geo-grid-label" x="{{ line.at }}" y="{{ plot.height }}" dx="3" dy="-4">{{ line.label }}</text>
+        {% else %}
+          <line class="geo-grid" x1="0" y1="{{ line.at }}" x2="{{ plot.width }}" y2="{{ line.at }}" />
+          <text class="geo-grid-label" x="0" y="{{ line.at }}" dx="3" dy="-4">{{ line.label }}</text>
+        {% endif %}
+      {% endfor %}
+      {% for shape in plot.polygons %}
+        <path class="geo-polygon" d="{{ shape.d }}" fill-rule="evenodd"><title>{{ shape.id }}</title></path>
+      {% endfor %}
+      {% for shape in plot.lines %}
+        <polyline class="geo-line" points="{{ shape.points }}"><title>{{ shape.id }}</title></polyline>
+      {% endfor %}
+      {% for shape in plot.points %}
+        <circle class="geo-point" cx="{{ shape.x }}" cy="{{ shape.y }}" r="5"><title>{{ shape.id }}</title></circle>
+      {% endfor %}
+    </svg>
+
+    <table class="data-table" id="geo-features">
+      <thead>
+        <tr>
+          <th>_id</th>
+          <th>Geometry</th>
+          <th class="num">Vertices</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in listed %}
+          <tr>
+            <td class="doc-id">
+              {%- if row.token -%}
+                <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/docs/{{ row.token }}">{{ row.id }}</a>
+              {%- else -%}
+                {{ row.id }}
+              {%- endif -%}
+            </td>
+            <td>{{ row.kind }}</td>
+            <td class="num">{{ row.vertices }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if more_listed %}
+      <p class="modal-meta" id="geo-more">And {{ more_listed }} more that are drawn and not listed.</p>
+    {% endif %}
+  {% elif not errors %}
+    <p class="empty" id="geo-nothing">Nothing to draw: no sampled document has a geometry at <code>{{ field }}</code>.</p>
+  {% endif %}
+{% endif %}
+{% endblock %}

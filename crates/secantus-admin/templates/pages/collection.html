@@ -8,12 +8,11 @@
   <span>{{ coll_name }}</span>
 </nav>
 
-{# Pages of later slices (tasks/plan-rust-admin-ui.md): shown, not linked. #}
 <div class="page-actions">
   <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes">Indexes</a>
   <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/explain">Explain plan</a>
-  <span class="btn-secondary btn-disabled" aria-disabled="true" title="Not in this build yet">Schema</span>
-  <span class="btn-secondary btn-disabled" aria-disabled="true" title="Not in this build yet">Geo</span>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/schema">Schema</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/geo">Geo</a>
 </div>
 
 <form class="filter-form" method="get" action="/db/{{ db_name | uri }}/{{ coll_name | uri }}">

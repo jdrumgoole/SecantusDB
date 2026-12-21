@@ -1136,7 +1136,20 @@ impl Fake {
             }
             "aggregate" => {
                 let coll = target.as_str().unwrap();
-                assert_eq!(command.get_document("cursor"), Ok(&doc! {}));
+                let sampling = command
+                    .get_array("pipeline")
+                    .unwrap()
+                    .first()
+                    .and_then(Bson::as_document)
+                    .is_some_and(|stage| stage.contains_key("$sample"));
+                if sampling {
+                    // A sample is asked for in small batches, and the
+                    // server is told how long it may take.
+                    assert_eq!(command.get_document("cursor"), Ok(&doc! {"batchSize": 50}));
+                    assert_eq!(command.get_i64("maxTimeMS"), Ok(30_000));
+                } else {
+                    assert_eq!(command.get_document("cursor"), Ok(&doc! {}));
+                }
                 let mut found = data
                     .get(&(db.to_string(), coll.to_string()))
                     .cloned()
@@ -1146,6 +1159,30 @@ impl Fake {
                     match stage.iter().next() {
                         Some((name, Bson::Document(filter))) if name == "$match" => {
                             found.retain(|d| matches(d, filter));
+                        }
+                        // Not random: the first so many, so that a test
+                        // knows what was sampled.
+                        Some((name, Bson::Document(sample))) if name == "$sample" => {
+                            let size = sample.get_i64("size").expect("$sample's size");
+                            assert!(size > 0);
+                            found.truncate(size as usize);
+                        }
+                        // `_id` and the one field named (by its first part:
+                        // the fake keeps what is under it whole).
+                        Some((name, Bson::Document(fields))) if name == "$project" => {
+                            assert_eq!(fields.len(), 1);
+                            let (path, included) = fields.iter().next().unwrap();
+                            assert_eq!(included, &Bson::Int32(1));
+                            let head = path.split('.').next().unwrap();
+                            for doc in &mut found {
+                                let mut kept = Document::new();
+                                for name in ["_id", head] {
+                                    if let Some(value) = doc.get(name) {
+                                        kept.insert(name, value.clone());
+                                    }
+                                }
+                                *doc = kept;
+                            }
                         }
                         Some((name, _)) => {
                             return Ok(refused(
@@ -1757,15 +1794,14 @@ fn every_page_that_exists_is_linked_and_no_later_one_is() {
         ] {
             assert!(html.contains(link), "{url} lacks {link}");
         }
-        for later in ["/schema", "/geo"] {
-            assert!(!html.contains(&format!("{later}\"")), "{url} links {later}");
-        }
     }
-    // A collection's page links its indexes and its explain page.
+    // A collection's page links its indexes, explain, schema and geo pages.
     let html = app.handle(&authed("/db/shop/orders")).body_text();
     for link in [
         "href=\"/db/shop/orders/indexes\"",
         "href=\"/db/shop/orders/explain\"",
+        "href=\"/db/shop/orders/schema\"",
+        "href=\"/db/shop/orders/geo\"",
     ] {
         assert!(html.contains(link), "the collection page lacks {link}");
     }
@@ -4659,6 +4695,8 @@ fn an_address_asked_with_a_method_it_does_not_take_is_405_and_names_the_ones_it_
         ("GET", "/maintenance/collections/shop/orders", "DELETE"),
         ("POST", "/maintenance/collections/shop/orders", "DELETE"),
         ("POST", "/backup", "GET, HEAD"),
+        ("POST", "/db/shop/orders/schema", "GET, HEAD"),
+        ("DELETE", "/db/shop/orders/geo", "GET, HEAD"),
         ("GET", "/backup/archive", "POST"),
         ("DELETE", "/backup/restore-archive", "POST"),
         ("GET", "/backup/base-snapshot", "POST"),
@@ -9466,4 +9504,733 @@ fn with_access_control_maintenance_and_backup_are_the_users_own_commands() {
         .unwrap()
         .starts_with("/maintenance?notice=Dropped"));
     assert!(stored(&fake, "shop", "orders").is_empty());
+}
+
+// --------------------------------------------- slice 9: schema, geo plot --
+
+/// The rows of the schema page: a path as its steps joined by ` > ` (a
+/// step that is not a field's name between stars), its presence, and its
+/// types as the badges say them.
+fn schema_rows(html: &str) -> Vec<(String, String, Vec<String>)> {
+    html.split("<td class=\"schema-path\">")
+        .skip(1)
+        .map(|row| {
+            let (path, rest) = row.split_once("</td>").unwrap();
+            let steps: Vec<String> = path
+                .split("<span class=\"sep\">›</span>")
+                .map(|step| {
+                    let text = step.rsplit_once("</").unwrap().0;
+                    let text = text.rsplit_once('>').unwrap().1;
+                    if step.contains("schema-element") {
+                        format!("*{text}*")
+                    } else {
+                        unescape(text)
+                    }
+                })
+                .collect();
+            let (presence, rest) = rest.split_once("<br>").unwrap();
+            let presence = presence.rsplit_once('>').unwrap().1.to_string();
+            let types = rest
+                .split_once("</tr>")
+                .unwrap()
+                .0
+                .split("data-type=\"")
+                .skip(1)
+                .map(|badge| {
+                    let (name, rest) = badge.split_once("\">").unwrap();
+                    let shown = rest.split_once("</span>").unwrap().0;
+                    assert!(shown.starts_with(&format!("{name} (")), "{shown}");
+                    shown.to_string()
+                })
+                .collect();
+            (steps.join(" > "), presence, types)
+        })
+        .collect()
+}
+
+/// What the sample of a page asked the server, and that it left no cursor.
+fn sample_run(fake: &Fake) -> Document {
+    let mut ran = fake.ran("aggregate");
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(
+        fake.cursors.lock().unwrap().is_empty(),
+        "a sample left a cursor open"
+    );
+    ran.remove(0)
+}
+
+/// A page of a fake, where a test's `app` is already a value.
+fn page_of(fake: &Arc<Fake>, url: &str) -> Response {
+    app(fake).handle(&authed(url))
+}
+
+fn encoded(text: &str) -> String {
+    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+#[test]
+fn the_collection_page_links_its_schema_and_its_geo_plot() {
+    let fake = Fake::with(&[(HOSTILE_DB, HOSTILE_COLL, numbered(1))]);
+    let app = app(&fake);
+    let base = format!("/db/{}/{}", encoded(HOSTILE_DB), encoded(HOSTILE_COLL));
+    let html = app.handle(&authed(&base)).body_text();
+    assert!(!html.contains("btn-disabled"));
+    for page in ["schema", "geo"] {
+        let link = html
+            .split("href=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .find(|link| link.ends_with(&format!("/{page}")))
+            .unwrap_or_else(|| panic!("no link to {page}"));
+        let response = app.handle(&authed(link));
+        assert_eq!(response.status, 200, "{link}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        assert_no_markup_from_names(&html);
+    }
+    // Each asked about the collection of that name, as it is stored.
+    assert_eq!(
+        fake.ran("aggregate")[0].get_str("aggregate"),
+        Ok(HOSTILE_COLL)
+    );
+    assert_eq!(
+        fake.ran("listIndexes")[0].get_str("listIndexes"),
+        Ok(HOSTILE_COLL)
+    );
+}
+
+#[test]
+fn the_schema_page_shows_each_path_with_its_bson_types() {
+    let fake = Fake::with(&[(
+        "shop",
+        "orders",
+        vec![
+            doc! {"_id": 1_i32, "n": 1_i32, "tags": ["a", "b"], "at": {"city": "x", "zip": 1_i32}},
+            doc! {"_id": 2_i32, "n": 2_i64, "tags": [], "at": {"city": Bson::Null}},
+            doc! {"_id": 3_i32, "n": 2.5,
+            "lines": [{"sku": "a", "qty": 1_i32}, {"sku": "b", "qty": 2_i64}]},
+            doc! {"_id": 4_i32, "n": Bson::Decimal128("9.99".parse().unwrap()), "tags": "one"},
+            doc! {"_id": bson::oid::ObjectId::new(), "n": 3_i32},
+        ],
+    )]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/orders/schema"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        sample_run(&fake),
+        doc! {"aggregate": "orders", "pipeline": [{"$sample": {"size": 100_i64}}],
+        "cursor": {"batchSize": 50}, "maxTimeMS": 30_000_i64}
+    );
+    // Nothing but the sample and its batches was asked of the server.
+    let names: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.0.clone())
+        .collect();
+    assert_eq!(names, ["aggregate", "getMore"]);
+    let row = |path: &str, presence: &str, types: &[&str]| {
+        (
+            path.to_string(),
+            presence.to_string(),
+            types.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        schema_rows(&html),
+        [
+            row("_id", "100%", &["int (4)", "objectId (1)"]),
+            row("at", "40%", &["object (2)"]),
+            row("at > city", "40%", &["null (1)", "string (1)"]),
+            row("at > zip", "20%", &["int (1)"]),
+            row("lines", "20%", &["array (1)"]),
+            row("lines > *[ ]*", "20%", &["object (2)"]),
+            row("lines > *[ ]* > qty", "20%", &["int (1)", "long (1)"]),
+            row("lines > *[ ]* > sku", "20%", &["string (2)"]),
+            // Four numeric types, each by its own name.
+            row(
+                "n",
+                "100%",
+                &["int (2)", "decimal (1)", "double (1)", "long (1)"]
+            ),
+            row("tags", "60%", &["array (2)", "string (1)"]),
+            row("tags > *[ ]*", "20%", &["string (2)"]),
+        ]
+    );
+    assert!(
+        html.contains("<strong>5</strong> sampled, 27 values walked."),
+        "{html}"
+    );
+    assert!(!html.contains("schema-limit"));
+    // The size is one of the list; anything else is the default.
+    assert!(html.contains("<option value=\"100\" selected>"));
+    for (asked, size) in [
+        ("500", 500_i64),
+        ("1000", 1000),
+        ("7", 100),
+        ("1e3", 100),
+        ("", 100),
+    ] {
+        fake.seen.lock().unwrap().clear();
+        let html = app
+            .handle(&authed(&format!("/db/shop/orders/schema?size={asked}")))
+            .body_text();
+        assert!(
+            html.contains(&format!("<option value=\"{size}\" selected>")),
+            "{asked}"
+        );
+        let sample = sample_run(&fake);
+        let stage = sample.get_array("pipeline").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(stage, &doc! {"$sample": {"size": size}}, "{asked}");
+    }
+}
+
+#[test]
+fn a_field_name_on_the_schema_page_is_text_whatever_it_is() {
+    let markup = "<img src=x onerror=alert(1)>";
+    let long = "long-".repeat(60);
+    let too_long = "x".repeat(513);
+    let mut hostile = doc! {"_id": 1_i32, "a.b": 1_i32, "a": {"b": "x"}, "$where": 1_i32, "": 1.5};
+    hostile.insert(markup, doc! {"</td><script>alert(2)</script>": [1_i32]});
+    hostile.insert(long.clone(), true);
+    hostile.insert(too_long.clone(), doc! {"under": 1_i32});
+    let fake = Fake::with(&[("shop", "odd", vec![hostile])]);
+    let response = page_of(&fake, "/db/shop/odd/schema");
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert!(!html.contains("<img src=x") && !html.contains("<script>alert("));
+    let paths: Vec<String> = schema_rows(&html).into_iter().map(|row| row.0).collect();
+    assert_eq!(
+        paths,
+        [
+            "*(empty name)*".to_string(),
+            "$where".to_string(),
+            markup.to_string(),
+            format!("{markup} > </td><script>alert(2)</script>"),
+            format!("{markup} > </td><script>alert(2)</script> > *[ ]*"),
+            "_id".to_string(),
+            "a".to_string(),
+            // The field `b` of `a`, and a field named `a.b`: two rows.
+            "a > b".to_string(),
+            "a.b".to_string(),
+            long,
+        ]
+    );
+    // The name that is too long to list is counted, not shown.
+    assert!(!html.contains(&too_long));
+    assert_eq!(html.matches("schema-limit").count(), 1);
+    assert!(html.contains(
+        "1 value at a path whose field names are longer than 512 bytes together was seen and \
+         not listed."
+    ));
+}
+
+#[test]
+fn the_schema_page_stops_at_its_bounds_and_says_so() {
+    // More distinct paths than are listed.
+    let wide: Document = (0..520)
+        .map(|i| (format!("f{i:03}"), Bson::Int32(i)))
+        .collect();
+    let fake = Fake::with(&[("shop", "wide", vec![wide])]);
+    let html = page_of(&fake, "/db/shop/wide/schema").body_text();
+    assert_eq!(schema_rows(&html).len(), 500);
+    assert!(html.contains(
+        "The page lists at most 500 distinct paths. 20 values at other paths were seen and are \
+         not listed."
+    ));
+
+    // More values than are walked: the rest of the sample is not fetched,
+    // and its cursor is not left open.
+    let heavy = |i: i32| doc! {"_id": i, "row": vec![Bson::Int32(1); 39_998]};
+    let fake = Fake::with(&[("shop", "heavy", (1..=30).map(heavy).collect())]);
+    let response = page_of(&fake, "/db/shop/heavy/schema");
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    // 40,000 values a document: the 250,000th is in the seventh.
+    assert!(
+        html.contains(
+            "The page walks at most 250,000 values of a sample. That many were reached in \
+             document 7: the rest of that document and of the sample was not read"
+        ),
+        "{}",
+        between(&html, "id=\"schema-summary\"", "<table")
+    );
+    assert!(html.contains("<strong>7</strong> sampled, 250,000 values walked."));
+    sample_run(&fake);
+    // Batches of three: the third batch was the last one fetched.
+    assert_eq!(fake.ran("getMore").len(), 2);
+    assert_eq!(fake.ran("killCursors").len(), 1);
+
+    // Deeper than is entered.
+    let mut nested = Bson::Int32(1);
+    for _ in 0..40 {
+        nested = Bson::Document(doc! {"d": nested});
+    }
+    let fake = Fake::with(&[("shop", "deep", vec![doc! {"_id": 1_i32, "top": nested}])]);
+    let html = page_of(&fake, "/db/shop/deep/schema").body_text();
+    assert_eq!(schema_rows(&html).len(), 17);
+    assert!(
+        html.contains("1 document or array more than 16 levels down was counted and not entered.")
+    );
+}
+
+#[test]
+fn a_schema_sample_with_nothing_in_it_or_refused_says_so() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2)), ("shop", "empty", vec![])]);
+    let app = app(&fake);
+    for coll in ["empty", "no-such"] {
+        let response = app.handle(&authed(&format!("/db/shop/{coll}/schema")));
+        assert_eq!(response.status, 200, "{coll}");
+        let html = response.body_text();
+        assert!(html.contains("No documents were sampled"), "{coll}");
+        assert!(!html.contains("id=\"schema-paths\""), "{coll}");
+    }
+    // Refused by the server: its words, and no table and no "empty".
+    fake.fault(
+        "aggregate",
+        Fault::Refuse("operation exceeded <time> limit"),
+    );
+    let refused = app.handle(&authed("/db/shop/orders/schema"));
+    assert_eq!(refused.status, 502);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(errors_on(&html), ["operation exceeded <time> limit"]);
+    assert!(!html.contains("<time>") && !html.contains("id=\"schema-paths\""));
+    assert!(!html.contains("No documents were sampled"));
+    // A later batch refused: nothing of the earlier one is shown as if it
+    // were the sample.
+    let cut = Fake::with(&[("shop", "orders", numbered(9))]);
+    cut.fault("getMore", Fault::Refuse("cursor killed"));
+    let response = page_of(&cut, "/db/shop/orders/schema");
+    assert_eq!(response.status, 502);
+    let html = response.body_text();
+    assert_eq!(errors_on(&html), ["cursor killed"]);
+    assert!(html.contains("<strong>0</strong> sampled") && !html.contains("id=\"schema-paths\""));
+    // No reply at all is the error page.
+    let down = Fake::with(&[("shop", "orders", numbered(2))]);
+    down.fault("aggregate", Fault::Unreachable("the server went away"));
+    let response = page_of(&down, "/db/shop/orders/schema");
+    assert_eq!(response.status, 500);
+    assert!(!response.body_text().contains("id=\"schema-sample\""));
+}
+
+/// A fake with `shop.places`: the documents, and geo indexes on `loc`
+/// (2dsphere) and `legacy` (2d).
+fn places(docs: Vec<Document>) -> Arc<Fake> {
+    let fake = Fake::with(&[("shop", "places", docs)]);
+    fake.indexes.lock().unwrap().insert(
+        ("shop".to_string(), "places".to_string()),
+        vec![
+            doc! {"v": 2, "key": {"kind": 1, "loc": "2dsphere"}, "name": "kind_1_loc_2dsphere"},
+            doc! {"v": 2, "key": {"legacy": "2d"}, "name": "legacy_2d"},
+        ],
+    );
+    fake
+}
+
+/// Every attribute `name` of the plot.
+fn attributes<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
+    let svg = between(html, "<svg", "</svg>");
+    svg.split(&format!(" {name}=\""))
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect()
+}
+
+/// The `_id` each shape of the plot says it is of, in the order drawn.
+fn titles(html: &str) -> Vec<String> {
+    between(html, "<svg", "</svg>")
+        .split("<title>")
+        .skip(1)
+        .map(|rest| unescape(rest.split("</title>").next().unwrap()))
+        .collect()
+}
+
+#[test]
+fn the_geo_page_draws_the_sampled_geometries_of_an_indexed_field() {
+    let fake = places(vec![
+        doc! {"_id": 1_i32, "loc": {"type": "Point", "coordinates": [-73.97, 40.77]}},
+        doc! {"_id": 2_i32, "loc": {"type": "LineString",
+        "coordinates": [[-74.0, 40.7], [-73.9, 40.8]]}},
+        doc! {"_id": 3_i32, "loc": {"type": "Polygon", "coordinates":
+        [[[-74.0, 40.7], [-74.0, 40.8], [-73.9, 40.8], [-74.0, 40.7]]]}},
+        doc! {"_id": 4_i32, "loc": {"type": "MultiPoint",
+        "coordinates": [[-73.95, 40.75], [-73.96, 40.76]]}},
+        doc! {"_id": 5_i32, "legacy": [1_i32, 2_i32]},
+        doc! {"_id": 6_i32, "loc": "not a geometry"},
+    ]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    // The indexes, then a sample of the first geo field and nothing else
+    // of the documents.
+    assert_eq!(
+        sample_run(&fake),
+        doc! {"aggregate": "places",
+        "pipeline": [{"$sample": {"size": 200_i64}}, {"$project": {"loc": 1}}],
+        "cursor": {"batchSize": 50}, "maxTimeMS": 30_000_i64}
+    );
+    assert_eq!(fake.seen.lock().unwrap()[0].0, "listIndexes");
+    assert!(html.contains("<option value=\"loc\" selected>loc (2dsphere)</option>"));
+    assert!(html.contains("<option value=\"legacy\" >legacy (2d)</option>"));
+    assert!(html.contains("<option value=\"200\" selected>"));
+    assert!(html.contains("<strong>This is a plot, not a map.</strong>"));
+    assert!(
+        html.contains("<strong>6</strong> sampled, 4 documents drawn,\n    9 vertices."),
+        "{html}"
+    );
+    assert!(html.contains("1 sampled document has nothing at the field."));
+    assert!(html.contains("1 sampled document has a value there that is not a geometry"));
+    assert_eq!(html.matches("<circle class=\"geo-point\"").count(), 3);
+    assert_eq!(html.matches("<polyline class=\"geo-line\"").count(), 1);
+    assert_eq!(html.matches("<path class=\"geo-polygon\"").count(), 1);
+    // Each shape says whose it is: areas first, points on top.
+    assert_eq!(titles(&html), ["3", "2", "1", "4", "4"]);
+    // The table lists each document once, linked to its page.
+    let listed = between(&html, "id=\"geo-features\"", "</table>");
+    assert_eq!(listed.matches("<td class=\"doc-id\">").count(), 4);
+    assert!(
+        listed.contains(&format!(
+            "<a href=\"/db/shop/places/docs/{}\">3</a></td>",
+            token_of(3)
+        )),
+        "{listed}"
+    );
+    assert!(listed.contains("<td>Polygon</td>") && listed.contains("<td>MultiPoint</td>"));
+    // No script, no handler and nothing fetched from anywhere else.
+    let svg = between(&html, "<svg", "</svg>");
+    assert!(!svg.contains("<script") && !svg.contains(" on") && !svg.contains("href"));
+    let page = between(&html, "<main", "</main>");
+    assert!(!page.contains("<script") && !page.contains("http://") && !page.contains("https://"));
+
+    // The other field, and a size of the list.
+    fake.seen.lock().unwrap().clear();
+    let html = app
+        .handle(&authed("/db/shop/places/geo?field=legacy&size=500"))
+        .body_text();
+    let sample = sample_run(&fake);
+    assert_eq!(
+        sample.get_array("pipeline").unwrap(),
+        &vec![
+            Bson::Document(doc! {"$sample": {"size": 500_i64}}),
+            Bson::Document(doc! {"$project": {"legacy": 1}})
+        ]
+    );
+    assert!(html.contains("<option value=\"legacy\" selected>legacy (2d)</option>"));
+    assert!(html.contains("<td>legacy point</td>"));
+    assert_eq!(html.matches("<circle class=\"geo-point\"").count(), 1);
+    // A field the address names that has no geo index is never asked for.
+    for asked in ["kind", "_id", "$where", "<b>loc</b>", "loc.coordinates"] {
+        fake.seen.lock().unwrap().clear();
+        let html = app
+            .handle(&authed(&format!(
+                "/db/shop/places/geo?field={}&size=99",
+                encoded(asked)
+            )))
+            .body_text();
+        let sample = sample_run(&fake);
+        assert_eq!(
+            sample.get_array("pipeline").unwrap()[1],
+            Bson::Document(doc! {"$project": {"loc": 1}}),
+            "{asked}"
+        );
+        assert!(html.contains("<option value=\"200\" selected>") && !html.contains("<b>loc</b>"));
+    }
+}
+
+#[test]
+fn a_collection_without_a_geo_index_has_no_plot_and_is_not_sampled() {
+    let fake = indexed(3);
+    fake.indexes.lock().unwrap().clear();
+    let app = app(&fake);
+    for coll in ["orders", "no-such"] {
+        let response = app.handle(&authed(&format!("/db/shop/{coll}/geo")));
+        assert_eq!(response.status, 200, "{coll}");
+        let html = response.body_text();
+        assert!(html.contains("id=\"geo-no-index\""), "{coll}");
+        assert!(html.contains(&format!("href=\"/db/shop/{coll}/indexes\"")));
+        assert!(!html.contains("<svg") && !html.contains("id=\"geo-sample\""));
+    }
+    assert!(fake.ran("aggregate").is_empty());
+
+    // An index, and nothing drawable in the sample.
+    let fake = places(vec![
+        doc! {"_id": 1_i32},
+        doc! {"_id": 2_i32, "loc": Bson::Null},
+    ]);
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert!(html.contains("id=\"geo-nothing\"") && !html.contains("<svg"));
+    assert!(html.contains("<strong>2</strong> sampled, 0 documents drawn"));
+}
+
+#[test]
+fn a_stored_geometry_reaches_the_geo_page_as_numbers_and_its_id_as_text() {
+    let breakout = "\"></title></svg><script>alert(1)</script><img src=x onerror=alert(2)>";
+    let fake = Fake::with(&[(
+        "shop",
+        "places",
+        vec![
+            // An id that tries to leave its element.
+            doc! {"_id": breakout, "loc": {"type": "Point", "coordinates": [1, 2],
+            "name": "</script><script>alert(3)</script>", "onload": "alert(4)"}},
+            // A type and coordinates that are text: not a geometry.
+            doc! {"_id": 2_i32,
+            "loc": {"type": "<script>alert(5)</script>", "coordinates": [1, 2]}},
+            doc! {"_id": 3_i32, "loc": {"type": "Point",
+            "coordinates": ["1\" onmouseover=\"alert(6)", "2"]}},
+            // A third member of a position is allowed, and is never drawn.
+            doc! {"_id": 4_i32, "loc": {"type": "LineString", "coordinates":
+            [[0, 0], [1, 1, "</polyline><script>alert(7)</script>"]]}},
+            doc! {"_id": 5_i32,
+            "loc": {"type": "Point", "coordinates": [f64::NAN, f64::INFINITY]}},
+            doc! {"_id": {"k": "<b>id</b>"}, "loc": [3, 4]},
+        ],
+    )]);
+    // The index's own field name is the user's text too.
+    let hostile_field = "loc\"><script>alert(8)</script>";
+    let mut odd_key = Document::new();
+    odd_key.insert(hostile_field, "2d");
+    fake.indexes.lock().unwrap().insert(
+        ("shop".to_string(), "places".to_string()),
+        vec![
+            doc! {"v": 2, "key": {"loc": "2dsphere"}, "name": "loc_2dsphere"},
+            doc! {"v": 2, "key": odd_key, "name": "odd"},
+        ],
+    );
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    for raw in [
+        "<script>alert(",
+        "<img src=x",
+        "onmouseover=\"alert",
+        "</title></svg>",
+        "<b>id</b>",
+    ] {
+        assert!(!html.contains(raw), "{raw:?} reached the page unescaped");
+    }
+    // What a geometry holds besides its coordinates is not on the page at all.
+    for never in ["alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)"] {
+        assert!(!html.contains(never), "{never}");
+    }
+    assert!(html.contains("3 sampled documents have a value there that is not a geometry"));
+    assert!(html.contains("<strong>6</strong> sampled, 3 documents drawn"));
+    // What the SVG holds of the documents: numbers its attributes are made
+    // of, and each `_id` as the text of a title.
+    assert_eq!(titles(&html), ["4", breakout, "{\"k\":\"<b>id</b>\"}"]);
+    let made_of = |text: &str, allowed: &str| {
+        text.chars()
+            .all(|c| c.is_ascii_digit() || allowed.contains(c))
+    };
+    for name in ["cx", "cy", "x1", "y1", "x2", "y2", "x", "y"] {
+        let values = attributes(&html, name);
+        assert!(!values.is_empty(), "{name}");
+        assert!(
+            values.iter().all(|v| made_of(v, ".-")),
+            "{name}: {values:?}"
+        );
+    }
+    assert!(attributes(&html, "points")
+        .iter()
+        .all(|v| made_of(v, ".-, ")));
+    assert!(attributes(&html, "viewBox")
+        .iter()
+        .all(|v| made_of(v, ". ")));
+    // Nothing in the plot but the elements the template writes.
+    let svg = between(&html, "<svg", "</svg>");
+    let mut tags: Vec<&str> = svg
+        .split('<')
+        .skip(1)
+        .map(|rest| rest.split([' ', '>', '\n']).next().unwrap())
+        .filter(|tag| !tag.starts_with('/'))
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(tags, ["circle", "line", "polyline", "text", "title"]);
+    // The hostile field is offered as text, and asked for as it is stored.
+    assert!(unescape(&html).contains(&format!("<option value=\"{hostile_field}\" >")));
+    fake.seen.lock().unwrap().clear();
+    let html = app
+        .handle(&authed(&format!(
+            "/db/shop/places/geo?field={}",
+            encoded(hostile_field)
+        )))
+        .body_text();
+    assert!(!html.contains("<script>alert("));
+    let mut wanted = Document::new();
+    wanted.insert(hostile_field, 1_i32);
+    assert_eq!(
+        sample_run(&fake).get_array("pipeline").unwrap()[1],
+        Bson::Document(doc! {"$project": wanted})
+    );
+}
+
+#[test]
+fn the_geo_plot_stops_at_its_number_of_vertices_and_says_so() {
+    let line = |id: i32, vertices: usize| {
+        let coordinates: Vec<Bson> = (0..vertices)
+            .map(|i| Bson::Array(vec![Bson::Double(i as f64 / 1000.0), Bson::Int32(id)]))
+            .collect();
+        doc! {"_id": id, "loc": {"type": "LineString", "coordinates": coordinates}}
+    };
+    // One geometry too large for the plot, between two that fit.
+    let fake = places(vec![line(1, 10), line(2, 20_001), line(3, 10)]);
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert!(html.contains(
+        "The plot holds at most 20,000 vertices. 1 document was not drawn because it would have \
+         held more."
+    ));
+    assert!(!html.contains("The plot is full"));
+    assert!(html.contains("<strong>3</strong> sampled, 2 documents drawn,\n    20 vertices."));
+    assert_eq!(html.matches("<polyline class=\"geo-line\"").count(), 2);
+
+    // A sample that fills the plot: the rest is not fetched.
+    let fake = places((1..=30).map(|id| line(id, 4000)).collect());
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert!(html.contains("<strong>5</strong> sampled, 5 documents drawn,\n    20,000 vertices."));
+    assert!(
+        html.contains("The plot is full (20,000 vertices): the rest of the sample was not read.")
+    );
+    sample_run(&fake);
+    assert_eq!(fake.ran("getMore").len(), 1);
+    assert_eq!(fake.ran("killCursors").len(), 1);
+
+    // More documents than the table lists: all drawn, a hundred listed.
+    let dots = (1..=130)
+        .map(|id| doc! {"_id": id, "loc": [id, id]})
+        .collect();
+    let fake = places(dots);
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert_eq!(html.matches("<circle class=\"geo-point\"").count(), 130);
+    let listed = between(&html, "id=\"geo-features\"", "</table>");
+    assert_eq!(listed.matches("<td class=\"doc-id\">").count(), 100);
+    assert!(html.contains("And 30 more that are drawn and not listed."));
+}
+
+#[test]
+fn a_geo_page_the_server_refuses_says_so_in_its_words() {
+    let fake = places(vec![doc! {"_id": 1_i32, "loc": [1, 2]}]);
+    let app = app(&fake);
+    fake.fault("listIndexes", Fault::Refuse("no <indexes> for you"));
+    let refused = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(refused.status, 502);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(errors_on(&html), ["no <indexes> for you"]);
+    // Not "there is no geo index": the page does not know.
+    assert!(!html.contains("id=\"geo-no-index\"") && !html.contains("<svg"));
+    assert!(fake.ran("aggregate").is_empty());
+
+    fake.faults.lock().unwrap().clear();
+    fake.fault("aggregate", Fault::Refuse("operation exceeded time limit"));
+    let refused = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(refused.status, 502);
+    let html = refused.body_text();
+    assert_eq!(errors_on(&html), ["operation exceeded time limit"]);
+    assert!(!html.contains("<svg") && !html.contains("id=\"geo-nothing\""));
+    assert!(html.contains("id=\"geo-sample\""));
+}
+
+#[test]
+fn with_access_control_the_schema_and_geo_pages_are_reads_of_the_user() {
+    let fake = shop_and_hr();
+    for key in [("shop", "orders"), ("hr", "people")] {
+        fake.indexes.lock().unwrap().insert(
+            (key.0.to_string(), key.1.to_string()),
+            vec![doc! {"v": 2, "key": {"loc": "2dsphere"}, "name": "loc_2dsphere"}],
+        );
+    }
+    let app = app(&fake);
+    let pages = [
+        "/db/shop/orders/schema",
+        "/db/shop/orders/geo",
+        "/db/hr/people/schema",
+        "/db/hr/people/geo",
+    ];
+    // No session: the login, and the server is asked nothing.
+    for url in pages {
+        let response = app.handle(&authed(url).with_header("Cookie", TOKEN_COOKIE));
+        assert_eq!(response.status, 303, "{url}");
+        assert_eq!(response.header("Location"), Some("/login"), "{url}");
+    }
+    assert!(fake.ran("aggregate").is_empty() && fake.ran("listIndexes").is_empty());
+
+    // `reader` reads `shop`, and not `hr`: the server's refusal, a 403.
+    let reader = log_in(&app, "reader", "reader-pw");
+    for url in &pages[..2] {
+        let response = app.handle(&visit(url, &reader));
+        assert_eq!(response.status, 200, "{url}");
+        assert!(
+            response.body_text().contains("<strong>3</strong> sampled"),
+            "{url}"
+        );
+    }
+    for (url, command) in [(pages[2], "aggregate"), (pages[3], "listIndexes")] {
+        let response = app.handle(&visit(url, &reader));
+        assert_eq!(response.status, 403, "{url}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        assert!(html.contains("reader@admin"));
+        assert_eq!(
+            errors_on(&html),
+            [format!(
+                "not authorized on hr to execute command {{ {command}: 1 }}"
+            )]
+        );
+        assert!(!html.contains("row-1") && !html.contains("<svg"));
+        assert!(!html.contains("id=\"schema-paths\""));
+    }
+    // `root` reads both.
+    let root = log_in(&app, "root", "root-pw");
+    for url in pages {
+        assert_eq!(app.handle(&visit(url, &root)).status, 200, "{url}");
+    }
+}
+
+#[test]
+fn a_sample_that_takes_long_holds_up_none_of_the_other_pages() {
+    for url in ["/db/shop/orders/schema", "/db/shop/orders/geo"] {
+        // Without access control every page shares one connection: the
+        // sample must not be on it.
+        let fake = indexed(5);
+        let app = Arc::new(app(&fake));
+        *fake.slow.lock().unwrap() = Some("aggregate".to_string());
+        let slow = {
+            let app = app.clone();
+            std::thread::spawn(move || app.handle(&authed(url)))
+        };
+        wait_until_held(&fake);
+        let (tell, told) = std::sync::mpsc::channel();
+        let others = {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                for page in [
+                    "/db",
+                    "/db/shop/orders",
+                    "/db/shop/orders/indexes",
+                    "/server",
+                ] {
+                    tell.send((page, app.handle(&authed(page)).status)).unwrap();
+                }
+            })
+        };
+        for _ in 0..4 {
+            let (page, status) = told
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{url}: the other pages waited for the sample"));
+            assert_eq!(status, 200, "{url}: {page}");
+        }
+        others.join().unwrap();
+        assert!(!slow.is_finished(), "{url}");
+        let_go(&fake);
+        assert_eq!(slow.join().unwrap().status, 200, "{url}");
+    }
 }
