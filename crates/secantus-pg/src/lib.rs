@@ -15402,11 +15402,6 @@ impl PgHandler {
         Some((names, oid))
     }
 
-    /// A composite document's type oid, `None` where it has none.
-    fn composite_type_oid_of(d: &Document) -> Option<i64> {
-        d.get("oid").and_then(bson_i64)
-    }
-
     /// The composite documents `oid_of` maps to `oid` (their relation oid,
     /// or their type oid), from an index kept per database and per `oid_of`
     /// and brought up to `comps` from the documents it was last built from:
@@ -29799,14 +29794,19 @@ impl PgHandler {
                 // oid its `pg_type.typrelid` (and `pg_attribute.attrelid`)
                 // gives it here.
                 let namespaces = self.namespaces();
-                let composite_schema: HashMap<i64, String> = self
+                // Keyed by the type's oid: its schema, and the relation's
+                // own oid, which it draws apart from the type's (RP-1693).
+                let composite_schema: HashMap<i64, (String, i64)> = self
                     .type_catalog_docs(Self::COMPOSITE_COLLECTION)
                     .map(|docs| {
                         docs.iter()
                             .filter_map(|d| {
                                 Some((
                                     d.get("oid").and_then(bson_i64)?,
-                                    d.get_str("schema").ok()?.to_string(),
+                                    (
+                                        d.get_str("schema").ok()?.to_string(),
+                                        Self::composite_relid(d)?,
+                                    ),
                                 ))
                             })
                             .collect()
@@ -29819,13 +29819,16 @@ impl PgHandler {
                     .iter()
                     .filter_map(|d| d.get(f("oid")).and_then(bson_i64))
                     .collect();
-                for (name, oid, fields) in self.composites().unwrap_or_default().iter() {
-                    let oid = *oid;
+                for (name, type_oid, fields) in self.composites().unwrap_or_default().iter() {
+                    let type_oid = *type_oid;
+                    let (schema, bare) = secantus_pgplan::schemas::split_key(name);
+                    let (schema, oid) = composite_schema
+                        .get(&type_oid)
+                        .cloned()
+                        .unwrap_or((schema, type_oid));
                     if other_name(name) || listed.contains(&oid) || self.lookup(name).is_some() {
                         continue;
                     }
-                    let (schema, bare) = secantus_pgplan::schemas::split_key(name);
-                    let schema = composite_schema.get(&oid).cloned().unwrap_or(schema);
                     let nsp = namespaces
                         .iter()
                         .find(|(n, _)| *n == schema)
@@ -29836,7 +29839,7 @@ impl PgHandler {
                     d.insert(f("relnamespace"), Bson::Int64(nsp));
                     d.insert(f("relkind"), "c");
                     if let Some(field) = def.field_of("reltype") {
-                        d.insert(field, Bson::Int64(oid));
+                        d.insert(field, Bson::Int64(type_oid));
                     }
                     d.insert(f("relnatts"), Bson::Int32(fields.len() as i32));
                     d.insert(f("relhasindex"), false);
@@ -31628,11 +31631,13 @@ impl PgHandler {
                         .contains(name)
                 };
                 let mut composite_docs = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
-                // Keyed: the composites whose type oid is the key, by index.
+                // Keyed: the composites whose RELATION oid is the key, by
+                // index (`attrelid` is the relation's, not the type's:
+                // RP-1693).
                 if let Some((_, k)) = key.filter(|(_, k)| *k != 0) {
                     composite_docs = Arc::new(self.composite_docs_by(
                         &composite_docs,
-                        Self::composite_type_oid_of,
+                        Self::composite_relid,
                         *k,
                     ));
                 }
@@ -31645,7 +31650,7 @@ impl PgHandler {
                     Some(_) => {
                         let mut out: Vec<_> = composite_docs
                             .iter()
-                            .filter(|d| wanted(Self::composite_doc_oid(d)))
+                            .filter(|d| Self::composite_relid(d).is_some_and(&wanted))
                             .map(|d| Self::composite_entry(d))
                             .collect();
                         out.sort();
@@ -31657,24 +31662,32 @@ impl PgHandler {
                 // DROP ATTRIBUTE keeps the slot), by oid.
                 // (attnums, dropped slots, attndims) of each attribute.
                 type Slots = (Vec<i32>, Vec<i32>, Vec<i32>);
-                let slots: HashMap<i64, Slots> = composite_docs
+                // Keyed by the type oid [`Self::composites`] lists, with the
+                // relation oid each attribute's `attrelid` names.
+                let slots: HashMap<i64, (i64, Slots)> = composite_docs
                     .iter()
                     .filter_map(|d| {
-                        let oid = d.get("oid").and_then(bson_i64).filter(|o| wanted(*o))?;
+                        let relid = Self::composite_relid(d).filter(|o| wanted(*o))?;
+                        let oid = d.get("oid").and_then(bson_i64)?;
                         let ints = |k: &str| -> Vec<i32> {
                             d.get_array(k)
                                 .map(|a| a.iter().filter_map(bson_i64).map(|n| n as i32).collect())
                                 .unwrap_or_default()
                         };
-                        Some((oid, (ints("attnums"), ints("dropped"), ints("ndims"))))
+                        Some((
+                            oid,
+                            (relid, (ints("attnums"), ints("dropped"), ints("ndims"))),
+                        ))
                     })
                     .collect();
-                for (cname, oid, fields) in composites.iter() {
-                    let oid = *oid;
-                    if !wanted(oid) || is_table(cname) {
+                for (cname, type_oid, fields) in composites.iter() {
+                    if is_table(cname) {
                         continue;
                     }
-                    let (attnums, dropped, ndims) = slots.get(&oid).cloned().unwrap_or_default();
+                    let Some((oid, (attnums, dropped, ndims))) = slots.get(type_oid).cloned()
+                    else {
+                        continue;
+                    };
                     for n in &dropped {
                         rows.push(Self::dropped_attribute_row(&def, oid, *n));
                     }
@@ -51490,6 +51503,10 @@ impl PgHandler {
                 Self::refuse_catalog_relation(&schema_name, relname)?;
                 self.ensure_collection(Self::COMPOSITE_COLLECTION)?;
                 self.ensure_collection(Self::ENUM_META_COLLECTION)?;
+                // The relation draws its oid first, then the row type, as
+                // `heap_create_with_catalog` does for a table (RP-1693); a
+                // shell's oid goes on to the type that completes it.
+                let relid = self.mint_composite_oid()?;
                 let oid = self.complete_shell(shell, || self.mint_composite_oid())?;
                 // Fields as the Python server writes them: [name, tag, null].
                 let field_docs: Vec<Bson> = fields
@@ -51532,6 +51549,7 @@ impl PgHandler {
                     // Each attribute's `attndims` (RP-663).
                     "ndims": ndims.iter().map(|n| Bson::Int32(*n)).collect::<Vec<_>>(),
                     "oid": oid,
+                    "relid": relid,
                 };
                 let bytes = encode_doc(&doc)
                     .map_err(|e| Self::storage_err("could not encode the type", e))?;

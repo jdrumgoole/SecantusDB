@@ -206,9 +206,9 @@ def test_missing_column_comment_has_no_position(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1693")
+@pytest.mark.backlog_fixed("RP-1693")
 def test_composite_relation_has_its_own_oid(dsn: str) -> None:
-    """The relation draws an oid, then the type."""
+    """The relation drew an oid, then the type: it had shared one."""
     got = answers(
         dsn,
         [

@@ -5041,17 +5041,6 @@ rolls back.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1370.py`.
 
-- [ ] **A composite type and its relation share one oid.** After `create
-      type c as (a int)`, `pg_type.typrelid = pg_type.oid` is true here;
-      on PostgreSQL 15.20 the relation draws its own oid, before the
-      type's, as a table's does (RP-205). So `col_description` of the
-      type's oid answers the attribute's comment here, and NULL there.
-      `Statement::CreateComposite` mints one; `composite_relid` already
-      reads a `relid`. So `COMMENT ON TYPE c`'s row in `pg_description`
-      has `classoid` `pg_class` here (the oid is a relation's), `pg_type`
-      there.
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
-      Backlog-ID: RP-1693
 - [ ] **A system catalog has no system columns.** `select count(xmin) > 0
       from pg_type` (or of `pg_class` or `pg_description`, or `ctid`) is
       42703 `column "xmin" does not exist`; on PostgreSQL 15.20 a catalog
