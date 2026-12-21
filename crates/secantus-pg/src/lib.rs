@@ -31741,14 +31741,11 @@ impl PgHandler {
                 // the same relation oid, so listing both put every table
                 // column in twice -- once from the table and once from its
                 // row type, with different `attnotnull`.
-                let table_names = std::cell::OnceCell::new();
-                let is_table = |name: &str| {
-                    table_names
-                        .get_or_init(|| {
-                            defs.iter().map(|t| t.name.as_str()).collect::<HashSet<_>>()
-                        })
-                        .contains(name)
-                };
+                // Found by name through the version's index, as PostgreSQL
+                // reads one `pg_class` row: a keyed read meets its table's
+                // own row type (RP-1693), and a set of every table's name
+                // built for it grew the read with the schema (RP-1073).
+                let is_table = |name: &str| self.table_def_named(&defs, name).is_some();
                 let mut composite_docs = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
                 // Keyed: the composites whose RELATION oid is the key, by
                 // index (`attrelid` is the relation's, not the type's:
