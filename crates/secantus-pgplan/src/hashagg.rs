@@ -576,6 +576,9 @@ pub fn filter_selectivity(filter: &Document, ndistinct: &dyn Fn(&str) -> f64) ->
                     }
                     sel *= s;
                 }
+                // IS NOT DISTINCT FROM's mark beside its equality, whose
+                // selectivity the NOT of a DistinctExpr is.
+                ("$comment", Bson::String(m)) if *m == format!("{} NOT", crate::DISTINCT_MARK) => {}
                 (k, _) if k.starts_with('$') => return None,
                 (field, v) => flat.push((field, v)),
             }
