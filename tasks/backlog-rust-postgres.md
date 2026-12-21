@@ -5003,18 +5003,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1353.py`.
 
-- [ ] **A view column of a scalar domain is its base type in
-      `pg_attribute`.** `create view v as select dd as x from u` gives `x`
-      as `dint` on PostgreSQL 15.20 and `integer` here; so do a domain over
-      an array (`darr`, here `integer[]`), `ad[1]` and
-      `(array[dd, dd])[1]`. The row is filled from the described fields,
-      and a RowDescription sends a domain as its base. The view's recorded
-      `row_fields`, which its row type and `CREATE OR REPLACE VIEW`'s type
-      check read, come from the same fields. `select_output_domains` knows
-      a table's domain columns but not a view's, so a view over a view
-      needs its inner view's columns too.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_view_column_of_a_scalar_domain
-      Backlog-ID: RP-1623
 - [ ] **A set operation of a domain's array and its base's array is
       refused.** `select ad from u union all select a from u` is `dint[]`
       on PostgreSQL 15.20, and `integer[]` with the sides swapped

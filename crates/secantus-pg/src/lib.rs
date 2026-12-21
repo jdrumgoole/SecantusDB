@@ -18626,7 +18626,10 @@ impl PgHandler {
         // Its row type follows its (perhaps renamed) columns.
         if let Ok(definition) = doc.get_str("definition").map(str::to_string) {
             if let Ok(Some(fields)) = self.describe_fields(&definition, 0, &[]) {
-                doc.insert("row_fields", Self::view_row_fields(&fields));
+                doc.insert(
+                    "row_fields",
+                    self.view_row_fields(&fields, &self.view_output_domains(&definition)),
+                );
             }
         }
         self.insert_type_doc(Self::VIEW_COLLECTION, &id, doc)
@@ -22696,7 +22699,7 @@ impl PgHandler {
             "definition": &definition,
             "check_option": Bson::Null,
             "owner": owner,
-            "row_fields": Self::view_row_fields(&fields),
+            "row_fields": self.view_row_fields(&fields, &self.view_output_domains(&definition)),
             "oid": relid,
             "type_oid": type_oid,
             "rule_oid": rule_oid,
@@ -22785,24 +22788,71 @@ impl PgHandler {
         Ok(())
     }
 
+    /// The domain each output column of the view query `sql` is of
+    /// (`exprType`), as `DefineView` records it in the view's
+    /// `pg_attribute`: a column of a domain keeps the domain, where a
+    /// RowDescription sends its base. A view in its FROM list contributes
+    /// its own columns' domains, from its catalog record's `row_fields`.
+    fn view_output_domains(&self, sql: &str) -> Vec<Option<String>> {
+        let lookup = |n: &str| -> Option<TableDef> {
+            if let Some(def) = self.lookup(n) {
+                return Some(def);
+            }
+            let doc = self.view_doc(n)?;
+            let columns = doc
+                .get_array("row_fields")
+                .ok()?
+                .iter()
+                .map(|f| {
+                    let f = f.as_array()?;
+                    let name = f.first()?.as_str()?;
+                    let ty = f.get(1)?.as_str()?;
+                    let mut c = secantus_pgcatalog::Column::new(name, ty, true);
+                    if secantus_pgplan::domains::user_domain(ty).is_some() {
+                        c.extra.insert("domain_type", ty);
+                    }
+                    Some(c)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(TableDef::new(n, columns))
+        };
+        secantus_pgplan::select_output_domains(sql, &[], &lookup)
+    }
+
     /// A view's row type -- its output columns' names and types -- as its
     /// catalog record keeps it, where the planner registers it as a
     /// composite as a table's is (`v` and `v[]` are types, `row(1)::v` a
     /// value of one).
-    fn view_row_fields(fields: &[FieldInfo]) -> Bson {
+    fn view_row_fields(&self, fields: &[FieldInfo], domains: &[Option<String>]) -> Bson {
+        // An array of a domain has no name the planner's `regtype` knows,
+        // which wrote its oid as the field's type (RP-1623).
+        let all_domains = self.domains().unwrap_or_default();
+        let domain_array = |oid: i64| {
+            all_domains
+                .iter()
+                .find(|d| d.oid + Self::USER_TYPE_ARRAY_OID_OFFSET == oid)
+                .map(|d| format!("{}[]", d.name))
+        };
         Bson::Array(
             fields
                 .iter()
-                .map(|f| {
+                .enumerate()
+                .map(|(i, f)| {
+                    if let Some(Some(d)) = domains.get(i) {
+                        return Bson::Array(vec![
+                            Bson::String(f.name().to_string()),
+                            Bson::String(d.clone()),
+                        ]);
+                    }
                     let oid = i64::from(f.datatype().oid());
-                    let ty = secantus_pgplan::pgtypes::name_of_oid(oid).map_or_else(
-                        || {
+                    let ty = secantus_pgplan::pgtypes::name_of_oid(oid)
+                        .map(str::to_string)
+                        .or_else(|| domain_array(oid))
+                        .unwrap_or_else(|| {
                             secantus_pgplan::value_text(&secantus_pgplan::regobj::value(
                                 "regtype", oid,
                             ))
-                        },
-                        str::to_string,
-                    );
+                        });
                     Bson::Array(vec![Bson::String(f.name().to_string()), Bson::String(ty)])
                 })
                 .collect(),
@@ -31341,12 +31391,24 @@ impl PgHandler {
                     }) else {
                         continue;
                     };
+                    // A column of a domain is of the domain (`exprType`),
+                    // where the described field is its base (RP-1623).
+                    let domains = self
+                        .views()
+                        .ok()
+                        .and_then(|vs| vs.into_iter().find(|(n, _)| *n == name))
+                        .map(|(_, sql)| self.view_output_domains(&sql))
+                        .unwrap_or_default();
                     for (i, f) in fields.iter().enumerate() {
                         // The type's own oid, never looked up again by its
                         // name: an array's is its `typname` (`_dint`), which
                         // names no type here, so a view column of a user
                         // type's array had no row at all (RP-1353).
-                        let atttypid = i64::from(f.datatype().oid());
+                        let atttypid = domains
+                            .get(i)
+                            .and_then(Option::as_deref)
+                            .and_then(|d| self.type_oid_by_name(d))
+                            .unwrap_or_else(|| i64::from(f.datatype().oid()));
                         let mut d = plain(relid, f.name(), atttypid, i + 1);
                         d.insert(
                             def.field_of("atttypmod").expect("column"),

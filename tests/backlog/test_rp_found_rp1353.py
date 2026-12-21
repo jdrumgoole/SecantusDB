@@ -1,6 +1,6 @@
 """RP-1353's mixed arrays, and the tests of the divergences found while
 working it (a view column over an array of a domain had no `pg_attribute`
-row). Fixed with it: RP-1620, RP-1621 and RP-1622; open: RP-1623 to
+row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623; open: RP-1624 to
 RP-1627, and RP-1628.
 
 The expected answers were measured on 2026-12-01 on a private, freshly
@@ -171,13 +171,44 @@ def test_a_cases_else_is_the_first_of_its_types(conn: psycopg.Connection) -> Non
     assert got == answers
 
 
-# `pg_attribute` has the domain; here its base type.
-@pytest.mark.backlog("RP-1623")
+# `pg_attribute` has the domain; it had its base type.
+@pytest.mark.backlog_fixed("RP-1623")
 def test_view_column_of_a_scalar_domain(conn: psycopg.Connection) -> None:
     assert _view(conn, "select dd as x from u1353") == (
         ["dint1353"],
         "SELECT u1353.dd AS x FROM u1353;",
     )
+
+
+@pytest.mark.backlog_fixed("RP-1623")
+def test_view_columns_of_domain_elements_and_inner_views(conn: psycopg.Connection) -> None:
+    """A subscripted array of a domain is the domain, a slice its array, and
+    a view over a view keeps the inner view's domain columns (PostgreSQL
+    15.20); the element shapes were the base type, and a view column of a
+    domain array named its row type by oid."""
+    conn.execute("create view w1353 as select ad as y, dd from u1353")
+    got = [
+        _view(conn, q)[0]
+        for q in (
+            "select ad[1] as x from u1353",
+            "select (array[dd, dd])[1] as x from u1353",
+            "select ad[1:1] as x from u1353",
+            "select y[1] as x from w1353",
+            "select dd as x from w1353",
+            "select s.x from (select ad[1] as x from u1353) s",
+            "select dd + 1 as x from u1353",
+        )
+    ]
+    conn.execute("drop view w1353")
+    assert got == [
+        ["dint1353"],
+        ["dint1353"],
+        ["dint1353[]"],
+        ["dint1353"],
+        ["dint1353"],
+        ["dint1353"],
+        ["integer"],
+    ]
 
 
 # PostgreSQL keeps the first side's type; here both are 42804.
