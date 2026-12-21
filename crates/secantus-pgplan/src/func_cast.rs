@@ -246,6 +246,7 @@ pub(crate) fn rewrite(node: &mut N) {
             _ => false,
         });
     if !wanted {
+        rewrite_unwalked(node);
         return;
     }
     // The statement itself may be the call's container only through a
@@ -316,7 +317,72 @@ pub(crate) fn rewrite(node: &mut N) {
             }
         }
         if !replaced {
-            return;
+            break;
+        }
+    }
+    rewrite_unwalked(node);
+}
+
+/// The places `nodes_mut` does not walk into -- `DISTINCT ON`, `VALUES`,
+/// `xmlelement`'s arguments, an aggregate's `FILTER` and `ORDER BY`, a
+/// window's `PARTITION BY` and `ORDER BY` -- rewritten as `rewrite` does the
+/// rest: each slot itself, then everything under it (RP-1505).
+fn rewrite_unwalked(node: &mut N) {
+    use pg_query::protobuf::Node as P;
+    let mut slots: Vec<*mut P> = Vec::new();
+    // SAFETY: the slots gathered here are not in `nodes_mut`'s list, nor
+    // under one another (the walk does not enter them), so changing one
+    // leaves every other pointer valid; the list is dropped before any.
+    unsafe {
+        let window = |w: &mut pg_query::protobuf::WindowDef, slots: &mut Vec<*mut P>| {
+            slots.extend(w.partition_clause.iter_mut().map(|n| n as *mut P));
+            slots.extend(w.order_clause.iter_mut().map(|n| n as *mut P));
+        };
+        for (n, _, _) in node.nodes_mut() {
+            use pg_query::NodeMut as M;
+            match n {
+                M::SelectStmt(s) => {
+                    let s = &mut *s;
+                    slots.extend(s.distinct_clause.iter_mut().map(|n| n as *mut P));
+                    for row in &mut s.values_lists {
+                        if let Some(N::List(l)) = row.node.as_mut() {
+                            slots.extend(l.items.iter_mut().map(|n| n as *mut P));
+                        }
+                    }
+                    for w in &mut s.window_clause {
+                        if let Some(N::WindowDef(w)) = w.node.as_mut() {
+                            window(w, &mut slots);
+                        }
+                    }
+                }
+                M::FuncCall(f) => {
+                    let f = &mut *f;
+                    if let Some(b) = f.agg_filter.as_deref_mut() {
+                        slots.push(b as *mut P);
+                    }
+                    slots.extend(f.agg_order.iter_mut().map(|n| n as *mut P));
+                    if let Some(w) = f.over.as_deref_mut() {
+                        window(w, &mut slots);
+                    }
+                }
+                M::XmlExpr(x) => {
+                    let x = &mut *x;
+                    slots.extend(x.args.iter_mut().map(|n| n as *mut P));
+                    slots.extend(x.named_args.iter_mut().map(|n| n as *mut P));
+                }
+                _ => {}
+            }
+        }
+        for slot in slots {
+            let slot = &mut *slot;
+            for _ in 0..100 {
+                if !fix(slot) {
+                    break;
+                }
+            }
+            if let Some(inner) = slot.node.as_mut() {
+                rewrite(inner);
+            }
         }
     }
 }

@@ -6609,20 +6609,6 @@ analysed tables.
       `dynahash`'s table and `pg_qsort` (found while working RP-1514).
       Verify: tests/backlog/test_rp_1514.py::test_tied_elements_past_the_mcelem_cutoff_are_postgresqls
       Backlog-ID: RP-1518
-- [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
-      turns a built-in's named arguments, an operator's function (`int4pl`)
-      and a cast in call form (`date('2020-01-02')`) into what PostgreSQL
-      resolves them to, but not in `ARRAY[...]`, `VALUES`, `xmlelement`, an
-      aggregate's `FILTER`, a window's `ORDER BY` or `DISTINCT ON`: `select
-      array[make_interval(secs => 5)]` is 42883 (`function
-      make_interval(text) does not exist`), `select array[int4pl(1, 2)]`
-      and `select array[date('2020-01-02')]` 0A000. `rewrite` first looks
-      for such a call in `node.nodes()`; that it misses these is why
-      `select make_interval(secs => 1), array[make_interval(secs => 5)]`
-      answers: the first call makes it run, and it does rewrite an
-      `AArrayExpr`'s elements. For the others it may also have no slot.
-      Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
-      Backlog-ID: RP-1505
 - [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
       15.20 looks a bare name in `DISTINCT ON` up among the output columns
       first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select

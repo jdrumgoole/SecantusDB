@@ -142,10 +142,10 @@ CALLS = {
 }
 
 
-@pytest.mark.backlog("RP-1505")
+@pytest.mark.backlog_fixed("RP-1505")
 @pytest.mark.parametrize("name", sorted(CALLS))
 def test_a_call_is_rewritten_wherever_it_is_written(pg: Any, name: str) -> None:
     """A built-in called with a named argument, an operator's function and a
-    cast in call form are refused (42883, 0A000) in these places."""
+    cast in call form were refused (42883, 0A000) in these places."""
     sql, expected = CALLS[name]
     assert pg_answer(pg, sql) == ("ok", [(expected,)])
