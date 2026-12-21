@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-auth"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-commands"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "base64 0.22.1",
  "bson",
@@ -2210,14 +2210,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-compressors"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-core"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "chrono",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-icu"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "cc",
 ]
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-server"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "libc",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-server-py"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "mimalloc",
  "pyo3",
@@ -2396,7 +2396,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-storage"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "flate2",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-storage-adapter"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "secantus-commands",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wire"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "flate2",
@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wiredtiger-sys"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "cc",
  "cmake",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wt"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "secantus-compressors",
  "secantus-wiredtiger-sys",

@@ -1,6 +1,6 @@
 [package]
 name = "secantus-admin"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 edition = "2021"
 description = "secantus-mdb-admin: the admin console for a SecantusDB MongoDB server, a program of its own that connects to the server as a driver does."
 license = "GPL-2.0-only"
@@ -43,7 +43,7 @@ base64 = "0.22"
 log = "0.4"
 # The login under `--auth`: the client half of SCRAM-SHA-256 (`src/scram.rs`)
 # over the primitive the server's half derives its keys with.
-secantus-auth = { version = "=0.5.3-beta.199", path = "../secantus-auth" }
+secantus-auth = { version = "=0.5.3-beta.200", path = "../secantus-auth" }
 hmac = "0.12"
 sha2 = "0.10"
 # A password, and the keys derived from it, are wiped when done with.
@@ -51,7 +51,7 @@ zeroize = "1"
 # A reply is decoded, and a command encoded, by the servers' own literal
 # BSON codec (`bsondoc`): a sub-document that looks like extended JSON stays
 # the document it is, and a string that is not UTF-8 keeps its bytes.
-secantus-core = { version = "=0.5.3-beta.199", path = "../secantus-core" }
+secantus-core = { version = "=0.5.3-beta.200", path = "../secantus-core" }
 # TLS to a server that speaks it: the same library and crypto backend the
 # server's own listener uses.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
