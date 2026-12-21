@@ -8,4 +8,8 @@ refusal.
 
 #### Fixed
 
+- A FROM function after another FROM item is implicitly LATERAL and
+  may name that item's columns (`select * from fe, lz(a)`,
+  `pg_statistic_ext_data d, pg_mcv_list_items(d.stxdmcv)`): only the
+  leftmost FROM item, which sees no columns, is checked first.
 - Fixes RP-1528 (tests/backlog/test_rp_function_join_order.py::test_a_from_functions_arguments_are_resolved_first)

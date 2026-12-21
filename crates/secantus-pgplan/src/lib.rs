@@ -7217,7 +7217,7 @@ fn plan_with_params_parsed(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<Statement> {
-    from_fn_args::check(&node, lookup)?;
+    from_fn_args::check(&node)?;
     pullup::rewrite(&mut node);
     prune_outputs::rewrite(&mut node, lookup, params);
     event_triggers::rewrite_sources(sql, &mut node)?;
@@ -7292,7 +7292,7 @@ fn plan_with_subqueries_parsed(
     params: &[Bson],
     run: SubqueryRunner<'_>,
 ) -> Result<Statement> {
-    from_fn_args::check(&node, lookup)?;
+    from_fn_args::check(&node)?;
     // A cursor's query is a statement of its own: subqueries, views and
     // CTEs are resolved in it as in a bare SELECT.
     if let Some(N::DeclareCursorStmt(d)) = node.node.as_ref() {

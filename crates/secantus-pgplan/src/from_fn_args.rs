@@ -3,56 +3,51 @@
 //! already through `transformExpr`), so a column they name that does not
 //! exist is 42703 before an unknown function is 42883 (RP-1528).
 //!
-//! In a top-level SELECT a non-LATERAL FROM function sees no columns at
-//! all: no outer query, and no FROM item beside it. Any column reference
-//! in its arguments (outside a subquery of its own) is therefore an error,
-//! raised in FROM order. The walk stops, leaving the answer to the
-//! planner, at the first item it cannot reason about: a LATERAL item, a
-//! relation the catalog does not hold (a missing table's 42P01 comes
-//! first), or anything other than a relation, a function or a join.
+//! A function in FROM is implicitly LATERAL: it sees the columns of every
+//! FROM item to its left (`select * from fe, lz(a)`), and of the left side
+//! of a JOIN it is on the right of. Only the leftmost FROM item of a
+//! top-level SELECT sees no columns at all: no outer query, and nothing
+//! before it. So only a function that is that item is checked here: any
+//! column reference in its arguments (outside a subquery of its own) is
+//! an error. Every later item is left to the planner, which resolves its
+//! references against the items before it.
 
-use crate::{Error, Result, TableDef};
+use crate::{Error, Result};
 use pg_query::protobuf::node::Node as N;
 use pg_query::protobuf::Node;
 
 /// Raise the error PostgreSQL's parse analysis meets first in a top-level
 /// SELECT's non-LATERAL FROM function arguments, if any.
-pub(crate) fn check(top: &Node, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Result<()> {
+pub(crate) fn check(top: &Node) -> Result<()> {
     let Some(N::SelectStmt(s)) = top.node.as_ref() else {
         return Ok(());
     };
     if s.with_clause.is_some() || s.larg.is_some() {
         return Ok(());
     }
-    for item in &s.from_clause {
-        if !item_ok(item, lookup)? {
-            break;
-        }
+    match s.from_clause.first() {
+        Some(item) => leftmost(item),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// `Ok(true)` to keep walking, `Ok(false)` to stop, `Err` the answer.
-fn item_ok(item: &Node, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Result<bool> {
+/// The error the leftmost FROM item `item` (a JOIN's leftmost leaf, where
+/// it is a JOIN) raises, if it is a function naming a column.
+fn leftmost(item: &Node) -> Result<()> {
     match item.node.as_ref() {
-        Some(N::RangeVar(r)) => Ok(r.schemaname.is_empty() && lookup(&r.relname).is_some()),
-        Some(N::RangeFunction(rf)) if !rf.lateral => {
+        Some(N::RangeFunction(rf)) => {
             for f in &rf.functions {
                 if let Some(e) = first_column_ref(f) {
                     return Err(e);
                 }
             }
-            Ok(true)
+            Ok(())
         }
-        Some(N::JoinExpr(j)) => {
-            for side in [&j.larg, &j.rarg].into_iter().flatten() {
-                if !item_ok(side, lookup)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        _ => Ok(false),
+        Some(N::JoinExpr(j)) => match j.larg.as_deref() {
+            Some(l) => leftmost(l),
+            None => Ok(()),
+        },
+        _ => Ok(()),
     }
 }
 
@@ -118,5 +113,20 @@ mod tests {
     #[test]
     fn a_missing_table_before_it_answers_first() {
         assert!(!code("select 1 from no_such_table, no_such_fn(y)").contains("UndefinedColumn"));
+    }
+
+    /// A FROM function is implicitly LATERAL: it may name a column of an
+    /// item to its left, which the planner resolves.
+    #[test]
+    fn a_function_after_another_item_is_left_to_the_planner() {
+        let first = |sql: &str| {
+            let tree = pg_query::parse(sql).expect("parses");
+            let node = tree.protobuf.stmts[0].stmt.clone().expect("a statement");
+            super::check(&node)
+        };
+        assert!(first("select * from fe, no_such_fn(a)").is_ok());
+        assert!(first("select * from fe join no_such_fn(fe.a) f on true").is_ok());
+        assert!(first("select * from generate_series(1, 3) g, no_such_fn(g)").is_ok());
+        assert!(first("select * from no_such_fn(a) f join fe on true").is_err());
     }
 }

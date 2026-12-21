@@ -7322,32 +7322,6 @@ impl PgHandler {
                 secantus_pgplan::set_constraint_defs(constraint_defs);
             }
         }
-        let mut sigs = self.function_sigs();
-        // A range's constructors, as `\df` prints them.
-        for (oid, _, args, ret, _, _, variadic) in self.range_constructors() {
-            let shown: Vec<String> = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    let t = self.range_constructor_type_name(*a);
-                    if variadic && i + 1 == args.len() {
-                        format!("VARIADIC {t}")
-                    } else {
-                        t
-                    }
-                })
-                .collect();
-            let text = shown.join(", ");
-            sigs.push((
-                oid,
-                text.clone(),
-                text,
-                self.range_constructor_type_name(ret),
-            ));
-        }
-        // An extension's functions (RP-228).
-        sigs.extend(self.extension_function_sigs());
-        secantus_pgplan::set_function_sigs(sigs);
         let mut arg_defaults = self.function_arg_defaults();
         static BUILTIN_ARG_DEFAULTS: OnceLock<Vec<(i64, Vec<Option<String>>)>> = OnceLock::new();
         arg_defaults.extend(
@@ -7861,6 +7835,37 @@ impl PgHandler {
         }
         secantus_pgplan::set_trigger_defs(self.trigger_defs());
         secantus_pgplan::set_statistics_defs(self.statistics_defs());
+        // Every function's signature text, printed once every type the
+        // session sees is installed above: `format_type_be` qualifies a
+        // type the search path does not find, and the domains, enums and
+        // composites it looks among are this statement's, not the last
+        // one's on this thread (a new store's `public.d822`).
+        let mut sigs = self.function_sigs();
+        // A range's constructors, as `\df` prints them.
+        for (oid, _, args, ret, _, _, variadic) in self.range_constructors() {
+            let shown: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let t = self.range_constructor_type_name(*a);
+                    if variadic && i + 1 == args.len() {
+                        format!("VARIADIC {t}")
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+            let text = shown.join(", ");
+            sigs.push((
+                oid,
+                text.clone(),
+                text,
+                self.range_constructor_type_name(ret),
+            ));
+        }
+        // An extension's functions (RP-228).
+        sigs.extend(self.extension_function_sigs());
+        secantus_pgplan::set_function_sigs(sigs);
         complete.get()
     }
 
