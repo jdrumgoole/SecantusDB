@@ -167,15 +167,6 @@ control refused it, `502` for a page whose command the server refused.
 
 ## The pages
 
-```{note}
-The pictures on this page are regenerated at each release by
-`invoke admin-screenshots`. Until the first release that includes the
-built-in console, they show the earlier Python console, whose pages have
-the same names and layout but differ in detail: the Server page has no
-target switching, the Backup page runs no `mongodump`, and the Geo page
-is a plot without map tiles.
-```
-
 Every page is the command a driver would run, as whoever is logged in.
 Documents and replies are shown as canonical Extended JSON, in which
 every value names its type (`{"$numberInt": "5"}`,
