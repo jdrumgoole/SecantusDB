@@ -5344,20 +5344,6 @@ answers all pass on that cluster.
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp1437.py`.
 
-- [ ] **A partition bound is not coerced to the key's type modifier.**
-      `transformPartitionBoundValue` coerces each datum to the key column's
-      type AND typmod (`COERCION_ASSIGNMENT`), so under a `numeric(10,1)`
-      key `from (1.54) to (2)` is stored as `(1.5) TO (2.0)` and a row of
-      `1.5` routes into it; here the datum is cast to the bare type
-      (`prepare_partition`'s `canonical`), the bound stays `1.54`, and the
-      row is refused 23514 `no partition of relation "tm" found for row`.
-      The same coercion raises 22001 for an over-long `varchar(n)` /
-      `char(n)` datum (an explicit cast would truncate instead) and rounds
-      a `timestamp(p)`: the fix needs assignment coercion, not a cast to
-      `format_type_text(ty, typmod)`.
-      Verify: tests/backlog/test_rp_found_rp1437.py::test_a_bound_is_coerced_to_the_keys_typmod
-      Backlog-ID: RP-1758
-
 ## Found while working RP-1436 (2026-12-03)
 
 Measured on PostgreSQL 15.20 (ICU 79, a private cluster, as each needs

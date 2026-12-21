@@ -525,6 +525,10 @@ impl PgHandler {
             let mut out = Vec::new();
             for (i, t) in texts(bound, field).into_iter().enumerate() {
                 let ty = &key[i.min(key.len() - 1)].1;
+                let typmod = compared
+                    .columns
+                    .get(i.min(key.len() - 1))
+                    .map_or(-1, |k| k.typmod);
                 out.push(match t.as_deref() {
                     None | Some("MINVALUE") | Some("MAXVALUE") => {
                         t.map(Bson::String).unwrap_or(Bson::Null)
@@ -538,7 +542,35 @@ impl PgHandler {
                     Some(v) => {
                         let text =
                             self.eval_constant_sql(&format!("SELECT (({v})::{ty})::text"))?;
+                        // `transformPartitionBoundValue` coerces to the key's
+                        // type AND typmod as an assignment
+                        // (`COERCION_ASSIGNMENT`): an over-long
+                        // `varchar(n)` / `char(n)` datum is 22001, where an
+                        // explicit cast would truncate, and `numeric(p,s)` /
+                        // `timestamp(p)` round as an explicit cast does.
                         match text {
+                            Bson::String(s) if typmod >= 0 => {
+                                if matches!(ty.as_str(), "varchar" | "bpchar")
+                                    || secantus_pgplan::bits::is_bit_type(ty)
+                                {
+                                    secantus_pgplan::fit_assigned_length(
+                                        Bson::String(s.clone()),
+                                        ty,
+                                        typmod,
+                                    )
+                                    .map_err(|e| Self::err(&e))?;
+                                }
+                                let full = secantus_pgplan::scalar::format_type_text_public(
+                                    ty,
+                                    Some(typmod),
+                                );
+                                match self.eval_constant_sql(&format!(
+                                    "SELECT (({v})::{ty}::{full})::text"
+                                ))? {
+                                    Bson::String(s) => Bson::String(s),
+                                    _ => Bson::Null,
+                                }
+                            }
                             Bson::String(s) => Bson::String(s),
                             _ => Bson::Null,
                         }

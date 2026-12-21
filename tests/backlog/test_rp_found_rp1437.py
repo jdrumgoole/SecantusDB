@@ -211,10 +211,10 @@ def test_a_subpartition_carries_its_ancestors_constraint(dsn: str) -> None:
     )[-1] == [(None, None, None, None)]
 
 
-@pytest.mark.backlog("RP-1758")
+@pytest.mark.backlog_fixed("RP-1758")
 def test_a_bound_is_coerced_to_the_keys_typmod(dsn: str) -> None:
     """A `numeric(10,1)` key's bound `1.54` is `1.5`, and a row of `1.5`
-    routes into it; here the bound keeps `1.54` and the row is refused."""
+    routes into it; the bound kept `1.54` and the row was refused."""
     assert _run(
         dsn,
         [
