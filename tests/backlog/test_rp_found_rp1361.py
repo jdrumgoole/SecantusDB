@@ -750,7 +750,7 @@ def test_rule_action_missing_function_type_operator(dsn: str, query: str) -> Non
     assert answer(dsn, query) == OPEN_FUNC[query]
 
 
-@pytest.mark.backlog("RP-1645")
+@pytest.mark.backlog_fixed("RP-1645")
 def test_table_named_as_a_catalog(dsn: str) -> None:
     """A name is looked up in the schema the table is created in."""
     assert answer(dsn, "create table public.pg_class (zz int)", ()) == "CREATE TABLE"

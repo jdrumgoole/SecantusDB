@@ -141,6 +141,12 @@ impl IndexShape {
     /// leaves the row out.
     /// Its key columns' stored fields.
     /// A UNIQUE (or primary-key) index.
+    /// `_bt_allequalimage`: no INCLUDE columns, and every key column's
+    /// operator class is "equal image".
+    pub(crate) fn allequalimage(&self) -> bool {
+        self.dedup
+    }
+
     pub(crate) fn is_unique(&self) -> bool {
         self.unique
     }

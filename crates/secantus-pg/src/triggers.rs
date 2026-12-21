@@ -504,6 +504,8 @@ impl PgHandler {
             args: strings(trg, "args"),
             row_type,
         };
+        // `compute_function_hashkey` keys a trigger's compile by its oid.
+        let data_key = format!("{}.{}", data.table, data.name);
         let outcome = self.with_transition_tables(trg, || {
             self.with_call_depth(|| {
                 plpgsql_fn::run(
@@ -518,6 +520,7 @@ impl PgHandler {
                         nonatomic: false,
                         catalog_row: self.catalog_row(&doc),
                         return_type: None,
+                        compile_key: crate::trigger_compile_key(&data_key),
                     },
                     &PlHost { h: self },
                 )
@@ -572,6 +575,7 @@ impl PgHandler {
                 nonatomic: false,
                 catalog_row: None,
                 return_type: None,
+                compile_key: String::new(),
             },
             &PlHost { h: self },
         )

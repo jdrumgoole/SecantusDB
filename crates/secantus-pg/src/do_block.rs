@@ -124,6 +124,7 @@ impl PgHandler {
                         nonatomic: true,
                         catalog_row: None,
                         return_type: None,
+                        compile_key: String::new(),
                     },
                     &crate::PlHost { h: self },
                 );

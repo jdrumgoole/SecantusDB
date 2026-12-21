@@ -7,8 +7,7 @@ table of its name (RP-1691), a missing column's error had a position
 column's comment (RP-1694).
 
 Open: a composite type and its relation share one oid (RP-1693), a view's, materialized view's
-or sequence's comment is kept by its name (RP-1695), `pg_temp.c` of a
-composite is no `regclass` (RP-1696) and catalogs have no system columns
+or sequence's comment is kept by its name (RP-1695), and catalogs have no system columns
 (RP-1697).
 
 An answer is the rows for a query, the command tag for a statement that
@@ -207,9 +206,9 @@ def test_missing_column_comment_has_no_position(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1693")
+@pytest.mark.backlog_fixed("RP-1693")
 def test_composite_relation_has_its_own_oid(dsn: str) -> None:
-    """The relation draws an oid, then the type."""
+    """The relation drew an oid, then the type: it had shared one."""
     got = answers(
         dsn,
         [
@@ -330,9 +329,9 @@ def test_comment_follows_its_relation(
     assert got[-1] == [(comment,)]
 
 
-@pytest.mark.backlog("RP-1696")
+@pytest.mark.backlog_fixed("RP-1696")
 def test_temp_composite_regclass(dsn: str) -> None:
-    """`pg_temp` finds a temporary composite type's relation."""
+    """`pg_temp` found a temporary composite type's relation."""
     got = answers(
         dsn,
         [
@@ -342,6 +341,20 @@ def test_temp_composite_regclass(dsn: str) -> None:
         ],
     )
     assert got == ["CREATE TYPE", [(True,)], [(True,)]]
+
+
+@pytest.mark.backlog_fixed("RP-1696")
+def test_temp_sequence_regclass(dsn: str) -> None:
+    """`pg_temp` finds a temporary sequence, a relation of the temp schema."""
+    got = answers(
+        dsn,
+        [
+            "create temp sequence s1696",
+            "select 'pg_temp.s1696'::regclass = 's1696'::regclass",
+            "select to_regclass('pg_temp.s1696') is not null",
+        ],
+    )
+    assert got == ["CREATE SEQUENCE", [(True,)], [(True,)]]
 
 
 @pytest.mark.backlog("RP-1697")

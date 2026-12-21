@@ -525,6 +525,97 @@ pub fn ddl_locks(sql: &str) -> Vec<(String, i32)> {
         .collect()
 }
 
+/// PostgreSQL's `AlterTableGetLockLevel` (tablecmds.c): the strongest
+/// lock any of the statement's subcommands needs. Most take ACCESS
+/// EXCLUSIVE; these take less (lock-mode numbers as `LockMode`).
+fn alter_table_lock_level(cmds: &[pg_query::protobuf::Node]) -> i32 {
+    use pg_query::protobuf::{AlterTableType as T, ConstrType};
+    const SHARE_UPDATE_EXCLUSIVE: i32 = 4;
+    const SHARE_ROW_EXCLUSIVE: i32 = 6;
+    const ACCESS_EXCLUSIVE: i32 = 8;
+    let mut level = 0;
+    for c in cmds {
+        let Some(N::AlterTableCmd(cmd)) = c.node.as_ref() else {
+            level = ACCESS_EXCLUSIVE;
+            continue;
+        };
+        let def = cmd.def.as_ref().and_then(|d| d.node.as_ref());
+        let mode = match T::try_from(cmd.subtype) {
+            Ok(
+                T::AtSetStatistics
+                | T::AtSetOptions
+                | T::AtResetOptions
+                | T::AtClusterOn
+                | T::AtDropCluster
+                | T::AtValidateConstraint
+                | T::AtAttachPartition
+                | T::AtDetachPartitionFinalize,
+            ) => SHARE_UPDATE_EXCLUSIVE,
+            Ok(T::AtDetachPartition) => match def {
+                Some(N::PartitionCmd(p)) if p.concurrent => SHARE_UPDATE_EXCLUSIVE,
+                _ => ACCESS_EXCLUSIVE,
+            },
+            Ok(
+                T::AtEnableTrig
+                | T::AtEnableAlwaysTrig
+                | T::AtEnableReplicaTrig
+                | T::AtEnableTrigAll
+                | T::AtEnableTrigUser
+                | T::AtDisableTrig
+                | T::AtDisableTrigAll
+                | T::AtDisableTrigUser,
+            ) => SHARE_ROW_EXCLUSIVE,
+            // A foreign key takes SHARE ROW EXCLUSIVE; any other constraint
+            // ACCESS EXCLUSIVE.
+            Ok(T::AtAddConstraint) => match def {
+                Some(N::Constraint(k)) if k.contype == ConstrType::ConstrForeign as i32 => {
+                    SHARE_ROW_EXCLUSIVE
+                }
+                _ => ACCESS_EXCLUSIVE,
+            },
+            // `AlterTableGetRelOptionsLockLevel`: each reloption's own
+            // level (reloptions.c); all of the heap's but
+            // `user_catalog_table` are SHARE UPDATE EXCLUSIVE.
+            Ok(T::AtSetRelOptions | T::AtResetRelOptions) => match def {
+                Some(N::List(l)) => l
+                    .items
+                    .iter()
+                    .map(|o| match o.node.as_ref() {
+                        Some(N::DefElem(d)) if reloption_is_share_update(&d.defname) => {
+                            SHARE_UPDATE_EXCLUSIVE
+                        }
+                        _ => ACCESS_EXCLUSIVE,
+                    })
+                    .max()
+                    .unwrap_or(ACCESS_EXCLUSIVE),
+                _ => ACCESS_EXCLUSIVE,
+            },
+            _ => ACCESS_EXCLUSIVE,
+        };
+        level = level.max(mode);
+    }
+    if level == 0 {
+        ACCESS_EXCLUSIVE
+    } else {
+        level
+    }
+}
+
+/// The heap reloptions reloptions.c registers at ShareUpdateExclusiveLock.
+fn reloption_is_share_update(name: &str) -> bool {
+    let name = name.strip_prefix("toast.").unwrap_or(name);
+    name.starts_with("autovacuum_")
+        || matches!(
+            name,
+            "fillfactor"
+                | "toast_tuple_target"
+                | "parallel_workers"
+                | "log_autovacuum_min_duration"
+                | "vacuum_index_cleanup"
+                | "vacuum_truncate"
+        )
+}
+
 fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
     use pg_query::protobuf::ObjectType;
     let Ok(parsed) = parse_tree(sql) else {
@@ -538,7 +629,7 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
         match node {
             N::AlterTableStmt(a) if a.objtype == ObjectType::ObjectTable as i32 => {
                 if let Some(r) = &a.relation {
-                    out.push((raw_key(r), 8));
+                    out.push((raw_key(r), alter_table_lock_level(&a.cmds)));
                 }
             }
             N::RenameStmt(r)
@@ -843,5 +934,39 @@ pub fn sql_owner_target(sql: &str) -> Option<OwnerTarget> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod alter_table_lock_tests {
+    use super::ddl_locks;
+
+    fn mode(sql: &str) -> i32 {
+        ddl_locks(sql)[0].1
+    }
+
+    /// `AlterTableGetLockLevel`'s levels, as PostgreSQL 15 takes them.
+    #[test]
+    fn alter_table_takes_the_lock_its_actions_need() {
+        assert_eq!(mode("alter table t validate constraint c"), 4);
+        assert_eq!(mode("alter table t set without cluster"), 4);
+        assert_eq!(mode("alter table t alter a set statistics 10"), 4);
+        assert_eq!(mode("alter table t set (fillfactor = 70)"), 4);
+        assert_eq!(mode("alter table t enable trigger user"), 6);
+        assert_eq!(
+            mode("alter table t add foreign key (a) references u (a)"),
+            6
+        );
+        assert_eq!(mode("alter table t add check (a > 0)"), 8);
+        assert_eq!(mode("alter table t add column b int"), 8);
+        // The strongest of several actions.
+        assert_eq!(
+            mode("alter table t enable trigger all, add column b int"),
+            8
+        );
+        assert_eq!(
+            mode("alter table t validate constraint c, disable trigger all"),
+            6
+        );
     }
 }

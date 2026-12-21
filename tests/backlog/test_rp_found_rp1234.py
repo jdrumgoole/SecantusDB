@@ -23,7 +23,7 @@ def dsn(rust_pg: object) -> Iterator[str]:
     yield _dsn(rust_pg) + " dbname=postgres"
 
 
-@pytest.mark.backlog("RP-1779")
+@pytest.mark.backlog_fixed("RP-1779")
 def test_each_compile_key_labels_its_own_compile(dsn: str) -> None:
     """Made with `s1234k` first on the search path: the trigger function
     `g` fires for `t1` there, `fc(text)` is called there, and then, the
@@ -32,8 +32,9 @@ def test_each_compile_key_labels_its_own_compile(dsn: str) -> None:
     without. On PostgreSQL 15.20 each new key compiles, under the path of
     the moment: `fp(1)` finds the compile CREATE made (the validator
     resolves `anyelement` to `int4`), the enum call, `t2`'s trigger and
-    the `"C"` call do not. `secantusd-pg` keys a compile by the routine's
-    oid alone, so every call after the first reuses its label."""
+    the `"C"` call do not. `secantusd-pg` keyed a compile by the routine's
+    oid alone, so every call after the first reused its label; it now keys
+    it by the trigger, the input collation and the resolved types too."""
     contexts: list[str | None] = []
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop schema if exists s1234k cascade")

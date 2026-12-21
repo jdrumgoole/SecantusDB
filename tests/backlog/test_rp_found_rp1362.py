@@ -2,8 +2,8 @@
 (`CREATE RULE` on a system catalog was accepted; fixed, its test is in
 `test_rp_found_rp1217.py`): a rule on a relation that takes none was stored
 or misreported (RP-1653, fixed); `ALTER RULE` looked for the rule before
-its relation (RP-1654, fixed); the other DDL on a system catalog is
-accepted (RP-1656); a role that did not own a table could change or drop
+its relation (RP-1654, fixed); the other DDL on a system catalog was
+accepted (RP-1656, fixed); a role that did not own a table could change or drop
 it (RP-1655, fixed: `test_rp_owner_checks.py` holds the rest); `public`
 cannot hold a table of a catalog's name (RP-1657);
 `CREATE RULE` does not find every relation of PostgreSQL's own, nor its
@@ -156,10 +156,11 @@ CATALOG_DDL = [
 ]
 
 
-@pytest.mark.backlog("RP-1656")
+@pytest.mark.backlog_fixed("RP-1656")
 @pytest.mark.parametrize("query", CATALOG_DDL)
 def test_ddl_on_a_system_catalog_refused(dsn: str, query: str) -> None:
-    """Each is refused for a superuser too (`allow_system_table_mods`)."""
+    """Each was accepted; it is refused for a superuser too
+    (`allow_system_table_mods`)."""
     assert answer(dsn, query) == (
         "42501",
         'permission denied: "pg_class" is a system catalog',
@@ -222,10 +223,63 @@ def test_public_does_not_hold_the_catalogs(dsn: str, query: str) -> None:
     assert answer(dsn, query) == PUBLIC_CATALOG[query]
 
 
-@pytest.mark.backlog("RP-1657")
+@pytest.mark.backlog_fixed("RP-1657")
 def test_public_can_hold_a_catalogs_name(dsn: str) -> None:
-    """`public` may hold a table of a catalog's name."""
+    """`public` could hold no table of a catalog's name (42P07)."""
     assert answer(dsn, "create table public.pg_class (x int)") == "CREATE TABLE"
+
+
+# Each statement in turn, in one transaction rolled back after, against what
+# PostgreSQL 15.20 answered (a private cluster, 2026-12-21). The `public`
+# table and the catalog stay apart: the catalog is found first while
+# `pg_catalog` leads the path, the table while `public` is named before it.
+PUBLIC_PG_CLASS = [
+    ("create table public.pg_class (x int)", "CREATE TABLE"),
+    ("insert into public.pg_class values (7)", "INSERT 0 1"),
+    ("select x from public.pg_class", [(7,)]),
+    ("select count(*) > 10 from pg_class", [(True,)]),
+    (
+        "select n.nspname, c.relkind from pg_catalog.pg_class c join pg_namespace n"
+        " on n.oid = c.relnamespace where relname = 'pg_class' order by 1",
+        [("pg_catalog", "r"), ("public", "r")],
+    ),
+    ("select 'public.pg_class'::regclass::text", [("public.pg_class",)]),
+    ("select 'pg_class'::regclass::oid", [(1259,)]),
+    ("set local search_path = public, pg_catalog", "SET"),
+    ("select * from pg_class", [(7,)]),
+    ("select 'pg_class'::regclass::text", [("pg_class",)]),
+    ("set local search_path = public", "SET"),
+    ("update public.pg_class set x = 8", "UPDATE 1"),
+    ("alter table public.pg_class add column y int", "ALTER TABLE"),
+    ("create index on public.pg_class (x)", "CREATE INDEX"),
+    (
+        "select relname from pg_catalog.pg_class where relname like 'pg_class_x%'",
+        [("pg_class_x_idx",)],
+    ),
+    ("create view v as select * from public.pg_class", "CREATE VIEW"),
+    ("select * from v", [(8, None)]),
+    (
+        "select pg_get_viewdef('v')",
+        [(" SELECT pg_class.x,\n    pg_class.y\n   FROM public.pg_class;",)],
+    ),
+    ("drop table public.pg_class cascade", "DROP TABLE"),
+    ("select count(*) from pg_catalog.pg_class where relname = 'pg_class'", [(1,)]),
+]
+
+
+@pytest.mark.backlog_fixed("RP-1657")
+def test_public_table_of_a_catalogs_name_kept_apart(dsn: str) -> None:
+    """A `public.pg_class` is read, written, altered, indexed, viewed and
+    dropped as itself, while `pg_class` still finds the catalog (RP-1657)."""
+    got = []
+    with psycopg.connect(dsn) as c:
+        try:
+            for q, _ in PUBLIC_PG_CLASS:
+                cur = c.execute(q)
+                got.append(cur.fetchall() if cur.description else cur.statusmessage)
+        finally:
+            c.rollback()
+    assert got == [want for _, want in PUBLIC_PG_CLASS]
 
 
 SYSTEM_RELATIONS = {

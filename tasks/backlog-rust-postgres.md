@@ -2633,7 +2633,8 @@ a regression test.
       name, and `schemas::split_key` gives a bare key the schema `public`
       (`explain::name_relations` takes its `Schema` from it; where the
       scan's name gets its `public.` was not traced). A bare key naming a
-      catalog is the catalog, since `public` cannot hold one (RP-1657).
+      catalog is the catalog: a `public` relation of the name is keyed
+      `public.name` since RP-1657.
       Found while working RP-1541.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose names a catalog's schema pg_catalog]
       Backlog-ID: RP-2007
@@ -4957,12 +4958,6 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       element the domain's CHECK refuses is returned.
       Verify: tests/backlog/test_rp_found_rp1353.py::test_union_of_a_domain_array_and_its_base_array
       Backlog-ID: RP-1624
-- [ ] **`pg_get_viewdef` relabels a domain element appended to its own
-      array.** `array_append(ad, dd)` and `ad || dd` print as written on
-      PostgreSQL 15.20, with `u.dd` bare, as `anycompatible` resolves to
-      the domain; here they print `(u.dd)::integer`.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_viewdef_of_a_domain_element_appended
-      Backlog-ID: RP-1626
 - [ ] **A `VALUES` list is evaluated whole, past a LIMIT.**
       `select x from (values (1::dpos), ((-1)::dpos)) v(x) limit 1` is `1`
       on PostgreSQL 15.20, whose Values Scan evaluates each row as it is
@@ -4977,28 +4972,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1363.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **Some statements accept a missing relation.** `alter sequence sq
-      owned by nosuch.a`, `grant usage on sequence nosuch to public`,
-      `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
-      POLICY` whose USING reads `nosuch` are 42P01 `relation "nosuch" does
-      not exist` with no position on PostgreSQL 15.20; here each answers
-      its command tag. So does a `'nosuch'::regclass` in a policy's USING,
-      an index key over an empty table, a statistics expression, and a trigger's WHEN, a
-      publication's WHERE or `COPY ... FROM`'s (not in the gap test); all
-      but the policy's have the literal's position there.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_missing_relation_refused
-      Backlog-ID: RP-1667
-- [ ] **A view, index or composite type is not found as the relation it
-      is.** On PostgreSQL 15.20 `lock table v`, `create table c (like v)`
-      (or a composite type), `comment on column v.x is 'x'` and `alter
-      table ix rename to iy` (an index) work, `select * from ix` is 42809
-      `"ix" is an index`, and `lock table ix` is 42809 `cannot lock
-      relation "ix"`. Here each is 42P01, or 42809 for the composite's
-      LIKE. `comment on column ix.a` of an index is 42809 `cannot set
-      comment on relation "ix"` there and 42P01 here (not in the gap
-      test).
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
-      Backlog-ID: RP-1668
 
 ## Found while working RP-1362 (2026-12-01)
 
@@ -5006,50 +4979,12 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1362.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **The other DDL on a system catalog is accepted.** `ALTER TABLE` (add
-      a column, rename, enable a rule or row level security), `DROP TABLE`,
-      `TRUNCATE`, `CREATE INDEX`, `CREATE POLICY` and `CREATE STATISTICS` on
-      `pg_class` are 42501 `permission denied: "pg_class" is a system
-      catalog` on PostgreSQL 15.20, with no position; here each answers its
-      command tag (`ENABLE RULE` is the rule's 42704).
-      `refuse_system_catalog` (`rules.rs`), which `CREATE RULE` and `ALTER
-      RULE` use, is the check; each statement needs it at its own place in
-      PostgreSQL's order. `CREATE TRIGGER` is refused there too, but was
-      not compared: the built-in trigger function the probe named,
-      `suppress_redundant_updates_trigger`, is 42883 here.
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_on_a_system_catalog_refused
-      Backlog-ID: RP-1656
-- [ ] **`public` cannot hold a relation of a catalog's name.** `create
-      table public.pg_class (x int)` makes a table on PostgreSQL 15.20;
-      here it is 42P07, as `public`'s names and the catalogs' are both
-      stored bare. (A reference to a missing `public.pg_class` is 42P01
-      as there, since RP-1363.)
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name
-      Backlog-ID: RP-1657
 
 ## Found while working RP-1370 (2026-12-01)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1370.py`.
 
-- [ ] **A composite type and its relation share one oid.** After `create
-      type c as (a int)`, `pg_type.typrelid = pg_type.oid` is true here;
-      on PostgreSQL 15.20 the relation draws its own oid, before the
-      type's, as a table's does (RP-205). So `col_description` of the
-      type's oid answers the attribute's comment here, and NULL there.
-      `Statement::CreateComposite` mints one; `composite_relid` already
-      reads a `relid`. So `COMMENT ON TYPE c`'s row in `pg_description`
-      has `classoid` `pg_class` here (the oid is a relation's), `pg_type`
-      there.
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
-      Backlog-ID: RP-1693
-- [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
-      `create type pg_temp.c as (a int)`, `'pg_temp.c'::regclass` is 42P01
-      `relation "pg_temp.c" does not exist` and `to_regclass('pg_temp.c')`
-      is NULL; PostgreSQL 15.20 finds it by each. `'c'::regclass` works
-      here, as does `pg_temp.t` of a table.
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_temp_composite_regclass
-      Backlog-ID: RP-1696
 - [ ] **A system catalog has no system columns.** `select count(xmin) > 0
       from pg_type` (or of `pg_class` or `pg_description`, or `ctid`) is
       42703 `column "xmin" does not exist`; on PostgreSQL 15.20 a catalog
@@ -5330,72 +5265,7 @@ tests are in `tests/backlog/test_rp_found_rp860.py`.
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, where
 every test in `tests/backlog/test_rp_found_rp1418.py` passes.
 
-- [ ] **A temporary or unlogged sequence is stored as a permanent one.**
-      `pg_class.relpersistence` is `p` where PostgreSQL has `t` and `u`. A
-      temporary one is told by its schema and goes with its session, but
-      nothing keeps UNLOGGED, so an unlogged one's `nextval` and `setval`
-      take an xid (`sequence_needs_wal` knows the persistence of the table
-      a sequence belongs to, not its own).
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_keeps_its_persistence
-      Backlog-ID: RP-1715
 
-- [ ] **A sequence's CACHE is recorded and not applied.** PostgreSQL
-      gives each session CACHE values at a time (`SeqTable`'s `last` and
-      `cached`), so two sessions taking turns at a CACHE 5 sequence get 1, 6,
-      2, 7; here 1, 2, 3, 4. `sequences::next` is `nextval_internal` for a
-      cache of one; what is missing is the fetch count and the session's
-      table, which `setval`, ALTER SEQUENCE, a new relfilenode and DISCARD
-      SEQUENCES each clear or reset.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_hands_out_its_cache
-      Backlog-ID: RP-1716
-
-- [ ] **`ALTER SEQUENCE ... NO MAXVALUE` / `NO MINVALUE` changes
-      nothing.** PostgreSQL puts the type's bound back (and forgets the
-      values already logged). Here `SequenceOptions` cannot tell it from the
-      option not being given.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_sequence_no_maxvalue_removes_the_bound
-      Backlog-ID: RP-1717
-
-- [ ] **A row `INSERT ... ON CONFLICT` skips takes an xid.**
-      PostgreSQL checks the arbiter (`ExecCheckIndexConstraints`) before it
-      writes anything. Here `insert_on_conflict` stamps the row and inserts
-      it, then takes it back when that conflicts.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_on_conflict_checks_its_arbiter_before_it_writes
-      Backlog-ID: RP-1718
-
-- [ ] **Every ALTER TABLE takes ACCESS EXCLUSIVE.** PostgreSQL takes
-      what its actions need (`AlterTableGetLockLevel`): SHARE UPDATE
-      EXCLUSIVE for VALIDATE CONSTRAINT or SET WITHOUT CLUSTER, SHARE ROW
-      EXCLUSIVE for ENABLE TRIGGER, and so on. Here `ddl_locks` takes mode 8
-      for all, so they wait for readers, and take an xid when they change
-      nothing.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_table_takes_the_lock_its_actions_need
-      Backlog-ID: RP-1719
-
-- [ ] **`ALTER STATISTICS ... SET STATISTICS` changes nothing.** It
-      answers ALTER STATISTICS, and `stxstattarget` does not change.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_statistics_records_its_target
-      Backlog-ID: RP-1721
-
-- [ ] **`INSERT INTO t SELECT` of fewer columns than `t` has is
-      42601 when `t` has a conditional rule.** It is `table "__rule_in" has 1
-      columns available but 2 columns specified`; PostgreSQL inserts the row,
-      its other columns their defaults. Naming the columns works.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_an_insert_select_of_fewer_columns_through_a_rule
-      Backlog-ID: RP-1722
-
-- [ ] **A `FOR UPDATE` cursor locks its rows before they are
-      fetched.** PostgreSQL locks each row as FETCH reaches it (`ExecLockRows`),
-      so DECLARE alone locks none and takes no xid. Here the rows are
-      locked, and the xid taken, before the first FETCH.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_locking_cursor_locks_a_row_as_it_is_fetched
-      Backlog-ID: RP-1723
-
-- [ ] **`pg_stat_activity.client_addr` and `client_port` are NULL.**
-      PostgreSQL shows the connection's. The addresses are on the backend's
-      entry (`BackendEntry::addrs`), which `inet_client_addr()` reads.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_pg_stat_activity_shows_the_client
-      Backlog-ID: RP-1725
 
 ## Found while working RP-1230 (2026-11-30)
 
@@ -5423,20 +5293,29 @@ answers all pass on that cluster.
 - [ ] **Some of the backend's own DEBUG messages are missing.** Sent: the
       transaction trace (DEBUG5), the Parse and Bind messages (DEBUG2),
       `RangeVarGetRelidExtended`'s `relation "x" does not exist` (DEBUG1)
-      for a query's relation and a DROP's, and `reportDependentObjects`'
-      `drop auto-cascades to X` (DEBUG2), from `findDependentObjects`'
-      walk of `pg_depend` (`dependency.rs`). Still different from
-      PostgreSQL 15.20:
-      - an index build's lines at DEBUG1 (`CREATE TABLE / PRIMARY KEY will
-        create implicit index "t_pkey" for table "t"`, `building index
-        "t_pkey" on table "t" serially`, `index "t_pkey" can safely use
-        deduplication`), a serial column's `CREATE TABLE will create
-        implicit sequence "t_a_seq" for serial column "t.a"`, and ALTER
-        TABLE's `verifying table "t"` are not sent;
-      - `to_regclass('nosuch')` and `ALTER TABLE IF EXISTS nosuch` report
-        the relation at DEBUG1 there and not here, and so does a statement
-        a PL/pgSQL block or function runs, with that statement as the
-        report's internal query and the block's CONTEXT;
+      for a query's relation, a DROP's and `to_regclass`',
+      `reportDependentObjects`' `drop auto-cascades to X` (DEBUG2), from
+      `findDependentObjects`' walk of `pg_depend` (`dependency.rs`), and
+      at DEBUG1 a serial or identity column's `CREATE TABLE will create
+      implicit sequence`, a constraint's `CREATE TABLE / PRIMARY KEY will
+      create implicit index` (`ALTER TABLE / ADD UNIQUE ...`), and each
+      `building index "x" on table "t" serially` with a B-tree's
+      deduplication verdict, for CREATE TABLE, CREATE INDEX, ALTER TABLE's
+      new constraint, TRUNCATE and REINDEX TABLE / INDEX
+      (`index_build_debug.rs`). Still different from PostgreSQL 15.20:
+      - a partition's indexes (`create table p1 partition of p ...`,
+        `create index on p (a)`, a partitioned table's TRUNCATE) are not
+        reported; nor are the builds of a rewrite (ALTER TABLE's `rewriting
+        table "t"` and its index builds, as `add column s serial` makes),
+        VACUUM FULL or CLUSTER, ALTER TABLE's `verifying table "t"`, or a
+        build that requests parallel workers (`with request for N parallel
+        workers`); `create table ... (like t including indexes)` announces
+        its indexes as `CREATE TABLE /` where PostgreSQL says `ALTER TABLE
+        / ADD`;
+      - `ALTER TABLE IF EXISTS nosuch` reports the relation at DEBUG1
+        there and not here, and so does a statement a PL/pgSQL block or
+        function runs, with that statement as the report's internal query
+        and the block's CONTEXT;
       - a DROP's objects are reported in oid order, and this server
         derives the oids of defaults (`attrdef_oid`), of some constraints
         and of the RI triggers from names, so those lines come out of
@@ -5474,35 +5353,11 @@ answers all pass on that cluster.
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp1437.py`.
 
-- [ ] **A partition bound is not coerced to the key's type modifier.**
-      `transformPartitionBoundValue` coerces each datum to the key column's
-      type AND typmod (`COERCION_ASSIGNMENT`), so under a `numeric(10,1)`
-      key `from (1.54) to (2)` is stored as `(1.5) TO (2.0)` and a row of
-      `1.5` routes into it; here the datum is cast to the bare type
-      (`prepare_partition`'s `canonical`), the bound stays `1.54`, and the
-      row is refused 23514 `no partition of relation "tm" found for row`.
-      The same coercion raises 22001 for an over-long `varchar(n)` /
-      `char(n)` datum (an explicit cast would truncate instead) and rounds
-      a `timestamp(p)`: the fix needs assignment coercion, not a cast to
-      `format_type_text(ty, typmod)`.
-      Verify: tests/backlog/test_rp_found_rp1437.py::test_a_bound_is_coerced_to_the_keys_typmod
-      Backlog-ID: RP-1758
-
 ## Found while working RP-1436 (2026-12-03)
 
 Measured on PostgreSQL 15.20 (ICU 79, a private cluster, as each needs
 DDL). The gap tests are in `tests/backlog/test_rp_found_rp1436.py`.
 
-- [ ] **The hash functions ignore a nondeterministic collation.**
-      `hashtext('A' collate ci)` equals `hashtext('a' collate ci)` on
-      PostgreSQL, `ci` case-insensitive: `hashtext` / `hashtextextended`
-      / `hashbpchar` take the call's collation (`PG_GET_COLLATION`) and
-      hash ICU's sort key (`collation::hash_key`, which a hash partition
-      key uses since RP-1436). `hashfn::call` gets the argument's type but
-      not its collation, so it hashes the bytes. The fix carries the
-      call's input collation to the builtin.
-      Verify: tests/backlog/test_rp_found_rp1436.py::test_the_hash_functions_hash_under_a_nondeterministic_collation
-      Backlog-ID: RP-1836
 
 - [ ] **A hash index under a nondeterministic collation is never used.**
       PostgreSQL's hash index over a `collate ci` column hashes ICU's sort
@@ -5531,28 +5386,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A statement a function runs takes no lock on what it reads.**
-      PostgreSQL takes ACCESS SHARE on every relation a statement reads,
-      whoever runs it: a PL/pgSQL or SQL function's `select count(*) from
-      d` holds it on `d` to the transaction's end, and a read through a
-      view holds it on the view and on each table under it. Here only the
-      relations the client's SQL names are locked (`wait_for_table_locks`
-      reads them off its text), so a DROP TABLE or ALTER TABLE of a table a
-      function or a view read goes ahead beside the reader, where
-      PostgreSQL waits (55P03 under `lock_timeout`). Writes do lock since
-      RP-1459, by the planned statement's target, except a function's
-      write to a partitioned table: a write to a partition is planned
-      against its tree's root, so the root is not locked for a planned
-      target, and only the partition the row reaches is. The faithful fix
-      locks each nested statement's relations as the top level does, in
-      the PL host (`PlHost::query` / `execute` / `returning`), the rule and
-      CTE paths, and a view's expansion; DDL a function runs (an ALTER, a
-      CREATE INDEX) needs its `ddl_locks` too. Not modelled: PostgreSQL's
-      first UPDATE of a partition on a connection also takes ACCESS SHARE
-      on the partition's parent, as its relcache builds the partition
-      constraint (`generate_partition_qual`); a second does not.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_statement_a_function_runs_locks_what_it_reads
-      Backlog-ID: RP-1773
 
 ## Found while working RP-751 (2026-11-10)
 
@@ -5572,28 +5405,6 @@ Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp833.py`.
 
 
-## Found while working RP-1234 (2026-12-02)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
-test is in `tests/backlog/test_rp_found_rp1234.py`.
-
-- [ ] **The session's PL/pgSQL compile cache is keyed by the routine
-      alone, not by `compute_function_hashkey`.** PostgreSQL keeps one
-      compile per key -- the routine, the trigger (`trigOid`), the call's
-      input collation and the polymorphic arguments' resolved types -- and
-      each new key compiles, labelling the function under the search path
-      of the moment. Here every call after the first reuses the first
-      label: one trigger function behind two triggers, `f(text)` called
-      with `COLLATE "C"` after a default-collation call, and
-      `fp(anyelement)` called with an enum after an int, are each
-      relabelled on PostgreSQL once the path has moved. RP-1234 keeps the
-      compile CREATE FUNCTION made only where the validator's key is every
-      call's (no trigger, no collatable or polymorphic input), so a
-      polymorphic function called with `int4` (the type `plpgsql_validator`
-      resolves `anyelement` to) misses it here. A call would need its
-      input collation and its arguments' resolved types to key it.
-      Verify: tests/backlog/test_rp_found_rp1234.py::test_each_compile_key_labels_its_own_compile
-      Backlog-ID: RP-1779
 
 ## Found while working RP-1233 (2026-11-30)
 
@@ -5700,30 +5511,6 @@ Measured on PostgreSQL 15.20 (port 5415); every statement is VALUES-only or
 a bare expression. The gap tests are in
 `tests/backlog/test_rp_jsonpath_input_errors.py`.
 
-- [ ] **A jsonpath scanner error's text is not `jsonpath_yyerror`'s.**
-      `select '1a'::jsonpath` is 42601 "syntax error, trailing junk after
-      numeric literal at or near "1a" of jsonpath input" where 15.20 has no
-      `syntax error, ` prefix; the scanner's other errors (`'$."\u12"'`
-      invalid unicode sequence, `'$.a."b'` unexpected end of quoted string)
-      add the prefix and quote the WHOLE input where 15.20 quotes the token
-      the scanner was on (`"\u12"`) or says `at end of jsonpath input`.
-      The grammar's errors quote the token text this lexer kept, where
-      15.20 quotes flex's `yytext` for the rule that returned it: a keyword
-      or name ended by a blank is reported at the blank (`'strict lax $'`
-      is at `" "`), and one ended by a special character or the end of the
-      input (`'x'`) at `end of jsonpath input`. A numeric literal
-      `numeric_in` cannot hold (`'$.a[1.5e999999]'`) is 22003 "value
-      overflows numeric format" on 15.20, not a 42601. The fix is a port of
-      `jsonpath_scan.l`'s rules and `jsonpath_yyerror`, each token keeping
-      the `yytext` its rule leaves.
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_scanner_error_text
-      Backlog-ID: RP-1808
-- [ ] **`jsonpath = unknown` is accepted.** `select '$.a'::jsonpath =
-      '$.b'` is false here; PostgreSQL 15.20 has no `=` (or any comparison)
-      for jsonpath and refuses it, 42883 "operator does not exist: jsonpath
-      = unknown" at the operator (24).
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_has_no_equality_operator
-      Backlog-ID: RP-1809
 - [ ] **An untyped literal no row reaches is never read by its type's
       input function.** `select 'x'::int from (values (1)) s(k) where
       false` is zero rows here; on 15.20 it is 22P02 at the literal (8), as
@@ -6204,16 +5991,6 @@ a bare expression. The gap tests are in
       pulled up and the join made inner (the rows are the same, 300).
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
-
-- [ ] **`anyarray || NULL` of the element type drops the element.**
-      `select array['v1'] || null::text` is `{v1}` here and `{v1,NULL}` on
-      PostgreSQL 15.20: `text[] || text` is `array_append`, which appends
-      a NULL element, as `array_cat` with a NULL array does not. So
-      `select count(*) from e left join s on e.a = s.a where exists
-      (select 1 from e e9 where e9.ar || s.b = array['v1'])` answers 794
-      where PostgreSQL answers 34.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_an_array_appends_a_null_element
-      Backlog-ID: RP-1978
 
 - [ ] **`LIKE ANY` is refused.** `select 'v1' like any (select b from
       e)` and `select 'v1' like any (array['v1', 'x'])` each raise 42883
@@ -7333,12 +7110,7 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       `binary_upgrade_set_next_attribute_versions`).
       Verify: tests/backlog/test_rp_found_rp1361.py::test_rule_action_missing_function_type_operator
       Backlog-ID: RP-1644
-- [ ] **A user table cannot take a system catalog's name.** `create
-      table public.pg_class (zz int)` is `CREATE TABLE` on PostgreSQL (the
-      name is looked up in the schema it is created in); here it is 42P07
-      `relation "pg_class" already exists`.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_table_named_as_a_catalog
-      Backlog-ID: RP-1645
+
 - [ ] **WITH RECURSIVE does not see a later item that is not recursive.** `with
       recursive a1 as (select * from a2), a2 as (select 1 as q) select q
       from a1` is one row on PostgreSQL, which sorts the items by what they

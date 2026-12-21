@@ -707,7 +707,7 @@ def test_a_subquery_reads_the_outer_row_in_its_on_and_its_where(
     assert pg_answer(conn, query) == ("ok", [(1000,)])
 
 
-@pytest.mark.backlog("RP-1978")
+@pytest.mark.backlog_fixed("RP-1978")
 @pytest.mark.parametrize(
     "query, rows",
     [
@@ -721,7 +721,7 @@ def test_a_subquery_reads_the_outer_row_in_its_on_and_its_where(
 )
 def test_an_array_appends_a_null_element(query: str, rows: list, conn: psycopg.Connection) -> None:
     """`text[] || text` is `array_append`, which appends a NULL element
-    (PostgreSQL 15.20); here the array came back unchanged."""
+    (PostgreSQL 15.20); the array came back unchanged here before the fix."""
     assert pg_answer(conn, query) == ("ok", rows)
 
 

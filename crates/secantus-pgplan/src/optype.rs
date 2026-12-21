@@ -1803,6 +1803,32 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
             }
         }
     }
+    // `jsonpath` has no comparison, arithmetic or concatenation operator in
+    // `pg_operator` (only `jsonb @? jsonpath` and `jsonb @@ jsonpath`), so
+    // `'$.a'::jsonpath = '$.b'` is 42883 at the operator, an untyped side
+    // named `unknown`, where comparing the paths' text answered false.
+    if kind == Some(K::AexprOp)
+        && matches!(
+            op.as_str(),
+            "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "||"
+        )
+    {
+        let side = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+            let n = n?;
+            if let Some(N::AConst(c)) = n.node.as_ref() {
+                use pg_query::protobuf::a_const::Val;
+                if c.isnull || matches!(c.val, Some(Val::Sval(_))) {
+                    return Some("unknown".into());
+                }
+            }
+            operand_type(n, scope)
+        };
+        if let (Some(l), Some(r)) = (side(e.lexpr.as_deref()), side(e.rexpr.as_deref())) {
+            if l == "jsonpath" || r == "jsonpath" {
+                return Err(mismatch(&op, &l, &r, e.location));
+            }
+        }
+    }
     // Two row constructors compare field by field: each pair needs an
     // operator of its own (`row(id, t) = row(true, 'a')` is integer =
     // boolean).

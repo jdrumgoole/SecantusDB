@@ -487,6 +487,7 @@ impl PgHandler {
                         nonatomic: false,
                         catalog_row: self.catalog_row(&doc),
                         return_type: None,
+                        compile_key: crate::call_compile_key(&[], None),
                     },
                     &PlHost { h: self },
                 )

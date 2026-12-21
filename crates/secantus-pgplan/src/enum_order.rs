@@ -1311,6 +1311,48 @@ impl Rewriter<'_> {
         }
     }
 
+    /// `hashtext(x)` (`hashbpchar`, `hashtextextended`,
+    /// `hashbpcharextended`) whose argument has a nondeterministic ICU
+    /// collation: `__coll_hash('collation', 'hashtext', x[, seed])`.
+    fn collated_hash(&self, f: &pg_query::protobuf::FuncCall) -> Option<pg_query::protobuf::Node> {
+        if f.over.is_some() || f.agg_star || f.agg_distinct || f.funcname.len() > 2 {
+            return None;
+        }
+        let name = func_name(f)?;
+        let arity = match name.as_str() {
+            "hashtext" | "hashbpchar" => 1,
+            "hashtextextended" | "hashbpcharextended" => 2,
+            _ => return None,
+        };
+        if f.args.len() != arity {
+            return None;
+        }
+        let (collation, _) = self.coll_of(&f.args[0])?;
+        if !matches!(
+            crate::collation::resolve(&collation),
+            Ok(crate::collation::Resolved::Icu {
+                deterministic: false,
+                ..
+            })
+        ) {
+            return None;
+        }
+        let internal = if arity == 2 {
+            "__coll_hash_extended"
+        } else {
+            "__coll_hash"
+        };
+        let mut call = Self::coll_call(internal, &f.args[0], &collation);
+        if let Some(N::FuncCall(g)) = call.node.as_mut() {
+            let value = g.args.pop()?;
+            g.args.push(string_const(&name));
+            g.args.push(value);
+            g.args.extend(f.args[1..].iter().cloned());
+            g.location = f.location;
+        }
+        Some(call)
+    }
+
     /// A call of one of the string functions the citext extension
     /// overloads for a citext first argument, as the extension's SQL body
     /// defines it (citext--1.4.sql): the match is case-insensitive.
@@ -2381,6 +2423,16 @@ impl Rewriter<'_> {
                         ..Default::default()
                     }))),
                 };
+                self.changed = true;
+                return Ok(());
+            }
+        }
+        // `hashtext` / `hashbpchar` (and their extended forms) take the
+        // call's input collation and hash ICU's sort key under a
+        // nondeterministic one (`PG_GET_COLLATION`).
+        if let Some(N::FuncCall(f)) = node.node.as_ref() {
+            if let Some(rewritten) = self.collated_hash(f) {
+                *node = rewritten;
                 self.changed = true;
                 return Ok(());
             }

@@ -9,8 +9,8 @@ one at the name rather than its schema (RP-1663).
 
 Open: MERGE's three-part references (RP-1664), the notices of `ALTER ... IF
 EXISTS` (RP-1665) and `DROP ... IF EXISTS` (RP-1666), missing relations that
-are accepted (RP-1667), relations of another kind (RP-1668), `pg_catalog.`
-names (RP-1669). Positions (RP-1670) are fixed.
+are accepted (RP-1667), `pg_catalog.` names (RP-1669). Relations of another
+kind (RP-1668) are fixed. Positions (RP-1670) are fixed.
 
 Each statement runs in a transaction that is rolled back, after the module's
 setup. The expected answers were measured on PostgreSQL 15.20.
@@ -377,12 +377,93 @@ ACCEPTED = {
 }
 
 
-@pytest.mark.backlog("RP-1667")
+@pytest.mark.backlog_fixed("RP-1667")
 @pytest.mark.parametrize("query", ACCEPTED)
 def test_missing_relation_refused(dsn: str, query: str) -> None:
-    """Each looks the relation up when the statement runs."""
+    """Each answered its command tag; now it looks the relation up when the
+    statement runs."""
     got = answer(dsn, query)
     assert got == ("42P01", 'relation "nosuch" does not exist', ACCEPTED[query])
+
+
+MISSING = "42P01", 'relation "nosuch" does not exist'
+LOOKED_UP: dict[str, tuple[str, str, str | None]] = {
+    # `regclassin` at analysis: at the literal.
+    "create trigger g1367 before insert on public.w1363 for each row"
+    " when (new.id > 'nosuch'::regclass::oid::int) execute function public.f1363()": (
+        *MISSING,
+        "80",
+    ),
+    "create publication pb1367 for table public.w1363 where (id > 'nosuch'::regclass::oid::int)": (
+        *MISSING,
+        "62",
+    ),
+    # `process_owned_by`, `objectNamesToOids`, `get_object_address`: by
+    # name outside parse analysis, so no position.
+    "create sequence sq1367 owned by nosuch.a": (*MISSING, None),
+    "alter sequence public.sq1363 owned by public.w1363.nocol": (
+        "42703",
+        'column "nocol" of relation "w1363" does not exist',
+        None,
+    ),
+    "grant usage on sequence public.w1363 to public": (
+        "42809",
+        '"w1363" is not a sequence',
+        None,
+    ),
+    "comment on trigger nosuch on public.w1363 is 'x'": (
+        "42704",
+        'trigger "nosuch" for table "w1363" does not exist',
+        None,
+    ),
+    # A policy's expression, transformed with no query text.
+    "create policy p on public.w1363 using (nocol > 1)": (
+        "42703",
+        'column "nocol" does not exist',
+        None,
+    ),
+    "create policy p on public.w1363 using (id > 0) with check (exists (select 1 from nosuch))": (
+        *MISSING,
+        None,
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1667")
+@pytest.mark.parametrize("query", LOOKED_UP)
+def test_name_looked_up_when_the_statement_runs(dsn: str, query: str) -> None:
+    """The same lookups' other paths, and their positions (PostgreSQL
+    15.20)."""
+    assert answer(dsn, query) == LOOKED_UP[query]
+
+
+@pytest.mark.backlog_fixed("RP-1667")
+def test_alter_policy_expression_analysed(dsn: str) -> None:
+    """ALTER POLICY's new USING is analysed as CREATE POLICY's is."""
+    got = answer(
+        dsn,
+        "create policy p1363 on public.w1363",
+        "alter policy p1363 on public.w1363 using (id in (select id from nosuch))",
+    )
+    assert got == (*MISSING, None)
+
+
+@pytest.mark.backlog_fixed("RP-1667")
+def test_copy_where_regclass_refused(dsn: str) -> None:
+    """COPY FROM's WHERE is analysed before any row is read."""
+    with psycopg.connect(dsn) as c:
+        try:
+            for st in SETUP:
+                c.execute(st)
+            copy = "copy public.w1363 from stdin where id > 'nosuch'::regclass::oid::int"
+            with (
+                pytest.raises(psycopg.errors.UndefinedTable) as ei,
+                c.cursor().copy(copy) as cp,
+            ):
+                cp.write("5\t5\n")
+            assert ei.value.diag.statement_position == "41"
+        finally:
+            c.rollback()
 
 
 OTHER_KINDS: dict[str, Any] = {
@@ -393,14 +474,42 @@ OTHER_KINDS: dict[str, Any] = {
     "alter table ix1363 rename to iy1363": "ALTER TABLE",
     "select * from ix1363": ("42809", '"ix1363" is an index', "15"),
     "lock table ix1363": ("42809", 'cannot lock relation "ix1363"', None),
+    "comment on column ix1363.x is 'x'": (
+        "42809",
+        'cannot set comment on relation "ix1363"',
+        None,
+    ),
 }
 
 
-@pytest.mark.backlog("RP-1668")
+@pytest.mark.backlog_fixed("RP-1668")
 @pytest.mark.parametrize("query", list(OTHER_KINDS))
 def test_relation_of_another_kind(dsn: str, query: str) -> None:
-    """Every kind of relation is found by its name in `pg_class`."""
+    """A view or an index was not found as the relation it is (42P01); now
+    each is found by its name, as in `pg_class`, and refused by its kind."""
     assert answer(dsn, query) == OTHER_KINDS[query]
+
+
+@pytest.mark.backlog_fixed("RP-1668")
+def test_relation_of_another_kind_reads_back(dsn: str) -> None:
+    """A view column's comment is `pg_description`'s, under the column's
+    attnum; a LIKE of a view copies its columns; an index made in the same
+    transaction is refused by its kind (PostgreSQL 15.20)."""
+    got = answer(
+        dsn,
+        "comment on column v1363.x is 'vx'",
+        "select col_description('v1363'::regclass, 1)",
+    )
+    assert got == [("vx",)]
+    got = answer(
+        dsn,
+        "create table t1363 (like v1363)",
+        "select attname, atttypid::regtype::text from pg_attribute"
+        " where attrelid = 't1363'::regclass and attnum > 0",
+    )
+    assert got == [("x", "integer")]
+    got = answer(dsn, "create index ix1363b on public.e1363 (id)", "select * from ix1363b")
+    assert got == ("42809", '"ix1363b" is an index', "15")
 
 
 @pytest.mark.backlog_fixed("RP-1669")

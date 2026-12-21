@@ -701,33 +701,113 @@ def test_a_lookup_that_may_miss_reports_the_relation(wire: Wire) -> None:
     assert {sql: list(wire.run(sql)) for sql in expected} == expected
 
 
+def _d(message: str) -> tuple[str, str]:
+    return ("DEBUG", message)
+
+
+def _built(index: str, table: str, dedup: bool | None = True) -> list[object]:
+    """`index_build`'s line, then a B-tree's `_bt_allequalimage` verdict
+    (`None`: an index with INCLUDE columns, or not a B-tree, says none)."""
+    out: list[object] = [_d(f'building index "{index}" on table "{table}" serially')]
+    if dedup is not None:
+        verdict = "can safely use deduplication" if dedup else "cannot use deduplication"
+        out.append(_d(f'index "{index}" {verdict}'))
+    return out
+
+
+def _seq(table: str, column: str) -> tuple[str, str]:
+    return _d(
+        f'CREATE TABLE will create implicit sequence "{table}_{column}_seq" '
+        f'for serial column "{table}.{column}"'
+    )
+
+
+def _implicit(stmt: str, kind: str, index: str, table: str) -> list[object]:
+    return [_d(f'{stmt} {kind} will create implicit index "{index}" for table "{table}"')]
+
+
+@pytest.mark.backlog_fixed("RP-1420")
+def test_index_builds_and_implicit_objects_report_at_debug1(wire: Wire) -> None:
+    """On PostgreSQL 15.20 (a private cluster, 2026-12-21) at DEBUG1: a
+    serial or identity column's sequence, a constraint's implicit index,
+    each index build with a B-tree's deduplication verdict, the TOAST
+    table's index after the table's own, and `to_regclass`' report of the
+    relation it did not find. This server sent none of them. An index's
+    generated name took no INCLUDE column (`h_b_idx` for `h_b_a_idx`)."""
+    for t in ("h1420", "s1420", "q1420"):
+        wire.run(f"drop table if exists {t}")
+    wire.run("set client_min_messages = debug1")
+    got = {
+        "pk": wire.run("create table h1420 (a int primary key, b text, c numeric)"),
+        "serial": wire.run(
+            "create table s1420 (a serial unique, d int generated always as identity)"
+        ),
+        "exclude": wire.run(
+            "create table q1420 (a int, constraint q1420x exclude using btree (a with =))"
+        ),
+        "numeric": wire.run("create index on h1420 (c)"),
+        "include": wire.run("create index on h1420 (b) include (a)"),
+        "hash": wire.run("create index on h1420 using hash (b)"),
+        "unique": wire.run("alter table s1420 add constraint s1420u unique (d)"),
+        "reindex": wire.run("reindex index h1420_c_idx"),
+        "regclass": wire.run("select to_regclass('nosuch1420'), to_regclass('public.nosuch1420')"),
+    }
+    oid = wire.value("select 'h1420'::regclass::oid")
+    toast = f"pg_toast_{oid}"
+    got["truncate"] = wire.run("truncate h1420")
+    for t in ("h1420", "s1420", "q1420"):
+        wire.run(f"drop table {t}")
+    assert got == {
+        "pk": [
+            *_built(f"{toast}_index", toast),
+            *_implicit("CREATE TABLE /", "PRIMARY KEY", "h1420_pkey", "h1420"),
+            *_built("h1420_pkey", "h1420"),
+        ],
+        "serial": [
+            _seq("s1420", "a"),
+            _seq("s1420", "d"),
+            *_implicit("CREATE TABLE /", "UNIQUE", "s1420_a_key", "s1420"),
+            *_built("s1420_a_key", "s1420"),
+        ],
+        "exclude": [
+            *_implicit("CREATE TABLE /", "EXCLUDE", "q1420x", "q1420"),
+            *_built("q1420x", "q1420"),
+        ],
+        "numeric": _built("h1420_c_idx", "h1420", False),
+        "include": _built("h1420_b_a_idx", "h1420", None),
+        "hash": _built("h1420_b_idx", "h1420", None),
+        "unique": [
+            *_implicit("ALTER TABLE / ADD", "UNIQUE", "s1420u", "s1420"),
+            *_built("s1420u", "s1420"),
+        ],
+        "reindex": _built("h1420_c_idx", "h1420", False),
+        "regclass": [
+            ("DEBUG", 'relation "nosuch1420" does not exist'),
+            ("DEBUG", 'relation "public.nosuch1420" does not exist'),
+        ],
+        "truncate": [
+            *_built("h1420_pkey", "h1420"),
+            *_built("h1420_c_idx", "h1420", False),
+            *_built("h1420_b_a_idx", "h1420", None),
+            *_built("h1420_b_idx", "h1420", None),
+            *_built(f"{toast}_index", toast),
+        ],
+    }
+
+
 @pytest.mark.backlog("RP-1420")
 def test_the_debug_messages_still_missing(wire: Wire) -> None:
-    """On PostgreSQL 15.20: an index build's three DEBUG1 lines;
-    `to_regclass`' report of the relation it did not find; the same report
-    for a statement a PL/pgSQL block runs; and a default ahead of the
-    constraint made after it among a DROP's objects. Here the first three
-    are not sent, and the default, whose oid is derived from its name,
-    comes last."""
+    """On PostgreSQL 15.20: the report of a relation a statement a
+    PL/pgSQL block runs did not find, and a default ahead of the constraint
+    made after it among a DROP's objects. Here the first is not sent, and
+    the default, whose oid is derived from its name, comes last."""
     wire.run("create table o1420 (a int default 1 check (a > 0))")
     wire.run("set client_min_messages = debug1")
-    created = wire.run("create table h1420 (a int primary key)")
-    regclass = wire.run("select to_regclass('nosuch1420')")
     nested = wire.run("do $$ begin perform * from nosuch1420; end $$")
     wire.run("set client_min_messages = debug2")
     ordered = wire.run("drop table o1420")
     missing = ("DEBUG", 'relation "nosuch1420" does not exist')
-    assert (created, regclass, nested, ordered) == (
-        [
-            (
-                "DEBUG",
-                'CREATE TABLE / PRIMARY KEY will create implicit index "h1420_pkey" '
-                'for table "h1420"',
-            ),
-            ("DEBUG", 'building index "h1420_pkey" on table "h1420" serially'),
-            ("DEBUG", 'index "h1420_pkey" can safely use deduplication'),
-        ],
-        [missing],
+    assert (nested, ordered) == (
         [missing, ("42P01", 'relation "nosuch1420" does not exist')],
         _auto(
             "type o1420",

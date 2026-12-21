@@ -4986,14 +4986,15 @@ def test_composite_type_ddl_and_catalog(home: Path) -> None:
         name, typrelid = cur.fetchone()
         assert name == "testcomp"
         cur.execute("select oid from pg_type where typname = 'testcomp'")
-        assert typrelid == cur.fetchone()[0]  # typrelid == its own oid
+        # The relation draws its own oid, before the type's (RP-1693).
+        assert typrelid < cur.fetchone()[0]
         cur.execute("select to_regtype('testcomp')::text")
         assert cur.fetchone()[0] == "testcomp"
 
         # pg_attribute exposes the fields, 1-based, with the element oids.
         cur.execute(
             "select attname, atttypid, attnum from pg_attribute"
-            " where attrelid = to_regtype('testcomp') and attnum > 0"
+            " where attrelid = 'testcomp'::regclass and attnum > 0"
             " and attisdropped = false order by attnum"
         )
         assert cur.fetchall() == [("foo", 25, 1), ("bar", 20, 2), ("baz", 701, 3)]

@@ -237,7 +237,12 @@ impl PgHandler {
     /// it again under the new name and dropping the old one; an index that
     /// backs a UNIQUE / PRIMARY KEY constraint renames the constraint too,
     /// as PostgreSQL's does.
-    fn rename_index(&self, index: &str, to: &str, missing_ok: bool) -> PgWireResult<Vec<Response>> {
+    pub(crate) fn rename_index(
+        &self,
+        index: &str,
+        to: &str,
+        missing_ok: bool,
+    ) -> PgWireResult<Vec<Response>> {
         // The target may arrive schema-qualified, written so or resolved
         // through the search path; the index's own name is the bare part.
         let (schema, bare) = secantus_pgplan::schemas::split_key(index);

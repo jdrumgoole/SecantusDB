@@ -299,6 +299,12 @@ fn is_builtin(schema: &str) -> bool {
         || schema.starts_with("pg_temp_")
 }
 
+/// Is `name` a `pg_catalog` relation's, so that a `public` relation of the
+/// name cannot take the bare key the catalog is found under?
+pub fn public_shadows_catalog(name: &str) -> bool {
+    crate::system_relation("pg_catalog", name).is_some()
+}
+
 /// Does `schema` exist?
 pub fn schema_exists(schema: &str) -> bool {
     is_builtin(schema) || USER_SCHEMAS.with(|s| s.borrow().iter().any(|n| n == schema))
@@ -319,9 +325,11 @@ fn is_user_schema(schema: &str) -> bool {
 }
 
 /// The catalog key of `name` in `schema`: bare in `public`, else
-/// `schema.name`.
+/// `schema.name`. A `public` relation named as a `pg_catalog` relation is
+/// keyed `public.name`, since the bare key is the catalog's: PostgreSQL
+/// keeps the two apart by namespace (RP-1657).
 pub fn relation_key(schema: &str, name: &str) -> String {
-    if schema == "public" {
+    if schema == "public" && !public_shadows_catalog(name) {
         name.to_string()
     } else {
         format!("{schema}.{name}")
@@ -397,6 +405,11 @@ pub fn routine_rank(written: &str, schema: &str, bare: &str, path: &[String]) ->
 /// Split a catalog key into `(schema, name)`: `schema.name` when the prefix
 /// is a user schema, `pg_catalog` or `information_schema`, else `public`.
 pub fn split_key(key: &str) -> (String, String) {
+    if let Some(n) = key.strip_prefix("public.") {
+        if public_shadows_catalog(n) {
+            return ("public".to_string(), n.to_string());
+        }
+    }
     if let Some((s, n)) = key.split_once('.') {
         if is_user_schema(s)
             || matches!(s, "pg_catalog" | "information_schema")
@@ -453,7 +466,10 @@ pub fn visible_name(stored: &str) -> String {
         Some((s, b)) => (s.to_string(), b),
         None => ("public".to_string(), stored),
     };
-    if schema == "pg_catalog" || search_path().contains(&schema) {
+    // A `public` relation a `pg_catalog` one's name hides (RP-1657).
+    let hidden =
+        schema == "public" && public_shadows_catalog(bare) && resolve_unqualified(bare) != stored;
+    if !hidden && (schema == "pg_catalog" || search_path().contains(&schema)) {
         bare.to_string()
     } else {
         format!("{schema}.{bare}")
@@ -465,6 +481,9 @@ pub fn visible_name(stored: &str) -> String {
 fn path_is_trivial(path: &[String]) -> bool {
     path.iter().all(|s| !is_user_schema(s))
         && path.iter().any(|s| s == "public")
+        // `public` searched before `pg_catalog` reaches a `public` relation
+        // a catalog's name would otherwise find (RP-1657).
+        && path.iter().position(|s| s == "pg_catalog") < path.iter().position(|s| s == "public")
         && !path.iter().any(|s| s == "information_schema")
         && !session_has_temp()
 }
@@ -542,6 +561,13 @@ pub fn user_in_information_schema(schema: &str, name: &str) -> bool {
     schema == "information_schema" && crate::system_relation("information_schema", name).is_none()
 }
 
+/// Is `schema.name`, in a builtin schema, stored under its `schema.name`
+/// key: what a user made in `information_schema`, or a `public` relation
+/// named as a `pg_catalog` one (RP-1657)?
+fn keyed_in_builtin(schema: &str, name: &str) -> bool {
+    user_in_information_schema(schema, name) || (schema == "public" && public_shadows_catalog(name))
+}
+
 /// Is `schema.name` a `public` relation the client named and `public` does
 /// not hold? Its key is then the name as written (`public.name`), which no
 /// relation is stored under, so the lookup that misses reports it as
@@ -553,7 +579,7 @@ pub fn user_in_information_schema(schema: &str, name: &str) -> bool {
 fn missing_in_public(schema: &str, name: &str) -> bool {
     AS_SENT.with(std::cell::Cell::get)
         && match schema {
-            "public" => !relation_exists(name),
+            "public" => !relation_exists(&relation_key("public", name)),
             "pg_catalog" => crate::not_a_pg_catalog_relation(name),
             _ => false,
         }
@@ -1334,6 +1360,48 @@ unsafe fn regclass_literal(n: &pg_query::NodeMut) -> Option<(String, i32)> {
     }
 }
 
+/// A statement whose expressions this server keeps as text and evaluates
+/// later -- an index or statistics key, a trigger's WHEN, a publication's
+/// or COPY FROM's WHERE -- is analysed by PostgreSQL as it runs, where
+/// `regclassin` looks a `'name'::regclass` literal up: a missing relation
+/// is 42P01 at the literal, whether or not any row is ever evaluated.
+pub(crate) fn resolve_analysed_regclass_literals(node: &mut N) -> Result<()> {
+    if !matches!(
+        &*node,
+        N::IndexStmt(_)
+            | N::CreateStatsStmt(_)
+            | N::CreateTrigStmt(_)
+            | N::CopyStmt(_)
+            | N::CreatePublicationStmt(_)
+            | N::AlterPublicationStmt(_)
+    ) {
+        return Ok(());
+    }
+    resolve_regclass_literals_in(node)
+}
+
+/// Look up every `'name'::regclass` literal (and sequence function's
+/// argument) under `node`, as `regclassin` does at analysis: the first
+/// missing relation is 42P01 at its literal.
+pub(crate) fn resolve_regclass_literals_in(node: &mut N) -> Result<()> {
+    // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
+    // outlives the loop and is not otherwise touched while they are used.
+    unsafe {
+        for (n, _, _) in node.nodes_mut() {
+            if let Some((name, location)) = regclass_literal(&n) {
+                if let Err(e) = crate::resolve_regclass(&name) {
+                    crate::set_regclass_literal_location(location);
+                    if location >= 0 {
+                        crate::set_error_location(location);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// PostgreSQL's answer for a relation no schema on the path holds.
 fn not_on_path(name: &str, location: i32) -> Error {
     if location >= 0 {
@@ -1414,8 +1482,20 @@ pub fn resolve_unqualified(name: &str) -> String {
             return key;
         }
     }
-    for schema in search_path() {
-        if !schema_exists(schema.as_str()) || matches!(schema.as_str(), "pg_catalog") {
+    let mut path = search_path();
+    if !path.iter().any(|s| s == "pg_catalog") {
+        path.insert(0, "pg_catalog".into());
+    }
+    for schema in path {
+        if schema == "pg_catalog" {
+            // Where the path reaches `pg_catalog` (first, unless it is
+            // named later), its relation wins a `public` one of the name.
+            if public_shadows_catalog(name) {
+                return name.to_string();
+            }
+            continue;
+        }
+        if !schema_exists(schema.as_str()) {
             continue;
         }
         let key = relation_key(&schema, name);
@@ -1499,7 +1579,7 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
             r.relname = catalog_target_key(&r.relname);
         } else if schema == "information_schema" {
             r.relname = information_schema_target_key(&r.relname)?;
-        } else if schema != "public" {
+        } else if schema != "public" || public_shadows_catalog(&r.relname) {
             r.relname = relation_key(&schema, &r.relname);
         }
         return Ok(());
@@ -1511,6 +1591,11 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
     }
     if r.schemaname == "information_schema" {
         r.relname = information_schema_target_key(&r.relname)?;
+        r.schemaname.clear();
+        return Ok(());
+    }
+    if r.schemaname == "public" && public_shadows_catalog(&r.relname) {
+        r.relname = relation_key("public", &r.relname);
         r.schemaname.clear();
         return Ok(());
     }
@@ -1579,7 +1664,7 @@ fn qualify_reference(r: &mut RangeVar, ctes: &[String], trivial: bool) -> Option
         r.catalogname.clear();
         return None;
     }
-    if is_builtin(&r.schemaname) && !user_in_information_schema(&r.schemaname, &r.relname) {
+    if is_builtin(&r.schemaname) && !keyed_in_builtin(&r.schemaname, &r.relname) {
         return None;
     }
     let schema = std::mem::take(&mut r.schemaname);
@@ -1673,7 +1758,7 @@ fn qualify_name_list(l: &mut pg_query::protobuf::List, rest: usize, trivial: boo
         [schema, name] | [_, schema, name] => {
             if let Some(t) = names_temp_schema(schema) {
                 relation_key(&t, name)
-            } else if is_builtin(schema) && !user_in_information_schema(schema, name) {
+            } else if is_builtin(schema) && !keyed_in_builtin(schema, name) {
                 return;
             } else {
                 relation_key(schema, name)
@@ -2250,7 +2335,7 @@ pub fn qualify(node: &mut N) -> Result<()> {
                             let n = parts.len();
                             if n >= 2
                                 && (!is_builtin(&parts[n - 2])
-                                    || user_in_information_schema(&parts[n - 2], &parts[n - 1]))
+                                    || keyed_in_builtin(&parts[n - 2], &parts[n - 1]))
                             {
                                 let schema = &parts[parts.len() - 2];
                                 let last = &parts[parts.len() - 1];
@@ -2315,7 +2400,7 @@ fn node_mentions_schema(node: &N) -> bool {
         !r.catalogname.is_empty()
             || (!r.schemaname.is_empty()
                 && (!is_builtin(&r.schemaname)
-                    || user_in_information_schema(&r.schemaname, &r.relname)
+                    || keyed_in_builtin(&r.schemaname, &r.relname)
                     || r.schemaname.starts_with("pg_temp_")
                     || names_temp_schema(&r.schemaname).is_some()
                     || missing_in_public(&r.schemaname, &r.relname)))

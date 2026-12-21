@@ -1258,14 +1258,14 @@ def test_a_foreign_key_check_locks_what_it_reads(dsn: str) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1773")
+@pytest.mark.backlog_fixed("RP-1773")
 def test_a_statement_a_function_runs_locks_what_it_reads(dsn: str) -> None:
     """A statement a function runs locks what it reads, ACCESS SHARE, as
     a view's read locks the tables under the view, and a function's write
     to a partitioned table locks that table as well as the partition the
-    row reaches. On PostgreSQL 15.20 (a private cluster). Here none of
-    these is taken: only the relations the client's SQL names, so a DROP
-    or ALTER of the table read does not wait for the reader. Found while
+    row reaches. On PostgreSQL 15.20 (a private cluster). None of these
+    was taken here: only the relations the client's SQL named, so a DROP
+    or ALTER of the table read did not wait for the reader. Found while
     working RP-1459."""
     setup = [
         "create schema z1459",

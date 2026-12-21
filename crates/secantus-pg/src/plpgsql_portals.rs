@@ -239,6 +239,7 @@ impl PgHandler {
                 returning: false,
                 reproject: None,
                 sources: Vec::new(),
+                row_locks: None,
             },
         );
         Ok(name)

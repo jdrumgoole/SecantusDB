@@ -640,6 +640,8 @@ pub enum Statement {
         options: SequenceOptions,
         if_not_exists: bool,
         temp: bool,
+        /// `CREATE UNLOGGED SEQUENCE`: `relpersistence` `u`.
+        unlogged: bool,
     },
     /// `DROP SEQUENCE`.
     DropSequence {
@@ -6852,6 +6854,20 @@ fn qualify_type_error(e: Error, node: &pg_query::protobuf::Node) -> Error {
     e
 }
 
+/// Look up every `'name'::regclass` literal `sql` holds, as parse
+/// analysis does (`regclassin`): for an expression this server keeps as
+/// text, such as a policy's USING, which PostgreSQL transforms when the
+/// statement runs.
+pub fn resolve_regclass_literals(sql: &str) -> Result<()> {
+    let parsed = parse_tree(sql)?;
+    for stmt in &parsed.stmts {
+        if let Some(mut n) = stmt.stmt.as_ref().and_then(|s| s.node.clone()) {
+            schemas::resolve_regclass_literals_in(&mut n)?;
+        }
+    }
+    Ok(())
+}
+
 /// The analysis-time rewrites every statement passes through before it is
 /// planned.
 fn rewrite_statement(node: &mut N) -> Result<()> {
@@ -6884,7 +6900,10 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     // Before `qualify`, which drops a schema it folds into a FROM item.
     schema_refs::check(node)?;
     cancel::check()?;
-    schemas::qualify(node)
+    // After `qualify`, whose own pass answers a name `public` off the
+    // path hides.
+    schemas::qualify(node)?;
+    schemas::resolve_analysed_regclass_literals(node)
 }
 
 /// The text pattern comparisons `~<~` / `~<=~` / `~>=~` / `~>~` (the
@@ -7657,6 +7676,7 @@ fn plan_node(
                 catalog_stmts::CatalogOp::AlterStatistics {
                     name,
                     rename: Some(r.newname.clone()),
+                    target: None,
                     missing_ok: r.missing_ok,
                 },
             ))
@@ -9285,6 +9305,10 @@ fn plan_create_trigger(t: &pg_query::protobuf::CreateTrigStmt) -> Result<Stateme
     };
     let when = match t.when_clause.as_deref() {
         Some(w) => {
+            // The statement's walk does not reach the WHEN clause.
+            if let Some(mut n) = w.node.clone() {
+                schemas::resolve_regclass_literals_in(&mut n)?;
+            }
             if !t.row && references_columns(w) {
                 return Err(Error::Sqlstate(
                     "42P17",
@@ -13029,6 +13053,11 @@ pub struct SequenceOptions {
     pub increment: Option<i64>,
     pub min_value: Option<i64>,
     pub max_value: Option<i64>,
+    /// `NO MINVALUE` / `NO MAXVALUE`: the bound goes back to its default
+    /// (`init_params`), which an ALTER must tell apart from the option not
+    /// being given at all.
+    pub no_min_value: bool,
+    pub no_max_value: bool,
     pub cycle: Option<bool>,
     /// `RESTART` / `RESTART WITH n`: sets the current value and un-calls the
     /// sequence, so the NEXT `nextval` returns it rather than one past it.
@@ -13084,11 +13113,16 @@ fn plan_sequence_options(options: &[pg_query::protobuf::Node]) -> Result<Sequenc
             "start" => out.start = value()?,
             "increment" => out.increment = value()?,
             // `NO MINVALUE` / `NO MAXVALUE` arrive as the same option with no
-            // argument, which is what `None` from `value()` means -- so the
-            // bound falls back to the type's limit rather than being left as
-            // it was.
-            "minvalue" => out.min_value = value()?,
-            "maxvalue" => out.max_value = value()?,
+            // argument: the bound goes back to its default, which ALTER
+            // SEQUENCE must tell apart from the option being absent.
+            "minvalue" => {
+                out.min_value = value()?;
+                out.no_min_value = out.min_value.is_none();
+            }
+            "maxvalue" => {
+                out.max_value = value()?;
+                out.no_max_value = out.max_value.is_none();
+            }
             "cycle" => {
                 out.cycle = Some(match d.arg.as_ref().and_then(|n| n.node.as_ref()) {
                     None => true,
@@ -13183,6 +13217,7 @@ fn plan_create_sequence(c: &pg_query::protobuf::CreateSeqStmt) -> Result<Stateme
         options: plan_sequence_options(&c.options)?,
         if_not_exists: c.if_not_exists,
         temp: c.sequence.as_ref().is_some_and(|r| r.relpersistence == "t"),
+        unlogged: c.sequence.as_ref().is_some_and(|r| r.relpersistence == "u"),
     })
 }
 
@@ -15611,7 +15646,7 @@ fn expanded_view_oid(alias: &str) -> Option<i64> {
         .or_else(|| system_views::oid(&view))
 }
 
-pub(crate) fn view_definition(name: &str) -> Option<String> {
+pub fn view_definition(name: &str) -> Option<String> {
     PLAN_VIEWS.with(|v| {
         v.borrow()
             .iter()
@@ -15894,8 +15929,9 @@ fn expand_table_like(
         let name = relation_name(rel);
         let Some(def) = lookup(&name) else {
             // `transformTableLikeClause` takes a composite type's relation
-            // too: its attributes become columns, with nothing else to copy.
-            if is_standalone_composite(&name) {
+            // too, and a view's: its attributes become columns, with nothing
+            // else to copy (a view has no defaults, constraints or indexes).
+            if is_standalone_composite(&name) || is_view(&name) {
                 if let Some(fields) = user_composite_fields(&name) {
                     for (field, ty) in fields {
                         let sql = format!("create table x ({} {ty})", q(&field));
@@ -16280,6 +16316,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                                     ("increment", o.increment),
                                     ("min_value", o.min_value),
                                     ("max_value", o.max_value),
+                                    ("cache", o.cache),
                                 ] {
                                     if let Some(v) = v {
                                         d.insert(key, v);
@@ -20880,7 +20917,10 @@ fn srf_rows(
                 u.columns.iter().map(|(_, t)| t.clone()).collect(),
             )
         };
-        let mut rows = match correlated::call_user_function(&u, &a, call.func_variadic)? {
+        let key = call_compile_key(&u, &call.args, &a);
+        let mut rows = match correlated::with_call_compile_key(key, || {
+            correlated::call_user_function(&u, &a, call.func_variadic)
+        })? {
             correlated::FnResult::Rows(_, _, rows) => rows,
             correlated::FnResult::Value(v) => vec![vec![v]],
         };
@@ -32038,6 +32078,21 @@ fn rewrite_domain_typeof(
                 }
             }
             Some(N::TypeCast(tc)) => changed |= relabel_own_domain_cast(tc, &scope),
+            // `||` over an array is `anycompatible(array)`: its type is the
+            // operands' element type when it is one type, a domain kept
+            // (`dint[] || dint` is `dint[]`, PostgreSQL 15.20), so a domain
+            // operand is typed as its domain, not its base.
+            Some(N::AExpr(e))
+                if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprOp)
+                    && operator_name(e) == Ok("||") =>
+            {
+                for side in [e.lexpr.as_deref_mut(), e.rexpr.as_deref_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    changed |= cast_domain_column(side, &scope);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -41711,7 +41766,9 @@ pub fn table_is_visible(oid: i64) -> Option<bool> {
             );
         }
         let (schema, name) = schemas::split_key(&key);
-        if system_relation("pg_catalog", &name).is_some() || !path.contains(&schema) {
+        // `resolve_unqualified` walks `pg_catalog` where the path puts it
+        // (first, unless named), so a catalog's name hides the relation.
+        if !path.contains(&schema) {
             return Some(false);
         }
         return Some(schemas::resolve_unqualified(&name) == key);
@@ -41934,7 +41991,7 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
             })
             .or_else(catalog)
             .or_else(|| system_relation("pg_catalog", name)),
-        Some("public") => user(name, Some(false)),
+        Some("public") => user(&schemas::relation_key("public", name), Some(false)),
         Some(s) if s == "pg_temp" || s.starts_with("pg_temp_") => {
             let own = (s == "pg_temp" || schemas::temp_schema().as_deref() == Some(s))
                 .then(|| own_temp.as_deref().and_then(|k| user(k, Some(true))))
@@ -42891,6 +42948,16 @@ thread_local! {
     /// wire layer drains them into NoticeResponses.
     static PLAN_WARNINGS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The relations `to_regclass` looked for and did not find, as
+    /// written (`schema.name` or `name`): `RangeVarGetRelidExtended` with
+    /// `missing_ok` reports each at DEBUG1 (RP-1420).
+    static MISSING_RELATIONS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The relations `to_regclass` did not find since the last call.
+pub fn take_missing_relations() -> Vec<String> {
+    MISSING_RELATIONS.with(|m| std::mem::take(&mut *m.borrow_mut()))
 }
 
 /// Install the session user for the statements that follow on this thread.
@@ -43122,6 +43189,45 @@ pub fn set_standalone_composites(names: Vec<String>) {
 /// lookup (see [`deferred`]).
 pub fn defer_standalone_composites(build: impl FnOnce() -> Vec<String> + 'static) {
     STANDALONE_COMPOSITES.with(|c| c.defer(build));
+}
+
+thread_local! {
+    /// The tables holding an index of a bare name, asked of storage's
+    /// index-name lookup only when a missing relation's error is built:
+    /// relations of kind `i`, which a FROM or a DML names to be told "is an
+    /// index" (`table_open`) rather than that no relation has the name.
+    #[allow(clippy::type_complexity)]
+    static INDEX_OWNERS: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install the lookup of an index name's tables (see [`is_index_relation`]).
+pub fn set_index_owners(find: impl Fn(&str) -> Vec<String> + 'static) {
+    INDEX_OWNERS.with(|c| *c.borrow_mut() = Some(Box::new(find)));
+}
+
+/// Is `name` (a relation key: bare, or `schema.name`) an index? A bare name
+/// is looked for in the schemas on the search path.
+pub fn is_index_relation(name: &str) -> bool {
+    let qualified = name.contains('.');
+    let (schema, bare) = schemas::split_key(name);
+    let owners = INDEX_OWNERS.with(|c| c.borrow().as_ref().map(|f| f(&bare)).unwrap_or_default());
+    if owners.is_empty() {
+        return false;
+    }
+    let path = if qualified {
+        Vec::new()
+    } else {
+        schemas::search_path()
+    };
+    owners.iter().any(|t| {
+        let s = schemas::split_key(t).0;
+        if qualified {
+            s == schema
+        } else {
+            path.contains(&s)
+        }
+    })
 }
 
 /// Is `name` a standalone composite type?
@@ -50307,6 +50413,11 @@ fn plan_copy(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<Statement> {
+    // COPY FROM's WHERE is analysed as the statement runs; the statement's
+    // walk does not reach it.
+    if let Some(mut n) = c.where_clause.as_deref().and_then(|w| w.node.clone()) {
+        schemas::resolve_regclass_literals_in(&mut n)?;
+    }
     if !c.filename.is_empty() {
         // An empty filename means STDIN/STDOUT, the only endpoints supported:
         // a server-side file would read or write the server's disk.
@@ -52252,6 +52363,42 @@ fn plan_truncate(
 pub(crate) const COLLATION_FOR_SCHEMA: &str = "\u{1f}";
 
 /// Evaluate that rewritten call, or `None` when `f` is not one.
+/// The compile key (`compute_function_hashkey`) of a call of the user
+/// function `u` with the argument expressions `nodes`, valued `values`: a
+/// polymorphic input's type is its argument's, and the input collation is
+/// an explicit `COLLATE` on an argument, else the default (RP-1779).
+fn call_compile_key(
+    u: &correlated::UserFn,
+    nodes: &[pg_query::protobuf::Node],
+    values: &[Bson],
+) -> String {
+    let resolved: Vec<Option<String>> = u
+        .arg_types
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| {
+            correlated::validator_polymorphic_type(ty)?;
+            Some(static_type(nodes.get(i)?, values.get(i)?))
+        })
+        .collect();
+    // `exprCollation` of an argument: an explicit COLLATE, through casts.
+    let explicit = nodes.iter().find_map(|n| {
+        let mut n = n;
+        loop {
+            match n.node.as_ref()? {
+                N::CollateClause(cc) => return Some(crate::collation::clause_name(cc)),
+                N::TypeCast(tc) => n = tc.arg.as_deref()?,
+                _ => return None,
+            }
+        }
+    });
+    correlated::compile_key(
+        &u.arg_types,
+        &resolved,
+        Some(explicit.as_deref().unwrap_or("default")),
+    )
+}
+
 fn collation_for_call(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Option<Result<Bson>> {
     let [schema, name] = f.funcname.as_slice() else {
         return None;
@@ -53892,8 +54039,11 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 .map(|a| const_value(a, params))
                 .collect::<Result<Vec<_>>>()?;
             let kind = correlated::call_args_kind(&f.args);
+            let key = call_compile_key(&u, &f.args, &args);
             let result = correlated::with_call_args_kind(kind, || {
-                correlated::call_user_function(&u, &args, f.func_variadic)
+                correlated::with_call_compile_key(key, || {
+                    correlated::call_user_function(&u, &args, f.func_variadic)
+                })
             })?;
             return match result {
                 correlated::FnResult::Value(v) => Ok(v),
@@ -54300,8 +54450,16 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 Bson::String(name) => match resolve_regclass(&name) {
                     Ok(oid) => regclass_value(oid),
                     // `RangeVarGetRelid` with `missing_ok`: no such
-                    // relation, or no such schema, is NULL.
-                    Err(Error::UndefinedTable(_) | Error::Sqlstate("3F000", _)) => Bson::Null,
+                    // relation, or no such schema, is NULL, reported at
+                    // DEBUG1 under the name as written.
+                    Err(Error::UndefinedTable(_) | Error::Sqlstate("3F000", _)) => {
+                        if let Ok(parts) = split_relation_name(&name) {
+                            let n = parts.len();
+                            let written = parts[n.saturating_sub(2)..].join(".");
+                            MISSING_RELATIONS.with(|m| m.borrow_mut().push(written));
+                        }
+                        Bson::Null
+                    }
                     Err(e) => return Err(e),
                 },
                 _ => Bson::Null,
@@ -55714,6 +55872,30 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         } else {
             (lhs, rhs)
         };
+        // `anyarray || NULL::elem` is `array_append`, which appends a NULL
+        // element; only a NULL of an ARRAY type is `array_cat`'s no-op
+        // (`array['v1'] || null::text` is `{v1,NULL}` on PostgreSQL 15).
+        if op == "||" {
+            let is_arr = |v: &Bson| matches!(v, Bson::Array(_)) || arrays::is_bounded(v);
+            let null_elem = |node: Option<&pg_query::protobuf::Node>, v: &Bson| {
+                *v == Bson::Null
+                    && node.is_some_and(|n| {
+                        let t = static_type(n, v);
+                        let bare_null = matches!(&n.node, Some(N::AConst(c)) if c.isnull);
+                        !bare_null
+                            && !unknown_operand(Some(n))
+                            && !t.is_empty()
+                            && t != "unknown"
+                            && !t.ends_with("[]")
+                    })
+            };
+            if is_arr(&lhs) && null_elem(e.rexpr.as_deref(), &rhs) {
+                return arrays::call("array_append", &[lhs, rhs]);
+            }
+            if is_arr(&rhs) && null_elem(e.lexpr.as_deref(), &lhs) {
+                return arrays::call("array_prepend", &[lhs, rhs]);
+            }
+        }
         // money arithmetic types from the operands (`cash.c`); there is no
         // prefix minus for money.
         if e.lexpr.is_none()

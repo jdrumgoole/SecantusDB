@@ -198,18 +198,18 @@ SCANNER = {
 }
 
 
-@pytest.mark.backlog("RP-1808")
+@pytest.mark.backlog_fixed("RP-1808")
 @pytest.mark.parametrize("query", list(SCANNER))
 def test_jsonpath_scanner_error_text(query: str, dsn: str) -> None:
-    """`syntax error, ` before the scanner's message, and the token is the
+    """`syntax error, ` came before the scanner's message, and the token was the
     whole input (or the word before a blank)."""
     got = answer(dsn, query)
     assert got[:2] == SCANNER[query]
 
 
-@pytest.mark.backlog("RP-1809")
+@pytest.mark.backlog_fixed("RP-1809")
 def test_jsonpath_has_no_equality_operator(dsn: str) -> None:
-    """`jsonpath = unknown` compares as text here; PostgreSQL has no `=`
+    """`jsonpath = unknown` compared as text; PostgreSQL has no `=`
     for jsonpath."""
     assert answer(dsn, "select '$.a'::jsonpath = '$.b'") == (
         "42883",

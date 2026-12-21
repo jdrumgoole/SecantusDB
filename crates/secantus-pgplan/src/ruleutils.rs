@@ -2397,6 +2397,42 @@ impl<'a> Printer<'a> {
                     let rw = if rt == want { "" } else { want };
                     return self.binary(l, "", &op, r, rw);
                 }
+                // The array `||`s are `anycompatiblearray` /
+                // `anycompatible`: when both sides' element types are one
+                // type, a domain included, `select_common_type` keeps it
+                // and neither side is relabelled (`(u.ad || u.dd)` over
+                // `dint[]` and `dint`, PostgreSQL 15.20).
+                if op == "||" && (is_array(&lt) || is_array(&rt)) {
+                    let (ld, rd) = (self.typ_dom(l)?, self.typ_dom(r)?);
+                    let el = |t: &str| t.strip_suffix("[]").unwrap_or(t).to_string();
+                    if el(&ld) == el(&rd)
+                        && domain_base(&el(&ld)).is_some()
+                        && Self::operator_coercion(&op, &lt, &rt)
+                            .is_some_and(|(a, b)| a.is_empty() && b.is_empty())
+                    {
+                        let open = !self.pretty;
+                        if open {
+                            self.buf.push('(');
+                        }
+                        self.child(l, "", Parent::Op(&op, true))?;
+                        self.buf.push_str(&format!(" {op} "));
+                        self.child(r, "", Parent::Op(&op, false))?;
+                        if open {
+                            self.buf.push(')');
+                        }
+                        return Some(());
+                    }
+                    // Otherwise the common type is the base, and an array
+                    // of a domain is relabelled to the base's array
+                    // (`((u.ad)::integer[] || u.k)`, PostgreSQL 15.20).
+                    if let Some((a, b)) = Self::operator_coercion(&op, &lt, &rt) {
+                        if a.is_empty() && b.is_empty() {
+                            let lw = domain_array_base(&ld).unwrap_or_default();
+                            let rw = domain_array_base(&rd).unwrap_or_default();
+                            return self.binary(l, &lw, &op, r, &rw);
+                        }
+                    }
+                }
                 let (mut lw, mut rw) = Self::operator_coercion(&op, &lt, &rt)?;
                 // `anytextcat` / `textanycat` are SQL functions, `select
                 // $1::text || $2` and `select $1 || $2::text`, which
@@ -3375,10 +3411,36 @@ impl<'a> Printer<'a> {
             if d.len() != types.len() || d.iter().any(|t| t == "internal") {
                 return None;
             }
+            // `select_common_type` returns the first input's type as it is,
+            // a domain included, when every input of the `anycompatible`
+            // family is that one type (an array argument by its element):
+            // `array_append(u.ad, u.dd)` over `dint[]` and `dint` keeps
+            // `u.dd` bare (PostgreSQL 15.20).
+            let ac_own: Vec<String> = d
+                .iter()
+                .zip(&own)
+                .filter_map(|(want, have)| match want.as_str() {
+                    "anycompatible" | "anycompatiblenonarray" => Some(have.clone()),
+                    "anycompatiblearray" => have.strip_suffix("[]").map(str::to_string),
+                    _ => None,
+                })
+                .collect();
+            let ac_one_type =
+                !ac_own.is_empty() && ac_own.iter().all(|t| t == &ac_own[0] && t != "unknown");
             // A polymorphic parameter takes its argument as it is (an
             // untyped literal would need the polymorphic resolution).
             let mut out = Vec::with_capacity(d.len());
-            for ((want, have), dom) in d.iter().zip(&types).zip(&domains) {
+            for (((want, have), dom), mine) in d.iter().zip(&types).zip(&domains).zip(&own) {
+                // An array of a domain at `anycompatiblearray` whose
+                // common type is the base: relabelled to the base's array
+                // (`array_append((u.ad)::integer[], u.k)`, PostgreSQL
+                // 15.20).
+                if want == "anycompatiblearray" && !ac_one_type {
+                    if let Some(b) = domain_array_base(mine) {
+                        out.push(b);
+                        continue;
+                    }
+                }
                 if want.starts_with("any") && dom.is_some() {
                     match want.as_str() {
                         // `"any"` and `anyelement` take a domain as it
@@ -3392,6 +3454,10 @@ impl<'a> Printer<'a> {
                         // type of its arguments, domains reduced to their
                         // bases, and relabels a domain to it
                         // (`array_append(ARRAY[1], (u.dd)::integer)`).
+                        "anycompatible" | "anycompatiblenonarray" if ac_one_type => {
+                            out.push("\u{0}keep".into());
+                            continue;
+                        }
                         "anycompatible" | "anycompatiblenonarray" => {}
                         // A domain at an array, range or enum
                         // polymorphic parameter: not reproduced.
@@ -5294,7 +5360,11 @@ impl Printer<'_> {
                     Some((schema, bare)) => {
                         let on_path = crate::schemas::temp_schema().as_deref() == Some(schema)
                             || crate::schemas::search_path().iter().any(|s| s == schema);
-                        if !on_path {
+                        // A `public` relation a catalog's name hides is
+                        // not visible either (RP-1657).
+                        let hidden = schema == "public"
+                            && crate::schemas::resolve_unqualified(bare) != rv.relname;
+                        if !on_path || hidden {
                             self.buf.push_str(&q(schema));
                             self.buf.push('.');
                         }
