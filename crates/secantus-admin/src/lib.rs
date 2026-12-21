@@ -28,7 +28,7 @@
 //!   (a document as text, and back, without changing a type) and `render`
 //!   (the templates, compiled in, auto-escaped).
 //!
-//! What is built so far is slices 1 to 8 of the plan: the pages that
+//! What is built so far is slices 1 to 9 of the plan: the pages that
 //! browse the server; the writes on those pages (create, modify and
 //! rename a collection; insert, edit and delete a document); a
 //! collection's indexes and the plan of a query on it; and the query page
@@ -53,6 +53,13 @@
 //! The backup commands take paths on the server's machine: the console
 //! passes what was typed to the command and never opens, lists, reads or
 //! writes a path itself (`pages/maint.rs`).
+//!
+//! Slice 9 is two reads of a collection, each a bounded `$sample` run as
+//! whoever logged in: its schema (per field path, the BSON types seen and
+//! in how many documents: `pages/schema.rs`) and a plot of the geometries
+//! under a `2dsphere` or `2d` index (`pages/geo.rs`). The plot is an SVG
+//! the server writes from numbers it parsed itself: no script, no tiles,
+//! and no request to anywhere but the console.
 //!
 //! One thing is kept that is not a command of whoever logged in: the query
 //! page's [`history`], which the server writes to its own store through

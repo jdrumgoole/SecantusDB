@@ -29,10 +29,12 @@ use crate::pagination;
 use crate::render::Templates;
 use crate::session::Login;
 
+mod geo;
 mod indexes;
 mod maint;
 mod ops;
 mod query;
+mod schema;
 mod users;
 mod writes;
 

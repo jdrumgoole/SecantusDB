@@ -3934,6 +3934,11 @@ fn validate_query_stats(spec: Option<&Bson>) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// `$sample`'s `size` as mongod reads it; `None` for what is not a number.
+fn sample_size(size: &Bson) -> Option<i64> {
+    secantus_core::hashed::safe_number_long(size)
+}
+
 /// `$sample`'s `size`: a number, and a positive one.
 fn validate_sample(spec: Option<&Bson>) -> Result<(), CommandError> {
     let Some(spec) = spec.and_then(Bson::as_document) else {
@@ -3942,19 +3947,17 @@ fn validate_sample(spec: Option<&Bson>) -> Result<(), CommandError> {
     let Some(size) = spec.get("size") else {
         return Ok(());
     };
-    let n = match size {
-        Bson::Int32(v) => f64::from(*v),
-        Bson::Int64(v) => *v as f64,
-        Bson::Double(v) => *v,
-        _ => {
-            return Err(CommandError::new(
-                28746,
-                "Location28746",
-                "size argument to $sample must be a number",
-            ));
-        }
+    // mongod reads it with `safeNumberLong` and wants more than zero: 0,
+    // 0.5 and NaN are refused, 1.5 is 1, a decimal is a number (measured
+    // 8.2.11, 2026-12-21).
+    let Some(n) = sample_size(size) else {
+        return Err(CommandError::new(
+            28746,
+            "Location28746",
+            "size argument to $sample must be a number",
+        ));
     };
-    if n < 0.0 {
+    if n <= 0 {
         return Err(CommandError::new(
             28747,
             "Location28747",
@@ -6046,7 +6049,7 @@ fn apply_sample(spec: Option<&Bson>, docs: Vec<Document>) -> Result<Vec<Document
     let size = spec
         .and_then(Bson::as_document)
         .and_then(|d| d.get("size"))
-        .and_then(as_i64)
+        .and_then(sample_size)
         .ok_or_else(|| bad_value("$sample requires {size: N}"))?;
     if size < 0 {
         return Err(bad_value("$sample size must be non-negative"));
@@ -9894,7 +9897,7 @@ fn sample_random_cursor(
         .get_document("$sample")
         .ok()?
         .get("size")
-        .and_then(crate::util::as_i64)?;
+        .and_then(sample_size)?;
     let records = storage.collection_sizes(db, coll).ok()?.records;
     (records > 100
         && (size as f64) <= (records as f64) * crate::cluster_params::sample_cutoff(storage))
@@ -10115,7 +10118,7 @@ fn random_cursor_sample(
         .get_document("$sample")
         .ok()?
         .get("size")
-        .and_then(crate::util::as_i64)?;
+        .and_then(sample_size)?;
     sample_random_cursor(storage, db, coll, first)?;
     let one_for_one = |s: &Bson| {
         matches!(

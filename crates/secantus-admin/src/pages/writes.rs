@@ -800,6 +800,8 @@ impl Pages {
                 self.index_drop_confirm(visit, db, coll, name)
             }
             ["db", db, coll, "explain"] => self.explain(visit, request, db, coll),
+            ["db", db, coll, "schema"] => self.schema_page(visit, request, db, coll),
+            ["db", db, coll, "geo"] => self.geo_page(visit, request, db, coll),
             ["query"] => self.query_page(visit, request),
             ["query", "_collections"] => Ok(self.insert_collections(visit, request)),
             ["query", "history", id] => Ok(self.query_history_entry(visit, id)),
