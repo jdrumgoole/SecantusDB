@@ -557,10 +557,10 @@ def test_an_index_builds_violation_names_its_index(
     assert _fields(_diag(conn, statement)) == ("23505", "t", index)
 
 
-@pytest.mark.backlog("RP-1560")
+@pytest.mark.backlog_fixed("RP-1560")
 def test_an_expression_key_is_printed_pretty(conn: psycopg.Connection) -> None:
     """The DETAIL's key is `pg_get_indexdef_columns(..., true)`'s, pretty.
-    Here it is `pg_get_indexdef`'s: `Key (((a)::bpchar))=(k)`."""
+    It was `pg_get_indexdef`'s: `Key (((a)::bpchar))=(k)`."""
     conn.execute("create table t (a text)")
     conn.execute("create unique index on t ((a::bpchar))")
     conn.execute("insert into t values ('k')")

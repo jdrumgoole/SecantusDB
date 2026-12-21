@@ -4719,15 +4719,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1340.py::test_a_violation_through_merge_or_plpgsql_keeps_its_fields, tests/backlog/test_rp_found_rp1340.py::test_an_index_builds_violation_names_its_index
       Backlog-ID: RP-1559
 
-- [ ] **A unique violation prints an expression key unpretty.** Over a
-      unique index on `((a::bpchar))`, 15.20's DETAIL is
-      `Key ((a::bpchar))=(k) already exists.` and here
-      `Key (((a)::bpchar))=(k)`: `BuildIndexValueDescription` prints the
-      keys with `pg_get_indexdef_columns(indexrelid, true)`, the pretty
-      form, and `sqlKeys` holds `pg_get_indexdef`'s.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_an_expression_key_is_printed_pretty
-      Backlog-ID: RP-1560
-
 
 ## Found while working RP-1070 (2026-11-30)
 
@@ -7665,8 +7656,8 @@ tests are in `tests/backlog/test_rp_found_rp1454.py`.
       on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
       plain form prints `(((10 / (a - 1))))`. Here both print the plain
       form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
-      key (`lower(b)`) prints the same in both. RP-1560 is the same
-      mechanism in a unique violation's DETAIL.
+      key (`lower(b)`) prints the same in both. A unique violation's
+      DETAIL prints the pretty form since RP-1560.
       Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
       Backlog-ID: RP-1767
 

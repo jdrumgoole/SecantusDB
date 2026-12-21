@@ -21422,7 +21422,7 @@ impl PgHandler {
             );
             info.detail = Some(format!(
                 "Key ({})=({first}) is duplicated.",
-                error_key_columns(&key_sql).join(", ")
+                error_key_columns(&key_sql, def).join(", ")
             ));
             return Err(PgWireError::UserError(Box::new(info)));
         }
@@ -33450,7 +33450,7 @@ impl PgHandler {
                         format!("duplicate key value violates unique constraint \"{name}\""),
                     )
                 };
-                let cols = error_key_columns(&keys).join(", ");
+                let cols = error_key_columns(&keys, def).join(", ");
                 info.detail = Some(if exclusion {
                     match self.exclusion_detail(def, &cols, &shown, key_pattern, key_value) {
                         Ok(detail) => detail,
@@ -36246,13 +36246,19 @@ impl SimpleQueryHandler for PgHandler {
 /// `pg_get_indexdef`'s, which wraps a bare expression in a second pair of
 /// parentheses; the error shows it with one (`Key ((a + b))=...`), whether a
 /// write or the index's build reports it (RP-1457).
-fn error_key_columns(keys: &[String]) -> Vec<&str> {
+///
+/// PostgreSQL prints them with `pg_get_indexdef_columns(index, true)`, the
+/// pretty form: `Key ((a::bpchar))=...`, not `(((a)::bpchar))` (RP-1560).
+fn error_key_columns(keys: &[String], def: &TableDef) -> Vec<String> {
     keys.iter()
         .map(|k| {
-            k.strip_prefix('(')
-                .and_then(|k| k.strip_suffix(')'))
-                .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
-                .unwrap_or(k)
+            secantus_pgplan::ruleutils::index_key_pretty(k, def).unwrap_or_else(|| {
+                k.strip_prefix('(')
+                    .and_then(|k| k.strip_suffix(')'))
+                    .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
+                    .unwrap_or(k)
+                    .to_string()
+            })
         })
         .collect()
 }
