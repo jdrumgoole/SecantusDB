@@ -4708,17 +4708,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
 Rust server over the same statements. The gap tests are in
 `tests/backlog/test_rp_found_rp1341.py`.
 
-- [ ] **A parent key changed only in its trailing blanks fires no ON UPDATE
-      action.** `update p set a = 'k    '` over a `bpchar` key holding
-      `'k  '` cascades the new value to the child on 15.20, and under ON
-      UPDATE RESTRICT is 23503: `ri_KeysEqual` compares the parent's key
-      bytewise. Here `check_referencing_updates` compares the trimmed keys
-      and stops. NO ACTION must still pass, as the new key still matches
-      the child (`ri_Check_Pk_Match`). A cascade into a child's key
-      column re-keys its rows since RP-1580.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_parent_key_changed_only_in_its_blanks_cascades, tests/backlog/test_rp_found_rp1341.py::test_a_restricted_key_changed_only_in_its_blanks_is_refused
-      Backlog-ID: RP-1581
-
 - [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
       blanks.** `create table c ("x.y" bpchar, b bpchar, primary key
       ("x.y", b))` keeps `b`'s blanks and not `"x.y"`'s; 15.20 keeps both.

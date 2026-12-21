@@ -61341,7 +61341,23 @@ impl PgHandler {
                     .map(|f| after.get(f).cloned().unwrap_or(Bson::Null))
                     .collect();
                 if old.iter().zip(&new).all(|(a, b)| key_values_equal(a, b)) {
-                    continue;
+                    // `ri_KeysEqual` compares the parent's key bytewise, so a
+                    // `bpchar` key changed only in its trailing blanks still
+                    // takes its action. NO ACTION then passes, as the new
+                    // key still matches (`ri_Check_Pk_Match`; RP-1581).
+                    let blanks_changed = fk.ref_columns.iter().any(|c| match def.column(c) {
+                        Some(col) if col.pg_type == "bpchar" => {
+                            before.get(col.field()) != after.get(col.field())
+                        }
+                        _ => false,
+                    });
+                    let acts = matches!(
+                        fk.on_update.as_deref(),
+                        Some("CASCADE" | "SET NULL" | "SET DEFAULT" | "RESTRICT")
+                    );
+                    if !(blanks_changed && acts) {
+                        continue;
+                    }
                 }
                 let mut child_filter = Document::new();
                 for (f, v) in fields.iter().zip(&old) {
