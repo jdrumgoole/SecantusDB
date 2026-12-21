@@ -1105,6 +1105,16 @@ impl PgHandler {
         rows: &[Document],
         err: PgWireError,
     ) -> PgWireError {
+        if parent_of(def).is_some() {
+            // A write to a partition (UPDATE or COPY naming it) is stored
+            // in its tree's root; the violated index is still the leaf's
+            // (RP-1558).
+            let root = self.partition_root(def);
+            return match Self::reshape_rows(def, &root, rows) {
+                Ok(shaped) => self.relabel_partition_error(&root, &shaped, err),
+                Err(_) => err,
+            };
+        }
         if !is_partitioned(def) {
             return err;
         }
@@ -1197,7 +1207,8 @@ impl PgHandler {
             .map_err(|e| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
-                info.hint = e.hint;
+                crate::set_pl_fields(&mut info, e.fields);
+                info.hint = e.hint.map(String::from);
                 PgWireError::UserError(Box::new(info))
             })
     }

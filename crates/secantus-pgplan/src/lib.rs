@@ -12786,7 +12786,7 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
                 c.pk = true;
                 c.nullable = false;
                 let key = if composite {
-                    format!("_id.{}", c.name)
+                    secantus_pgcatalog::composite_key_field(&c.name)
                 } else {
                     "_id".to_string()
                 };
@@ -16078,6 +16078,8 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     // `CONSTRAINT name PRIMARY KEY`: the key's name, when it was given one.
     let mut pk_name: Option<String> = None;
     let mut pk_reloptions: Vec<String> = Vec::new();
+    // A table-level `PRIMARY KEY (a) INCLUDE (v)`'s INCLUDE columns.
+    let mut pk_include: Vec<String> = Vec::new();
     // `PRIMARY KEY ... DEFERRABLE [INITIALLY DEFERRED]` (RP-281).
     let mut pk_deferrable = false;
     let mut pk_initially_deferred = false;
@@ -16328,6 +16330,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                 }
                 Ok(CT::ConstrPrimary) => {
                     table_pk = string_list(&k.keys);
+                    pk_include = string_list(&k.including);
                     if !k.conname.is_empty() {
                         pk_name = Some(k.conname.clone());
                     }
@@ -16459,7 +16462,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     let composite = columns.iter().filter(|c| c.pk).count() > 1;
     for c in columns.iter_mut().filter(|c| c.pk) {
         let key = if composite {
-            format!("_id.{}", c.name)
+            secantus_pgcatalog::composite_key_field(&c.name)
         } else {
             "_id".to_string()
         };
@@ -16471,6 +16474,9 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     }
     if !pk_reloptions.is_empty() {
         def.extra.insert("pk_reloptions", pk_reloptions);
+    }
+    if !pk_include.is_empty() {
+        def.extra.insert("pk_include", pk_include);
     }
     // A table-level PRIMARY KEY keeps its declared column order for the
     // catalog (`conkey`, `indkey`, `pg_get_constraintdef`), as the Python
@@ -37651,6 +37657,25 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                     // / `array_prepend`, typed as the array; a vector is its
                     // element's array (RP-601).
                     if let Some(t) = l.iter().chain(r.iter()).find(|t| t.ends_with("[]")) {
+                        // `anycompatible(array)` (`select_common_type_from_oids`):
+                        // the elements' type when every one is the same, a
+                        // domain kept; otherwise their bases' common type
+                        // (`dint[] || int[]` is `integer[]`, RP-1625).
+                        let elems: Vec<&str> = l
+                            .iter()
+                            .chain(r.iter())
+                            .map(|t| t.strip_suffix("[]").unwrap_or(t))
+                            .filter(|t| *t != "unknown")
+                            .collect();
+                        if elems.len() == 2 && elems[0] != elems[1] {
+                            let base = |t: &str| {
+                                crate::domains::domain_base(t).unwrap_or_else(|| t.to_string())
+                            };
+                            if let Some(c) = optype::select_common(&base(elems[0]), &base(elems[1]))
+                            {
+                                return format!("{c}[]");
+                            }
+                        }
                         (*t).clone()
                     } else if let Some(e) = l
                         .iter()
@@ -38065,6 +38090,28 @@ pub fn apply_typed_operator(op: &str, a: &Bson, b: &Bson, ty: &str) -> Result<Bs
     if bits::is_bit_type(ty) {
         if let Some(out) = bits::binary(op, a, b) {
             return out;
+        }
+    }
+    // A numeric compares by value (`numeric_cmp`), whatever its scale or
+    // storage form: a value too wide for Decimal128 is a document holding
+    // its text, which a by-value comparison of BSON would never call equal
+    // to the same number at another scale.
+    if matches!(ty, "numeric" | "decimal") && (is_wide_numeric(a) || is_wide_numeric(b)) {
+        if let (Some(x), Some(y)) = (numeric_text(a), numeric_text(b)) {
+            if let Some(ord) = compare_decimal_text(&x, &y) {
+                let hit = match op {
+                    "=" => Some(ord.is_eq()),
+                    "<>" | "!=" => Some(ord.is_ne()),
+                    "<" => Some(ord.is_lt()),
+                    "<=" => Some(ord.is_le()),
+                    ">" => Some(ord.is_gt()),
+                    ">=" => Some(ord.is_ge()),
+                    _ => None,
+                };
+                if let Some(hit) = hit {
+                    return Ok(Bson::Boolean(hit));
+                }
+            }
         }
     }
     eval_binary(op, a.clone(), b.clone())

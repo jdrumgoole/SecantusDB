@@ -395,30 +395,32 @@ def test_like_resolves_a_schema(conn: psycopg.Connection) -> None:
         conn.execute(f"drop schema {schema} cascade")
 
 
-@pytest.mark.backlog("RP-1556")
+@pytest.mark.backlog_fixed("RP-1556")
 @pytest.mark.parametrize(
     "ddl",
     ["a int[] unique", "a int[], exclude (a with =)", "a int[], b int default 1, unique (a, b)"],
 )
 def test_a_unique_array_compares_the_whole_value(conn: psycopg.Connection, ddl: str) -> None:
     """`{1,3}` beside `{1,2}` is accepted, as `array_eq` compares the whole
-    array. Here the storage index keys each element: 23505 / 23P01."""
+    array, and a second `{1,2}` is refused. The storage index keyed each
+    element, so the first was 23505 / 23P01 too."""
     conn.execute(f"create table t ({ddl})")
     conn.execute("insert into t (a) values ('{1,2}')")
     assert _answer(conn, "insert into t (a) values ('{1,3}')") == ("ok", None)
+    assert _answer(conn, "insert into t (a) values ('{1,2}')")[0] in ("23505", "23P01")
 
 
-@pytest.mark.backlog("RP-1557")
+@pytest.mark.backlog_fixed("RP-1557")
 @pytest.mark.parametrize("ddl", ["a interval unique", "a interval primary key"])
 def test_a_unique_sees_equal_intervals(conn: psycopg.Connection, ddl: str) -> None:
     """`'24:00'` equals `'1 day'` (`interval_eq`), so it is refused 23505.
-    Here it is stored beside it."""
+    It was stored beside it."""
     conn.execute(f"create table t ({ddl})")
     conn.execute("insert into t values ('1 day')")
     assert _answer(conn, "insert into t values ('24:00')")[0] == "23505"
 
 
-@pytest.mark.backlog("RP-1557")
+@pytest.mark.backlog_fixed("RP-1557")
 @pytest.mark.parametrize(
     ("ddl", "sqlstate"),
     [("a numeric unique", "23505"), ("a numeric, exclude (a with =)", "23P01")],
@@ -427,20 +429,81 @@ def test_a_unique_sees_equal_wide_numerics(
     conn: psycopg.Connection, ddl: str, sqlstate: str
 ) -> None:
     """A numeric too wide for Decimal128 equals itself at another scale, so
-    it is refused. Here both are stored, each keyed by its text."""
+    it is refused. Both were stored, each keyed by its text."""
     conn.execute(f"create table t ({ddl})")
     conn.execute("insert into t values (1e41::numeric)")
     got = _answer(conn, "insert into t values ((1e41::numeric)::numeric(60,2))")
     assert got[0] == sqlstate
 
 
-@pytest.mark.backlog("RP-1558")
+_BIG = "100000000000000000000000000000000000000000"
+
+
+@pytest.mark.backlog_fixed("RP-1557")
+@pytest.mark.parametrize(
+    ("ddl", "first", "second", "detail"),
+    [
+        (
+            "a interval, exclude (a with =)",
+            "'1 day'",
+            "'24:00'",
+            "Key (a)=(24:00:00) conflicts with existing key (a)=(1 day).",
+        ),
+        (
+            "a numeric, exclude (a with =)",
+            "1e41::numeric",
+            "(1e41::numeric)::numeric(60,2)",
+            f"Key (a)=({_BIG}.00) conflicts with existing key (a)=({_BIG}).",
+        ),
+    ],
+)
+def test_an_all_equals_exclusion_sees_equal_values(
+    conn: psycopg.Connection, ddl: str, first: str, second: str, detail: str
+) -> None:
+    """An all-`=` EXCLUDE refuses an equal interval or wide numeric 23P01,
+    naming both keys as written (PostgreSQL 15.20); the interval's was a
+    23505."""
+    conn.execute(f"create table t ({ddl})")
+    conn.execute(f"insert into t values ({first})")
+    assert _answer(conn, f"insert into t values ({second})") == ("23P01", detail)
+
+
+@pytest.mark.backlog_fixed("RP-1557")
+@pytest.mark.parametrize(
+    ("ddl", "rows", "update"),
+    [
+        (
+            "a numeric unique",
+            "(1e40::numeric * 10), (1e42::numeric)",
+            "(1e41::numeric)::numeric(60,2)",
+        ),
+        ("a interval unique", "('1 mon'), ('2 mon')", "'30 days'"),
+    ],
+)
+def test_an_update_to_an_equal_value_is_refused(
+    conn: psycopg.Connection, ddl: str, rows: str, update: str
+) -> None:
+    """An UPDATE to a value equal to another row's is 23505 too, and a
+    batch of two equal wide numerics is."""
+    conn.execute(f"create table t ({ddl})")
+    conn.execute(f"insert into t values {rows}")
+    assert (
+        _answer(conn, f"update t set a = {update} where a = (select max(a) from t)")[0] == "23505"
+    )
+    if "numeric" in ddl:
+        got = _answer(
+            conn, "insert into t values (1e45::numeric), ((1e45::numeric)::numeric(60,2))"
+        )
+        assert got[0] == "23505"
+
+
+@pytest.mark.backlog_fixed("RP-1558")
 @pytest.mark.parametrize("how", ["copy t", "copy t1", "update t1"])
 def test_a_partitions_violation_names_the_leafs_constraint(
     conn: psycopg.Connection, how: str
 ) -> None:
-    """The violated index is the leaf's, `t1_a_b_key`. Here COPY and UPDATE
-    name the root's, `t_a_b_key`."""
+    """The violated index is the leaf's, `t1_a_b_key`. COPY and UPDATE
+    named the root's, `t_a_b_key`."""
     conn.execute("create table t (a text, b int, unique (a, b)) partition by list (b)")
     conn.execute("create table t1 partition of t for values in (1)")
     conn.execute("insert into t values ('k', 1), ('j', 1)")
@@ -456,7 +519,7 @@ def _fields(d: psycopg.errors.Diagnostic | None) -> tuple[str | None, ...] | Non
     return None if d is None else (d.sqlstate, d.table_name, d.constraint_name)
 
 
-@pytest.mark.backlog("RP-1559")
+@pytest.mark.backlog_fixed("RP-1559")
 @pytest.mark.parametrize(
     "statement",
     [
@@ -467,14 +530,14 @@ def _fields(d: psycopg.errors.Diagnostic | None) -> tuple[str | None, ...] | Non
 def test_a_violation_through_merge_or_plpgsql_keeps_its_fields(
     conn: psycopg.Connection, statement: str
 ) -> None:
-    """The error keeps its table and constraint fields. Here `PlError`
-    drops them."""
+    """The error keeps its table and constraint fields. `PlError` dropped
+    them."""
     conn.execute("create table t (a int unique)")
     conn.execute("insert into t values (1)")
     assert _fields(_diag(conn, statement)) == ("23505", "t", "t_a_key")
 
 
-@pytest.mark.backlog("RP-1559")
+@pytest.mark.backlog_fixed("RP-1559")
 @pytest.mark.parametrize(
     ("statement", "index"),
     [
@@ -488,16 +551,16 @@ def test_an_index_builds_violation_names_its_index(
     conn: psycopg.Connection, statement: str, index: str
 ) -> None:
     """`could not create unique index` carries the table and the index as its
-    constraint (`errtableconstraint`). Here it carries neither."""
+    constraint (`errtableconstraint`). It carried neither."""
     conn.execute("create table t (a int)")
     conn.execute("insert into t values (1), (1)")
     assert _fields(_diag(conn, statement)) == ("23505", "t", index)
 
 
-@pytest.mark.backlog("RP-1560")
+@pytest.mark.backlog_fixed("RP-1560")
 def test_an_expression_key_is_printed_pretty(conn: psycopg.Connection) -> None:
     """The DETAIL's key is `pg_get_indexdef_columns(..., true)`'s, pretty.
-    Here it is `pg_get_indexdef`'s: `Key (((a)::bpchar))=(k)`."""
+    It was `pg_get_indexdef`'s: `Key (((a)::bpchar))=(k)`."""
     conn.execute("create table t (a text)")
     conn.execute("create unique index on t ((a::bpchar))")
     conn.execute("insert into t values ('k')")

@@ -344,6 +344,23 @@ def test_a_cascade_rekeys_a_bpchar_child_key(conn: psycopg.Connection) -> None:
     assert got[4:] == ["UPDATE 1", [("m|", 3, 1)]]
 
 
+@pytest.mark.backlog_fixed("RP-1585")
+def test_a_create_table_primary_keys_include_reaches_the_catalog(
+    conn: psycopg.Connection,
+) -> None:
+    """15.20: a deferrable key prints its INCLUDE before DEFERRABLE, and the
+    key's index counts the INCLUDE column in indnatts, not indnkeyatts."""
+    got = _run(
+        conn,
+        "create table e (a int, v int, primary key (a) include (v) deferrable)",
+        "select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'e'::regclass",
+        "create table c (a int, v int, primary key (a) include (v))",
+        "select indnatts, indnkeyatts from pg_index where indrelid = 'c'::regclass",
+    )
+    assert got[1] == [("PRIMARY KEY (a) INCLUDE (v) DEFERRABLE",)]
+    assert got[3] == [(2, 1)]
+
+
 @pytest.mark.backlog_fixed("RP-1581")
 def test_a_parent_key_changed_only_in_its_blanks_cascades(conn: psycopg.Connection) -> None:
     """`ri_KeysEqual` compares the parent's key bytewise on 15.20; the
@@ -451,21 +468,64 @@ def test_a_join_on_bpchar_columns_ignores_their_blanks(conn: psycopg.Connection)
     assert got[4] == [(20, 1)]
 
 
-@pytest.mark.backlog("RP-1583")
+@pytest.mark.backlog_fixed("RP-1583")
 def test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks(conn: psycopg.Connection) -> None:
-    """15.20 keeps the blanks of any key column, whatever its name."""
+    """15.20 kept the blanks of any key column, whatever its name; a name a
+    filter cannot address now keeps its value in a field of its own."""
     got = _run(
         conn,
         'create table c ("x.y" bpchar, b bpchar, primary key ("x.y", b))',
         "insert into c values ('k ', 'b ')",
         'select octet_length("x.y"), octet_length(b) from c',
+        "insert into c values ('k', 'b')",
+        """select count(*) from c where "x.y" = 'k'""",
+        'alter table c rename column "x.y" to "$p.q"',
+        'select octet_length("$p.q") from c',
     )
     assert got[2] == [(2, 2)]
+    assert got[3] == ("23505", 'Key ("x.y", b)=(k, b) already exists.')
+    assert got[4] == [(1,)]
+    assert got[6] == [(2,)]
 
 
-@pytest.mark.backlog("RP-1585")
+@pytest.mark.backlog_fixed("RP-1583")
+def test_a_bpchar_key_named_like_a_key_field_is_keyed_trimmed(conn: psycopg.Connection) -> None:
+    """15.20: a `bpchar` key named `_id` or `__k` keeps its blanks, and is
+    still keyed by `bpchareq`."""
+    got = _run(
+        conn,
+        'create table d ("_id" bpchar primary key, v int)',
+        "insert into d values ('a  ', 1)",
+        "insert into d values ('a', 2)",
+        'select octet_length("_id"), v from d',
+        'create table s ("__k" bpchar primary key)',
+        "insert into s values ('q ')",
+        """delete from s where "__k" = 'q' returning octet_length("__k")""",
+    )
+    assert got[2] == ("23505", "Key (_id)=(a) already exists.")
+    assert got[3] == [(3, 1)]
+    assert got[6] == [(2,)]
+
+
+@pytest.mark.backlog_fixed("RP-1583")
+def test_a_composite_key_member_under_a_dotted_name_is_found(conn: psycopg.Connection) -> None:
+    """15.20: a filter on a composite key's `"x.y"` finds its row, and the
+    DETAIL quotes the name (the member was keyed at the path `_id.x.y`)."""
+    got = _run(
+        conn,
+        'create table p ("x.y" int, b int, primary key ("x.y", b))',
+        "insert into p values (1, 2)",
+        'select * from p where "x.y" = 1',
+        "insert into p values (1, 2)",
+    )
+    assert got[2] == [(1, 2)]
+    assert got[3] == ("23505", 'Key ("x.y", b)=(1, 2) already exists.')
+
+
+@pytest.mark.backlog_fixed("RP-1585")
 def test_a_primary_keys_definition_prints_its_include(conn: psycopg.Connection) -> None:
-    """15.20 prints the INCLUDE columns, whichever statement made the key."""
+    """15.20 printed the INCLUDE columns, whichever statement made the key;
+    CREATE TABLE's were not recorded, and the text read neither."""
     got = _run(
         conn,
         "create table c (a int, v int, primary key (a) include (v))",

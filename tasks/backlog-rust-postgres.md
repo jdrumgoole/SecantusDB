@@ -4688,94 +4688,6 @@ its domain through a join, a WITH, a FROM subquery and a set operation all
 of whose branches are of the domain (`domain_scope.rs`).
 
 
-## Found while working RP-1341 (2026-12-01)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
-Rust server over the same statements. The gap tests are in
-`tests/backlog/test_rp_found_rp1341.py`.
-
-- [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
-      blanks.** `create table c ("x.y" bpchar, b bpchar, primary key
-      ("x.y", b))` keeps `b`'s blanks and not `"x.y"`'s; 15.20 keeps both.
-      Such a name cannot be a field a filter addresses, so the column is
-      stored only in its key field, trimmed
-      (`Column::takes_written_bpchar_key`), and renaming a key column to
-      such a name drops its values' blanks. It needs a field name of its
-      own, apart from the column's. The DETAIL of its 23505 also prints
-      `x.y` where 15.20 prints `"x.y"`.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks
-      Backlog-ID: RP-1583
-
-- [ ] **pg_get_constraintdef leaves out a PRIMARY KEY's INCLUDE.** Over
-      `primary key (a) include (v)`, in CREATE TABLE or ALTER TABLE, it is
-      `PRIMARY KEY (a) INCLUDE (v)` on 15.20 and `PRIMARY KEY (a)` here.
-      The columns an ALTER TABLE records are in `pk_include`, which the
-      constraint's text does not read; CREATE TABLE's were not traced.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_primary_keys_definition_prints_its_include
-      Backlog-ID: RP-1585
-
-## Found while working RP-1340 (2026-12-01)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
-Rust server over the same statements. The gap tests are in
-`tests/backlog/test_rp_found_rp1340.py`.
-
-- [ ] **A UNIQUE over an array column refuses rows that only share an
-      element.** With `a int[] unique` holding `{1,2}`, inserting `{1,3}`
-      is 23505 here and accepted on 15.20; so are an all-`=` EXCLUDE
-      (23P01), a UNIQUE over `(a, b)`, `text[]`, and `create unique index`
-      over rows already holding both (`Key (a)=(1) is duplicated.`). A
-      PRIMARY KEY is right. The constraint is a plain storage unique index,
-      which is MULTIKEY over an array as `mongod`'s is: one key per element,
-      where `array_eq` / `array_cmp` compare the whole value. The fix keys
-      the whole array: the hidden expression field `unique_needs_expression`
-      gives an unsized `bpchar` would be multikey too unless it wraps the
-      array. The DETAIL shows one element (`Key (a)=(1)`) for the same
-      reason.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_array_compares_the_whole_value
-      Backlog-ID: RP-1556
-
-- [ ] **A UNIQUE admits equal intervals and equal wide numerics that are
-      stored differently.** `'1 day'` then `'24:00'` in an `interval`
-      UNIQUE, PRIMARY KEY or all-`=` EXCLUDE is 23505 (23P01) on 15.20 and
-      accepted here: the stored `{mon, day, us}` documents differ where
-      `interval_eq` compares the span. So are `1e41::numeric` and the same
-      value at `numeric(60,2)` in a UNIQUE or an EXCLUDE, since a numeric
-      too wide for Decimal128 is stored by its text; a PRIMARY KEY catches
-      that one (`wide_numeric_pk_conflict`). Duplicates are stored. The fix
-      keys each by its comparison value.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_intervals, tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_wide_numerics
-      Backlog-ID: RP-1557
-
-- [ ] **A partition's 23505 names the root's constraint from COPY and
-      UPDATE.** Over `t` partitioned with a UNIQUE `(a, b)` and leaf `t1`,
-      a duplicate from `COPY t`, `COPY t1` or `UPDATE t1` names
-      `t1_a_b_key` on 15.20 and `t_a_b_key` here. INSERT is relabelled
-      (`relabel_partition_error`); these paths do not call it.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_partitions_violation_names_the_leafs_constraint
-      Backlog-ID: RP-1558
-
-- [ ] **A 23505 from MERGE, PL/pgSQL or an index build has no schema, table
-      or constraint field.** 15.20 sends `public`, `t` and `t_a_key` from a
-      MERGE and a `DO` block, and the index's name from `create unique
-      index` (plain or over an expression), `add unique` and `add primary
-      key`; here all three fields are missing. `PlError` carries none of
-      them, so a SQL error crossing it (and `merge_rows`, which runs its
-      writes through it) loses them; the index builds' `could not create
-      unique index` errors never set them (`errtableconstraint`).
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_violation_through_merge_or_plpgsql_keeps_its_fields, tests/backlog/test_rp_found_rp1340.py::test_an_index_builds_violation_names_its_index
-      Backlog-ID: RP-1559
-
-- [ ] **A unique violation prints an expression key unpretty.** Over a
-      unique index on `((a::bpchar))`, 15.20's DETAIL is
-      `Key ((a::bpchar))=(k) already exists.` and here
-      `Key (((a)::bpchar))=(k)`: `BuildIndexValueDescription` prints the
-      keys with `pg_get_indexdef_columns(indexrelid, true)`, the pretty
-      form, and `sqlKeys` holds `pg_get_indexdef`'s.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_an_expression_key_is_printed_pretty
-      Backlog-ID: RP-1560
-
-
 ## Found while working RP-1070 (2026-11-30)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
@@ -5067,18 +4979,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1353.py`.
 
-- [ ] **A view column of a scalar domain is its base type in
-      `pg_attribute`.** `create view v as select dd as x from u` gives `x`
-      as `dint` on PostgreSQL 15.20 and `integer` here; so do a domain over
-      an array (`darr`, here `integer[]`), `ad[1]` and
-      `(array[dd, dd])[1]`. The row is filled from the described fields,
-      and a RowDescription sends a domain as its base. The view's recorded
-      `row_fields`, which its row type and `CREATE OR REPLACE VIEW`'s type
-      check read, come from the same fields. `select_output_domains` knows
-      a table's domain columns but not a view's, so a view over a view
-      needs its inner view's columns too.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_view_column_of_a_scalar_domain
-      Backlog-ID: RP-1623
 - [ ] **A set operation of a domain's array and its base's array is
       refused.** `select ad from u union all select a from u` is `dint[]`
       on PostgreSQL 15.20, and `integer[]` with the sides swapped
@@ -5089,11 +4989,6 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       element the domain's CHECK refuses is returned.
       Verify: tests/backlog/test_rp_found_rp1353.py::test_union_of_a_domain_array_and_its_base_array
       Backlog-ID: RP-1624
-- [ ] **`dint[] || int[]` is typed `dint[]`.** `array[dd] || array[k]` is
-      `integer[]` on PostgreSQL 15.20 (`anycompatiblearray` picks the
-      elements' common type, a domain by its base); here it is `dint[]`.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_domain_array_concatenated_with_its_base_array
-      Backlog-ID: RP-1625
 - [ ] **`pg_get_viewdef` relabels a domain element appended to its own
       array.** `array_append(ad, dd)` and `ad || dd` print as written on
       PostgreSQL 15.20, with `u.dd` bare, as `anycompatible` resolves to
@@ -5107,12 +5002,6 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       row's 23514.
       Verify: tests/backlog/test_rp_found_rp1353.py::test_values_rows_past_a_limit_are_not_evaluated
       Backlog-ID: RP-1628
-- [ ] **`COALESCE` of an interval and a time is accepted.**
-      `coalesce('1 day'::interval, '10:00'::time)` is 42804 `COALESCE types
-      interval and time without time zone cannot be matched` on PostgreSQL
-      15.20 (categories T and D); here it answers the interval.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_coalesce_of_an_interval_and_a_time
-      Backlog-ID: RP-1627
 
 ## Found while working RP-1363 (2026-12-01)
 
@@ -7702,8 +7591,8 @@ tests are in `tests/backlog/test_rp_found_rp1454.py`.
       on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
       plain form prints `(((10 / (a - 1))))`. Here both print the plain
       form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
-      key (`lower(b)`) prints the same in both. RP-1560 is the same
-      mechanism in a unique violation's DETAIL.
+      key (`lower(b)`) prints the same in both. A unique violation's
+      DETAIL prints the pretty form since RP-1560.
       Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
       Backlog-ID: RP-1767
 

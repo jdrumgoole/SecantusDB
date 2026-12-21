@@ -1,7 +1,7 @@
 """RP-1353's mixed arrays, and the tests of the divergences found while
 working it (a view column over an array of a domain had no `pg_attribute`
-row). Fixed with it: RP-1620, RP-1621 and RP-1622; open: RP-1623 to
-RP-1627, and RP-1628.
+row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623, and RP-1627; open:
+RP-1624 to RP-1626, and RP-1628.
 
 The expected answers were measured on 2026-12-01 on a private, freshly
 initdb'd PostgreSQL 15.20 cluster, over `_SETUP`.
@@ -171,13 +171,44 @@ def test_a_cases_else_is_the_first_of_its_types(conn: psycopg.Connection) -> Non
     assert got == answers
 
 
-# `pg_attribute` has the domain; here its base type.
-@pytest.mark.backlog("RP-1623")
+# `pg_attribute` has the domain; it had its base type.
+@pytest.mark.backlog_fixed("RP-1623")
 def test_view_column_of_a_scalar_domain(conn: psycopg.Connection) -> None:
     assert _view(conn, "select dd as x from u1353") == (
         ["dint1353"],
         "SELECT u1353.dd AS x FROM u1353;",
     )
+
+
+@pytest.mark.backlog_fixed("RP-1623")
+def test_view_columns_of_domain_elements_and_inner_views(conn: psycopg.Connection) -> None:
+    """A subscripted array of a domain is the domain, a slice its array, and
+    a view over a view keeps the inner view's domain columns (PostgreSQL
+    15.20); the element shapes were the base type, and a view column of a
+    domain array named its row type by oid."""
+    conn.execute("create view w1353 as select ad as y, dd from u1353")
+    got = [
+        _view(conn, q)[0]
+        for q in (
+            "select ad[1] as x from u1353",
+            "select (array[dd, dd])[1] as x from u1353",
+            "select ad[1:1] as x from u1353",
+            "select y[1] as x from w1353",
+            "select dd as x from w1353",
+            "select s.x from (select ad[1] as x from u1353) s",
+            "select dd + 1 as x from u1353",
+        )
+    ]
+    conn.execute("drop view w1353")
+    assert got == [
+        ["dint1353"],
+        ["dint1353"],
+        ["dint1353[]"],
+        ["dint1353"],
+        ["dint1353"],
+        ["dint1353"],
+        ["integer"],
+    ]
 
 
 # PostgreSQL keeps the first side's type; here both are 42804.
@@ -199,8 +230,8 @@ def test_union_of_a_domain_array_and_its_base_array(conn: psycopg.Connection) ->
     ]
 
 
-# `anycompatiblearray` reduces the domain to its base; here `dint1353[]`.
-@pytest.mark.backlog("RP-1625")
+# `anycompatiblearray` reduced the domain to its base; it was `dint1353[]`.
+@pytest.mark.backlog_fixed("RP-1625")
 def test_domain_array_concatenated_with_its_base_array(conn: psycopg.Connection) -> None:
     conn.execute("insert into u1353 (k, dd) values (5, 1)")
     got = conn.execute(
@@ -222,8 +253,8 @@ def test_viewdef_of_a_domain_element_appended(conn: psycopg.Connection) -> None:
     ]
 
 
-# 42804 on PostgreSQL; here the interval.
-@pytest.mark.backlog("RP-1627")
+# 42804 on PostgreSQL; the interval was answered before RP-1627.
+@pytest.mark.backlog_fixed("RP-1627")
 def test_coalesce_of_an_interval_and_a_time(conn: psycopg.Connection) -> None:
     assert _answer(conn, "coalesce('1 day'::interval, '10:00'::time)") == (
         "42804",

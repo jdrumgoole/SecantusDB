@@ -169,6 +169,12 @@ impl Scope {
     /// The domain of the column `node` is a bare reference to, when it
     /// names exactly one column in scope and that one is of a domain.
     pub(crate) fn domain_of(&self, node: &Node) -> Option<&str> {
+        self.recorded_of(node).filter(|d| !d.ends_with("[]"))
+    }
+
+    /// What `node`, a column reference, is recorded as: its domain, or a
+    /// domain array's `<domain>[]`.
+    fn recorded_of(&self, node: &Node) -> Option<&str> {
         let Some(N::ColumnRef(c)) = node.node.as_ref() else {
             return None;
         };
@@ -240,13 +246,35 @@ fn resolve<'a>(
     }
 }
 
-/// `def`'s columns, in order, each with its domain.
+/// `def`'s columns, in order, each with its domain. A column of an array
+/// of a domain is recorded as `<domain>[]`, which `Scope::domain_of` does
+/// not answer (the column is of no domain) but a subscript reads its
+/// element's domain from (RP-1623).
 pub(crate) fn table_columns(def: &TableDef) -> Columns {
     let domains = super::domain_columns_of(def);
     def.columns
         .iter()
-        .map(|c| (c.name.clone(), domains.get(&c.name).cloned()))
+        .map(|c| {
+            let domain = domains
+                .get(&c.name)
+                .cloned()
+                .or_else(|| domain_array_element(&c.pg_type).map(|d| format!("{d}[]")));
+            (c.name.clone(), domain)
+        })
         .collect()
+}
+
+/// The domain an array type `ty` (`d[]`) is an array of, when it is one.
+fn domain_array_element(ty: &str) -> Option<&str> {
+    let element = ty.trim().strip_suffix("[]")?;
+    domains::base_type_and_typmod(element)?;
+    Some(element)
+}
+
+/// A column's recorded domain as `Scope::domain_of` answers it: a
+/// domain array's `<domain>[]` is of no domain.
+fn scalar(domain: Option<String>) -> Option<String> {
+    domain.filter(|d| !d.ends_with("[]"))
 }
 
 /// A FROM item's reference name and columns under its alias: the alias's
@@ -373,7 +401,11 @@ fn output_columns_with(
                 c.fields.last().and_then(|f| f.node.as_ref()),
                 Some(N::AStar(_))
             ) {
-                out.extend(star_columns(&scope, &c.fields)?);
+                out.extend(
+                    star_columns(&scope, &c.fields)?
+                        .into_iter()
+                        .map(|(n, d)| (n, scalar(d))),
+                );
                 continue;
             }
         }
@@ -696,6 +728,30 @@ fn expr_domain(
                 return None;
             }
             sublink_column(sl, 0, lookup, ctes)
+        }
+        // An element of an array of a domain is of the domain
+        // (`transformContainerSubscripts`: the element type of the array,
+        // a domain over an array reduced to its base first). A slice is
+        // the array (RP-1623).
+        N::AIndirection(ind) => {
+            let all_elements = !ind.indirection.is_empty()
+                && ind
+                    .indirection
+                    .iter()
+                    .all(|i| matches!(i.node.as_ref(), Some(N::AIndices(x)) if !x.is_slice));
+            if !all_elements {
+                return None;
+            }
+            let arg = ind.arg.as_deref()?;
+            match arg.node.as_ref()? {
+                N::ColumnRef(_) => scope
+                    .recorded_of(arg)?
+                    .strip_suffix("[]")
+                    .map(str::to_string),
+                // `ARRAY[a, b]` of one domain is an array of it.
+                N::AArrayExpr(a) => common_domain(a.elements.iter().map(of)),
+                _ => None,
+            }
         }
         _ => None,
     }

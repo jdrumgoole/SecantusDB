@@ -3928,6 +3928,11 @@ fn part_category(t: &str) -> Option<&'static str> {
     if t == "record" {
         return Some("pseudo");
     }
+    // `time` and `timetz` are category D, as the timestamps are:
+    // `coalesce('1 day'::interval, '10:00'::time)` is 42804 (RP-1627).
+    if matches!(pgtypes::oid_of_name(t), Some(1083 | 1266)) {
+        return Some("datetime");
+    }
     category(t).or_else(|| crate::user_composite(t).map(|_| "composite"))
 }
 

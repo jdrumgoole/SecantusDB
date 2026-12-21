@@ -8491,6 +8491,29 @@ pub fn statistics_expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     })
 }
 
+/// An index key column as `pg_get_indexdef_columns(index, true)` prints it,
+/// the form `BuildIndexValueDescription` puts in a 23505's DETAIL: a plain
+/// column by its name, an expression pretty and in parentheses unless it
+/// looks like a function call (`(a::bpchar)`, `lower(b)`). `key` is the
+/// stored `pg_get_indexdef` text of the key. PostgreSQL 15.20 measured.
+pub fn index_key_pretty(key: &str, def: &TableDef) -> Option<String> {
+    let node = parse_select(&format!("SELECT {key}"))?;
+    let Some(N::SelectStmt(s)) = node.node.as_ref() else {
+        return None;
+    };
+    let [target] = s.target_list.as_slice() else {
+        return None;
+    };
+    let Some(N::ResTarget(rt)) = target.node.as_ref() else {
+        return None;
+    };
+    let expr = rt.val.as_deref()?;
+    if matches!(expr.node.as_ref(), Some(N::ColumnRef(_))) && !key.starts_with('(') {
+        return Some(key.to_string());
+    }
+    statistics_expr_def_pretty(key, def)
+}
+
 /// ruleutils' `looks_like_function`: an expression that prints as a call
 /// (a function, or one of `func_expr_common_subexpr`'s COALESCE, NULLIF,
 /// GREATEST / LEAST, CURRENT_DATE-style keywords and XML forms), which a
@@ -8556,6 +8579,28 @@ mod tests {
             ("name", "bpchar", "name"),
         ] {
             assert_eq!(meet_types(a, b).as_deref(), Some(want), "{a} meets {b}");
+        }
+    }
+
+    /// An index key as a 23505's DETAIL prints it, the pretty
+    /// `pg_get_indexdef_columns` form, measured on PostgreSQL 15.20
+    /// (RP-1560): a cast without its column's parentheses.
+    #[test]
+    fn an_index_key_prints_pretty() {
+        let def = TableDef::new(
+            "t",
+            vec![
+                Column::new("a", "text", true),
+                Column::new("b", "int4", true),
+            ],
+        );
+        for (key, want) in [
+            ("a", "a"),
+            ("(((a)::bpchar))", "(a::bpchar)"),
+            ("lower(a)", "lower(a)"),
+            ("((b + 1))", "(b + 1)"),
+        ] {
+            assert_eq!(index_key_pretty(key, &def).as_deref(), Some(want), "{key}");
         }
     }
 

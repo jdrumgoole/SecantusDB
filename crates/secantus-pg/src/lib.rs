@@ -2677,14 +2677,27 @@ fn exits_transaction(sql: &str) -> bool {
 fn wire_pl_error(e: plpgsql_fn::PlError) -> PgWireError {
     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
     info.detail = e.detail.map(String::from);
-    info.hint = e.hint;
+    info.hint = e.hint.map(String::from);
     info.where_context = e.context.map(String::from);
     if let Some(internal) = e.internal {
         let (query, position) = *internal;
         info.internal_query = Some(query);
         info.internal_position = position.map(|p| p.to_string());
     }
+    set_pl_fields(&mut info, e.fields);
     PgWireError::UserError(Box::new(info))
+}
+
+/// An interpreter error's object fields, back on the wire error.
+pub(crate) fn set_pl_fields(info: &mut ErrorInfo, fields: Option<Box<plpgsql_fn::ErrorFields>>) {
+    if let Some(f) = fields {
+        let f = *f;
+        info.schema = f.schema;
+        info.table = f.table;
+        info.column = f.column;
+        info.datatype = f.datatype;
+        info.constraint = f.constraint;
+    }
 }
 
 /// A routine's `SET` clauses and SECURITY DEFINER role, in force for one
@@ -2800,7 +2813,7 @@ fn pl_error(e: &PgWireError) -> plpgsql_fn::PlError {
         PgWireError::UserError(info) => {
             let mut p = plpgsql_fn::PlError::new(&info.code, info.message.clone());
             p.detail = info.detail.as_deref().map(Box::from);
-            p.hint = info.hint.clone();
+            p.hint = info.hint.as_deref().map(Box::from);
             p.context = info.where_context.as_deref().map(Box::from);
             p.internal = info.internal_query.clone().map(|q| {
                 let at = info
@@ -2810,6 +2823,21 @@ fn pl_error(e: &PgWireError) -> plpgsql_fn::PlError {
                 Box::new((q, at))
             });
             p.position = info.position.as_deref().and_then(|p| p.parse().ok());
+            let fields = plpgsql_fn::ErrorFields {
+                schema: info.schema.clone(),
+                table: info.table.clone(),
+                column: info.column.clone(),
+                datatype: info.datatype.clone(),
+                constraint: info.constraint.clone(),
+            };
+            if fields.schema.is_some()
+                || fields.table.is_some()
+                || fields.column.is_some()
+                || fields.datatype.is_some()
+                || fields.constraint.is_some()
+            {
+                p.fields = Some(Box::new(fields));
+            }
             p.from_sql = true;
             p
         }
@@ -3443,12 +3471,27 @@ fn join_text_hash(v: &str) -> String {
 /// `bpchar`, which `bpcharcmp` compares with its trailing blanks ignored
 /// while the row keeps them (`ExprIndex` keys it by `bcTruelen`; Joe,
 /// 2026-11-18; RP-693).
+///
+/// An array column too: a storage index over it is multikey, one key per
+/// element as `mongod`'s is, where `array_eq` / `array_cmp` compare the
+/// whole value, so `{1,3}` would collide with `{1,2}` (RP-1556).
 fn unique_needs_expression(def: &TableDef, col: &str) -> bool {
-    def.column(col)
-        .is_some_and(|c| c.pg_type == "bpchar" && c.typmod <= 4)
-        || def
-            .field_of(col)
-            .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
+    def.column(col).is_some_and(|c| {
+        (c.pg_type == "bpchar" && c.typmod <= 4)
+            || c.pg_type.ends_with("[]")
+            || matches!(c.pg_type.as_str(), "int2vector" | "oidvector")
+    }) || def
+        .field_of(col)
+        .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
+}
+
+/// Whether a `numeric` column can hold a value too wide for Decimal128,
+/// which is stored by its text (so `1e41` and `1e41.00` are two storage
+/// keys though `numeric_eq` calls them equal): an unconstrained `numeric`,
+/// or one whose precision passes Decimal128's 34 digits.
+fn may_hold_wide_numeric(c: &secantus_pgcatalog::Column) -> bool {
+    matches!(c.pg_type.as_str(), "numeric" | "decimal")
+        && (c.typmod < 4 || ((c.typmod - 4) >> 16) & 0xffff > 34)
 }
 
 /// Whether a UNIQUE / PRIMARY KEY constraint covers a column whose equality
@@ -3459,6 +3502,8 @@ fn value_unique(def: &TableDef) -> bool {
     let special = |col: &str| {
         def.column(col).is_some_and(|c| {
             c.pg_type == "jsonb"
+                || c.pg_type == "interval"
+                || may_hold_wide_numeric(c)
                 || secantus_pgplan::collation::column_collation(c).is_some_and(|coll| {
                     secantus_pgplan::collation::resolve(&coll).is_ok_and(|r| !r.deterministic())
                 })
@@ -16473,17 +16518,7 @@ impl PgHandler {
             let name = pk_constraint_name(t);
             // `ADD PRIMARY KEY USING INDEX` over an index with INCLUDE
             // columns keeps them (by column name).
-            let include: Vec<i32> = t
-                .extra
-                .get_array("pk_include")
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Bson::as_str)
-                        .filter_map(|c| t.columns.iter().position(|x| x.name == c))
-                        .map(|i| (i + 1) as i32)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let include = pk_include_attnums(t);
             out.push(IndexRelation {
                 oid: t
                     .extra
@@ -16578,7 +16613,11 @@ impl PgHandler {
                 name: u.name.clone(),
                 table: t.clone(),
                 keys,
-                include: Vec::new(),
+                include: if u.primary {
+                    pk_include_attnums(t)
+                } else {
+                    Vec::new()
+                },
                 unique: !u.exclusion,
                 primary: u.primary,
                 exclusion: u.exclusion,
@@ -17984,7 +18023,7 @@ impl PgHandler {
                             .and_then(|o| o.position)
                     };
                     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
-                    info.hint = e.hint;
+                    info.hint = e.hint.map(String::from);
                     // An error the grammar raises without a scanner position
                     // (an unknown condition name) is framed by the compile
                     // (`plpgsql_compile_error_callback`), not placed (RP-1040).
@@ -18591,7 +18630,10 @@ impl PgHandler {
         // Its row type follows its (perhaps renamed) columns.
         if let Ok(definition) = doc.get_str("definition").map(str::to_string) {
             if let Ok(Some(fields)) = self.describe_fields(&definition, 0, &[]) {
-                doc.insert("row_fields", Self::view_row_fields(&fields));
+                doc.insert(
+                    "row_fields",
+                    self.view_row_fields(&fields, &self.view_output_domains(&definition)),
+                );
             }
         }
         self.insert_type_doc(Self::VIEW_COLLECTION, &id, doc)
@@ -19430,7 +19472,8 @@ impl PgHandler {
             let to_wire = |e: plpgsql_fn::PlError| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
-                info.hint = e.hint;
+                set_pl_fields(&mut info, e.fields.clone());
+                info.hint = e.hint.map(String::from);
                 // Folding while inlining runs only the immutable / stable
                 // part of the body: an error from a nested function that ran
                 // as itself (a frame other than `during inlining`) was raised
@@ -19971,8 +20014,20 @@ impl PgHandler {
                 .iter()
                 .map(|c| q(&c.name))
                 .collect();
+            // `PRIMARY KEY (a) INCLUDE (v)` prints its INCLUDE columns, as
+            // `pg_get_constraintdef` does over the index.
+            let include: Vec<String> = t
+                .extra
+                .get_array("pk_include")
+                .map(|a| a.iter().filter_map(Bson::as_str).map(q).collect())
+                .unwrap_or_default();
             if !pk.is_empty() {
-                push(format!("PRIMARY KEY ({})", pk.join(", ")));
+                let include = if include.is_empty() {
+                    String::new()
+                } else {
+                    format!(" INCLUDE ({})", include.join(", "))
+                };
+                push(format!("PRIMARY KEY ({}){include}", pk.join(", ")));
             }
             for u in &t.unique_constraints {
                 if u.exclusion {
@@ -19995,7 +20050,7 @@ impl PgHandler {
                     ));
                 } else {
                     push(format!(
-                        "{} {}({}){}",
+                        "{} {}({}){}{}",
                         if u.primary { "PRIMARY KEY" } else { "UNIQUE" },
                         if u.nulls_not_distinct {
                             "NULLS NOT DISTINCT "
@@ -20003,6 +20058,13 @@ impl PgHandler {
                             ""
                         },
                         qlist(&u.columns),
+                        // A DEFERRABLE key is kept as a primary unique
+                        // constraint; its INCLUDE is the table's.
+                        if u.primary && !include.is_empty() {
+                            format!(" INCLUDE ({})", include.join(", "))
+                        } else {
+                            String::new()
+                        },
                         deferral(u.deferrable, u.initially_deferred)
                     ));
                 }
@@ -20116,6 +20178,18 @@ impl PgHandler {
     /// create unique index`. Rows with a NULL in the key do not collide
     /// unless NULLs are not distinct.
     fn check_existing_unique(
+        &self,
+        table: &str,
+        def: &TableDef,
+        name: &str,
+        columns: &[String],
+        nulls_not_distinct: bool,
+    ) -> PgWireResult<()> {
+        self.check_existing_unique_rows(table, def, name, columns, nulls_not_distinct)
+            .map_err(|e| Self::index_build_fields(e, def))
+    }
+
+    fn check_existing_unique_rows(
         &self,
         table: &str,
         def: &TableDef,
@@ -20244,9 +20318,12 @@ impl PgHandler {
         if !(text.contains("duplicate key") || text.contains("E11000")) {
             return e;
         }
-        Self::user_error(
-            "23505",
-            format!("could not create unique index \"{index}\""),
+        Self::index_build_fields(
+            Self::user_error(
+                "23505",
+                format!("could not create unique index \"{index}\""),
+            ),
+            def,
         )
     }
 
@@ -21396,7 +21473,7 @@ impl PgHandler {
             );
             info.detail = Some(format!(
                 "Key ({})=({first}) is duplicated.",
-                error_key_columns(&key_sql).join(", ")
+                error_key_columns(&key_sql, def).join(", ")
             ));
             return Err(PgWireError::UserError(Box::new(info)));
         }
@@ -21527,13 +21604,18 @@ impl PgHandler {
         // A jsonb column is equal by VALUE (`{"x":1}` = `{"x":1.0}`), which the
         // storage index over its stored text cannot see either.
         let jsonb = |col: &str| def.column(col).is_some_and(|c| c.pg_type == "jsonb");
+        // An interval is equal by its span (`interval_eq` compares
+        // `interval_cmp_value`: 30-day months, 24-hour days), so `'1 day'`
+        // is `'24:00'` though the stored `{mon, day, us}` differ.
+        let interval = |col: &str| def.column(col).is_some_and(|c| c.pg_type == "interval");
         // Only the constraints with such a column, each judged before its
         // name is made: most tables have none (RP-014).
         let judged = |cols: &[String]| {
             cols.iter()
-                .any(|c| nondeterministic(c).is_some() || jsonb(c))
+                .any(|c| nondeterministic(c).is_some() || jsonb(c) || interval(c))
         };
-        let mut constraints: Vec<(String, Vec<String>)> = Vec::new();
+        // (name, columns, whether it is an all-`=` EXCLUDE: 23P01).
+        let mut constraints: Vec<(String, Vec<String>, bool)> = Vec::new();
         let pk: Vec<String> = def
             .columns
             .iter()
@@ -21546,11 +21628,11 @@ impl PgHandler {
                 .get_str("pk_name")
                 .map(str::to_string)
                 .unwrap_or_else(|_| format!("{}_pkey", def.name));
-            constraints.push((name, pk));
+            constraints.push((name, pk, false));
         }
         for u in &def.unique_constraints {
             if u.exclusion_ops.is_empty() && !u.deferrable && judged(&u.columns) {
-                constraints.push((u.name.clone(), u.columns.clone()));
+                constraints.push((u.name.clone(), u.columns.clone(), u.exclusion));
             }
         }
         if constraints.is_empty() {
@@ -21583,6 +21665,12 @@ impl PgHandler {
                         secantus_pgplan::json::jsonb_value_key(text)
                             .map_or_else(|| v.clone(), Bson::String)
                     }
+                    (None, Bson::Document(_)) if interval(c) => {
+                        match secantus_pgplan::Interval::from_bson(&v) {
+                            Some(iv) => Bson::String(format!("ivl{}", iv.comparable_micros())),
+                            None => v.clone(),
+                        }
+                    }
                     _ => group_key_ident(&Some(v.clone())).unwrap_or(v),
                 });
             }
@@ -21590,28 +21678,49 @@ impl PgHandler {
         };
         // Keys compared ENCODED, so a batch is one hash probe per row.
         let enc = |k: Vec<Bson>| bson::to_vec(&bson::doc! { "k": k }).unwrap_or_default();
-        for (name, cols) in &constraints {
-            let mut taken: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        for (name, cols, exclusion) in &constraints {
+            // Each key, with the row that holds it (for an EXCLUDE's DETAIL).
+            let mut taken: HashMap<Vec<u8>, &Document> = HashMap::new();
             for row in &stored {
                 if let Some(k) = key(row, cols)? {
-                    taken.insert(enc(k));
+                    taken.entry(enc(k)).or_insert(row);
                 }
             }
+            let shown = |row: &Document| -> String {
+                cols.iter()
+                    .map(|c| {
+                        // By its type's output function (RP-1438).
+                        let v = def.field_of(c).and_then(|f| row.get(&f));
+                        v.map(|v| detail_value_text(def.column(c), Some(v)))
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             for row in rows {
                 let Some(k) = key(row, cols)? else {
                     continue;
                 };
                 let k = enc(k);
-                if taken.contains(&k) {
-                    let shown: Vec<String> = cols
-                        .iter()
-                        .map(|c| {
-                            // By its type's output function (RP-1438).
-                            let v = def.field_of(c).and_then(|f| row.get(&f));
-                            v.map(|v| detail_value_text(def.column(c), Some(v)))
-                                .unwrap_or_default()
-                        })
-                        .collect();
+                if let Some(holder) = taken.get(&k) {
+                    if *exclusion {
+                        let cols = cols.join(", ");
+                        return Err(Self::constraint_error(
+                            "23P01",
+                            format!(
+                                "conflicting key value violates exclusion constraint \"{name}\""
+                            ),
+                            format!(
+                                "Key ({cols})=({}) conflicts with existing key ({cols})=({}).",
+                                shown(row),
+                                shown(holder)
+                            ),
+                            def,
+                            Some(name),
+                            None,
+                        ));
+                    }
+                    let shown = [shown(row)];
                     return Err(Self::constraint_error(
                         "23505",
                         format!("duplicate key value violates unique constraint \"{name}\""),
@@ -21625,7 +21734,7 @@ impl PgHandler {
                         None,
                     ));
                 }
-                taken.insert(k);
+                taken.entry(k).or_insert(row);
             }
         }
         Ok(())
@@ -22023,7 +22132,155 @@ impl PgHandler {
         rows: &[Document],
         replacing: &[Bson],
     ) -> PgWireResult<()> {
-        self.check_collated_unique(def, rows, replacing)
+        self.check_collated_unique(def, rows, replacing)?;
+        self.check_wide_numeric_unique(def, rows, replacing)
+    }
+
+    /// Enforce each UNIQUE constraint over a `numeric` column that can hold
+    /// a value too wide for Decimal128. Such a value is stored by its text,
+    /// so the storage index sees `1e41` and `1e41::numeric(60,2)` as two
+    /// keys where `numeric_eq` -- comparing values, not scales -- makes them
+    /// one. A wide value carries its scale-free sort key (`__numkey`), so
+    /// each row is looked up by VALUE through the column's index: a wide new
+    /// value against both storage forms, a narrow one against the wide rows
+    /// alone (two narrow values the index compares already). Rows the write
+    /// replaces are not conflicts, and the batch is checked against itself.
+    fn check_wide_numeric_unique(
+        &self,
+        def: &TableDef,
+        rows: &[Document],
+        replacing: &[Bson],
+    ) -> PgWireResult<()> {
+        let wide_col = |col: &str| def.column(col).is_some_and(may_hold_wide_numeric);
+        for u in &def.unique_constraints {
+            if !u.exclusion_ops.is_empty() || u.deferrable || !u.columns.iter().any(|c| wide_col(c))
+            {
+                continue;
+            }
+            let Some(fields) = u
+                .columns
+                .iter()
+                .map(|c| def.field_of(c))
+                .collect::<Option<Vec<String>>>()
+            else {
+                continue;
+            };
+            // The batch's keys so far, by value; a clash between two
+            // narrow keys is the storage index's to report.
+            let mut narrow_seen: HashMap<Vec<u8>, Vec<Bson>> = HashMap::new();
+            let mut wide_seen: HashMap<Vec<u8>, Vec<Bson>> = HashMap::new();
+            for row in rows {
+                let values: Vec<Bson> = fields
+                    .iter()
+                    .map(|f| row.get(f).cloned().unwrap_or(Bson::Null))
+                    .collect();
+                if !u.nulls_not_distinct && values.contains(&Bson::Null) {
+                    continue;
+                }
+                // Only a key with a wide value can slip past the index.
+                let any_wide = values.iter().any(secantus_pgplan::is_wide_numeric);
+                let mut clauses: Vec<Bson> = Vec::new();
+                let mut probe = true;
+                for ((c, f), v) in u.columns.iter().zip(&fields).zip(&values) {
+                    let clause = if wide_col(c) && secantus_pgplan::is_numeric(v) {
+                        if secantus_pgplan::is_wide_numeric(v) {
+                            secantus_pgplan::numeric::numeric_filter(f, "$eq", v)
+                        } else {
+                            // A narrow value meets a stored wide one only
+                            // through its sort key.
+                            secantus_pgplan::numeric_text(v).map(|t| {
+                                bson::doc! {
+                                    f.clone(): { "$gte": Document::new() },
+                                    format!("{f}.{}", secantus_pgplan::numeric::WIDE_NUMERIC_SORT_KEY):
+                                        secantus_pgplan::numeric::numeric_sort_key(&t),
+                                }
+                            })
+                        }
+                    } else {
+                        Some(bson::doc! { f.clone(): v.clone() })
+                    };
+                    match clause {
+                        Some(cl) => clauses.push(Bson::Document(cl)),
+                        None => probe = false,
+                    }
+                }
+                let key = bson::to_vec(&bson::doc! {
+                    "k": values.iter().map(|v| group_key_ident(&Some(v.clone())).unwrap_or(Bson::Null)).collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+                let mut clash: Option<Vec<Bson>> = wide_seen
+                    .get(&key)
+                    .or_else(|| any_wide.then(|| narrow_seen.get(&key)).flatten())
+                    .cloned();
+                if clash.is_none() && probe {
+                    let filter = bson::doc! { "$and": clauses };
+                    let hits = self
+                        .storage
+                        .find_matching(self.db(), &def.name, &filter)
+                        .map_err(|e| Self::storage_err("could not check the unique key", e))?;
+                    clash = hits
+                        .iter()
+                        .filter_map(|raw| decode_doc(raw).ok())
+                        .find(|d| stored_row_id(d).is_none_or(|old| !replacing.contains(&old)))
+                        .map(|d| {
+                            fields
+                                .iter()
+                                .map(|f| d.get(f).cloned().unwrap_or(Bson::Null))
+                                .collect()
+                        });
+                }
+                if let Some(existing) = clash {
+                    let show = |vals: &[Bson]| -> String {
+                        u.columns
+                            .iter()
+                            .zip(vals)
+                            .map(|(c, v)| detail_value_text(def.column(c), Some(v)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let cols = u.columns.join(", ");
+                    if u.exclusion {
+                        return Err(Self::constraint_error(
+                            "23P01",
+                            format!(
+                                "conflicting key value violates exclusion constraint \"{}\"",
+                                u.name
+                            ),
+                            format!(
+                                "Key ({cols})=({}) conflicts with existing key ({cols})=({}).",
+                                show(&values),
+                                show(&existing)
+                            ),
+                            def,
+                            Some(&u.name),
+                            None,
+                        ));
+                    }
+                    let shown = [show(&values)];
+                    return Err(Self::constraint_error(
+                        "23505",
+                        format!(
+                            "duplicate key value violates unique constraint \"{}\"",
+                            u.name
+                        ),
+                        format!(
+                            "Key ({})=({}) already exists.",
+                            u.columns.join(", "),
+                            shown.join(", ")
+                        ),
+                        def,
+                        Some(&u.name),
+                        None,
+                    ));
+                }
+                if any_wide {
+                    wide_seen.insert(key, values);
+                } else {
+                    narrow_seen.insert(key, values);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `CREATE [UNIQUE] INDEX`.
@@ -22031,6 +22288,16 @@ impl PgHandler {
         let def = self
             .lookup(&ci.table)
             .ok_or_else(|| Self::err(&PlanError::UndefinedTable(ci.table.clone())))?;
+        self.create_index_on(ci, &def)
+            .map_err(|e| Self::index_build_fields(e, &def))
+    }
+
+    fn create_index_on(
+        &self,
+        ci: secantus_pgplan::CreateIndex,
+        def: &TableDef,
+    ) -> PgWireResult<Vec<Response>> {
+        let def = def.clone();
         if ci.concurrent && partition::is_partitioned(&def) {
             return Err(Self::user_error(
                 "0A000",
@@ -22263,6 +22530,7 @@ impl PgHandler {
                 }
                 other => Self::storage_err("could not create the index", other),
             })
+            .map_err(|e| Self::index_build_fields(e, def))
     }
 
     /// `CREATE [OR REPLACE] VIEW`: the definition is planned now, so a view
@@ -22435,7 +22703,7 @@ impl PgHandler {
             "definition": &definition,
             "check_option": Bson::Null,
             "owner": owner,
-            "row_fields": Self::view_row_fields(&fields),
+            "row_fields": self.view_row_fields(&fields, &self.view_output_domains(&definition)),
             "oid": relid,
             "type_oid": type_oid,
             "rule_oid": rule_oid,
@@ -22524,24 +22792,71 @@ impl PgHandler {
         Ok(())
     }
 
+    /// The domain each output column of the view query `sql` is of
+    /// (`exprType`), as `DefineView` records it in the view's
+    /// `pg_attribute`: a column of a domain keeps the domain, where a
+    /// RowDescription sends its base. A view in its FROM list contributes
+    /// its own columns' domains, from its catalog record's `row_fields`.
+    fn view_output_domains(&self, sql: &str) -> Vec<Option<String>> {
+        let lookup = |n: &str| -> Option<TableDef> {
+            if let Some(def) = self.lookup(n) {
+                return Some(def);
+            }
+            let doc = self.view_doc(n)?;
+            let columns = doc
+                .get_array("row_fields")
+                .ok()?
+                .iter()
+                .map(|f| {
+                    let f = f.as_array()?;
+                    let name = f.first()?.as_str()?;
+                    let ty = f.get(1)?.as_str()?;
+                    let mut c = secantus_pgcatalog::Column::new(name, ty, true);
+                    if secantus_pgplan::domains::user_domain(ty).is_some() {
+                        c.extra.insert("domain_type", ty);
+                    }
+                    Some(c)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(TableDef::new(n, columns))
+        };
+        secantus_pgplan::select_output_domains(sql, &[], &lookup)
+    }
+
     /// A view's row type -- its output columns' names and types -- as its
     /// catalog record keeps it, where the planner registers it as a
     /// composite as a table's is (`v` and `v[]` are types, `row(1)::v` a
     /// value of one).
-    fn view_row_fields(fields: &[FieldInfo]) -> Bson {
+    fn view_row_fields(&self, fields: &[FieldInfo], domains: &[Option<String>]) -> Bson {
+        // An array of a domain has no name the planner's `regtype` knows,
+        // which wrote its oid as the field's type (RP-1623).
+        let all_domains = self.domains().unwrap_or_default();
+        let domain_array = |oid: i64| {
+            all_domains
+                .iter()
+                .find(|d| d.oid + Self::USER_TYPE_ARRAY_OID_OFFSET == oid)
+                .map(|d| format!("{}[]", d.name))
+        };
         Bson::Array(
             fields
                 .iter()
-                .map(|f| {
+                .enumerate()
+                .map(|(i, f)| {
+                    if let Some(Some(d)) = domains.get(i) {
+                        return Bson::Array(vec![
+                            Bson::String(f.name().to_string()),
+                            Bson::String(d.clone()),
+                        ]);
+                    }
                     let oid = i64::from(f.datatype().oid());
-                    let ty = secantus_pgplan::pgtypes::name_of_oid(oid).map_or_else(
-                        || {
+                    let ty = secantus_pgplan::pgtypes::name_of_oid(oid)
+                        .map(str::to_string)
+                        .or_else(|| domain_array(oid))
+                        .unwrap_or_else(|| {
                             secantus_pgplan::value_text(&secantus_pgplan::regobj::value(
                                 "regtype", oid,
                             ))
-                        },
-                        str::to_string,
-                    );
+                        });
                     Bson::Array(vec![Bson::String(f.name().to_string()), Bson::String(ty)])
                 })
                 .collect(),
@@ -25864,6 +26179,7 @@ impl PgHandler {
             out.map_err(|e| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
+                set_pl_fields(&mut info, e.fields.clone());
                 PgWireError::UserError(Box::new(info))
             })?;
         }
@@ -25908,6 +26224,7 @@ impl PgHandler {
             if let Err(e) = plpgsql_fn::Host::execute(&host, sql, &[], &[]) {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
+                set_pl_fields(&mut info, e.fields.clone());
                 out = Err(PgWireError::UserError(Box::new(info)));
                 break;
             }
@@ -31078,12 +31395,24 @@ impl PgHandler {
                     }) else {
                         continue;
                     };
+                    // A column of a domain is of the domain (`exprType`),
+                    // where the described field is its base (RP-1623).
+                    let domains = self
+                        .views()
+                        .ok()
+                        .and_then(|vs| vs.into_iter().find(|(n, _)| *n == name))
+                        .map(|(_, sql)| self.view_output_domains(&sql))
+                        .unwrap_or_default();
                     for (i, f) in fields.iter().enumerate() {
                         // The type's own oid, never looked up again by its
                         // name: an array's is its `typname` (`_dint`), which
                         // names no type here, so a view column of a user
                         // type's array had no row at all (RP-1353).
-                        let atttypid = i64::from(f.datatype().oid());
+                        let atttypid = domains
+                            .get(i)
+                            .and_then(Option::as_deref)
+                            .and_then(|d| self.type_oid_by_name(d))
+                            .unwrap_or_else(|| i64::from(f.datatype().oid()));
                         let mut d = plain(relid, f.name(), atttypid, i + 1);
                         d.insert(
                             def.field_of("atttypmod").expect("column"),
@@ -33137,6 +33466,26 @@ impl PgHandler {
         Ok(shown.join(", "))
     }
 
+    /// A failed unique index build names its table and the index as the
+    /// constraint (`errtableconstraint` in `_bt_load` / `tuplesort`'s
+    /// duplicate report), as every 23505 does.
+    pub(crate) fn index_build_fields(e: PgWireError, def: &TableDef) -> PgWireError {
+        match e {
+            PgWireError::UserError(mut info) if info.code == "23505" && info.table.is_none() => {
+                if let Some(name) = info
+                    .message
+                    .strip_prefix("could not create unique index \"")
+                    .and_then(|n| n.strip_suffix('"'))
+                    .map(String::from)
+                {
+                    Self::set_constraint_fields(&mut info, &def.name, def, &name);
+                }
+                PgWireError::UserError(info)
+            }
+            e => e,
+        }
+    }
+
     /// `errtableconstraint`'s fields. A temp or schema-qualified table's key
     /// carries its schema, as its constraints' names do: the table and
     /// constraint fields name each alone, the schema field the namespace
@@ -33244,7 +33593,7 @@ impl PgHandler {
                         format!("duplicate key value violates unique constraint \"{name}\""),
                     )
                 };
-                let cols = error_key_columns(&keys).join(", ");
+                let cols = error_key_columns(&keys, def).join(", ");
                 info.detail = Some(if exclusion {
                     match self.exclusion_detail(def, &cols, &shown, key_pattern, key_value) {
                         Ok(detail) => detail,
@@ -33340,7 +33689,12 @@ impl PgHandler {
             )
         };
         if !columns.is_empty() {
-            let cols = columns.join(", ");
+            // Each column as `quote_identifier` prints it (`"x.y"`; RP-1583).
+            let cols = columns
+                .iter()
+                .map(|c| secantus_pgplan::scalar::quote_identifier(c))
+                .collect::<Vec<_>>()
+                .join(", ");
             info.detail = Some(if exclusion {
                 match self.exclusion_detail(def, &cols, &shown, key_pattern, key_value) {
                     Ok(detail) => detail,
@@ -36035,13 +36389,19 @@ impl SimpleQueryHandler for PgHandler {
 /// `pg_get_indexdef`'s, which wraps a bare expression in a second pair of
 /// parentheses; the error shows it with one (`Key ((a + b))=...`), whether a
 /// write or the index's build reports it (RP-1457).
-fn error_key_columns(keys: &[String]) -> Vec<&str> {
+///
+/// PostgreSQL prints them with `pg_get_indexdef_columns(index, true)`, the
+/// pretty form: `Key ((a::bpchar))=...`, not `(((a)::bpchar))` (RP-1560).
+fn error_key_columns(keys: &[String], def: &TableDef) -> Vec<String> {
     keys.iter()
         .map(|k| {
-            k.strip_prefix('(')
-                .and_then(|k| k.strip_suffix(')'))
-                .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
-                .unwrap_or(k)
+            secantus_pgplan::ruleutils::index_key_pretty(k, def).unwrap_or_else(|| {
+                k.strip_prefix('(')
+                    .and_then(|k| k.strip_suffix(')'))
+                    .filter(|inner| inner.starts_with('(') && inner.ends_with(')'))
+                    .unwrap_or(k)
+                    .to_string()
+            })
         })
         .collect()
 }
@@ -52468,17 +52828,11 @@ impl PgHandler {
                 let mut renamed_column = old.clone();
                 renamed_column.name = to.clone();
                 if old.is_written_bpchar_key() {
-                    // A name a filter cannot address keeps no field of its
-                    // own: the value goes back to its key field, trimmed.
+                    // The value as written moves to the new name's field
+                    // (`written_bpchar_field`; RP-1583).
                     renamed_column.set_key_field(&old.key_field());
-                    if renamed_column.is_written_bpchar_key() {
-                        self.rename_row_field(&table, &old.field(), &to)?;
-                    } else {
-                        let gone = old.field();
-                        self.rewrite_rows(&table, move |d| {
-                            d.remove(&gone);
-                            Ok(())
-                        })?;
+                    if renamed_column.field() != old.field() {
+                        self.rename_row_field(&table, &old.field(), &renamed_column.field())?;
                     }
                 } else if !old.pk {
                     self.rename_row_field(&table, &old.field(), &to)?;
@@ -52508,13 +52862,13 @@ impl PgHandler {
                 }
                 Self::rename_partition_key_column(&mut def, &column, &to)?;
                 // So does an index's key, expression and predicate (RP-1054).
-                let moved =
-                    (!old.pk || renamed_column.is_written_bpchar_key()).then(|| old.field());
+                let moved = (!old.pk || renamed_column.is_written_bpchar_key())
+                    .then(|| (old.field(), renamed_column.field()));
                 self.rename_column_in_indexes(
                     &table,
                     &column,
                     &to,
-                    moved.as_deref().map(|f| (f, to.as_str())),
+                    moved.as_ref().map(|(f, t)| (f.as_str(), t.as_str())),
                 )?;
                 if let Some(c) = def.columns.iter_mut().find(|c| c.name == column) {
                     c.name = to.clone();
@@ -59309,12 +59663,27 @@ impl PgHandler {
                             .map_err(|e| self.relabel_partition_error(def, &moved, e))?;
                     }
                     for (id, set, unset) in writes {
-                        matched += self.update_rows(
-                            &upd.table,
-                            &bson::doc! {"_id": {"$eq": id}},
-                            &set,
-                            &unset,
-                        )?;
+                        matched += self
+                            .update_rows(
+                                &upd.table,
+                                &bson::doc! {"_id": {"$eq": id.clone()}},
+                                &set,
+                                &unset,
+                            )
+                            .map_err(|e| match def.as_ref() {
+                                // A partition's violation is its leaf's
+                                // index, the one the new row lands in
+                                // (RP-1558).
+                                Some(def) => {
+                                    let after: Vec<Document> = new_rows
+                                        .iter()
+                                        .filter(|r| row_id(r) == id)
+                                        .cloned()
+                                        .collect();
+                                    self.relabel_partition_error(def, &after, e)
+                                }
+                                None => e,
+                            })?;
                     }
                     // RETURNING shows each row's new version: its system
                     // columns (`ctid`, `xmin`, ...) as the write stamped
@@ -68879,7 +69248,7 @@ impl PgHandler {
                 }
                 let mut written_now = 0;
                 if !rows.is_empty() {
-                    let (table, _, mut rows) = self.copy_target(&def, rows.clone())?;
+                    let (table, target, mut rows) = self.copy_target(&def, rows.clone())?;
                     self.stamp_inserted(&table, &def, &mut rows)?;
                     let docs = rows
                         .iter()
@@ -68902,6 +69271,14 @@ impl PgHandler {
                             .and_then(|i| usize::try_from(i).ok());
                         let row = at.and_then(|i| rows.get(i));
                         let e = self.write_error(&state.table, &def, first, row);
+                        // A partitioned target's violation is the leaf's
+                        // index (RP-1558).
+                        let e = match row {
+                            Some(r) => {
+                                self.relabel_partition_error(&target, std::slice::from_ref(r), e)
+                            }
+                            None => e,
+                        };
                         return Err(match at.and_then(|i| kept_lines.get(i)) {
                             Some(line) => with_where_context(e, flush_context(line)),
                             None => e,
@@ -71503,3 +71880,17 @@ pub(crate) fn save_oid_counter(storage: &Arc<Storage>) -> secantus_storage::Resu
 /// A table definition's key for its system columns' comments, by column
 /// name (`COMMENT ON COLUMN t.ctid`; RP-1694).
 const SYSTEM_COLUMN_COMMENTS: &str = "system_column_comments";
+
+/// The attribute numbers of a primary key's `INCLUDE` columns.
+fn pk_include_attnums(t: &TableDef) -> Vec<i32> {
+    t.extra
+        .get_array("pk_include")
+        .map(|a| {
+            a.iter()
+                .filter_map(Bson::as_str)
+                .filter_map(|c| t.columns.iter().position(|x| x.name == c))
+                .map(|i| (i + 1) as i32)
+                .collect()
+        })
+        .unwrap_or_default()
+}

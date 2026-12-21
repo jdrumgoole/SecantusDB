@@ -54,6 +54,27 @@ pub fn field_for(column: &str, pk: bool) -> String {
     }
 }
 
+/// The field a written-`bpchar` PRIMARY KEY column (`Column::is_written_bpchar_key`)
+/// keeps its value in, as written, and the member of a composite key's `_id`
+/// a key column is keyed by (`composite_key_field`): its own name, unless a
+/// filter cannot address that name as a path (`_id`, a dotted name, one
+/// starting `$` or `__`), which takes a field of its own, `\u{1}` then the
+/// name with each `.` as `\u{1}` (RP-1583).
+pub fn written_bpchar_field(name: &str) -> String {
+    if name != "_id" && !name.contains('.') && !name.starts_with('$') && !name.starts_with("__") {
+        name.to_string()
+    } else {
+        format!("\u{1}{}", name.replace('.', "\u{1}"))
+    }
+}
+
+/// The field a COMPOSITE primary key's column `name` is keyed by:
+/// `_id.<name>`, the name made addressable (`written_bpchar_field`), so a
+/// filter on `_id.x.y` never reads a key column `"x.y"` as a nested path.
+pub fn composite_key_field(name: &str) -> String {
+    format!("_id.{}", written_bpchar_field(name))
+}
+
 /// The `Column::extra` key of a column's declared array dimensions.
 pub const ATTNDIMS_KEY: &str = "attndims";
 
@@ -195,7 +216,7 @@ impl Column {
     /// A table created before that layout keeps the value in its key field,
     /// trimmed.
     pub fn is_written_bpchar_key(&self) -> bool {
-        self.pk && self.field_override.as_deref() == Some(self.name.as_str())
+        self.pk && self.field_override.as_deref() == Some(written_bpchar_field(&self.name).as_str())
     }
 
     /// The field a PRIMARY KEY column is KEYED by: `_id`, or a composite
@@ -222,7 +243,7 @@ impl Column {
             if key != "_id" {
                 self.extra.insert(KEY_FIELD_KEY, key);
             }
-            Some(self.name.clone())
+            Some(written_bpchar_field(&self.name))
         } else {
             (key != "_id").then(|| key.to_string())
         };
@@ -264,15 +285,10 @@ impl Column {
 
     /// Whether a new PRIMARY KEY column like this one takes the
     /// written-`bpchar` layout (`is_written_bpchar_key`): an unsized
-    /// `bpchar`, whose value is not padded back on the way out, under a name
-    /// a filter can address as a path.
+    /// `bpchar`, whose value is not padded back on the way out, whatever
+    /// its name (`written_bpchar_field`; RP-1583).
     pub fn takes_written_bpchar_key(&self) -> bool {
-        self.pg_type == "bpchar"
-            && self.typmod <= 4
-            && self.name != "_id"
-            && !self.name.contains('.')
-            && !self.name.starts_with('$')
-            && !self.name.starts_with("__")
+        self.pg_type == "bpchar" && self.typmod <= 4
     }
 
     pub fn field(&self) -> String {
@@ -383,9 +399,10 @@ impl Column {
                 .ok()
                 .filter(|f| {
                     f.starts_with("_id.")
-                        // A written-`bpchar` key's own field (RP-693).
+                        // A written-`bpchar` key's own field (RP-693,
+                        // RP-1583).
                         || (d.get_bool("pk").unwrap_or(false)
-                            && d.get_str("name").is_ok_and(|n| n == *f))
+                            && d.get_str("name").is_ok_and(|n| written_bpchar_field(n) == *f))
                 })
                 .map(str::to_string),
             pg_type: Self::type_from_stored(d.get_str("type").ok()?, decl_oid),
@@ -736,7 +753,7 @@ impl TableDef {
             .filter(|c| c.pk && c.pg_type == "bpchar")
         {
             if c.is_written_bpchar_key() {
-                if let Some(v) = d.get(&c.name) {
+                if let Some(v) = d.get(c.field()) {
                     let key = trim(v);
                     d.insert(c.key_field(), key);
                 }
@@ -1131,17 +1148,30 @@ mod bpchar_key_tests {
     }
 
     #[test]
-    fn only_an_unsized_bpchar_under_a_plain_name_takes_the_layout() {
+    fn any_unsized_bpchar_key_takes_the_layout() {
         assert!(Column::new("a", "bpchar", true).takes_written_bpchar_key());
         let mut sized = Column::new("a", "bpchar", true);
         sized.typmod = 7;
         assert!(!sized.takes_written_bpchar_key());
-        for name in ["_id", "x.y", "$d", "__k"] {
-            assert!(
-                !Column::new(name, "bpchar", true).takes_written_bpchar_key(),
-                "{name}"
-            );
-        }
         assert!(!Column::new("a", "text", true).takes_written_bpchar_key());
+        // A name a filter cannot address keeps its value in a field of its
+        // own, and is still a written key (RP-1583).
+        for (name, field) in [
+            ("a", "a"),
+            ("_id", "\u{1}_id"),
+            ("x.y", "\u{1}x\u{1}y"),
+            ("$d", "\u{1}$d"),
+            ("__k", "\u{1}__k"),
+        ] {
+            let mut c = Column::new(name, "bpchar", true);
+            assert!(c.takes_written_bpchar_key(), "{name}");
+            c.set_key_field("_id");
+            assert_eq!(c.field(), field);
+            assert!(c.is_written_bpchar_key(), "{name}");
+            assert_eq!(c.key_field(), "_id");
+            let back = Column::from_document(&c.to_document()).unwrap();
+            assert!(back.is_written_bpchar_key(), "{name}");
+            assert_eq!(back.field(), field);
+        }
     }
 }
