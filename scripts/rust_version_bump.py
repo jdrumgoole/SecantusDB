@@ -49,8 +49,9 @@ CRATES = REPO / "crates"
 LINES = {"mdb": "secantusdb", "pg": "secantus-pg"}
 CANONICAL = CRATES / LINES["mdb"] / "Cargo.toml"
 
-# The crate a user installs for each line, as the docs name it.
-INSTALL_CRATE = {"mdb": "secantus-mdb", "pg": "secantus-pg"}
+# The crates a user installs for each line, as the docs name them: the server,
+# and on the MongoDB line its admin console (`secantus-mdb-admin`).
+INSTALL_CRATES = {"mdb": ("secantus-mdb", "secantus-admin"), "pg": ("secantus-pg",)}
 # The pages that print an install command. The changelog and the blog are
 # history; the site reads its version from the binary tag in pelicanconf.py,
 # which moves only once the binaries are published.
@@ -133,11 +134,13 @@ def _install_pin(crate: str, version: str | None = None) -> re.Pattern[str]:
 
 def bump_docs(old: str, new: str, line: str = "mdb", repo: Path = REPO) -> list[Path]:
     """Rewrite the install version the docs print for `line`; return files changed."""
-    pattern = _install_pin(INSTALL_CRATE[line], old)
+    patterns = [_install_pin(crate, old) for crate in INSTALL_CRATES[line]]
     changed = []
     for path in doc_files(repo):
         text = path.read_text(encoding="utf-8")
-        updated = pattern.sub(lambda m: m.group(1) + new, text)
+        updated = text
+        for pattern in patterns:
+            updated = pattern.sub(lambda m: m.group(1) + new, updated)
         if updated != text:
             path.write_text(updated, encoding="utf-8")
             changed.append(path)
@@ -147,14 +150,16 @@ def bump_docs(old: str, new: str, line: str = "mdb", repo: Path = REPO) -> list[
 def doc_mismatches(line: str = "mdb", repo: Path = REPO, crates: Path | None = None) -> list[str]:
     """Install commands in the docs naming a version other than the line's own."""
     want = current_version(crates or repo / "crates", line)
-    pattern = _install_pin(INSTALL_CRATE[line])
     found = []
     for path in doc_files(repo):
         text = path.read_text(encoding="utf-8")
-        for m in pattern.finditer(text):
-            if m.group(2) != want:
-                n = text.count("\n", 0, m.start(2)) + 1
-                found.append(f"{path.relative_to(repo)}:{n}: names {m.group(2)}, crate is {want}")
+        for crate in INSTALL_CRATES[line]:
+            for m in _install_pin(crate).finditer(text):
+                if m.group(2) != want:
+                    n = text.count("\n", 0, m.start(2)) + 1
+                    found.append(
+                        f"{path.relative_to(repo)}:{n}: names {m.group(2)}, crate is {want}"
+                    )
     return found
 
 
