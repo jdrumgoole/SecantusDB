@@ -4479,20 +4479,6 @@ a regression test.
       Measured on private 15.19 and 15.20 clusters.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns above an initplan's scan is a hashaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a key the primary key determines above an initplan's scan], tests/backlog/test_rp_explain_costs.py::test_plan[an initplan with a from is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a sum of a function call above an initplan's scan is priced]
       Backlog-ID: RP-440
-- [ ] **An index scan's Index Cond lists its column's quals in cost order.**
-      `explain select * from k where a in (1, 2, 3) and a < 10` prints
-      `Index Cond: ((a < 10) AND (a = ANY (...)))`; PostgreSQL 15.20 keeps
-      the WHERE's order, `((a = ANY ('{1,2,3}'::integer[])) AND (a <
-      10))`, and so `((a < 10) AND (a IS NOT NULL))` for `a < 10 and a is
-      not null`. `explain_scan_quals` sorts the conjuncts as a Filter's
-      (`order_qual_clauses` by cost, `order_scan_quals`), and
-      `quals_on_scan` takes the index's from that list; an index's quals
-      are `match_clauses_to_index`'s, the relation's `baserestrictinfo` in
-      the WHERE's order (equivalence-class constants put back after). The
-      Index Cond needs the conjuncts' written positions beside the sorted
-      list. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an index cond keeps the where's order]
-      Backlog-ID: RP-1787
 - [ ] **A min over an index declared DESC is unpriced.** Over `create
       index dd_x on dd (x desc)`, `min(x)` is left an unpriced Aggregate
       (`index_leads_ascending` declines it), where PostgreSQL 15.20 reads
@@ -4953,16 +4939,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
 EXPLAIN with costs, over analysed tables. The gap tests are in
 `tests/backlog/test_rp_found_rp1070.py`.
 
-- [ ] **OPEN -- EXPLAIN prints an indexed `= ANY` of an array as a
-      Filter.** Over `a(n int, b int)` indexed on `n`, 2,000 analysed rows
-      `i%200`, `n = any(array[1,2]::int[])` (or `any(array[1,2])`, or
-      `any('{1,2}'::int[])`) is a Bitmap Heap Scan at 15.20's costs
-      (`8.71..17.96 rows=20`), but its `Recheck Cond: (n = ANY
-      ('{1,2}'::integer[]))` is printed as a `Filter:` and its Bitmap Index
-      Scan has no `Index Cond`. The same IN list, `n in (1, 2)`, prints
-      both. A `text` column is the same. Only the plan's text differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_any_of_an_array_is_an_index_cond
-      Backlog-ID: RP-1804
 
 ## Found while working RP-1070 (2026-12-02)
 

@@ -347,17 +347,67 @@ fn operator_proof(pred: &str, clause: &str) -> bool {
 
 /// `predicate_implied_by_recurse` with `clauses` the AND of a scan's index
 /// quals: whether they prove `pred`.
-fn implied_recurse(pred: &str, clauses: &[&str]) -> bool {
+fn implied_recurse(pred: &str, clauses: &[&str], ors: &[Vec<String>]) -> bool {
     match bool_arms(pred) {
         // Every arm of an AND predicate must be proved.
-        Some((true, arms)) => arms.iter().all(|a| implied_recurse(a, clauses)),
+        Some((true, arms)) => arms.iter().all(|a| implied_recurse(a, clauses, ors)),
         // An OR predicate is proved by any arm.
-        Some((false, arms)) => arms.iter().any(|a| implied_recurse(a, clauses)),
-        // An atom is proved by any one clause (`AND-clause => atom`).
-        None => clauses
+        Some((false, arms)) => arms.iter().any(|a| implied_recurse(a, clauses, ors)),
+        // An `= ANY` of a constant array is an OR of its elements'
+        // equalities (`predicate_classify`), proved by any one.
+        None if any_arms(pred).is_some() => any_arms(pred)
+            .unwrap_or_default()
             .iter()
-            .any(|c| *c == pred || operator_proof(pred, c)),
+            .any(|a| implied_recurse(a, clauses, ors)),
+        // An atom is proved by any one clause (`AND-clause => atom`), or
+        // by an OR clause every arm of which proves it (`OR-clause =>
+        // atom`): an OR of no arm, an empty `= ANY`, is FALSE and proves
+        // anything.
+        None => {
+            clauses
+                .iter()
+                .any(|c| *c == pred || operator_proof(pred, c))
+                || ors
+                    .iter()
+                    .any(|arms| arms.iter().all(|a| a == pred || operator_proof(pred, a)))
+        }
     }
+}
+
+/// `predtest`'s `MAX_SAOP_ARRAY_SIZE`: a longer array is no OR to it.
+const MAX_SAOP_ARRAY_SIZE: usize = 100;
+
+/// `(x = ANY ('{e1,e2}'::T[]))`, a ScalarArrayOpExpr over a constant
+/// array, as the OR of `(x = 'e1'::T)` ... that `predicate_classify` reads
+/// it as (`CLASS_OR` through `arrayconst_startup_fn`). `None` for any
+/// other text, or an array with a NULL, a quoted or a nested element, or
+/// more than [`MAX_SAOP_ARRAY_SIZE`] of them.
+fn any_arms(text: &str) -> Option<Vec<String>> {
+    let body = text.strip_prefix('(')?.strip_suffix("))")?;
+    let (column, rest) = body.split_once(" = ANY ('")?;
+    Operand::parse(column).filter(|o| matches!(o, Operand::Column(_)))?;
+    let (literal, ty) = rest.split_once("'::")?;
+    let ty = ty.strip_suffix("[]")?;
+    let inner = literal.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let elems: Vec<&str> = inner.split(',').collect();
+    if elems.len() > MAX_SAOP_ARRAY_SIZE
+        || elems.iter().any(|e| {
+            e.is_empty()
+                || e.eq_ignore_ascii_case("null")
+                || e.contains(['"', '\\', '{', '}', '\''])
+        })
+    {
+        return None;
+    }
+    Some(
+        elems
+            .into_iter()
+            .map(|e| format!("({column} = '{e}'::{ty})"))
+            .collect(),
+    )
 }
 
 /// Whether the AND of `clauses` (a scan's index quals, each one an atom
@@ -377,7 +427,8 @@ pub fn implied_by(pred: &str, clauses: &[String]) -> bool {
     for c in clauses {
         flatten(c, &mut atoms);
     }
-    !atoms.is_empty() && implied_recurse(pred, &atoms)
+    let ors: Vec<Vec<String>> = atoms.iter().filter_map(|a| any_arms(a)).collect();
+    !atoms.is_empty() && implied_recurse(pred, &atoms, &ors)
 }
 
 #[cfg(test)]
@@ -387,6 +438,32 @@ mod tests {
     fn proves(clauses: &[&str], pred: &str) -> bool {
         let clauses: Vec<String> = clauses.iter().map(|c| c.to_string()).collect();
         implied_by(pred, &clauses)
+    }
+
+    #[test]
+    fn an_any_of_a_constant_array_is_an_or_of_its_elements() {
+        // An empty one is FALSE, which proves anything.
+        assert!(proves(
+            &["(b = ANY ('{}'::integer[]))"],
+            "((c)::text = 'x1'::text)"
+        ));
+        // Each element proves the predicate, so the OR does.
+        assert!(proves(&["(a = ANY ('{1,2}'::integer[]))"], "(a <> 7)"));
+        assert!(proves(&["(a = ANY ('{1,2}'::integer[]))"], "(a < 3)"));
+        assert!(!proves(&["(a = ANY ('{1,2}'::integer[]))"], "(a < 2)"));
+        assert!(proves(
+            &["(n = ANY ('{x1,x2}'::text[]))"],
+            "(n <> 'x3'::text)"
+        ));
+        assert!(!proves(
+            &["(n = ANY ('{x1,x2}'::text[]))"],
+            "(n <> 'x2'::text)"
+        ));
+        // A NULL element is no equality here.
+        assert!(!proves(&["(a = ANY ('{1,NULL}'::integer[]))"], "(a <> 7)"));
+        // As a predicate, the OR is proved by any one arm.
+        assert!(proves(&["(a = 1)"], "(a = ANY ('{1,2}'::integer[]))"));
+        assert!(!proves(&["(a = 3)"], "(a = ANY ('{1,2}'::integer[]))"));
     }
 
     #[test]
@@ -461,7 +538,8 @@ mod tests {
             &["(lower(b) = 'x'::text)"],
             "(lower(b) <> 'y'::text)"
         ));
-        assert!(!proves(&["(a = ANY ('{1,2}'::integer[]))"], "(a <> 7)"));
+        // An array that is no constant is no OR (`predicate_classify`).
+        assert!(!proves(&["(a = ANY (ARRAY[b, 2]))"], "(a <> 7)"));
         assert!(!proves(&["(a = 5)"], "(a IS NOT NULL)"));
         assert!(!proves(&[], "(a <> 7)"));
     }

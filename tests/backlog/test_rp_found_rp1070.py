@@ -302,7 +302,7 @@ def test_explain_folds_a_name_in_list(dsn: str) -> None:
     assert plans[3][1] == f'  Recheck Cond: (n = ANY (\'{{{"a" * 62},"a\\"b",""}}\'::name[]))'
 
 
-@pytest.mark.backlog("RP-1804")
+@pytest.mark.backlog_fixed("RP-1804")
 def test_explain_any_of_an_array_is_an_index_cond(dsn: str) -> None:
     """An indexed `= ANY` of an array is the Bitmap Heap Scan's Recheck
     Cond and its Bitmap Index Scan's Index Cond, as the same IN list's is."""

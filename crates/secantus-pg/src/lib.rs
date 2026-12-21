@@ -55799,6 +55799,7 @@ impl PgHandler {
                 explain::attach_scan_quals(
                     &mut tree,
                     &options.scan_quals,
+                    &options.scan_qual_ranks,
                     &options.scan_or_arms,
                     &index_columns,
                 );
