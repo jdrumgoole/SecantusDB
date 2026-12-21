@@ -758,14 +758,14 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "secantus-compressors"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-core"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "chrono",
@@ -781,14 +781,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-icu"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-storage"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "bson",
  "flate2",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wiredtiger-sys"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "cc",
  "cmake",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wt"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 dependencies = [
  "secantus-compressors",
  "secantus-wiredtiger-sys",

@@ -167,6 +167,9 @@ def lock_failures(crates: Path = CRATES) -> list[str]:
             cwd=lock.parent,
             capture_output=True,
             text=True,
+            # cargo's JSON is UTF-8; the Windows default codec is not.
+            encoding="utf-8",
+            errors="replace",
         )
         if proc.returncode != 0:
             # --offline can fail only for want of a download, which is not a
@@ -176,6 +179,8 @@ def lock_failures(crates: Path = CRATES) -> list[str]:
                 cwd=lock.parent,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         if proc.returncode != 0:
             last = (proc.stderr.strip().splitlines() or ["?"])[-1]
