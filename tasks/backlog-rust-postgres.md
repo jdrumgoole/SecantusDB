@@ -2916,19 +2916,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a fixed outer key under a computed select list hashes the preserved side]
       Backlog-ID: RP-2029
 
-- [ ] **`pg_get_expr` of an integer column's DEFAULT past `int4`'s range
-      prints a bare number.** `create table ty (a int default 5000000000)`
-      prints `'5000000000'::bigint` on PostgreSQL 15.20 (`make_const` types
-      the literal `int8`, and the assignment coercion to `int4` is not
-      printed) and `5000000000` here. The value does not fold into the
-      column's type, so this server keeps it as an EXPRESSION default
-      (`default_expr`), which `pg_attrdef` prints as stored; RP-1599's
-      `const_default_sql` covers only defaults that folded. An INSERT
-      taking it is `integer out of range` on both. Found while working
-      RP-1599.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an integer column default past int4 prints as a bigint]
-      Backlog-ID: RP-2031
-
 - [ ] **A join that probes a primary key is unpriced beside a second
       equality, and through a Memoize.** RP-1317 draws the `Nested Loop
       Left Join` into `k_pkey` for one column equality, and since
@@ -4365,16 +4352,6 @@ a regression test.
       RP-423. Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a tsquery constant prints as its output]
       Backlog-ID: RP-1781
-- [ ] **A call of `length` over a tsvector prints its argument cast to
-      text.** `explain select * from w where length(c::tsvector) = 1`
-      prints `Filter: (length(((c)::tsvector)::text) = 1)`, and EXPLAIN
-      VERBOSE's `Output:` the same, though the call runs
-      `length(tsvector)` (it answers 1 a row, as 15.20 does); PostgreSQL
-      15.20 prints `length((c)::tsvector)`. The deparse
-      (`secantus-pgplan/src/ruleutils.rs`) takes the text overload. The
-      estimate matches since RP-423. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a call over a tsvector prints no cast to text]
-      Backlog-ID: RP-1782
 - [ ] **Planning a cast to tsquery sends the empty-query NOTICE.**
       EXPLAIN or PREPARE of `select * from w where numnode(c::tsquery) =
       1`, and EXPLAIN of `select numnode(c::tsquery) from w`, send four
@@ -4730,42 +4707,6 @@ of whose branches are of the domain (`domain_scope.rs`).
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
 Rust server over the same statements. The gap tests are in
 `tests/backlog/test_rp_found_rp1341.py`.
-
-- [ ] **ON UPDATE CASCADE into a column of the child's PRIMARY KEY is
-      XX000.** With `ch (x int references p on update cascade, n int,
-      primary key (x, n))`, updating the parent's key re-keys the child's
-      row on 15.20, and goes on to the tables that reference `ch`. Here it
-      is `Performing an update on the path '_id.x' would modify the
-      immutable field '_id'` and nothing changes (an int key, composite or
-      not, and a `bpchar` one). `apply_referential_action`'s `reset` writes
-      the key with `update_rows`; it needs `rekey_rows`, and then
-      `check_referencing_updates` on the child's old and new rows. The
-      action runs BEFORE the parent's row is written, so a key that
-      references itself, or two tables that reference each other, would
-      recurse without end: the order of the writes has to be PostgreSQL's
-      (the row first, then the triggers).
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_cascade_reaches_a_child_primary_key_column
-      Backlog-ID: RP-1580
-
-- [ ] **A parent key changed only in its trailing blanks fires no ON UPDATE
-      action.** `update p set a = 'k    '` over a `bpchar` key holding
-      `'k  '` cascades the new value to the child on 15.20, and under ON
-      UPDATE RESTRICT is 23503: `ri_KeysEqual` compares the parent's key
-      bytewise. Here `check_referencing_updates` compares the trimmed keys
-      and stops. NO ACTION must still pass, as the new key still matches
-      the child (`ri_Check_Pk_Match`). Do the item above first: a cascade
-      into a child's key column would turn from a no-op into its XX000.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_parent_key_changed_only_in_its_blanks_cascades, tests/backlog/test_rp_found_rp1341.py::test_a_restricted_key_changed_only_in_its_blanks_is_refused
-      Backlog-ID: RP-1581
-
-- [ ] **MERGE's WHEN MATCHED misses a `bpchar` row whose blanks differ.**
-      `merge into c using d on c.a = d.a when matched then update ...` over
-      `'m'` and `'m  '` is `MERGE 1` on 15.20 and changes nothing here, on
-      a plain column and on a single-column key; the same join in a SELECT
-      or an UPDATE ... FROM matches. A composite key whose blanks differ
-      was matched (one case measured). The cause is not traced.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_merge_updates_a_row_matched_without_its_blanks
-      Backlog-ID: RP-1582
 
 - [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
       blanks.** `create table c ("x.y" bpchar, b bpchar, primary key

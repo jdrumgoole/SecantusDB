@@ -285,10 +285,10 @@ def test_a_correlated_bpchar_text_equality_is_texteq(conn: psycopg.Connection) -
     assert got[4] == [(10, 1), (20, None)]
 
 
-@pytest.mark.backlog("RP-1580")
+@pytest.mark.backlog_fixed("RP-1580")
 def test_a_cascade_reaches_a_child_primary_key_column(conn: psycopg.Connection) -> None:
     """ON UPDATE CASCADE into a column of the child's PRIMARY KEY re-keys
-    the child's row on 15.20, and cascades on from it; here it is XX000."""
+    the child's row on 15.20, and cascades on from it; it was XX000."""
     got = _run(
         conn,
         "create table p (a int primary key)",
@@ -304,9 +304,50 @@ def test_a_cascade_reaches_a_child_primary_key_column(conn: psycopg.Connection) 
     assert got[6:] == ["UPDATE 1", [(2, 1)], [(2, 1)]]
 
 
-@pytest.mark.backlog("RP-1581")
+@pytest.mark.backlog_fixed("RP-1580")
+def test_a_cascade_into_a_single_column_child_key_is_restricted_below(
+    conn: psycopg.Connection,
+) -> None:
+    """A cascade re-keying a child's one-column key meets the grandchild's
+    ON UPDATE RESTRICT, which refuses it, on 15.20; nothing moves."""
+    got = _run(
+        conn,
+        "create table p (a int primary key)",
+        "create table ch (x int primary key references p on update cascade)",
+        "create table s (x int references ch on update restrict)",
+        "insert into p values (1)",
+        "insert into ch values (1)",
+        "insert into s values (1)",
+        "update p set a = 2",
+        "select * from p",
+        "select * from ch",
+    )
+    assert got[6:] == [
+        ("23503", 'Key (x)=(1) is still referenced from table "s".'),
+        [(1,)],
+        [(1,)],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1580")
+def test_a_cascade_rekeys_a_bpchar_child_key(conn: psycopg.Connection) -> None:
+    """A `bpchar` child key takes the parent's new value as written."""
+    got = _run(
+        conn,
+        "create table p (a bpchar primary key)",
+        "create table ch (x bpchar references p on update cascade, n int, primary key (x, n))",
+        "insert into p values ('k')",
+        "insert into ch values ('k', 1)",
+        "update p set a = 'm  '",
+        "select x || '|', octet_length(x), n from ch",
+    )
+    assert got[4:] == ["UPDATE 1", [("m|", 3, 1)]]
+
+
+@pytest.mark.backlog_fixed("RP-1581")
 def test_a_parent_key_changed_only_in_its_blanks_cascades(conn: psycopg.Connection) -> None:
-    """`ri_KeysEqual` compares the parent's key bytewise on 15.20."""
+    """`ri_KeysEqual` compares the parent's key bytewise on 15.20; the
+    trimmed keys used to compare equal here and nothing cascaded."""
     got = _run(
         conn,
         "create table p (a bpchar primary key)",
@@ -319,11 +360,11 @@ def test_a_parent_key_changed_only_in_its_blanks_cascades(conn: psycopg.Connecti
     assert got[4:] == ["UPDATE 1", [(5,)]]
 
 
-@pytest.mark.backlog("RP-1581")
+@pytest.mark.backlog_fixed("RP-1581")
 def test_a_restricted_key_changed_only_in_its_blanks_is_refused(
     conn: psycopg.Connection,
 ) -> None:
-    """ON UPDATE RESTRICT refuses that change on 15.20 too."""
+    """ON UPDATE RESTRICT refuses that change on 15.20 too; it used to pass."""
     got = _run(
         conn,
         "create table p (a bpchar primary key)",
@@ -333,6 +374,30 @@ def test_a_restricted_key_changed_only_in_its_blanks_is_refused(
         "update p set a = 'k '",
     )
     assert got[4] == ("23503", 'Key (a)=(k) is still referenced from table "ch".')
+
+
+@pytest.mark.backlog_fixed("RP-1581")
+def test_no_action_passes_and_set_null_acts_on_a_blanks_only_change(
+    conn: psycopg.Connection,
+) -> None:
+    """NO ACTION passes (`ri_Check_Pk_Match` finds the new key) and SET
+    NULL nulls the child, on 15.20."""
+    got = _run(
+        conn,
+        "create table p (a bpchar primary key)",
+        "create table ch (x bpchar references p)",
+        "create table c (a bpchar primary key)",
+        "create table d (x bpchar references c on update set null)",
+        "insert into p values ('k')",
+        "insert into ch values ('k')",
+        "insert into c values ('k')",
+        "insert into d values ('k')",
+        "update p set a = 'k '",
+        "select octet_length(a) from p",
+        "update c set a = 'k '",
+        "select x is null from d",
+    )
+    assert got[8:] == ["UPDATE 1", [(2,)], "UPDATE 1", [(True,)]]
 
 
 @pytest.mark.backlog_fixed("RP-1579")
@@ -354,10 +419,11 @@ def test_a_failed_alter_table_leaves_the_rows_alone(conn: psycopg.Connection) ->
     ]
 
 
-@pytest.mark.backlog("RP-1582")
+@pytest.mark.backlog_fixed("RP-1582")
 def test_merge_updates_a_row_matched_without_its_blanks(conn: psycopg.Connection) -> None:
     """`merge ... on c.a = d.a when matched` over `'m'` and `'m  '` updates
-    the row on 15.20; here nothing is matched."""
+    the row on 15.20; here nothing was matched: the join under it compared
+    the stored values bytewise."""
     got = _run(
         conn,
         "create table c (a bpchar, v int)",
@@ -368,6 +434,21 @@ def test_merge_updates_a_row_matched_without_its_blanks(conn: psycopg.Connection
         "select v from c",
     )
     assert got[4:] == ["MERGE 1", [(7,)]]
+
+
+@pytest.mark.backlog_fixed("RP-1582")
+def test_a_join_on_bpchar_columns_ignores_their_blanks(conn: psycopg.Connection) -> None:
+    """A two-table join listing its columns, ON `bpchar` = `bpchar`, is
+    `bpchareq`: 15.20 matches `'m'` to `'m  '` (RP-1582)."""
+    got = _run(
+        conn,
+        "create table c (a bpchar, v int)",
+        "create table d (a bpchar, w int)",
+        "insert into c values ('m', 20)",
+        "insert into d values ('m  ', 1)",
+        "select c.v, d.w from c join d on c.a = d.a",
+    )
+    assert got[4] == [(20, 1)]
 
 
 @pytest.mark.backlog("RP-1583")
@@ -394,3 +475,21 @@ def test_a_primary_keys_definition_prints_its_include(conn: psycopg.Connection) 
         " where conrelid in ('c'::regclass, 'd'::regclass)",
     )
     assert got[3] == [("PRIMARY KEY (a) INCLUDE (v)",)] * 2
+
+
+@pytest.mark.backlog_fixed("RP-1581")
+def test_a_blanks_only_cascade_into_a_child_key_keeps_its_blanks(
+    conn: psycopg.Connection,
+) -> None:
+    """The cascade writes the child's key as written on 15.20; the trimmed
+    key field is unchanged, so the row keeps its key."""
+    got = _run(
+        conn,
+        "create table p (a bpchar primary key)",
+        "create table ch (x bpchar references p on update cascade, primary key (x))",
+        "insert into p values ('k')",
+        "insert into ch values ('k')",
+        "update p set a = 'k '",
+        "select octet_length(x) from ch",
+    )
+    assert got[4:] == ["UPDATE 1", [(2,)]]

@@ -3139,12 +3139,17 @@ impl<'a> Printer<'a> {
             let want = match arg_type {
                 Some(t) => {
                     let own = self.typ(a)?;
-                    // `char(n)` has its own length functions (bpcharlen).
-                    let bpchar_ok = own == "bpchar"
-                        && matches!(
-                            name.as_str(),
+                    // `char(n)` has its own length functions (bpcharlen), and
+                    // `length` / `octet_length` have bytea and bit overloads,
+                    // `length` a tsvector one (pg_proc): no cast to text.
+                    let bpchar_ok = matches!(
+                        (own.as_str(), name.as_str()),
+                        (
+                            "bpchar",
                             "length" | "char_length" | "character_length" | "octet_length"
-                        );
+                        ) | ("bytea" | "bit" | "varbit", "length" | "octet_length")
+                            | ("tsvector", "length")
+                    );
                     if bpchar_ok {
                         ""
                     } else if i == 0 || is_stringish(&own) {

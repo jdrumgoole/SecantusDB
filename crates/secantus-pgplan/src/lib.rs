@@ -11206,7 +11206,7 @@ fn plan_alter_action(
                         .inspect_err(|_| set_error_unpositioned())?;
                     sql = match &cooked {
                         DefaultSpec::Value(v) => constant_default_sql(raw, &column.pg_type, v),
-                        DefaultSpec::Expr(_) => ruleutils_default(raw),
+                        DefaultSpec::Expr(_) => literal_expr_default_sql(raw),
                     };
                     Some(cooked)
                 }
@@ -12023,7 +12023,10 @@ fn plan_added_column(
                         column.set_default_sql(constant_default_sql(raw, &ty, &v));
                         column.default = Some(bpchar_default_as_written(&column, raw, v));
                     }
-                    DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
+                    DefaultSpec::Expr(e) => {
+                        column.set_default_expr(Some(e));
+                        column.set_default_sql(literal_expr_default_sql(raw));
+                    }
                 }
             }
             Ok(CT::ConstrPrimary) => {
@@ -12410,6 +12413,19 @@ fn constant_default_sql(node: &pg_query::protobuf::Node, ty: &str, value: &Bson)
     ruleutils_default(node).or_else(|| const_default_sql(node, ty, value))
 }
 
+/// How ruleutils prints a column DEFAULT written as a bare number literal
+/// that does not fold into the column's type (`5000000000` for an `int`
+/// column): `cookDefault` keeps the literal's own Const (`make_const`
+/// types it `int8` or `numeric`) under an assignment coercion ruleutils
+/// does not print, so `pg_get_expr` shows `'5000000000'::bigint` (measured
+/// on PostgreSQL 15.20; RP-2031). `None` for any other expression.
+fn literal_expr_default_sql(node: &pg_query::protobuf::Node) -> Option<String> {
+    match node.node.as_ref()? {
+        N::AConst(_) => const_default_sql(node, "", &Bson::Null),
+        _ => None,
+    }
+}
+
 pub enum DefaultSpec {
     Value(Bson),
     Expr(String),
@@ -12442,7 +12458,10 @@ fn tag_domain_column(
                 column.set_default_sql(constant_default_sql(&raw, underlying, &v));
                 column.default = Some(v);
             }
-            DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
+            DefaultSpec::Expr(e) => {
+                column.set_default_expr(Some(e));
+                column.set_default_sql(literal_expr_default_sql(&raw));
+            }
         }
     }
     // Follows the domain's default until the column sets one of its own.
@@ -12623,7 +12642,11 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             if let Some(c) = def.columns.iter_mut().find(|c| c.name == *column) {
                 c.default = value.clone();
                 c.set_default_expr(expr.clone());
-                c.set_default_sql(if value.is_some() { sql.clone() } else { None });
+                c.set_default_sql(if value.is_some() || expr.is_some() {
+                    sql.clone()
+                } else {
+                    None
+                });
                 if *from_domain {
                     c.extra.insert("default_from_domain", true);
                 } else {
@@ -16519,7 +16542,10 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                 column.set_default_sql(constant_default_sql(&raw, &underlying, &v));
                 column.default = Some(bpchar_default_as_written(column, &raw, v));
             }
-            DefaultSpec::Expr(e) => column.set_default_expr(Some(e)),
+            DefaultSpec::Expr(e) => {
+                column.set_default_expr(Some(e));
+                column.set_default_sql(literal_expr_default_sql(&raw));
+            }
         }
     }
     // Two unnamed foreign keys over the same columns are told apart the
@@ -35353,6 +35379,25 @@ fn plan_join_select(
     };
     let ldef = side_def(&left_sub, &left.0);
     let rdef = side_def(&right_sub, &right.0);
+    // An ON over a `bpchar` column is `bpchareq` (or `texteq` over its
+    // `rtrim1` cast), blind to trailing blanks; this path compares the
+    // stored values as they are, so `'m'` met no `'m  '` (RP-1582). The
+    // general join planner resolves the operator and its operands' casts.
+    if let Some((l, r)) = &on {
+        let bpchar_side = |(alias, col): &(String, String)| {
+            [(&left.1, &ldef), (&right.1, &rdef)]
+                .iter()
+                .filter(|(a, _)| alias.is_empty() || *a == alias)
+                .any(|(_, d)| {
+                    d.as_ref()
+                        .and_then(|d| d.column(col))
+                        .is_some_and(|c| c.pg_type == "character" || is_bpchar_type(&c.pg_type))
+                })
+        };
+        if bpchar_side(l) || bpchar_side(r) {
+            return Err(Error::Unsupported("a join on a bpchar column".into()));
+        }
+    }
     // WHERE: one predicate, or an AND of several, each `alias.col <op> const`
     // or `NOT alias.col`. Evaluated now against the constants, each read as
     // its column's type first, as a one-table filter reads it: an untyped
