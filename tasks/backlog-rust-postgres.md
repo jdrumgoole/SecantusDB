@@ -6822,18 +6822,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       pulled up here read one table (RP-411).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an exists over a join is pulled up]
       Backlog-ID: RP-1635
-- [ ] **An equality repeated with and without its table's name is two
-      clauses.** Over an analysed `g (x int, y text)`, `explain select g.y,
-      k.b from g join k on g.x = k.a and x = k.a` prints `Hash Cond: ((g.x
-      = k.a) AND (g.x = k.a))` and `rows=1`; PostgreSQL 15.20 prints `Hash
-      Join (cost=27.50..45.14 rows=1000 width=6)`, `Hash Cond: (g.x =
-      k.a)`. With one spelling in the ON and the other in the WHERE the
-      join is unpriced. `drop_redundant_equalities` compares the names as
-      written, where `process_equivalence` compares the resolved columns;
-      resolving a bare name there must respect a CTE's name and an
-      ambiguous one's 42702. The rows are right.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an on equality repeated by its bare name], tests/backlog/test_rp_explain_costs.py::test_plan[an on's bare equality repeated by the where]
-      Backlog-ID: RP-1638
 
 ## Found while working RP-1361 (2026-12-01)
 

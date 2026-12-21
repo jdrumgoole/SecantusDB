@@ -5747,19 +5747,29 @@ pub(crate) fn drop_redundant_equalities(
             .filter_map(|n| optype::type_in_statement(s, n, lookup))
             .any(|t| never_mergejoinable(&t))
     };
+    // A bare column is matched as the column it names (RP-1638), as
+    // `process_equivalence` compares resolved Vars: by its one owner among
+    // the scope's stored tables (`colNameToVar`). With a CTE, which may
+    // shadow a table's name, or anything but stored tables in scope, a bare
+    // name stays as written; one two tables have is left for its 42702.
+    let ctes = s.with_clause.is_some();
+    let scope = |items: &[&pg_query::protobuf::Node]| -> Option<Vec<(String, TableDef)>> {
+        let mut tables = Vec::new();
+        (!ctes && items.iter().all(|i| stored_tables(i, lookup, &mut tables))).then_some(tables)
+    };
     let mut from = Vec::new();
     let mut above = SeenEqualities::default();
     for (i, item) in s.from_clause.iter().enumerate() {
-        let (folded, seen) = fold_on_repeats(item, &never_merges);
+        let (folded, seen) = fold_on_repeats(item, &never_merges, &scope);
         if let Some(folded) = folded {
             from.push((i, folded));
         }
         above = above.beside(seen);
     }
-    let kept = s
-        .where_clause
-        .as_deref()
-        .and_then(|w| above.keep(w, &never_merges));
+    let kept = s.where_clause.as_deref().and_then(|w| {
+        let tables = scope(&s.from_clause.iter().collect::<Vec<_>>());
+        above.keep(w, &never_merges, &|c| bare_owner(tables.as_deref(), c))
+    });
     if from.is_empty() && kept.is_none() {
         return None;
     }
@@ -5810,6 +5820,7 @@ impl SeenEqualities {
         &mut self,
         quals: &pg_query::protobuf::Node,
         never_merges: &dyn Fn(&pg_query::protobuf::Node) -> bool,
+        owner: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Vec<pg_query::protobuf::Node>> {
         let mut conjuncts = Vec::new();
         split_and(quals, &mut conjuncts);
@@ -5817,7 +5828,7 @@ impl SeenEqualities {
         let mut kept = Vec::with_capacity(conjuncts.len());
         let mut dropped = false;
         for c in conjuncts {
-            if let Some((pair, qualifiers)) = equality_pair(c) {
+            if let Some((pair, qualifiers)) = equality_pair(c, owner) {
                 if own.contains(&pair) || self.pairs.contains(&pair) {
                     if !never_merges(c) {
                         dropped = true;
@@ -5846,6 +5857,7 @@ impl SeenEqualities {
 fn fold_on_repeats(
     item: &pg_query::protobuf::Node,
     never_merges: &dyn Fn(&pg_query::protobuf::Node) -> bool,
+    scope: &ScopeTables<'_>,
 ) -> (Option<pg_query::protobuf::Node>, SeenEqualities) {
     use pg_query::protobuf::JoinType;
     let j = match item.node.as_ref() {
@@ -5867,7 +5879,9 @@ fn fold_on_repeats(
         }
     };
     let side = |n: Option<&pg_query::protobuf::Node>| {
-        n.map_or_else(Default::default, |n| fold_on_repeats(n, never_merges))
+        n.map_or_else(Default::default, |n| {
+            fold_on_repeats(n, never_merges, scope)
+        })
     };
     let (larg, mut left) = side(j.larg.as_deref());
     let (rarg, mut right) = side(j.rarg.as_deref());
@@ -5881,7 +5895,11 @@ fn fold_on_repeats(
     }
     let mut seen = left.beside(right);
     let quals = match j.quals.as_deref() {
-        Some(q) if kind == Ok(JoinType::JoinInner) => seen.keep(q, never_merges),
+        Some(q) if kind == Ok(JoinType::JoinInner) => {
+            // An ON sees only its own join's relations.
+            let tables = scope(&[item]);
+            seen.keep(q, never_merges, &|c| bare_owner(tables.as_deref(), c))
+        }
         _ => None,
     };
     if let Some(alias) = j.alias.as_ref() {
@@ -5909,13 +5927,28 @@ fn fold_on_repeats(
     (Some(node), seen)
 }
 
+/// The stored tables, by alias, that the FROM items given put in scope;
+/// `None` when anything else is there.
+type ScopeTables<'a> = dyn Fn(&[&pg_query::protobuf::Node]) -> Option<Vec<(String, TableDef)>> + 'a;
+
+/// The one table among `tables` (by alias) that has the column `col`;
+/// `None` when no table, or more than one, does, or the scope is unknown.
+fn bare_owner(tables: Option<&[(String, TableDef)]>, col: &str) -> Option<String> {
+    let mut owners = tables?.iter().filter(|(_, def)| def.column(col).is_some());
+    let (alias, _) = owners.next()?;
+    owners.next().is_none().then(|| alias.clone())
+}
+
 /// The two members an `=` conjunct puts in an equivalence class, in one
 /// order whichever way round it is written, with each of their columns'
 /// qualifier (`None` for a bare or schema-qualified one). `None` for any
 /// other conjunct, for two operands that read no column (compared once, at
 /// plan time) and for `x = x`.
 #[allow(clippy::type_complexity)]
-fn equality_pair(c: &pg_query::protobuf::Node) -> Option<((String, String), Vec<Option<String>>)> {
+fn equality_pair(
+    c: &pg_query::protobuf::Node,
+    owner: &dyn Fn(&str) -> Option<String>,
+) -> Option<((String, String), Vec<Option<String>>)> {
     let Some(N::AExpr(e)) = c.node.as_ref() else {
         return None;
     };
@@ -5926,8 +5959,8 @@ fn equality_pair(c: &pg_query::protobuf::Node) -> Option<((String, String), Vec<
         return None;
     }
     let (mut l, mut r, mut qualifiers) = (String::new(), String::new(), Vec::new());
-    equality_member(e.lexpr.as_deref()?, &mut l, &mut qualifiers)?;
-    equality_member(e.rexpr.as_deref()?, &mut r, &mut qualifiers)?;
+    equality_member(e.lexpr.as_deref()?, &mut l, &mut qualifiers, owner)?;
+    equality_member(e.rexpr.as_deref()?, &mut r, &mut qualifiers, owner)?;
     if qualifiers.is_empty() || l == r {
         return None;
     }
@@ -5944,6 +5977,7 @@ fn equality_member(
     n: &pg_query::protobuf::Node,
     out: &mut String,
     qualifiers: &mut Vec<Option<String>>,
+    owner: &dyn Fn(&str) -> Option<String>,
 ) -> Option<()> {
     use std::fmt::Write;
     match n.node.as_ref()? {
@@ -5956,11 +5990,16 @@ fn equality_member(
                     _ => None,
                 })
                 .collect::<Option<_>>()?;
-            write!(out, "col:{parts:?}").ok()?;
-            qualifiers.push(match parts.as_slice() {
+            let qualifier = match parts.as_slice() {
                 [q, _] => Some((*q).to_string()),
+                [col] => owner(col),
                 _ => None,
-            });
+            };
+            match (parts.as_slice(), &qualifier) {
+                ([col], Some(q)) => write!(out, "col:{:?}", [q.as_str(), col]).ok()?,
+                _ => write!(out, "col:{parts:?}").ok()?,
+            }
+            qualifiers.push(qualifier);
         }
         N::AConst(c) if !c.isnull => write!(out, "const:{:?}", c.val).ok()?,
         N::ParamRef(p) => write!(out, "param:{}", p.number).ok()?,
@@ -5970,20 +6009,20 @@ fn equality_member(
             // A modifier is a constant with a location of its own.
             let mut mods = String::new();
             for m in std::mem::take(&mut ty.typmods) {
-                equality_member(&m, &mut mods, &mut Vec::new())?;
+                equality_member(&m, &mut mods, &mut Vec::new(), owner)?;
                 mods.push(',');
             }
             write!(out, "cast:{ty:?}[{mods}](").ok()?;
-            equality_member(t.arg.as_deref()?, out, qualifiers)?;
+            equality_member(t.arg.as_deref()?, out, qualifiers, owner)?;
             out.push(')');
         }
         N::AExpr(e) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
             write!(out, "op:{:?}(", e.name).ok()?;
             if let Some(l) = e.lexpr.as_deref() {
-                equality_member(l, out, qualifiers)?;
+                equality_member(l, out, qualifiers, owner)?;
             }
             out.push(',');
-            equality_member(e.rexpr.as_deref()?, out, qualifiers)?;
+            equality_member(e.rexpr.as_deref()?, out, qualifiers, owner)?;
             out.push(')');
         }
         _ => return None,
@@ -7540,6 +7579,49 @@ mod tests {
             };
             assert_eq!(drop_redundant_equalities(s, &|_| None), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_bare_name_is_matched_as_the_column_it_names() {
+        // RP-1638: `g (x, y)`, `k (a, b)`, `h (x)`.
+        let lookup = |name: &str| {
+            let cols: &[&str] = match name {
+                "g" => &["x", "y"],
+                "k" => &["a", "b"],
+                "h" => &["x"],
+                _ => return None,
+            };
+            Some(TableDef::new(
+                name,
+                cols.iter()
+                    .map(|c| secantus_pgcatalog::Column::new(c, "int4", false))
+                    .collect(),
+            ))
+        };
+        let folds = |sql: &str| {
+            let parsed = pg_query::parse(sql).unwrap().protobuf;
+            let Some(N::SelectStmt(s)) =
+                parsed.stmts[0].stmt.as_ref().and_then(|n| n.node.as_ref())
+            else {
+                panic!("a SELECT");
+            };
+            drop_redundant_equalities(s, &lookup).is_some()
+        };
+        assert!(folds("select 1 from g join k on g.x = k.a and x = k.a"));
+        assert!(folds("select 1 from g join k on x = k.a where g.x = k.a"));
+        assert!(folds("select 1 from g join k on g.x = k.a where k.a = x"));
+        // Two tables have `x`: PostgreSQL's 42702 stays.
+        assert!(!folds(
+            "select 1 from g join k on g.x = k.a, h where x = k.a"
+        ));
+        // A CTE may shadow a table's name.
+        assert!(!folds(
+            "with g as (select 1 as z) select 1 from g join k on g.x = k.a and x = k.a"
+        ));
+        // An ON sees only its own join, where `x` is `h`'s alone.
+        assert!(!folds(
+            "select 1 from (h join k on x = k.a) join g on g.x = k.a"
+        ));
     }
 
     #[test]
