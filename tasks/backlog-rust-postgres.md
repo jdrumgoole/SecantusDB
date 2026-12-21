@@ -4719,15 +4719,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1341.py::test_a_parent_key_changed_only_in_its_blanks_cascades, tests/backlog/test_rp_found_rp1341.py::test_a_restricted_key_changed_only_in_its_blanks_is_refused
       Backlog-ID: RP-1581
 
-- [ ] **MERGE's WHEN MATCHED misses a `bpchar` row whose blanks differ.**
-      `merge into c using d on c.a = d.a when matched then update ...` over
-      `'m'` and `'m  '` is `MERGE 1` on 15.20 and changes nothing here, on
-      a plain column and on a single-column key; the same join in a SELECT
-      or an UPDATE ... FROM matches. A composite key whose blanks differ
-      was matched (one case measured). The cause is not traced.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_merge_updates_a_row_matched_without_its_blanks
-      Backlog-ID: RP-1582
-
 - [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
       blanks.** `create table c ("x.y" bpchar, b bpchar, primary key
       ("x.y", b))` keeps `b`'s blanks and not `"x.y"`'s; 15.20 keeps both.

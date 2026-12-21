@@ -35379,6 +35379,25 @@ fn plan_join_select(
     };
     let ldef = side_def(&left_sub, &left.0);
     let rdef = side_def(&right_sub, &right.0);
+    // An ON over a `bpchar` column is `bpchareq` (or `texteq` over its
+    // `rtrim1` cast), blind to trailing blanks; this path compares the
+    // stored values as they are, so `'m'` met no `'m  '` (RP-1582). The
+    // general join planner resolves the operator and its operands' casts.
+    if let Some((l, r)) = &on {
+        let bpchar_side = |(alias, col): &(String, String)| {
+            [(&left.1, &ldef), (&right.1, &rdef)]
+                .iter()
+                .filter(|(a, _)| alias.is_empty() || *a == alias)
+                .any(|(_, d)| {
+                    d.as_ref()
+                        .and_then(|d| d.column(col))
+                        .is_some_and(|c| c.pg_type == "character" || is_bpchar_type(&c.pg_type))
+                })
+        };
+        if bpchar_side(l) || bpchar_side(r) {
+            return Err(Error::Unsupported("a join on a bpchar column".into()));
+        }
+    }
     // WHERE: one predicate, or an AND of several, each `alias.col <op> const`
     // or `NOT alias.col`. Evaluated now against the constants, each read as
     // its column's type first, as a one-table filter reads it: an untyped

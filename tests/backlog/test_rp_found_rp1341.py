@@ -394,10 +394,11 @@ def test_a_failed_alter_table_leaves_the_rows_alone(conn: psycopg.Connection) ->
     ]
 
 
-@pytest.mark.backlog("RP-1582")
+@pytest.mark.backlog_fixed("RP-1582")
 def test_merge_updates_a_row_matched_without_its_blanks(conn: psycopg.Connection) -> None:
     """`merge ... on c.a = d.a when matched` over `'m'` and `'m  '` updates
-    the row on 15.20; here nothing is matched."""
+    the row on 15.20; here nothing was matched: the join under it compared
+    the stored values bytewise."""
     got = _run(
         conn,
         "create table c (a bpchar, v int)",
@@ -408,6 +409,21 @@ def test_merge_updates_a_row_matched_without_its_blanks(conn: psycopg.Connection
         "select v from c",
     )
     assert got[4:] == ["MERGE 1", [(7,)]]
+
+
+@pytest.mark.backlog_fixed("RP-1582")
+def test_a_join_on_bpchar_columns_ignores_their_blanks(conn: psycopg.Connection) -> None:
+    """A two-table join listing its columns, ON `bpchar` = `bpchar`, is
+    `bpchareq`: 15.20 matches `'m'` to `'m  '` (RP-1582)."""
+    got = _run(
+        conn,
+        "create table c (a bpchar, v int)",
+        "create table d (a bpchar, w int)",
+        "insert into c values ('m', 20)",
+        "insert into d values ('m  ', 1)",
+        "select c.v, d.w from c join d on c.a = d.a",
+    )
+    assert got[4] == [(20, 1)]
 
 
 @pytest.mark.backlog("RP-1583")
