@@ -6453,19 +6453,6 @@ a bare expression. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1380.py`.
 
-- [ ] **ALTER COLUMN TYPE and CREATE TYPE AS take a shell type.**
-      `alter table t alter column a type s.sh` over a shell `s.sh` is 42804
-      `column "a" cannot be cast automatically to type s.sh` here, and
-      `create type s.co as (a s.sh)` succeeds. PostgreSQL 15.20 looks both
-      types up (`ATPrepAlterColumnType`, `BuildDescForRelation` through
-      `DefineCompositeType`) and refuses the shell with no position: 42704
-      `type "s.sh" is only a shell`, and `s.sh[]` is 42704 `type "s.sh[]"
-      does not exist`. `refuse_shell_column_type` in `secantus-pgplan` is
-      the CREATE TABLE / ADD COLUMN check, positioned; these two want it
-      unpositioned, ALTER COLUMN TYPE's in the prep pass (before any
-      command runs).
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_shell_type_refused_by_alter_column_type_and_composite
-      Backlog-ID: RP-1869
 - [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
       `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
       does not exist` here; PostgreSQL 15.20 transforms the table elements

@@ -8034,6 +8034,9 @@ fn plan_node(
                     .type_name
                     .as_ref()
                     .ok_or_else(|| Error::Parse("composite field without a type".into()))?;
+                // `BuildDescForRelation` looks the type up (`typenameTypeIdAndMod`)
+                // and refuses a shell, with no position (RP-1869).
+                refuse_shell_type(tn)?;
                 fields.push((cd.colname.clone(), type_name_of(tn)));
                 typmods.push(declared_typmod(tn));
                 // `DefineCompositeType` builds the descriptor with
@@ -9711,10 +9714,22 @@ fn written_bare(tn: &pg_query::protobuf::TypeName, bare: &str) -> bool {
 /// location: 42704 `type "s.sh" is only a shell`, and for `s.sh[]`, which
 /// a shell does not have, 42704 `type "s.sh[]" does not exist` (RP-1380).
 fn refuse_shell_column_type(tn: &pg_query::protobuf::TypeName) -> Result<()> {
+    if shell_as_written(tn).is_none() {
+        return Ok(());
+    }
+    let e = refuse_shell_type(tn);
+    set_error_location(tn.location);
+    e
+}
+
+/// [`refuse_shell_column_type`]'s answer with no position, as
+/// `typenameTypeIdAndMod` gives it where no parse state carries one
+/// (`ATPrepAlterColumnType`, `DefineCompositeType`; RP-1869).
+fn refuse_shell_type(tn: &pg_query::protobuf::TypeName) -> Result<()> {
     let Some(name) = shell_as_written(tn) else {
         return Ok(());
     };
-    set_error_location(tn.location);
+    set_error_unpositioned();
     Err(Error::UndefinedObject(if tn.array_bounds.is_empty() {
         format!("type \"{name}\" is only a shell")
     } else {
@@ -11397,6 +11412,11 @@ fn plan_alter_action(
                     "type \"{}\" does not exist",
                     pgtypes::user_type_catalog_name(&ty)
                 )));
+            }
+            // `typenameTypeIdAndMod` refuses a shell, with no position
+            // (RP-1869).
+            if let Some(tn) = cd.type_name.as_ref() {
+                refuse_shell_type(tn)?;
             }
             // `USING <expr>` computes the new value from the row instead of
             // casting the old one, so the automatic-cast rule does not apply.

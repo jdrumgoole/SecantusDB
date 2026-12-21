@@ -136,11 +136,11 @@ def test_if_not_exists_skip_notices(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1869")
+@pytest.mark.backlog_fixed("RP-1869")
 def test_shell_type_refused_by_alter_column_type_and_composite(dsn: str) -> None:
-    """ALTER COLUMN ... TYPE a shell is 42804 `column "a" cannot be cast
-    automatically to type s1380.sh` here, and CREATE TYPE ... AS with a
-    shell attribute succeeds. PostgreSQL looks both types up
+    """ALTER COLUMN ... TYPE a shell was 42804 `column "a" cannot be cast
+    automatically to type s1380.sh`, and CREATE TYPE ... AS with a
+    shell attribute succeeded. PostgreSQL looks both types up
     (`ATPrepAlterColumnType`, `BuildDescForRelation`) and refuses a shell,
     with no position: 42704 `is only a shell`, and its array does not
     exist."""
