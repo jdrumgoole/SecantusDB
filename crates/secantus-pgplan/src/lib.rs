@@ -640,6 +640,8 @@ pub enum Statement {
         options: SequenceOptions,
         if_not_exists: bool,
         temp: bool,
+        /// `CREATE UNLOGGED SEQUENCE`: `relpersistence` `u`.
+        unlogged: bool,
     },
     /// `DROP SEQUENCE`.
     DropSequence {
@@ -13199,6 +13201,7 @@ fn plan_create_sequence(c: &pg_query::protobuf::CreateSeqStmt) -> Result<Stateme
         options: plan_sequence_options(&c.options)?,
         if_not_exists: c.if_not_exists,
         temp: c.sequence.as_ref().is_some_and(|r| r.relpersistence == "t"),
+        unlogged: c.sequence.as_ref().is_some_and(|r| r.relpersistence == "u"),
     })
 }
 

@@ -358,10 +358,10 @@ def test_the_public_schema_exists_to_create_schema(rust_pg: Any) -> None:
     assert got == [(False, 0), "42P06"]
 
 
-@pytest.mark.backlog("RP-1715")
+@pytest.mark.backlog_fixed("RP-1715")
 def test_a_sequence_keeps_its_persistence(rust_pg: Any) -> None:
     """A temporary sequence is `t` and an unlogged one `u`, and neither's
-    `nextval` takes an xid. Here both are stored as permanent."""
+    `nextval` takes an xid. Both were stored as permanent."""
     with rust_pg.connect() as c:
         c.execute("drop sequence if exists pu1418")
         c.execute("create unlogged sequence pu1418")

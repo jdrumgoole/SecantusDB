@@ -29783,7 +29783,19 @@ impl PgHandler {
                         f("relowner"),
                         Bson::Int64(owner_oid(s.get_str("owner").ok())),
                     );
-                    d.insert(f("relpersistence"), "p");
+                    // A temporary sequence lives in its session's
+                    // `pg_temp_N`; an unlogged one says so in its doc.
+                    let persistence = if secantus_pgplan::schemas::split_key(&name)
+                        .0
+                        .starts_with("pg_temp_")
+                    {
+                        "t"
+                    } else if s.get_bool("unlogged").unwrap_or(false) {
+                        "u"
+                    } else {
+                        "p"
+                    };
+                    d.insert(f("relpersistence"), persistence);
                     d.insert(f("relrowsecurity"), false);
                     d.insert(f("relforcerowsecurity"), false);
                     d.insert(f("relispartition"), false);
@@ -40095,6 +40107,10 @@ impl PgHandler {
             .0
             .starts_with("pg_temp_")
         {
+            return false;
+        }
+        // `RelationNeedsWAL` reads the sequence's own persistence.
+        if doc.get_bool("unlogged").unwrap_or(false) {
             return false;
         }
         doc.get_str("owned_by")
@@ -53120,6 +53136,7 @@ impl PgHandler {
                 options,
                 if_not_exists,
                 temp,
+                unlogged,
             } => {
                 self.ensure_collection(SEQUENCE_COLLECTION)?;
                 if self.sequence_doc(&name)?.is_some() {
@@ -53152,6 +53169,9 @@ impl PgHandler {
                 let mut doc = Self::new_sequence_doc(&name, &options)?;
                 doc.insert("oid", self.mint_global_oids(1)?);
                 doc.insert("owner", self.current_role_name());
+                if unlogged {
+                    doc.insert("unlogged", true);
+                }
                 let doc = self.create_sequence_storage(doc, "could not create the sequence")?;
                 // Planning reads the catalog outside the transaction, so a
                 // sequence this block created is named to it by the overlay

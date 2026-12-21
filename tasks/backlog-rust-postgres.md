@@ -5321,15 +5321,6 @@ tests are in `tests/backlog/test_rp_found_rp860.py`.
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, where
 every test in `tests/backlog/test_rp_found_rp1418.py` passes.
 
-- [ ] **A temporary or unlogged sequence is stored as a permanent one.**
-      `pg_class.relpersistence` is `p` where PostgreSQL has `t` and `u`. A
-      temporary one is told by its schema and goes with its session, but
-      nothing keeps UNLOGGED, so an unlogged one's `nextval` and `setval`
-      take an xid (`sequence_needs_wal` knows the persistence of the table
-      a sequence belongs to, not its own).
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_keeps_its_persistence
-      Backlog-ID: RP-1715
-
 - [ ] **A sequence's CACHE is recorded and not applied.** PostgreSQL
       gives each session CACHE values at a time (`SeqTable`'s `last` and
       `cached`), so two sessions taking turns at a CACHE 5 sequence get 1, 6,
