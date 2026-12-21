@@ -6507,21 +6507,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[enable_hashjoin off makes a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[enable_material off makes no materialize]
       Backlog-ID: RP-1999
 
-## Found while working RP-1449 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1449.py`.
-
-- [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
-      by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
-      `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints
-      `(x + y)`; here the column is NULL. The catalog keeps each key
-      expression's SQL in `partition_by.columns` (flagged by
-      `partition_by.expression`), so the text is there; the tree, and
-      `pg_get_expr` over it, are what is missing.
-      Verify: tests/backlog/test_rp_found_rp1449.py::test_partexprs_holds_a_key_expression
-      Backlog-ID: RP-1965
-
 ## Found while working RP-1295 (2026-11-30)
 
 Measured on a private PostgreSQL 15.20 cluster over the gap tests'

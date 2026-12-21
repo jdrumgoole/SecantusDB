@@ -28437,6 +28437,7 @@ impl PgHandler {
                     secantus_pgcatalog::Column::new("partattrs", "int2vector", false),
                     secantus_pgcatalog::Column::new("partclass", "oidvector", false),
                     secantus_pgcatalog::Column::new("partcollation", "oidvector", false),
+                    secantus_pgcatalog::Column::new("partexprs", "pg_node_tree", false),
                 ],
             )),
             "pg_views" => Some(TableDef::new(
@@ -31434,6 +31435,24 @@ impl PgHandler {
                             |v: Vec<i64>| Bson::Array(v.into_iter().map(Bson::Int64).collect());
                         d.insert(f("partclass"), oids(classes));
                         d.insert(f("partcollation"), oids(collations));
+                        // `partexprs`: the expression keys' trees, in key
+                        // order, NULL when every key is a column. This
+                        // server keeps a `pg_node_tree` as the text
+                        // `pg_get_expr` prints (as `indexprs`, `adbin`), and
+                        // a list prints comma-separated, as ruleutils does.
+                        let exprs: Vec<String> = secantus_pgplan::partitions::table_key_entries(t)
+                            .into_iter()
+                            .filter(|(_, expression)| *expression)
+                            .map(|(k, _)| secantus_pgplan::ruleutils::expr_def(&k, t).unwrap_or(k))
+                            .collect();
+                        d.insert(
+                            f("partexprs"),
+                            if exprs.is_empty() {
+                                Bson::Null
+                            } else {
+                                Bson::String(exprs.join(", "))
+                            },
+                        );
                         Some(d)
                     })
                     .collect()

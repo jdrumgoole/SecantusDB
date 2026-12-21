@@ -189,10 +189,10 @@ def test_alter_partition_key_to_an_unknown_type_is_42p16(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1965")
+@pytest.mark.backlog_fixed("RP-1965")
 def test_partexprs_holds_a_key_expression(dsn: str) -> None:
     """`pg_partitioned_table.partexprs` is the key expressions' trees, which
-    `pg_get_expr` prints; here it is NULL."""
+    `pg_get_expr` prints; it was NULL."""
     assert _answers(
         dsn,
         [
@@ -206,5 +206,36 @@ def test_partexprs_holds_a_key_expression(dsn: str) -> None:
         "DROP TABLE",
         "CREATE TABLE",
         [("1 0", "(x + y)")],
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1965")
+def test_partexprs_is_null_for_column_keys_and_lists_expressions(dsn: str) -> None:
+    """`partexprs` is NULL when every key is a column, and a list of the
+    expression keys (`pg_get_expr` prints a list comma-separated) when
+    there are several."""
+    assert _answers(
+        dsn,
+        [
+            "drop table if exists c1965",
+            "drop table if exists m1965",
+            "create table c1965 (x int) partition by list (x)",
+            "create table m1965 (x int, y int) partition by range (abs(y), x, (x + y))",
+            "select partattrs::text, pg_get_expr(partexprs, partrelid)"
+            " from pg_partitioned_table where partrelid = 'c1965'::regclass",
+            "select partattrs::text, pg_get_expr(partexprs, partrelid)"
+            " from pg_partitioned_table where partrelid = 'm1965'::regclass",
+            "drop table c1965",
+            "drop table m1965",
+        ],
+    ) == [
+        "DROP TABLE",
+        "DROP TABLE",
+        "CREATE TABLE",
+        "CREATE TABLE",
+        [("1", None)],
+        [("0 1 0", "abs(y), (x + y)")],
+        "DROP TABLE",
         "DROP TABLE",
     ]
