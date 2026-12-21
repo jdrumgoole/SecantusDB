@@ -155,10 +155,12 @@ impl PgHandler {
                 None,
             ));
         }
-        if matches!(target, "pg_catalog" | "information_schema" | "pg_toast") {
+        // `CheckSetNamespace`'s TOAST check; `pg_catalog` and
+        // `information_schema` take a relation like any other schema.
+        if target == "pg_toast" || old_schema == "pg_toast" {
             return Err(error(
                 "0A000",
-                format!("moving a relation into schema \"{target}\" is not supported"),
+                "cannot move objects into or out of TOAST schema".into(),
                 None,
             ));
         }

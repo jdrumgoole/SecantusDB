@@ -20,11 +20,12 @@ import pytest
 from tests.backlog.test_rp_batch26 import _dsn
 
 
-@pytest.mark.backlog("RP-1845")
+@pytest.mark.backlog_fixed("RP-1845")
 def test_a_toast_table_is_named_by_regclass_and_readable(rust_pg: object) -> None:
-    """PostgreSQL resolves a TOAST table by its qualified name and prints
-    its oid as that name; a superuser can read it (empty here, as nothing
-    has been moved out of line)."""
+    """A TOAST table's oid printed bare, `to_regclass` of its qualified
+    name was NULL and reading it was 42P01: PostgreSQL resolves it by that
+    name and a superuser can read it (empty here, as nothing has been moved
+    out of line) (RP-1845)."""
     with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
         c.execute("drop table if exists rp_toast_named")
         c.execute("create table rp_toast_named (a int, b text)")
@@ -46,6 +47,40 @@ def test_a_toast_table_is_named_by_regclass_and_readable(rust_pg: object) -> Non
         finally:
             c.execute("drop table if exists rp_toast_named")
     assert (got, count) == ((name, toast), (0,))
+
+
+@pytest.mark.backlog_fixed("RP-1845")
+def test_a_toast_table_is_found_only_in_its_schema(rust_pg: object) -> None:
+    """A `pg_toast_<n>` no table has, or a TOAST table's bare name while
+    `pg_toast` is off the path, is 42P01 by the name as written, as
+    PostgreSQL 15.20 answers; with `pg_toast` on the path the bare name
+    reads it."""
+    with psycopg.connect(_dsn(rust_pg) + " dbname=postgres", autocommit=True) as c:
+        c.execute("drop table if exists rp_toast_path")
+        c.execute("create table rp_toast_path (b text)")
+        try:
+            (oid,) = c.execute(
+                "select oid from pg_class where relname = 'rp_toast_path'"
+            ).fetchone()  # type: ignore[misc]
+            got = []
+            for q in (
+                "select count(*) from pg_toast.pg_toast_999999999",
+                f"select count(*) from pg_toast_{oid}",
+            ):
+                try:
+                    got.append(c.execute(q).fetchone())
+                except psycopg.Error as e:
+                    got.append((e.sqlstate, str(e).splitlines()[0]))
+            c.execute("set search_path = pg_toast, public")
+            got.append(c.execute(f"select count(*) from pg_toast_{oid}").fetchone())
+        finally:
+            c.execute("reset search_path")
+            c.execute("drop table if exists rp_toast_path")
+    assert got == [
+        ("42P01", 'relation "pg_toast.pg_toast_999999999" does not exist'),
+        ("42P01", f'relation "pg_toast_{oid}" does not exist'),
+        (0,),
+    ]
 
 
 # What `alter table rk1 rename to rk2` leaves of the table's other

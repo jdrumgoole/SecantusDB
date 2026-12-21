@@ -172,10 +172,10 @@ def test_path_type_in_operator_and_aggregate(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1928")
+@pytest.mark.backlog_fixed("RP-1928")
 def test_create_operator_checks_the_function_signature(rust_pg: Any) -> None:
     """CREATE OPERATOR looks its FUNCTION up by the operand types, so a
-    function over other types is 42883 (it was made)."""
+    function over other types was 42883 (it had been made)."""
     check(
         rust_pg,
         [

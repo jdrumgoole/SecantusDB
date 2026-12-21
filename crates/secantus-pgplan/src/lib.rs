@@ -8034,6 +8034,9 @@ fn plan_node(
                     .type_name
                     .as_ref()
                     .ok_or_else(|| Error::Parse("composite field without a type".into()))?;
+                // `BuildDescForRelation` looks the type up (`typenameTypeIdAndMod`)
+                // and refuses a shell, with no position (RP-1869).
+                refuse_shell_type(tn)?;
                 fields.push((cd.colname.clone(), type_name_of(tn)));
                 typmods.push(declared_typmod(tn));
                 // `DefineCompositeType` builds the descriptor with
@@ -9711,10 +9714,22 @@ fn written_bare(tn: &pg_query::protobuf::TypeName, bare: &str) -> bool {
 /// location: 42704 `type "s.sh" is only a shell`, and for `s.sh[]`, which
 /// a shell does not have, 42704 `type "s.sh[]" does not exist` (RP-1380).
 fn refuse_shell_column_type(tn: &pg_query::protobuf::TypeName) -> Result<()> {
+    if shell_as_written(tn).is_none() {
+        return Ok(());
+    }
+    let e = refuse_shell_type(tn);
+    set_error_location(tn.location);
+    e
+}
+
+/// [`refuse_shell_column_type`]'s answer with no position, as
+/// `typenameTypeIdAndMod` gives it where no parse state carries one
+/// (`ATPrepAlterColumnType`, `DefineCompositeType`; RP-1869).
+fn refuse_shell_type(tn: &pg_query::protobuf::TypeName) -> Result<()> {
     let Some(name) = shell_as_written(tn) else {
         return Ok(());
     };
-    set_error_location(tn.location);
+    set_error_unpositioned();
     Err(Error::UndefinedObject(if tn.array_bounds.is_empty() {
         format!("type \"{name}\" is only a shell")
     } else {
@@ -11397,6 +11412,11 @@ fn plan_alter_action(
                     "type \"{}\" does not exist",
                     pgtypes::user_type_catalog_name(&ty)
                 )));
+            }
+            // `typenameTypeIdAndMod` refuses a shell, with no position
+            // (RP-1869).
+            if let Some(tn) = cd.type_name.as_ref() {
+                refuse_shell_type(tn)?;
             }
             // `USING <expr>` computes the new value from the row instead of
             // casting the old one, so the automatic-cast rule does not apply.
@@ -15919,6 +15939,14 @@ fn expand_table_like(
     let mut elts = Vec::new();
     for e in &c.table_elts {
         let Some(N::TableLikeClause(like)) = e.node.as_ref() else {
+            // `transformCreateStmt` transforms the elements in order, so a
+            // column written before a LIKE has its type resolved first: a
+            // shell there is refused ahead of the LIKE's relation (RP-1871).
+            if let Some(N::ColumnDef(cd)) = e.node.as_ref() {
+                if let Some(tn) = cd.type_name.as_ref() {
+                    refuse_shell_column_type(tn)?;
+                }
+            }
             elts.push(e.clone());
             continue;
         };
@@ -18271,7 +18299,20 @@ fn is_boolean_type(t: &str) -> bool {
 /// Before this the server coerced the text through the column's parser, so
 /// the psycopg binary-format string that PostgreSQL rejects was stored.
 fn check_assignment_type(column: &Column, node: &pg_query::protobuf::Node) -> Result<()> {
-    check_assignment_type_at(column, node).inspect_err(|e| {
+    check_assignment_type_in(column, node, None)
+}
+
+/// `check_assignment_type` for an expression that may read the columns of
+/// `def` (an UPDATE's SET list): an operator over them has the type its
+/// operator says (`set a = t || 'x'` is `text`, `set a = 1 > 0` is
+/// `boolean`), refused before any row is read as `transformAssignedExpr`
+/// does (RP-1839).
+fn check_assignment_type_in(
+    column: &Column,
+    node: &pg_query::protobuf::Node,
+    def: Option<&TableDef>,
+) -> Result<()> {
+    check_assignment_type_at(column, node, def).inspect_err(|e| {
         // PostgreSQL's cursor is at the expression (`exprLocation`): a
         // cast's `::`, a call's name.
         if matches!(e, Error::DatatypeMismatch(_)) {
@@ -18378,8 +18419,12 @@ fn expr_location(node: &pg_query::protobuf::Node) -> Option<i32> {
     }
 }
 
-fn check_assignment_type_at(column: &Column, node: &pg_query::protobuf::Node) -> Result<()> {
-    let from = match declared_expression_type(node) {
+fn check_assignment_type_at(
+    column: &Column,
+    node: &pg_query::protobuf::Node,
+    def: Option<&TableDef>,
+) -> Result<()> {
+    let from = match declared_expression_type(node).or_else(|| operator_result_type(node, def)) {
         Some(t) => t,
         // A function call or SQL value function has a known result type
         // (`SET n = now()` is 42804 over an integer column); a value-derived
@@ -18396,6 +18441,71 @@ fn check_assignment_type_at(column: &Column, node: &pg_query::protobuf::Node) ->
         },
     };
     assignable(column, &from, "expression")
+}
+
+/// The result type of a built-in operator expression whose type its
+/// operator fixes, as parse analysis resolves it: a comparison, a boolean
+/// connective or test is `boolean`, and `||` over a string (or an untyped
+/// literal) and anything but an array, `jsonb`, `bytea`, a bit string or a
+/// text-search type is `text` (`textcat` / `textanycat` / `anytextcat`).
+/// `None` when the type is not fixed that way, or an operand's type is not
+/// known here; the assignment is then left to the coercion as before.
+fn operator_result_type(node: &pg_query::protobuf::Node, def: Option<&TableDef>) -> Option<String> {
+    use pg_query::protobuf::AExprKind as K;
+    match node.node.as_ref()? {
+        N::BoolExpr(_) | N::NullTest(_) | N::BooleanTest(_) => Some("bool".to_string()),
+        N::AExpr(e) => {
+            let op = operator_name(e).ok()?;
+            if user_ops::defines(op) {
+                return None;
+            }
+            let kind = K::try_from(e.kind).ok()?;
+            match kind {
+                K::AexprDistinct | K::AexprNotDistinct => return Some("bool".to_string()),
+                K::AexprOp => {}
+                _ => return None,
+            }
+            match op {
+                "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => Some("bool".to_string()),
+                "||" => {
+                    let operand = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+                        let n = n?;
+                        match n.node.as_ref()? {
+                            N::AConst(c)
+                                if matches!(
+                                    c.val,
+                                    Some(pg_query::protobuf::a_const::Val::Sval(_))
+                                ) =>
+                            {
+                                Some("unknown".to_string())
+                            }
+                            N::ColumnRef(c) => {
+                                def?.column(&column_ref_name(c)?).map(|c| c.pg_type.clone())
+                            }
+                            N::TypeCast(_) => declared_expression_type(n),
+                            N::AExpr(_) => operator_result_type(n, def),
+                            _ => None,
+                        }
+                    };
+                    let (l, r) = (operand(e.lexpr.as_deref())?, operand(e.rexpr.as_deref())?);
+                    let other = |t: &str| {
+                        t.ends_with("[]")
+                            || matches!(
+                                t,
+                                "jsonb" | "bytea" | "bit" | "varbit" | "tsvector" | "tsquery"
+                            )
+                            || user_composite(t).is_some()
+                            || domains::user_domain(t).is_some()
+                    };
+                    let stringy = |t: &str| t == "unknown" || is_string_type(t);
+                    (!other(&l) && !other(&r) && (stringy(&l) || stringy(&r)))
+                        .then(|| "text".to_string())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// A column DEFAULT must be assignable to its column, typed by the
@@ -42004,7 +42114,11 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
         // there, stored `information_schema.name`.
         Some("information_schema") => system_relation("information_schema", name)
             .or_else(|| user(&format!("information_schema.{name}"), Some(false))),
-        Some(s @ "pg_toast") => system_relation(s, name),
+        // A user table's TOAST table is stored `pg_toast.pg_toast_<oid>`
+        // (RP-1845).
+        Some(s @ "pg_toast") => {
+            system_relation(s, name).or_else(|| user(&format!("pg_toast.{name}"), Some(false)))
+        }
         // A table in another schema is stored under `schema.name`.
         Some(s) => user(&format!("{s}.{name}"), Some(false)),
     }
@@ -47448,6 +47562,7 @@ pub fn catalog_param_types_opt(
             tables
                 .iter()
                 .find_map(|t| column_type(t, ColumnRef::Name(&bare)))
+                .or_else(|| subselect_column_type(&parsed, &bare))
         };
         for (node, _, _, _) in parsed.nodes() {
             match node {
@@ -47461,12 +47576,28 @@ pub fn catalog_param_types_opt(
                         | (Some(N::ParamRef(p)), Some(N::ColumnRef(c))) => Some((c, p)),
                         _ => None,
                     };
-                    if let Some((c, p)) = pair {
+                    // `col = any($1)`: the parameter is an array, which
+                    // the column's type is not.
+                    let plain = e.kind == pg_query::protobuf::AExprKind::AexprOp as i32;
+                    if let Some((c, p)) = pair.filter(|_| plain) {
                         let i = usize::try_from(p.number)
                             .ok()
                             .and_then(|n| n.checked_sub(1));
+                        // The column's own type where the operator takes it
+                        // on both sides (a comparison, arithmetic); else the
+                        // one `oper` resolves for it, if any: `int ~~ $1` has
+                        // no operator, so `$1` stays unknown.
+                        let op = e.name.last().and_then(|n| match n.node.as_ref() {
+                            Some(N::String(s)) => Some(s.sval.as_str()),
+                            _ => None,
+                        });
+                        let known_left = matches!(l, Some(N::ColumnRef(_)));
+                        let ty = named_column_type(c).and_then(|t| match op {
+                            Some("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") | None => Some(t),
+                            Some(op) => crate::funcsig::unknown_operand_type(op, &t, known_left),
+                        });
                         if let Some(slot @ None) = i.and_then(|i| inferred.get_mut(i)) {
-                            *slot = named_column_type(c);
+                            *slot = ty;
                         }
                     }
                     // An operand of a known type gives an unknown one the
@@ -47481,6 +47612,9 @@ pub fn catalog_param_types_opt(
                         _ => None,
                     });
                     for (known_left, (this, other)) in [(false, (l, r)), (true, (r, l))] {
+                        if !plain {
+                            continue;
+                        }
                         let Some(N::ParamRef(p)) = this else {
                             continue;
                         };
@@ -47608,6 +47742,53 @@ pub fn catalog_param_types_opt(
         }
     }
     inferred
+}
+
+/// The type of column `name` of a subquery or VALUES list in FROM, where
+/// its first row (or its target) is a numeric constant or a cast:
+/// `k + $1` over `(values (1)) s(k)` makes `$1` an integer, as `k` is
+/// (RP-1810). `None` for anything it cannot type from the tree alone.
+fn subselect_column_type(parsed: &pg_query::protobuf::ParseResult, name: &str) -> Option<String> {
+    let typed = |n: &pg_query::protobuf::Node| match n.node.as_ref()? {
+        N::AConst(c) => numeric_const_type(c),
+        N::TypeCast(tc) => tc.type_name.as_ref().map(type_name_of),
+        _ => None,
+    };
+    parsed.nodes().into_iter().find_map(|(node, _, _, _)| {
+        let pg_query::NodeRef::RangeSubselect(rs) = node else {
+            return None;
+        };
+        let Some(N::SelectStmt(sel)) = rs.subquery.as_deref()?.node.as_ref() else {
+            return None;
+        };
+        let aliases: Vec<&str> = rs
+            .alias
+            .as_ref()
+            .map(|a| {
+                a.colnames
+                    .iter()
+                    .filter_map(|c| match c.node.as_ref() {
+                        Some(N::String(s)) => Some(s.sval.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let by_alias = aliases.iter().position(|a| *a == name);
+        if let Some(Some(N::List(row))) = sel.values_lists.first().map(|r| r.node.as_ref()) {
+            return typed(row.items.get(by_alias?)?);
+        }
+        let targets: Vec<&pg_query::protobuf::ResTarget> = sel
+            .target_list
+            .iter()
+            .filter_map(|t| match t.node.as_ref() {
+                Some(N::ResTarget(rt)) => Some(&**rt),
+                _ => None,
+            })
+            .collect();
+        let at = by_alias.or_else(|| targets.iter().position(|rt| rt.name == name))?;
+        typed(targets.get(at)?.val.as_deref()?)
+    })
 }
 
 /// The type a numeric constant has (`make_const`): `integer` within int4,
@@ -49588,6 +49769,31 @@ pub(crate) fn eval_binary(op: &str, lhs: Bson, rhs: Bson) -> Result<Bson> {
     // NULL propagates through every operator here (PG: `1 + NULL` is NULL).
     if lhs == Bson::Null || rhs == Bson::Null {
         return Ok(Bson::Null);
+    }
+    // The LIKE operators by name, as `x LIKE ANY (...)` reaches them
+    // (`textlike` / `byteasubstrlike`, with the default `\` escape).
+    if let Some((insensitive, negated)) = match op {
+        "~~" => Some((false, false)),
+        "!~~" => Some((false, true)),
+        "~~*" => Some((true, false)),
+        "!~~*" => Some((true, true)),
+        _ => None,
+    } {
+        match (&lhs, &rhs) {
+            (Bson::String(s), Bson::String(p)) => {
+                let m = like_match::like_match(s, p, Some('\\'), insensitive)?;
+                return Ok(Bson::Boolean(m != negated));
+            }
+            (Bson::Binary(_), _) | (_, Bson::Binary(_)) if !insensitive => {
+                let m = like_match::like_match_bytes(
+                    &bytea::parse(&lhs)?,
+                    &bytea::parse(&rhs)?,
+                    Some(b'\\'),
+                )?;
+                return Ok(Bson::Boolean(m != negated));
+            }
+            _ => {}
+        }
     }
     // An infinite date or timestamp (stored as its text) plus or minus a
     // finite interval or day count is itself, as PostgreSQL's extreme values
@@ -51652,7 +51858,7 @@ fn plan_update(
         } else {
             &**val
         };
-        check_assignment_type(column, val)?;
+        check_assignment_type_in(column, val, Some(&def))?;
         check_assigned_literal(column, val, params)?;
         // An assignment through a user cast (`AS ASSIGNMENT` / `AS
         // IMPLICIT`): the value is cast to the column's type, which the
@@ -61461,4 +61667,24 @@ fn schema_elements(
         buckets[bucket].push(sql);
     }
     Ok((buckets.into_iter().flatten().collect(), foreign))
+}
+
+#[cfg(test)]
+mod like_any_tests {
+    use super::*;
+
+    /// `x LIKE ANY (array)` compares each element with `~~` by name, which
+    /// the ANY evaluator reaches through `eval_binary`.
+    #[test]
+    fn like_any_matches_each_element_by_pattern() {
+        let arr = |v: &[&str]| Bson::Array(v.iter().map(|s| Bson::String((*s).into())).collect());
+        let any = |op: &str, l: &str, r: &[&str], is_any: bool| {
+            eval_scalar_array_const(op, Bson::String(l.into()), arr(r), is_any).unwrap()
+        };
+        assert_eq!(any("~~", "v1", &["x", "v_"], true), Bson::Boolean(true));
+        assert_eq!(any("~~", "v1", &["x", "y"], true), Bson::Boolean(false));
+        assert_eq!(any("~~*", "V1", &["v%"], true), Bson::Boolean(true));
+        assert_eq!(any("!~~", "v1", &["x%", "y"], false), Bson::Boolean(true));
+        assert_eq!(any("~~", "a%", &["a\\%"], true), Bson::Boolean(true));
+    }
 }

@@ -412,8 +412,9 @@ pub fn split_key(key: &str) -> (String, String) {
     }
     if let Some((s, n)) = key.split_once('.') {
         if is_user_schema(s)
-            || matches!(s, "pg_catalog" | "information_schema")
+            || matches!(s, "pg_catalog" | "information_schema" | "pg_toast")
             || s.starts_with("pg_temp_")
+            || s.starts_with("pg_toast_temp_")
         {
             return (s.to_string(), n.to_string());
         }
@@ -486,6 +487,26 @@ fn path_is_trivial(path: &[String]) -> bool {
         && path.iter().position(|s| s == "pg_catalog") < path.iter().position(|s| s == "public")
         && !path.iter().any(|s| s == "information_schema")
         && !session_has_temp()
+        && !catalog_holds_user_relations()
+}
+
+/// Has a user moved a relation into `pg_catalog` (RP-1853)? A bare name
+/// may then be one, found there before `public`, so no path is trivial.
+fn catalog_holds_user_relations() -> bool {
+    thread_local! {
+        /// The answer for the resolve epoch it was computed at, as
+        /// [`session_has_temp`] keeps its own.
+        static MEMO: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let epoch = resolve_epoch();
+    if let Some((e, has)) = MEMO.with(std::cell::Cell::get) {
+        if e == epoch {
+            return has;
+        }
+    }
+    let has = RELATION_KEYS.with(|k| k.borrow().any_with_prefix("pg_catalog."));
+    MEMO.with(|m| m.set(Some((epoch, has))));
+    has
 }
 
 /// Is a bare `name` one of `information_schema`'s own views, reached on the
@@ -565,7 +586,18 @@ pub fn user_in_information_schema(schema: &str, name: &str) -> bool {
 /// key: what a user made in `information_schema`, or a `public` relation
 /// named as a `pg_catalog` one (RP-1657)?
 fn keyed_in_builtin(schema: &str, name: &str) -> bool {
-    user_in_information_schema(schema, name) || (schema == "public" && public_shadows_catalog(name))
+    user_in_information_schema(schema, name)
+        || (schema == "public" && public_shadows_catalog(name))
+        || user_in_pg_catalog(name)
+}
+
+/// Is `pg_catalog.name` a relation a user moved into `pg_catalog`
+/// (`ALTER ... SET SCHEMA pg_catalog`, RP-1853)? It is stored under its
+/// `pg_catalog.name` key, as a user schema's relation is; a system
+/// catalog of the name keeps the bare key and wins.
+pub fn user_in_pg_catalog(name: &str) -> bool {
+    crate::system_relation("pg_catalog", name).is_none()
+        && relation_exists(&format!("pg_catalog.{name}"))
 }
 
 /// Is `schema.name` a `public` relation the client named and `public` does
@@ -580,7 +612,7 @@ fn missing_in_public(schema: &str, name: &str) -> bool {
     AS_SENT.with(std::cell::Cell::get)
         && match schema {
             "public" => !relation_exists(&relation_key("public", name)),
-            "pg_catalog" => crate::not_a_pg_catalog_relation(name),
+            "pg_catalog" => crate::not_a_pg_catalog_relation(name) && !user_in_pg_catalog(name),
             _ => false,
         }
 }
@@ -1402,6 +1434,12 @@ pub(crate) fn resolve_regclass_literals_in(node: &mut N) -> Result<()> {
     Ok(())
 }
 
+/// Is `name` a TOAST table's, `pg_toast_<oid>`?
+fn is_toast_table_name(name: &str) -> bool {
+    name.strip_prefix("pg_toast_")
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// PostgreSQL's answer for a relation no schema on the path holds.
 fn not_on_path(name: &str, location: i32) -> Error {
     if location >= 0 {
@@ -1492,6 +1530,9 @@ pub fn resolve_unqualified(name: &str) -> String {
             // named later), its relation wins a `public` one of the name.
             if public_shadows_catalog(name) {
                 return name.to_string();
+            }
+            if user_in_pg_catalog(name) {
+                return format!("pg_catalog.{name}");
             }
             continue;
         }
@@ -2019,6 +2060,24 @@ pub fn qualify(node: &mut N) -> Result<()> {
             {
                 return Err(not_on_path(&r.relname, r.location));
             }
+            // A TOAST table is found only in its own schema (RP-1845): the
+            // virtual relation that reads it answers any `pg_toast_<n>`.
+            if !ctes.contains(&r.relname) && is_toast_table_name(&r.relname) {
+                let found = if r.schemaname.is_empty() {
+                    path.iter()
+                        .any(|s| crate::relation_oid(Some(s), &r.relname).is_some())
+                } else {
+                    crate::relation_oid(Some(&r.schemaname), &r.relname).is_some()
+                };
+                if !found {
+                    let written = if r.schemaname.is_empty() {
+                        r.relname.clone()
+                    } else {
+                        format!("{}.{}", r.schemaname, r.relname)
+                    };
+                    return Err(not_on_path(&written, r.location));
+                }
+            }
             let bare = r.relname.clone();
             if let Some(s) = qualify_reference(r, &ctes, trivial) {
                 if !schemas.contains(&s) {
@@ -2398,6 +2457,8 @@ pub fn qualify(node: &mut N) -> Result<()> {
 fn node_mentions_schema(node: &N) -> bool {
     let names_schema = |r: &RangeVar| {
         !r.catalogname.is_empty()
+            // A TOAST table's name is checked against its schema (RP-1845).
+            || is_toast_table_name(&r.relname)
             || (!r.schemaname.is_empty()
                 && (!is_builtin(&r.schemaname)
                     || keyed_in_builtin(&r.schemaname, &r.relname)

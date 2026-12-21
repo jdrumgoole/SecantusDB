@@ -288,9 +288,9 @@ def test_unique_index_named_without_schema(dsn: str) -> None:
     assert got[2] == [("u_a_key",), ("u_b_c_key",), ("u_c_key",)]
 
 
-@pytest.mark.backlog("RP-1852")
+@pytest.mark.backlog_fixed("RP-1852")
 def test_plpgsql_assignment_with_equals(dsn: str) -> None:
-    """`=` is PL/pgSQL's assignment operator as `:=` is."""
+    """`=` was taken as PL/pgSQL's assignment operator, as `:=` is."""
     got = answers(
         dsn,
         [
@@ -307,9 +307,9 @@ def test_plpgsql_assignment_with_equals(dsn: str) -> None:
     assert [got[1], got[5]] == [[(5,)], [(42,)]]
 
 
-@pytest.mark.backlog("RP-1853")
+@pytest.mark.backlog_fixed("RP-1853")
 def test_set_schema_into_pg_catalog(dsn: str) -> None:
-    """A superuser moves a relation into `pg_catalog`."""
+    """A superuser moved a relation into `pg_catalog`."""
     got = answers(
         dsn,
         [
@@ -320,3 +320,50 @@ def test_set_schema_into_pg_catalog(dsn: str) -> None:
         ],
     )
     assert got[1:3] == ["ALTER TABLE", [("pg_catalog",)]]
+
+
+@pytest.mark.backlog_fixed("RP-1853")
+def test_relation_in_pg_catalog_is_found_by_name(dsn: str) -> None:
+    """A relation moved into `pg_catalog` is found bare (the path reaches
+    `pg_catalog` first) and qualified, moves on, and drops; TOAST refuses
+    with `CheckSetNamespace`'s message (PostgreSQL 15.20)."""
+    got = answers(
+        dsn,
+        [
+            "create table s1376.t1853 (a int primary key)",
+            "alter table s1376.t1853 set schema pg_catalog",
+            "select relname::text, relnamespace::regnamespace::text from pg_class"
+            " where relname in ('t1853', 't1853_pkey') order by 1",
+            "insert into t1853 values (1)",
+            "insert into pg_catalog.t1853 values (2)",
+            "update t1853 set a = a",
+            "select a from t1853 order by a",
+            "select typnamespace::regnamespace::text from pg_type where typname = 't1853'",
+            "alter table pg_catalog.t1853 set schema pg_toast",
+            "alter table t1853 set schema information_schema",
+            "select a from information_schema.t1853 order by a",
+            "drop table information_schema.t1853",
+            "create table s1376.u1853 (a int)",
+            "alter table s1376.u1853 set schema pg_catalog",
+            "drop table pg_catalog.u1853",
+            "select count(*) from pg_class where relname like '%1853%'",
+        ],
+    )
+    assert got == [
+        "CREATE TABLE",
+        "ALTER TABLE",
+        [("t1853", "pg_catalog"), ("t1853_pkey", "pg_catalog")],
+        "INSERT 0 1",
+        "INSERT 0 1",
+        "UPDATE 2",
+        [(1,), (2,)],
+        [("pg_catalog",)],
+        ("0A000", "cannot move objects into or out of TOAST schema", None, None),
+        "ALTER TABLE",
+        [(1,), (2,)],
+        "DROP TABLE",
+        "CREATE TABLE",
+        "ALTER TABLE",
+        "DROP TABLE",
+        [(0,)],
+    ]

@@ -5487,18 +5487,6 @@ Measured on PostgreSQL 15.20 (port 5415); every statement is VALUES-only or
 a bare expression. The gap tests are in
 `tests/backlog/test_rp_jsonpath_input_errors.py`.
 
-- [ ] **An untyped literal no row reaches is never read by its type's
-      input function.** `select 'x'::int from (values (1)) s(k) where
-      false` is zero rows here; on 15.20 it is 22P02 at the literal (8), as
-      are `k + 'x'`, `'$ ?? x'::jsonpath` and `'{}'::jsonb @? '$ ?? x'`
-      under the same WHERE. `coerce_type` reads an untyped literal with the
-      target's input function during parse analysis, before any plan, so
-      the error does not depend on a row. This is not the planning-time
-      constant-folding scope decision above: that is
-      `eval_const_expressions`, which PostgreSQL's manual calls a quirk;
-      this is the literal's type being decided, which always happens.
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_untyped_literal_is_read_while_parsing
-      Backlog-ID: RP-1810
 
 ## Found while working RP-1066 (2026-12-03)
 
@@ -5955,13 +5943,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
 
-- [ ] **`LIKE ANY` is refused.** `select 'v1' like any (select b from
-      e)` and `select 'v1' like any (array['v1', 'x'])` each raise 42883
-      `operator does not exist: text ~~ text`; PostgreSQL 15.20 answers
-      true to both (`~~` over each element or row).
-      Verify: tests/backlog/test_rp_nonnullable.py::test_like_any
-      Backlog-ID: RP-1979
-
 - [ ] **A FULL join a WHERE reduces to RIGHT is drawn as a LEFT join with
       its sides swapped.** `explain (costs off) select 1 from e full join
       s on e.a = s.a where s.a > 0` (`e` 1000 rows, `s` 300, analysed)
@@ -6246,19 +6227,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1293 (2026-12-03)
 
-- [ ] **An INSERT or UPDATE of a mistyped expression is accepted, and a
-      boolean is written as an integer.** `update pt set a = 1 < 0` over
-      an `int` column writes 0 here; PostgreSQL 15.20 refuses it before
-      any row is read as 42804 ("column "a" is of type integer but
-      expression is of type boolean") at the column (19). `insert into
-      pt (a) values (1 > 0)` is written too (PostgreSQL: 42804 at 28),
-      where `insert ... select t || 'x'` is already refused. `set a = t
-      || 'x'` is tried as an integer row by row here (22P02, or nothing
-      over an empty table), and `set (a, b) = (1, t || 'x')` likewise
-      (PostgreSQL: 42804 at 28).
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_an_assignment_of_a_mistyped_expression_is_refused
-      Backlog-ID: RP-1839
-
 - [ ] **A LIMIT / OFFSET with a column reference or a text argument is
       refused with the wrong error.** `select * from pt limit a+1` is 0A000
       "ColumnRef is not supported yet" here; PostgreSQL 15.20 says 42P10
@@ -6270,25 +6238,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1293.py::test_a_limit_with_a_variable_or_a_text_argument_is_refused
       Backlog-ID: RP-1840
 
-- [ ] **VALUES rows and ARRAY elements of types `select_common_type`
-      cannot match are cast row by row instead of refused.** `values (1),
-      (1 + 1.5), ('a' || 'b')` is 22P02 (`invalid input syntax for type
-      numeric: "ab"`) here; PostgreSQL 15.20 refuses it in parse analysis
-      as 42804 "VALUES types numeric and text cannot be matched" at 25.
-      `select array[a, t || 'x'] from pt` is 22P02 over a row and no error
-      over an empty table here, 42804 "ARRAY types integer and text cannot
-      be matched" at 17 there either way.
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_values_and_array_of_unmatched_types_are_refused
-      Backlog-ID: RP-1841
-
-- [ ] **A CASE/WHEN condition that is not boolean is accepted.** `select
-      case when a then 1 end from pt` (`a int`) returns a NULL per row
-      here; PostgreSQL 15.20 refuses it as 42804 "argument of CASE/WHEN
-      must be type boolean, not type integer" at 18 (`coerce_to_boolean`
-      in `transformCaseExpr`).
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_a_case_when_condition_that_is_not_boolean_is_refused
-      Backlog-ID: RP-1842
-
 - [ ] **`integer = text` is not refused as an undefined operator in a row
       comparison, an IN list or `= ANY(array)`.** PostgreSQL 15.20 has no
       such operator: `select row(1,2) = row(1, 'x'||1)` is 42883 at 17,
@@ -6298,25 +6247,6 @@ a bare expression. The gap tests are in
       integer (22P02), and `= ANY` compares and returns no row.
       Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
       Backlog-ID: RP-1843
-
-## Found while working RP-1140 (2026-12-03)
-
-- [ ] **A TOAST table cannot be named.** Since RP-1140 a table that needs
-      one has its TOAST table and index in `pg_class`, `pg_index`,
-      `pg_attribute` and `pg_depend`, but nothing resolves the name
-      `pg_toast.pg_toast_<oid>`: `reltoastrelid::regclass` prints the bare
-      oid where PostgreSQL 15.20 prints `pg_toast.pg_toast_<oid>`,
-      `to_regclass` of that name is NULL, and a superuser's `select
-      count(*) from pg_toast.pg_toast_<oid>` is 42P01 (`relation
-      "pg_toast_<oid>" does not exist`, the schema dropped) where
-      PostgreSQL returns 0. `resolve_regclass` (secantus-pgplan) finds
-      only PostgreSQL's own relations in `pg_toast`, and the planner's
-      user relations do not include TOAST tables. Also left: a table a
-      store created before RP-1140 has no TOAST table recorded, so it
-      keeps `reltoastrelid` 0. Its oid would have come from the counter
-      when the table was made.
-      Verify: tests/backlog/test_rp_found_rp1140.py::test_a_toast_table_is_named_by_regclass_and_readable
-      Backlog-ID: RP-1845
 
 ## Found while working RP-1104 (2026-11-27)
 
@@ -6473,73 +6403,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where not equal over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where range its index serves], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where or over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class with two constants is a one-time false filter], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class constant beside an index on its member]
       Backlog-ID: RP-1347
 
-## Found while working RP-1380 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1380.py`.
-
-- [ ] **ALTER COLUMN TYPE and CREATE TYPE AS take a shell type.**
-      `alter table t alter column a type s.sh` over a shell `s.sh` is 42804
-      `column "a" cannot be cast automatically to type s.sh` here, and
-      `create type s.co as (a s.sh)` succeeds. PostgreSQL 15.20 looks both
-      types up (`ATPrepAlterColumnType`, `BuildDescForRelation` through
-      `DefineCompositeType`) and refuses the shell with no position: 42704
-      `type "s.sh" is only a shell`, and `s.sh[]` is 42704 `type "s.sh[]"
-      does not exist`. `refuse_shell_column_type` in `secantus-pgplan` is
-      the CREATE TABLE / ADD COLUMN check, positioned; these two want it
-      unpositioned, ALTER COLUMN TYPE's in the prep pass (before any
-      command runs).
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_shell_type_refused_by_alter_column_type_and_composite
-      Backlog-ID: RP-1869
-- [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
-      `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
-      does not exist` here; PostgreSQL 15.20 transforms the table elements
-      in order (`transformCreateStmt`), so the shell column is refused
-      first, 42704 `type "s.sh" is only a shell`.
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_like_expanded_in_place
-      Backlog-ID: RP-1871
-
-## Found while working RP-1377 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1377.py`.
-
-- [ ] **A range's constructors are renamed with it.** They are functions
-      `DefineRange` names when the range is made, in the range's schema:
-      after `alter type s.r rename to r2`, PostgreSQL 15.20 still runs
-      `s.r(1, 3)` and lists `r` in `pg_proc`, and `s.r2(1, 3)` is 42883.
-      This server resolves a constructor call by the type's current name
-      (`range_constructor_type`) and lists `pg_proc` from it
-      (`range_constructors`), so the old name is 42883 and the new one
-      runs. The multirange's constructors keep their name the same way
-      through an `alter type ... rename` of the multirange. The names
-      belong in the range's catalog row, as the multirange's name now is.
-      Verify: tests/backlog/test_rp_found_rp1377.py::test_range_constructors_keep_their_names
-      Backlog-ID: RP-1858
-
-## Found while working RP-1376 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1376.py`.
-
-- [ ] **A PL/pgSQL assignment written with `=` assigns the comparison.**
-      `x = 5` (and `new.a = 42` in a trigger) is evaluated as the boolean
-      `x = 5` and assigned: `x int` gets 22P02 `invalid input syntax for
-      type integer: "f"`, and a trigger's `new.a = 42` leaves `a` NULL.
-      PostgreSQL 15.20 takes `=` as `:=` (`assign_operator` in pl_gram.y).
-      `split_assignment` in `plpgsql_fn.rs` splits at either, but `eval`,
-      `assign_field`, `eval_output` and `assign_record` strip only `:=`.
-      Verify: tests/backlog/test_rp_found_rp1376.py::test_plpgsql_assignment_with_equals
-      Backlog-ID: RP-1852
-- [ ] **A relation cannot be moved into `pg_catalog`.** `alter table s.c
-      set schema pg_catalog` is 0A000 `moving a relation into schema
-      "pg_catalog" is not supported` here; PostgreSQL 15.20 moves it for
-      a superuser (`AlterTableNamespace`; it is then `pg_catalog.c`).
-      A relation keyed in `pg_catalog` is not one the catalog readers
-      look for, so it is refused by name until they are.
-      Verify: tests/backlog/test_rp_found_rp1376.py::test_set_schema_into_pg_catalog
-      Backlog-ID: RP-1853
-
 ## Found while working RP-1375 (2026-12-04)
 
 Measured on a private PostgreSQL 15.20 cluster, over the gap tests'
@@ -6571,13 +6434,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **CREATE OPERATOR does not check its FUNCTION's signature.**
-      `create operator #-# (leftarg = text, rightarg = text, function =
-      int4eq)` is made; PostgreSQL 15.20 refuses it 42883 `function
-      int4eq(text, text) does not exist` (`DefineOperator` looks the
-      function up by the operand types, `LookupFuncName`).
-      Verify: tests/backlog/test_rp_found_rp1396.py::test_create_operator_checks_the_function_signature
-      Backlog-ID: RP-1928
 - [ ] **A `public` type prints bare when `public` is off the path.** With
       `public` off the path, `drop function f(public.h)` is 42883 `function
       f(h) does not exist`; PostgreSQL 15.20 names it `f(public.h)`

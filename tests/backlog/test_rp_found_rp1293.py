@@ -54,7 +54,7 @@ def _answer(dsn: str, query: str) -> object:
             c.rollback()
 
 
-@pytest.mark.backlog("RP-1839")
+@pytest.mark.backlog_fixed("RP-1839")
 @pytest.mark.parametrize(
     ("query", "position"),
     [
@@ -68,8 +68,8 @@ def test_an_assignment_of_a_mistyped_expression_is_refused(
     query: str, position: str, dsn: str
 ) -> None:
     """PostgreSQL refuses each as 42804 ("column "a" is of type integer but
-    expression is of type boolean") at the column it assigns (at the value,
-    for an INSERT), before any row is read. Here the boolean is written as 0 / 1, and the text is
+    expression is of type boolean") at the assigned expression, before any
+    row is read. The boolean was written as 0 / 1 here, and the text was
     tried as an integer row by row (22P02)."""
     assert _answer(dsn, query) == ("error", "42804", position)
 
@@ -94,7 +94,7 @@ def test_a_limit_with_a_variable_or_a_text_argument_is_refused(
     assert _answer(dsn, query) == ("error", sqlstate, position)
 
 
-@pytest.mark.backlog("RP-1841")
+@pytest.mark.backlog_fixed("RP-1841")
 @pytest.mark.parametrize(
     ("query", "position"),
     [
@@ -108,16 +108,16 @@ def test_values_and_array_of_unmatched_types_are_refused(
     """`select_common_type` refuses numeric beside text as 42804 ("VALUES
     types numeric and text cannot be matched", "ARRAY types integer and
     text cannot be matched") at the first expression that does not match.
-    Here the text is cast to the other type as each row is computed: 22P02,
+    The text was cast to the other type as each row was computed: 22P02,
     or no error at all over an empty table."""
     assert _answer(dsn, query) == ("error", "42804", position)
 
 
-@pytest.mark.backlog("RP-1842")
+@pytest.mark.backlog_fixed("RP-1842")
 def test_a_case_when_condition_that_is_not_boolean_is_refused(dsn: str) -> None:
     """PostgreSQL refuses `case when a then 1 end` over an `int` column as
     42804 ("argument of CASE/WHEN must be type boolean, not type integer")
-    at the condition. Here it returns a NULL per row."""
+    at the condition. It returned a NULL per row here."""
     assert _answer(dsn, "select case when a then 1 end from pt") == ("error", "42804", "18")
 
 

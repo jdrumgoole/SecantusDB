@@ -249,9 +249,9 @@ UNREACHED = {
 }
 
 
-@pytest.mark.backlog("RP-1810")
+@pytest.mark.backlog_fixed("RP-1810")
 @pytest.mark.parametrize("query", list(UNREACHED))
 def test_untyped_literal_is_read_while_parsing(query: str, dsn: str) -> None:
-    """A literal no row reaches is never read here, so its error is
-    missing."""
+    """A literal no row reached was never read here, so its error was
+    missing; it is read as parse analysis reads it now."""
     assert answer(dsn, query) == UNREACHED[query]

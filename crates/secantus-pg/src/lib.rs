@@ -285,6 +285,13 @@ pub(crate) struct UserRange {
     /// the range leaves them.
     pub(crate) multirange_schema: String,
     pub(crate) multirange: String,
+    /// The constructors' schema and the range's and multirange's
+    /// constructor names (bare keys): `DefineRange` names them when the
+    /// range is made, in the range's schema, and renaming or moving either
+    /// type leaves them (PostgreSQL 15.20).
+    pub(crate) constructor_schema: String,
+    pub(crate) constructor: String,
+    pub(crate) multirange_constructor: String,
 }
 
 #[derive(Clone)]
@@ -346,9 +353,23 @@ struct RelationSources {
     handler: Option<std::sync::Weak<PgHandler>>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
+    /// The TOAST tables and their indexes, `(key, oid, temp)`, listed at
+    /// the first lookup of a name in a TOAST schema or of every relation,
+    /// through `handler` (RP-1845).
+    toasts: std::cell::OnceCell<Vec<(String, i64, bool)>>,
 }
 
 impl RelationSources {
+    fn toasts(&self) -> &[(String, i64, bool)] {
+        self.toasts.get_or_init(|| {
+            self.handler
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|h| h.toast_relations())
+                .unwrap_or_default()
+        })
+    }
+
     /// An index's relation key: it lives in its table's schema, so it
     /// carries that schema's key (`test_schema.ix`) like any relation there.
     fn index_key(ix: &IndexRelation) -> String {
@@ -421,6 +442,7 @@ impl RelationSources {
                     .iter()
                     .map(|(n, oid)| (n.clone(), *oid, self.is_temp(n))),
             )
+            .chain(self.toasts().iter().cloned())
             .collect()
     }
 
@@ -458,6 +480,17 @@ impl RelationSources {
                             .find(|(n, _)| n == name && wanted(&|| self.is_temp(n)))
                     })
                     .map(|(_, oid)| *oid)
+            })
+            .or_else(|| {
+                // Only a name in a TOAST schema lists the TOAST tables.
+                name.starts_with("pg_toast")
+                    .then(|| {
+                        self.toasts()
+                            .iter()
+                            .find(|(n, _, t)| n == name && wanted(&|| *t))
+                            .map(|(_, oid, _)| *oid)
+                    })
+                    .flatten()
             })
     }
 }
@@ -7686,16 +7719,25 @@ impl PgHandler {
             })
             .collect();
         secantus_pgplan::set_user_multiranges(multiranges);
+        // Constructors that live apart from their type: made in the range's
+        // schema under the names the types had then, which a rename or a
+        // SET SCHEMA of either type leaves.
         secantus_pgplan::set_user_multirange_constructors(
             user_ranges
                 .iter()
-                .filter(|r| r.multirange_schema != r.schema)
-                .map(|r| {
-                    (
-                        Self::type_resolution(&r.schema, &r.multirange),
-                        Self::type_resolution(&r.multirange_schema, &r.multirange),
-                    )
+                .flat_map(|r| {
+                    [
+                        (
+                            Self::type_resolution(&r.constructor_schema, &r.constructor),
+                            Self::type_resolution(&r.schema, &r.name),
+                        ),
+                        (
+                            Self::type_resolution(&r.constructor_schema, &r.multirange_constructor),
+                            Self::type_resolution(&r.multirange_schema, &r.multirange),
+                        ),
+                    ]
                 })
+                .filter(|(c, ty)| c != ty)
                 .collect(),
         );
         // Base types (shell or defined) resolve by name for casts and regtype;
@@ -15775,6 +15817,7 @@ impl PgHandler {
             handler,
             views,
             sequences,
+            toasts: std::cell::OnceCell::new(),
         });
         (sources, temp_outside_keys)
     }
@@ -17057,6 +17100,17 @@ impl PgHandler {
                 .get_str("multirange_schema")
                 .map(str::to_string)
                 .unwrap_or_else(|_| schema.clone());
+            // A row from before the constructors were recorded: the names
+            // the types carry now.
+            let constructor_schema = d
+                .get_str("constructor_schema")
+                .map_or_else(|_| schema.clone(), str::to_string);
+            let constructor = d
+                .get_str("constructor")
+                .map_or_else(|_| name.clone(), str::to_string);
+            let multirange_constructor = d
+                .get_str("multirange_constructor")
+                .map_or_else(|_| multirange.clone(), str::to_string);
             out.push(UserRange {
                 schema,
                 name,
@@ -17064,6 +17118,9 @@ impl PgHandler {
                 subtype,
                 multirange_schema,
                 multirange,
+                constructor_schema,
+                constructor,
+                multirange_constructor,
             });
         }
         out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
@@ -17528,13 +17585,18 @@ impl PgHandler {
     pub(crate) fn range_constructors(&self) -> Vec<RangeConstructor> {
         let mut out = Vec::new();
         for r in self.user_ranges().unwrap_or_default() {
-            let (name, oid, subtype) = (r.name, r.oid, r.subtype);
+            let (name, oid, subtype) = (
+                secantus_pgplan::pgtypes::user_type_catalog_name(&r.constructor).to_string(),
+                r.oid,
+                r.subtype,
+            );
             let sub = secantus_pgplan::pgtypes::oid_of_name(&subtype)
                 .or_else(|| self.type_oid_by_name(&subtype))
                 .unwrap_or(0);
             let multi = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
             let multi_name =
-                secantus_pgplan::pgtypes::user_type_catalog_name(&r.multirange).to_string();
+                secantus_pgplan::pgtypes::user_type_catalog_name(&r.multirange_constructor)
+                    .to_string();
             // Consecutive, in the order PostgreSQL makes them (an ORDER BY
             // a regprocedure is by oid), in a band of their own.
             let fn_oid = |n: usize| {
@@ -17616,16 +17678,15 @@ impl PgHandler {
     fn range_constructor_rows(&self, def: &TableDef) -> Vec<Document> {
         let field = |n: &str| def.field_of(n);
         let namespaces = self.namespaces();
-        let ranges = self.ranges_with_schema().unwrap_or_default();
+        let ranges = self.user_ranges().unwrap_or_default();
         self.range_constructors()
             .into_iter()
             .map(|(oid, name, args, ret, owner, src, variadic)| {
+                // In the schema the range was made in, wherever it is now.
                 let schema = ranges
                     .iter()
-                    .find(|(_, _, o, _)| {
-                        *o == owner || *o + Self::MULTIRANGE_TYPE_OID_OFFSET == owner
-                    })
-                    .map(|(s, _, _, _)| s.clone())
+                    .find(|r| r.oid == owner || r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET == owner)
+                    .map(|r| r.constructor_schema.clone())
                     .unwrap_or_else(|| "public".into());
                 let ns = namespaces
                     .iter()
@@ -18395,7 +18456,12 @@ impl PgHandler {
         &self,
         sql: &str,
         declared: &[Option<String>],
+        only: Option<&dyn Fn(&str) -> bool>,
     ) -> Option<(PgWireError, usize)> {
+        // The probe's target type, `select '...'::<type>`, held to `only`.
+        let wanted = |probe: &str| {
+            only.is_none_or(|f| probe.rsplit_once("::").is_some_and(|(_, t)| f(t.trim())))
+        };
         let tz = self.session_timezone();
         let run = |stmt: &Statement| self.subquery_rows(stmt);
         let read = |probe: &str| -> Option<PgWireError> {
@@ -18428,6 +18494,9 @@ impl PgHandler {
             Some(err)
         };
         for (lit, probe) in sql_fn_validator::literal_casts(sql) {
+            if !wanted(&probe) {
+                continue;
+            }
             if let Some(err) = read(&probe) {
                 return Some((err, lit.at));
             }
@@ -18450,21 +18519,106 @@ impl PgHandler {
         };
         let inferred =
             secantus_pgplan::catalog_param_types_opt(&as_params, &with_bare, &column_type);
+        // Read ahead of a statement (`only`), a function's argument is
+        // left to the call: its type is the overload the call resolves,
+        // which a literal's own probe cannot see (`pg_lsn('0/16')` is a
+        // function-style cast, not `pg_lsn(numeric)`).
+        let operands: Option<Vec<usize>> = only.map(|_| {
+            sql_fn_validator::operand_literals(sql)
+                .into_iter()
+                .map(|l| l.at)
+                .collect()
+        });
         for (lit, ty) in bare.iter().zip(inferred.into_iter().skip(n)) {
             let Some(ty) = ty else {
                 continue;
             };
+            if operands.as_ref().is_some_and(|o| !o.contains(&lit.at)) {
+                continue;
+            }
             // The input function is passed a typmod of -1.
             let ty = match ty.find('(') {
                 Some(p) if !ty.starts_with("interval") => ty[..p].trim().to_string(),
                 _ => ty,
             };
             let probe = format!("select '{}'::{ty}", lit.value.replace('\'', "''"));
+            if !wanted(&probe) {
+                continue;
+            }
             if let Some(err) = read(&probe) {
                 return Some((err, lit.at));
             }
         }
         None
+    }
+
+    /// The input error parse analysis raises for an untyped string
+    /// literal of a top-level SELECT, positioned at the literal
+    /// (`constant_input_error`), or `None`. Only a SELECT the client sent
+    /// with a quoted literal in it is read: a statement a function, rule
+    /// or trigger runs was analysed when it was created.
+    /// A built-in type whose input function reads the text alone: no
+    /// catalog (`regclass`, a user type), no session setting (`DateStyle`,
+    /// `TimeZone`). Only these are read ahead of the statement, so the
+    /// read cannot refuse what the statement itself accepts.
+    fn context_free_input(ty: &str) -> bool {
+        // A quoted name is a type of that exact name: `"bigint"` is a
+        // user's type, not the keyword's int8.
+        let ty = ty.trim_start_matches("pg_catalog.");
+        !ty.contains('"')
+            && matches!(
+                ty.to_ascii_lowercase().as_str(),
+                "int"
+                    | "int2"
+                    | "int4"
+                    | "int8"
+                    | "integer"
+                    | "smallint"
+                    | "bigint"
+                    | "numeric"
+                    | "decimal"
+                    | "real"
+                    | "float4"
+                    | "float8"
+                    | "double precision"
+                    | "bool"
+                    | "boolean"
+                    | "json"
+                    | "jsonb"
+                    | "jsonpath"
+                    | "uuid"
+            )
+    }
+
+    fn unreached_literal_error(
+        &self,
+        query: &str,
+        param_types: &[Option<String>],
+    ) -> Option<PgWireError> {
+        if self
+            .statement_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            || !query.contains('\'')
+            || !query
+                .trim_start()
+                .get(..6)
+                .is_some_and(|w| w.eq_ignore_ascii_case("select"))
+        {
+            return None;
+        }
+        let n = param_types
+            .len()
+            .max(secantus_pgplan::max_param_number(query));
+        let mut declared = param_types.to_vec();
+        declared.resize(n, None);
+        let (mut err, at) =
+            self.constant_input_error(query, &declared, Some(&Self::context_free_input))?;
+        if let PgWireError::UserError(info) = &mut err {
+            let at = at.min(query.len());
+            info.position = Some((query[..at].chars().count() + 1).to_string());
+        }
+        Some(err)
     }
 
     fn check_sql_function_body(
@@ -18632,7 +18786,7 @@ impl PgHandler {
                 // COALESCE types is read by that type's input function
                 // while the statement is analysed, whether or not the
                 // expression is ever evaluated.
-                if let Some((err, at)) = self.constant_input_error(&bound, &declared) {
+                if let Some((err, at)) = self.constant_input_error(&bound, &declared, None) {
                     let at = sql_fn_params::original_offset(&spans, at);
                     return Some((err, Some(in_body(at))));
                 }
@@ -27289,6 +27443,39 @@ impl PgHandler {
         def.extra.get(Self::TOAST_RELID_KEY).and_then(bson_i64)
     }
 
+    /// Every TOAST table and TOAST index as a relation key and oid, with
+    /// its table's temp-ness: `pg_toast.pg_toast_<table oid>` and
+    /// `pg_toast.pg_toast_<table oid>_index`, a temp table's in its
+    /// session's `pg_toast_temp_N`, as `create_toast_table` names them
+    /// (RP-1845).
+    fn toast_relations(&self) -> Vec<(String, i64, bool)> {
+        let Ok(defs) = self.shared_table_defs() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for t in defs.iter() {
+            let Some(toast) = Self::toast_relid(t) else {
+                continue;
+            };
+            let Some(table_oid) = self.relation_oid(&t.name) else {
+                continue;
+            };
+            // Not marked temporary: a temp table's TOAST table is found in
+            // `pg_toast_temp_N` by that qualified name alone.
+            let (schema, temp) = match t.name.split_once('.') {
+                Some((s, _)) if s.starts_with("pg_temp_") => (Self::toast_temp_schema(s), false),
+                _ => ("pg_toast".to_string(), false),
+            };
+            out.push((format!("{schema}.pg_toast_{table_oid}"), toast, temp));
+            out.push((
+                format!("{schema}.pg_toast_{table_oid}_index"),
+                toast + 1,
+                temp,
+            ));
+        }
+        out
+    }
+
     /// The namespace a table's TOAST table is in: `pg_toast`, or for a
     /// temporary table its session's `pg_toast_temp_N`, which PostgreSQL's
     /// `InitTempTableNamespace` makes beside `pg_temp_N`.
@@ -27931,6 +28118,12 @@ impl PgHandler {
         Some(def)
     }
 
+    /// Is `name` a TOAST table's, `pg_toast_<oid>`?
+    fn is_toast_table_name(name: &str) -> bool {
+        name.strip_prefix("pg_toast_")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     /// Could `name` be a virtual relation? See [`Self::virtual_table_base`].
     fn may_be_virtual(name: &str) -> bool {
         name.starts_with("pg_") || name.starts_with("information_schema.")
@@ -27945,6 +28138,19 @@ impl PgHandler {
         // all: each lookup of a table asks first (RP-014).
         if !Self::may_be_virtual(name) {
             return None;
+        }
+        // A TOAST table, `pg_toast_<oid>`: `chunk_id`, `chunk_seq` and
+        // `chunk_data`, as `create_toast_table` makes it. Nothing is moved
+        // out of line here, so it holds no rows (RP-1845).
+        if Self::is_toast_table_name(name) {
+            return Some(TableDef::new(
+                name,
+                vec![
+                    Column::new("chunk_id", "oid", false),
+                    Column::new("chunk_seq", "int4", false),
+                    Column::new("chunk_data", "bytea", false),
+                ],
+            ));
         }
         match name {
             // `information_schema` keeps its SCHEMA in the name, because its
@@ -28991,6 +29197,7 @@ impl PgHandler {
             }
             "pg_depend" => self.pg_depend_rows(&def),
             "pg_publication_namespace" => Vec::new(),
+            other if Self::is_toast_table_name(other) => Vec::new(),
             "information_schema.columns" => {
                 let f = |name: &str| def.field_of(name).expect("column");
                 let db = self.db().to_string();
@@ -39814,7 +40021,9 @@ impl PgHandler {
         match parts.as_slice() {
             [.., schema, name] if secantus_pgplan::schemas::schema_exists(schema) => {
                 if (matches!(*schema, "pg_catalog" | "information_schema")
-                    && !secantus_pgplan::schemas::user_in_information_schema(schema, name))
+                    && !secantus_pgplan::schemas::user_in_information_schema(schema, name)
+                    && !(*schema == "pg_catalog"
+                        && secantus_pgplan::schemas::user_in_pg_catalog(name)))
                     || schema.starts_with("pg_temp")
                 {
                     (*name).to_string()
@@ -41849,9 +42058,23 @@ impl PgHandler {
         if walked_first {
             self.catalog_reads(query, &effects.pre);
         }
-        let result = self
+        // Parse analysis reads each untyped string literal a cast or an
+        // operator types with that type's input function (`coerce_type`),
+        // before anything runs: `select 'x'::int ... where false` is 22P02
+        // at the literal though no row reaches it (RP-1810).
+        // Checked once the statement has run: an error it raised comes
+        // from an expression analysis reaches first (`x > 1 and id = 'q'`
+        // is 42883 at the `>`), and a literal a row reached was read then.
+        let result = match self
             .run_typed_inner(query, params, param_types, max_rows)
-            .await;
+            .await
+        {
+            Ok(out) => match self.unreached_literal_error(query, param_types) {
+                Some(err) => Err(err),
+                None => Ok(out),
+            },
+            err => err,
+        };
         // A statement cancelled, or refused in an aborted block, never
         // reached parse analysis.
         let analysed = !matches!(
@@ -51939,6 +52162,11 @@ impl PgHandler {
                     // SET SCHEMA of the range.
                     "multirange": &multirange,
                     "multirange_schema": &multirange_schema,
+                    // The constructors' names and schema, which nothing
+                    // after this changes.
+                    "constructor_schema": &schema_name,
+                    "constructor": &name,
+                    "multirange_constructor": &multirange,
                 };
                 let bytes = encode_doc(&doc)
                     .map_err(|e| Self::storage_err("could not encode the type", e))?;
@@ -59243,7 +59471,7 @@ impl PgHandler {
                 // Analysis reads each string constant a cast or an
                 // operator types, evaluated or not (RP-511), at the
                 // constant.
-                if let Some((mut err, at)) = self.constant_input_error(&query, &declared) {
+                if let Some((mut err, at)) = self.constant_input_error(&query, &declared, None) {
                     if let (PgWireError::UserError(info), Some(start)) =
                         (&mut err, text.find(query.as_str()))
                     {

@@ -181,6 +181,19 @@ impl PgHandler {
                 _ => return Err(self.rule_relation_missing(&rule)),
             },
         };
+        // A TOAST schema holds TOAST tables and their indexes alone, so a
+        // table the relation lookup finds in one (RP-1845) is a TOAST table
+        // too, whose `relkind` `DefineQueryRewrite` refuses.
+        let toast_schema = |s: &str| s == "pg_toast" || s.starts_with("pg_toast_temp_");
+        let toast = toast
+            || (kind == RelKind::Table
+                && (rule
+                    .table
+                    .split_once('.')
+                    .is_some_and(|(s, _)| toast_schema(s))
+                    || self
+                        .rule_relation_as_written(&rule)
+                        .is_some_and(|(s, _)| toast_schema(&s))));
         let is_view = is_view || (own.is_some() && kind == RelKind::View);
         let bare = rule.table.rsplit('.').next().unwrap_or(&rule.table);
         let system = self

@@ -3,8 +3,8 @@
 leaves as they are, and the divergences found while working it.
 
 Fixed with it: a multirange that could be neither renamed, moved nor
-refused by name at DROP (RP-1857). Open: a range's constructors
-renamed with it (RP-1858).
+refused by name at DROP (RP-1857). Fixed after it: a range's constructors
+renamed and moved with it (RP-1858).
 
 An answer is the rows for a query, the command tag for a statement that
 returns none, or `(sqlstate, message, detail, hint)` for an error. The
@@ -216,10 +216,10 @@ def test_multirange_renamed_moved_and_kept(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1858")
+@pytest.mark.backlog_fixed("RP-1858")
 def test_range_constructors_keep_their_names(dsn: str) -> None:
-    """A range's constructors are functions named when the range is made:
-    renaming the range renames neither them nor its multirange's."""
+    """A range's constructors were functions named when the range was
+    made: renaming the range renamed neither them nor its multirange's."""
     got = answers(
         dsn,
         [
@@ -246,5 +246,45 @@ def test_range_constructors_keep_their_names(dsn: str) -> None:
             ("r_multirange", "s1377.r_multirange"),
             ("r_multirange", "s1377.r_multirange"),
             ("r_multirange", "s1377.r_multirange"),
+        ],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1858")
+def test_range_constructors_stay_in_their_schema(dsn: str) -> None:
+    """Moving the range and renaming its multirange left both types'
+    constructors where and as `DefineRange` made them."""
+    got = answers(
+        dsn,
+        [
+            "create type s1377.r as range (subtype = int4)",
+            "alter type s1377.r set schema o1377",
+            "select s1377.r(1, 3)::text",
+            "select o1377.r(1, 3)::text",
+            "alter type s1377.r_multirange rename to mm",
+            "select s1377.r_multirange(s1377.r(1, 3))::text",
+            "select s1377.mm()::text",
+            "select proname::text, prorettype::regtype::text from pg_proc"
+            " where pronamespace = 's1377'::regnamespace order by 1, 2",
+        ],
+    )
+    hint = (
+        "No function matches the given name and argument types. You might need"
+        " to add explicit type casts."
+    )
+    assert got == [
+        "CREATE TYPE",
+        "ALTER TYPE",
+        [("[1,3)",)],
+        ("42883", "function o1377.r(integer, integer) does not exist", None, hint),
+        "ALTER TYPE",
+        [("{[1,3)}",)],
+        ("42883", "function s1377.mm() does not exist", None, hint),
+        [
+            ("r", "o1377.r"),
+            ("r", "o1377.r"),
+            ("r_multirange", "s1377.mm"),
+            ("r_multirange", "s1377.mm"),
+            ("r_multirange", "s1377.mm"),
         ],
     ]
