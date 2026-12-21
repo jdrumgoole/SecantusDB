@@ -538,10 +538,10 @@ def test_alter_statistics_target_bounds(rust_pg: Any) -> None:
         assert (e.value.sqlstate, str(e.value)) == ("22023", "statistics target -2 is too low")
 
 
-@pytest.mark.backlog("RP-1722")
+@pytest.mark.backlog_fixed("RP-1722")
 def test_an_insert_select_of_fewer_columns_through_a_rule(rust_pg: Any) -> None:
     """`INSERT INTO t SELECT` may give fewer columns than `t` has, with a
-    conditional rule on it too. Here that is 42601."""
+    conditional rule on it too. It was 42601."""
     with rust_pg.connect() as c:
         c.execute("drop table if exists i1418")
         c.execute("create table i1418 (a int, b text)")

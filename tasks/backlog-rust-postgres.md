@@ -5328,13 +5328,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_on_conflict_checks_its_arbiter_before_it_writes
       Backlog-ID: RP-1718
 
-- [ ] **`INSERT INTO t SELECT` of fewer columns than `t` has is
-      42601 when `t` has a conditional rule.** It is `table "__rule_in" has 1
-      columns available but 2 columns specified`; PostgreSQL inserts the row,
-      its other columns their defaults. Naming the columns works.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_an_insert_select_of_fewer_columns_through_a_rule
-      Backlog-ID: RP-1722
-
 - [ ] **A `FOR UPDATE` cursor locks its rows before they are
       fetched.** PostgreSQL locks each row as FETCH reaches it (`ExecLockRows`),
       so DECLARE alone locks none and takes no xid. Here the rows are

@@ -219,6 +219,38 @@ fn select_list(def: &TableDef, old: Option<&str>, new: &dyn Fn(&str) -> String) 
     cols.join(", ")
 }
 
+/// The number of columns a SELECT yields, when its target list says so
+/// without expanding a `*`. A set operation yields its left arm's width.
+fn select_width(s: &pg_query::protobuf::SelectStmt) -> Option<usize> {
+    if let Some(l) = s.larg.as_deref() {
+        return select_width(l);
+    }
+    if !s.values_lists.is_empty() {
+        return match s.values_lists.first().and_then(|r| r.node.as_ref()) {
+            Some(N::List(l)) => Some(l.items.len()),
+            _ => None,
+        };
+    }
+    if s.target_list.is_empty() {
+        return None;
+    }
+    for t in &s.target_list {
+        let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+            return None;
+        };
+        if let Some(N::ColumnRef(cr)) = rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+            if cr
+                .fields
+                .iter()
+                .any(|f| matches!(f.node, Some(N::AStar(_))))
+            {
+                return None;
+            }
+        }
+    }
+    Some(s.target_list.len())
+}
+
 fn source_of(node: &N, def: &TableDef) -> Result<Option<Source>> {
     Ok(Some(match node {
         N::InsertStmt(ins) => {
@@ -279,7 +311,12 @@ fn source_of(node: &N, def: &TableDef) -> Result<Option<Source>> {
                             _ => return Ok(None),
                         }
                     } else {
-                        names.len()
+                        // A SELECT may give fewer columns than the target
+                        // has: the rest take their defaults, as in
+                        // PostgreSQL's transformInsertStmt.
+                        select_width(s)
+                            .filter(|w| *w <= names.len())
+                            .unwrap_or(names.len())
                     };
                     let aliases: Vec<String> = (1..=width).map(|i| format!("__v{i}")).collect();
                     let provided: Vec<String> = names.iter().take(width).cloned().collect();
