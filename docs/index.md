@@ -178,8 +178,8 @@ Project:
   [test coverage](coverage.md).
 - [MongoDB server releases](releases.md) — how a release is built, the
   version scheme and the platforms.
-- [Admin web UI](admin.md) — a browser console for a running server. It
-  runs from a source checkout only; it is not in the PyPI wheel.
+- [Admin console](admin.md) — the web console built into `secantusd-mdb`:
+  `--admin-port`, or `MongoServer(admin=True)` from Python.
 
 ## License
 

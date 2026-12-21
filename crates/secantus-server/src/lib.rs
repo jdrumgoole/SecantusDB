@@ -1628,6 +1628,8 @@ fn handle_connection(tcp: Conn, shared: Arc<Shared>) -> io::Result<()> {
     auth_state.peer_loopback = tcp.is_local();
     auth_state.peer_address = tcp.peer();
     let conn_auth = Arc::new(Mutex::new(auth_state));
+    // Listed by `$currentOp`'s `idleConnections` between its commands.
+    let _listed = shared.ops.connection_opened(conn_id, conn_auth.clone());
 
     match shared.tls.as_ref().map(|t| t.current()) {
         Some(tls_config) => {

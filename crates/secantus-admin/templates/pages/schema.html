@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumb">
+  <a href="/db">Databases</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}">{{ db_name }}</a>
+  <span class="sep">/</span>
+  <a href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">{{ coll_name }}</a>
+  <span class="sep">/</span>
+  <span>schema</span>
+</nav>
+
+<div class="page-actions">
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}">← Documents</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/indexes">Indexes</a>
+  <a class="btn-secondary" href="/db/{{ db_name | uri }}/{{ coll_name | uri }}/geo">Geo</a>
+</div>
+
+{# A sample is a read: the form is a GET, and the size is one of a short
+   list. The server is asked for a random sample each time, so two visits
+   do not show the same documents. #}
+<form class="filter-form" method="get" action="/db/{{ db_name | uri }}/{{ coll_name | uri }}/schema" id="schema-sample">
+  <div class="filter-controls">
+    <label>
+      Sample size
+      <select name="size">
+        {% for n in sizes %}
+          <option value="{{ n }}" {% if n == size %}selected{% endif %}>{{ n }} documents</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit">Sample again</button>
+  </div>
+</form>
+
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+<p class="modal-meta" id="schema-summary">
+  A random sample (<code>$sample</code>) of up to <code>{{ size }}</code>
+  documents, which the server is given {{ max_seconds }} seconds to produce:
+  <strong>{{ sampled }}</strong> sampled, {{ values }} values walked. Types are
+  BSON's, by the names <code>$type</code> gives them. Presence is the share
+  of the sampled documents a path occurs in; the count beside a type is of
+  values, which is more than that where a path goes through an array.
+</p>
+{% for limit in limits %}
+  <div class="flash flash-warn schema-limit">{{ limit }}</div>
+{% endfor %}
+
+{% if rows %}
+  <table class="data-table" id="schema-paths">
+    <thead>
+      <tr>
+        <th>Path</th>
+        <th class="num">Presence</th>
+        <th>Types</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+        <tr>
+          {# A path is its steps, each shown on its own: a field's name may
+             hold a dot, and an array's elements are not a field. #}
+          <td class="schema-path">
+            {%- for step in row.steps -%}
+              {%- if not loop.first %}<span class="sep">›</span>{% endif -%}
+              {%- if step.element -%}
+                <span class="schema-element" title="each element of the array">[ ]</span>
+              {%- elif step.name == "" -%}
+                <span class="schema-element" title="a field whose name is empty">(empty name)</span>
+              {%- else -%}
+                <code>{{ step.name }}</code>
+              {%- endif -%}
+            {%- endfor -%}
+          </td>
+          <td class="num">{{ row.presence }}<br><span class="modal-meta">{{ row.docs }}/{{ sampled }}</span></td>
+          <td>
+            {% for type in row.types %}
+              <span class="badge" data-type="{{ type.name }}">{{ type.name }} ({{ type.count }})</span>
+            {% endfor %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% elif not errors %}
+  <p class="empty">No documents were sampled: the collection is empty, or there is none by this name.</p>
+{% endif %}
+{% endblock %}

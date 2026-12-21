@@ -40,6 +40,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -441,9 +442,6 @@ def test_an_unknown_address_is_404_and_a_write_is_405(console: Server) -> None:
     assert missing.status == 404
     assert '<aside class="sidebar">' in missing.text
     assert "There is no page at this address." in missing.text
-    # Pages of later slices are not there yet, and are not linked.
-    assert page(console, "/users").status == 404
-    assert 'href="/users"' not in missing.text
     assert 'href="/query"' in missing.text
     for method in ("POST", "DELETE"):
         reply = fetch(
@@ -3131,3 +3129,2195 @@ def test_a_server_stops_cleanly_with_feeds_open(tmp_path: pathlib.Path) -> None:
             assert event[0] == "tick", event
             event = figures.next()
     assert took < 30, f"the stop took {took:.1f}s"
+
+
+# --- slices 6 and 7: operations, users and roles ----------------------------
+#
+# What each page shows is compared with what the server answers a driver
+# that runs the same command, and each change is read back with pymongo.
+
+#: What the console's own connections call themselves (`APP_NAME`).
+CONSOLE_APP = "SecantusDB admin console"
+OWN_OPERATION = "One of the admin console's own connections"
+OWN_CURSOR = "A change stream the admin console is showing"
+OPERATIONS_AND_USERS = (
+    "/connections",
+    "/cursors",
+    "/logs",
+    "/oplog",
+    "/profiler",
+    "/users",
+    "/roles",
+)
+
+
+def raw_rows(text: str) -> list[str]:
+    """The rows of a page's (or a fragment's) table body, as markup."""
+    body = text.split("<tbody", 1)[1].split("</tbody>", 1)[0]
+    return re.findall(r"<tr>(.*?)</tr>", body, flags=re.DOTALL)
+
+
+def shown(markup: str) -> str:
+    """Markup as a reader sees it: its text, on one line."""
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", markup))).strip()
+
+
+def until(what: str, done: Any, seconds: float = 15) -> Any:
+    """Ask `done` until it answers something, and that answer."""
+    deadline = time.monotonic() + seconds
+    while True:
+        answer = done()
+        if answer:
+            return answer
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def test_the_operations_and_users_pages_are_served_and_linked(console: Server) -> None:
+    chrome = page(console, "/server").text
+    for path in OPERATIONS_AND_USERS:
+        assert f'href="{path}"' in chrome, path
+        reply = page(console, path)
+        assert reply.status == 200, (path, error_of(reply))
+        assert '<aside class="sidebar">' in reply.text, path
+        assert error_of(reply) == [], path
+    # The fragments that fetch themselves again.
+    for path in ("/connections/_rows", "/cursors/_rows", "/logs/_lines", "/oplog/_rows"):
+        reply = htmx(console, path)
+        assert reply.status == 200, path
+        assert "<aside" not in reply.text and f'hx-get="{path}' in reply.text, path
+
+
+class Waiting:
+    """A client of its own, blocked in a change stream's `getMore`: an
+    operation that runs until something ends it."""
+
+    def __init__(self, srv: Server, db: str, coll: str, app: str) -> None:
+        self.client = pymongo.MongoClient(
+            f"mongodb://{srv.address}/", appname=app, serverSelectionTimeoutMS=10_000
+        )
+        self.outcome: list[Any] = []
+        self.opened = threading.Event()
+        self.thread = threading.Thread(target=self._wait, args=(db, coll), daemon=True)
+        self.thread.start()
+        assert self.opened.wait(20), "the change stream did not open"
+
+    def _wait(self, db: str, coll: str) -> None:
+        try:
+            with self.client[db][coll].watch(max_await_time_ms=120_000) as stream:
+                self.opened.set()
+                self.outcome.append(stream.try_next())
+        except Exception as error:  # noqa: BLE001 - the outcome is what is asserted
+            self.outcome.append(error)
+        finally:
+            self.opened.set()
+
+    def ended(self, seconds: float) -> bool:
+        self.thread.join(seconds)
+        return not self.thread.is_alive()
+
+    def close(self) -> None:
+        self.client.close()
+        self.thread.join(20)
+
+
+def test_the_connections_page_shows_what_runs_and_a_kill_ends_it(console: Server) -> None:
+    app = "ops-probe <b>bold</b> & 'quoted'"
+    console.client["ops"]["waited"].insert_one({"_id": 1})
+    waiting = Waiting(console, "ops", "waited", app)
+    try:
+
+        def its_row() -> str | None:
+            rows = raw_rows(htmx(console, "/connections/_rows").text)
+            return next(
+                (row for row in rows if app in shown(row) and "getMore" in shown(row)), None
+            )
+
+        row = until("the waiting getMore on the page", its_row)
+        # What a client calls itself is text.
+        assert "<b>bold</b>" not in row
+        assert app in shown(row)
+        assert "getMore" in shown(row) and "ops.waited" in shown(row)
+        assert OWN_OPERATION not in row
+        # The client's connections that run nothing are listed as well, as
+        # idle, with no operation to kill.
+        idle = [
+            other
+            for other in raw_rows(htmx(console, "/connections/_rows").text)
+            if app in shown(other) and "getMore" not in shown(other)
+        ]
+        assert idle, "the client's idle connections are not on the page"
+        for other in idle:
+            assert "idle" in shown(other) and "kill-confirm" not in other, other
+        opid = int(re.search(r'hx-get="/connections/(\d+)/kill-confirm"', row).group(1))  # type: ignore[union-attr]
+        # It is the operation the server lists for a driver, by that id.
+        listed = console.client.admin.command({"currentOp": 1, "$all": True})["inprog"]
+        mine = [op for op in listed if op.get("opid") == opid]
+        assert len(mine) == 1 and mine[0]["appName"] == app, listed
+        assert "client" in mine[0]
+
+        # The page's own command is on the list, marked as the console's.
+        whole = page(console, "/connections")
+        assert whole.status == 200
+        own = [row for row in raw_rows(whole.text) if OWN_OPERATION in row]
+        assert any("currentOp" in shown(row) for row in own), whole.text
+        # Its other connections are idle ones, and nothing else.
+        assert all("currentOp" in shown(row) or "idle" in shown(row) for row in own), whole.text
+        assert 'hx-trigger="every 5s, connections-changed from:body"' in whole.text
+
+        modal = htmx(console, f"/connections/{opid}/kill-confirm")
+        assert modal.status == 200
+        assert f'data-confirm="{opid}"' in modal.text
+        assert "<b>bold</b>" not in modal.text
+        assert "own operations" not in modal.text
+        assert not waiting.ended(0.2), waiting.outcome
+        killed = htmx(console, f"/connections/{opid}", method="DELETE")
+        assert killed.status == 200, error_of(killed)
+        assert killed.text == ""
+        assert killed.headers["HX-Trigger"] == "connections-changed"
+        # The client is told, as mongod tells one whose operation was killed.
+        assert waiting.ended(20), "killOp did not end the waiting getMore"
+        (outcome,) = waiting.outcome
+        assert isinstance(outcome, pymongo.errors.OperationFailure), outcome
+        assert outcome.code == 11601, outcome.details
+        assert until("the operation off the page", lambda: its_row() is None)
+    finally:
+        waiting.close()
+
+    # An operation that is over, or never was: the server answers the same
+    # (as mongod does), and so does the page.
+    gone = htmx(console, f"/connections/{opid}/kill-confirm")
+    assert gone.status == 200 and "no longer running" in gone.text
+    assert htmx(console, f"/connections/{opid}", method="DELETE").status == 200
+    for bad in ("abc", "1.5", "-"):
+        assert htmx(console, f"/connections/{bad}", method="DELETE").status == 404, bad
+
+
+def test_a_cursor_is_listed_and_killed(console: Server) -> None:
+    coll = console.client["ops"][HOSTILE]
+    coll.insert_many([{"_id": i} for i in range(10)])
+    plain = console.client["shop"]["orders"].find(batch_size=2)
+    hostile = coll.find(batch_size=2)
+    try:
+        assert plain.next()["_id"] == 1 and hostile.next()["_id"] == 0
+        listing = page(console, "/cursors")
+        assert listing.status == 200
+        assert "<script>alert('c')" not in listing.text
+        rows = {
+            int(re.search(r"<code>(\d+)</code>", row).group(1)): row  # type: ignore[union-attr]
+            for row in raw_rows(listing.text)
+        }
+        assert plain.cursor_id in rows and hostile.cursor_id in rows, rows
+        assert "shop.orders" in shown(rows[plain.cursor_id])
+        assert "find" in shown(rows[plain.cursor_id])
+        assert f"ops.{HOSTILE}" in shown(rows[hostile.cursor_id])
+        assert OWN_CURSOR not in rows[plain.cursor_id]
+        # What the server lists for a driver, cursor for cursor.
+        listed = console.client.admin.aggregate(
+            [{"$currentOp": {"allUsers": True, "idleCursors": True}}]
+        )
+        ids = {op["cursor"]["cursorId"] for op in listed if "cursor" in op}
+        assert {plain.cursor_id, hostile.cursor_id} <= ids
+        assert set(rows) <= ids | set(rows)
+
+        # The hostile namespace's cursor: its address holds the name
+        # encoded, the modal holds it as text, and the kill kills it.
+        link = html.unescape(
+            re.search(
+                r'hx-get="(/cursors/\d+/kill-confirm\?ns=[^"]+)"', rows[hostile.cursor_id]
+            ).group(1)  # type: ignore[union-attr]
+        )
+        assert not set(link) & set("<>'\" "), link
+        modal = htmx(console, link)
+        assert modal.status == 200
+        assert "<script>alert('c')" not in modal.text
+        confirm = re.search(r'data-confirm="([^"]*)"', modal.text)
+        assert confirm and html.unescape(confirm.group(1)) == f"ops.{HOSTILE}"
+        assert 'x-bind:disabled="confirm !== $root.dataset.confirm"' in modal.text
+        delete = html.unescape(re.search(r'hx-delete="([^"]+)"', modal.text).group(1))  # type: ignore[union-attr]
+        killed = htmx(console, delete, method="DELETE")
+        assert killed.status == 200, error_of(killed)
+        assert killed.headers["HX-Trigger"] == "cursors-changed"
+        with pytest.raises(pymongo.errors.CursorNotFound):
+            list(hostile)
+        # The other cursor is as it was.
+        assert plain.next()["_id"] == 2
+        after = htmx(console, "/cursors/_rows").text
+        assert f"<code>{hostile.cursor_id}</code>" not in after
+        assert f"<code>{plain.cursor_id}</code>" in after
+        # Killed already: nothing was killed, and that is said.
+        again = htmx(console, delete, method="DELETE")
+        assert again.status == 404
+        assert again.headers["HX-Retarget"] == "#modal"
+        assert "it was closed already" in again.text
+        assert htmx(console, f"/cursors/{plain.cursor_id}", method="DELETE").status == 400
+        assert htmx(console, "/cursors/abc?ns=shop.orders", method="DELETE").status == 404
+        assert plain.next()["_id"] == 3
+    finally:
+        plain.close()
+        hostile.close()
+
+
+def _read_to_the_end(events: Events) -> list[tuple[str, Any]]:
+    seen = []
+    while (event := events.next()) is not None:
+        seen.append(event)
+    return seen
+
+
+def test_killing_the_consoles_own_feed_ends_that_feed_and_nothing_else(console: Server) -> None:
+    console.client["ops"]["fed"].insert_one({"_id": 0})
+    before = open_cursors(console.client)
+    with feed(console, "/events/changes/coll?db=ops&coll=fed") as events:
+        assert events.named("watching")["namespace"] == "ops.fed"
+        # The feed's cursor is on the cursors page, marked as the console's.
+        listing = page(console, "/cursors")
+        own = [row for row in raw_rows(listing.text) if OWN_CURSOR in row]
+        assert len(own) == 1, listing.text
+        assert "ops.fed" in shown(own[0]) and "aggregate" in shown(own[0])
+        assert "tailable" in shown(own[0]) and "awaitData" in shown(own[0])
+        link = html.unescape(
+            re.search(r'hx-get="(/cursors/\d+/kill-confirm\?ns=[^"]+)"', own[0]).group(1)  # type: ignore[union-attr]
+        )
+        modal = htmx(console, link)
+        assert "ends that live feed" in shown(modal.text)
+        delete = html.unescape(re.search(r'hx-delete="([^"]+)"', modal.text).group(1))  # type: ignore[union-attr]
+        killed = htmx(console, delete, method="DELETE")
+        assert killed.status == 200, error_of(killed)
+        # The feed says so, in the server's words, and ends.
+        ended = _read_to_the_end(events)
+        assert [name for name, _ in ended] == ["failed"], ended
+        assert "ursor" in ended[0][1]["message"], ended
+    wait_for_cursors(console.client, before)
+    # The console is none the worse: its pages, and a new feed.
+    assert page(console, "/").status == 200
+    assert OWN_CURSOR not in htmx(console, "/cursors/_rows").text
+    with feed(console, "/events/changes/coll?db=ops&coll=fed") as events:
+        events.named("watching")
+        console.client["ops"]["fed"].insert_one({"_id": 1})
+        assert events.named("change")["operationType"] == "insert"
+    wait_for_cursors(console.client, before)
+
+
+def test_killing_the_consoles_own_operation_does_not_wedge_the_console(console: Server) -> None:
+    before = open_cursors(console.client)
+    # The command a page ran is over by the time anyone can kill it: the
+    # server answers as for any operation that is not there.
+    whole = page(console, "/connections")
+    own = [row for row in raw_rows(whole.text) if OWN_OPERATION in row]
+    opid = int(re.search(r'hx-get="/connections/(\d+)/kill-confirm"', own[0]).group(1))  # type: ignore[union-attr]
+    modal = htmx(console, f"/connections/{opid}/kill-confirm")
+    assert modal.status == 200 and f'data-confirm="{opid}"' in modal.text
+    assert htmx(console, f"/connections/{opid}", method="DELETE").status == 200
+    assert page(console, "/connections").status == 200
+
+    # A feed's `getMore` is an operation for as long as it waits, a tenth
+    # of a second at a time: each one on the page is killed until one kill
+    # lands. The feed then says what the server answered it: that the
+    # `getMore` was interrupted, or, when the kill landed as one ended,
+    # that the next one found its cursor gone.
+    with feed(console, "/events/changes/coll?db=ops&coll=fed") as events:
+        events.named("watching")
+        ended: list[tuple[str, Any]] = []
+        reader = threading.Thread(
+            target=lambda: ended.extend(_read_to_the_end(events)), daemon=True
+        )
+        reader.start()
+        kills = 0
+        deadline = time.monotonic() + 60
+        while reader.is_alive():
+            assert time.monotonic() < deadline, f"no kill landed in {kills}"
+            rows = raw_rows(htmx(console, "/connections/_rows").text)
+            for row in rows:
+                if OWN_OPERATION in row and "getMore" in shown(row):
+                    found = re.search(r'hx-get="/connections/(\d+)/kill-confirm"', row)
+                    assert found, row
+                    reply = htmx(console, f"/connections/{found.group(1)}", method="DELETE")
+                    assert reply.status == 200, error_of(reply)
+                    kills += 1
+            reader.join(0.01)
+        assert [name for name, _ in ended] == ["failed"], ended
+        message = ended[0][1]["message"]
+        assert "interrupted" in message or re.fullmatch(r"cursor id \d+ not found", message), ended
+    wait_for_cursors(console.client, before)
+    for path in ("/", "/connections", "/cursors"):
+        assert page(console, path).status == 200, path
+    with feed(console, "/events/metrics") as events:
+        assert events.next() is not None
+
+
+def test_the_log_page_shows_the_servers_log_newest_first_as_text(console: Server) -> None:
+    client = console.client
+    markup = "<script>alert('log')</script>"
+    client["ops"]["marker-one"].insert_one({"_id": 1})
+    client["ops"]["marker-two"].insert_one({"_id": 1})
+    was = client["ops"].command("profile", 0, slowms=0)
+    try:
+        # With no threshold every operation is a line of the log.
+        assert client["ops"]["marker-one"].find_one({"note": markup}) is None
+        assert client["ops"]["marker-two"].find_one({"note": "second"}) is None
+    finally:
+        client["ops"].command("profile", 0, slowms=was["slowms"])
+    kept = client.admin.command("getLog", "global")
+    assert any("marker-one" in line and markup in line for line in kept["log"]), kept["log"][-5:]
+
+    reply = page(console, "/logs")
+    assert reply.status == 200
+    assert markup not in reply.text
+    assert markup in html.unescape(reply.text)
+    assert reply.text.index("marker-two") < reply.text.index("marker-one")
+    total = re.search(r'<span id="log-total">(\d+)</span>', reply.text)
+    assert total and int(total.group(1)) >= kept["totalLinesWritten"]
+    # Each line is a line of the server's, whole.
+    lines = html.unescape(reply.text.split('<pre class="doc-body">', 1)[1].split("</pre>", 1)[0])
+    first = next(line for line in lines.splitlines() if "marker-one" in line and markup in line)
+    assert first + "\n" in kept["log"]
+    assert json.loads(first)["attr"]["ns"] == "ops.marker-one"
+    assert not [c for c in reply.text if ord(c) < 32 and c not in "\n\t"]
+    assert 'hx-get="/logs/_lines"' in reply.text and 'hx-trigger="every 2s"' in reply.text
+    again = htmx(console, "/logs/_lines")
+    assert again.status == 200 and "marker-one" in again.text
+
+
+def test_the_oplog_page_shows_the_oplog_with_its_filters(console: Server) -> None:
+    client = console.client
+    db = client["opl"]
+    # One at a time: a batch of inserts is one `applyOps` entry, as on mongod.
+    for i in range(3):
+        db["entries"].insert_one({"_id": i, "big": 2**40, "note": "<b>o</b>"})
+    db["entries"].update_one({"_id": 1}, {"$set": {"note": "changed"}})
+    db["entries"].delete_one({"_id": 2})
+    db["a.b"].insert_one({"_id": 1})
+    db["aXb"].insert_one({"_id": 1})
+    oplog = client["local"]["oplog.rs"]
+    cursors = open_cursors(client)
+
+    def ops(text: str) -> list[tuple[str, str]]:
+        return [
+            (
+                re.search(r'<span class="badge"[^>]*>(\w)</span>', row).group(1),  # type: ignore[union-attr]
+                shown(row.split("</td>")[3]),
+            )
+            for row in raw_rows(text)
+        ]
+
+    def wanted(filter: dict[str, Any], limit: int = 50) -> list[tuple[str, str]]:
+        found = oplog.find(filter).sort("$natural", -1).limit(limit)
+        return [(entry["op"], entry["ns"] or "—") for entry in found]
+
+    reply = page(console, "/oplog?ns=opl.entries")
+    assert reply.status == 200, error_of(reply)
+    here = {"ns": {"$regex": re.escape("opl.entries")}}
+    assert ops(reply.text) == wanted(here)
+    assert [op for op, _ in ops(reply.text)] == ["d", "u", "i", "i", "i"]
+    # Each entry whole, as canonical Extended JSON, as text.
+    assert "<b>o</b>" not in reply.text
+    entry = json.loads(
+        html.unescape(
+            re.findall(r'<pre class="doc-body">(.*?)</pre>', reply.text, flags=re.DOTALL)[-1]
+        )
+    )
+    assert entry["op"] == "i" and entry["o"] == {
+        "_id": {"$numberInt": "0"},
+        "big": {"$numberLong": str(2**40)},
+        "note": "<b>o</b>",
+    }
+    assert set(entry["ts"]) == {"$timestamp"}
+    assert 'hx-get="/oplog/_rows?limit=50&amp;ns=opl.entries"' in reply.text
+
+    # The kinds of entry, the window, and both in the table's own fetch.
+    deletes = page(console, "/oplog?ns=opl.entries&op=d&op=u&limit=1")
+    assert (
+        ops(deletes.text)
+        == wanted({**here, "op": {"$in": ["d", "u"]}}, 1)
+        == [("d", "opl.entries")]
+    )
+    rows = htmx(console, "/oplog/_rows?ns=opl.entries&op=i")
+    assert rows.status == 200
+    assert [op for op, _ in ops(rows.text)] == ["i", "i", "i"]
+    # What is typed is the text to find, not a pattern: a dot is a dot,
+    # and `$` is a dollar.
+    dotted = page(console, "/oplog?ns=a.b")
+    assert {ns for _, ns in ops(dotted.text)} == {"opl.a.b"}
+    commands = page(console, "/oplog?ns=opl.%24cmd")
+    assert ops(commands.text) == wanted({"ns": "opl.$cmd"})
+    assert ops(commands.text) and {op for op, _ in ops(commands.text)} == {"c"}
+    assert "No oplog entries match." in page(console, "/oplog?ns=no.such.namespace").text
+    # The whole oplog, newest first, within the window.
+    assert ops(page(console, "/oplog?limit=7").text) == wanted({}, 7)
+    hostile = page(console, "/oplog?ns=" + urllib.parse.quote('"><img src=x>'))
+    assert hostile.status == 200 and "<img src=x>" not in hostile.text
+    # Read with a `find` that is read to its end: nothing is left open.
+    assert open_cursors(client) == cursors
+
+
+def test_the_profiler_page_sets_the_level_and_lists_what_was_profiled(console: Server) -> None:
+    client = console.client
+    db = client["prof"]
+    db["things"].insert_one({"_id": 1})
+    start = db.command("profile", -1)
+    assert start["was"] == 0
+
+    first = page(console, "/profiler?db=prof")
+    assert first.status == 200
+    assert '<option value="0" selected>' in first.text
+    assert f'name="slowms" inputmode="numeric" value="{start["slowms"]}"' in first.text
+    assert "Profiling is off for this database" in first.text
+
+    assert (
+        notice_of(
+            console,
+            post_form(
+                console, "/profiler?db=prof", {"level": "2", "slowms": "", "sample_rate": ""}
+            ),
+        )
+        == "Profiling level of prof set to 2."
+    )
+    now = db.command("profile", -1)
+    assert (now["was"], now["slowms"], now["sampleRate"]) == (
+        2,
+        start["slowms"],
+        start["sampleRate"],
+    )
+    # The level is this database's.
+    assert client["shop"].command("profile", -1)["was"] == 0
+    try:
+        markup = "<img src=x onerror=alert(1)>"
+        assert db["things"].find_one({"note": markup}) is None
+        with pytest.raises(pymongo.errors.OperationFailure):
+            db["things"].find_one({"$nope": 1})
+        entries = list(db["system.profile"].find().sort("$natural", -1).limit(50))
+        assert entries and any(entry.get("ok") == 0 for entry in entries), entries
+        listed = page(console, "/profiler?db=prof")
+        assert listed.status == 200
+        assert '<option value="2" selected>' in listed.text
+        assert markup not in listed.text
+        rows = raw_rows(listed.text)
+        # The rows are the entries, newest first, as they were when the
+        # page read them: whatever was profiled since is ahead of them.
+        on_page = [(shown(row.split("</td>")[1]), shown(row.split("</td>")[2])) for row in rows]
+        since = [
+            (entry["op"], entry["ns"]) for entry in db["system.profile"].find().sort("$natural", -1)
+        ]
+        assert on_page and any(
+            since[skip : skip + len(on_page)] == on_page for skip in range(len(since))
+        ), (on_page, since)
+        failed = [row for row in rows if "badge-error" in row]
+        assert failed and "$nope" in html.unescape(failed[-1])
+        assert "unknown top level operator: $nope" in html.unescape(failed[-1])
+        whole = json.loads(
+            html.unescape(
+                re.findall(r'<pre class="doc-body">(.*?)</pre>', rows[-1], flags=re.DOTALL)[0]
+            )
+        )
+        assert whole["ns"].startswith("prof.") and set(whole["ts"]) == {"$date"}
+
+        # The threshold and the rate are the server's, whichever database
+        # they were set through.
+        set_both = post_form(
+            console, "/profiler?db=prof", {"level": "1", "slowms": "7", "sample_rate": "0.5"}
+        )
+        assert set_both.status == 303, error_of(set_both)
+        other = client["shop"].command("profile", -1)
+        assert (other["was"], other["slowms"], other["sampleRate"]) == (0, 7, 0.5)
+        assert db.command("profile", -1)["was"] == 1
+
+        # Refused by the server, in its words; mistyped, said by the page.
+        refused = post_form(console, "/profiler?db=prof", {"level": "1", "sample_rate": "2"})
+        assert refused.status == 400
+        assert error_of(refused) == [server_says(lambda: db.command("profile", 1, sampleRate=2.0))]
+        assert 'inputmode="decimal" value="2"' in refused.text
+        mistyped = post_form(console, "/profiler?db=prof", {"level": "9", "slowms": "soon"})
+        assert mistyped.status == 400
+        assert error_of(mistyped) == [
+            "Level must be 0, 1 or 2.",
+            "slowms must be a whole number of milliseconds.",
+        ]
+        assert db.command("profile", -1)["was"] == 1
+    finally:
+        db.command("profile", 0, slowms=start["slowms"], sampleRate=start["sampleRate"])
+    off = db.command("profile", -1)
+    assert (off["was"], off["slowms"], off["sampleRate"]) == (
+        0,
+        start["slowms"],
+        start["sampleRate"],
+    )
+
+
+PASSWORDS = ("s3cret-Pw!first", "s3cret-Pw!second", "s3cret-Pw!third", "s3cret-Pw!fourth")
+
+
+def no_password(what: str, reply: Reply) -> Reply:
+    """`reply`, which must hold none of the passwords: not in its body and
+    not in a header."""
+    for password in PASSWORDS:
+        assert password not in reply.text, (what, password)
+        assert password not in str(reply.headers), (what, password)
+        assert urllib.parse.quote(password) not in str(reply.headers), (what, password)
+    return reply
+
+
+def role_boxes(text: str) -> dict[str, tuple[str, bool]]:
+    """A form's role boxes: label -> (the value it posts, whether ticked)."""
+    boxes = {}
+    for one in text.split('type="checkbox"')[1:]:
+        one = one.split("</label>", 1)[0]
+        label = html.unescape(re.search(r"<code>(.*?)</code>", one).group(1))  # type: ignore[union-attr]
+        value = html.unescape(re.search(r'value="([^"]*)"', one).group(1))  # type: ignore[union-attr]
+        boxes[label] = (value, "checked" in one)
+    return boxes
+
+
+def post_fields(srv: Server, path: str, fields: list[tuple[str, str]], **kwargs: Any) -> Reply:
+    """A form with a field that repeats (the role boxes), as htmx posts it."""
+    assert srv.base and srv.token
+    headers = {
+        **(kwargs.get("session") or {}),
+        "X-Admin-Token": srv.token,
+        "HX-Request": "true",
+        "Origin": "null",
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    request = urllib.request.Request(
+        srv.base + path,
+        data=urllib.parse.urlencode(fields).encode("ascii"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with _OPENER.open(request, timeout=30) as reply:
+            return Reply(reply.status, reply.headers, reply.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        return Reply(error.code, error.headers, error.read().decode("utf-8"))
+
+
+def roles_of(client: Any, db: str, user: str) -> list[tuple[str, str]]:
+    (found,) = client[db].command("usersInfo", {"user": user, "db": db})["users"]
+    return sorted((role["role"], role["db"]) for role in found["roles"])
+
+
+def can_log_in(srv: Server, db: str, user: str, password: str) -> bool:
+    """Whether the server takes `password` for `user`: its own SCRAM."""
+    quoted = urllib.parse.quote(user, safe=""), urllib.parse.quote(password, safe="")
+    uri = f"mongodb://{quoted[0]}:{quoted[1]}@{srv.address}/?authSource={db}"
+    with pymongo.MongoClient(uri, serverSelectionTimeoutMS=10_000) as client:
+        try:
+            client.admin.command("ping")
+        except pymongo.errors.OperationFailure as refused:
+            assert refused.code == 18, refused.details
+            return False
+        return True
+
+
+def test_users_are_created_changed_and_dropped(console: Server) -> None:
+    """On a server without access control, where the server lets any client
+    manage users: each change is the command a driver would run."""
+    client = console.client
+    name = "ann <b>&</b> 'co' \"x\"/.."
+    history = client["local"][HISTORY].count_documents({})
+    replies: list[Reply] = []
+
+    first = page(console, "/users?db=accts")
+    assert first.status == 200
+    assert 'id="auth-off"' in first.text and "Access control is off" in first.text
+    assert "No users on this database." in first.text
+    assert (
+        '<input type="password" name="password" required autocomplete="new-password" />'
+        in first.text
+    )
+    # The roles offered are the ones the server lists for the database.
+    listed = client["accts"].command("rolesInfo", 1, showBuiltinRoles=True)["roles"]
+    boxes = role_boxes(first.text)
+    assert list(boxes) == sorted(role["role"] for role in listed)
+    assert not any(ticked for _, ticked in boxes.values())
+
+    created = post_form(
+        console,
+        "/users?db=accts",
+        {
+            "username": name,
+            "password": PASSWORDS[0],
+            "roles": boxes["read"][0],
+            "more_roles": '[{"role": "readWrite", "db": "shop"}]',
+        },
+    )
+    replies.append(created)
+    assert created.status == 303, error_of(created)
+    assert created.headers["Location"].startswith("/users?db=accts&notice=")
+    assert notice_of(console, created) == f"Created user {name}."
+    assert roles_of(client, "accts", name) == [("read", "accts"), ("readWrite", "shop")]
+    assert can_log_in(console, "accts", name, PASSWORDS[0])
+    assert not can_log_in(console, "accts", name, PASSWORDS[1])
+
+    # The user on the page: a name that is markup is text, and its
+    # addresses hold it as one encoded segment.
+    listing = page(console, "/users?db=accts")
+    replies.append(listing)
+    assert "<b>&</b>" not in listing.text
+    (row,) = raw_rows(listing.text)
+    assert shown(row).startswith(name)
+    assert "read@accts" in shown(row) and "readWrite@shop" in shown(row)
+    links = [html.unescape(link) for link in re.findall(r'hx-get="([^"]+)"', row)]
+    prefix = links[0].removesuffix("/password")
+    assert links == [prefix + "/password", prefix + "/roles", prefix + "/drop-confirm"]
+    assert urllib.parse.unquote(prefix) == f"/users/accts/{name}"
+    assert prefix.count("/") == 3 and not set(prefix) & set("<>'\" &"), prefix
+
+    # A create the server refuses: its words, the name again, no password.
+    again = post_form(console, "/users?db=accts", {"username": name, "password": PASSWORDS[1]})
+    replies.append(again)
+    assert again.status == 400
+    assert error_of(again) == [
+        server_says(lambda: client["accts"].command("createUser", name, pwd="x", roles=[]))
+    ]
+    kept = re.search(r'name="username" value="([^"]*)"', again.text)
+    assert kept and html.unescape(kept.group(1)) == name
+    assert again.text.count('type="password"') == 1
+    assert not can_log_in(console, "accts", name, PASSWORDS[1])
+    unknown = post_form(
+        console,
+        "/users?db=accts",
+        {"username": "bob", "password": PASSWORDS[1], "more_roles": '["no-such-role"]'},
+    )
+    replies.append(unknown)
+    assert unknown.status == 400
+    assert error_of(unknown) == [
+        server_says(
+            lambda: client["accts"].command("createUser", "bob", pwd="x", roles=["no-such-role"])
+        )
+    ]
+    for fields in (
+        {"username": "", "password": PASSWORDS[1]},
+        {"username": "bob", "password": ""},
+        {"username": "bob", "password": PASSWORDS[1], "more_roles": "{}"},
+    ):
+        refused = post_form(console, "/users?db=accts", fields)
+        replies.append(refused)
+        assert refused.status == 400, fields
+    assert [user["user"] for user in client["accts"].command("usersInfo", 1)["users"]] == [name]
+
+    # The password, changed in its modal.
+    modal = htmx(console, prefix + "/password")
+    replies.append(modal)
+    assert modal.status == 200
+    assert modal.text.count('type="password"') == 2
+    assert modal.text.count('autocomplete="new-password"') == 2
+    assert " value=" not in modal.text
+    mismatch = htmx(
+        console, prefix + "/password", form={"password": PASSWORDS[1], "confirm": PASSWORDS[2]}
+    )
+    replies.append(mismatch)
+    assert mismatch.status == 400 and error_of(mismatch) == ["Passwords do not match."]
+    assert " value=" not in mismatch.text
+    assert can_log_in(console, "accts", name, PASSWORDS[0])
+    changed = htmx(
+        console, prefix + "/password", form={"password": PASSWORDS[1], "confirm": PASSWORDS[1]}
+    )
+    replies.append(changed)
+    assert changed.status == 200 and changed.text == "", error_of(changed)
+    assert changed.headers["HX-Trigger"] == "user-changed"
+    assert can_log_in(console, "accts", name, PASSWORDS[1])
+    assert not can_log_in(console, "accts", name, PASSWORDS[0])
+    assert roles_of(client, "accts", name) == [("read", "accts"), ("readWrite", "shop")]
+    missing = htmx(
+        console,
+        "/users/accts/nobody/password",
+        form={"password": PASSWORDS[2], "confirm": PASSWORDS[2]},
+    )
+    replies.append(missing)
+    assert missing.status == 400
+    assert error_of(missing) == [
+        server_says(lambda: client["accts"].command("updateUser", "nobody", pwd="x"))
+    ]
+
+    # The roles, replaced by the ones ticked: one command.
+    modal = htmx(console, prefix + "/roles")
+    assert modal.status == 200
+    boxes = role_boxes(modal.text)
+    assert {label for label, (_, ticked) in boxes.items() if ticked} == {
+        "read@accts",
+        "readWrite@shop",
+    }
+    assert "root@admin" in boxes and "dbOwner@accts" in boxes
+    applied = post_fields(
+        console,
+        prefix + "/roles",
+        [
+            ("roles", boxes["dbOwner@accts"][0]),
+            ("roles", boxes["readWrite@shop"][0]),
+            ("more_roles", '[{"role": "read", "db": "ledger"}]'),
+        ],
+    )
+    assert applied.status == 200, error_of(applied)
+    assert applied.headers["HX-Redirect"] == "/users?db=accts"
+    assert roles_of(client, "accts", name) == [
+        ("dbOwner", "accts"),
+        ("read", "ledger"),
+        ("readWrite", "shop"),
+    ]
+    refused = post_fields(console, prefix + "/roles", [("more_roles", '["no-such-role"]')])
+    assert refused.status == 400
+    assert error_of(refused) == [
+        server_says(lambda: client["accts"].command("updateUser", name, roles=["no-such-role"]))
+    ]
+    assert len(roles_of(client, "accts", name)) == 3
+    assert can_log_in(console, "accts", name, PASSWORDS[1])
+    assert htmx(console, "/users/accts/nobody/roles").status == 404
+
+    # Dropped, after its name is typed.
+    modal = htmx(console, prefix + "/drop-confirm")
+    assert modal.status == 200
+    assert "<b>&</b>" not in modal.text
+    confirm = re.search(r'data-confirm="([^"]*)"', modal.text)
+    assert confirm and html.unescape(confirm.group(1)) == name
+    assert 'x-bind:disabled="confirm !== $root.dataset.confirm"' in modal.text
+    dropped = htmx(console, prefix, method="DELETE")
+    assert dropped.status == 200, error_of(dropped)
+    assert dropped.headers["HX-Redirect"] == "/users?db=accts"
+    assert client["accts"].command("usersInfo", 1)["users"] == []
+    assert not can_log_in(console, "accts", name, PASSWORDS[1])
+    again = htmx(console, prefix, method="DELETE")
+    assert again.status == 400
+    assert error_of(again) == [server_says(lambda: client["accts"].command("dropUser", name))]
+
+    # No reply held a password, and none of this is a query to remember.
+    for reply in replies:
+        no_password("a users page", reply)
+    assert client["local"][HISTORY].count_documents({}) == history
+
+
+def test_roles_are_listed_created_changed_and_dropped(console: Server) -> None:
+    client = console.client
+    db = client["rolesdb"]
+    name = "aud <i>&</i> 'it' \"x\"/.."
+
+    def server_roles() -> dict[str, dict[str, Any]]:
+        roles = db.command("rolesInfo", 1, showBuiltinRoles=True, showPrivileges=True)["roles"]
+        return {role["role"]: role for role in roles}
+
+    first = page(console, "/roles?db=rolesdb")
+    assert first.status == 200
+    listed = server_roles()
+    rows = raw_rows(first.text)
+    names = [html.unescape(re.search(r"<code>(.*?)</code>", row).group(1)) for row in rows]  # type: ignore[union-attr]
+    assert names == sorted(listed)
+    assert all("built-in" in shown(row) for row in rows)
+    assert "hx-get" not in "".join(rows), "a built-in role has nothing to change it with"
+    # What each allows is what the server says it allows.
+    read = rows[names.index("read")]
+    actions = [html.unescape(pill) for pill in re.findall(r'class="action-pill">([^<]*)<', read)]
+    assert actions == [
+        action for privilege in listed["read"]["privileges"] for action in privilege["actions"]
+    ]
+    assert "find" in actions
+
+    privileges = [{"resource": {"db": "rolesdb", "collection": "c"}, "actions": ["find", "insert"]}]
+    created = post_form(
+        console,
+        "/roles?db=rolesdb",
+        {"name": name, "privileges": json.dumps(privileges), "roles": '["read"]'},
+    )
+    assert notice_of(console, created) == f"Created role {name}."
+    made = server_roles()[name]
+    assert made["isBuiltin"] is False
+    assert made["privileges"] == privileges
+    assert made["roles"] == [{"role": "read", "db": "rolesdb"}]
+
+    listing = page(console, "/roles?db=rolesdb")
+    assert "<i>&</i>" not in listing.text
+    row = raw_rows(listing.text)[0]
+    assert shown(row).startswith(name + " custom"), shown(row)
+    assert "read@rolesdb" in shown(row)
+    assert [html.unescape(pill) for pill in re.findall(r'class="action-pill">([^<]*)<', row)] == [
+        "find",
+        "insert",
+    ]
+    links = [html.unescape(link) for link in re.findall(r'hx-get="([^"]+)"', row)]
+    prefix = links[0].removesuffix("/edit")
+    assert links == [prefix + "/edit", prefix + "/drop-confirm"]
+    assert urllib.parse.unquote(prefix) == f"/roles/rolesdb/{name}"
+    assert prefix.count("/") == 3 and not set(prefix) & set("<>'\" &"), prefix
+
+    # Refused by the server, in its words, with what was typed.
+    for role_name, typed in ((name, '["read"]'), ("read", ""), ("other", '["no-such-role"]')):
+        refused = post_form(console, "/roles?db=rolesdb", {"name": role_name, "roles": typed})
+        assert refused.status == 400, role_name
+        assert error_of(refused) == [
+            server_says(
+                lambda role_name=role_name, typed=typed: db.command(
+                    "createRole", role_name, privileges=[], roles=json.loads(typed or "[]")
+                )
+            )
+        ], role_name
+        kept = re.search(r'name="name" value="([^"]*)"', refused.text)
+        assert kept and html.unescape(kept.group(1)) == role_name
+    mistyped = post_form(console, "/roles?db=rolesdb", {"name": "x", "privileges": "{}"})
+    assert mistyped.status == 400
+    assert error_of(mistyped) == ["Privileges must be a JSON array."]
+    assert sorted(server_roles()) == sorted([*listed, name])
+
+    # The editor holds the role's own privileges and roles; saving it as it
+    # is changes nothing, and saving a change replaces them.
+    editor_modal = htmx(console, prefix + "/edit")
+    assert editor_modal.status == 200
+    assert "<i>&</i>" not in editor_modal.text
+    held = {
+        field: html.unescape(text)
+        for field, text in re.findall(
+            r'<textarea name="(\w+)"[^>]*>(.*?)</textarea>', editor_modal.text, flags=re.DOTALL
+        )
+    }
+    assert json.loads(held["privileges"]) == privileges
+    assert json.loads(held["roles"]) == [{"role": "read", "db": "rolesdb"}]
+    same = htmx(console, prefix, form=held)
+    assert same.status == 200, error_of(same)
+    assert same.headers["HX-Redirect"] == "/roles?db=rolesdb"
+    assert server_roles()[name] == made
+    changed = [{"resource": {"db": "rolesdb", "collection": ""}, "actions": ["find"]}]
+    saved = htmx(console, prefix, form={"privileges": json.dumps(changed), "roles": "[]"})
+    assert saved.status == 200, error_of(saved)
+    after = server_roles()[name]
+    assert after["privileges"] == changed and after["roles"] == []
+    refused = htmx(console, prefix, form={"privileges": "[]", "roles": '["no-such-role"]'})
+    assert refused.status == 400
+    assert refused.headers["HX-Retarget"] == "#modal"
+    assert error_of(refused) == [
+        server_says(lambda: db.command("updateRole", name, privileges=[], roles=["no-such-role"]))
+    ]
+    assert '["no-such-role"]' in html.unescape(refused.text)
+    assert server_roles()[name] == after
+    assert htmx(console, "/roles/rolesdb/nobody/edit").status == 404
+
+    # Dropped, after its name is typed; a built-in role is the server's.
+    modal = htmx(console, prefix + "/drop-confirm")
+    confirm = re.search(r'data-confirm="([^"]*)"', modal.text)
+    assert confirm and html.unescape(confirm.group(1)) == name
+    assert "<i>&</i>" not in modal.text
+    dropped = htmx(console, prefix, method="DELETE")
+    assert dropped.status == 200, error_of(dropped)
+    assert dropped.headers["HX-Redirect"] == "/roles?db=rolesdb"
+    assert sorted(server_roles()) == sorted(listed)
+    for gone in (name, "read"):
+        refused = htmx(
+            console, "/roles/rolesdb/" + urllib.parse.quote(gone, safe=""), method="DELETE"
+        )
+        assert refused.status == 400, gone
+        assert error_of(refused) == [server_says(lambda gone=gone: db.command("dropRole", gone))], (
+            gone
+        )
+
+
+def _operations_write_requests() -> list[tuple[str, str, dict[str, str] | None]]:
+    """The routes of slices 6 and 7 that change something."""
+    return [
+        ("DELETE", "/connections/1", None),
+        ("DELETE", "/cursors/1?ns=works.refusals", None),
+        ("POST", "/profiler?db=works", {"level": "2"}),
+        ("POST", "/users?db=works", {"username": "forged", "password": PASSWORDS[3]}),
+        (
+            "POST",
+            "/users/works/kept/password",
+            {"password": PASSWORDS[3], "confirm": PASSWORDS[3]},
+        ),
+        ("POST", "/users/works/kept/roles", {"more_roles": '["dbOwner"]'}),
+        ("DELETE", "/users/works/kept", None),
+        ("POST", "/roles?db=works", {"name": "forged"}),
+        ("POST", "/roles/works/keptrole", {"privileges": "[]", "roles": '["dbOwner"]'}),
+        ("DELETE", "/roles/works/keptrole", None),
+    ]
+
+
+def test_each_operations_and_users_write_refuses_a_request_with_only_cookies(
+    console: Server,
+) -> None:
+    assert console.base and console.token
+    works = console.client["works"]
+    works.command("createUser", "kept", pwd="kept-pw", roles=["read"])
+    works.command("createRole", "keptrole", privileges=[], roles=["read"])
+    try:
+        cookie = {"Cookie": f"{COOKIE}={console.token}"}
+        for method, path, form in _operations_write_requests():
+            url = console.base + path
+            joined = "&" if "?" in path else "?"
+            for what, reply in (
+                ("cookies only", fetch(url, headers=cookie, method=method, form=form)),
+                (
+                    "the token in the address",
+                    fetch(
+                        f"{url}{joined}t={console.token}", headers=cookie, method=method, form=form
+                    ),
+                ),
+                (
+                    "another origin",
+                    fetch(
+                        url,
+                        headers={
+                            **cookie,
+                            "X-Admin-Token": console.token,
+                            "Origin": "http://evil.example",
+                        },
+                        method=method,
+                        form=form,
+                    ),
+                ),
+                (
+                    "another site",
+                    fetch(
+                        url,
+                        headers={
+                            **cookie,
+                            "X-Admin-Token": console.token,
+                            "Sec-Fetch-Site": "cross-site",
+                        },
+                        method=method,
+                        form=form,
+                    ),
+                ),
+            ):
+                assert reply.status == 403, (method, path, what)
+                assert "This request was refused" in reply.text, (method, path, what)
+                no_password(path, reply)
+            assert fetch(url, method=method, form=form).status == 401, (method, path)
+
+        assert works.command("profile", -1)["was"] == 0
+        assert [user["user"] for user in works.command("usersInfo", 1)["users"]] == ["kept"]
+        assert roles_of(console.client, "works", "kept") == [("read", "works")]
+        assert can_log_in(console, "works", "kept", "kept-pw")
+        (role,) = works.command("rolesInfo", 1)["roles"]
+        assert role["role"] == "keptrole" and role["roles"] == [{"role": "read", "db": "works"}]
+    finally:
+        works.command("dropUser", "kept")
+        works.command("dropRole", "keptrole")
+
+
+def test_an_operations_or_users_address_asked_with_the_wrong_method_is_405(
+    console: Server,
+) -> None:
+    assert console.base and console.token
+    headers = {"X-Admin-Token": console.token}
+    for method, path, allow in (
+        ("POST", "/connections", "GET, HEAD"),
+        ("GET", "/connections/1", "DELETE"),
+        ("POST", "/connections/1/kill-confirm", "GET, HEAD"),
+        ("DELETE", "/cursors", "GET, HEAD"),
+        ("POST", "/cursors/1", "DELETE"),
+        ("POST", "/logs", "GET, HEAD"),
+        ("DELETE", "/oplog", "GET, HEAD"),
+        ("DELETE", "/profiler", "GET, HEAD, POST"),
+        ("DELETE", "/users", "GET, HEAD, POST"),
+        ("DELETE", "/users/works/kept/password", "GET, HEAD, POST"),
+        ("PUT", "/users/works/kept/roles", "GET, HEAD, POST"),
+        ("GET", "/users/works/kept", "DELETE"),
+        ("POST", "/users/works/kept", "DELETE"),
+        ("PUT", "/roles", "GET, HEAD, POST"),
+        ("GET", "/roles/works/keptrole", "POST, DELETE"),
+        ("POST", "/roles/works/keptrole/drop-confirm", "GET, HEAD"),
+    ):
+        reply = fetch(console.base + path, headers=headers, method=method)
+        assert reply.status == 405, (method, path)
+        assert reply.headers["Allow"] == allow, (method, path)
+
+
+@contextlib.contextmanager
+def as_reader(srv: Server) -> Iterator[Any]:
+    with pymongo.MongoClient(
+        f"mongodb://reader:reader-pw@{srv.address}/", serverSelectionTimeoutMS=10_000
+    ) as reader:
+        yield reader
+
+
+def test_under_auth_the_operations_and_users_pages_are_the_users_own(secured: Server) -> None:
+    assert secured.base and secured.token
+    # The token and no session: the login.
+    for path in OPERATIONS_AND_USERS:
+        reply = fetch(secured.base + path, headers=token_cookie(secured))
+        assert reply.status == 303 and reply.headers["Location"] == "/login", path
+
+    session = log_in(secured, "reader", "reader-pw")
+    with as_reader(secured) as reader:
+        refusals = {
+            "/logs": lambda: reader.admin.command("getLog", "global"),
+            "/users": lambda: reader.admin.command("usersInfo", 1),
+            "/connections": lambda: reader.admin.command({"currentOp": 1, "$all": True}),
+            "/oplog": lambda: reader["local"]["oplog.rs"].find_one(),
+        }
+        for path in OPERATIONS_AND_USERS:
+            reply = fetch(secured.base + path, headers=session)
+            assert reply.status == 403, (path, error_of(reply))
+            errors = error_of(reply)
+            assert errors and all(e.startswith("not authorized on ") for e in errors), errors
+            assert '<aside class="sidebar">' in reply.text and "reader@admin" in reply.text
+            assert 'hx-trigger="every' not in reply.text, path
+            if path in refusals:
+                # The server's words: what it says to a driver that asks
+                # the same thing as the same user.
+                said = server_says(refusals[path])
+                assert errors[0].split(" {")[0] == said.split(" {")[0], path
+        # A fragment that was being shown: the refusal in a reply htmx puts
+        # on the page, which asks no more.
+        for path in ("/connections/_rows", "/cursors/_rows", "/logs/_lines", "/oplog/_rows"):
+            reply = htmx(secured, path, session=session)
+            assert reply.status == 286, path
+            assert error_of(reply)[0].startswith("not authorized on "), path
+            assert "hx-get" not in reply.text, path
+        # The kills and the changes are the user's own commands, refused.
+        for method, path, form in _operations_write_requests():
+            if path.startswith("/cursors/"):
+                continue  # a user may kill a cursor of a database it reads
+            path = path.replace("works", "shop")
+            reply = htmx(secured, path, method=method, form=form, session=session)
+            assert reply.status == 403, (method, path, error_of(reply))
+            no_password(path, reply)
+            assert error_of(reply)[0].startswith("not authorized on "), (path, error_of(reply))
+            for header in ("HX-Refresh", "HX-Trigger", "HX-Redirect", "Location"):
+                assert reply.headers.get(header) is None, (path, header)
+        # A cursor of the database it reads is its to kill; another's is not.
+        mine = reader["shop"]["orders"].find(batch_size=1)
+        assert mine.next()
+        killed = htmx(
+            secured,
+            f"/cursors/{mine.cursor_id}?ns=shop.orders",
+            method="DELETE",
+            session=session,
+        )
+        assert killed.status == 200, error_of(killed)
+        with pytest.raises(pymongo.errors.CursorNotFound):
+            list(mine)
+
+    with as_root(secured) as root:
+        assert [user["user"] for user in root["shop"].command("usersInfo", 1)["users"]] == []
+        assert root["shop"].command("rolesInfo", 1)["roles"] == []
+        assert root["shop"].command("profile", -1)["was"] == 0
+        # `root` sees each of them, and the users as the server lists them.
+        session = log_in(secured, "root", "root-pw")
+        for path in OPERATIONS_AND_USERS:
+            reply = fetch(secured.base + path, headers=session)
+            assert reply.status == 200, (path, error_of(reply))
+            assert "root@admin" in reply.text and error_of(reply) == []
+        users = fetch(secured.base + "/users", headers=session)
+        assert "auth-off" not in users.text
+        names = [shown(row).split(" ")[0] for row in raw_rows(users.text)]
+        assert names == [user["user"] for user in root.admin.command("usersInfo", 1)["users"]]
+        # What runs is listed with whose it is, and the console's own marked.
+        connections = fetch(secured.base + "/connections", headers=session)
+        own = [row for row in raw_rows(connections.text) if OWN_OPERATION in row]
+        running = [row for row in own if "currentOp" in shown(row)]
+        assert running and "root@admin" in shown(running[0]), connections.text
+    assert_a_wire_client_is_refused(secured)
+
+
+def test_under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A server of its own: its root user is dropped."""
+    with server(tmp_path / "store", "--auth", "--admin-port", "0") as srv:
+        assert srv.base and srv.token
+        _create_users(srv)
+        with as_root(srv) as root:
+            root.admin.command(
+                "createUser", "boss", pwd="boss-pw", roles=[{"role": "root", "db": "admin"}]
+            )
+            # `boss` takes every role from itself: the next page is the
+            # server's refusal, whole.
+            boss = log_in(srv, "boss", "boss-pw")
+            assert fetch(srv.base + "/users", headers=boss).status == 200
+            demoted = post_fields(srv, "/users/admin/boss/roles", [], session=boss)
+            assert demoted.status == 200, error_of(demoted)
+            assert demoted.headers["HX-Redirect"] == "/users?db=admin"
+            assert roles_of(root, "admin", "boss") == []
+            after = fetch(srv.base + "/users", headers=boss)
+            assert after.status == 403
+            assert error_of(after)[0].startswith("not authorized on admin to execute command")
+            assert '<aside class="sidebar">' in after.text and "boss@admin" in after.text
+
+            # `reader` is dropped by `root`, through the console, while
+            # logged in: its next page is a refusal, not data.
+            reader = log_in(srv, "reader", "reader-pw")
+            assert fetch(srv.base + "/db/shop/orders", headers=reader).status == 200
+            session = log_in(srv, "root", "root-pw")
+            dropped = htmx(srv, "/users/admin/reader", method="DELETE", session=session)
+            assert dropped.status == 200, error_of(dropped)
+            assert dropped.headers["HX-Redirect"] == "/users?db=admin"
+            gone = fetch(srv.base + "/db/shop/orders", headers=reader)
+            assert gone.status == 403, gone.text
+            assert '<aside class="sidebar">' in gone.text
+            assert 'class="doc-id"' not in gone.text
+            root.admin.command("dropUser", "boss")
+
+            # `root`, the last user who can manage users, drops itself: the
+            # server allows it (as mongod does), the session is over, and
+            # the browser is sent to the login.
+            modal = htmx(srv, "/users/admin/root/drop-confirm", session=session)
+            assert "the user you are logged in as" in shown(modal.text)
+            dropped = htmx(srv, "/users/admin/root", method="DELETE", session=session)
+            assert dropped.status == 200, error_of(dropped)
+            assert dropped.headers["HX-Redirect"] == "/login"
+            assert dropped.headers.get("HX-Refresh") is None
+            assert dropped.headers["Set-Cookie"].startswith(f"{SESSION}=; Max-Age=0")
+        for path in ("/", "/users", "/db"):
+            reply = fetch(srv.base + path, headers=session)
+            assert reply.status == 303 and reply.headers["Location"] == "/login", path
+        assert try_login(srv, "root", "root-pw").status == 401
+        # No user is left, and the server is as mongod 8.2.11 is then: the
+        # localhost exception that made the first user does not come back
+        # while the server runs.
+        with pytest.raises(pymongo.errors.OperationFailure) as refused:
+            srv.client.admin.command(
+                "createUser", "root", pwd="root-pw", roles=[{"role": "root", "db": "admin"}]
+            )
+        assert refused.value.code == 13
+        assert refused.value.details["errmsg"] == "Command createUser requires authentication"
+
+
+@contextlib.contextmanager
+def recorded_server(store: pathlib.Path, *args: str) -> Iterator[tuple[Server, list[str]]]:
+    """A server whose every line of output is kept: the lines it has
+    printed so far, and after the block all of them."""
+    assert _BIN is not None
+    lines: list[str] = []
+    proc = subprocess.Popen(
+        [str(_BIN), "--port", "0", "--storage-path", str(store), "--admin-port", "0", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        **SPAWN_KWARGS,  # type: ignore[call-overload]
+    )
+    watch_server(proc, store)
+    reader = None
+    try:
+        assert proc.stdout is not None
+        banner = admin = None
+        for _ in range(20):
+            line = proc.stdout.readline()
+            lines.append(line)
+            banner = _BANNER.search(line)
+            if banner or not line:
+                break
+        assert banner, f"secantusd-mdb did not start: {''.join(lines)!r}"
+        line = proc.stdout.readline()
+        lines.append(line)
+        admin = _ADMIN.match(line.rstrip("\r\n"))
+        assert admin, f"no admin console line after the banner: {line!r}"
+        reader = threading.Thread(target=lambda: lines.extend(proc.stdout), daemon=True)  # type: ignore[arg-type]
+        reader.start()
+        client = pymongo.MongoClient(
+            host=banner.group(1), port=int(banner.group(2)), serverSelectionTimeoutMS=10_000
+        )
+        try:
+            address = f"{banner.group(1)}:{banner.group(2)}"
+            yield Server(proc, client, address, lines, admin.group(1), admin.group(3)), lines
+        finally:
+            client.close()
+    finally:
+        stop_server(proc, timeout=120)
+        if reader is not None:
+            reader.join(30)
+    assert proc.returncode == 0, f"the server exited {proc.returncode}"
+
+
+def _use_every_password(srv: Server, slowms: int | None = None) -> None:
+    """Each way a password reaches the server through the console: a user
+    created, a password changed, and each refused. With `slowms`, the
+    server's slow-operation threshold is set to it first."""
+    _create_users(srv)
+    if slowms is not None:
+        with as_root(srv) as root:
+            root.admin.command("profile", 0, slowms=slowms)
+    root = log_in(srv, "root", "root-pw")
+    reader = log_in(srv, "reader", "reader-pw")
+    created = fetch(
+        srv.base + "/users?db=shop",  # type: ignore[operator]
+        headers=root,
+        form={"admin_token": srv.token or "", "username": "made", "password": PASSWORDS[0]},
+    )
+    assert no_password("create", created).status == 303, error_of(created)
+    changed = htmx(
+        srv,
+        "/users/shop/made/password",
+        form={"password": PASSWORDS[1], "confirm": PASSWORDS[1]},
+        session=root,
+    )
+    assert no_password("change", changed).status == 200, error_of(changed)
+    assert can_log_in(srv, "shop", "made", PASSWORDS[1])
+    # Refused: `reader` may do neither.
+    refused = fetch(
+        srv.base + "/users?db=shop",  # type: ignore[operator]
+        headers=reader,
+        form={"admin_token": srv.token or "", "username": "other", "password": PASSWORDS[2]},
+    )
+    assert no_password("refused create", refused).status == 403
+    assert error_of(refused)[0].startswith("not authorized on shop to execute command")
+    refused = htmx(
+        srv,
+        "/users/shop/made/password",
+        form={"password": PASSWORDS[3], "confirm": PASSWORDS[3]},
+        session=reader,
+    )
+    assert no_password("refused change", refused).status == 403
+    assert can_log_in(srv, "shop", "made", PASSWORDS[1])
+
+
+def _quoting(lines: list[str]) -> list[str]:
+    """The lines that hold a password, each with the password taken out so
+    that a failure does not print one."""
+    found = []
+    for line in lines:
+        for number, password in enumerate(PASSWORDS):
+            if password in line:
+                found.append(line.replace(password, f"<PASSWORD {number}>").strip()[:400])
+    return found
+
+
+def test_a_password_typed_into_the_console_is_in_no_reply_and_no_history(
+    tmp_path: pathlib.Path,
+) -> None:
+    with recorded_server(tmp_path / "store", "--auth") as (srv, _lines):
+        _use_every_password(srv)
+        with as_root(srv) as root:
+            kept = [str(entry) for entry in root["local"][HISTORY].find()]
+            assert _quoting(kept) == []
+            # Nor is it stored anywhere a user can read as it was typed.
+            for user in root["shop"].command("usersInfo", 1, showCredentials=True)["users"]:
+                assert _quoting([str(user)]) == []
+
+
+def test_a_password_typed_into_the_console_is_in_nothing_the_server_prints(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The server's output and its log (`getLog`), which the console's own
+    logs page shows: neither the console's lines nor the server's. The
+    threshold is 0, so that every command is a line of the log, as on a
+    server whose operator logs every operation."""
+    with recorded_server(tmp_path / "store", "--auth") as (srv, lines):
+        _use_every_password(srv, slowms=0)
+        with as_root(srv) as root:
+            in_the_log = _quoting(root.admin.command("getLog", "global")["log"])
+        logs = fetch(srv.base + "/logs", headers=log_in(srv, "root", "root-pw"))  # type: ignore[operator]
+        assert logs.status == 200
+        on_the_page = _quoting(logs.text.splitlines())
+    printed = _quoting(lines)
+    # The console's own lines never hold one, whatever the server's do.
+    assert [line for line in printed if "admin console" in line] == []
+    assert (printed, in_the_log, on_the_page) == ([], [], [])
+
+
+# --- slice 8: maintenance and backup ---------------------------------------
+
+
+@pytest.fixture(scope="module")
+def upkeep(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
+    """A server of this slice's own, so that what these tests drop, prune
+    and back up is no other test's. Its TTL sweep is an hour apart: what a
+    TTL index has expired is there until the page's button deletes it."""
+    root = tmp_path_factory.mktemp("admin-upkeep")
+    config = root / "secantusd.toml"
+    config.write_text(
+        "[admin]\nport = 0\n\n[storage]\nttl_sweep_seconds = 3600\n", encoding="utf-8"
+    )
+    with server(root / "store", "--config", str(config)) as srv:
+        srv.client["shop"]["orders"].insert_many(
+            [{"_id": i, "item": f"widget-{i:02d}"} for i in range(1, 26)]
+        )
+        yield srv
+
+
+def after_modal(srv: Server, reply: Reply) -> str:
+    """A modal's change, done: the notice on the page htmx is sent to. Never
+    a reload of the page the modal was on, which may be a form's reply."""
+    assert reply.status == 200 and reply.text == "", html.unescape(reply.text)
+    assert reply.headers["HX-Refresh"] is None
+    after = page(srv, reply.headers["HX-Redirect"])
+    assert after.status == 200
+    found = re.search(r'<div class="notice">([^<]*)</div>', after.text)
+    assert found, after.text
+    return html.unescape(found.group(1))
+
+
+def tool_reply(reply: Reply) -> dict[str, Any]:
+    """The server's reply as the collection tools show it."""
+    from bson import json_util
+
+    found = re.search(r'<pre class="doc-body" id="tool-result">(.*?)</pre>', reply.text, re.DOTALL)
+    assert found, html.unescape(reply.text)
+    shown_reply: dict[str, Any] = json_util.loads(html.unescape(found.group(1)))
+    return _without_times(shown_reply)
+
+
+def _without_times(reply: dict[str, Any]) -> dict[str, Any]:
+    """A reply without the two times the server ends every reply with."""
+    return {k: v for k, v in reply.items() if k not in ("$clusterTime", "operationTime")}
+
+
+def value_of(reply: Reply, name: str) -> str:
+    """What the page's field `name` holds."""
+    found = re.search(rf'name="{name}"\s+value="([^"]*)"', reply.text)
+    assert found, name
+    return html.unescape(found.group(1))
+
+
+def test_the_maintenance_and_backup_pages_are_served_and_linked(upkeep: Server) -> None:
+    chrome = page(upkeep, "/server").text
+    assert "nav-disabled" not in chrome
+    for path in ("/maintenance", "/backup"):
+        assert f'href="{path}"' in chrome, path
+        reply = page(upkeep, path)
+        assert reply.status == 200, (path, error_of(reply))
+        assert '<aside class="sidebar">' in reply.text and error_of(reply) == []
+    maintenance = page(upkeep, "/maintenance").text
+    assert 'hx-get="/maintenance/databases/shop/drop-confirm"' in maintenance
+    backup = page(upkeep, "/backup").text
+    # Whose paths these are, and what a restore to a moment is run with.
+    said = shown(backup)
+    assert "on the machine the server runs on" in said
+    assert "not on the one this browser is on" in said
+    assert "secantusd-mdb restore --source SOURCE --target-dir NEW_DIRECTORY" in backup
+    assert "restoreToTimestamp" not in backup and "mongodump" not in backup
+
+
+def test_fsync_and_the_prunes_are_the_servers_commands(upkeep: Server) -> None:
+    import datetime
+
+    files = upkeep.client.admin.command("fsync")["numFiles"]
+    done = post_form(upkeep, "/maintenance/fsync", {})
+    assert notice_of(upkeep, done) == f"Checkpoint taken: fsync answered numFiles {files}."
+
+    sessions = upkeep.client["upkeep"]["sessions"]
+    sessions.create_index("at", expireAfterSeconds=0)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    sessions.insert_many(
+        [{"_id": f"old-{i}", "at": now - datetime.timedelta(days=1 + i)} for i in range(3)]
+        + [{"_id": f"new-{i}", "at": now + datetime.timedelta(days=1 + i)} for i in range(2)]
+    )
+    done = post_form(upkeep, "/maintenance/prune-ttl", {})
+    assert notice_of(upkeep, done) == "Deleted 3 expired documents."
+    assert sorted(doc["_id"] for doc in sessions.find()) == ["new-0", "new-1"]
+    again = post_form(upkeep, "/maintenance/prune-ttl", {})
+    assert notice_of(upkeep, again) == "Deleted 0 expired documents."
+    assert sessions.count_documents({}) == 2
+
+    pruned = notice_of(upkeep, post_form(upkeep, "/maintenance/prune-oplog", {}))
+    assert re.fullmatch(r"Pruned \d+ (entry|entries) from the oplog\.", pruned), pruned
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+
+
+def test_validate_and_compact_show_the_servers_reply(upkeep: Server) -> None:
+    shop = upkeep.client["shop"]
+    valid = post_form(upkeep, "/maintenance/validate", {"db": "shop", "coll": "orders"})
+    assert valid.status == 200, error_of(valid)
+    assert '<span class="badge">valid</span>' in valid.text
+    # What a driver is answered, value for value and type for type.
+    assert tool_reply(valid) == _without_times(shop.command("validate", "orders"))
+    assert tool_reply(valid)["nrecords"] == 25
+    assert value_of(valid, "db") == "shop" and value_of(valid, "coll") == "orders"
+
+    for name in ("nope", HOSTILE):
+        missing = post_form(upkeep, "/maintenance/validate", {"db": "shop", "coll": name})
+        assert missing.status == 400, name
+        assert error_of(missing) == [server_says(lambda name=name: shop.command("validate", name))]
+        assert "<script>alert(" not in missing.text and 'id="tool-result"' not in missing.text
+        assert value_of(missing, "coll") == name
+
+    # A replica-set primary does not compact unless it is forced to.
+    unforced = post_form(upkeep, "/maintenance/compact", {"db": "shop", "coll": "orders"})
+    assert unforced.status == 400
+    assert error_of(unforced) == [server_says(lambda: shop.command("compact", "orders"))]
+    forced = post_form(
+        upkeep, "/maintenance/compact", {"db": "shop", "coll": "orders", "force": "true"}
+    )
+    assert forced.status == 200, error_of(forced)
+    assert (
+        tool_reply(forced).keys()
+        == _without_times(shop.command("compact", "orders", force=True)).keys()
+    )
+    assert "bytesFreed" in tool_reply(forced)
+    assert ">valid</span>" not in forced.text
+
+    unnamed = post_form(upkeep, "/maintenance/validate", {"db": "shop", "coll": ""})
+    assert unnamed.status == 400
+    assert error_of(unnamed) == ["A database and a collection are required."]
+    assert shop["orders"].count_documents({}) == 25
+
+
+def test_a_database_is_dropped_after_its_name_is_typed(upkeep: Server) -> None:
+    name = "it's&co=1;<b>"
+    doomed = upkeep.client[name]
+    doomed["a"].insert_one({"_id": 1})
+    doomed["b"].insert_one({"_id": 1})
+    listing = page(upkeep, "/maintenance")
+    assert "<b>" not in listing.text
+    links = [
+        html.unescape(link)
+        for link in re.findall(
+            r'hx-get="(/maintenance/databases/[^"]+/drop-confirm)"', listing.text
+        )
+    ]
+    (link,) = [
+        link
+        for link in links
+        if urllib.parse.unquote(link) == f"/maintenance/databases/{name}/drop-confirm"
+    ]
+    modal = htmx(upkeep, link)
+    assert modal.status == 200 and "<aside" not in modal.text and "<b>" not in modal.text
+    (confirm,) = re.findall(r'data-confirm="([^"]*)"', modal.text)
+    assert html.unescape(confirm) == name
+    assert 'x-bind:disabled="confirm !== $root.dataset.confirm"' in modal.text
+    (delete,) = re.findall(r'hx-delete="([^"]*)"', modal.text)
+    # Asking for the modal dropped nothing.
+    assert sorted(doomed.list_collection_names()) == ["a", "b"]
+
+    dropped = htmx(upkeep, html.unescape(delete), method="DELETE")
+    assert after_modal(upkeep, dropped) == f"dropDatabase run on {name}: the server answered ok."
+    assert name not in upkeep.client.list_database_names()
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+
+    # One the server refuses: its words, in the modal, and no redirect.
+    refused = htmx(upkeep, "/maintenance/databases/local", method="DELETE")
+    assert refused.status == 400
+    assert refused.headers["HX-Retarget"] == "#modal" and refused.headers["HX-Redirect"] is None
+    assert error_of(refused) == [server_says(lambda: upkeep.client.drop_database("local"))]
+
+
+def test_a_collection_is_dropped_after_its_namespace_is_typed(upkeep: Server) -> None:
+    name = "<img src=x onerror=alert(1)>/a?b#c&d"
+    works = upkeep.client["upkeep-drops"]
+    works[name].insert_one({"_id": 1})
+    works["kept"].insert_one({"_id": 1})
+    asked = urllib.parse.urlencode({"db": "upkeep-drops", "coll": name})
+    modal = htmx(upkeep, f"/maintenance/drop-collection?{asked}")
+    assert modal.status == 200 and "<img src=x" not in modal.text
+    (confirm,) = re.findall(r'data-confirm="([^"]*)"', modal.text)
+    assert html.unescape(confirm) == f"upkeep-drops.{name}"
+    (delete,) = re.findall(r'hx-delete="([^"]*)"', modal.text)
+    assert name in works.list_collection_names()
+
+    dropped = htmx(upkeep, html.unescape(delete), method="DELETE")
+    assert after_modal(upkeep, dropped) == f"Dropped collection upkeep-drops.{name}."
+    assert works.list_collection_names() == ["kept"]
+    # The server answers ok for a collection that is not there: the page
+    # does not say that one was dropped.
+    again = htmx(upkeep, html.unescape(delete), method="DELETE")
+    assert (
+        after_modal(upkeep, again)
+        == f"There was no collection upkeep-drops.{name} to drop: the server dropped nothing."
+    )
+    assert works.list_collection_names() == ["kept"]
+
+    unnamed = htmx(upkeep, "/maintenance/drop-collection?db=upkeep-drops&coll=")
+    assert unnamed.status == 400 and unnamed.headers["HX-Retarget"] == "#modal"
+    assert "A database and a collection are required." in unnamed.text
+
+
+_EXTRACTED = re.compile(
+    r"Extracted (\d+) files from (.*) into (.*)\. This server is unchanged: to serve what was "
+    r"extracted, start a server with --storage-path set to that directory\."
+)
+_WRITTEN = r" written to (.*) \(([0-9.]+ [KMG]?B), (\d+) bytes\)\."
+
+
+def test_a_backup_archive_is_written_extracted_and_served(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    admin = upkeep.client.admin
+    before = list(upkeep.client["shop"]["orders"].find().sort("_id"))
+    archive = tmp_path / "back ups" / "it's a store & more.tar.gz"
+    archive.parent.mkdir()
+    written = notice_of(upkeep, post_form(upkeep, "/backup/archive", {"output_path": str(archive)}))
+    found = re.fullmatch("Backup archive" + _WRITTEN, written)
+    assert found, written
+    # The file the server says it wrote is there, and is that long. (The
+    # test looks at the file system; the console never does.)
+    assert found.group(1) == str(archive)
+    assert archive.stat().st_size == int(found.group(3)) > 0
+
+    target = tmp_path / "restored"
+    fields = {"archive_path": str(archive), "target_dir": str(target)}
+    extracted = _EXTRACTED.fullmatch(
+        notice_of(upkeep, post_form(upkeep, "/backup/restore-archive", fields))
+    )
+    assert extracted and int(extracted.group(1)) > 0
+    assert os.path.samefile(extracted.group(2), archive)
+    assert os.path.samefile(extracted.group(3), target)
+
+    # The directory is no longer empty: the server refuses, in its words.
+    again = post_form(upkeep, "/backup/restore-archive", fields)
+    assert again.status == 400
+    assert error_of(again) == [
+        server_says(
+            lambda: admin.command(
+                "secantusAdmin.restoreArchive", archivePath=str(archive), targetDir=str(target)
+            )
+        )
+    ]
+    assert value_of(again, "archive_path") == str(archive)
+    assert value_of(again, "target_dir") == str(target)
+    # Over what is there: only with the box, and the directory typed twice.
+    stamp = sorted((path.name, path.stat().st_mtime_ns) for path in target.iterdir())
+    for confirm in ("", str(target) + " ", str(tmp_path)):
+        unconfirmed = post_form(
+            upkeep,
+            "/backup/restore-archive",
+            {**fields, "allow_existing": "true", "confirm_target": confirm},
+        )
+        assert unconfirmed.status == 400, confirm
+        (error,) = error_of(unconfirmed)
+        assert error.startswith("To extract over a directory that is not empty, type"), error
+    assert sorted((path.name, path.stat().st_mtime_ns) for path in target.iterdir()) == stamp
+    over = post_form(
+        upkeep,
+        "/backup/restore-archive",
+        {**fields, "allow_existing": "true", "confirm_target": str(target)},
+    )
+    assert _EXTRACTED.fullmatch(notice_of(upkeep, over))
+
+    # This server is unchanged, and a server started on what was extracted
+    # serves what was backed up.
+    assert list(upkeep.client["shop"]["orders"].find().sort("_id")) == before
+    with server(target) as restored:
+        assert list(restored.client["shop"]["orders"].find().sort("_id")) == before
+
+
+def test_an_archive_is_never_written_or_extracted_inside_the_running_store(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A restore with `allowExisting` into the directory the server runs on
+    replaced the open store's files: the server died at its next checkpoint
+    and the store did not open again (2026-12-21). The server refuses it,
+    however the path is spelled, and an archive written into the store too
+    (it could name one of the store's own files)."""
+    store = tmp_path / "store"
+    archive = tmp_path / "a.tar.gz"
+    with server(store) as srv:
+        admin = srv.client.admin
+        srv.client["shop"]["a"].insert_many([{"_id": i} for i in range(200)])
+        admin.command({"secantusAdmin.backupArchive": 1, "outputPath": str(archive)})
+        srv.client["shop"]["a"].insert_many([{"_id": i} for i in range(200, 300)])
+        respelled = str(store / ".." / "store")
+        refused = [
+            {"secantusAdmin.restoreArchive": 1, "targetDir": str(store), "allowExisting": True},
+            {"secantusAdmin.restoreArchive": 1, "targetDir": respelled, "allowExisting": True},
+            {"secantusAdmin.restoreArchive": 1, "targetDir": str(store / "inside")},
+            {"secantusAdmin.backupArchive": 1, "outputPath": str(store / "WiredTiger.wt")},
+            {"secantusAdmin.backupArchive": 1, "outputPath": str(store / "b.tar.gz")},
+            {"secantusAdmin.archiveBaseSnapshot": 1, "archiveDir": str(store / "base")},
+        ]
+        for command in refused:
+            if "targetDir" in command:
+                command["archivePath"] = str(archive)
+            with pytest.raises(pymongo.errors.OperationFailure) as error:
+                admin.command(command)
+            details = error.value.details or {}
+            assert details.get("code") == 20, (command, details)
+            assert "is inside the data directory of the running server" in details["errmsg"]
+        assert not (store / "inside").exists() and not (store / "base").exists()
+        # Beside the store is anybody's.
+        beside = admin.command(
+            {
+                "secantusAdmin.restoreArchive": 1,
+                "archivePath": str(archive),
+                "targetDir": str(tmp_path / "restored"),
+            }
+        )
+        assert beside["fileCount"] > 0
+        # The store is whole: it checkpoints, and is all there.
+        admin.command({"fsync": 1})
+        assert srv.client["shop"]["a"].count_documents({}) == 300
+        assert srv.client["shop"].command({"validate": "a"})["valid"] is True
+    with server(store) as again:
+        assert again.client["shop"]["a"].count_documents({}) == 300
+
+
+def test_a_backup_the_server_refuses_is_said_in_its_words(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    admin = upkeep.client.admin
+
+    def backup(path: str) -> Any:
+        return lambda: admin.command("secantusAdmin.backupArchive", outputPath=path)
+
+    def restore(archive: str, target: str) -> Any:
+        return lambda: admin.command(
+            "secantusAdmin.restoreArchive", archivePath=archive, targetDir=target
+        )
+
+    # A path that is markup, in a directory that is not there.
+    hostile = str(tmp_path / "<img src=x onerror=alert(1)>" / "'\"&;$(id)`x`.tar.gz")
+    refused = post_form(upkeep, "/backup/archive", {"output_path": hostile})
+    assert refused.status == 400
+    assert error_of(refused) == [server_says(backup(hostile))]
+    assert "<img src=x" not in refused.text and '<div class="notice">' not in refused.text
+    assert value_of(refused, "output_path") == hostile
+    empty = post_form(upkeep, "/backup/archive", {"output_path": ""})
+    assert empty.status == 400 and error_of(empty) == [server_says(backup(""))]
+    # Longer than any path: the console's refusal, and the server is not asked.
+    long = post_form(upkeep, "/backup/archive", {"output_path": "p" * 4097})
+    assert long.status == 400
+    assert error_of(long) == ["The archive's path is longer than 4096 bytes."]
+
+    # An archive that is not there, and a file that is not an archive: the
+    # server's words, and nothing of the file.
+    target = tmp_path / "nowhere"
+    missing = str(tmp_path / "no-such.tar.gz")
+    notes = tmp_path / "notes.txt"
+    notes.write_text("SECRET-LINE-OF-A-FILE\n" * 50, encoding="utf-8")
+    for archive in (missing, str(notes)):
+        refused = post_form(
+            upkeep, "/backup/restore-archive", {"archive_path": archive, "target_dir": str(target)}
+        )
+        assert refused.status == 400, archive
+        assert error_of(refused) == [server_says(restore(archive, str(target)))], archive
+        assert "SECRET-LINE" not in refused.text
+    # A base snapshot into a "directory" that is a file.
+    refused = post_form(upkeep, "/backup/base-snapshot", {"archive_dir": str(notes)})
+    assert refused.status == 400
+    assert error_of(refused) == [
+        server_says(
+            lambda: admin.command("secantusAdmin.archiveBaseSnapshot", archiveDir=str(notes))
+        )
+    ]
+    assert value_of(refused, "archive_dir") == str(notes)
+    assert notes.read_text(encoding="utf-8") == "SECRET-LINE-OF-A-FILE\n" * 50
+
+
+def test_a_base_snapshot_is_what_the_restore_subcommand_recovers_from(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    assert _BIN is not None
+    before = list(upkeep.client["shop"]["orders"].find().sort("_id"))
+    pitr = tmp_path / "pitr archive"
+    taken = notice_of(
+        upkeep, post_form(upkeep, "/backup/base-snapshot", {"archive_dir": str(pitr)})
+    )
+    found = re.fullmatch("Base snapshot" + _WRITTEN, taken)
+    assert found, taken
+    snapshot = pathlib.Path(found.group(1))
+    assert re.fullmatch(r"base-\d+\.tar\.gz", snapshot.name), snapshot
+    assert os.path.samefile(snapshot.parent, pitr)
+    assert snapshot.stat().st_size == int(found.group(3)) > 0
+
+    # What the page says to run for a recovery, run: it writes a directory a
+    # server then serves.
+    recovered = tmp_path / "recovered"
+    hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    ran = subprocess.run(
+        [str(_BIN), "restore", "--source", str(pitr), "--target-dir", str(recovered)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        **hidden,  # type: ignore[call-overload]
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    with server(recovered) as again:
+        assert list(again.client["shop"]["orders"].find().sort("_id")) == before
+
+
+def _upkeep_write_requests(scratch: pathlib.Path) -> list[tuple[str, str, dict[str, str] | None]]:
+    """The routes of slice 8 that change something."""
+    archive = str(scratch / "forged.tar.gz")
+    return [
+        ("POST", "/maintenance/fsync", {}),
+        ("POST", "/maintenance/prune-oplog", {}),
+        ("POST", "/maintenance/prune-ttl", {}),
+        ("POST", "/maintenance/validate", {"db": "shop", "coll": "orders"}),
+        ("POST", "/maintenance/compact", {"db": "shop", "coll": "orders", "force": "true"}),
+        ("DELETE", "/maintenance/databases/shop", None),
+        ("DELETE", "/maintenance/collections/shop/orders", None),
+        ("POST", "/backup/archive", {"output_path": archive}),
+        (
+            "POST",
+            "/backup/restore-archive",
+            {"archive_path": archive, "target_dir": str(scratch / "forged-dir")},
+        ),
+        ("POST", "/backup/base-snapshot", {"archive_dir": str(scratch / "forged-pitr")}),
+    ]
+
+
+def test_each_maintenance_and_backup_write_refuses_a_request_with_only_cookies(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    assert upkeep.base and upkeep.token
+    cookie = {"Cookie": f"{COOKIE}={upkeep.token}"}
+    with_token = {**cookie, "X-Admin-Token": upkeep.token}
+    for method, path, form in _upkeep_write_requests(tmp_path):
+        url = upkeep.base + path
+        for what, reply in (
+            ("cookies only", fetch(url, headers=cookie, method=method, form=form)),
+            (
+                "the token in the address",
+                fetch(f"{url}?t={upkeep.token}", headers=cookie, method=method, form=form),
+            ),
+            (
+                "another origin",
+                fetch(
+                    url,
+                    headers={**with_token, "Origin": "http://evil.example"},
+                    method=method,
+                    form=form,
+                ),
+            ),
+            (
+                "another site",
+                fetch(
+                    url,
+                    headers={**with_token, "Sec-Fetch-Site": "cross-site"},
+                    method=method,
+                    form=form,
+                ),
+            ),
+        ):
+            assert reply.status == 403, (method, path, what)
+            assert "This request was refused" in reply.text, (method, path, what)
+        assert fetch(url, method=method, form=form).status == 401, (method, path)
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_maintenance_or_backup_address_asked_with_the_wrong_method_is_405(
+    upkeep: Server,
+) -> None:
+    assert upkeep.base and upkeep.token
+    headers = {"X-Admin-Token": upkeep.token}
+    for method, path, allow in (
+        ("POST", "/maintenance", "GET, HEAD"),
+        ("GET", "/maintenance/fsync", "POST"),
+        ("DELETE", "/maintenance/prune-oplog", "POST"),
+        ("GET", "/maintenance/prune-ttl", "POST"),
+        ("GET", "/maintenance/validate", "POST"),
+        ("PUT", "/maintenance/compact", "POST"),
+        ("GET", "/maintenance/databases/shop", "DELETE"),
+        ("POST", "/maintenance/databases/shop/drop-confirm", "GET, HEAD"),
+        ("POST", "/maintenance/drop-collection", "GET, HEAD"),
+        ("GET", "/maintenance/collections/shop/orders", "DELETE"),
+        ("POST", "/backup", "GET, HEAD"),
+        ("GET", "/backup/archive", "POST"),
+        ("DELETE", "/backup/restore-archive", "POST"),
+        ("GET", "/backup/base-snapshot", "POST"),
+    ):
+        reply = fetch(upkeep.base + path, headers=headers, method=method)
+        assert reply.status == 405, (method, path)
+        assert reply.headers["Allow"] == allow, (method, path)
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+
+
+def test_under_auth_maintenance_and_backup_are_the_users_own_commands(
+    secured: Server, tmp_path: pathlib.Path
+) -> None:
+    assert secured.base and secured.token
+    for path in ("/maintenance", "/backup"):
+        reply = fetch(secured.base + path, headers=token_cookie(secured))
+        assert reply.status == 303 and reply.headers["Location"] == "/login", path
+
+    session = log_in(secured, "reader", "reader-pw")
+    cookie = _session_cookie(session)
+    # The pages are shown to anyone logged in. The maintenance page lists
+    # the databases the server lists for this user; the backup page says
+    # who the commands run as.
+    maintenance = fetch(secured.base + "/maintenance", headers=session)
+    assert maintenance.status == 200 and error_of(maintenance) == []
+    assert re.findall(r'hx-get="/maintenance/databases/([^"/]+)/', maintenance.text) == ["shop"]
+    backup = fetch(secured.base + "/backup", headers=session)
+    assert backup.status == 200 and "(<code>reader@admin</code>)" in backup.text
+
+    with as_root(secured) as root:
+        kept = (("shop", "orders"), ("ledger", "entries"))
+        counts = [root[name][coll].count_documents({}) for name, coll in kept]
+        # Each control, as `reader`: the server's refusal of that command,
+        # with a 403, on the page, and nothing done.
+        for method, path, form in _upkeep_write_requests(tmp_path):
+            command = {
+                "/maintenance/fsync": ("admin", "fsync"),
+                "/maintenance/prune-oplog": ("admin", "secantusAdmin.pruneOplog"),
+                "/maintenance/prune-ttl": ("admin", "secantusAdmin.pruneTtl"),
+                "/maintenance/validate": ("shop", "validate"),
+                "/maintenance/compact": ("shop", "compact"),
+                "/maintenance/databases/shop": ("shop", "dropDatabase"),
+                "/maintenance/collections/shop/orders": ("shop", "drop"),
+                "/backup/archive": ("admin", "secantusAdmin.backupArchive"),
+                "/backup/restore-archive": ("admin", "secantusAdmin.restoreArchive"),
+                "/backup/base-snapshot": ("admin", "secantusAdmin.archiveBaseSnapshot"),
+            }[path]
+            if form is None:
+                reply = htmx(secured, path, method=method, session=session)
+                assert reply.headers["HX-Retarget"] == "#modal", path
+                assert reply.headers["HX-Redirect"] is None, path
+            else:
+                reply = post_form(secured, path, form, cookies=cookie)
+                assert '<aside class="sidebar">' in reply.text and "reader@admin" in reply.text
+                assert reply.headers["Location"] is None, path
+            assert reply.status == 403, (path, error_of(reply))
+            (error,) = error_of(reply)
+            wanted = f"not authorized on {command[0]} to execute command {{ {command[1]}: "
+            assert error.startswith(wanted), (path, error)
+            assert '<div class="notice">' not in reply.text, path
+        assert list(tmp_path.iterdir()) == []
+        assert [root[name][coll].count_documents({}) for name, coll in kept] == counts
+
+        # `root` may: the same controls are carried out.
+        root["shop"]["scratch8"].insert_one({"_id": 1})
+        admin_session = log_in(secured, "root", "root-pw")
+        archive = tmp_path / "root.tar.gz"
+        done = post_form(
+            secured,
+            "/backup/archive",
+            {"output_path": str(archive)},
+            cookies=_session_cookie(admin_session),
+        )
+        assert done.status == 303, error_of(done)
+        assert archive.stat().st_size > 0
+        dropped = htmx(
+            secured,
+            "/maintenance/collections/shop/scratch8",
+            method="DELETE",
+            session=admin_session,
+        )
+        assert dropped.status == 200 and dropped.headers["HX-Redirect"].startswith(
+            "/maintenance?notice=Dropped"
+        )
+        assert "scratch8" not in root["shop"].list_collection_names()
+
+
+# --- slice 9: schema sampling and the geo plot ------------------------------
+
+#: A field name that is markup.
+MARKUP_FIELD = "<img src=x onerror=alert(1)>"
+#: An `_id` that tries to leave the element it is written in.
+BREAKOUT_ID = '"></title></svg><script>alert(1)</script><img src=x onerror=alert(2)>'
+
+
+@pytest.fixture(scope="module")
+def sampled(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
+    """A server of this slice's own: `survey.types` (one field of each BSON
+    type a driver can store), `survey.many` (150 documents), `survey.odd`
+    (field names nobody should have chosen) and `survey.places` (geometries
+    under a 2dsphere and a 2d index)."""
+    import datetime
+
+    import bson
+    from bson.decimal128 import Decimal128
+    from bson.int64 import Int64
+
+    with server(tmp_path_factory.mktemp("admin-sampled"), "--admin-port", "0") as srv:
+        survey = srv.client["survey"]
+        survey["types"].insert_many(
+            [
+                {
+                    "_id": 1,
+                    "n": 1,
+                    "double": 1.5,
+                    "string": "s",
+                    "object": {"inner": {"deep": Int64(1)}},
+                    "array": [1, Int64(2), 2.5, "x", {"k": Decimal128("1.0")}, [True]],
+                    "binData": bson.Binary(b"\x00\x01"),
+                    "objectId": bson.ObjectId(),
+                    "bool": True,
+                    "date": datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),
+                    "null": None,
+                    "regex": bson.Regex("^a", "i"),
+                    "javascript": bson.Code("function() {}"),
+                    "int": 7,
+                    "timestamp": bson.Timestamp(1, 2),
+                    "long": Int64(7),
+                    "decimal": Decimal128("7.0"),
+                    "minKey": bson.MinKey(),
+                    "maxKey": bson.MaxKey(),
+                },
+                {"_id": 2, "n": Int64(2)},
+                {"_id": 3, "n": 2.0},
+                {"_id": 4, "n": Decimal128("2")},
+                {"_id": 5, "n": 3, "string": None},
+            ]
+        )
+        survey["many"].insert_many([{"_id": i, "v": i} for i in range(150)])
+        survey["odd"].insert_one(
+            {
+                "_id": 1,
+                "a.b": 1,
+                "a": {"b": "x", "$dollar": 1},
+                MARKUP_FIELD: {"</td><script>alert(2)</script>": [1]},
+                "long-" * 60: True,
+                "x" * 600: 1,
+            }
+        )
+        places = survey["places"]
+        places.create_index([("loc", "2dsphere")])
+        places.create_index([("legacy", "2d")])
+        places.insert_many(
+            [
+                {"_id": 1, "loc": {"type": "Point", "coordinates": [-73.97, 40.77]}},
+                {
+                    "_id": 2,
+                    "loc": {"type": "LineString", "coordinates": [[-74.0, 40.7], [-73.9, 40.8]]},
+                },
+                {
+                    "_id": 3,
+                    "loc": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [[-74.0, 40.7], [-74.0, 40.8], [-73.9, 40.8], [-74.0, 40.7]]
+                        ],
+                    },
+                },
+                {
+                    "_id": BREAKOUT_ID,
+                    "loc": {
+                        "type": "Point",
+                        "coordinates": [-73.95, 40.75],
+                        "name": "</script><script>alert(3)</script>",
+                        "onload": "alert(4)",
+                    },
+                },
+                {"_id": 5, "legacy": [10, 20]},
+                {"_id": 6, "legacy": {"x": 11, "y": 21}},
+                {"_id": 7, "note": "no geometry at all"},
+            ]
+        )
+        yield srv
+
+
+def schema_rows(text: str) -> dict[str, tuple[str, dict[str, int]]]:
+    """The schema page's table: a path (its steps joined by ` > `, a step
+    that is not a field's name between stars) to its presence and its types
+    with their counts."""
+    rows: dict[str, tuple[str, dict[str, int]]] = {}
+    for path, presence, badges in re.findall(
+        r'<td class="schema-path">(.*?)</td>\s*<td class="num">([^<]*)<br>.*?</td>'
+        r"\s*<td>(.*?)</td>",
+        text,
+        flags=re.DOTALL,
+    ):
+        steps = []
+        for step in path.split('<span class="sep">›</span>'):
+            name = html.unescape(re.sub(r"<[^>]+>", "", step))
+            steps.append(f"*{name}*" if "schema-element" in step else name)
+        types = {
+            name: int(count)
+            for name, count in re.findall(r'data-type="([^"]+)">[^<(]*\((\d+)\)</span>', badges)
+        }
+        rows[" > ".join(steps)] = (presence, types)
+    return rows
+
+
+def no_other_origin(text: str) -> None:
+    """Nothing on the page is fetched from anywhere but the console, and
+    nothing on it is a script of the page's own."""
+    for address in re.findall(r'(?:src|href|action|poster|data)="([^"]*)"', text):
+        assert address.startswith(("/", "data:image/svg+xml,")) and not address.startswith("//"), (
+            address
+        )
+    assert "url(" not in text and "@import" not in text
+    assert re.findall(r"<script(?![^>]* src=)[^>]*>", text) == []
+    assert re.findall(r"<[^>]*\son[a-z]+\s*=", text) == []
+
+
+def test_the_schema_page_names_each_type_as_the_server_does(sampled: Server) -> None:
+    types = sampled.client["survey"]["types"]
+    before = open_cursors(sampled.client)
+    reply = page(sampled, "/db/survey/types/schema")
+    assert reply.status == 200 and error_of(reply) == []
+    assert '<aside class="sidebar">' in reply.text
+    rows = schema_rows(reply.text)
+    assert "<strong>5</strong> sampled" in reply.text
+    # Each top-level field: the types `$type` gives its values, and the
+    # documents it is in, both as the server itself counts them.
+    fields = sorted({name for doc in types.find() for name in doc})
+    assert len(fields) == 19
+    for name in fields:
+        counted = {
+            row["_id"]: row["n"]
+            for row in types.aggregate(
+                [
+                    {"$match": {name: {"$exists": True}}},
+                    {"$group": {"_id": {"$type": f"${name}"}, "n": {"$sum": 1}}},
+                ]
+            )
+        }
+        present = types.count_documents({name: {"$exists": True}})
+        presence, shown_types = rows[name]
+        assert shown_types == counted, name
+        assert presence == f"{present * 100 // 5}%", name
+    # A field named for its type holds that type: BSON's names, not a
+    # driver's or JavaScript's.
+    for name in fields:
+        if name not in ("_id", "n"):
+            assert name in rows[name][1], (name, rows[name])
+    # The four numbers are four types.
+    assert rows["n"][1] == {"int": 2, "long": 1, "double": 1, "decimal": 1}
+    assert rows["string"] == ("40%", {"string": 1, "null": 1})
+    # Nested documents and arrays, element by element.
+    assert rows["object > inner > deep"] == ("20%", {"long": 1})
+    assert rows["array > *[ ]*"][1] == {
+        "int": 1,
+        "long": 1,
+        "double": 1,
+        "string": 1,
+        "object": 1,
+        "array": 1,
+    }
+    assert rows["array > *[ ]* > k"][1] == {"decimal": 1}
+    assert rows["array > *[ ]* > *[ ]*"][1] == {"bool": 1}
+    no_other_origin(reply.text)
+    assert open_cursors(sampled.client) == before
+
+
+def test_the_schema_sample_is_bounded_by_the_size_chosen(sampled: Server) -> None:
+    before = open_cursors(sampled.client)
+    for asked, size, seen in (
+        ("", 100, 100),
+        ("500", 500, 150),
+        ("1000", 1000, 150),
+        ("7", 100, 100),
+    ):
+        reply = page(sampled, f"/db/survey/many/schema?size={asked}")
+        assert reply.status == 200, asked
+        assert f'<option value="{size}" selected>' in reply.text, asked
+        assert f"<strong>{seen}</strong> sampled" in reply.text, asked
+        rows = schema_rows(reply.text)
+        assert rows["_id"] == ("100%", {"int": seen}) and rows["v"][1] == {"int": seen}
+    assert open_cursors(sampled.client) == before
+    # A collection with nothing in it, and one that is not there.
+    sampled.client["survey"].create_collection("empty")
+    for name in ("empty", "no-such"):
+        reply = page(sampled, f"/db/survey/{name}/schema")
+        assert reply.status == 200 and "No documents were sampled" in reply.text, name
+    for method in ("POST", "DELETE"):
+        refused = fetch(
+            sampled.base + "/db/survey/many/schema",  # type: ignore[operator]
+            headers={"X-Admin-Token": sampled.token or ""},
+            method=method,
+        )
+        assert refused.status == 405 and refused.headers["Allow"] == "GET, HEAD", method
+
+
+def test_a_field_name_on_the_schema_page_is_text(sampled: Server) -> None:
+    reply = page(sampled, "/db/survey/odd/schema")
+    assert reply.status == 200 and error_of(reply) == []
+    assert "<img src=x" not in reply.text and "<script>alert(" not in reply.text
+    assert list(schema_rows(reply.text)) == [
+        MARKUP_FIELD,
+        f"{MARKUP_FIELD} > </td><script>alert(2)</script>",
+        f"{MARKUP_FIELD} > </td><script>alert(2)</script> > *[ ]*",
+        "_id",
+        "a",
+        "a > $dollar",
+        # The field `b` of `a`, and the field named `a.b`: two rows.
+        "a > b",
+        "a.b",
+        "long-" * 60,
+    ]
+    # The name of 600 bytes is counted and not listed.
+    assert "x" * 600 not in reply.text
+    assert "longer than 512 bytes together was seen and not listed." in reply.text
+    no_other_origin(reply.text)
+
+
+def plot_of(text: str) -> str:
+    found = re.search(r"<svg.*?</svg>", text, flags=re.DOTALL)
+    assert found, html.unescape(text)
+    return found.group(0)
+
+
+def test_the_geo_page_plots_the_sampled_geometries(sampled: Server) -> None:
+    places = sampled.client["survey"]["places"]
+    before = open_cursors(sampled.client)
+    collection = page(sampled, "/db/survey/places")
+    for name in ("schema", "geo"):
+        assert f'href="/db/survey/places/{name}"' in collection.text
+    reply = page(sampled, "/db/survey/places/geo")
+    assert reply.status == 200 and error_of(reply) == []
+    assert '<option value="loc" selected>loc (2dsphere)</option>' in reply.text
+    assert '<option value="legacy" >legacy (2d)</option>' in reply.text
+    assert "This is a plot, not a map." in reply.text
+    drawn = places.count_documents({"loc": {"$exists": True}})
+    assert f"7 sampled, {drawn} documents drawn" in shown(reply.text)
+    assert "3 sampled documents have nothing at the field." in reply.text
+    svg = plot_of(reply.text)
+    assert (svg.count("<circle "), svg.count("<polyline "), svg.count("<path ")) == (2, 1, 1)
+    # Each shape says whose it is, as text.
+    titles = [html.unescape(title) for title in re.findall(r"<title>(.*?)</title>", svg)]
+    assert titles == ["3", "2", "1", BREAKOUT_ID]
+    # Nothing of a geometry but its numbers is on the page.
+    for never in ("<script>alert(", "<img src=x", "alert(3)", "alert(4)", "onload"):
+        assert never not in reply.text, never
+    assert set(re.findall(r"<([a-z]+)", svg)) == {
+        "svg",
+        "line",
+        "text",
+        "path",
+        "polyline",
+        "circle",
+        "title",
+    }
+    for value in re.findall(r' (?:cx|cy|x1|y1|x2|y2|x|y|points|d)="([^"]*)"', svg):
+        assert re.fullmatch(r"[-0-9., MLZ]+", value), value
+    no_other_origin(reply.text)
+
+    # The other index's field: legacy pairs, as an array and as a document.
+    legacy = page(sampled, "/db/survey/places/geo?field=legacy&size=500")
+    assert '<option value="legacy" selected>legacy (2d)</option>' in legacy.text
+    assert '<option value="500" selected>' in legacy.text
+    assert plot_of(legacy.text).count("<circle ") == 2
+    assert legacy.text.count("<td>legacy point</td>") == 2
+    # A field with no geo index is not one the address can choose.
+    other = page(sampled, "/db/survey/places/geo?field=note&size=3")
+    assert '<option value="loc" selected>' in other.text
+    assert '<option value="200" selected>' in other.text
+    assert open_cursors(sampled.client) == before
+
+    # No geo index: nothing is drawn, and the page says what it needs.
+    plain = page(sampled, "/db/survey/many/geo")
+    assert plain.status == 200 and 'id="geo-no-index"' in plain.text and "<svg" not in plain.text
+    assert 'href="/db/survey/many/indexes"' in plain.text
+    refused = fetch(
+        sampled.base + "/db/survey/places/geo",  # type: ignore[operator]
+        headers={"X-Admin-Token": sampled.token or ""},
+        method="POST",
+    )
+    assert refused.status == 405 and refused.headers["Allow"] == "GET, HEAD"
+
+
+def test_the_schema_and_geo_pages_need_the_token(sampled: Server) -> None:
+    assert sampled.base
+    for path in ("/db/survey/types/schema", "/db/survey/places/geo"):
+        assert fetch(sampled.base + path).status == 401, path
+
+
+def test_under_auth_the_schema_and_geo_pages_are_reads_of_the_user(secured: Server) -> None:
+    assert secured.base and secured.token
+    with as_root(secured) as root:
+        for name in ("shop", "ledger"):
+            root[name]["spots"].create_index([("loc", "2dsphere")])
+            root[name]["spots"].insert_one({"_id": 1, "loc": [1, 2], "secret-field": 1})
+    pages = [
+        f"/db/{name}/spots/{kind}" for name in ("shop", "ledger") for kind in ("schema", "geo")
+    ]
+    for path in pages:
+        reply = fetch(secured.base + path, headers=token_cookie(secured))
+        assert reply.status == 303 and reply.headers["Location"] == "/login", path
+
+    # `reader` reads `shop`: its pages are served. `ledger` is not its to
+    # read: the server's refusal of the page's own command, with a 403.
+    session = log_in(secured, "reader", "reader-pw")
+    for path in pages[:2]:
+        reply = fetch(secured.base + path, headers=session)
+        assert reply.status == 200 and error_of(reply) == [], path
+        assert "<strong>1</strong> sampled" in reply.text, path
+    for path, command in zip(pages[2:], ("aggregate", "listIndexes"), strict=True):
+        reply = fetch(secured.base + path, headers=session)
+        assert reply.status == 403, (path, error_of(reply))
+        (error,) = error_of(reply)
+        assert error.startswith(
+            f'not authorized on ledger to execute command {{ {command}: "spots"'
+        ), error
+        assert '<aside class="sidebar">' in reply.text and "reader@admin" in reply.text
+        assert "secret-field" not in reply.text and "<svg" not in reply.text, path
+    with as_reader(secured) as reader:
+        # The server's words: what it says to a driver that asks the same.
+        with pytest.raises(pymongo.errors.OperationFailure) as refused:
+            list(reader["ledger"]["spots"].aggregate([{"$sample": {"size": 100}}]))
+        assert refused.value.code == 13
+
+    admin_session = log_in(secured, "root", "root-pw")
+    for path in pages:
+        reply = fetch(secured.base + path, headers=admin_session)
+        assert reply.status == 200 and error_of(reply) == [], path

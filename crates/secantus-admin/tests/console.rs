@@ -13,9 +13,10 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bson::{doc, Bson, Document};
+use secantus_admin::feeds::FEED_COMMENT;
 use secantus_admin::{
     AdminOptions, AdminServer, Answer, App, Backend, BackendError, Connection, Event, Feed,
-    HistoryEntry, Request, Response, ServerInfo, Step, MOST_STREAMS,
+    HistoryEntry, Request, Response, ServerInfo, Step, APP_NAME, MOST_STREAMS,
 };
 use secantus_auth::{ScramState, StoredCredentials};
 
@@ -73,12 +74,33 @@ struct Fake {
     /// Whether every `getMore` of a change stream returns one large event
     /// at once: a stream faster than any client.
     flood: Mutex<bool>,
+    /// What `currentOp` lists.
+    ops: Mutex<Vec<Document>>,
+    /// The rows `$currentOp` adds when asked for the idle cursors.
+    idle_cursors: Mutex<Vec<Document>>,
+    /// The log's lines, oldest first.
+    log: Mutex<Vec<String>>,
+    /// Each database's profiling level, and the server's `slowms` and
+    /// `sampleRate`.
+    profiling: Mutex<(BTreeMap<String, i32>, i64, f64)>,
+    /// `(database, role)` to a role someone made.
+    roles: Mutex<BTreeMap<(String, String), Document>>,
+    /// What the two pruning commands answer: oplog entries, TTL documents.
+    pruned: Mutex<(i64, i64)>,
+    /// The fake server's own file system, as far as the backup commands
+    /// wrote it: a path to what is there (`archive` or `store`).
+    files: Mutex<BTreeMap<String, String>>,
+    /// A command that waits at `hold`, as `hold` does, before it is
+    /// answered: one that takes as long as the test says.
+    slow: Mutex<Option<String>>,
     /// This fake, for the connections it opens.
     me: Weak<Fake>,
 }
 
 struct User {
     credentials: StoredCredentials,
+    /// What the user was granted, as `usersInfo` lists it.
+    roles: Vec<Bson>,
     /// The databases the user may read; `None` is all of them, and the
     /// server's status besides (`root`).
     reads: Option<Vec<String>>,
@@ -90,6 +112,8 @@ struct FakeConnection {
     fake: Arc<Fake>,
     scram: Mutex<Option<ScramState>>,
     user: Mutex<Option<(String, String)>>,
+    /// A connection's commands take turns, as a socket's do.
+    turn: Mutex<()>,
 }
 
 fn unauthorized(message: String) -> Document {
@@ -117,6 +141,8 @@ fn sasl_reply(payload: Vec<u8>, done: bool) -> Document {
 
 impl Connection for FakeConnection {
     fn run_command(&self, db: &str, command: &Document) -> Result<Document, BackendError> {
+        // (A command that panicked, as one test has it do, had its turn.)
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let name = command
             .keys()
             .next()
@@ -173,9 +199,16 @@ impl Connection for FakeConnection {
                 "Command {name} requires authentication"
             )));
         };
-        let reads = {
+        let known = {
             let users = self.fake.users.lock().unwrap();
-            users[&who].reads.clone()
+            users.get(&who).map(|user| user.reads.clone())
+        };
+        // A user who was dropped is no one, as on mongod.
+        let Some(reads) = known else {
+            self.fake.saw(command);
+            return Ok(unauthorized(format!(
+                "Command {name} requires authentication"
+            )));
         };
         let allowed = match (&reads, name) {
             (None, _) => true,
@@ -185,13 +218,44 @@ impl Connection for FakeConnection {
             // `reader` reads.
             (
                 Some(_),
-                "insert" | "update" | "delete" | "create" | "collMod" | "renameCollection"
-                | "createIndexes" | "dropIndexes" | "createUser",
+                "insert"
+                | "update"
+                | "delete"
+                | "create"
+                | "collMod"
+                | "renameCollection"
+                | "createIndexes"
+                | "dropIndexes"
+                | "createUser"
+                | "updateUser"
+                | "dropUser"
+                | "createRole"
+                | "updateRole"
+                | "dropRole"
+                | "killOp"
+                | "profile"
+                | "fsync"
+                | "validate"
+                | "compact"
+                | "drop"
+                | "dropDatabase"
+                | "secantusAdmin.pruneOplog"
+                | "secantusAdmin.pruneTtl"
+                | "secantusAdmin.backupArchive"
+                | "secantusAdmin.restoreArchive"
+                | "secantusAdmin.archiveBaseSnapshot",
             ) => false,
             (Some(dbs), _) => dbs.iter().any(|d| d == db),
         };
         if !allowed {
             self.fake.saw(command);
+            // A server that quotes the whole command in its refusal,
+            // password and all: the console must not pass that on.
+            if command.contains_key("pwd") {
+                return Ok(unauthorized(format!(
+                    "not authorized on {db} to execute command {command}"
+                )));
+            }
             return Ok(unauthorized(format!(
                 "not authorized on {db} to execute command {{ {name}: 1 }}"
             )));
@@ -205,6 +269,7 @@ impl Connection for FakeConnection {
             fake: self.fake.clone(),
             scram: Mutex::new(None),
             user: Mutex::new(self.user.lock().unwrap().clone()),
+            turn: Mutex::new(()),
         })
     }
 }
@@ -251,6 +316,12 @@ fn matches(doc: &Document, filter: &Document) -> bool {
                 ops.iter().all(|(op, bound)| match op.as_str() {
                     "$gt" => order(have, bound).is_gt(),
                     "$lt" => order(have, bound).is_lt(),
+                    "$in" => bound.as_array().unwrap().contains(have),
+                    // A pattern of literal text, each punctuation escaped.
+                    "$regex" => have
+                        .as_str()
+                        .unwrap()
+                        .contains(&bound.as_str().unwrap().replace('\\', "")),
                     other => panic!("the fake has no {other}"),
                 })
             }
@@ -286,6 +357,7 @@ impl Fake {
             ("admin".to_string(), "root".to_string()),
             User {
                 credentials: credentials("root-pw"),
+                roles: vec![Bson::Document(doc! {"role": "root", "db": "admin"})],
                 reads: None,
             },
         );
@@ -293,6 +365,7 @@ impl Fake {
             ("admin".to_string(), "reader".to_string()),
             User {
                 credentials: credentials("reader-pw"),
+                roles: vec![Bson::Document(doc! {"role": "read", "db": "shop"})],
                 reads: Some(vec!["shop".to_string()]),
             },
         );
@@ -304,6 +377,7 @@ impl Fake {
         let fake = Arc::new_cyclic(|me| Fake {
             auth,
             me: me.clone(),
+            profiling: Mutex::new((BTreeMap::new(), 100, 1.0)),
             ..Fake::default()
         });
         for (db, coll, docs) in collections {
@@ -357,7 +431,486 @@ impl Fake {
     }
 }
 
+/// The roles every database has, in this fake.
+const BUILTIN: [&str; 3] = ["dbAdmin", "read", "readWrite"];
+
+fn builtin(db: &str, role: &str) -> bool {
+    BUILTIN.contains(&role) || (db == "admin" && role == "root")
+}
+
+/// What a user with `roles` may read: everything (`None`) with `root`,
+/// and otherwise the databases of its `read` and `readWrite`.
+fn reads_of(roles: &[Bson]) -> Option<Vec<String>> {
+    let named = |role: &Bson| {
+        let role = role.as_document().unwrap();
+        (
+            role.get_str("role").unwrap().to_string(),
+            role.get_str("db").unwrap().to_string(),
+        )
+    };
+    if roles.iter().map(named).any(|(role, _)| role == "root") {
+        return None;
+    }
+    Some(
+        roles
+            .iter()
+            .map(named)
+            .filter(|(role, _)| role.starts_with("read"))
+            .map(|(_, db)| db)
+            .collect(),
+    )
+}
+
+fn credentials_of(password: &str) -> StoredCredentials {
+    secantus_auth::derive_credentials(password, Some(64), None).unwrap()
+}
+
 impl Fake {
+    /// `roles` as a user or a role of `db` is granted them: each a role
+    /// and its database, and each one that exists. Or the refusal.
+    fn granted(&self, db: &str, roles: Option<&Vec<Bson>>) -> Result<Vec<Bson>, Document> {
+        let custom = self.roles.lock().unwrap();
+        roles
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|role| {
+                let (name, of) = match role {
+                    Bson::String(name) => (name.clone(), db.to_string()),
+                    Bson::Document(role) => (
+                        role.get_str("role").unwrap().to_string(),
+                        role.get_str("db").unwrap().to_string(),
+                    ),
+                    other => panic!("a role that is {other:?}"),
+                };
+                if builtin(&of, &name) || custom.contains_key(&(of.clone(), name.clone())) {
+                    Ok(Bson::Document(doc! {"role": name, "db": of}))
+                } else {
+                    Err(refused(
+                        31,
+                        "RoleNotFound",
+                        format!("Could not find role: {name}@{of}"),
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    /// The reply to a command about users or roles, if `command` is one.
+    fn users_and_roles(&self, db: &str, command: &Document) -> Option<Document> {
+        let (name, target) = command.iter().next()?;
+        let ok = doc! {"ok": 1.0};
+        Some(match name.as_str() {
+            "usersInfo" => {
+                let one = target.as_document().map(|one| {
+                    (
+                        one.get_str("db").unwrap().to_string(),
+                        one.get_str("user").unwrap().to_string(),
+                    )
+                });
+                let users: Vec<Document> = self
+                    .users
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, _)| match &one {
+                        Some(one) => *key == one,
+                        None => key.0 == db,
+                    })
+                    .map(|((of, user), known)| {
+                        doc! {"_id": format!("{of}.{user}"), "user": user, "db": of,
+                        "roles": known.roles.clone(), "mechanisms": ["SCRAM-SHA-256"]}
+                    })
+                    .collect();
+                doc! {"users": users, "ok": 1.0}
+            }
+            "createUser" => {
+                let user = target.as_str().unwrap();
+                let key = (db.to_string(), user.to_string());
+                if self.users.lock().unwrap().contains_key(&key) {
+                    return Some(refused(
+                        51003,
+                        "Location51003",
+                        format!("User \"{user}@{db}\" already exists"),
+                    ));
+                }
+                let roles = match self.granted(db, command.get_array("roles").ok()) {
+                    Ok(roles) => roles,
+                    Err(reply) => return Some(reply),
+                };
+                self.users.lock().unwrap().insert(
+                    key,
+                    User {
+                        credentials: credentials_of(command.get_str("pwd").unwrap()),
+                        reads: reads_of(&roles),
+                        roles,
+                    },
+                );
+                ok
+            }
+            "updateUser" => {
+                let user = target.as_str().unwrap();
+                let key = (db.to_string(), user.to_string());
+                let roles = match command.get_array("roles") {
+                    Ok(roles) => match self.granted(db, Some(roles)) {
+                        Ok(roles) => Some(roles),
+                        Err(reply) => return Some(reply),
+                    },
+                    Err(_) => None,
+                };
+                let mut users = self.users.lock().unwrap();
+                let Some(known) = users.get_mut(&key) else {
+                    return Some(refused(
+                        11,
+                        "UserNotFound",
+                        format!("User {user}@{db} not found"),
+                    ));
+                };
+                if let Ok(password) = command.get_str("pwd") {
+                    known.credentials = credentials_of(password);
+                }
+                if let Some(roles) = roles {
+                    known.reads = reads_of(&roles);
+                    known.roles = roles;
+                }
+                ok
+            }
+            "dropUser" => {
+                let user = target.as_str().unwrap();
+                let key = (db.to_string(), user.to_string());
+                if self.users.lock().unwrap().remove(&key).is_none() {
+                    return Some(refused(
+                        11,
+                        "UserNotFound",
+                        format!("User '{user}@{db}' not found"),
+                    ));
+                }
+                ok
+            }
+            "rolesInfo" => {
+                let shown = |of: &str, role: &str, made: Option<&Document>| {
+                    let mut row = doc! {"role": role, "db": of, "isBuiltin": made.is_none()};
+                    let (privileges, roles) = match made {
+                        Some(made) => (
+                            made.get_array("privileges").unwrap().clone(),
+                            made.get_array("roles").unwrap().clone(),
+                        ),
+                        None => (
+                            vec![Bson::Document(doc! {
+                                "resource": {"db": of, "collection": ""},
+                                "actions": ["find", "listCollections"],
+                            })],
+                            Vec::new(),
+                        ),
+                    };
+                    row.insert("roles", roles.clone());
+                    row.insert("inheritedRoles", roles);
+                    if command.get_bool("showPrivileges") == Ok(true) {
+                        row.insert("privileges", privileges.clone());
+                        row.insert("inheritedPrivileges", privileges);
+                    }
+                    row
+                };
+                let custom = self.roles.lock().unwrap();
+                let roles: Vec<Document> = match target {
+                    Bson::Document(one) => {
+                        let (of, role) = (one.get_str("db").unwrap(), one.get_str("role").unwrap());
+                        match custom.get(&(of.to_string(), role.to_string())) {
+                            Some(made) => vec![shown(of, role, Some(made))],
+                            None if builtin(of, role) => vec![shown(of, role, None)],
+                            None => Vec::new(),
+                        }
+                    }
+                    _ => {
+                        let mut roles: Vec<Document> = custom
+                            .iter()
+                            .filter(|((of, _), _)| of == db)
+                            .map(|((of, role), made)| shown(of, role, Some(made)))
+                            .collect();
+                        if command.get_bool("showBuiltinRoles") == Ok(true) {
+                            roles.extend(BUILTIN.iter().map(|role| shown(db, role, None)));
+                            if db == "admin" {
+                                roles.push(shown(db, "root", None));
+                            }
+                        }
+                        roles
+                    }
+                };
+                doc! {"roles": roles, "ok": 1.0}
+            }
+            "createRole" | "updateRole" => {
+                let role = target.as_str().unwrap();
+                let key = (db.to_string(), role.to_string());
+                let exists = self.roles.lock().unwrap().contains_key(&key);
+                if name == "createRole" && builtin(db, role) {
+                    return Some(refused(
+                        2,
+                        "BadValue",
+                        "Cannot create roles with the same name as a built-in role".to_string(),
+                    ));
+                }
+                if name == "createRole" && exists {
+                    return Some(refused(
+                        51002,
+                        "Location51002",
+                        format!("Role \"{role}@{db}\" already exists"),
+                    ));
+                }
+                if name == "updateRole" && !exists {
+                    return Some(refused(
+                        31,
+                        "RoleNotFound",
+                        format!("Role {role}@{db} not found"),
+                    ));
+                }
+                let roles = match self.granted(db, command.get_array("roles").ok()) {
+                    Ok(roles) => roles,
+                    Err(reply) => return Some(reply),
+                };
+                let privileges = command.get_array("privileges").unwrap().clone();
+                for privilege in &privileges {
+                    if privilege
+                        .as_document()
+                        .is_none_or(|p| !p.contains_key("resource") || !p.contains_key("actions"))
+                    {
+                        return Some(refused(
+                            40414,
+                            "Location40414",
+                            "BSON field 'privileges.resource' is missing but a required field"
+                                .to_string(),
+                        ));
+                    }
+                }
+                self.roles
+                    .lock()
+                    .unwrap()
+                    .insert(key, doc! {"privileges": privileges, "roles": roles});
+                ok
+            }
+            "dropRole" => {
+                let role = target.as_str().unwrap();
+                if self
+                    .roles
+                    .lock()
+                    .unwrap()
+                    .remove(&(db.to_string(), role.to_string()))
+                    .is_none()
+                {
+                    return Some(refused(
+                        31,
+                        "RoleNotFound",
+                        format!("Role '{role}@{db}' not found"),
+                    ));
+                }
+                ok
+            }
+            _ => return None,
+        })
+    }
+
+    /// The reply to a command about what the server is doing, if `command`
+    /// is one.
+    fn operations(&self, db: &str, command: &Document) -> Option<Document> {
+        let (name, target) = command.iter().next()?;
+        Some(match name.as_str() {
+            "currentOp" => doc! {"inprog": self.ops.lock().unwrap().clone(), "ok": 1.0},
+            "killOp" => {
+                let op = integer(command.get("op").unwrap()).unwrap();
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .retain(|row| row.get("opid").and_then(integer) != Some(op));
+                doc! {"info": "attempting to kill op", "ok": 1.0}
+            }
+            "aggregate" if target.as_str().is_none() => {
+                assert_eq!(db, "admin", "$currentOp is run on admin");
+                let pipeline = command.get_array("pipeline").unwrap();
+                let stage = pipeline[0]
+                    .as_document()
+                    .unwrap()
+                    .get_document("$currentOp")
+                    .expect("the one collectionless aggregate the console runs");
+                assert_eq!(stage.get_bool("allUsers"), Ok(true));
+                let mut rows = self.ops.lock().unwrap().clone();
+                if stage.get_bool("idleCursors") == Ok(true) {
+                    rows.extend(self.idle_cursors.lock().unwrap().clone());
+                }
+                self.batch(rows, "firstBatch", "admin.$cmd.aggregate")
+            }
+            "getLog" => match target.as_str() {
+                Some("*") => doc! {"names": ["global", "startupWarnings"], "ok": 1.0},
+                Some("global") => {
+                    let log = self.log.lock().unwrap().clone();
+                    doc! {"totalLinesWritten": log.len() as i32, "log": log, "ok": 1.0}
+                }
+                other => refused(2, "BadValue", format!("no log named: {other:?}")),
+            },
+            "profile" => {
+                let level = integer(target).unwrap();
+                let mut profiling = self.profiling.lock().unwrap();
+                let was = profiling.0.get(db).copied().unwrap_or(0);
+                let reply = doc! {"was": was, "slowms": profiling.1 as i32,
+                "sampleRate": profiling.2, "ok": 1.0};
+                if let Some(rate) = command.get("sampleRate") {
+                    let rate = rate.as_f64().expect("sampleRate is a double");
+                    if !(0.0..=1.0).contains(&rate) {
+                        return Some(refused(
+                            2,
+                            "BadValue",
+                            "'sampleRate' must be between 0.0 and 1.0 inclusive".to_string(),
+                        ));
+                    }
+                    profiling.2 = rate;
+                }
+                if let Some(slowms) = command.get("slowms") {
+                    profiling.1 = integer(slowms).unwrap();
+                }
+                if (0..=2).contains(&level) {
+                    profiling.0.insert(db.to_string(), level as i32);
+                }
+                reply
+            }
+            _ => return None,
+        })
+    }
+
+    /// The reply to a maintenance or backup command, if `command` is one:
+    /// what `secantusd-mdb` answered each on 2026-12-20
+    /// (`.scratch/probe8.py`), from a file system of the fake's own.
+    fn maintenance(&self, db: &str, command: &Document) -> Option<Document> {
+        let (name, target) = command.iter().next()?;
+        let text = |field: &str| command.get_str(field).unwrap_or_default().to_string();
+        let required = |field: &str| {
+            refused(
+                14,
+                "TypeMismatch",
+                format!("{name} requires {field}: <string>"),
+            )
+        };
+        Some(match name.as_str() {
+            "fsync" => {
+                assert_eq!(db, "admin", "fsync is run on admin");
+                doc! {"numFiles": 1, "ok": 1.0}
+            }
+            "secantusAdmin.pruneOplog" => {
+                doc! {"pruned": self.pruned.lock().unwrap().0, "ok": 1.0}
+            }
+            "secantusAdmin.pruneTtl" => doc! {"pruned": self.pruned.lock().unwrap().1, "ok": 1.0},
+            "validate" => {
+                let coll = target.as_str().unwrap();
+                let data = self.data.lock().unwrap();
+                match data.get(&(db.to_string(), coll.to_string())) {
+                    None => refused(
+                        26,
+                        "NamespaceNotFound",
+                        format!("Collection '{db}.{coll}' does not exist to validate."),
+                    ),
+                    Some(docs) => doc! {
+                        "valid": coll != "broken",
+                        "ns": format!("{db}.{coll}"),
+                        "nrecords": docs.len() as i32,
+                        "errors": if coll == "broken" {
+                            vec!["<b>an error the server found</b>"]
+                        } else {
+                            vec![]
+                        },
+                        "ok": 1.0,
+                    },
+                }
+            }
+            "compact" => {
+                if command.get_bool("force") == Ok(true) {
+                    doc! {"bytesFreed": 4096_i64, "ok": 1.0}
+                } else {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        "will not run compact on an active replica set primary as this will slow \
+                         down other running operations. use force:true to force"
+                            .to_string(),
+                    )
+                }
+            }
+            "dropDatabase" => {
+                if db == "admin" {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        "Dropping the 'admin' database is prohibited.".to_string(),
+                    )
+                } else {
+                    self.data.lock().unwrap().retain(|(d, _), _| d != db);
+                    doc! {"ok": 1.0}
+                }
+            }
+            "drop" => {
+                let coll = target.as_str().unwrap();
+                let key = (db.to_string(), coll.to_string());
+                match self.data.lock().unwrap().remove(&key) {
+                    Some(_) => doc! {"nIndexesWas": 1, "ns": format!("{db}.{coll}"), "ok": 1.0},
+                    None => doc! {"ok": 1.0},
+                }
+            }
+            "secantusAdmin.backupArchive" => {
+                let path = text("outputPath");
+                if path.is_empty() {
+                    required("outputPath")
+                } else if path.contains("no-such-dir") {
+                    refused(
+                        1,
+                        "InternalError",
+                        "create_archive: No such file or directory (os error 2)".to_string(),
+                    )
+                } else {
+                    let mut files = self.files.lock().unwrap();
+                    files.insert(path.clone(), "archive".to_string());
+                    doc! {"path": path, "sizeBytes": 2048_i64, "ok": 1.0}
+                }
+            }
+            "secantusAdmin.restoreArchive" => {
+                let (archive, target) = (text("archivePath"), text("targetDir"));
+                let mut files = self.files.lock().unwrap();
+                if archive.is_empty() {
+                    required("archivePath")
+                } else if target.is_empty() {
+                    required("targetDir")
+                } else if files.get(&archive).map(String::as_str) != Some("archive") {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        format!("restoreArchive: archive not found: {archive}"),
+                    )
+                } else if files.contains_key(&target)
+                    && command.get_bool("allowExisting") != Ok(true)
+                {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        format!(
+                            "restoreArchive: target directory is not empty (pass \
+                             allowExisting=true to overlay): {target}"
+                        ),
+                    )
+                } else {
+                    files.insert(target.clone(), "store".to_string());
+                    doc! {"targetDir": target, "fileCount": 7_i64, "archive": archive, "ok": 1.0}
+                }
+            }
+            "secantusAdmin.archiveBaseSnapshot" => {
+                let dir = text("archiveDir");
+                if dir.is_empty() {
+                    required("archiveDir")
+                } else {
+                    let path = format!("{dir}/base-00000000000000000042.tar.gz");
+                    let mut files = self.files.lock().unwrap();
+                    files.insert(path.clone(), "archive".to_string());
+                    doc! {"path": path, "sizeBytes": 1024_i64, "ok": 1.0}
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// The reply to `command` if it opens a change stream or reads one.
     fn change_stream(&self, db: &str, command: &Document) -> Option<Document> {
         let (name, target) = command.iter().next()?;
@@ -422,7 +975,8 @@ impl Fake {
             Some(Fault::Panic) => panic!("the fake backend was told to panic"),
             None => {}
         }
-        if name == "hold" {
+        let slow = self.slow.lock().unwrap().as_deref() == Some(name.as_str());
+        if name == "hold" || slow {
             // A command that takes as long as the test says.
             let (state, changed) = &self.hold;
             let mut state = state.lock().unwrap();
@@ -431,14 +985,25 @@ impl Fake {
             while !state.1 {
                 state = changed.wait(state).unwrap();
             }
-            return Ok(doc! {"held": true, "ok": 1.0});
+            if !slow {
+                return Ok(doc! {"held": true, "ok": 1.0});
+            }
         }
         if let Some(reply) = self.change_stream(db, command) {
             return Ok(reply);
         }
+        if let Some(reply) = self.users_and_roles(db, command) {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.operations(db, command) {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.maintenance(db, command) {
+            return Ok(reply);
+        }
         let mut data = self.data.lock().unwrap();
         Ok(match name.as_str() {
-            "shutdown" | "createUser" | "updateUser" => doc! {"ok": 1.0},
+            "shutdown" => doc! {"ok": 1.0},
             "listIndexes" => {
                 let coll = target.as_str().unwrap();
                 let key = (db.to_string(), coll.to_string());
@@ -571,7 +1136,20 @@ impl Fake {
             }
             "aggregate" => {
                 let coll = target.as_str().unwrap();
-                assert_eq!(command.get_document("cursor"), Ok(&doc! {}));
+                let sampling = command
+                    .get_array("pipeline")
+                    .unwrap()
+                    .first()
+                    .and_then(Bson::as_document)
+                    .is_some_and(|stage| stage.contains_key("$sample"));
+                if sampling {
+                    // A sample is asked for in small batches, and the
+                    // server is told how long it may take.
+                    assert_eq!(command.get_document("cursor"), Ok(&doc! {"batchSize": 50}));
+                    assert_eq!(command.get_i64("maxTimeMS"), Ok(30_000));
+                } else {
+                    assert_eq!(command.get_document("cursor"), Ok(&doc! {}));
+                }
                 let mut found = data
                     .get(&(db.to_string(), coll.to_string()))
                     .cloned()
@@ -581,6 +1159,30 @@ impl Fake {
                     match stage.iter().next() {
                         Some((name, Bson::Document(filter))) if name == "$match" => {
                             found.retain(|d| matches(d, filter));
+                        }
+                        // Not random: the first so many, so that a test
+                        // knows what was sampled.
+                        Some((name, Bson::Document(sample))) if name == "$sample" => {
+                            let size = sample.get_i64("size").expect("$sample's size");
+                            assert!(size > 0);
+                            found.truncate(size as usize);
+                        }
+                        // `_id` and the one field named (by its first part:
+                        // the fake keeps what is under it whole).
+                        Some((name, Bson::Document(fields))) if name == "$project" => {
+                            assert_eq!(fields.len(), 1);
+                            let (path, included) = fields.iter().next().unwrap();
+                            assert_eq!(included, &Bson::Int32(1));
+                            let head = path.split('.').next().unwrap();
+                            for doc in &mut found {
+                                let mut kept = Document::new();
+                                for name in ["_id", head] {
+                                    if let Some(value) = doc.get(name) {
+                                        kept.insert(name, value.clone());
+                                    }
+                                }
+                                *doc = kept;
+                            }
                         }
                         Some((name, _)) => {
                             return Ok(refused(
@@ -609,8 +1211,17 @@ impl Fake {
                 for id in command.get_array("cursors").unwrap() {
                     let id = id.as_i64().expect("killCursors takes 64-bit cursor ids");
                     let mut watching = self.watching.lock().unwrap();
-                    let watched = watching.contains(&id);
+                    let mut idle = self.idle_cursors.lock().unwrap();
+                    let listed = |row: &Document| {
+                        row.get_document("cursor")
+                            .ok()
+                            .and_then(|cursor| cursor.get("cursorId"))
+                            .and_then(integer)
+                            == Some(id)
+                    };
+                    let watched = watching.contains(&id) || idle.iter().any(listed);
                     watching.retain(|open| *open != id);
+                    idle.retain(|row| !listed(row));
                     if cursors.remove(&id).is_some() || watched {
                         killed.push(id);
                     } else {
@@ -818,7 +1429,13 @@ impl Fake {
                             .collect()
                     })
                     .unwrap_or_default();
-                if let Ok(sort) = command.get_document("sort") {
+                let sort = command.get_document("sort").ok();
+                if sort.is_some_and(|sort| sort.contains_key("$natural")) {
+                    // The order they were written in, or its reverse.
+                    if sort.unwrap().get_i32("$natural") == Ok(-1) {
+                        found.reverse();
+                    }
+                } else if let Some(sort) = sort {
                     let descending = sort.get_i32("_id").unwrap() < 0;
                     found.sort_by(|a, b| {
                         let o = order(a.get("_id").unwrap(), b.get("_id").unwrap());
@@ -866,6 +1483,7 @@ impl Backend for Fake {
             fake: self.me.upgrade().expect("the fake is alive"),
             scram: Mutex::new(None),
             user: Mutex::new(None),
+            turn: Mutex::new(()),
         })
     }
 
@@ -1150,29 +1768,13 @@ fn the_chrome_loads_alpine_last() {
 }
 
 #[test]
-fn pages_of_later_slices_are_listed_but_not_linked() {
+fn every_page_that_exists_is_linked_and_no_later_one_is() {
     let fake = Fake::with(&[("shop", "orders", numbered(2)), ("shop", "capped", vec![])]);
     let app = app(&fake);
     for url in ["/", "/db", "/db/shop", "/db/shop/orders", "/server"] {
         let html = app.handle(&authed(url)).body_text();
-        // The only links in the sidebar are the pages that exist.
-        for later in [
-            "/users",
-            "/roles",
-            "/connections",
-            "/cursors",
-            "/profiler",
-            "/oplog",
-            "/maintenance",
-            "/logs",
-            "/backup",
-        ] {
-            assert!(
-                !html.contains(&format!("href=\"{later}\"")),
-                "{url} links {later}"
-            );
-        }
-        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 9, "{url}");
+        // Every page the sidebar lists exists and is linked.
+        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 0, "{url}");
         for link in [
             "href=\"/changestream\"",
             "href=\"/server\"",
@@ -1180,18 +1782,26 @@ fn pages_of_later_slices_are_listed_but_not_linked() {
             "href=\"/db\"",
             "href=\"/insert\"",
             "href=\"/query\"",
+            "href=\"/users\"",
+            "href=\"/roles\"",
+            "href=\"/connections\"",
+            "href=\"/cursors\"",
+            "href=\"/profiler\"",
+            "href=\"/oplog\"",
+            "href=\"/logs\"",
+            "href=\"/maintenance\"",
+            "href=\"/backup\"",
         ] {
             assert!(html.contains(link), "{url} lacks {link}");
         }
-        for later in ["/schema", "/geo"] {
-            assert!(!html.contains(&format!("{later}\"")), "{url} links {later}");
-        }
     }
-    // A collection's page links its indexes and its explain page.
+    // A collection's page links its indexes, explain, schema and geo pages.
     let html = app.handle(&authed("/db/shop/orders")).body_text();
     for link in [
         "href=\"/db/shop/orders/indexes\"",
         "href=\"/db/shop/orders/explain\"",
+        "href=\"/db/shop/orders/schema\"",
+        "href=\"/db/shop/orders/geo\"",
     ] {
         assert!(html.contains(link), "the collection page lacks {link}");
     }
@@ -2665,6 +3275,25 @@ fn writes_run(fake: &Fake) -> Vec<String> {
                 "renameCollection",
                 "createIndexes",
                 "dropIndexes",
+                "killOp",
+                "killCursors",
+                "profile",
+                "createUser",
+                "updateUser",
+                "dropUser",
+                "createRole",
+                "updateRole",
+                "dropRole",
+                "fsync",
+                "validate",
+                "compact",
+                "drop",
+                "dropDatabase",
+                "secantusAdmin.pruneOplog",
+                "secantusAdmin.pruneTtl",
+                "secantusAdmin.backupArchive",
+                "secantusAdmin.restoreArchive",
+                "secantusAdmin.archiveBaseSnapshot",
             ]
             .contains(&name.as_str())
         })
@@ -3817,6 +4446,81 @@ fn write_routes() -> Vec<WriteRoute> {
             "/query/runCommand".to_string(),
             vec![("db", "shop"), ("command", "{\"ping\": 1}")],
         ),
+        ("DELETE", "/connections/41".to_string(), vec![]),
+        ("DELETE", "/cursors/77?ns=shop.orders".to_string(), vec![]),
+        (
+            "POST",
+            "/profiler?db=shop".to_string(),
+            vec![("level", "2"), ("slowms", "5"), ("sample_rate", "1")],
+        ),
+        (
+            "POST",
+            "/users?db=shop".to_string(),
+            vec![("username", "forged"), ("password", "forged-pw")],
+        ),
+        (
+            "POST",
+            "/users/shop/forged/password".to_string(),
+            vec![("password", "forged-pw-2"), ("confirm", "forged-pw-2")],
+        ),
+        (
+            "POST",
+            "/users/shop/forged/roles".to_string(),
+            vec![("more_roles", "[\"read\"]")],
+        ),
+        ("DELETE", "/users/shop/forged".to_string(), vec![]),
+        (
+            "POST",
+            "/roles?db=shop".to_string(),
+            vec![("name", "forged")],
+        ),
+        (
+            "POST",
+            "/roles/shop/forged".to_string(),
+            vec![("privileges", "[]"), ("roles", "[]")],
+        ),
+        ("DELETE", "/roles/shop/forged".to_string(), vec![]),
+        ("POST", "/maintenance/fsync".to_string(), vec![]),
+        ("POST", "/maintenance/prune-oplog".to_string(), vec![]),
+        ("POST", "/maintenance/prune-ttl".to_string(), vec![]),
+        (
+            "POST",
+            "/maintenance/validate".to_string(),
+            vec![("db", "shop"), ("coll", "orders")],
+        ),
+        (
+            "POST",
+            "/maintenance/compact".to_string(),
+            vec![("db", "shop"), ("coll", "orders"), ("force", "true")],
+        ),
+        (
+            "DELETE",
+            "/maintenance/databases/forged".to_string(),
+            vec![],
+        ),
+        (
+            "DELETE",
+            "/maintenance/collections/shop/forged".to_string(),
+            vec![],
+        ),
+        (
+            "POST",
+            "/backup/archive".to_string(),
+            vec![("output_path", "/backups/forged.tar.gz")],
+        ),
+        (
+            "POST",
+            "/backup/restore-archive".to_string(),
+            vec![
+                ("archive_path", "/backups/forged.tar.gz"),
+                ("target_dir", "/restore/forged"),
+            ],
+        ),
+        (
+            "POST",
+            "/backup/base-snapshot".to_string(),
+            vec![("archive_dir", "/pitr/forged")],
+        ),
     ]
 }
 
@@ -3839,8 +4543,12 @@ fn a_write_that_carries_only_cookies_is_refused_on_every_write_route() {
         // browser's cookies.
         let forged = request_for(method, &url, &fields).with_header("Cookie", TOKEN_COOKIE);
         // The token in the address is the cookie's equal, not the form's.
-        let by_query = request_for(method, &format!("{url}?t=test-token"), &fields)
-            .with_header("Cookie", TOKEN_COOKIE);
+        let with_token = match url.contains('?') {
+            true => format!("{url}&t=test-token"),
+            false => format!("{url}?t=test-token"),
+        };
+        let by_query =
+            request_for(method, &with_token, &fields).with_header("Cookie", TOKEN_COOKIE);
         let wrong = request_for(method, &url, &fields)
             .with_header("Cookie", TOKEN_COOKIE)
             .with_header("X-Admin-Token", "guess");
@@ -3861,6 +4569,11 @@ fn a_write_that_carries_only_cookies_is_refused_on_every_write_route() {
             ("origin", other_origin),
         ] {
             let response = app.handle(&request);
+            // No reply to a write holds a password that was sent with it.
+            assert!(
+                !response.body_text().contains("forged-pw"),
+                "{method} {url}"
+            );
             assert_eq!(response.status, 403, "{method} {url}: {what}");
             assert!(
                 response.body_text().contains("This request was refused"),
@@ -3940,6 +4653,53 @@ fn an_address_asked_with_a_method_it_does_not_take_is_405_and_names_the_ones_it_
         ("DELETE", "/query/runCommand", "POST"),
         ("POST", "/query/_collections", "GET, HEAD"),
         ("DELETE", "/query/history/h1", "GET, HEAD"),
+        ("POST", "/connections", "GET, HEAD"),
+        ("DELETE", "/connections/_rows", "GET, HEAD"),
+        ("GET", "/connections/41", "DELETE"),
+        ("POST", "/connections/41", "DELETE"),
+        ("POST", "/connections/41/kill-confirm", "GET, HEAD"),
+        ("POST", "/cursors", "GET, HEAD"),
+        ("GET", "/cursors/77", "DELETE"),
+        ("DELETE", "/cursors/77/kill-confirm", "GET, HEAD"),
+        ("POST", "/logs", "GET, HEAD"),
+        ("POST", "/logs/_lines", "GET, HEAD"),
+        ("POST", "/oplog", "GET, HEAD"),
+        ("DELETE", "/oplog/_rows", "GET, HEAD"),
+        ("DELETE", "/profiler", "GET, HEAD, POST"),
+        ("PUT", "/users", "GET, HEAD, POST"),
+        ("DELETE", "/users", "GET, HEAD, POST"),
+        ("DELETE", "/users/admin/ann/password", "GET, HEAD, POST"),
+        ("PUT", "/users/admin/ann/roles", "GET, HEAD, POST"),
+        ("GET", "/users/admin/ann", "DELETE"),
+        ("POST", "/users/admin/ann", "DELETE"),
+        ("POST", "/users/admin/ann/drop-confirm", "GET, HEAD"),
+        ("DELETE", "/roles", "GET, HEAD, POST"),
+        ("GET", "/roles/admin/auditor", "POST, DELETE"),
+        ("PUT", "/roles/admin/auditor", "POST, DELETE"),
+        ("POST", "/roles/admin/auditor/edit", "GET, HEAD"),
+        ("DELETE", "/roles/admin/auditor/drop-confirm", "GET, HEAD"),
+        ("POST", "/maintenance", "GET, HEAD"),
+        ("GET", "/maintenance/fsync", "POST"),
+        ("DELETE", "/maintenance/prune-oplog", "POST"),
+        ("GET", "/maintenance/prune-ttl", "POST"),
+        ("GET", "/maintenance/validate", "POST"),
+        ("PUT", "/maintenance/compact", "POST"),
+        ("GET", "/maintenance/databases/shop", "DELETE"),
+        ("POST", "/maintenance/databases/shop", "DELETE"),
+        (
+            "POST",
+            "/maintenance/databases/shop/drop-confirm",
+            "GET, HEAD",
+        ),
+        ("POST", "/maintenance/drop-collection", "GET, HEAD"),
+        ("GET", "/maintenance/collections/shop/orders", "DELETE"),
+        ("POST", "/maintenance/collections/shop/orders", "DELETE"),
+        ("POST", "/backup", "GET, HEAD"),
+        ("POST", "/db/shop/orders/schema", "GET, HEAD"),
+        ("DELETE", "/db/shop/orders/geo", "GET, HEAD"),
+        ("GET", "/backup/archive", "POST"),
+        ("DELETE", "/backup/restore-archive", "POST"),
+        ("GET", "/backup/base-snapshot", "POST"),
     ] {
         let request = Request::new(method, url)
             .with_header("X-Admin-Token", TOKEN)
@@ -3998,13 +4758,18 @@ fn with_access_control_a_write_needs_a_session_and_is_the_users_own() {
     // `reader` may read `shop`: each write is the server's refusal, shown
     // with a 403, on the page or in the modal the request came from.
     // (A query is a read, which `reader` may run: see the query tests.)
+    // (So is killing a cursor of a database the user reads.)
     let changes = write_routes()
         .into_iter()
-        .filter(|(_, url, _)| !url.starts_with("/query/"));
+        .filter(|(_, url, _)| !url.starts_with("/query/") && !url.starts_with("/cursors/"));
     for (method, url, fields) in changes {
-        let on_a_page = method == "POST" && !url.contains("/docs/");
+        // A modal's own form: a user's password or roles, a role's editor.
+        let in_a_modal = url.starts_with("/users/") || url.starts_with("/roles/");
+        let on_a_page = method == "POST" && !url.contains("/docs/") && !in_a_modal;
         let request = if on_a_page {
             form(&url, &fields)
+        } else if in_a_modal {
+            htmx(method, &url, &fields)
         } else if method == "POST" {
             // The editor's save: with the fingerprint of what it read.
             let html = app
@@ -4032,8 +4797,10 @@ fn with_access_control_a_write_needs_a_session_and_is_the_users_own() {
             html.contains("<div class=\"error\">not authorized on "),
             "{method} {url}: {html}"
         );
+        assert!(!html.contains("forged-pw"), "{method} {url}: {html}");
         assert_eq!(response.header("Location"), None);
         assert_eq!(response.header("HX-Trigger"), None);
+        assert_eq!(response.header("HX-Refresh"), None);
         if on_a_page {
             assert_chrome(&html);
             assert!(html.contains("reader@admin"));
@@ -4249,6 +5016,14 @@ fn index_names(fake: &Fake) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where a change made from a modal sends the browser: the listing of the
+/// database in `path` (`/users/{db}/...` or `/roles/{db}/...`).
+fn listing(path: &str) -> String {
+    let mut parts = path.trim_start_matches('/').split('/');
+    let (page, db) = (parts.next().unwrap(), parts.next().unwrap());
+    format!("/{page}?db={db}")
 }
 
 /// The text between `open` and `close`, first occurrence.
@@ -5602,7 +6377,8 @@ fn a_change_stream_feed_says_what_it_watches_then_each_change_and_kills_its_curs
     assert_eq!(
         fake.ran("aggregate"),
         [doc! {"aggregate": "orders",
-        "pipeline": [{"$changeStream": {"fullDocument": "updateLookup"}}], "cursor": {}}]
+        "pipeline": [{"$changeStream": {"fullDocument": "updateLookup"}}], "cursor": {},
+        "comment": FEED_COMMENT}]
     );
     assert_eq!(watched(&fake), 1);
     let cursor = fake.watching.lock().unwrap()[0];
@@ -5666,9 +6442,11 @@ fn a_database_and_the_whole_server_are_watched_through_their_own_cursors() {
     assert_eq!(
         fake.ran("aggregate"),
         [
-            doc! {"aggregate": 1, "pipeline": [{"$changeStream": {}}], "cursor": {}},
+            doc! {"aggregate": 1, "pipeline": [{"$changeStream": {}}], "cursor": {},
+            "comment": FEED_COMMENT},
             doc! {"aggregate": 1,
-            "pipeline": [{"$changeStream": {"allChangesForCluster": true}}], "cursor": {}},
+            "pipeline": [{"$changeStream": {"allChangesForCluster": true}}], "cursor": {},
+            "comment": FEED_COMMENT},
         ]
     );
     assert_eq!(db.step(), Step::Idle);
@@ -6180,4 +6958,3279 @@ fn a_client_that_does_not_read_is_dropped() {
     assert_eq!(get(address, "/healthz", "").0, 200);
     drop(stream);
     server.stop();
+}
+
+// ---- slice 6: operations ---------------------------------------------------
+
+/// A fragment as htmx asks for it.
+fn fragment(app: &App, url: &str) -> Response {
+    app.handle(&authed(url).with_header("HX-Request", "true"))
+}
+
+fn at(html: &str, needle: &str) -> usize {
+    html.find(needle)
+        .unwrap_or_else(|| panic!("no {needle} in {html}"))
+}
+
+/// What `currentOp` lists: a client's operation, one of the console's own,
+/// a connection that is running nothing (as mongod lists one), and a row
+/// that is not an operation.
+fn running() -> Vec<Document> {
+    vec![
+        doc! {"type": "op", "host": "fakehost:27018", "desc": "conn7", "connectionId": 7_i64,
+        "client": "10.0.0.5:5555", "appName": "<b>app</b>", "active": true,
+        "effectiveUsers": [{"user": "ann<i>", "db": "admin"}], "opid": 41_i64,
+        "secs_running": 12_i64, "op": "command", "ns": "shop.orders",
+        "command": {"find": "orders", "filter": {"hidden-filter": "<u>f</u>"}},
+        "killPending": true},
+        doc! {"type": "op", "desc": "conn9", "connectionId": 9_i64, "appName": APP_NAME,
+        "active": true, "opid": 55_i64, "secs_running": 0_i64, "op": "command",
+        "ns": "admin.$cmd", "command": {"currentOp": 1}},
+        doc! {"type": "op", "desc": "conn3", "connectionId": 3_i64, "client": "10.0.0.6:1",
+        "active": false},
+        doc! {"type": "idleSession", "desc": "a-session"},
+    ]
+}
+
+const OWN_OPERATION: &str = "title=\"One of the admin console's own connections\"";
+const OWN_CURSOR: &str = "title=\"A change stream the admin console is showing\"";
+
+#[test]
+fn the_connections_page_lists_what_is_running_and_marks_the_consoles_own() {
+    let fake = Fake::with(&[]);
+    *fake.ops.lock().unwrap() = running();
+    let app = app(&fake);
+    let page = app.handle(&authed("/connections"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert_eq!(fake.ran("currentOp"), [doc! {"currentOp": 1, "$all": true}]);
+    // By connection; the row that is not an operation is not one.
+    assert!(at(&html, "<code>conn3</code>") < at(&html, "<code>conn7</code>"));
+    assert!(at(&html, "<code>conn7</code>") < at(&html, "<code>conn9</code>"));
+    assert!(!html.contains("a-session"));
+    // What a client called itself and who it is are text.
+    assert!(
+        !html.contains("<b>app</b>") && !html.contains("ann<i>"),
+        "{html}"
+    );
+    assert!(html.contains("&lt;b&gt;app&lt;&#x2f;b&gt;"));
+    assert!(html.contains("<code>ann&lt;i&gt;@admin</code>"));
+    // The command's name, not what it was asked with.
+    assert!(html.contains("<code>find</code>") && !html.contains("hidden-filter"));
+    assert!(html.contains("<span class=\"muted\">12s</span>"));
+    assert!(html.contains("kill pending"));
+    // The console's own operation is listed, marked, and can be killed
+    // like the other; a connection running nothing has nothing to kill.
+    assert_eq!(html.matches(OWN_OPERATION).count(), 1);
+    assert!(at(&html, "<code>conn9</code>") < at(&html, OWN_OPERATION));
+    let kills: Vec<String> = hx_gets(&html)
+        .into_iter()
+        .filter(|url| url.ends_with("/kill-confirm"))
+        .collect();
+    assert_eq!(
+        kills,
+        [
+            "/connections/41/kill-confirm",
+            "/connections/55/kill-confirm"
+        ]
+    );
+    // The table asks for itself again.
+    assert!(html.contains("hx-get=\"/connections/_rows\""));
+    assert!(html.contains("hx-trigger=\"every 5s, connections-changed from:body\""));
+    let rows = fragment(&app, "/connections/_rows");
+    assert_eq!(rows.status, 200);
+    let rows = rows.body_text();
+    assert!(rows.trim_start().starts_with("<tbody"), "{rows}");
+    assert!(rows.contains("hx-get=\"/connections/_rows\"") && !rows.contains("<aside"));
+    assert!(rows.contains("<code>conn7</code>"));
+
+    // Nothing running.
+    fake.ops.lock().unwrap().clear();
+    assert!(app
+        .handle(&authed("/connections"))
+        .body_text()
+        .contains("Nothing is running."));
+}
+
+#[test]
+fn an_operation_is_killed_after_its_id_is_typed() {
+    let fake = Fake::with(&[]);
+    *fake.ops.lock().unwrap() = running();
+    let app = app(&fake);
+    let modal = fragment(&app, "/connections/41/kill-confirm");
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert!(html.contains("data-confirm=\"41\""));
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    assert!(html.contains("<code>conn7</code>") && html.contains("hx-delete=\"/connections/41\""));
+    assert!(!html.contains("own operations"));
+    // The console's own says what killing it ends.
+    let own = fragment(&app, "/connections/55/kill-confirm").body_text();
+    assert!(
+        own.contains("one of the admin console's own operations"),
+        "{own}"
+    );
+    // One that has ended since the page was drawn.
+    let gone = fragment(&app, "/connections/999/kill-confirm").body_text();
+    assert!(gone.contains("no longer running") && gone.contains("data-confirm=\"999\""));
+
+    let killed = app.handle(&htmx("DELETE", "/connections/41", &[]));
+    assert_eq!(killed.status, 200, "{}", killed.body_text());
+    assert_eq!(killed.body_text(), "");
+    assert_eq!(killed.header("HX-Trigger"), Some("connections-changed"));
+    assert_eq!(fake.ran("killOp"), [doc! {"killOp": 1, "op": 41_i64}]);
+    let rows = fragment(&app, "/connections/_rows").body_text();
+    assert!(!rows.contains("conn7") && rows.contains("conn9"));
+
+    // An id that is not a number names no operation, and nothing is sent.
+    for request in [
+        htmx("DELETE", "/connections/abc", &[]),
+        authed("/connections/abc/kill-confirm"),
+        htmx("DELETE", "/connections/4%201", &[]),
+    ] {
+        assert_eq!(app.handle(&request).status, 404);
+    }
+    assert_eq!(fake.ran("killOp").len(), 1);
+
+    // The server's refusal, in its words, in a modal.
+    fake.fault("killOp", Fault::Refuse("the <b>server</b> will not"));
+    let refused = app.handle(&htmx("DELETE", "/connections/55", &[]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Trigger"), None);
+    let html = refused.body_text();
+    assert!(
+        html.contains("the &lt;b&gt;server&lt;&#x2f;b&gt; will not"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_refused_list_is_said_once_and_not_asked_for_again() {
+    let fake = Fake::with(&[("local", "oplog.rs", vec![])]);
+    let app = app(&fake);
+    for (command, page, rows) in [
+        ("currentOp", "/connections", "/connections/_rows"),
+        ("aggregate", "/cursors", "/cursors/_rows"),
+        ("getLog", "/logs", "/logs/_lines"),
+        ("find", "/oplog", "/oplog/_rows"),
+    ] {
+        fake.fault(command, Fault::Refuse("the <b>server</b> said no"));
+        let refused = app.handle(&authed(page));
+        assert_eq!(refused.status, 502, "{page}");
+        let html = refused.body_text();
+        assert_chrome(&html);
+        assert!(
+            html.contains("<div class=\"error\">the &lt;b&gt;server&lt;&#x2f;b&gt; said no</div>"),
+            "{page}: {html}"
+        );
+        // A page that was refused does not ask again every few seconds.
+        assert!(!html.contains(&format!("hx-get=\"{rows}")), "{page}");
+        // A table that was listed and is refused later: the fragment says
+        // so in a reply htmx swaps in (286 is its "stop polling"), and
+        // that reply asks no more.
+        let later = fragment(&app, rows);
+        assert_eq!(later.status, 286, "{rows}");
+        let html = later.body_text();
+        assert!(
+            html.contains("<div class=\"error\">the &lt;b&gt;server&lt;&#x2f;b&gt; said no</div>"),
+            "{rows}: {html}"
+        );
+        assert!(
+            !html.contains("hx-get") && !html.contains("hx-trigger"),
+            "{rows}"
+        );
+        assert_eq!(later.header("HX-Retarget"), None);
+        fake.faults.lock().unwrap().clear();
+        assert_eq!(app.handle(&authed(page)).status, 200, "{page}");
+    }
+    // No reply at all is the error page, not an empty table.
+    fake.fault("currentOp", Fault::Unreachable("gone"));
+    assert_eq!(app.handle(&authed("/connections")).status, 500);
+}
+
+const HOSTILE_NS: &str = "shop.a\"b<img src=x onerror=alert(1)>' || alert(2) || '";
+const BIG_CURSOR: i64 = 6_917_529_027_641_081_857;
+
+fn when(n: i64) -> bson::DateTime {
+    bson::DateTime::from_millis(1_797_784_595_000 + n * 1000)
+}
+
+fn idle_cursors() -> Vec<Document> {
+    vec![
+        doc! {"type": "idleCursor", "host": "fakehost:27018", "ns": "shop.orders",
+        "planSummary": "COLLSCAN", "cursor": {"cursorId": BIG_CURSOR,
+        "createdDate": when(0), "lastAccessDate": when(5), "nDocsReturned": 101_i64,
+        "nBatchesReturned": 1_i64, "noCursorTimeout": false, "tailable": false,
+        "awaitData": false,
+        "originatingCommand": {"find": "orders", "filter": {"hidden-filter": 1}}}},
+        doc! {"type": "idleCursor", "ns": "shop.$cmd.aggregate", "cursor": {"cursorId": 88_i64,
+        "nDocsReturned": 0_i64, "nBatchesReturned": 3_i64, "noCursorTimeout": false,
+        "tailable": true, "awaitData": true,
+        "originatingCommand": {"aggregate": 1, "pipeline": [{"$changeStream": {}}],
+        "cursor": {}, "comment": FEED_COMMENT}}},
+        doc! {"type": "idleCursor", "ns": HOSTILE_NS, "cursor": {"cursorId": 90_i64,
+        "noCursorTimeout": true, "originatingCommand": {"find": "x"}}},
+    ]
+}
+
+#[test]
+fn the_cursors_page_lists_the_open_cursors_and_marks_the_consoles_feed() {
+    let fake = Fake::with(&[]);
+    *fake.idle_cursors.lock().unwrap() = idle_cursors();
+    // A cursor a `getMore` is reading now, and an operation with none.
+    *fake.ops.lock().unwrap() = vec![
+        doc! {"type": "op", "desc": "conn4", "connectionId": 4_i64, "opid": 70_i64,
+        "active": true, "op": "getmore", "ns": "shop.orders", "command": {"getMore": 91_i64},
+        "cursor": {"cursorId": 91_i64, "tailable": false,
+        "originatingCommand": {"find": "orders"}}},
+        doc! {"type": "op", "desc": "conn-plain", "connectionId": 5_i64, "opid": 71_i64,
+        "active": true, "op": "command", "ns": "admin.$cmd", "command": {"aggregate": 1}},
+    ];
+    let app = app(&fake);
+    let page = app.handle(&authed("/cursors"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        fake.ran("aggregate"),
+        [doc! {"aggregate": 1,
+        "pipeline": [{"$currentOp": {"allUsers": true, "idleCursors": true}}], "cursor": {}}]
+    );
+    // Read to its end: the page leaves no cursor of its own behind.
+    assert!(fake.cursors.lock().unwrap().is_empty());
+    // By id, whole: 64 bits, as text.
+    let big = format!("<code>{BIG_CURSOR}</code>");
+    assert!(at(&html, "<code>88</code>") < at(&html, "<code>90</code>"));
+    assert!(at(&html, "<code>90</code>") < at(&html, "<code>91</code>"));
+    assert!(at(&html, "<code>91</code>") < at(&html, &big));
+    assert!(!html.contains("conn-plain") && !html.contains("hidden-filter"));
+    for badge in ["tailable", "awaitData", "noCursorTimeout", "in use"] {
+        assert_eq!(
+            html.matches(&format!("<span class=\"badge\">{badge}</span>"))
+                .count(),
+            1,
+            "{badge}"
+        );
+    }
+    assert!(html.contains("<span class=\"muted\">in 3</span>"));
+    assert!(html.contains(&format!(
+        "<code>{}</code>",
+        when(5).try_to_rfc3339_string().unwrap()
+    )));
+    // The change stream viewer's cursor is marked, and listed all the same.
+    assert_eq!(html.matches(OWN_CURSOR).count(), 1);
+    assert!(at(&html, "<code>88</code>") < at(&html, OWN_CURSOR));
+    assert!(at(&html, OWN_CURSOR) < at(&html, "<code>90</code>"));
+    // A namespace is text, and its address holds it encoded.
+    assert!(!html.contains("<img src=x"), "{html}");
+    let kills: Vec<String> = hx_gets(&html)
+        .into_iter()
+        .filter(|url| url.contains("/kill-confirm"))
+        .collect();
+    assert_eq!(kills.len(), 4);
+    for url in &kills {
+        assert!(!url.contains(['\'', '"', '<', '>', ' ']), "{url}");
+    }
+    assert!(kills.contains(&format!(
+        "/cursors/{BIG_CURSOR}/kill-confirm?ns=shop.orders"
+    )));
+    assert!(html.contains("hx-trigger=\"every 5s, cursors-changed from:body\""));
+    let rows = fragment(&app, "/cursors/_rows").body_text();
+    assert!(rows.trim_start().starts_with("<tbody") && rows.contains(&big));
+
+    fake.idle_cursors.lock().unwrap().clear();
+    fake.ops.lock().unwrap().clear();
+    assert!(app
+        .handle(&authed("/cursors"))
+        .body_text()
+        .contains("No cursors are open."));
+}
+
+#[test]
+fn a_cursor_is_killed_after_its_namespace_is_typed() {
+    let fake = Fake::with(&[]);
+    *fake.idle_cursors.lock().unwrap() = idle_cursors();
+    let app = app(&fake);
+    let page = app.handle(&authed("/cursors")).body_text();
+    let confirm = hx_gets(&page)
+        .into_iter()
+        .find(|url| url.starts_with("/cursors/90/kill-confirm?ns="))
+        .expect("the hostile namespace's cursor is offered for killing");
+    let modal = fragment(&app, &confirm);
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert!(!html.contains("<img src=x"), "{html}");
+    // The namespace is in an attribute and in text, escaped; the
+    // expression that compares it holds no part of it.
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        HOSTILE_NS
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    for attribute in ["x-data=\"", "@click=\"", "x-init=\"", "x-bind:disabled=\""] {
+        for expression in html.split(attribute).skip(1) {
+            let expression = expression.split('"').next().unwrap();
+            assert!(!expression.contains("alert"), "{expression}");
+        }
+    }
+    assert!(!html.contains("ends that live feed"));
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    assert!(!delete.contains(['\'', '<', '>', ' ']), "{delete}");
+    let killed = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(killed.status, 200, "{}", killed.body_text());
+    assert_eq!(killed.body_text(), "");
+    assert_eq!(killed.header("HX-Trigger"), Some("cursors-changed"));
+    // The command is run on the namespace's database, with a 64-bit id.
+    assert_eq!(
+        fake.ran("killCursors"),
+        [doc! {"killCursors": HOSTILE_NS.strip_prefix("shop.").unwrap(), "cursors": [90_i64]}]
+    );
+    assert!(!fragment(&app, "/cursors/_rows")
+        .body_text()
+        .contains("<code>90</code>"));
+
+    // Killed already: nothing was killed, and that is said.
+    let again = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(again.status, 404);
+    assert_eq!(again.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(again.header("HX-Trigger"), Some("cursors-changed"));
+    assert!(again.body_text().contains("it was closed already"));
+    let unlisted = fragment(&app, &confirm).body_text();
+    assert!(unlisted.contains("no longer lists this cursor"));
+
+    // The change stream viewer's own cursor says what killing it ends;
+    // its namespace is the one `killCursors` takes for it.
+    let own = fragment(&app, "/cursors/88/kill-confirm?ns=shop.%24cmd.aggregate").body_text();
+    assert!(own.contains("that live feed"), "{own}");
+    let feed = app.handle(&htmx("DELETE", "/cursors/88?ns=shop.%24cmd.aggregate", &[]));
+    assert_eq!(feed.status, 200);
+    assert_eq!(
+        fake.ran("killCursors")[2],
+        doc! {"killCursors": "$cmd.aggregate", "cursors": [88_i64]}
+    );
+
+    // What names no cursor sends nothing.
+    let sent = fake.ran("killCursors").len();
+    for (url, status) in [
+        ("/cursors/abc?ns=shop.orders", 404),
+        ("/cursors/7", 400),
+        ("/cursors/7?ns=", 400),
+        ("/cursors/7?ns=nodot", 400),
+        ("/cursors/7?ns=.orders", 400),
+    ] {
+        let response = app.handle(&htmx("DELETE", url, &[]));
+        assert_eq!(response.status, status, "{url}: {}", response.body_text());
+    }
+    assert_eq!(app.handle(&authed("/cursors/7/kill-confirm")).status, 400);
+    assert_eq!(fake.ran("killCursors").len(), sent);
+
+    fake.fault("killCursors", Fault::Refuse("not <i>yours</i>"));
+    let refused = app.handle(&htmx(
+        "DELETE",
+        &format!("/cursors/{BIG_CURSOR}?ns=shop.orders"),
+        &[],
+    ));
+    assert_eq!(refused.status, 400);
+    assert!(refused
+        .body_text()
+        .contains("not &lt;i&gt;yours&lt;&#x2f;i&gt;"));
+}
+
+#[test]
+fn the_log_is_shown_newest_first_as_text() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let empty = app.handle(&authed("/logs"));
+    assert_eq!(empty.status, 200);
+    assert!(empty.body_text().contains("No log entries yet."));
+    assert_eq!(fake.ran("getLog"), [doc! {"getLog": "global"}]);
+
+    *fake.log.lock().unwrap() = vec![
+        "{\"msg\":\"first\"}\n".to_string(),
+        "{\"msg\":\"<script>alert(1)</script> & <b>bold</b>\"}\n".to_string(),
+        // What a client can put in a log line: an escape sequence that
+        // clears a terminal, a carriage return that overwrites the line,
+        // a bell.
+        "{\"msg\":\"\u{1b}[2Jwiped\rover\u{7}\"}\r\n".to_string(),
+    ];
+    let page = app.handle(&authed("/logs"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert!(at(&html, "wiped") < at(&html, "alert(1)"));
+    assert!(at(&html, "alert(1)") < at(&html, "first&quot;"));
+    assert!(html.contains("<span id=\"log-total\">3</span> lines written"));
+    // Markup is text.
+    assert!(!html.contains("<script>alert(1)") && !html.contains("<b>bold</b>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt; &amp; &lt;b&gt;bold"));
+    // No control character reaches the page: each is written out.
+    assert!(!html.contains(['\u{1b}', '\r', '\u{7}']), "{html:?}");
+    assert!(html.contains("\\u{1b}[2Jwiped\\u{d}over\\u{7}"), "{html}");
+    // The lines ask for themselves again.
+    assert!(html.contains("hx-get=\"/logs/_lines\""));
+    assert!(html.contains("hx-trigger=\"every 2s\""));
+    let lines = fragment(&app, "/logs/_lines");
+    assert_eq!(lines.status, 200);
+    let lines = lines.body_text();
+    assert!(lines.contains("id=\"log-lines\"") && !lines.contains("<aside"));
+    assert!(lines.contains("wiped") && lines.contains("hx-get=\"/logs/_lines\""));
+}
+
+fn oplog() -> Vec<Document> {
+    [
+        ("n", ""),
+        ("i", "shop.orders"),
+        ("u", "shop.orders"),
+        ("d", "hr.people"),
+        ("c", "shop.$cmd"),
+    ]
+    .iter()
+    .zip(1_u32..)
+    .map(|((op, ns), n)| {
+        doc! {"op": *op, "ns": *ns, "o": {"_id": i64::from(n), "v": "<b>o</b>"},
+        "ts": bson::Timestamp {time: 1_797_784_590 + n, increment: 1},
+        "t": 1_i64, "v": 2_i64, "wall": when(i64::from(n))}
+    })
+    .collect()
+}
+
+#[test]
+fn the_oplog_page_shows_the_newest_entries_with_its_filters() {
+    let fake = Fake::with(&[("local", "oplog.rs", oplog())]);
+    let app = app(&fake);
+    let page = app.handle(&authed("/oplog"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        fake.ran("find"),
+        [doc! {"find": "oplog.rs", "filter": {}, "sort": {"$natural": -1}, "limit": 50_i64}]
+    );
+    // A `find` read to its end: nothing tails, and no cursor is left.
+    assert!(fake.cursors.lock().unwrap().is_empty());
+    assert!(fake.watching.lock().unwrap().is_empty());
+    assert_eq!(fake.ran("getMore").len(), 1);
+    // Newest first, each as canonical Extended JSON, as text.
+    assert!(at(&html, "Timestamp(1797784595, 1)") < at(&html, "Timestamp(1797784591, 1)"));
+    let text = unescape(&html);
+    assert!(text.contains("\"$numberLong\": \"5\""), "{text}");
+    assert!(text.contains("\"$timestamp\""));
+    assert!(!html.contains("<b>o</b>"), "{html}");
+    assert!(html.contains("<span class=\"badge\" title=\"command\">c</span>"));
+    assert!(html.contains("<option value=\"50\" selected>last 50</option>"));
+    assert_eq!(html.matches("checked />").count(), 0);
+    assert!(html.contains("hx-get=\"/oplog/_rows?limit=50\""));
+    assert!(html.contains("hx-trigger=\"every 5s ["));
+
+    // A window, kinds of entry and a namespace; a kind that is none is
+    // not asked for.
+    let page = app.handle(&authed("/oplog?limit=2&op=i&op=u&op=zz&op=i&ns=shop.or"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_eq!(
+        fake.ran("find").last().unwrap(),
+        &doc! {"find": "oplog.rs",
+        "filter": {"op": {"$in": ["i", "u"]}, "ns": {"$regex": "shop\\.or"}},
+        "sort": {"$natural": -1}, "limit": 2_i64}
+    );
+    assert!(at(&html, "title=\"update\">u<") < at(&html, "title=\"insert\">i<"));
+    assert!(!html.contains("title=\"delete\">d<") && !html.contains("hr.people"));
+    assert_eq!(html.matches("checked />").count(), 2);
+    assert!(html.contains("<option value=\"2\" selected>last 2</option>"));
+    assert!(html.contains("name=\"ns\" value=\"shop.or\""));
+    // The table asks again for what the page asked for.
+    assert!(
+        unescape(&html).contains("hx-get=\"/oplog/_rows?limit=2&op=i&op=u&ns=shop.or\""),
+        "{html}"
+    );
+    let rows = fragment(&app, "/oplog/_rows?limit=2&op=d");
+    assert_eq!(rows.status, 200);
+    let rows = rows.body_text();
+    assert!(rows.trim_start().starts_with("<tbody") && rows.contains("hr.people"));
+    assert!(!rows.contains("shop.orders"));
+    assert!(rows.contains("hx-get=\"/oplog/_rows?limit=2&amp;op=d\""));
+    assert!(fragment(&app, "/oplog/_rows?ns=nowhere")
+        .body_text()
+        .contains("No oplog entries match."));
+
+    // The window has an end, and what is not a number is the default.
+    for (asked, limit) in [
+        ("999999", 5000_i64),
+        ("abc", 50),
+        ("0", 1),
+        ("-4", 1),
+        ("", 50),
+    ] {
+        app.handle(&authed(&format!("/oplog?limit={asked}")));
+        assert_eq!(
+            fake.ran("find").last().unwrap().get_i64("limit"),
+            Ok(limit),
+            "{asked}"
+        );
+    }
+    // What is typed for the namespace is text: matched as it is, not as a
+    // pattern, and shown escaped.
+    let hostile = app
+        .handle(&authed("/oplog?ns=%22%3E%3Cimg%20src%3Dx%3E.*"))
+        .body_text();
+    assert!(!hostile.contains("<img src=x>"), "{hostile}");
+    assert_eq!(
+        fake.ran("find").last().unwrap().get_document("filter"),
+        Ok(&doc! {"ns": {"$regex": "\"><img src=x>\\.\\*"}})
+    );
+}
+
+fn profiled() -> Vec<Document> {
+    vec![
+        doc! {"op": "query", "ns": "shop.orders", "command": {"find": "orders"}, "millis": 7,
+        "ts": when(1), "client": "10.0.0.5", "appName": "<b>a</b>", "allUsers": [], "user": ""},
+        doc! {"op": "command", "ns": "shop.$cmd", "command": {"collMod": "orders"},
+        "millis": 0, "ts": when(2), "client": "10.0.0.5", "allUsers": [], "user": "ann@admin",
+        "ok": 0.0, "errMsg": "bad <i>thing</i>", "errName": "BadValue", "errCode": 2},
+    ]
+}
+
+fn levels_set(fake: &Fake) -> Vec<Document> {
+    fake.ran("profile")
+        .into_iter()
+        .filter(|command| command.get_i32("profile") != Ok(-1))
+        .collect()
+}
+
+#[test]
+fn the_profiler_page_shows_and_sets_the_level_and_lists_the_entries() {
+    let fake = Fake::with(&[("shop", "system.profile", profiled())]);
+    let app = app(&fake);
+    // `admin` when no database is named, as mongod keeps its users there.
+    let page = app.handle(&authed("/profiler"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert_eq!(fake.ran("profile"), [doc! {"profile": -1}]);
+    assert!(html.contains("name=\"db\" value=\"admin\""));
+    assert!(html.contains("<option value=\"0\" selected>"));
+    assert!(html.contains("name=\"slowms\" inputmode=\"numeric\" value=\"100\""));
+    assert!(html.contains("name=\"sample_rate\" inputmode=\"decimal\" value=\"1\""));
+    assert!(html.contains("Profiling is off for this database"));
+    assert!(html.contains("name=\"admin_token\" value=\"test-token\""));
+
+    let page = app.handle(&authed("/profiler?db=shop")).body_text();
+    assert_eq!(
+        fake.ran("find").last().unwrap(),
+        &doc! {"find": "system.profile", "filter": {}, "sort": {"$natural": -1},
+        "limit": 50_i64}
+    );
+    // Newest first; an entry says `ok` only when the operation failed.
+    assert!(at(&page, "shop.$cmd") < at(&page, "<code>shop.orders</code>"));
+    assert_eq!(page.matches("badge-error").count(), 1);
+    assert!(page.contains("title=\"bad &lt;i&gt;thing&lt;&#x2f;i&gt;\">err</span>"));
+    assert!(page.contains("<span class=\"badge\">ok</span>"));
+    assert!(page.contains("<code>ann@admin</code>"));
+    assert!(
+        !page.contains("<b>a</b>") && !page.contains("<i>thing</i>"),
+        "{page}"
+    );
+
+    // The level is this database's; the threshold and the rate go with it.
+    let set = app.handle(&form(
+        "/profiler?db=shop",
+        &[("level", "2"), ("slowms", " 5 "), ("sample_rate", "0.5")],
+    ));
+    assert_eq!(set.status, 303, "{}", set.body_text());
+    let location = set.header("Location").unwrap().to_string();
+    assert!(
+        location.starts_with("/profiler?db=shop&notice="),
+        "{location}"
+    );
+    assert_eq!(
+        levels_set(&fake),
+        [doc! {"profile": 2, "slowms": 5_i64, "sampleRate": 0.5}]
+    );
+    let after = app.handle(&authed(&location)).body_text();
+    assert!(after.contains("<div class=\"notice\">Profiling level of shop set to 2.</div>"));
+    assert!(after.contains("<option value=\"2\" selected>"));
+    assert!(after.contains("value=\"5\"") && after.contains("value=\"0.5\""));
+    // Another database has its own level and the server's threshold.
+    let other = app.handle(&authed("/profiler?db=hr")).body_text();
+    assert!(other.contains("<option value=\"0\" selected>") && other.contains("value=\"5\""));
+    // The fields left empty are left out of the command.
+    let level_only = app.handle(&form("/profiler?db=hr", &[("level", "1")]));
+    assert_eq!(level_only.status, 303);
+    assert_eq!(levels_set(&fake)[1], doc! {"profile": 1});
+
+    // What is mistyped is said, all of it, with what was typed; nothing
+    // is sent.
+    let mistyped = app.handle(&form(
+        "/profiler?db=shop",
+        &[("level", "7"), ("slowms", "fast"), ("sample_rate", "often")],
+    ));
+    assert_eq!(mistyped.status, 400);
+    let html = mistyped.body_text();
+    assert_chrome(&html);
+    for said in [
+        "Level must be 0, 1 or 2.",
+        "slowms must be a whole number of milliseconds.",
+        "sampleRate must be a number.",
+    ] {
+        assert!(
+            html.contains(&format!("<div class=\"error\">{said}</div>")),
+            "{said}"
+        );
+    }
+    assert!(html.contains("value=\"fast\"") && html.contains("value=\"often\""));
+    assert_eq!(levels_set(&fake).len(), 2);
+    // What the server refuses is said in its words.
+    let refused = app.handle(&form(
+        "/profiler?db=shop",
+        &[("level", "1"), ("sample_rate", "2")],
+    ));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert!(
+        html.contains("&#x27;sampleRate&#x27; must be between 0.0 and 1.0 inclusive"),
+        "{html}"
+    );
+    assert!(html.contains("inputmode=\"decimal\" value=\"2\""));
+    assert!(html.contains("<option value=\"1\" selected>"));
+
+    // A database's name is text.
+    let hostile = app.handle(&authed("/profiler?db=%3Cb%3Ex%3C%2Fb%3E%22"));
+    assert_eq!(hostile.status, 200);
+    let html = hostile.body_text();
+    assert!(!html.contains("<b>x</b>"), "{html}");
+    assert!(html.contains("action=\"/profiler?db=%3Cb%3Ex%3C%2Fb%3E%22\""));
+}
+
+// ---- slice 7: users and roles ---------------------------------------------
+
+/// The role boxes of a form: each one's label, its value, and whether it
+/// is ticked.
+fn role_boxes(html: &str) -> Vec<(String, String, bool)> {
+    html.split("type=\"checkbox\"")
+        .skip(1)
+        .map(|rest| {
+            let one = rest.split("</label>").next().unwrap();
+            (
+                unescape(between(one, "<code>", "</code>")),
+                unescape(between(one, "value=\"", "\"")),
+                one.contains("checked"),
+            )
+        })
+        .collect()
+}
+
+fn box_value(html: &str, label: &str) -> String {
+    role_boxes(html)
+        .into_iter()
+        .find(|(have, _, _)| have == label)
+        .unwrap_or_else(|| panic!("no box for {label} in {html}"))
+        .1
+}
+
+fn role(name: &str, db: &str) -> Bson {
+    Bson::Document(doc! {"role": name, "db": db})
+}
+
+fn roles_of_user(fake: &Fake, db: &str, user: &str) -> Vec<Bson> {
+    fake.users.lock().unwrap()[&(db.to_string(), user.to_string())]
+        .roles
+        .clone()
+}
+
+const PASSWORDS: [&str; 4] = [
+    "s3cret-Pw!first",
+    "s3cret-Pw!second",
+    "s3cret-Pw!third",
+    "s3cret-Pw!fourth",
+];
+
+fn assert_no_password(what: &str, response: &Response) {
+    let body = response.body_text();
+    for password in PASSWORDS {
+        assert!(!body.contains(password), "{what} holds {password}: {body}");
+        for (name, value) in &response.headers {
+            assert!(!value.contains(password), "{what}: {name} holds {password}");
+        }
+    }
+}
+
+#[test]
+fn a_user_is_created_with_roles_and_listed() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let page = app.handle(&authed("/users"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert_eq!(fake.ran("usersInfo"), [doc! {"usersInfo": 1}]);
+    assert!(html.contains("No users on this database."));
+    // This server has no access control, and the page says so.
+    assert!(html.contains("id=\"auth-off\"") && html.contains("Access control is off"));
+    // The password field: masked, never filled in, never remembered.
+    assert!(html.contains(
+        "<input type=\"password\" name=\"password\" required autocomplete=\"new-password\" />"
+    ));
+    assert!(html.contains("name=\"admin_token\" value=\"test-token\""));
+    assert!(html.contains("action=\"/users?db=admin\""));
+    // The roles offered are the ones the server lists for the database.
+    let boxes = role_boxes(&html);
+    let labels: Vec<&str> = boxes.iter().map(|(label, _, _)| label.as_str()).collect();
+    assert_eq!(labels, ["dbAdmin", "read", "readWrite", "root"]);
+    assert!(boxes.iter().all(|(_, _, ticked)| !ticked));
+
+    let created = app.handle(&form(
+        "/users",
+        &[
+            ("username", "ann"),
+            ("password", PASSWORDS[0]),
+            ("roles", &box_value(&html, "read")),
+            ("roles", &box_value(&html, "dbAdmin")),
+            (
+                "more_roles",
+                "[{\"role\": \"readWrite\", \"db\": \"shop\"}, \"read\"]",
+            ),
+        ],
+    ));
+    assert_eq!(created.status, 303, "{}", created.body_text());
+    assert_no_password("the redirect", &created);
+    let location = created.header("Location").unwrap().to_string();
+    assert!(
+        location.starts_with("/users?db=admin&notice="),
+        "{location}"
+    );
+    // One command, the user's own, with the password and each role once.
+    let sent = fake.ran("createUser");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].get_str("createUser"), Ok("ann"));
+    assert_eq!(sent[0].get_str("pwd"), Ok(PASSWORDS[0]));
+    assert_eq!(
+        sent[0].get_array("roles").unwrap(),
+        &vec![
+            role("read", "admin"),
+            role("dbAdmin", "admin"),
+            role("readWrite", "shop"),
+            Bson::String("read".to_string()),
+        ]
+    );
+    let after = app.handle(&authed(&location));
+    assert_eq!(after.status, 200);
+    assert_no_password("the page", &after);
+    let html = after.body_text();
+    assert!(html.contains("<div class=\"notice\">Created user ann.</div>"));
+    assert!(html.contains("<code>ann</code>"));
+    for binding in ["read@admin", "dbAdmin@admin", "readWrite@shop"] {
+        assert!(
+            html.contains(&format!("<span class=\"badge\">{binding}</span>")),
+            "{binding}"
+        );
+    }
+    for control in ["password", "roles", "drop-confirm"] {
+        assert!(hx_gets(&html).contains(&format!("/users/admin/ann/{control}")));
+    }
+    // Users are a database's: another database has its own.
+    let shop = app.handle(&authed("/users?db=shop")).body_text();
+    assert!(shop.contains("No users on this database.") && shop.contains("value=\"shop\""));
+    assert!(!role_boxes(&shop)
+        .iter()
+        .any(|(label, _, _)| label == "root"));
+    // Nothing of this is a query: the history is as it was.
+    assert!(kept(&fake).is_empty());
+}
+
+#[test]
+fn a_create_that_is_refused_comes_back_without_the_password() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let read = box_value(&app.handle(&authed("/users")).body_text(), "read");
+    let made = app.handle(&form(
+        "/users",
+        &[("username", "ann"), ("password", PASSWORDS[0])],
+    ));
+    assert_eq!(made.status, 303);
+    // The server's refusal, in its words: the name and the roles that
+    // were typed are in the form again, the password is not.
+    let again = app.handle(&form(
+        "/users",
+        &[
+            ("username", "ann"),
+            ("password", PASSWORDS[1]),
+            ("roles", &read),
+            ("more_roles", "[\"dbAdmin\"]"),
+        ],
+    ));
+    assert_eq!(again.status, 400);
+    assert_no_password("a refused create", &again);
+    let html = again.body_text();
+    assert_chrome(&html);
+    assert!(
+        html.contains("<div class=\"error\">User &quot;ann@admin&quot; already exists</div>"),
+        "{html}"
+    );
+    assert!(html.contains("name=\"username\" value=\"ann\""));
+    assert!(html.contains("value=\"[&quot;dbAdmin&quot;]\""));
+    let ticked: Vec<String> = role_boxes(&html)
+        .into_iter()
+        .filter(|(_, _, ticked)| *ticked)
+        .map(|(label, _, _)| label)
+        .collect();
+    assert_eq!(ticked, ["read"]);
+    assert!(html.contains(
+        "<input type=\"password\" name=\"password\" required autocomplete=\"new-password\" />"
+    ));
+    assert_eq!(html.matches("type=\"password\"").count(), 1);
+
+    // A role the server does not have.
+    let no_role = app.handle(&form(
+        "/users",
+        &[
+            ("username", "bob"),
+            ("password", PASSWORDS[2]),
+            ("more_roles", "[\"nope\"]"),
+        ],
+    ));
+    assert_eq!(no_role.status, 400);
+    assert_no_password("an unknown role", &no_role);
+    assert!(no_role
+        .body_text()
+        .contains("Could not find role: nope@admin"));
+
+    // What the console can see is missing or mistyped is not sent at all.
+    let sent = fake.ran("createUser").len();
+    for (fields, said) in [
+        (
+            vec![("username", ""), ("password", PASSWORDS[3])],
+            "A user name and a password are required.",
+        ),
+        (
+            vec![("username", "carl"), ("password", "")],
+            "A user name and a password are required.",
+        ),
+        (
+            vec![
+                ("username", "carl"),
+                ("password", PASSWORDS[3]),
+                ("more_roles", "{\"role\": \"read\"}"),
+            ],
+            "More roles must be a JSON array.",
+        ),
+        (
+            vec![
+                ("username", "carl"),
+                ("password", PASSWORDS[3]),
+                ("more_roles", "[nope"),
+            ],
+            "More roles is not valid JSON",
+        ),
+        (
+            vec![
+                ("username", "carl"),
+                ("password", PASSWORDS[3]),
+                ("roles", "read@admin"),
+            ],
+            "A role in the form could not be read.",
+        ),
+    ] {
+        let response = app.handle(&form("/users", &fields));
+        assert_eq!(response.status, 400, "{said}");
+        assert_no_password(said, &response);
+        assert!(response.body_text().contains(said), "{said}");
+    }
+    assert_eq!(fake.ran("createUser").len(), sent);
+    assert!(!fake
+        .users
+        .lock()
+        .unwrap()
+        .contains_key(&("admin".to_string(), "carl".to_string())));
+
+    // The roles could not be listed: the form still names them by hand.
+    fake.fault("rolesInfo", Fault::Refuse("no roles for <b>you</b>"));
+    let page = app.handle(&authed("/users"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("did not list this database's roles"));
+    assert!(html.contains("no roles for &lt;b&gt;you&lt;&#x2f;b&gt;"));
+    assert!(role_boxes(&html).is_empty());
+}
+
+#[test]
+fn a_password_is_changed_in_a_modal_that_never_shows_one() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    app.handle(&form(
+        "/users",
+        &[("username", "ann"), ("password", PASSWORDS[0])],
+    ));
+    let before = fake.users.lock().unwrap()[&("admin".to_string(), "ann".to_string())]
+        .credentials
+        .clone();
+    let modal = fragment(&app, "/users/admin/ann/password");
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert!(html.contains("hx-post=\"/users/admin/ann/password\""));
+    assert!(html.contains("<code>ann@admin</code>"));
+    for name in ["password", "confirm"] {
+        assert!(html.contains(&format!(
+            "<input type=\"password\" name=\"{name}\" required autocomplete=\"new-password\" />"
+        )));
+    }
+
+    // Typed twice, differently; or not typed: the modal again, empty.
+    for (fields, said) in [
+        (
+            [("password", PASSWORDS[1]), ("confirm", PASSWORDS[2])],
+            "Passwords do not match.",
+        ),
+        ([("password", ""), ("confirm", "")], "Password is required."),
+    ] {
+        let response = app.handle(&htmx("POST", "/users/admin/ann/password", &fields));
+        assert_eq!(response.status, 400);
+        assert_eq!(response.header("HX-Retarget"), Some("#modal"));
+        assert_no_password(said, &response);
+        let html = response.body_text();
+        assert!(
+            html.contains(&format!("<div class=\"error\">{said}</div>")),
+            "{html}"
+        );
+        assert!(!html.contains(" value=\""), "{html}");
+    }
+    assert!(fake.ran("updateUser").is_empty());
+
+    let changed = app.handle(&htmx(
+        "POST",
+        "/users/admin/ann/password",
+        &[("password", PASSWORDS[1]), ("confirm", PASSWORDS[1])],
+    ));
+    assert_eq!(changed.status, 200, "{}", changed.body_text());
+    assert_eq!(changed.body_text(), "");
+    assert_eq!(changed.header("HX-Trigger"), Some("user-changed"));
+    assert_no_password("a changed password", &changed);
+    assert_eq!(
+        fake.ran("updateUser"),
+        [doc! {"updateUser": "ann", "pwd": PASSWORDS[1]}]
+    );
+    let after = fake.users.lock().unwrap()[&("admin".to_string(), "ann".to_string())]
+        .credentials
+        .clone();
+    assert!(before != after, "the stored credentials did not change");
+
+    // The server's refusal: its words, and still no password.
+    let missing = app.handle(&htmx(
+        "POST",
+        "/users/admin/nobody/password",
+        &[("password", PASSWORDS[2]), ("confirm", PASSWORDS[2])],
+    ));
+    assert_eq!(missing.status, 400);
+    assert_eq!(missing.header("HX-Retarget"), Some("#modal"));
+    assert_no_password("a refused change", &missing);
+    assert!(missing
+        .body_text()
+        .contains("<div class=\"error\">User nobody@admin not found</div>"));
+    assert!(kept(&fake).is_empty());
+}
+
+#[test]
+fn a_users_roles_are_replaced_by_the_ones_ticked() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    app.handle(&form(
+        "/users",
+        &[
+            ("username", "ann"),
+            ("password", PASSWORDS[0]),
+            (
+                "more_roles",
+                "[\"read\", {\"role\": \"readWrite\", \"db\": \"shop\"}]",
+            ),
+        ],
+    ));
+    let modal = fragment(&app, "/users/admin/ann/roles");
+    assert_eq!(modal.status, 200);
+    assert_eq!(
+        fake.ran("usersInfo").last().unwrap(),
+        &doc! {"usersInfo": {"user": "ann", "db": "admin"}}
+    );
+    let html = modal.body_text();
+    assert!(html.contains("hx-post=\"/users/admin/ann/roles\""));
+    // The database's roles, and every role the user has, wherever it is:
+    // applying the form as it stands changes nothing.
+    let boxes = role_boxes(&html);
+    let shown: Vec<(&str, bool)> = boxes
+        .iter()
+        .map(|(label, _, ticked)| (label.as_str(), *ticked))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("dbAdmin@admin", false),
+            ("read@admin", true),
+            ("readWrite@admin", false),
+            ("root@admin", false),
+            ("readWrite@shop", true),
+        ]
+    );
+    let unchanged: Vec<(&str, &str)> = boxes
+        .iter()
+        .filter(|(_, _, ticked)| *ticked)
+        .map(|(_, value, _)| ("roles", value.as_str()))
+        .collect();
+    let applied = app.handle(&htmx("POST", "/users/admin/ann/roles", &unchanged));
+    assert_eq!(applied.status, 200, "{}", applied.body_text());
+    assert_eq!(applied.header("HX-Redirect"), Some("/users?db=admin"));
+    assert_eq!(
+        roles_of_user(&fake, "admin", "ann"),
+        [role("read", "admin"), role("readWrite", "shop")]
+    );
+
+    // Other boxes, and a role named by hand: one command, which is the
+    // whole change.
+    let applied = app.handle(&htmx(
+        "POST",
+        "/users/admin/ann/roles",
+        &[
+            ("roles", &box_value(&html, "dbAdmin@admin")),
+            ("roles", &box_value(&html, "readWrite@shop")),
+            ("more_roles", "[{\"role\": \"read\", \"db\": \"hr\"}]"),
+        ],
+    ));
+    assert_eq!(applied.status, 200, "{}", applied.body_text());
+    let wanted = vec![
+        role("dbAdmin", "admin"),
+        role("readWrite", "shop"),
+        role("read", "hr"),
+    ];
+    assert_eq!(
+        fake.ran("updateUser").last().unwrap(),
+        &doc! {"updateUser": "ann", "roles": wanted.clone()}
+    );
+    assert_eq!(roles_of_user(&fake, "admin", "ann"), wanted);
+    // No box ticked is no roles.
+    let none = app.handle(&htmx("POST", "/users/admin/ann/roles", &[]));
+    assert_eq!(none.status, 200);
+    assert!(roles_of_user(&fake, "admin", "ann").is_empty());
+
+    // What the server refuses changes nothing, and is said in a modal.
+    let refused = app.handle(&htmx(
+        "POST",
+        "/users/admin/ann/roles",
+        &[("more_roles", "[\"<b>nope</b>\"]")],
+    ));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    let html = refused.body_text();
+    assert!(
+        html.contains("Could not find role: &lt;b&gt;nope&lt;&#x2f;b&gt;@admin"),
+        "{html}"
+    );
+    let mistyped = app.handle(&htmx(
+        "POST",
+        "/users/admin/ann/roles",
+        &[("more_roles", "\"read\"")],
+    ));
+    assert_eq!(mistyped.status, 400);
+    assert!(mistyped
+        .body_text()
+        .contains("More roles must be a JSON array."));
+    // The modal of a user who is not there.
+    assert_eq!(fragment(&app, "/users/admin/nobody/roles").status, 404);
+}
+
+const HOSTILE_USER: &str = "x' || alert(1) || '<img src=x onerror=alert(2)>\"/..";
+
+#[test]
+fn a_user_is_dropped_after_its_name_is_typed_and_a_hostile_name_is_text() {
+    let fake = Fake::with(&[]);
+    fake.users.lock().unwrap().insert(
+        ("shop".to_string(), HOSTILE_USER.to_string()),
+        User {
+            credentials: credentials_of("pw"),
+            roles: vec![role("<b>r</b>", "<i>d</i>")],
+            reads: Some(Vec::new()),
+        },
+    );
+    let app = app(&fake);
+    let page = app.handle(&authed("/users?db=shop")).body_text();
+    assert!(
+        !page.contains("<img src=x") && !page.contains("<b>r</b>"),
+        "{page}"
+    );
+    assert!(page.contains("&lt;b&gt;r&lt;&#x2f;b&gt;@&lt;i&gt;d&lt;&#x2f;i&gt;"));
+    let controls: Vec<String> = hx_gets(&page)
+        .into_iter()
+        .filter(|url| url.starts_with("/users/shop/"))
+        .collect();
+    assert_eq!(controls.len(), 3);
+    for url in &controls {
+        // One path segment, encoded: no quote, no bracket, no slash.
+        assert!(!url.contains(['\'', '"', '<', '>', ' ']), "{url}");
+        assert_eq!(url.matches('/').count(), 4, "{url}");
+    }
+    // Each modal shows the name as text, and none of it in an expression.
+    for url in &controls {
+        let modal = fragment(&app, url);
+        assert_eq!(modal.status, 200, "{url}");
+        let html = modal.body_text();
+        assert!(
+            !html.contains("<img src=x") && !html.contains("<b>r</b>"),
+            "{url}: {html}"
+        );
+        for attribute in ["x-data=\"", "@click=\"", "x-init=\"", "x-bind:disabled=\""] {
+            for expression in html.split(attribute).skip(1) {
+                let expression = expression.split('"').next().unwrap();
+                assert!(!expression.contains("alert"), "{url}: {expression}");
+            }
+        }
+    }
+    let confirm = controls
+        .iter()
+        .find(|url| url.ends_with("/drop-confirm"))
+        .unwrap();
+    let html = fragment(&app, confirm).body_text();
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        HOSTILE_USER
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    // Without access control no one is logged in: no one drops themselves.
+    assert!(!html.contains("the user you are logged in as"));
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    let dropped = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(
+        dropped.header("HX-Redirect"),
+        Some(listing(&delete).as_str())
+    );
+    assert_eq!(fake.ran("dropUser"), [doc! {"dropUser": HOSTILE_USER}]);
+    assert!(fake.users.lock().unwrap().is_empty());
+
+    // Dropped already: the server's words, in a modal.
+    let again = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(again.status, 400);
+    assert_eq!(again.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(again.header("HX-Redirect"), None);
+    let html = again.body_text();
+    assert!(!html.contains("<img src=x"), "{html}");
+    assert!(html.contains("not found"));
+}
+
+#[test]
+fn a_password_the_server_quotes_in_its_refusal_is_not_passed_on() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    let reader = log_in(&app, "reader", "reader-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={reader}");
+    // With access control the page does not say it is off.
+    let page = app.handle(&visit("/users?db=shop", &reader));
+    assert_eq!(page.status, 200);
+    assert!(!page.body_text().contains("auth-off"));
+
+    // This fake quotes the whole command when it refuses one, as a server
+    // may. `reader` may not create a user.
+    let refused = app.handle(
+        &form(
+            "/users?db=shop",
+            &[
+                ("username", "made"),
+                ("password", PASSWORDS[0]),
+                ("more_roles", "[\"read\"]"),
+            ],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    // The server was sent the password, and said it back.
+    assert_eq!(fake.ran("createUser")[0].get_str("pwd"), Ok(PASSWORDS[0]));
+    assert_no_password("the refusal of a create", &refused);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("<div class=\"error\">not authorized on shop to execute command"));
+    assert!(html.contains("&lt;redacted&gt;"), "{html}");
+    assert!(html.contains("name=\"username\" value=\"made\""));
+
+    let refused = app.handle(
+        &htmx(
+            "POST",
+            "/users/shop/made/password",
+            &[("password", PASSWORDS[1]), ("confirm", PASSWORDS[1])],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    assert_eq!(fake.ran("updateUser")[0].get_str("pwd"), Ok(PASSWORDS[1]));
+    assert_no_password("the refusal of a change", &refused);
+    let html = refused.body_text();
+    assert!(html.contains("not authorized on shop to execute command"));
+    assert!(html.contains("&lt;redacted&gt;"), "{html}");
+    assert!(kept(&fake).is_empty());
+}
+
+#[test]
+fn a_user_who_drops_themselves_is_sent_to_the_login() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    let root = log_in(&app, "root", "root-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+    let as_root = |request: Request| app.handle(&request.with_header("Cookie", &cookies));
+
+    // The modal says whose user this is; another user's does not.
+    let own = as_root(htmx("GET", "/users/admin/root/drop-confirm", &[]));
+    assert!(own.body_text().contains("the user you are logged in as"));
+    let other = as_root(htmx("GET", "/users/admin/reader/drop-confirm", &[]));
+    assert!(!other.body_text().contains("the user you are logged in as"));
+    // A user of the same name in another database is another user.
+    let namesake = as_root(htmx("GET", "/users/shop/root/drop-confirm", &[]));
+    assert!(!namesake
+        .body_text()
+        .contains("the user you are logged in as"));
+
+    // Dropping another user leaves the session as it was.
+    let dropped = as_root(htmx("DELETE", "/users/admin/reader", &[]));
+    assert_eq!(dropped.status, 200);
+    assert_eq!(dropped.header("HX-Redirect"), Some("/users?db=admin"));
+    assert_eq!(app.handle(&visit("/users", &root)).status, 200);
+    // So does a drop of oneself that the server refuses.
+    fake.fault("dropUser", Fault::Refuse("not now"));
+    let refused = as_root(htmx("DELETE", "/users/admin/root", &[]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(app.handle(&visit("/users", &root)).status, 200);
+    fake.faults.lock().unwrap().clear();
+
+    // The last root user drops themselves: the server allows it, as
+    // mongod does, and the session is over.
+    let dropped = as_root(htmx("DELETE", "/users/admin/root", &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(dropped.header("HX-Redirect"), Some("/login"));
+    assert_eq!(dropped.header("HX-Refresh"), None);
+    assert!(
+        dropped
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Set-Cookie"
+                && value.starts_with(&format!("{SESSION}=;"))
+                && value.contains("Max-Age=0")),
+        "{:?}",
+        dropped.headers
+    );
+    assert!(fake.users.lock().unwrap().is_empty());
+    for url in ["/", "/users", "/db"] {
+        let next = app.handle(&visit(url, &root));
+        assert_eq!(next.status, 303, "{url}");
+        assert_eq!(next.header("Location"), Some("/login"));
+    }
+}
+
+#[test]
+fn a_user_demoted_or_dropped_under_their_session_gets_the_servers_403() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    let root = log_in(&app, "root", "root-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+    // `root` takes every role from themselves.
+    let demoted =
+        app.handle(&htmx("POST", "/users/admin/root/roles", &[]).with_header("Cookie", &cookies));
+    assert_eq!(demoted.status, 200, "{}", demoted.body_text());
+    assert_eq!(demoted.header("HX-Redirect"), Some("/users?db=admin"));
+    // The page the browser then reloads is the server's refusal, whole:
+    // the chrome, who is logged in, and the words.
+    for url in ["/users", "/roles", "/connections", "/logs"] {
+        let next = app.handle(&visit(url, &root));
+        assert_eq!(next.status, 403, "{url}");
+        let html = next.body_text();
+        assert_chrome(&html);
+        assert!(html.contains("root@admin"), "{url}");
+        assert!(
+            html.contains("not authorized on admin to execute command"),
+            "{url}: {html}"
+        );
+        assert!(!html.contains("hx-trigger=\"every"), "{url}");
+    }
+
+    // Dropped by someone else while logged in: every command is refused,
+    // and each page says so.
+    let reader = log_in(&app, "reader", "reader-pw");
+    assert_eq!(app.handle(&visit("/db/shop", &reader)).status, 200);
+    fake.users
+        .lock()
+        .unwrap()
+        .remove(&("admin".to_string(), "reader".to_string()));
+    for url in ["/db/shop", "/users?db=shop", "/oplog"] {
+        let next = app.handle(&visit(url, &reader));
+        assert_eq!(next.status, 403, "{url}");
+        let html = next.body_text();
+        assert_chrome(&html);
+        assert!(html.contains("requires authentication"), "{url}: {html}");
+    }
+}
+
+#[test]
+fn each_operations_and_users_page_is_the_servers_refusal_for_a_user_who_may_not() {
+    let fake = Fake::with_auth(&[
+        ("shop", "orders", numbered(1)),
+        ("local", "oplog.rs", oplog()),
+    ]);
+    *fake.ops.lock().unwrap() = running();
+    *fake.log.lock().unwrap() = vec!["a line of the <log>\n".to_string()];
+    let app = app(&fake);
+    let pages = [
+        "/connections",
+        "/cursors",
+        "/logs",
+        "/oplog",
+        "/profiler",
+        "/users",
+        "/roles",
+    ];
+    // The token and no session: the login, and nothing is asked.
+    for url in pages {
+        let response = app.handle(&authed(url));
+        assert_eq!(response.status, 303, "{url}");
+        assert_eq!(response.header("Location"), Some("/login"));
+    }
+    assert!(fake.seen.lock().unwrap().is_empty());
+
+    // `reader` reads `shop`: none of these is theirs to see.
+    let reader = log_in(&app, "reader", "reader-pw");
+    for url in pages {
+        let response = app.handle(&visit(url, &reader));
+        assert_eq!(response.status, 403, "{url}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        assert!(html.contains("reader@admin"), "{url}");
+        assert!(
+            html.contains("<div class=\"error\">not authorized on "),
+            "{url}: {html}"
+        );
+        assert!(
+            !html.contains("conn7") && !html.contains("a line of the"),
+            "{url}"
+        );
+        assert!(!html.contains("Timestamp("), "{url}");
+        assert!(!html.contains("hx-trigger=\"every"), "{url}");
+    }
+    // The modals of what they may not see, and the kills.
+    for url in [
+        "/connections/41/kill-confirm",
+        "/cursors/7/kill-confirm?ns=hr.people",
+        "/users/admin/root/roles",
+        "/roles/admin/auditor/edit",
+    ] {
+        let response = app.handle(&visit(url, &reader).with_header("HX-Request", "true"));
+        assert_eq!(response.status, 403, "{url}: {}", response.body_text());
+        assert_eq!(response.header("HX-Retarget"), Some("#modal"));
+    }
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={reader}");
+    let kill = app.handle(&htmx("DELETE", "/connections/41", &[]).with_header("Cookie", &cookies));
+    assert_eq!(kill.status, 403);
+    assert_eq!(fake.ops.lock().unwrap().len(), running().len());
+
+    // `root` sees each of them.
+    let root = log_in(&app, "root", "root-pw");
+    for url in pages {
+        let response = app.handle(&visit(url, &root));
+        assert_eq!(response.status, 200, "{url}: {}", response.body_text());
+        assert!(response.body_text().contains("root@admin"));
+    }
+    // And each is that user's own command: the user's connection ran it.
+    let users = app.handle(&visit("/users", &root)).body_text();
+    assert!(users.contains("<code>reader</code>") && users.contains("read@shop"));
+}
+
+const HOSTILE_ROLE: &str = "r' || alert(1) || '<img src=x onerror=alert(2)>\"/..";
+
+#[test]
+fn the_roles_page_lists_roles_with_what_they_allow_and_creates_one() {
+    let fake = Fake::with(&[]);
+    let app = app(&fake);
+    let page = app.handle(&authed("/roles?db=shop"));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        fake.ran("rolesInfo"),
+        [doc! {"rolesInfo": 1, "showBuiltinRoles": true, "showPrivileges": true}]
+    );
+    // The server's own roles, with what the server says each allows, and
+    // nothing to change them with.
+    for name in ["dbAdmin", "read", "readWrite"] {
+        assert!(html.contains(&format!("<code>{name}</code>")), "{name}");
+    }
+    assert_eq!(
+        html.matches("<span class=\"muted\">built-in</span>")
+            .count(),
+        3
+    );
+    assert!(unescape(&html).contains("<code>{\"db\":\"shop\",\"collection\":\"\"}</code>"));
+    assert!(html.contains("<code class=\"action-pill\">listCollections</code>"));
+    assert!(!hx_gets(&html).iter().any(|url| url.starts_with("/roles/")));
+    assert!(html.contains("name=\"admin_token\" value=\"test-token\""));
+
+    let created = app.handle(&form(
+        "/roles?db=shop",
+        &[
+            ("name", "auditor"),
+            (
+                "privileges",
+                "[{\"resource\": {\"db\": \"shop\", \"collection\": \"orders\"}, \
+                 \"actions\": [\"find\", \"<b>act</b>\"]}]",
+            ),
+            (
+                "roles",
+                "[\"read\", {\"role\": \"dbAdmin\", \"db\": \"hr\"}]",
+            ),
+        ],
+    ));
+    assert_eq!(created.status, 303, "{}", created.body_text());
+    let location = created.header("Location").unwrap().to_string();
+    assert!(location.starts_with("/roles?db=shop&notice="), "{location}");
+    assert_eq!(
+        fake.ran("createRole"),
+        [doc! {"createRole": "auditor",
+        "privileges": [{"resource": {"db": "shop", "collection": "orders"},
+                        "actions": ["find", "<b>act</b>"]}],
+        "roles": ["read", {"role": "dbAdmin", "db": "hr"}]}]
+    );
+    let html = app.handle(&authed(&location)).body_text();
+    assert!(html.contains("<div class=\"notice\">Created role auditor.</div>"));
+    // The role someone made is first, marked, with what it allows.
+    assert!(at(&html, "<code>auditor</code>") < at(&html, "<code>dbAdmin</code>"));
+    assert_eq!(
+        html.matches("<span class=\"badge\">custom</span>").count(),
+        1
+    );
+    assert!(html.contains("<span class=\"badge\">read@shop</span>"));
+    assert!(html.contains("<span class=\"badge\">dbAdmin@hr</span>"));
+    assert!(unescape(&html).contains("<code>{\"db\":\"shop\",\"collection\":\"orders\"}</code>"));
+    assert!(!html.contains("<b>act</b>"), "{html}");
+    assert!(html.contains("<code class=\"action-pill\">&lt;b&gt;act&lt;&#x2f;b&gt;</code>"));
+    assert_eq!(
+        hx_gets(&html)
+            .into_iter()
+            .filter(|url| url.starts_with("/roles/"))
+            .collect::<Vec<_>>(),
+        [
+            "/roles/shop/auditor/edit",
+            "/roles/shop/auditor/drop-confirm"
+        ]
+    );
+    // A role with nothing in it is the server's to allow, and it does.
+    let bare = app.handle(&form("/roles?db=shop", &[("name", "bare")]));
+    assert_eq!(bare.status, 303);
+    assert_eq!(
+        fake.ran("createRole")[1],
+        doc! {"createRole": "bare", "privileges": [], "roles": []}
+    );
+
+    // Refused by the server, in its words, with what was typed.
+    for (name, said) in [
+        (
+            "read",
+            "Cannot create roles with the same name as a built-in role",
+        ),
+        ("auditor", "Role &quot;auditor@shop&quot; already exists"),
+    ] {
+        let refused = app.handle(&form(
+            "/roles?db=shop",
+            &[("name", name), ("roles", "[\"read\"]")],
+        ));
+        assert_eq!(refused.status, 400, "{name}");
+        let html = refused.body_text();
+        assert_chrome(&html);
+        assert!(
+            html.contains(&format!("<div class=\"error\">{said}</div>")),
+            "{html}"
+        );
+        assert!(html.contains(&format!("name=\"name\" value=\"{name}\"")));
+        assert!(html.contains("value=\"[&quot;read&quot;]\""));
+    }
+    // Mistyped: nothing is sent.
+    let sent = fake.ran("createRole").len();
+    for (fields, said) in [
+        (vec![("name", "")], "Role name is required."),
+        (
+            vec![("name", "x"), ("privileges", "{}")],
+            "Privileges must be a JSON array.",
+        ),
+        (
+            vec![("name", "x"), ("roles", "[oops")],
+            "Roles is not valid JSON",
+        ),
+    ] {
+        let response = app.handle(&form("/roles?db=shop", &fields));
+        assert_eq!(response.status, 400, "{said}");
+        assert!(response.body_text().contains(said), "{said}");
+    }
+    assert_eq!(fake.ran("createRole").len(), sent);
+}
+
+#[test]
+fn a_role_is_changed_and_dropped_and_a_hostile_name_is_text() {
+    let fake = Fake::with(&[]);
+    fake.roles.lock().unwrap().insert(
+        ("shop".to_string(), HOSTILE_ROLE.to_string()),
+        doc! {"privileges": [{"resource": {"db": "shop", "collection": "<b>c</b>"},
+        "actions": ["find"]}], "roles": [{"role": "read", "db": "shop"}]},
+    );
+    let app = app(&fake);
+    let page = app.handle(&authed("/roles?db=shop")).body_text();
+    assert!(
+        !page.contains("<img src=x") && !page.contains("<b>c</b>"),
+        "{page}"
+    );
+    let controls: Vec<String> = hx_gets(&page)
+        .into_iter()
+        .filter(|url| url.starts_with("/roles/shop/"))
+        .collect();
+    assert_eq!(controls.len(), 2);
+    for url in &controls {
+        assert!(!url.contains(['\'', '"', '<', '>', ' ']), "{url}");
+        assert_eq!(url.matches('/').count(), 4, "{url}");
+    }
+
+    // The editor holds the role's own privileges and roles, to replace.
+    let editor = fragment(&app, &controls[0]);
+    assert_eq!(editor.status, 200);
+    assert_eq!(
+        fake.ran("rolesInfo").last().unwrap(),
+        &doc! {"rolesInfo": {"role": HOSTILE_ROLE, "db": "shop"}, "showPrivileges": true}
+    );
+    let html = editor.body_text();
+    assert!(
+        !html.contains("<img src=x") && !html.contains("<b>c</b>"),
+        "{html}"
+    );
+    let privileges = unescape(between(
+        &html,
+        "name=\"privileges\" rows=\"8\">",
+        "</textarea>",
+    ));
+    let typed: serde_json::Value = serde_json::from_str(&privileges).unwrap();
+    assert_eq!(
+        typed,
+        serde_json::json!([{"resource": {"db": "shop", "collection": "<b>c</b>"},
+                            "actions": ["find"]}])
+    );
+    let inherited = unescape(between(&html, "name=\"roles\" rows=\"4\">", "</textarea>"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&inherited).unwrap(),
+        serde_json::json!([{"role": "read", "db": "shop"}])
+    );
+    let post = between(&html, "hx-post=\"", "\"").to_string();
+    // Saved as it was shown, it is what it was.
+    let before = fake.roles.lock().unwrap().clone();
+    let same = app.handle(&htmx(
+        "POST",
+        &post,
+        &[("privileges", &privileges), ("roles", &inherited)],
+    ));
+    assert_eq!(same.status, 200, "{}", same.body_text());
+    assert_eq!(same.header("HX-Redirect"), Some(listing(&post).as_str()));
+    assert_eq!(*fake.roles.lock().unwrap(), before);
+    let changed = app.handle(&htmx(
+        "POST",
+        &post,
+        &[
+            (
+                "privileges",
+                "[{\"resource\": {\"cluster\": true}, \"actions\": [\"serverStatus\"]}]",
+            ),
+            ("roles", ""),
+        ],
+    ));
+    assert_eq!(changed.status, 200, "{}", changed.body_text());
+    assert_eq!(
+        fake.ran("updateRole").last().unwrap(),
+        &doc! {"updateRole": HOSTILE_ROLE,
+        "privileges": [{"resource": {"cluster": true}, "actions": ["serverStatus"]}],
+        "roles": []}
+    );
+    // Refused or mistyped: the editor again, with what was typed and why.
+    for (privileges, said) in [
+        (
+            "[{\"actions\": [\"<u>find</u>\"]}]",
+            "is missing but a required field",
+        ),
+        (
+            "{\"not\": \"an array\"}",
+            "Privileges must be a JSON array.",
+        ),
+    ] {
+        let refused = app.handle(&htmx("POST", &post, &[("privileges", privileges)]));
+        assert_eq!(refused.status, 400, "{said}");
+        assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+        assert_eq!(refused.header("HX-Redirect"), None);
+        let html = refused.body_text();
+        assert!(html.contains(said), "{html}");
+        assert!(!html.contains("<u>find</u>"), "{html}");
+        assert_eq!(
+            unescape(between(
+                &html,
+                "name=\"privileges\" rows=\"8\">",
+                "</textarea>"
+            )),
+            privileges
+        );
+    }
+    assert_eq!(fragment(&app, "/roles/shop/nobody/edit").status, 404);
+
+    // Dropped after its name is typed.
+    let html = fragment(&app, &controls[1]).body_text();
+    assert!(!html.contains("<img src=x"), "{html}");
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        HOSTILE_ROLE
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    for attribute in ["x-data=\"", "@click=\"", "x-init=\"", "x-bind:disabled=\""] {
+        for expression in html.split(attribute).skip(1) {
+            let expression = expression.split('"').next().unwrap();
+            assert!(!expression.contains("alert"), "{expression}");
+        }
+    }
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    let dropped = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(
+        dropped.header("HX-Redirect"),
+        Some(listing(&delete).as_str())
+    );
+    assert_eq!(fake.ran("dropRole"), [doc! {"dropRole": HOSTILE_ROLE}]);
+    assert!(fake.roles.lock().unwrap().is_empty());
+    // A role that is not there, and one of the server's own: its words.
+    for url in [delete.as_str(), "/roles/shop/read"] {
+        let refused = app.handle(&htmx("DELETE", url, &[]));
+        assert_eq!(refused.status, 400, "{url}");
+        assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+        assert!(refused.body_text().contains("not found"), "{url}");
+    }
+}
+
+// ------------------------------------------- slice 8: maintenance, backup --
+
+/// The commands of the maintenance and backup pages that were run, each
+/// without what a connection adds to it.
+fn maintenance_run(fake: &Fake) -> Vec<Document> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| {
+            name.starts_with("secantusAdmin.")
+                || ["fsync", "validate", "compact", "drop", "dropDatabase"].contains(&name.as_str())
+        })
+        .map(|(_, command)| command.clone())
+        .collect()
+}
+
+/// The notice the page at a reply's `Location` (or `HX-Redirect`) shows.
+fn notice_after(app: &App, response: &Response, header: &str, page: &str) -> String {
+    let location = response
+        .header(header)
+        .unwrap_or_else(|| panic!("no {header}: {}", response.body_text()))
+        .to_string();
+    assert!(
+        location.starts_with(&format!("{page}?notice=")),
+        "{location}"
+    );
+    assert!(
+        location.is_ascii() && !location.contains([' ', '<', '>', '"', '\'', '\r', '\n']),
+        "{location}"
+    );
+    let after = app.handle(&authed(&location));
+    assert_eq!(after.status, 200);
+    let html = after.body_text();
+    assert_chrome(&html);
+    unescape(between(&html, "<div class=\"notice\">", "</div>"))
+}
+
+fn errors_on(html: &str) -> Vec<String> {
+    html.split("<div class=\"error\">")
+        .skip(1)
+        .map(|rest| unescape(rest.split("</div>").next().unwrap()))
+        .collect()
+}
+
+/// What an `<input name=...>` of a page holds.
+fn input_value(html: &str, name: &str) -> String {
+    let field = between(html, &format!("name=\"{name}\""), ">");
+    match field.split("value=\"").nth(1) {
+        Some(rest) => unescape(rest.split('"').next().unwrap()),
+        None => String::new(),
+    }
+}
+
+#[test]
+fn the_maintenance_page_offers_each_command_and_runs_none() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        (HOSTILE_DB, "c", numbered(1)),
+    ]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/maintenance"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("class=\"nav-current\">Maintenance</a>"));
+    // Each plain form carries the token; each address is a POST's.
+    for action in [
+        "/maintenance/fsync",
+        "/maintenance/prune-oplog",
+        "/maintenance/prune-ttl",
+        "/maintenance/validate",
+    ] {
+        let form = between(&html, &format!("action=\"{action}\""), "</form>");
+        assert!(
+            form.contains("name=\"admin_token\" value=\"test-token\""),
+            "{action}"
+        );
+    }
+    assert!(html.contains("formaction=\"/maintenance/compact\""));
+    // The databases the server lists, each with its drop behind a modal;
+    // a name that is markup is text, and one encoded segment of an address.
+    assert_no_markup_from_names(&html);
+    let gets = hx_gets(&html);
+    assert_eq!(
+        gets,
+        [
+            "/maintenance/databases/%3Cscript%3Ealert%28%27db%27%29%3C%2Fscript%3E/drop-confirm",
+            "/maintenance/databases/shop/drop-confirm",
+            "/maintenance/drop-collection",
+        ]
+    );
+    assert!(!html.contains("hx-delete"));
+    // Looking at the page runs nothing but the listing.
+    let seen: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.0.clone())
+        .collect();
+    assert_eq!(seen, ["listDatabases"]);
+}
+
+#[test]
+fn fsync_and_the_prunes_are_one_command_each_and_say_what_the_server_answered() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    *fake.pruned.lock().unwrap() = (1, 12);
+    let app = app(&fake);
+    for (action, command, notice) in [
+        (
+            "fsync",
+            doc! {"fsync": 1},
+            "Checkpoint taken: fsync answered numFiles 1.",
+        ),
+        (
+            "prune-oplog",
+            doc! {"secantusAdmin.pruneOplog": 1},
+            "Pruned 1 entry from the oplog.",
+        ),
+        (
+            "prune-ttl",
+            doc! {"secantusAdmin.pruneTtl": 1},
+            "Deleted 12 expired documents.",
+        ),
+    ] {
+        fake.seen.lock().unwrap().clear();
+        let response = app.handle(&form(&format!("/maintenance/{action}"), &[]));
+        assert_eq!(response.status, 303, "{action}: {}", response.body_text());
+        assert_eq!(maintenance_run(&fake), [command], "{action}");
+        assert_eq!(
+            notice_after(&app, &response, "Location", "/maintenance"),
+            notice,
+            "{action}"
+        );
+    }
+    // Refused: the server's words on the page, and nothing reported done.
+    fake.fault(
+        "secantusAdmin.pruneOplog",
+        Fault::Refuse("the oplog is <busy> & 'locked'"),
+    );
+    let refused = app.handle(&form("/maintenance/prune-oplog", &[]));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(errors_on(&html), ["the oplog is <busy> & 'locked'"]);
+    assert!(!html.contains("<busy>") && !html.contains("class=\"notice\""));
+    assert_eq!(refused.header("Location"), None);
+}
+
+#[test]
+fn validate_and_compact_show_the_servers_reply_for_the_collection_named() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(3)),
+        ("shop", "broken", numbered(1)),
+        (HOSTILE_DB, HOSTILE_COLL, numbered(1)),
+    ]);
+    let app = app(&fake);
+    let valid = app.handle(&form(
+        "/maintenance/validate",
+        &[("db", "shop"), ("coll", "orders"), ("force", "true")],
+    ));
+    assert_eq!(valid.status, 200, "{}", valid.body_text());
+    // `force` is compact's: validate is sent without it.
+    assert_eq!(maintenance_run(&fake), [doc! {"validate": "orders"}]);
+    let html = valid.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("<span class=\"badge\">valid</span>"));
+    let reply: serde_json::Value = serde_json::from_str(&unescape(between(
+        &html,
+        "<pre class=\"doc-body\" id=\"tool-result\">",
+        "</pre>",
+    )))
+    .unwrap();
+    assert_eq!(reply["valid"], true);
+    assert_eq!(reply["ns"], "shop.orders");
+    // Canonical Extended JSON: a number says its type.
+    assert_eq!(reply["nrecords"]["$numberInt"], "3");
+    // What was typed stays in the form.
+    assert_eq!(input_value(&html, "db"), "shop");
+    assert_eq!(input_value(&html, "coll"), "orders");
+
+    // A collection the server finds fault with: its verdict, and what it
+    // found as text.
+    let broken = app
+        .handle(&form(
+            "/maintenance/validate",
+            &[("db", "shop"), ("coll", "broken")],
+        ))
+        .body_text();
+    assert!(broken.contains("<span class=\"badge badge-error\">not valid</span>"));
+    assert!(!broken.contains("<b>an error"));
+    assert!(unescape(&broken).contains("<b>an error the server found</b>"));
+
+    // Refused by the server, in its words; the names as typed, as text.
+    let missing = app.handle(&form(
+        "/maintenance/validate",
+        &[("db", HOSTILE_DB), ("coll", "<i>nope</i>")],
+    ));
+    assert_eq!(missing.status, 400);
+    let html = missing.body_text();
+    assert_eq!(
+        errors_on(&html),
+        [format!(
+            "Collection '{HOSTILE_DB}.<i>nope</i>' does not exist to validate."
+        )]
+    );
+    assert!(!html.contains("<i>nope</i>") && !html.contains("id=\"tool-result\""));
+    assert_no_markup_from_names(&html);
+    assert_eq!(input_value(&html, "db"), HOSTILE_DB);
+    assert_eq!(input_value(&html, "coll"), "<i>nope</i>");
+
+    // A hostile namespace that exists: its reply is text too.
+    let hostile = app.handle(&form(
+        "/maintenance/validate",
+        &[("db", HOSTILE_DB), ("coll", HOSTILE_COLL)],
+    ));
+    assert_eq!(hostile.status, 200);
+    assert_no_markup_from_names(&hostile.body_text());
+    assert_eq!(
+        fake.ran("validate").last().unwrap().get_str("validate"),
+        Ok(HOSTILE_COLL)
+    );
+
+    // Compact: this server is a replica-set primary, which refuses without
+    // `force`, as mongod's does. The box sends it.
+    fake.seen.lock().unwrap().clear();
+    let refused = app.handle(&form(
+        "/maintenance/compact",
+        &[("db", "shop"), ("coll", "orders")],
+    ));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert!(
+        errors_on(&html)[0].starts_with("will not run compact on an active replica set primary")
+    );
+    assert!(!html.contains("name=\"force\" value=\"true\" checked"));
+    let forced = app.handle(&form(
+        "/maintenance/compact",
+        &[("db", "shop"), ("coll", "orders"), ("force", "true")],
+    ));
+    assert_eq!(forced.status, 200);
+    let html = forced.body_text();
+    assert!(html.contains("name=\"force\" value=\"true\" checked"));
+    assert!(html.contains("<code>compact</code> of <code>shop.orders</code>"));
+    assert!(!html.contains(">valid</span>"));
+    let reply: serde_json::Value = serde_json::from_str(&unescape(between(
+        &html,
+        "<pre class=\"doc-body\" id=\"tool-result\">",
+        "</pre>",
+    )))
+    .unwrap();
+    assert_eq!(reply["bytesFreed"]["$numberLong"], "4096");
+    assert_eq!(
+        maintenance_run(&fake),
+        [
+            doc! {"compact": "orders"},
+            doc! {"compact": "orders", "force": true}
+        ]
+    );
+
+    // Nothing named: said by the page, and nothing is sent.
+    fake.seen.lock().unwrap().clear();
+    for fields in [
+        vec![("db", "shop")],
+        vec![("coll", "orders")],
+        vec![("db", ""), ("coll", "")],
+    ] {
+        for tool in ["validate", "compact"] {
+            let response = app.handle(&form(&format!("/maintenance/{tool}"), &fields));
+            assert_eq!(response.status, 400);
+            assert_eq!(
+                errors_on(&response.body_text()),
+                ["A database and a collection are required."]
+            );
+        }
+    }
+    assert!(maintenance_run(&fake).is_empty());
+}
+
+#[test]
+fn a_database_is_dropped_behind_its_typed_name() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        ("shop", "items", numbered(1)),
+        ("hr", "people", numbered(1)),
+        (HOSTILE_DB, HOSTILE_COLL, numbered(1)),
+    ]);
+    let app = app(&fake);
+    let page = app.handle(&authed("/maintenance")).body_text();
+    let confirm = hx_gets(&page)
+        .into_iter()
+        .find(|url| url.contains("%3Cscript"))
+        .unwrap();
+    let modal = fragment(&app, &confirm);
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert_no_markup_from_names(&html);
+    assert!(!html.contains("<aside"));
+    // What must be typed is data, never part of a script expression.
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        HOSTILE_DB
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    for expression in html
+        .split("x-data=\"")
+        .skip(1)
+        .chain(html.split("hx-on::after-request=\"").skip(1))
+    {
+        let expression = expression.split('"').next().unwrap();
+        assert!(!expression.contains("alert"), "{expression}");
+    }
+    // The modal itself runs nothing.
+    assert!(maintenance_run(&fake).is_empty());
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    assert_eq!(
+        delete,
+        "/maintenance/databases/%3Cscript%3Ealert%28%27db%27%29%3C%2Fscript%3E"
+    );
+    let dropped = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(dropped.body_text(), "");
+    assert_eq!(dropped.header("HX-Refresh"), None);
+    assert_eq!(
+        notice_after(&app, &dropped, "HX-Redirect", "/maintenance"),
+        format!("dropDatabase run on {HOSTILE_DB}: the server answered ok.")
+    );
+    assert_eq!(maintenance_run(&fake), [doc! {"dropDatabase": 1}]);
+    let left: Vec<String> = fake
+        .data
+        .lock()
+        .unwrap()
+        .keys()
+        .map(|k| k.0.clone())
+        .collect();
+    assert_eq!(left, ["hr", "shop", "shop"]);
+
+    // Refused by the server: its words, in the modal, and no redirect.
+    let refused = app.handle(&htmx("DELETE", "/maintenance/databases/admin", &[]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(
+        errors_on(&refused.body_text()),
+        ["Dropping the 'admin' database is prohibited."]
+    );
+    // A name with a slash in it is one segment, decoded once.
+    let slashed = app.handle(&htmx("DELETE", "/maintenance/databases/a%2Fb%252F", &[]));
+    assert_eq!(slashed.status, 200);
+    assert_eq!(
+        notice_after(&app, &slashed, "HX-Redirect", "/maintenance"),
+        "dropDatabase run on a/b%2F: the server answered ok."
+    );
+}
+
+#[test]
+fn a_collection_is_dropped_behind_its_typed_namespace() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        ("shop", "items", numbered(1)),
+        (HOSTILE_DB, HOSTILE_COLL, numbered(1)),
+    ]);
+    let app = app(&fake);
+    let enc = |text: &str| {
+        percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    // The form asks for the modal with the two names as its query.
+    let modal = fragment(
+        &app,
+        &format!(
+            "/maintenance/drop-collection?db={}&coll={}",
+            enc(HOSTILE_DB),
+            enc(HOSTILE_COLL)
+        ),
+    );
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert_no_markup_from_names(&html);
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        format!("{HOSTILE_DB}.{HOSTILE_COLL}")
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    assert!(
+        delete.starts_with("/maintenance/collections/%3Cscript")
+            && delete.matches('/').count() == 4,
+        "{delete}"
+    );
+    assert!(maintenance_run(&fake).is_empty());
+    let dropped = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(dropped.header("HX-Refresh"), None);
+    assert_eq!(
+        notice_after(&app, &dropped, "HX-Redirect", "/maintenance"),
+        format!("Dropped collection {HOSTILE_DB}.{HOSTILE_COLL}.")
+    );
+    assert_eq!(maintenance_run(&fake), [doc! {"drop": HOSTILE_COLL}]);
+    assert_eq!(fake.data.lock().unwrap().len(), 2);
+    // The same again: the server answers ok for a collection that is not
+    // there, and the page says that nothing was dropped.
+    let again = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(
+        notice_after(&app, &again, "HX-Redirect", "/maintenance"),
+        format!(
+            "There was no collection {HOSTILE_DB}.{HOSTILE_COLL} to drop: the server dropped nothing."
+        )
+    );
+    assert_eq!(fake.data.lock().unwrap().len(), 2);
+
+    // A modal asked for without a name is an error modal, and a drop the
+    // server refuses is one too.
+    for url in [
+        "/maintenance/drop-collection",
+        "/maintenance/drop-collection?db=shop",
+        "/maintenance/drop-collection?db=&coll=orders",
+    ] {
+        let response = fragment(&app, url);
+        assert_eq!(response.status, 400, "{url}");
+        assert_eq!(response.header("HX-Retarget"), Some("#modal"), "{url}");
+        assert!(response
+            .body_text()
+            .contains("A database and a collection are required."));
+    }
+    fake.fault("drop", Fault::Refuse("can't drop <that> collection"));
+    let refused = app.handle(&htmx("DELETE", "/maintenance/collections/shop/orders", &[]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(
+        errors_on(&refused.body_text()),
+        ["can't drop <that> collection"]
+    );
+    assert_eq!(stored(&fake, "shop", "orders").len(), 2);
+}
+
+#[test]
+fn the_backup_page_asks_the_server_nothing_and_says_whose_paths_these_are() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/backup"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("class=\"nav-current\">Backup</a>"));
+    assert!(fake.seen.lock().unwrap().is_empty());
+    assert!(html.contains(
+        "on the machine the server runs\n  on</strong>, not on the one this browser is on"
+    ));
+    for action in [
+        "/backup/archive",
+        "/backup/restore-archive",
+        "/backup/base-snapshot",
+    ] {
+        let form = between(&html, &format!("action=\"{action}\""), "</form>");
+        assert!(
+            form.contains("name=\"admin_token\" value=\"test-token\""),
+            "{action}"
+        );
+        assert!(html.contains(&format!("method=\"post\" action=\"{action}\"")));
+    }
+    // A restore to a point in time is not a button: the page says what is
+    // run instead, and offers nothing that would pretend to.
+    let pitr = between(&html, "id=\"pitr-restore\"", "</div>");
+    assert!(pitr.contains("secantusd-mdb restore --source SOURCE --target-dir NEW_DIRECTORY"));
+    assert!(!pitr.contains("<form") && !pitr.contains("<button"));
+    assert!(!html.contains("restoreToTimestamp") && !html.contains("mongodump"));
+    // No field is filled with a path of the console's own invention.
+    for name in [
+        "output_path",
+        "archive_path",
+        "target_dir",
+        "archive_dir",
+        "confirm_target",
+    ] {
+        assert_eq!(input_value(&html, name), "", "{name}");
+    }
+}
+
+/// A path nobody should have typed: every character in it is passed on.
+const HOSTILE_PATH: &str = " ../..\\C:/back ups/<img src=x onerror=alert(1)>'\"&;$(id)`x`.tar.gz ";
+
+#[test]
+fn a_backup_archive_is_the_servers_command_with_the_path_as_typed() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let written = app.handle(&form("/backup/archive", &[("output_path", HOSTILE_PATH)]));
+    assert_eq!(written.status, 303, "{}", written.body_text());
+    // The command and nothing else: no path is looked at before or after.
+    let seen: Vec<Document> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.1.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        [doc! {"secantusAdmin.backupArchive": 1, "outputPath": HOSTILE_PATH}]
+    );
+    let location = written.header("Location").unwrap().to_string();
+    let after = app.handle(&authed(&location)).body_text();
+    assert!(!after.contains("<img src=x"));
+    assert_eq!(
+        notice_after(&app, &written, "Location", "/backup"),
+        format!("Backup archive written to {HOSTILE_PATH} (2.0 KB, 2048 bytes).")
+    );
+
+    // Refused: the server's words, and the path still in its field.
+    let refused = app.handle(&form(
+        "/backup/archive",
+        &[("output_path", "/no-such-dir/<b>x</b>.tar.gz")],
+    ));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        errors_on(&html),
+        ["create_archive: No such file or directory (os error 2)"]
+    );
+    assert!(!html.contains("<b>x</b>") && !html.contains("class=\"notice\""));
+    assert_eq!(
+        input_value(&html, "output_path"),
+        "/no-such-dir/<b>x</b>.tar.gz"
+    );
+    // No path: the server says what it needs.
+    let empty = app.handle(&form("/backup/archive", &[]));
+    assert_eq!(empty.status, 400);
+    assert_eq!(
+        errors_on(&empty.body_text()),
+        ["secantusAdmin.backupArchive requires outputPath: <string>"]
+    );
+    // Longer than any path: refused by the console, and nothing is sent.
+    fake.seen.lock().unwrap().clear();
+    let long = "p".repeat(4097);
+    let too_long = app.handle(&form("/backup/archive", &[("output_path", &long)]));
+    assert_eq!(too_long.status, 400);
+    assert_eq!(
+        errors_on(&too_long.body_text()),
+        ["The archive's path is longer than 4096 bytes."]
+    );
+    assert!(fake.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_archive_is_extracted_where_the_form_says_and_over_files_only_when_asked_twice() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let archive = "/backups/a b.tar.gz";
+    let target = "/restore/<b>new</b> 'dir'";
+    // No such archive: the server's words, and what was typed.
+    let missing = app.handle(&form(
+        "/backup/restore-archive",
+        &[("archive_path", archive), ("target_dir", target)],
+    ));
+    assert_eq!(missing.status, 400);
+    let html = missing.body_text();
+    assert_eq!(
+        errors_on(&html),
+        [format!("restoreArchive: archive not found: {archive}")]
+    );
+    assert!(!html.contains("<b>new</b>"));
+    assert_eq!(input_value(&html, "archive_path"), archive);
+    assert_eq!(input_value(&html, "target_dir"), target);
+    assert_eq!(input_value(&html, "confirm_target"), "");
+
+    assert_eq!(
+        app.handle(&form("/backup/archive", &[("output_path", archive)]))
+            .status,
+        303
+    );
+    fake.seen.lock().unwrap().clear();
+    let extracted = app.handle(&form(
+        "/backup/restore-archive",
+        &[("archive_path", archive), ("target_dir", target)],
+    ));
+    assert_eq!(extracted.status, 303, "{}", extracted.body_text());
+    assert_eq!(
+        maintenance_run(&fake),
+        [doc! {
+            "secantusAdmin.restoreArchive": 1,
+            "archivePath": archive,
+            "targetDir": target,
+            "allowExisting": false,
+        }]
+    );
+    assert_eq!(
+        notice_after(&app, &extracted, "Location", "/backup"),
+        format!(
+            "Extracted 7 files from {archive} into {target}. This server is unchanged: to serve \
+             what was extracted, start a server with --storage-path set to that directory."
+        )
+    );
+    // The directory is no longer empty: the server refuses.
+    let again = app.handle(&form(
+        "/backup/restore-archive",
+        &[("archive_path", archive), ("target_dir", target)],
+    ));
+    assert_eq!(again.status, 400);
+    assert_eq!(
+        errors_on(&again.body_text()),
+        [format!(
+            "restoreArchive: target directory is not empty (pass allowExisting=true to overlay): \
+             {target}"
+        )]
+    );
+
+    // Over what is there: only with the box and the directory typed a
+    // second time, exactly. Otherwise nothing is sent.
+    fake.seen.lock().unwrap().clear();
+    for confirm in ["", "/restore/<b>new</b> 'dir' ", "/restore"] {
+        let unconfirmed = app.handle(&form(
+            "/backup/restore-archive",
+            &[
+                ("archive_path", archive),
+                ("target_dir", target),
+                ("allow_existing", "true"),
+                ("confirm_target", confirm),
+            ],
+        ));
+        assert_eq!(unconfirmed.status, 400, "{confirm:?}");
+        let html = unconfirmed.body_text();
+        assert!(errors_on(&html)[0].starts_with("To extract over a directory that is not empty"));
+        assert!(html.contains("name=\"allow_existing\" value=\"true\" checked"));
+        assert_eq!(input_value(&html, "confirm_target"), "");
+    }
+    assert!(maintenance_run(&fake).is_empty());
+    // The second typing without the box is not asked for and changes
+    // nothing: the server still refuses.
+    let no_box = app.handle(&form(
+        "/backup/restore-archive",
+        &[
+            ("archive_path", archive),
+            ("target_dir", target),
+            ("confirm_target", target),
+        ],
+    ));
+    assert_eq!(no_box.status, 400);
+    assert_eq!(
+        maintenance_run(&fake)[0].get_bool("allowExisting"),
+        Ok(false)
+    );
+    let over = app.handle(&form(
+        "/backup/restore-archive",
+        &[
+            ("archive_path", archive),
+            ("target_dir", target),
+            ("allow_existing", "true"),
+            ("confirm_target", target),
+        ],
+    ));
+    assert_eq!(over.status, 303, "{}", over.body_text());
+    assert_eq!(
+        maintenance_run(&fake)[1],
+        doc! {
+            "secantusAdmin.restoreArchive": 1,
+            "archivePath": archive,
+            "targetDir": target,
+            "allowExisting": true,
+        }
+    );
+}
+
+#[test]
+fn a_base_snapshot_is_taken_into_the_directory_named() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let dir = "/pitr/<i>archive</i>";
+    let taken = app.handle(&form("/backup/base-snapshot", &[("archive_dir", dir)]));
+    assert_eq!(taken.status, 303, "{}", taken.body_text());
+    assert_eq!(
+        maintenance_run(&fake),
+        [doc! {"secantusAdmin.archiveBaseSnapshot": 1, "archiveDir": dir}]
+    );
+    assert_eq!(
+        notice_after(&app, &taken, "Location", "/backup"),
+        format!(
+            "Base snapshot written to {dir}/base-00000000000000000042.tar.gz (1.0 KB, 1024 bytes)."
+        )
+    );
+    let empty = app.handle(&form("/backup/base-snapshot", &[("archive_dir", "")]));
+    assert_eq!(empty.status, 400);
+    assert_eq!(
+        errors_on(&empty.body_text()),
+        ["secantusAdmin.archiveBaseSnapshot requires archiveDir: <string>"]
+    );
+    fake.fault(
+        "secantusAdmin.archiveBaseSnapshot",
+        Fault::Refuse("archive_base_snapshot: <denied>"),
+    );
+    let refused = app.handle(&form("/backup/base-snapshot", &[("archive_dir", dir)]));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_eq!(errors_on(&html), ["archive_base_snapshot: <denied>"]);
+    assert!(!html.contains("<i>archive</i>") && !html.contains("<denied>"));
+    assert_eq!(input_value(&html, "archive_dir"), dir);
+}
+
+/// Wait until the fake's slow command has started waiting.
+fn wait_until_held(fake: &Fake) {
+    let (state, changed) = &fake.hold;
+    let mut state = state.lock().unwrap();
+    while !state.0 {
+        state = changed.wait(state).unwrap();
+    }
+}
+
+fn let_go(fake: &Fake) {
+    let (state, changed) = &fake.hold;
+    *state.lock().unwrap() = (false, true);
+    changed.notify_all();
+}
+
+#[test]
+fn a_command_that_takes_long_holds_up_none_of_its_sessions_other_pages() {
+    for (url, fields, command) in [
+        (
+            "/backup/archive",
+            vec![("output_path", "/backups/slow.tar.gz")],
+            "secantusAdmin.backupArchive",
+        ),
+        (
+            "/backup/base-snapshot",
+            vec![("archive_dir", "/pitr")],
+            "secantusAdmin.archiveBaseSnapshot",
+        ),
+        (
+            "/maintenance/validate",
+            vec![("db", "shop"), ("coll", "orders")],
+            "validate",
+        ),
+        (
+            "/maintenance/compact",
+            vec![("db", "shop"), ("coll", "orders"), ("force", "true")],
+            "compact",
+        ),
+        ("/maintenance/fsync", vec![], "fsync"),
+        ("/maintenance/prune-ttl", vec![], "secantusAdmin.pruneTtl"),
+    ] {
+        // With access control: one session, whose pages take turns on one
+        // connection. The slow command must not have that connection.
+        let fake = shop_and_hr();
+        let app = Arc::new(app(&fake));
+        let root = log_in(&app, "root", "root-pw");
+        let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+        *fake.slow.lock().unwrap() = Some(command.to_string());
+        let slow = {
+            let (app, cookies, fields) = (app.clone(), cookies.clone(), fields.clone());
+            std::thread::spawn(move || {
+                app.handle(&form(url, &fields).with_header("Cookie", &cookies))
+            })
+        };
+        wait_until_held(&fake);
+        // The same session's pages answer meanwhile. Asked from a thread
+        // of their own, so that a console that waited would fail here and
+        // not hang the test.
+        let (tell, told) = std::sync::mpsc::channel();
+        let others = {
+            let (app, root) = (app.clone(), root.clone());
+            std::thread::spawn(move || {
+                for page in [
+                    "/db",
+                    "/db/shop/orders",
+                    "/maintenance",
+                    "/backup",
+                    "/users",
+                ] {
+                    tell.send((page, app.handle(&visit(page, &root)).status))
+                        .unwrap();
+                }
+            })
+        };
+        for _ in 0..5 {
+            let (page, status) = told
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{command}: the session's pages waited for it"));
+            assert_eq!(status, 200, "{command}: {page}");
+        }
+        others.join().unwrap();
+        assert!(!slow.is_finished(), "{command}");
+        let_go(&fake);
+        let response = slow.join().unwrap();
+        assert!(
+            response.status == 303 || response.status == 200,
+            "{command}: {}",
+            response.body_text()
+        );
+        // It ran as the session's user, on a connection of that user's.
+        assert_eq!(fake.ran(command).len(), 1, "{command}");
+    }
+}
+
+#[test]
+fn with_access_control_maintenance_and_backup_are_the_users_own_commands() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    // No session: the login, whatever the token.
+    for url in [
+        "/maintenance",
+        "/backup",
+        "/maintenance/databases/shop/drop-confirm",
+    ] {
+        let response = app.handle(&authed(url).with_header("Cookie", TOKEN_COOKIE));
+        assert_eq!(response.status, 303, "{url}");
+        assert_eq!(response.header("Location"), Some("/login"), "{url}");
+    }
+    let reader = log_in(&app, "reader", "reader-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={reader}");
+    // The pages themselves: the maintenance page lists the databases the
+    // server lists for this user, and the backup page asks nothing.
+    let page = app.handle(&visit("/maintenance", &reader));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("reader@admin"));
+    assert_eq!(
+        hx_gets(&html),
+        [
+            "/maintenance/databases/shop/drop-confirm",
+            "/maintenance/drop-collection"
+        ]
+    );
+    let backup = app.handle(&visit("/backup", &reader));
+    assert_eq!(backup.status, 200);
+    assert!(backup.body_text().contains("(<code>reader@admin</code>)"));
+
+    // Each thing `reader` may not do is the server's refusal, with a 403,
+    // on the page it was asked from, with what was typed still there.
+    let before = maintenance_run(&fake).len();
+    let refused = app.handle(
+        &form(
+            "/backup/archive",
+            &[("output_path", "/backups/<b>mine</b>.tar.gz")],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        errors_on(&html),
+        ["not authorized on admin to execute command { secantusAdmin.backupArchive: 1 }"]
+    );
+    assert_eq!(
+        input_value(&html, "output_path"),
+        "/backups/<b>mine</b>.tar.gz"
+    );
+    assert!(!html.contains("<b>mine</b>"));
+    let refused = app.handle(
+        &form(
+            "/maintenance/validate",
+            &[("db", "shop"), ("coll", "orders")],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    assert_eq!(
+        errors_on(&refused.body_text()),
+        ["not authorized on shop to execute command { validate: 1 }"]
+    );
+    let refused = app.handle(
+        &htmx("DELETE", "/maintenance/databases/shop", &[]).with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(stored(&fake, "shop", "orders").len(), 3);
+    // The server was asked each time, as `reader`: the console decided
+    // nothing itself.
+    assert_eq!(maintenance_run(&fake).len(), before + 3);
+    assert!(fake.files.lock().unwrap().is_empty());
+
+    // `root` may.
+    let root = log_in(&app, "root", "root-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+    let written = app.handle(
+        &form(
+            "/backup/archive",
+            &[("output_path", "/backups/root.tar.gz")],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(written.status, 303, "{}", written.body_text());
+    assert_eq!(
+        fake.files.lock().unwrap().keys().collect::<Vec<_>>(),
+        ["/backups/root.tar.gz"]
+    );
+    let dropped = app.handle(
+        &htmx("DELETE", "/maintenance/collections/shop/orders", &[])
+            .with_header("Cookie", &cookies),
+    );
+    assert_eq!(dropped.status, 200);
+    assert!(dropped
+        .header("HX-Redirect")
+        .unwrap()
+        .starts_with("/maintenance?notice=Dropped"));
+    assert!(stored(&fake, "shop", "orders").is_empty());
+}
+
+// --------------------------------------------- slice 9: schema, geo plot --
+
+/// The rows of the schema page: a path as its steps joined by ` > ` (a
+/// step that is not a field's name between stars), its presence, and its
+/// types as the badges say them.
+fn schema_rows(html: &str) -> Vec<(String, String, Vec<String>)> {
+    html.split("<td class=\"schema-path\">")
+        .skip(1)
+        .map(|row| {
+            let (path, rest) = row.split_once("</td>").unwrap();
+            let steps: Vec<String> = path
+                .split("<span class=\"sep\">›</span>")
+                .map(|step| {
+                    let text = step.rsplit_once("</").unwrap().0;
+                    let text = text.rsplit_once('>').unwrap().1;
+                    if step.contains("schema-element") {
+                        format!("*{text}*")
+                    } else {
+                        unescape(text)
+                    }
+                })
+                .collect();
+            let (presence, rest) = rest.split_once("<br>").unwrap();
+            let presence = presence.rsplit_once('>').unwrap().1.to_string();
+            let types = rest
+                .split_once("</tr>")
+                .unwrap()
+                .0
+                .split("data-type=\"")
+                .skip(1)
+                .map(|badge| {
+                    let (name, rest) = badge.split_once("\">").unwrap();
+                    let shown = rest.split_once("</span>").unwrap().0;
+                    assert!(shown.starts_with(&format!("{name} (")), "{shown}");
+                    shown.to_string()
+                })
+                .collect();
+            (steps.join(" > "), presence, types)
+        })
+        .collect()
+}
+
+/// What the sample of a page asked the server, and that it left no cursor.
+fn sample_run(fake: &Fake) -> Document {
+    let mut ran = fake.ran("aggregate");
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(
+        fake.cursors.lock().unwrap().is_empty(),
+        "a sample left a cursor open"
+    );
+    ran.remove(0)
+}
+
+/// A page of a fake, where a test's `app` is already a value.
+fn page_of(fake: &Arc<Fake>, url: &str) -> Response {
+    app(fake).handle(&authed(url))
+}
+
+fn encoded(text: &str) -> String {
+    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+#[test]
+fn the_collection_page_links_its_schema_and_its_geo_plot() {
+    let fake = Fake::with(&[(HOSTILE_DB, HOSTILE_COLL, numbered(1))]);
+    let app = app(&fake);
+    let base = format!("/db/{}/{}", encoded(HOSTILE_DB), encoded(HOSTILE_COLL));
+    let html = app.handle(&authed(&base)).body_text();
+    assert!(!html.contains("btn-disabled"));
+    for page in ["schema", "geo"] {
+        let link = html
+            .split("href=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .find(|link| link.ends_with(&format!("/{page}")))
+            .unwrap_or_else(|| panic!("no link to {page}"));
+        let response = app.handle(&authed(link));
+        assert_eq!(response.status, 200, "{link}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        assert_no_markup_from_names(&html);
+    }
+    // Each asked about the collection of that name, as it is stored.
+    assert_eq!(
+        fake.ran("aggregate")[0].get_str("aggregate"),
+        Ok(HOSTILE_COLL)
+    );
+    assert_eq!(
+        fake.ran("listIndexes")[0].get_str("listIndexes"),
+        Ok(HOSTILE_COLL)
+    );
+}
+
+#[test]
+fn the_schema_page_shows_each_path_with_its_bson_types() {
+    let fake = Fake::with(&[(
+        "shop",
+        "orders",
+        vec![
+            doc! {"_id": 1_i32, "n": 1_i32, "tags": ["a", "b"], "at": {"city": "x", "zip": 1_i32}},
+            doc! {"_id": 2_i32, "n": 2_i64, "tags": [], "at": {"city": Bson::Null}},
+            doc! {"_id": 3_i32, "n": 2.5,
+            "lines": [{"sku": "a", "qty": 1_i32}, {"sku": "b", "qty": 2_i64}]},
+            doc! {"_id": 4_i32, "n": Bson::Decimal128("9.99".parse().unwrap()), "tags": "one"},
+            doc! {"_id": bson::oid::ObjectId::new(), "n": 3_i32},
+        ],
+    )]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/orders/schema"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        sample_run(&fake),
+        doc! {"aggregate": "orders", "pipeline": [{"$sample": {"size": 100_i64}}],
+        "cursor": {"batchSize": 50}, "maxTimeMS": 30_000_i64}
+    );
+    // Nothing but the sample and its batches was asked of the server.
+    let names: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.0.clone())
+        .collect();
+    assert_eq!(names, ["aggregate", "getMore"]);
+    let row = |path: &str, presence: &str, types: &[&str]| {
+        (
+            path.to_string(),
+            presence.to_string(),
+            types.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        schema_rows(&html),
+        [
+            row("_id", "100%", &["int (4)", "objectId (1)"]),
+            row("at", "40%", &["object (2)"]),
+            row("at > city", "40%", &["null (1)", "string (1)"]),
+            row("at > zip", "20%", &["int (1)"]),
+            row("lines", "20%", &["array (1)"]),
+            row("lines > *[ ]*", "20%", &["object (2)"]),
+            row("lines > *[ ]* > qty", "20%", &["int (1)", "long (1)"]),
+            row("lines > *[ ]* > sku", "20%", &["string (2)"]),
+            // Four numeric types, each by its own name.
+            row(
+                "n",
+                "100%",
+                &["int (2)", "decimal (1)", "double (1)", "long (1)"]
+            ),
+            row("tags", "60%", &["array (2)", "string (1)"]),
+            row("tags > *[ ]*", "20%", &["string (2)"]),
+        ]
+    );
+    assert!(
+        html.contains("<strong>5</strong> sampled, 27 values walked."),
+        "{html}"
+    );
+    assert!(!html.contains("schema-limit"));
+    // The size is one of the list; anything else is the default.
+    assert!(html.contains("<option value=\"100\" selected>"));
+    for (asked, size) in [
+        ("500", 500_i64),
+        ("1000", 1000),
+        ("7", 100),
+        ("1e3", 100),
+        ("", 100),
+    ] {
+        fake.seen.lock().unwrap().clear();
+        let html = app
+            .handle(&authed(&format!("/db/shop/orders/schema?size={asked}")))
+            .body_text();
+        assert!(
+            html.contains(&format!("<option value=\"{size}\" selected>")),
+            "{asked}"
+        );
+        let sample = sample_run(&fake);
+        let stage = sample.get_array("pipeline").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(stage, &doc! {"$sample": {"size": size}}, "{asked}");
+    }
+}
+
+#[test]
+fn a_field_name_on_the_schema_page_is_text_whatever_it_is() {
+    let markup = "<img src=x onerror=alert(1)>";
+    let long = "long-".repeat(60);
+    let too_long = "x".repeat(513);
+    let mut hostile = doc! {"_id": 1_i32, "a.b": 1_i32, "a": {"b": "x"}, "$where": 1_i32, "": 1.5};
+    hostile.insert(markup, doc! {"</td><script>alert(2)</script>": [1_i32]});
+    hostile.insert(long.clone(), true);
+    hostile.insert(too_long.clone(), doc! {"under": 1_i32});
+    let fake = Fake::with(&[("shop", "odd", vec![hostile])]);
+    let response = page_of(&fake, "/db/shop/odd/schema");
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert!(!html.contains("<img src=x") && !html.contains("<script>alert("));
+    let paths: Vec<String> = schema_rows(&html).into_iter().map(|row| row.0).collect();
+    assert_eq!(
+        paths,
+        [
+            "*(empty name)*".to_string(),
+            "$where".to_string(),
+            markup.to_string(),
+            format!("{markup} > </td><script>alert(2)</script>"),
+            format!("{markup} > </td><script>alert(2)</script> > *[ ]*"),
+            "_id".to_string(),
+            "a".to_string(),
+            // The field `b` of `a`, and a field named `a.b`: two rows.
+            "a > b".to_string(),
+            "a.b".to_string(),
+            long,
+        ]
+    );
+    // The name that is too long to list is counted, not shown.
+    assert!(!html.contains(&too_long));
+    assert_eq!(html.matches("schema-limit").count(), 1);
+    assert!(html.contains(
+        "1 value at a path whose field names are longer than 512 bytes together was seen and \
+         not listed."
+    ));
+}
+
+#[test]
+fn the_schema_page_stops_at_its_bounds_and_says_so() {
+    // More distinct paths than are listed.
+    let wide: Document = (0..520)
+        .map(|i| (format!("f{i:03}"), Bson::Int32(i)))
+        .collect();
+    let fake = Fake::with(&[("shop", "wide", vec![wide])]);
+    let html = page_of(&fake, "/db/shop/wide/schema").body_text();
+    assert_eq!(schema_rows(&html).len(), 500);
+    assert!(html.contains(
+        "The page lists at most 500 distinct paths. 20 values at other paths were seen and are \
+         not listed."
+    ));
+
+    // More values than are walked: the rest of the sample is not fetched,
+    // and its cursor is not left open.
+    let heavy = |i: i32| doc! {"_id": i, "row": vec![Bson::Int32(1); 39_998]};
+    let fake = Fake::with(&[("shop", "heavy", (1..=30).map(heavy).collect())]);
+    let response = page_of(&fake, "/db/shop/heavy/schema");
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    // 40,000 values a document: the 250,000th is in the seventh.
+    assert!(
+        html.contains(
+            "The page walks at most 250,000 values of a sample. That many were reached in \
+             document 7: the rest of that document and of the sample was not read"
+        ),
+        "{}",
+        between(&html, "id=\"schema-summary\"", "<table")
+    );
+    assert!(html.contains("<strong>7</strong> sampled, 250,000 values walked."));
+    sample_run(&fake);
+    // Batches of three: the third batch was the last one fetched.
+    assert_eq!(fake.ran("getMore").len(), 2);
+    assert_eq!(fake.ran("killCursors").len(), 1);
+
+    // Deeper than is entered.
+    let mut nested = Bson::Int32(1);
+    for _ in 0..40 {
+        nested = Bson::Document(doc! {"d": nested});
+    }
+    let fake = Fake::with(&[("shop", "deep", vec![doc! {"_id": 1_i32, "top": nested}])]);
+    let html = page_of(&fake, "/db/shop/deep/schema").body_text();
+    assert_eq!(schema_rows(&html).len(), 17);
+    assert!(
+        html.contains("1 document or array more than 16 levels down was counted and not entered.")
+    );
+}
+
+#[test]
+fn a_schema_sample_with_nothing_in_it_or_refused_says_so() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2)), ("shop", "empty", vec![])]);
+    let app = app(&fake);
+    for coll in ["empty", "no-such"] {
+        let response = app.handle(&authed(&format!("/db/shop/{coll}/schema")));
+        assert_eq!(response.status, 200, "{coll}");
+        let html = response.body_text();
+        assert!(html.contains("No documents were sampled"), "{coll}");
+        assert!(!html.contains("id=\"schema-paths\""), "{coll}");
+    }
+    // Refused by the server: its words, and no table and no "empty".
+    fake.fault(
+        "aggregate",
+        Fault::Refuse("operation exceeded <time> limit"),
+    );
+    let refused = app.handle(&authed("/db/shop/orders/schema"));
+    assert_eq!(refused.status, 502);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(errors_on(&html), ["operation exceeded <time> limit"]);
+    assert!(!html.contains("<time>") && !html.contains("id=\"schema-paths\""));
+    assert!(!html.contains("No documents were sampled"));
+    // A later batch refused: nothing of the earlier one is shown as if it
+    // were the sample.
+    let cut = Fake::with(&[("shop", "orders", numbered(9))]);
+    cut.fault("getMore", Fault::Refuse("cursor killed"));
+    let response = page_of(&cut, "/db/shop/orders/schema");
+    assert_eq!(response.status, 502);
+    let html = response.body_text();
+    assert_eq!(errors_on(&html), ["cursor killed"]);
+    assert!(html.contains("<strong>0</strong> sampled") && !html.contains("id=\"schema-paths\""));
+    // No reply at all is the error page.
+    let down = Fake::with(&[("shop", "orders", numbered(2))]);
+    down.fault("aggregate", Fault::Unreachable("the server went away"));
+    let response = page_of(&down, "/db/shop/orders/schema");
+    assert_eq!(response.status, 500);
+    assert!(!response.body_text().contains("id=\"schema-sample\""));
+}
+
+/// A fake with `shop.places`: the documents, and geo indexes on `loc`
+/// (2dsphere) and `legacy` (2d).
+fn places(docs: Vec<Document>) -> Arc<Fake> {
+    let fake = Fake::with(&[("shop", "places", docs)]);
+    fake.indexes.lock().unwrap().insert(
+        ("shop".to_string(), "places".to_string()),
+        vec![
+            doc! {"v": 2, "key": {"kind": 1, "loc": "2dsphere"}, "name": "kind_1_loc_2dsphere"},
+            doc! {"v": 2, "key": {"legacy": "2d"}, "name": "legacy_2d"},
+        ],
+    );
+    fake
+}
+
+/// Every attribute `name` of the plot.
+fn attributes<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
+    let svg = between(html, "<svg", "</svg>");
+    svg.split(&format!(" {name}=\""))
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect()
+}
+
+/// The `_id` each shape of the plot says it is of, in the order drawn.
+fn titles(html: &str) -> Vec<String> {
+    between(html, "<svg", "</svg>")
+        .split("<title>")
+        .skip(1)
+        .map(|rest| unescape(rest.split("</title>").next().unwrap()))
+        .collect()
+}
+
+#[test]
+fn the_geo_page_draws_the_sampled_geometries_of_an_indexed_field() {
+    let fake = places(vec![
+        doc! {"_id": 1_i32, "loc": {"type": "Point", "coordinates": [-73.97, 40.77]}},
+        doc! {"_id": 2_i32, "loc": {"type": "LineString",
+        "coordinates": [[-74.0, 40.7], [-73.9, 40.8]]}},
+        doc! {"_id": 3_i32, "loc": {"type": "Polygon", "coordinates":
+        [[[-74.0, 40.7], [-74.0, 40.8], [-73.9, 40.8], [-74.0, 40.7]]]}},
+        doc! {"_id": 4_i32, "loc": {"type": "MultiPoint",
+        "coordinates": [[-73.95, 40.75], [-73.96, 40.76]]}},
+        doc! {"_id": 5_i32, "legacy": [1_i32, 2_i32]},
+        doc! {"_id": 6_i32, "loc": "not a geometry"},
+    ]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    // The indexes, then a sample of the first geo field and nothing else
+    // of the documents.
+    assert_eq!(
+        sample_run(&fake),
+        doc! {"aggregate": "places",
+        "pipeline": [{"$sample": {"size": 200_i64}}, {"$project": {"loc": 1}}],
+        "cursor": {"batchSize": 50}, "maxTimeMS": 30_000_i64}
+    );
+    assert_eq!(fake.seen.lock().unwrap()[0].0, "listIndexes");
+    assert!(html.contains("<option value=\"loc\" selected>loc (2dsphere)</option>"));
+    assert!(html.contains("<option value=\"legacy\" >legacy (2d)</option>"));
+    assert!(html.contains("<option value=\"200\" selected>"));
+    assert!(html.contains("<strong>This is a plot, not a map.</strong>"));
+    assert!(
+        html.contains("<strong>6</strong> sampled, 4 documents drawn,\n    9 vertices."),
+        "{html}"
+    );
+    assert!(html.contains("1 sampled document has nothing at the field."));
+    assert!(html.contains("1 sampled document has a value there that is not a geometry"));
+    assert_eq!(html.matches("<circle class=\"geo-point\"").count(), 3);
+    assert_eq!(html.matches("<polyline class=\"geo-line\"").count(), 1);
+    assert_eq!(html.matches("<path class=\"geo-polygon\"").count(), 1);
+    // Each shape says whose it is: areas first, points on top.
+    assert_eq!(titles(&html), ["3", "2", "1", "4", "4"]);
+    // The table lists each document once, linked to its page.
+    let listed = between(&html, "id=\"geo-features\"", "</table>");
+    assert_eq!(listed.matches("<td class=\"doc-id\">").count(), 4);
+    assert!(
+        listed.contains(&format!(
+            "<a href=\"/db/shop/places/docs/{}\">3</a></td>",
+            token_of(3)
+        )),
+        "{listed}"
+    );
+    assert!(listed.contains("<td>Polygon</td>") && listed.contains("<td>MultiPoint</td>"));
+    // No script, no handler and nothing fetched from anywhere else.
+    let svg = between(&html, "<svg", "</svg>");
+    assert!(!svg.contains("<script") && !svg.contains(" on") && !svg.contains("href"));
+    let page = between(&html, "<main", "</main>");
+    assert!(!page.contains("<script") && !page.contains("http://") && !page.contains("https://"));
+
+    // The other field, and a size of the list.
+    fake.seen.lock().unwrap().clear();
+    let html = app
+        .handle(&authed("/db/shop/places/geo?field=legacy&size=500"))
+        .body_text();
+    let sample = sample_run(&fake);
+    assert_eq!(
+        sample.get_array("pipeline").unwrap(),
+        &vec![
+            Bson::Document(doc! {"$sample": {"size": 500_i64}}),
+            Bson::Document(doc! {"$project": {"legacy": 1}})
+        ]
+    );
+    assert!(html.contains("<option value=\"legacy\" selected>legacy (2d)</option>"));
+    assert!(html.contains("<td>legacy point</td>"));
+    assert_eq!(html.matches("<circle class=\"geo-point\"").count(), 1);
+    // A field the address names that has no geo index is never asked for.
+    for asked in ["kind", "_id", "$where", "<b>loc</b>", "loc.coordinates"] {
+        fake.seen.lock().unwrap().clear();
+        let html = app
+            .handle(&authed(&format!(
+                "/db/shop/places/geo?field={}&size=99",
+                encoded(asked)
+            )))
+            .body_text();
+        let sample = sample_run(&fake);
+        assert_eq!(
+            sample.get_array("pipeline").unwrap()[1],
+            Bson::Document(doc! {"$project": {"loc": 1}}),
+            "{asked}"
+        );
+        assert!(html.contains("<option value=\"200\" selected>") && !html.contains("<b>loc</b>"));
+    }
+}
+
+#[test]
+fn a_collection_without_a_geo_index_has_no_plot_and_is_not_sampled() {
+    let fake = indexed(3);
+    fake.indexes.lock().unwrap().clear();
+    let app = app(&fake);
+    for coll in ["orders", "no-such"] {
+        let response = app.handle(&authed(&format!("/db/shop/{coll}/geo")));
+        assert_eq!(response.status, 200, "{coll}");
+        let html = response.body_text();
+        assert!(html.contains("id=\"geo-no-index\""), "{coll}");
+        assert!(html.contains(&format!("href=\"/db/shop/{coll}/indexes\"")));
+        assert!(!html.contains("<svg") && !html.contains("id=\"geo-sample\""));
+    }
+    assert!(fake.ran("aggregate").is_empty());
+
+    // An index, and nothing drawable in the sample.
+    let fake = places(vec![
+        doc! {"_id": 1_i32},
+        doc! {"_id": 2_i32, "loc": Bson::Null},
+    ]);
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert!(html.contains("id=\"geo-nothing\"") && !html.contains("<svg"));
+    assert!(html.contains("<strong>2</strong> sampled, 0 documents drawn"));
+}
+
+#[test]
+fn a_stored_geometry_reaches_the_geo_page_as_numbers_and_its_id_as_text() {
+    let breakout = "\"></title></svg><script>alert(1)</script><img src=x onerror=alert(2)>";
+    let fake = Fake::with(&[(
+        "shop",
+        "places",
+        vec![
+            // An id that tries to leave its element.
+            doc! {"_id": breakout, "loc": {"type": "Point", "coordinates": [1, 2],
+            "name": "</script><script>alert(3)</script>", "onload": "alert(4)"}},
+            // A type and coordinates that are text: not a geometry.
+            doc! {"_id": 2_i32,
+            "loc": {"type": "<script>alert(5)</script>", "coordinates": [1, 2]}},
+            doc! {"_id": 3_i32, "loc": {"type": "Point",
+            "coordinates": ["1\" onmouseover=\"alert(6)", "2"]}},
+            // A third member of a position is allowed, and is never drawn.
+            doc! {"_id": 4_i32, "loc": {"type": "LineString", "coordinates":
+            [[0, 0], [1, 1, "</polyline><script>alert(7)</script>"]]}},
+            doc! {"_id": 5_i32,
+            "loc": {"type": "Point", "coordinates": [f64::NAN, f64::INFINITY]}},
+            doc! {"_id": {"k": "<b>id</b>"}, "loc": [3, 4]},
+        ],
+    )]);
+    // The index's own field name is the user's text too.
+    let hostile_field = "loc\"><script>alert(8)</script>";
+    let mut odd_key = Document::new();
+    odd_key.insert(hostile_field, "2d");
+    fake.indexes.lock().unwrap().insert(
+        ("shop".to_string(), "places".to_string()),
+        vec![
+            doc! {"v": 2, "key": {"loc": "2dsphere"}, "name": "loc_2dsphere"},
+            doc! {"v": 2, "key": odd_key, "name": "odd"},
+        ],
+    );
+    let app = app(&fake);
+    let response = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    for raw in [
+        "<script>alert(",
+        "<img src=x",
+        "onmouseover=\"alert",
+        "</title></svg>",
+        "<b>id</b>",
+    ] {
+        assert!(!html.contains(raw), "{raw:?} reached the page unescaped");
+    }
+    // What a geometry holds besides its coordinates is not on the page at all.
+    for never in ["alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)"] {
+        assert!(!html.contains(never), "{never}");
+    }
+    assert!(html.contains("3 sampled documents have a value there that is not a geometry"));
+    assert!(html.contains("<strong>6</strong> sampled, 3 documents drawn"));
+    // What the SVG holds of the documents: numbers its attributes are made
+    // of, and each `_id` as the text of a title.
+    assert_eq!(titles(&html), ["4", breakout, "{\"k\":\"<b>id</b>\"}"]);
+    let made_of = |text: &str, allowed: &str| {
+        text.chars()
+            .all(|c| c.is_ascii_digit() || allowed.contains(c))
+    };
+    for name in ["cx", "cy", "x1", "y1", "x2", "y2", "x", "y"] {
+        let values = attributes(&html, name);
+        assert!(!values.is_empty(), "{name}");
+        assert!(
+            values.iter().all(|v| made_of(v, ".-")),
+            "{name}: {values:?}"
+        );
+    }
+    assert!(attributes(&html, "points")
+        .iter()
+        .all(|v| made_of(v, ".-, ")));
+    assert!(attributes(&html, "viewBox")
+        .iter()
+        .all(|v| made_of(v, ". ")));
+    // Nothing in the plot but the elements the template writes.
+    let svg = between(&html, "<svg", "</svg>");
+    let mut tags: Vec<&str> = svg
+        .split('<')
+        .skip(1)
+        .map(|rest| rest.split([' ', '>', '\n']).next().unwrap())
+        .filter(|tag| !tag.starts_with('/'))
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(tags, ["circle", "line", "polyline", "text", "title"]);
+    // The hostile field is offered as text, and asked for as it is stored.
+    assert!(unescape(&html).contains(&format!("<option value=\"{hostile_field}\" >")));
+    fake.seen.lock().unwrap().clear();
+    let html = app
+        .handle(&authed(&format!(
+            "/db/shop/places/geo?field={}",
+            encoded(hostile_field)
+        )))
+        .body_text();
+    assert!(!html.contains("<script>alert("));
+    let mut wanted = Document::new();
+    wanted.insert(hostile_field, 1_i32);
+    assert_eq!(
+        sample_run(&fake).get_array("pipeline").unwrap()[1],
+        Bson::Document(doc! {"$project": wanted})
+    );
+}
+
+#[test]
+fn the_geo_plot_stops_at_its_number_of_vertices_and_says_so() {
+    let line = |id: i32, vertices: usize| {
+        let coordinates: Vec<Bson> = (0..vertices)
+            .map(|i| Bson::Array(vec![Bson::Double(i as f64 / 1000.0), Bson::Int32(id)]))
+            .collect();
+        doc! {"_id": id, "loc": {"type": "LineString", "coordinates": coordinates}}
+    };
+    // One geometry too large for the plot, between two that fit.
+    let fake = places(vec![line(1, 10), line(2, 20_001), line(3, 10)]);
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert!(html.contains(
+        "The plot holds at most 20,000 vertices. 1 document was not drawn because it would have \
+         held more."
+    ));
+    assert!(!html.contains("The plot is full"));
+    assert!(html.contains("<strong>3</strong> sampled, 2 documents drawn,\n    20 vertices."));
+    assert_eq!(html.matches("<polyline class=\"geo-line\"").count(), 2);
+
+    // A sample that fills the plot: the rest is not fetched.
+    let fake = places((1..=30).map(|id| line(id, 4000)).collect());
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert!(html.contains("<strong>5</strong> sampled, 5 documents drawn,\n    20,000 vertices."));
+    assert!(
+        html.contains("The plot is full (20,000 vertices): the rest of the sample was not read.")
+    );
+    sample_run(&fake);
+    assert_eq!(fake.ran("getMore").len(), 1);
+    assert_eq!(fake.ran("killCursors").len(), 1);
+
+    // More documents than the table lists: all drawn, a hundred listed.
+    let dots = (1..=130)
+        .map(|id| doc! {"_id": id, "loc": [id, id]})
+        .collect();
+    let fake = places(dots);
+    let html = page_of(&fake, "/db/shop/places/geo").body_text();
+    assert_eq!(html.matches("<circle class=\"geo-point\"").count(), 130);
+    let listed = between(&html, "id=\"geo-features\"", "</table>");
+    assert_eq!(listed.matches("<td class=\"doc-id\">").count(), 100);
+    assert!(html.contains("And 30 more that are drawn and not listed."));
+}
+
+#[test]
+fn a_geo_page_the_server_refuses_says_so_in_its_words() {
+    let fake = places(vec![doc! {"_id": 1_i32, "loc": [1, 2]}]);
+    let app = app(&fake);
+    fake.fault("listIndexes", Fault::Refuse("no <indexes> for you"));
+    let refused = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(refused.status, 502);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(errors_on(&html), ["no <indexes> for you"]);
+    // Not "there is no geo index": the page does not know.
+    assert!(!html.contains("id=\"geo-no-index\"") && !html.contains("<svg"));
+    assert!(fake.ran("aggregate").is_empty());
+
+    fake.faults.lock().unwrap().clear();
+    fake.fault("aggregate", Fault::Refuse("operation exceeded time limit"));
+    let refused = app.handle(&authed("/db/shop/places/geo"));
+    assert_eq!(refused.status, 502);
+    let html = refused.body_text();
+    assert_eq!(errors_on(&html), ["operation exceeded time limit"]);
+    assert!(!html.contains("<svg") && !html.contains("id=\"geo-nothing\""));
+    assert!(html.contains("id=\"geo-sample\""));
+}
+
+#[test]
+fn with_access_control_the_schema_and_geo_pages_are_reads_of_the_user() {
+    let fake = shop_and_hr();
+    for key in [("shop", "orders"), ("hr", "people")] {
+        fake.indexes.lock().unwrap().insert(
+            (key.0.to_string(), key.1.to_string()),
+            vec![doc! {"v": 2, "key": {"loc": "2dsphere"}, "name": "loc_2dsphere"}],
+        );
+    }
+    let app = app(&fake);
+    let pages = [
+        "/db/shop/orders/schema",
+        "/db/shop/orders/geo",
+        "/db/hr/people/schema",
+        "/db/hr/people/geo",
+    ];
+    // No session: the login, and the server is asked nothing.
+    for url in pages {
+        let response = app.handle(&authed(url).with_header("Cookie", TOKEN_COOKIE));
+        assert_eq!(response.status, 303, "{url}");
+        assert_eq!(response.header("Location"), Some("/login"), "{url}");
+    }
+    assert!(fake.ran("aggregate").is_empty() && fake.ran("listIndexes").is_empty());
+
+    // `reader` reads `shop`, and not `hr`: the server's refusal, a 403.
+    let reader = log_in(&app, "reader", "reader-pw");
+    for url in &pages[..2] {
+        let response = app.handle(&visit(url, &reader));
+        assert_eq!(response.status, 200, "{url}");
+        assert!(
+            response.body_text().contains("<strong>3</strong> sampled"),
+            "{url}"
+        );
+    }
+    for (url, command) in [(pages[2], "aggregate"), (pages[3], "listIndexes")] {
+        let response = app.handle(&visit(url, &reader));
+        assert_eq!(response.status, 403, "{url}");
+        let html = response.body_text();
+        assert_chrome(&html);
+        assert!(html.contains("reader@admin"));
+        assert_eq!(
+            errors_on(&html),
+            [format!(
+                "not authorized on hr to execute command {{ {command}: 1 }}"
+            )]
+        );
+        assert!(!html.contains("row-1") && !html.contains("<svg"));
+        assert!(!html.contains("id=\"schema-paths\""));
+    }
+    // `root` reads both.
+    let root = log_in(&app, "root", "root-pw");
+    for url in pages {
+        assert_eq!(app.handle(&visit(url, &root)).status, 200, "{url}");
+    }
+}
+
+#[test]
+fn a_sample_that_takes_long_holds_up_none_of_the_other_pages() {
+    for url in ["/db/shop/orders/schema", "/db/shop/orders/geo"] {
+        // Without access control every page shares one connection: the
+        // sample must not be on it.
+        let fake = indexed(5);
+        let app = Arc::new(app(&fake));
+        *fake.slow.lock().unwrap() = Some("aggregate".to_string());
+        let slow = {
+            let app = app.clone();
+            std::thread::spawn(move || app.handle(&authed(url)))
+        };
+        wait_until_held(&fake);
+        let (tell, told) = std::sync::mpsc::channel();
+        let others = {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                for page in [
+                    "/db",
+                    "/db/shop/orders",
+                    "/db/shop/orders/indexes",
+                    "/server",
+                ] {
+                    tell.send((page, app.handle(&authed(page)).status)).unwrap();
+                }
+            })
+        };
+        for _ in 0..4 {
+            let (page, status) = told
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{url}: the other pages waited for the sample"));
+            assert_eq!(status, 200, "{url}: {page}");
+        }
+        others.join().unwrap();
+        assert!(!slow.is_finished(), "{url}");
+        let_go(&fake);
+        assert_eq!(slow.join().unwrap().status, 200, "{url}");
+    }
 }

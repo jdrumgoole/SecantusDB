@@ -1,0 +1,33 @@
+{% from "partials/_macros.html" import empty_row %}
+{# The table's body, which asks again for what the page's address asked
+   for. An entry that was opened to read stays as it is: the poll waits
+   while one is open (``[...]`` is htmx's filter on the trigger). #}
+<tbody
+  id="oplog-tbody"
+  {% if refresh %}
+  hx-get="/oplog/_rows?{{ query_string }}"
+  hx-trigger="every 5s [!document.querySelector('#oplog-tbody details[open]')]"
+  hx-swap="outerHTML"
+  {% endif %}
+>
+  {% if poll_error %}
+    <tr><td colspan="5"><div class="error">{{ poll_error }}</div></td></tr>
+  {% else %}
+  {% for r in rows %}
+    <tr>
+      <td><code>{{ r.ts }}</code></td>
+      <td>{% if r.wall %}<code>{{ r.wall }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td><span class="badge" title="{{ r.op_label }}">{{ r.op }}</span></td>
+      <td>{% if r.ns %}<code>{{ r.ns }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>
+        <details>
+          <summary>view</summary>
+          <pre class="doc-body">{{ r.json }}</pre>
+        </details>
+      </td>
+    </tr>
+  {% else %}
+    {{ empty_row(5, "No oplog entries match.") }}
+  {% endfor %}
+  {% endif %}
+</tbody>

@@ -20,7 +20,10 @@ pub(crate) fn unauthorized(db: &str, doc: &Document) -> CommandError {
     CommandError::new(
         13,
         "Unauthorized",
-        format!("not authorized on {db} to execute command {doc}"),
+        format!(
+            "not authorized on {db} to execute command {}",
+            crate::request_dump::object(&crate::request_dump::snipped(doc))
+        ),
     )
 }
 

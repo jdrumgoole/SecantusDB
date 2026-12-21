@@ -116,7 +116,60 @@ struct IndexUse {
     since: Option<bson::DateTime>,
 }
 
+/// `path` as the file system resolves it, whether or not it exists yet:
+/// its deepest existing ancestor made canonical (links and `..` followed),
+/// with the rest of it after.
+fn resolved(path: &std::path::Path) -> std::path::PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut missing = Vec::new();
+    let mut at = absolute.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return missing.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// Whether `path` is `store` or inside it.
+fn within(store: &std::path::Path, path: &std::path::Path) -> bool {
+    resolved(path).starts_with(resolved(store))
+}
+
 impl StorageAdapter {
+    /// Refuse a path an archive command would write that is this server's
+    /// own data directory or inside it: an archive written there can
+    /// replace a file of the open store, and one extracted there does.
+    fn outside_the_store(
+        &self,
+        command: &str,
+        field: &str,
+        path: &str,
+    ) -> Result<(), StorageError> {
+        let home = std::path::Path::new(self.inner.home());
+        if home.is_dir() && within(home, std::path::Path::new(path)) {
+            return Err(StorageError::WriteError {
+                code: 20,
+                errmsg: format!(
+                    "secantusAdmin.{command}: {field} is inside the data directory of the \
+                     running server: {path}"
+                ),
+                exec: false,
+            });
+        }
+        Ok(())
+    }
+
     /// A row of `db.coll` as the MongoDB server shows it: a SQL table's
     /// (one the PostgreSQL server's catalog lists) without the SQL system
     /// fields, any other unchanged. The catalog is asked once per `view`,
@@ -1526,6 +1579,7 @@ impl CmdStorage for StorageAdapter {
     }
 
     fn create_archive(&self, output_path: &str) -> Result<(String, u64), StorageError> {
+        self.outside_the_store("backupArchive", "outputPath", output_path)?;
         self.inner
             .create_archive(output_path)
             .map(|info| (info.path, info.size_bytes))
@@ -1533,6 +1587,7 @@ impl CmdStorage for StorageAdapter {
     }
 
     fn archive_base_snapshot(&self, archive_dir: &str) -> Result<(String, u64), StorageError> {
+        self.outside_the_store("archiveBaseSnapshot", "archiveDir", archive_dir)?;
         self.inner
             .archive_base_snapshot(archive_dir)
             .map(|info| (info.path, info.size_bytes))
@@ -1739,6 +1794,11 @@ impl CmdStorage for StorageAdapter {
         target_dir: &str,
         allow_existing: bool,
     ) -> Result<(String, String, u64), StorageError> {
+        // Never into the directory this server is running on: with
+        // `allowExisting` the archive's files replaced the open store's,
+        // the server died at its next checkpoint and the store would not
+        // open again (measured 2026-12-21, `WT_ERROR -31802`).
+        self.outside_the_store("restoreArchive", "targetDir", target_dir)?;
         // Free function on the storage crate — no live handle needed; it rebuilds
         // a fresh on-disk directory the operator points a new server at.
         secantus_storage::extract_backup_archive_ex(archive_path, target_dir, allow_existing)

@@ -304,25 +304,32 @@ with MongoServer() as server:
     client.drop_database("wine_cellar")         # whole database
 ```
 
-## Admin web UI
+## Admin console
 
-An optional local console: browse collections, watch live metrics, tail
-change streams, inspect query plans, manage users and take backups against
-a running `secantusd-mdb` (or any MongoDB-wire server). It is a plain
-`pymongo` client that runs from a source checkout of this repository; it is
-not in the PyPI wheel.
+`secantusd-mdb` has a web console built in: browse collections, watch live
+metrics, tail change streams, inspect query plans, manage users and take
+backups of the server it runs in. It is off unless you ask for it:
 
 ```bash
-uv sync --extra admin
-uv run secantus-admin --uri mongodb://127.0.0.1:27017
+secantusd-mdb --port 27018 --storage-path ./data --admin-port 0
+# secantusd-mdb listening on 127.0.0.1:27018
+# admin console on http://127.0.0.1:53212/?t=TOKEN     <- open this
+```
+
+```python
+from secantusdb import MongoServer
+
+with MongoServer(admin=True) as server:
+    print(server.admin_url)
 ```
 
 <img src="https://raw.githubusercontent.com/jdrumgoole/SecantusDB/main/docs/screenshots/admin-dashboard.png" alt="The SecantusDB admin dashboard: live server metrics, operation counters and per-second charts." width="900">
 
-It's dev-tool shaped, not a production console: loopback-only and gated by
-a local token. See
-[the admin UI docs](https://secantusdb.com/docs/admin.html) for a tour of
-its pages.
+It binds `127.0.0.1` and is plain HTTP, guarded by a token made anew at
+each start; on a server started with `--auth` it also asks for a database
+login, and each page runs as that user. See
+[the admin console docs](https://secantusdb.com/docs/admin.html) for its
+pages, its limits and its security notes.
 
 ## Documentation
 

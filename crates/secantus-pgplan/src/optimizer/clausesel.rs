@@ -44,6 +44,40 @@ pub enum WhereClause {
     /// A column compared with an InitPlan's output, a value unknown at
     /// plan time (RP-440), and which operand is coerced.
     Param(String, crate::colstats::Op, crate::Coercion),
+    /// `col op ANY (array)` (`true`) or `op ALL`, a ScalarArrayOpExpr, of
+    /// any operator but `= ANY` and `<> ALL` (an `In` and a `NotIn`): its
+    /// non-NULL elements, and the array's length, NULLs counted
+    /// (`estimate_array_length`).
+    ScalarArray(String, crate::colstats::Op, bool, Vec<Bson>, usize),
+    /// A boolean column alone (`col`, `true`) or under NOT, as
+    /// `simplify_boolean_equality` leaves `col = true` / `col = false` and
+    /// their `<>`: estimated by `boolvarsel`, and costing no operator (a
+    /// `Var` and a `BoolExpr` are free to `cost_qual_eval`). Made from a
+    /// boolean column's equality by [`bool_vars`].
+    BoolVar(String, bool),
+    /// `col IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column, a
+    /// `BooleanTest` (`booltestsel`), costing no operator.
+    BoolTest(String, crate::colstats::BoolTest),
+}
+
+/// The conjunction with each comparison of a boolean column with `true`
+/// or `false` as the bare column or its NOT that `simplify_boolean_equality`
+/// makes of it: `col = true`, `col <> false` are `col`; `col = false`, `col
+/// <> true` are `NOT col`. `is_bool` says which fields are boolean columns.
+pub fn bool_vars(clauses: Vec<WhereClause>, is_bool: &dyn Fn(&str) -> bool) -> Vec<WhereClause> {
+    use crate::colstats::Op;
+    clauses
+        .into_iter()
+        .map(|c| match c {
+            WhereClause::Cmp(f, op @ (Op::Eq | Op::Ne), Bson::Boolean(b)) if is_bool(&f) => {
+                WhereClause::BoolVar(f, b == (op == Op::Ne))
+            }
+            WhereClause::Or(arms) => {
+                WhereClause::Or(arms.into_iter().map(|a| bool_vars(a, is_bool)).collect())
+            }
+            c => c,
+        })
+        .collect()
 }
 
 /// The conjunction a lowered WHERE holds (`lower_where`): `$and` arrays
@@ -122,6 +156,118 @@ pub fn where_or(arms: Vec<Vec<WhereClause>>) -> Option<Vec<WhereClause>> {
     Some(winners)
 }
 
+/// A ScalarArrayOpExpr as the lowering marks it
+/// (`crate::SCALAR_ARRAY_MARK`): its comparisons, one an element, ORed
+/// for ANY and ANDed for ALL beside the guard no NULL passes. `= ANY` is
+/// an `In`, `<> ALL` a `NotIn`. `None` for any other `$comment`, or an
+/// element that is not one comparison of the marked operator.
+/// A `BooleanTest` the lowering marked (`crate::BOOLEAN_TEST_MARK`): its
+/// one comparison of a column, and its kind.
+fn boolean_test(doc: &Document) -> Option<WhereClause> {
+    use crate::colstats::BoolTest;
+    let kind = match doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::BOOLEAN_TEST_MARK)?
+        .trim()
+    {
+        "IS_TRUE" => BoolTest::IsTrue,
+        "IS_NOT_TRUE" => BoolTest::IsNotTrue,
+        "IS_FALSE" => BoolTest::IsFalse,
+        "IS_NOT_FALSE" => BoolTest::IsNotFalse,
+        "IS_UNKNOWN" => BoolTest::IsUnknown,
+        "IS_NOT_UNKNOWN" => BoolTest::IsNotUnknown,
+        _ => return None,
+    };
+    let [inner] = doc.get_array("$and").ok()?.as_slice() else {
+        return None;
+    };
+    let inner = inner.as_document()?;
+    if doc.len() != 2 || inner.len() != 1 {
+        return None;
+    }
+    let (field, _) = inner.iter().next()?;
+    Some(WhereClause::BoolTest(field.clone(), kind))
+}
+
+fn scalar_array(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
+    use crate::colstats::Op;
+    let mark = doc.get_str("$comment").ok()?;
+    let mut words = mark
+        .strip_prefix(crate::SCALAR_ARRAY_MARK)?
+        .split_whitespace();
+    let any = match words.next()? {
+        "ANY" => true,
+        "ALL" => false,
+        _ => return None,
+    };
+    let op = match words.next()? {
+        "=" => Op::Eq,
+        "<>" => Op::Ne,
+        "<" => Op::Lt,
+        "<=" => Op::Le,
+        ">" => Op::Gt,
+        ">=" => Op::Ge,
+        _ => return None,
+    };
+    let length: usize = words.next()?.parse().ok()?;
+    let [inner] = doc.get_array("$and").ok()?.as_slice() else {
+        return None;
+    };
+    if doc.len() != 2 {
+        return None;
+    }
+    let inner = inner.as_document()?;
+    // The guard beside the comparisons: no NULL passes them.
+    let guard = |d: &Document| {
+        d.len() == 1
+            && d.values()
+                .next()
+                .and_then(|v| v.as_document())
+                .is_some_and(|o| o == &bson::doc! { "$ne": Bson::Null })
+    };
+    let elements: Vec<&Bson> = if any {
+        let ors = match inner.get_array("$and") {
+            Ok(items) => {
+                let [or, g] = items.as_slice() else {
+                    return None;
+                };
+                if !guard(g.as_document()?) {
+                    return None;
+                }
+                or.as_document()?.get_array("$or").ok()?
+            }
+            Err(_) => inner.get_array("$or").ok()?,
+        };
+        ors.iter().collect()
+    } else {
+        let items = inner.get_array("$and").ok()?;
+        let (g, arms) = items.split_last()?;
+        if !guard(g.as_document()?) {
+            return None;
+        }
+        arms.iter().collect()
+    };
+    let mut field: Option<String> = None;
+    let mut values = Vec::with_capacity(elements.len());
+    for e in elements {
+        let mut clauses = lowered_clauses(e.as_document()?, pattern)?;
+        let (Some(WhereClause::Cmp(f, o, v)), None) = (clauses.pop(), clauses.pop()) else {
+            return None;
+        };
+        if o != op || field.get_or_insert_with(|| f.clone()) != &f {
+            return None;
+        }
+        values.push(v);
+    }
+    let field = field?;
+    Some(match (any, op) {
+        (true, Op::Eq) if values.len() == length => WhereClause::In(field, values),
+        (false, Op::Ne) if values.len() == length => WhereClause::NotIn(field, values),
+        _ => WhereClause::ScalarArray(field, op, any, values, length),
+    })
+}
+
 /// What a comparison with an InitPlan's output costs a row
 /// (`cost_qual_eval`): the operator, and the coercion's call; the
 /// parameter it reads costs nothing. `None` where the coercion is not
@@ -155,6 +301,8 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
                 WhereClause::Null(..) => Some(0.0),
                 // `textlike`, `textregexeq` and their kin, `procost` 1.
                 WhereClause::Pattern(f, ..) => Some(1.0 + computed(f)),
+                WhereClause::ScalarArray(f, .., n) => Some(*n as f64 * 0.5 + computed(f)),
+                WhereClause::BoolVar(..) | WhereClause::BoolTest(..) => Some(0.0),
                 WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
             }
         })
@@ -214,6 +362,10 @@ pub fn lowered_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<Whe
         guards: &mut Vec<String>,
         pattern: &PatternOf,
     ) -> Option<()> {
+        if doc.contains_key("$comment") {
+            out.push(boolean_test(doc).or_else(|| scalar_array(doc, pattern))?);
+            return Some(());
+        }
         if let Some(c) = stored(doc) {
             out.push(c);
             return Some(());
@@ -418,6 +570,11 @@ pub fn index_qual(c: &WhereClause) -> Option<(&str, Qual)> {
             Qual::In(v.len(), v.iter().filter(|x| **x != Bson::Null).count()),
         )),
         WhereClause::Null(f, is_null) => Some((f, Qual::IsNull(*is_null))),
+        // ANY of a B-tree ordering operator: a B-tree searches each element
+        // (`amsearcharray`); ALL, and `<>`, no index takes.
+        WhereClause::ScalarArray(f, op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge), true, _, n) => {
+            Some((f, Qual::RangeIn(matches!(op, Op::Gt | Op::Ge), *n)))
+        }
         WhereClause::Param(f, op, Coercion::None) if *op != Op::Ne => Some((
             f,
             match op {
@@ -475,8 +632,15 @@ pub fn conjunction(
             WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
                 let i = at(f)?;
                 let keys: Vec<Vec<u8>> = values.iter().map(|v| key(i, v)).collect::<Option<_>>()?;
+                // An empty array (`scalararraysel`): the OR over no element
+                // of `= ANY` selects nothing, the AND of `<> ALL` everything.
                 if keys.is_empty() {
-                    return None;
+                    others.push(if matches!(item, WhereClause::In(..)) {
+                        0.0
+                    } else {
+                        1.0
+                    });
+                    continue;
                 }
                 others.push(if matches!(item, WhereClause::In(..)) {
                     columns[i].in_sel(&keys)?
@@ -486,6 +650,35 @@ pub fn conjunction(
             }
             WhereClause::Null(f, is_null) => {
                 others.push(columns[at(f)?].null_sel(*is_null));
+            }
+            // `clause_selectivity` of a NOT is the complement of its
+            // argument's.
+            WhereClause::BoolVar(f, negated) => {
+                let i = at(f)?;
+                let sel = columns[i].bool_var_sel(&key(i, &Bson::Boolean(true))?)?;
+                others.push(if *negated { 1.0 - sel } else { sel });
+            }
+            WhereClause::BoolTest(f, test) => {
+                let i = at(f)?;
+                others.push(columns[i].bool_test_sel(*test, &key(i, &Bson::Boolean(true))?)?);
+            }
+            WhereClause::ScalarArray(f, op, any, values, length) => {
+                let i = at(f)?;
+                let mut sels = Vec::with_capacity(*length);
+                for v in values {
+                    let k = key(i, v)?;
+                    let datum = written(f, *op, &k);
+                    let datum = datum.as_deref().unwrap_or(&k);
+                    sels.push(columns[i].clause_sel_written(*op, &k, datum)?);
+                }
+                // A strict comparison with a NULL selects nothing; `<>`'s
+                // complement of that is not modelled.
+                let nulls = length.checked_sub(values.len())?;
+                if nulls > 0 && *op == Op::Ne {
+                    return None;
+                }
+                sels.extend(std::iter::repeat_n(0.0, nulls));
+                others.push(scalararraysel(&sels, *op, *any));
             }
             WhereClause::Pattern(f, pattern, insensitive, negated, is_regex) => {
                 others.push(columns[at(f)?].pattern_sel(
@@ -510,6 +703,34 @@ pub fn conjunction(
     Some(colstats::clauselist_of(&cmps, &others))
 }
 
+/// `scalararraysel` over each element's selectivity: ANY combines them as
+/// independent ORs, ALL as independent ANDs, and where the elements are
+/// disjoint (`= ANY`, `<> ALL`) their sum is taken when it is a
+/// probability.
+pub fn scalararraysel(sels: &[f64], op: crate::colstats::Op, any: bool) -> f64 {
+    use crate::colstats::Op;
+    let start = if any { 0.0 } else { 1.0 };
+    let (mut s1, mut disjoint) = (start, start);
+    for &s2 in sels {
+        if any {
+            s1 = s1 + s2 - s1 * s2;
+            if op == Op::Eq {
+                disjoint += s2;
+            }
+        } else {
+            s1 *= s2;
+            if op == Op::Ne {
+                disjoint += s2 - 1.0;
+            }
+        }
+    }
+    let exact = if any { op == Op::Eq } else { op == Op::Ne };
+    if exact && (0.0..=1.0).contains(&disjoint) {
+        s1 = disjoint;
+    }
+    s1.clamp(0.0, 1.0)
+}
+
 /// The quals as the cost model sees them (`cost_qual_eval` and the index
 /// quals' kinds): an `OR` is a filter no index serves here, costing its
 /// comparisons ([`clause_operators`]). `None` where a clause's cost is not
@@ -526,7 +747,13 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                     (String::new(), Qual::Filter(param_operators(*k)?))
                 }
                 WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
+                WhereClause::ScalarArray(f, .., n) if index_qual(c).is_none() => {
+                    (f.clone(), Qual::Filter(*n as f64 * 0.5))
+                }
                 WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
+                WhereClause::BoolVar(f, _) | WhereClause::BoolTest(f, _) => {
+                    (f.clone(), Qual::Filter(0.0))
+                }
                 WhereClause::Or(arms) => (
                     String::new(),
                     Qual::Filter(
@@ -542,4 +769,120 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
             })
         })
         .collect::<Option<_>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::colstats::Op;
+    use bson::doc;
+
+    fn no_pattern(_: &str, _: &str, _: bool, _: bool) -> Option<(String, bool, bool)> {
+        None
+    }
+
+    #[test]
+    fn a_boolean_columns_equality_is_the_column_or_its_not() {
+        let is_bool = |f: &str| f == "t";
+        let clauses = vec![
+            WhereClause::Cmp("t".into(), Op::Eq, Bson::Boolean(true)),
+            WhereClause::Cmp("t".into(), Op::Eq, Bson::Boolean(false)),
+            WhereClause::Cmp("t".into(), Op::Ne, Bson::Boolean(true)),
+            WhereClause::Cmp("t".into(), Op::Ne, Bson::Boolean(false)),
+            // A jsonb `true` is no boolean column's.
+            WhereClause::Cmp("j".into(), Op::Eq, Bson::Boolean(true)),
+            WhereClause::Or(vec![vec![WhereClause::Cmp(
+                "t".into(),
+                Op::Eq,
+                Bson::Boolean(false),
+            )]]),
+        ];
+        assert_eq!(
+            bool_vars(clauses, &is_bool),
+            vec![
+                WhereClause::BoolVar("t".into(), false),
+                WhereClause::BoolVar("t".into(), true),
+                WhereClause::BoolVar("t".into(), true),
+                WhereClause::BoolVar("t".into(), false),
+                WhereClause::Cmp("j".into(), Op::Eq, Bson::Boolean(true)),
+                WhereClause::Or(vec![vec![WhereClause::BoolVar("t".into(), true)]]),
+            ]
+        );
+        // Neither costs an operator.
+        let free = [
+            WhereClause::BoolVar("t".into(), true),
+            WhereClause::BoolTest("t".into(), crate::colstats::BoolTest::IsTrue),
+        ];
+        assert_eq!(clause_operators(&free), Some(0.0));
+    }
+
+    #[test]
+    fn scalararraysel_combines_the_elements_as_postgresql_does() {
+        // ANY: independent ORs; ALL: independent ANDs.
+        let any = scalararraysel(&[0.5, 0.5], Op::Lt, true);
+        assert!((any - 0.75).abs() < 1e-12, "{any}");
+        let all = scalararraysel(&[0.5, 0.5], Op::Lt, false);
+        assert!((all - 0.25).abs() < 1e-12, "{all}");
+        // `= ANY` and `<> ALL` take the disjoint sum where it is a probability.
+        let eq = scalararraysel(&[0.25, 0.25], Op::Eq, true);
+        assert!((eq - 0.5).abs() < 1e-12, "{eq}");
+        let ne = scalararraysel(&[0.75, 0.75], Op::Ne, false);
+        assert!((ne - 0.5).abs() < 1e-12, "{ne}");
+        // An empty array: ANY selects nothing, ALL everything.
+        assert_eq!(scalararraysel(&[], Op::Lt, true), 0.0);
+        assert_eq!(scalararraysel(&[], Op::Lt, false), 1.0);
+    }
+
+    #[test]
+    fn the_lowerings_marker_is_read_as_one_scalar_array_clause() {
+        let any = doc! {
+            "$and": [{ "$and": [
+                { "$or": [{ "a": { "$lt": 3 } }, { "a": { "$lt": 5 } }] },
+                { "a": { "$ne": Bson::Null } },
+            ]}],
+            "$comment": "ScalarArrayOpExpr ANY < 3",
+        };
+        assert_eq!(
+            where_clauses(&any, &no_pattern),
+            Some(vec![WhereClause::ScalarArray(
+                "a".into(),
+                Op::Lt,
+                true,
+                vec![Bson::Int32(3), Bson::Int32(5)],
+                3,
+            )])
+        );
+        let all = doc! {
+            "$and": [{ "$and": [
+                { "a": 3 },
+                { "a": 5 },
+                { "a": { "$ne": Bson::Null } },
+            ]}],
+            "$comment": "ScalarArrayOpExpr ALL = 2",
+        };
+        assert_eq!(
+            where_clauses(&all, &no_pattern),
+            Some(vec![WhereClause::ScalarArray(
+                "a".into(),
+                Op::Eq,
+                false,
+                vec![Bson::Int32(3), Bson::Int32(5)],
+                2,
+            )])
+        );
+        let test = doc! {
+            "$and": [{ "a": { "$ne": true } }],
+            "$comment": "BooleanTest IS_NOT_TRUE",
+        };
+        assert_eq!(
+            where_clauses(&test, &no_pattern),
+            Some(vec![WhereClause::BoolTest(
+                "a".into(),
+                crate::colstats::BoolTest::IsNotTrue
+            )])
+        );
+        // Any other comment is no clause the planner knows.
+        let other = doc! { "$and": [{ "a": 3 }], "$comment": "x" };
+        assert_eq!(where_clauses(&other, &no_pattern), None);
+    }
 }

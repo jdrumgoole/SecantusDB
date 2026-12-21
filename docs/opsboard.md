@@ -1,10 +1,18 @@
 # Ops Board
 
 :::{warning}
-The Ops Board is a tool for people working on SecantusDB itself. It is part
-of the repository's Python package, runs only from a source checkout, is not
-in the PyPI wheel and is not tested in CI. Parts of this page describe the
-deprecated Python servers.
+**This is not a feature of the released product.** The Ops Board is a tool
+for people working on SecantusDB itself. It is part of the repository's
+deprecated Python package (`secantus.opsboard`): it runs only from a source
+checkout, it is not in the PyPI package or in any release binary, and CI
+does not test it. Parts of this page describe the deprecated Python
+servers.
+
+Its future is undecided. The [admin console](admin.md) was rebuilt into
+`secantusd-mdb` in 2026-12; a decision about the Ops Board was put off
+until after that. Until it is made, this page stays as a description of
+the tool as it is in the repository, and nothing here is a commitment
+that it will be kept, ported or packaged.
 :::
 
 The Ops Board is an optional local web app — a FastAPI app served behind
@@ -20,9 +28,8 @@ per-launch token.
 
 ## Install
 
-Like the [admin UI](admin.md), it lives behind an optional extra so the
-base wheel doesn't carry a FastAPI / uvicorn / pywebview dependency
-closure:
+It lives behind an optional extra of the repository's Python package, so
+nothing else carries its FastAPI / uvicorn / pywebview dependency closure:
 
 ```bash
 uv sync --extra opsboard

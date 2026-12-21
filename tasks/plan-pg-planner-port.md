@@ -364,6 +364,74 @@ channel the drawing does not draw stays with the old planner
 output, `auto` against `old`, on 401 scenarios: 366 unchanged and right,
 34 unchanged and wrong, 1 fix (RP-1788's ORDER BY), 0 regressions.
 
+**PR 5 (2026-12-20).** The client's routed SELECT is kept while it runs
+(`enter_statement`, outermost statement only), and `client_scan` maps its
+plan's scan to the `PricedScan` that `in_scan_order` and `portal_stream`
+already take. That plan is made from the statement alone
+(`plan_for_executor`). EXPLAIN routes only where that plan reads the table
+the way EXPLAIN's plan does: the whole-output baseline is unchanged
+(366 / 34 / 1 fix / 0 regressions).
+
+**PR 6 (2026-12-20).** The renderers take `RenderFlags` (`verbose`,
+`costs`, `timing`, `summary`), not `ExplainOptions`: the compiler now holds
+them to the flags, so no side channel reaches a routed tree's printing.
+No side channel is deleted in slice 1. `routes` declines a single-table
+statement by its shape alone (a residual, a computed column, DISTINCT, a
+window, a lock), and the analysis that fills `one_time_false`,
+`dummy_relation`, `scan_in_lengths`, `scan_alias`, `scan_quals`,
+`sort_keys` and `verbose_scan` runs before routing, so each channel the
+port reads is also filled for the same statement with a residual added,
+which the old planner still draws. The single-table aggregates read them
+too. A channel is deleted in the slice that routes its last reader.
+
+**Base-rel items, PR 7 (2026-12-21).** Slice 1 closes family 5 and
+family 3's single-table items one mechanism at a time. This PR prints an
+index column's conditions in `baserestrictinfo`'s order (RP-1787), makes
+an `= ANY` of a constant array an index qual (RP-1804), prices an empty
+`= ANY` as `scalararraysel` does, and gives `predtest` the OR an `= ANY`
+of a constant array is. Its probe found a wrong answer on `main`, fixed
+here: an untyped array over an integer primary key was read as text.
+
+It also found what PR 8 takes: every `ANY` / `ALL` with an operator other
+than `= ANY` and `<> ALL` is planned by both planners as its separate
+comparisons. `a < ANY (array[3, 5])` over a key is a BitmapOr where
+PostgreSQL 15.20 reads one Index Scan (`Index Cond: (a < ANY (...))`,
+`0.28..12.66 rows=6`); `a = ALL (...)` and `a < ALL (...)` are index scans
+where it reads a Seq Scan (`17.50 rows=1`); `a > ALL ('{3,5}')` is 995
+rows where it estimates 992. The port needs the node itself: a lowered
+form that keeps the ScalarArrayOpExpr (`$comment` is a clause the matcher
+passes, so it can carry it beside the evaluable form), `scalararraysel`
+with its disjoint estimate, `cost_qual_eval`'s half an operator an
+element for ANY and ALL alike, an index qual only for ANY of a B-tree
+operator, `btcostestimate`'s `num_sa_scans`, and the executor's bound
+from `_bt_preprocess_array_keys` (`a < ANY (3, 5)` is `a < 5`).
+
+**PR 8 (2026-12-21).** The ScalarArrayOpExpr above, built:
+- **The node.** `lower_scalar_array` puts it beside its comparisons as a
+  `$comment` (`ScalarArrayOpExpr ANY < 2`), and `clausesel` reads it as
+  one `WhereClause::ScalarArray`; `= ANY` / `<> ALL` stay `In` /
+  `NotIn`.
+- **The estimate.** `scalararraysel` gives its selectivity.
+- **The cost.** `Qual::RangeIn` is an `ANY` of a B-tree ordering operator:
+  an index qual with `num_sa_scans`.
+- **The drawing.** `qual_column` names its column.
+
+The executor's index bound is the storage router's, and its rows were
+right before and after.
+
+**PR 9 (2026-12-21): boolean quals (RP-2016, RP-2017).**
+- `const_quals` (the `eval_const_expressions` model) gains
+  `simplify_boolean_equality`, and `negate` inverts a BooleanTest.
+- The port reads a boolean column's equality as `WhereClause::BoolVar`
+  (`boolvarsel`, no operator), and a BooleanTest the lowering marks as
+  `WhereClause::BoolTest` (`booltestsel`).
+- **Finding, for a later PR:** a boolean column an index holds is an index
+  clause of its own (`match_boolean_index_clause`). PostgreSQL 15.20 then
+  draws a Bitmap Heap Scan with `Index Cond: (t = true)` and keeps `Filter:
+  t` (`predicate_implied_by` cannot prove `t` from `t = true`), where the
+  old planner draws an Index Scan. The port declines such a column ("a
+  boolean column an index holds"), so these plans are unchanged.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

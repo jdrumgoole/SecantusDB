@@ -8906,7 +8906,10 @@ impl PgHandler {
         }
         if rows.len() > 1 && !filter.is_empty() && self.has_heap(table) {
             use serializable::{PricedScan, ScanIndex};
-            match self.executor_scan(table, filter) {
+            let scan = self
+                .client_scan(table, filter, None)
+                .or_else(|| self.executor_scan(table, filter));
+            match scan {
                 Some(PricedScan::Seq) => return Ok(heap::in_ctid_order(rows)),
                 Some(PricedScan::Bitmap(_)) => return self.in_root_order(table, rows),
                 Some(PricedScan::Index(ScanIndex::Btree(shape))) => {
@@ -10988,7 +10991,10 @@ impl PgHandler {
                     | WhereClause::NotIn(f, _)
                     | WhereClause::Null(f, _)
                     | WhereClause::Param(f, ..)
-                    | WhereClause::Pattern(f, ..) => {
+                    | WhereClause::Pattern(f, ..)
+                    | WhereClause::ScalarArray(f, ..)
+                    | WhereClause::BoolVar(f, _)
+                    | WhereClause::BoolTest(f, _) => {
                         if !out.contains(&f.as_str()) {
                             out.push(f);
                         }
@@ -16350,20 +16356,21 @@ impl PgHandler {
     ) -> Vec<Response> {
         explain::draw_gather(&mut tree);
         explain::name_relations(&mut tree, options.verbose);
+        let flags = explain::RenderFlags::from(options);
         let (ty, lines) = if options.format == "json" {
             (
                 Type::JSON,
-                vec![explain::render_json(&tree, options, actual)],
+                vec![explain::render_json(&tree, &flags, actual)],
             )
         } else if options.format == "yaml" {
             (
                 Type::TEXT,
-                vec![explain::render_yaml(&tree, options, actual)],
+                vec![explain::render_yaml(&tree, &flags, actual)],
             )
         } else if options.format == "xml" {
-            (Type::XML, vec![explain::render_xml(&tree, options, actual)])
+            (Type::XML, vec![explain::render_xml(&tree, &flags, actual)])
         } else {
-            (Type::TEXT, explain::render_text(&tree, options, actual))
+            (Type::TEXT, explain::render_text(&tree, &flags, actual))
         };
         let schema = Arc::new(vec![self.field("QUERY PLAN".to_string(), ty)]);
         let schema_ref = schema.clone();
@@ -49921,6 +49928,7 @@ impl PgHandler {
                 | Statement::Delete(_)
                 | Statement::Merge(_)
         );
+        let _statement = self.enter_statement(&stmt);
         let out = xids::writing_catalogs(&self.storage, pid, || {
             self.execute_statement_here(stmt, max_rows)
         });
@@ -56557,6 +56565,7 @@ impl PgHandler {
                 explain::attach_scan_quals(
                     &mut tree,
                     &options.scan_quals,
+                    &options.scan_qual_ranks,
                     &options.scan_or_arms,
                     &index_columns,
                 );

@@ -49,6 +49,24 @@ Each server gets a free port and a temporary data directory, removed when
 the `with` block ends. Pass `storage_path=` to keep the data, or `port=` to
 pick the port. The PostgreSQL server runs as a child process.
 
+## The admin console
+
+The MongoDB server has a web console built in, for browsing and
+administering the server it runs in. It is off unless you ask for it:
+
+```python
+from secantusdb import MongoServer
+
+with MongoServer(admin=True) as server:
+    print(server.admin_url)   # open this address in a browser
+    input("Enter stops the server ")
+```
+
+`admin_url` carries the console's token, made anew at each start: treat it
+as a password. The console listens on `127.0.0.1` only and is plain HTTP.
+From the shell it is `secantusd-mdb --admin-port 0`, which prints the same
+address. Its pages: https://secantusdb.com/docs/admin.html
+
 ## Run a server from the shell
 
 ```

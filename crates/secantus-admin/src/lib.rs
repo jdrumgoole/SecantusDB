@@ -28,7 +28,7 @@
 //!   (a document as text, and back, without changing a type) and `render`
 //!   (the templates, compiled in, auto-escaped).
 //!
-//! What is built so far is slices 1 to 5 of the plan: the pages that
+//! What is built so far is slices 1 to 9 of the plan: the pages that
 //! browse the server; the writes on those pages (create, modify and
 //! rename a collection; insert, edit and delete a document); a
 //! collection's indexes and the plan of a query on it; and the query page
@@ -39,6 +39,27 @@
 //! Slice 5 is the live feeds ([`feeds`]): the dashboard's figures and the
 //! change stream viewer, each a `GET` answered with Server-Sent Events,
 //! run as whoever asked for it on a connection of that user's.
+//!
+//! Slices 6 and 7 are the operations pages (what is running and which
+//! cursors are open, with `killOp` and `killCursors`; the log, the oplog
+//! and the profiler) and the users and roles of a database. Each is the
+//! command a driver would run, as whoever logged in: the console adds no
+//! privilege, and a password typed into it goes to the server in that
+//! user's own `createUser` or `updateUser` and nowhere else.
+//!
+//! Slice 8 is maintenance (`fsync`, the two prunes, `validate`, `compact`,
+//! dropping a database or a collection behind its typed name) and backup
+//! (`secantusAdmin.backupArchive`, `restoreArchive`, `archiveBaseSnapshot`).
+//! The backup commands take paths on the server's machine: the console
+//! passes what was typed to the command and never opens, lists, reads or
+//! writes a path itself (`pages/maint.rs`).
+//!
+//! Slice 9 is two reads of a collection, each a bounded `$sample` run as
+//! whoever logged in: its schema (per field path, the BSON types seen and
+//! in how many documents: `pages/schema.rs`) and a plot of the geometries
+//! under a `2dsphere` or `2d` index (`pages/geo.rs`). The plot is an SVG
+//! the server writes from numbers it parsed itself: no script, no tiles,
+//! and no request to anywhere but the console.
 //!
 //! One thing is kept that is not a command of whoever logged in: the query
 //! page's [`history`], which the server writes to its own store through
@@ -62,7 +83,7 @@ pub mod session;
 
 pub use app::App;
 pub use app::MOST_STREAMS;
-pub use backend::{Backend, BackendError, Connection, HistoryEntry, ServerInfo};
+pub use backend::{Backend, BackendError, Connection, HistoryEntry, ServerInfo, APP_NAME};
 pub use http::{AdminOptions, AdminServer, Answer, Event, Feed, Request, Response, Step};
 
 /// The crate's version: the Rust MongoDB server's lockstep line.

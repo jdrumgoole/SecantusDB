@@ -33,7 +33,14 @@ from typing import Any
 
 import pytest
 
-from tests.test_rust_admin_console import _BIN, Server, _create_users, server
+from tests.test_rust_admin_console import (
+    _BIN,
+    Server,
+    Waiting,
+    _create_users,
+    can_log_in,
+    server,
+)
 
 pymongo = pytest.importorskip("pymongo")
 
@@ -932,3 +939,990 @@ def test_under_auth_the_feeds_show_what_the_user_may_see(tab: Tab, secured: Serv
             wait_for_cursors(root, before)
         finally:
             root["shop"]["orders"].delete_one({"_id": "seen in a browser"})
+
+
+# ---- Slices 6 and 7: operations, users and roles -----------------------------
+
+
+def log_in(tab: Tab, srv: Server, user: str, password: str) -> None:
+    """Through the login form, from a context with or without the cookie."""
+    page = tab.page
+    page.goto(f"{srv.base}/?t={srv.token}")
+    page.locator("input[name=user]").fill(user)
+    page.locator("input[name=password]").fill(password)
+    page.get_by_role("button", name="Log in").click()
+    page.wait_for_url(f"{srv.base}/")
+
+
+def not_pwned(tab: Tab) -> None:
+    """Nothing a hostile name could have run did."""
+    assert tab.page.evaluate("window.__pwned === undefined")
+
+
+def confirm_behind(tab: Tab, typed: str, button: str) -> Any:
+    """The open modal's confirm control: disabled until `typed` is typed
+    whole. The enabled button."""
+    field = tab.page.locator("#modal .confirm-input")
+    field.wait_for()
+    act = tab.page.locator("#modal").get_by_role("button", name=button)
+    assert act.is_disabled()
+    field.fill(typed[:-1])
+    assert act.is_disabled()
+    field.fill(typed)
+    assert act.is_enabled()
+    return act
+
+
+def test_the_connections_page_kills_an_operation(tab: Tab, console: Server) -> None:
+    """A client waiting in a `getMore` is on the page, by the name it gave
+    itself (text, whatever it is), and Kill behind its typed opid ends it."""
+    app = "browser-waiter " + HOSTILE_INDEX
+    console.client["ops"]["waited"].insert_one({"_id": "for the browser"})
+    waiting = Waiting(console, "ops", "waited", app)
+    try:
+        page = tab.page
+        open_console(tab, console)
+        page.locator("aside.sidebar").get_by_role("link", name="Connections").click()
+        theirs = page.locator("#connections-tbody tr", has_text="browser-waiter")
+        its = theirs.filter(has_text="getMore")
+        its.wait_for()
+        # The client's connections that run nothing are rows too: idle, and
+        # with nothing to kill.
+        idle = theirs.filter(has_not_text="getMore")
+        assert idle.count() >= 1
+        assert idle.get_by_role("button", name="Kill").count() == 0
+        assert "idle" in idle.first.locator("td").nth(4).text_content()
+        assert app in its.locator("td").nth(1).text_content()
+        assert "getMore" in its.locator("td").nth(3).text_content()
+        assert its.get_by_text("this console").count() == 0
+        opid = its.locator("td").nth(5).text_content().strip()
+        assert opid.isdigit(), opid
+        # The page's own command is there too, marked.
+        own = page.locator("#connections-tbody tr", has_text="this console")
+        assert own.count() >= 1
+        assert "currentOp" in own.first.text_content()
+
+        its.get_by_role("button", name="Kill").click()
+        kill = confirm_behind(tab, opid, "Kill operation")
+        assert "own operations" not in page.locator("#modal").text_content()
+        assert not waiting.ended(0), waiting.outcome
+        kill.click()
+        # The table fetches itself again when the kill is answered.
+        its.wait_for(state="detached")
+        assert page.locator("#modal .confirm-input").count() == 0, "the modal stayed open"
+        assert tab.writes == [("DELETE", f"/connections/{opid}", 200)], tab.writes
+        assert tab.write_headers[0].get("x-admin-token") == console.token
+        assert waiting.ended(20), "the killed getMore did not end"
+        (outcome,) = waiting.outcome
+        assert isinstance(outcome, pymongo.errors.OperationFailure), outcome
+        assert outcome.code == 11601, outcome.details
+        not_pwned(tab)
+    finally:
+        waiting.close()
+
+
+def test_the_cursors_page_kills_a_cursor(tab: Tab, console: Server) -> None:
+    """A cursor a client left open, on a namespace that is hostile text, is
+    killed behind its typed namespace: the client's next `getMore` says so."""
+    coll = console.client["ops"][HOSTILE_INDEX]
+    coll.insert_many([{"_id": i} for i in range(6)])
+    cursor = coll.find(batch_size=2)
+    kept = console.client["shop"]["orders"].find({"_id": {"$type": "int"}}, batch_size=2)
+    try:
+        assert cursor.next() == {"_id": 0}
+        assert kept.next()["_id"] == 0
+        page = tab.page
+        open_console(tab, console)
+        page.locator("aside.sidebar").get_by_role("link", name="Cursors").click()
+        its = page.locator("#cursors-tbody tr", has_text=str(cursor.cursor_id))
+        its.wait_for()
+        assert its.locator("td").nth(1).text_content().strip() == f"ops.{HOSTILE_INDEX}"
+        assert page.locator("#cursors-tbody img").count() == 0
+        other = page.locator("#cursors-tbody tr", has_text=str(kept.cursor_id))
+        assert other.locator("td").nth(1).text_content().strip() == "shop.orders"
+
+        its.get_by_role("button", name="Kill").click()
+        confirm_behind(tab, f"ops.{HOSTILE_INDEX}", "Kill cursor").click()
+        its.wait_for(state="detached")
+        assert [(m, s) for m, _, s in tab.writes] == [("DELETE", 200)], tab.writes
+        assert tab.writes[0][1].startswith(f"/cursors/{cursor.cursor_id}?ns=ops.")
+        assert tab.write_headers[0].get("x-admin-token") == console.token
+        with pytest.raises(pymongo.errors.CursorNotFound):
+            list(cursor)
+        # The other cursor is still listed, and still reads.
+        assert other.count() == 1
+        assert kept.next()["_id"] == 1
+        not_pwned(tab)
+    finally:
+        cursor.close()
+        kept.close()
+
+
+def test_the_logs_page_follows_the_log_and_shows_lines_as_text(tab: Tab, console: Server) -> None:
+    client = console.client
+    markup = '<img src=x onerror="window.__pwned = 3">'
+    client["ops"]["browser-log-one"].insert_one({"_id": 1})
+    was = client.admin.command("profile", 0, slowms=0)
+    try:
+        # With no threshold, every operation is a line of the log.
+        assert client["ops"]["browser-log-one"].find_one({"note": markup}) is None
+        page = tab.page
+        open_console(tab, console)
+        page.locator("aside.sidebar").get_by_role("link", name="Logs").click()
+        lines = page.locator("#log-lines pre")
+        lines.wait_for()
+        text = lines.text_content()
+        line = next(one for one in text.splitlines() if "browser-log-one" in one and "note" in one)
+        assert json.loads(line)["attr"]["command"]["filter"] == {"note": markup}
+        assert page.locator("#log-lines img").count() == 0
+        # A line written after the page was opened arrives by itself.
+        assert "browser-log-two" not in text
+        assert client["ops"]["browser-log-two"].find_one({"later": True}) is None
+        page.wait_for_function(
+            "document.querySelector('#log-lines').textContent.includes('browser-log-two')"
+        )
+        after = page.locator("#log-lines pre").text_content()
+        assert after.index("browser-log-two") < after.index("browser-log-one"), "newest first"
+        assert tab.writes == []
+        not_pwned(tab)
+    finally:
+        client.admin.command("profile", 0, slowms=was["slowms"])
+
+
+def test_the_oplog_page_filters_and_follows_the_oplog(tab: Tab, console: Server) -> None:
+    coll = console.client["browseroplog"]["entries"]
+    for i in range(3):
+        coll.insert_one({"_id": i, "big": 2**40, "note": "<b>in the oplog</b>"})
+    coll.delete_one({"_id": 0})
+    page = tab.page
+    open_console(tab, console)
+    page.locator("aside.sidebar").get_by_role("link", name="Oplog").click()
+    page.locator("#oplog-tbody").wait_for()
+    form = page.locator("form[action='/oplog']")
+    form.locator("input[name=ns]").fill("browseroplog.entries")
+    form.get_by_role("button", name="Apply").click()
+    page.wait_for_url(re.compile(r"ns=browseroplog\.entries"))
+    rows = page.locator("#oplog-tbody tr")
+    assert [one.strip() for one in rows.locator(".badge").all_text_contents()] == [
+        "d",
+        "i",
+        "i",
+        "i",
+    ]
+    form.locator("input[name=op][value=d]").check()
+    form.locator("select[name=limit]").select_option("500")
+    form.get_by_role("button", name="Apply").click()
+    page.wait_for_url(re.compile(r"op=d"))
+    assert "limit=500" in page.url
+    assert rows.count() == 1
+    assert form.locator("input[name=op][value=d]").is_checked()
+    assert not form.locator("input[name=op][value=i]").is_checked()
+    # An entry written now arrives by itself, under the same filter.
+    coll.delete_one({"_id": 1})
+    coll.insert_one({"_id": 9})
+    rows.nth(1).wait_for(timeout=10_000)
+    assert rows.count() == 2
+    rows.first.locator("summary").click()
+    entry = json.loads(rows.first.locator("pre.doc-body").text_content())
+    assert entry["op"] == "d" and entry["ns"] == "browseroplog.entries"
+    assert entry["o"] == {"_id": {"$numberInt": "1"}}
+    assert set(entry["ts"]) == {"$timestamp"}
+    # An insert's document is text.
+    page.goto(f"{console.base}/oplog?ns=browseroplog.entries&op=i")
+    rows.first.locator("summary").click()
+    shown = json.loads(rows.last.locator("pre.doc-body").text_content())
+    assert shown["o"]["note"] == "<b>in the oplog</b>"
+    assert shown["o"]["big"] == {"$numberLong": str(2**40)}
+    assert page.locator("#oplog-tbody b").count() == 0
+    assert tab.writes == []
+
+
+def test_the_profiler_page_sets_the_level_and_shows_the_entries(tab: Tab, console: Server) -> None:
+    db = console.client["browserprof"]
+    db["things"].insert_one({"_id": 1})
+    start = db.command("profile", -1)
+    page = tab.page
+    open_console(tab, console)
+    page.locator("aside.sidebar").get_by_role("link", name="Profiler").click()
+    switch = page.locator("form[action='/profiler'][method=get]")
+    switch.locator("input[name=db]").fill("browserprof")
+    switch.get_by_role("button", name="Switch").click()
+    page.wait_for_url(f"{console.base}/profiler?db=browserprof")
+    form = page.locator("form[method=post][action^='/profiler']")
+    assert form.locator("select[name=level]").input_value() == "0"
+    assert form.locator("input[name=slowms]").input_value() == str(start["slowms"])
+    try:
+        form.locator("select[name=level]").select_option("2")
+        form.get_by_role("button", name="Apply").click()
+        page.wait_for_url(re.compile("notice="))
+        assert (
+            page.locator(".notice").text_content().strip()
+            == "Profiling level of browserprof set to 2."
+        )
+        assert tab.writes == [("POST", "/profiler?db=browserprof", 303)], tab.writes
+        assert db.command("profile", -1)["was"] == 2
+        assert form.locator("select[name=level]").input_value() == "2"
+
+        markup = '<img src=x onerror="window.__pwned = 4">'
+        assert db["things"].find_one({"note": markup}) is None
+        with pytest.raises(pymongo.errors.OperationFailure):
+            db["things"].find_one({"$nope": 1})
+        page.goto(f"{console.base}/profiler?db=browserprof")
+        rows = page.locator("#profile-tbody tr")
+        failed = rows.filter(has=page.locator(".badge-error"))
+        assert failed.count() == 1
+        assert "unknown top level operator: $nope" in failed.locator(".badge-error").get_attribute(
+            "title"
+        )
+        entries = [json.loads(text) for text in rows.locator("pre.doc-body").all_text_contents()]
+        assert {"note": markup} in [entry["command"].get("filter") for entry in entries]
+        assert page.locator("#profile-tbody img").count() == 0
+
+        # Refused by the server: its words, and what was typed.
+        form.locator("input[name=sample_rate]").fill("2")
+        form.get_by_role("button", name="Apply").click()
+        page.locator("div.error").wait_for()
+        assert tab.writes[1] == ("POST", "/profiler?db=browserprof", 400), tab.writes
+        with pytest.raises(pymongo.errors.OperationFailure) as said:
+            db.command("profile", 2, sampleRate=2.0)
+        assert page.locator("div.error").text_content().strip() == said.value.details["errmsg"]
+        assert form.locator("input[name=sample_rate]").input_value() == "2"
+
+        form.locator("input[name=sample_rate]").fill("")
+        form.locator("select[name=level]").select_option("0")
+        form.get_by_role("button", name="Apply").click()
+        page.wait_for_url(re.compile("notice="))
+        assert db.command("profile", -1)["was"] == 0
+        not_pwned(tab)
+    finally:
+        db.command("profile", 0, slowms=start["slowms"], sampleRate=start["sampleRate"])
+
+
+def role_box(scope: Any, label: str) -> Any:
+    """The box of the role labelled exactly `label`."""
+    return (
+        scope.locator("label.checkbox-label")
+        .filter(has=scope.page.get_by_text(label, exact=True))
+        .locator("input[type=checkbox]")
+    )
+
+
+def test_a_user_is_created_changed_and_dropped(tab: Tab, console: Server) -> None:
+    client = console.client
+    name = "ann " + HOSTILE_INDEX
+    first, second = "br0wser-Pw!first", "br0wser-Pw!second"
+    page = tab.page
+    open_console(tab, console)
+    page.locator("aside.sidebar").get_by_role("link", name="Users").click()
+    switch = page.locator("form[action='/users'][method=get]")
+    switch.locator("input[name=db]").fill("browserusers")
+    switch.get_by_role("button", name="Switch").click()
+    page.wait_for_url(f"{console.base}/users?db=browserusers")
+    assert "Access control is off" in page.locator("#auth-off").text_content()
+
+    form = page.locator("form[method=post][action^='/users']")
+    password = form.locator("input[name=password]")
+    assert password.get_attribute("type") == "password"
+    assert password.get_attribute("autocomplete") == "new-password"
+    form.locator("input[name=username]").fill(name)
+    password.fill(first)
+    role_box(form, "read").check()
+    form.get_by_role("button", name="Create user").click()
+    page.wait_for_url(re.compile("notice="))
+    assert page.locator(".notice").text_content().strip() == f"Created user {name}."
+    assert tab.writes == [("POST", "/users?db=browserusers", 303)], tab.writes
+    assert first not in page.url and first not in page.content()
+    its = row(tab, "ann ")
+    assert its.locator("td").first.text_content().strip() == name
+    assert its.locator(".badge").all_text_contents() == ["read@browserusers"]
+    assert can_log_in(console, "browserusers", name, first)
+
+    # The same name again: the server's refusal, the name still there, and
+    # no password in the form or anywhere on the page.
+    form.locator("input[name=username]").fill(name)
+    password.fill(second)
+    form.get_by_role("button", name="Create user").click()
+    page.locator("div.error").wait_for()
+    assert tab.writes[1] == ("POST", "/users?db=browserusers", 400), tab.writes
+    assert "already exists" in page.locator("div.error").text_content()
+    assert form.locator("input[name=username]").input_value() == name
+    assert password.input_value() == ""
+    assert second not in page.content()
+    assert not can_log_in(console, "browserusers", name, second)
+
+    # The password, in its modal: both fields must agree.
+    its.get_by_role("button", name="Password").click()
+    new = page.locator("#modal input[name=password]")
+    again = page.locator("#modal input[name=confirm]")
+    new.wait_for()
+    assert new.get_attribute("type") == again.get_attribute("type") == "password"
+    assert (
+        new.get_attribute("autocomplete") == again.get_attribute("autocomplete") == "new-password"
+    )
+    new.fill(second)
+    again.fill("something else")
+    with page.expect_response(lambda reply: reply.request.method == "POST"):
+        page.locator("#modal").get_by_role("button", name="Save").click()
+    page.locator("#modal .error").wait_for()
+    assert page.locator("#modal .error").text_content().strip() == "Passwords do not match."
+    assert new.input_value() == "" and again.input_value() == ""
+    assert second not in page.content()
+    new.fill(second)
+    again.fill(second)
+    page.locator("#modal").get_by_role("button", name="Save").click()
+    new.wait_for(state="detached")
+    assert [(m, s) for m, _, s in tab.writes[2:]] == [("POST", 400), ("POST", 200)], tab.writes
+    assert tab.write_headers[3].get("x-admin-token") == console.token
+    assert can_log_in(console, "browserusers", name, second)
+    assert not can_log_in(console, "browserusers", name, first)
+    assert second not in page.content()
+
+    # The roles: what is ticked when Apply is pressed. The browser is then
+    # sent to the listing, not told to reload the page it is on: that page
+    # is the reply to the create form refused above, and a reload would
+    # post that form again (the counts of `tab.writes` below would move).
+    its.get_by_role("button", name="Roles").click()
+    modal = page.locator("#modal")
+    role_box(modal, "read@browserusers").wait_for()
+    assert role_box(modal, "read@browserusers").is_checked()
+    assert not role_box(modal, "dbOwner@browserusers").is_checked()
+    role_box(modal, "read@browserusers").uncheck()
+    role_box(modal, "dbOwner@browserusers").check()
+    modal.locator("input[name=more_roles]").fill('[{"role": "read", "db": "ledger"}]')
+    with page.expect_navigation():
+        modal.get_by_role("button", name="Apply").click()
+    assert page.url == f"{console.base}/users?db=browserusers"
+    assert tab.writes[4][0::2] == ("POST", 200), tab.writes
+    assert len(tab.writes) == 5, tab.writes
+    (found,) = client["browserusers"].command("usersInfo", name)["users"]
+    assert sorted((role["role"], role["db"]) for role in found["roles"]) == [
+        ("dbOwner", "browserusers"),
+        ("read", "ledger"),
+    ]
+    assert sorted(its.locator(".badge").all_text_contents()) == [
+        "dbOwner@browserusers",
+        "read@ledger",
+    ]
+    assert can_log_in(console, "browserusers", name, second)
+
+    # Dropped behind its typed name.
+    its.get_by_role("button", name="Drop").click()
+    drop = confirm_behind(tab, name, "Drop user")
+    assert "logged in as" not in page.locator("#modal").text_content()
+    with page.expect_navigation():
+        drop.click()
+    assert tab.writes[5][0::2] == ("DELETE", 200), tab.writes
+    assert len(tab.writes) == 6, tab.writes
+    assert tab.write_headers[5].get("x-admin-token") == console.token
+    assert client["browserusers"].command("usersInfo", 1)["users"] == []
+    assert page.locator("#users-table").get_by_text("No users on this database.").count() == 1
+    assert page.url == f"{console.base}/users?db=browserusers"
+    not_pwned(tab)
+    kept = [str(entry) for entry in client["local"]["secantus.adminQueryHistory"].find()]
+    assert not [entry for entry in kept if first in entry or second in entry]
+
+
+def test_a_role_is_created_changed_and_dropped(tab: Tab, console: Server) -> None:
+    db = console.client["browserroles"]
+    name = "aud " + HOSTILE_INDEX
+    privileges = [
+        {"resource": {"db": "browserroles", "collection": "c"}, "actions": ["find", "insert"]}
+    ]
+
+    def the_role() -> dict[str, Any]:
+        (role,) = db.command("rolesInfo", name, showPrivileges=True)["roles"]
+        return role
+
+    page = tab.page
+    open_console(tab, console, "/users?db=browserroles")
+    page.locator("nav.breadcrumb").get_by_role("link", name="Roles").click()
+    page.wait_for_url(f"{console.base}/roles?db=browserroles")
+    # The server's own roles are listed, with nothing to change them.
+    read = row(tab, "readWrite")
+    assert "built-in" in read.locator("td").first.text_content()
+    assert read.get_by_role("button").count() == 0
+    read.locator("summary").click()
+    assert "insert" in read.locator(".action-pill").all_text_contents()
+
+    page.locator("summary", has_text="+ New role").click()
+    form = page.locator("form[method=post][action^='/roles']")
+    form.locator("input[name=name]").fill(name)
+    form.locator("textarea[name=privileges]").fill(json.dumps(privileges))
+    form.locator("input[name=roles]").fill('["read"]')
+    form.get_by_role("button", name="Create role").click()
+    page.wait_for_url(re.compile("notice="))
+    assert page.locator(".notice").text_content().strip() == f"Created role {name}."
+    assert tab.writes == [("POST", "/roles?db=browserroles", 303)], tab.writes
+    made = the_role()
+    assert made["privileges"] == privileges
+    assert made["roles"] == [{"role": "read", "db": "browserroles"}]
+    its = row(tab, "aud ")
+    assert its.locator("td").first.locator("code").text_content() == name
+    assert its.locator("td").nth(1).locator(".badge").all_text_contents() == ["read@browserroles"]
+    assert its.locator(".action-pill").all_text_contents() == ["find", "insert"]
+
+    # Edited: a refusal is the server's, in the modal, with what was typed.
+    its.get_by_role("button", name="Edit").click()
+    inherited = page.locator("#modal textarea[name=roles]")
+    inherited.wait_for()
+    assert json.loads(page.locator("#modal textarea[name=privileges]").input_value()) == privileges
+    assert json.loads(inherited.input_value()) == [{"role": "read", "db": "browserroles"}]
+    inherited.fill('["no-such-role"]')
+    with page.expect_response(lambda reply: reply.request.method == "POST"):
+        page.locator("#modal").get_by_role("button", name="Save").click()
+    page.locator("#modal .error").wait_for()
+    with pytest.raises(pymongo.errors.OperationFailure) as said:
+        db.command("updateRole", name, roles=["no-such-role"])
+    assert page.locator("#modal .error").text_content().strip() == said.value.details["errmsg"]
+    assert inherited.input_value() == '["no-such-role"]'
+    assert the_role() == made
+    inherited.fill('["readWrite"]')
+    with page.expect_navigation():
+        page.locator("#modal").get_by_role("button", name="Save").click()
+    assert [(m, s) for m, _, s in tab.writes[1:]] == [("POST", 400), ("POST", 200)], tab.writes
+    assert tab.write_headers[2].get("x-admin-token") == console.token
+    changed = the_role()
+    assert changed["roles"] == [{"role": "readWrite", "db": "browserroles"}]
+    assert changed["privileges"] == privileges
+    assert its.locator("td").nth(1).locator(".badge").all_text_contents() == [
+        "readWrite@browserroles"
+    ]
+
+    its.get_by_role("button", name="Drop").click()
+    drop = confirm_behind(tab, name, "Drop role")
+    with page.expect_navigation():
+        drop.click()
+    assert tab.writes[3][0::2] == ("DELETE", 200), tab.writes
+    assert db.command("rolesInfo", 1)["roles"] == []
+    assert row(tab, "aud ").count() == 0
+    not_pwned(tab)
+
+
+def test_under_auth_the_operations_pages_are_refused_and_a_user_drops_itself(
+    tab: Tab, secured: Server
+) -> None:
+    """`reader` gets the server's refusal on each page, with the console
+    around it and nothing asking again; a user who drops itself is sent to
+    the login."""
+    page = tab.page
+    log_in(tab, secured, "reader", "reader-pw")
+    for path in ("/connections", "/cursors", "/logs", "/oplog", "/profiler", "/users", "/roles"):
+        reply = page.goto(f"{secured.base}{path}")
+        assert reply.status == 403, path
+        assert (
+            page.locator("div.error").first.text_content().strip().startswith("not authorized")
+        ), path
+        assert page.locator("aside.sidebar").count() == 1, path
+        assert page.locator("[hx-trigger^='every']").count() == 0, path
+    page.locator("form[action='/logout'] button").click()
+    page.wait_for_url(f"{secured.base}/login")
+    del tab.writes[:]
+    del tab.write_headers[:]
+
+    with pymongo.MongoClient(
+        f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+    ) as root:
+        root.admin.command(
+            "createUser", "browser-boss", pwd="boss-pw", roles=[{"role": "root", "db": "admin"}]
+        )
+        try:
+            log_in(tab, secured, "browser-boss", "boss-pw")
+            page.goto(f"{secured.base}/users")
+            assert page.locator("#auth-off").count() == 0
+            its = row(tab, "browser-boss")
+            assert its.locator(".badge").all_text_contents() == ["root@admin"]
+            # Another user's row has no warning; its own has.
+            row(tab, "reader").get_by_role("button", name="Drop").click()
+            page.locator("#modal .confirm-input").wait_for()
+            assert "logged in as" not in page.locator("#modal").text_content()
+            page.locator("#modal").get_by_role("button", name="Cancel").click()
+            page.locator("#modal .confirm-input").wait_for(state="detached")
+            its.get_by_role("button", name="Drop").click()
+            drop = confirm_behind(tab, "browser-boss", "Drop user")
+            assert "the user you are logged in as" in " ".join(
+                page.locator("#modal").text_content().split()
+            )
+            drop.click()
+            page.wait_for_url(f"{secured.base}/login")
+            assert tab.writes[-1] == ("DELETE", "/users/admin/browser-boss", 200), tab.writes
+            names = [user["user"] for user in root.admin.command("usersInfo", 1)["users"]]
+            assert sorted(names) == ["reader", "root"]
+            # The session is over: a page asks for the login, and the
+            # password no longer logs in.
+            page.goto(f"{secured.base}/users")
+            assert page.url == f"{secured.base}/login"
+            page.locator("input[name=user]").fill("browser-boss")
+            page.locator("input[name=password]").fill("boss-pw")
+            page.get_by_role("button", name="Log in").click()
+            page.locator("div.error").wait_for()
+            assert "Authentication failed" in page.locator("main").text_content()
+        finally:
+            if root.admin.command("usersInfo", "browser-boss")["users"]:
+                root.admin.command("dropUser", "browser-boss")
+
+
+# --- slice 8: maintenance and backup ---------------------------------------
+
+#: A database name that would end a quoted string in a script expression.
+HOSTILE_DB = "x'||(__pwned=1)||'<b>"
+#: A collection name that is script and markup.
+HOSTILE_COLLECTION = 'x\' || (window.__pwned = 1) || \'"<img src=x onerror="window.__pwned=2">'
+
+
+def submit(tab: Tab, button: Any) -> int:
+    """Press a plain form's button; the status of the page that comes back
+    (after the redirect, if the form was carried out)."""
+    with tab.page.expect_navigation() as arrived:
+        button.click()
+    status: int = arrived.value.status
+    return status
+
+
+def notice(tab: Tab) -> str:
+    return " ".join(tab.page.locator("div.notice").text_content().split())
+
+
+def errors(tab: Tab) -> list[str]:
+    return [" ".join(text.split()) for text in tab.page.locator("div.error").all_text_contents()]
+
+
+def test_the_maintenance_buttons_run_their_commands(tab: Tab, console: Server) -> None:
+    page = tab.page
+    open_console(tab, console, "/maintenance")
+    assert page.locator("aside a.nav-current").text_content() == "Maintenance"
+    for button, path, said in (
+        ("Force checkpoint (fsync)", "/maintenance/fsync", "Checkpoint taken: fsync answered"),
+        ("Prune oplog", "/maintenance/prune-oplog", "Pruned "),
+        ("Prune TTL", "/maintenance/prune-ttl", "Deleted "),
+    ):
+        assert submit(tab, page.get_by_role("button", name=button)) == 200
+        assert notice(tab).startswith(said), button
+        assert page.url.startswith(f"{console.base}/maintenance?notice=")
+        assert tab.writes[-1] == ("POST", path, 303), tab.writes
+    # The token went in the form, where the page put it.
+    assert all("x-admin-token" not in headers for headers in tab.write_headers)
+
+    # A collection of this test's own: others in this file change `shop`.
+    things = console.client["upkeep-tools"]["things"]
+    things.drop()
+    things.insert_many([{"_id": i} for i in range(4)])
+    tools = page.locator("#collection-tools")
+    tools.locator("input[name=db]").fill("upkeep-tools")
+    tools.locator("input[name=coll]").fill("things")
+    assert submit(tab, tools.get_by_role("button", name="Validate")) == 200
+    assert page.locator("#tool-result-title .badge").text_content() == "valid"
+    reply = json.loads(page.locator("#tool-result").text_content())
+    assert reply["valid"] is True and reply["ns"] == "upkeep-tools.things"
+    assert reply["nrecords"] in ({"$numberLong": "4"}, {"$numberInt": "4"})
+    # The form keeps what was typed. Compact is refused until it is forced.
+    tools = page.locator("#collection-tools")
+    assert tools.locator("input[name=coll]").input_value() == "things"
+    assert submit(tab, tools.get_by_role("button", name="Compact")) == 400
+    assert errors(tab)[0].startswith("will not run compact on an active replica set primary")
+    assert page.locator("#tool-result").count() == 0
+    tools = page.locator("#collection-tools")
+    tools.locator("input[name=force]").check()
+    assert submit(tab, tools.get_by_role("button", name="Compact")) == 200
+    assert "bytesFreed" in json.loads(page.locator("#tool-result").text_content())
+    assert page.locator("#collection-tools input[name=force]").is_checked()
+
+    # A name that is markup is shown, in the field and in the refusal, as text.
+    tools = page.locator("#collection-tools")
+    tools.locator("input[name=coll]").fill(HOSTILE_COLLECTION)
+    assert submit(tab, tools.get_by_role("button", name="Validate")) == 400
+    assert HOSTILE_COLLECTION in errors(tab)[0]
+    assert page.locator("#collection-tools input[name=coll]").input_value() == HOSTILE_COLLECTION
+    not_pwned(tab)
+    assert things.count_documents({}) == 4
+
+
+def test_a_database_is_dropped_behind_its_typed_name(tab: Tab, console: Server) -> None:
+    page = tab.page
+    console.client[HOSTILE_DB]["c"].insert_one({"_id": 1})
+    open_console(tab, console, "/maintenance")
+    its = page.locator("#maintenance-databases tbody tr", has_text=HOSTILE_DB)
+    its.get_by_role("button", name="Drop database").click()
+    page.locator("#modal .confirm-input").wait_for()
+    assert HOSTILE_DB in page.locator("#modal").text_content()
+    page.locator("#modal").get_by_role("button", name="Cancel").click()
+    page.locator("#modal .confirm-input").wait_for(state="detached")
+    assert tab.writes == [] and HOSTILE_DB in console.client.list_database_names()
+
+    its.get_by_role("button", name="Drop database").click()
+    drop = confirm_behind(tab, HOSTILE_DB, "Drop database")
+    with page.expect_navigation(url=re.compile(r"/maintenance\?notice=")):
+        drop.click()
+    assert notice(tab) == f"dropDatabase run on {HOSTILE_DB}: the server answered ok."
+    assert len(tab.writes) == 1 and tab.writes[0][0] == "DELETE" and tab.writes[0][2] == 200
+    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert HOSTILE_DB not in console.client.list_database_names()
+    assert page.locator("#maintenance-databases tbody tr", has_text=HOSTILE_DB).count() == 0
+    assert "shop" in console.client.list_database_names()
+    not_pwned(tab)
+
+    # One the server refuses: its words in the modal, which stays.
+    page.locator("#maintenance-databases tbody tr", has_text="local").get_by_role(
+        "button", name="Drop database"
+    ).click()
+    drop = confirm_behind(tab, "local", "Drop database")
+    drop.click()
+    refusal = page.locator("#modal div.error")
+    refusal.wait_for()
+    assert "Cannot drop 'local' database" in refusal.text_content()
+    assert tab.writes[-1][2] == 400
+    assert page.url.startswith(f"{console.base}/maintenance?notice=dropDatabase")
+
+
+def test_a_collection_is_dropped_behind_its_typed_namespace(tab: Tab, console: Server) -> None:
+    page = tab.page
+    made = console.client["upkeep"]
+    made[HOSTILE_COLLECTION].insert_one({"_id": 1})
+    made["kept"].insert_one({"_id": 1})
+    open_console(tab, console, "/maintenance")
+    form = page.locator("#drop-collection")
+    form.locator("input[name=db]").fill("upkeep")
+    form.locator("input[name=coll]").fill(HOSTILE_COLLECTION)
+    form.get_by_role("button", name="Drop collection").click()
+    drop = confirm_behind(tab, f"upkeep.{HOSTILE_COLLECTION}", "Drop collection")
+    assert tab.writes == [] and HOSTILE_COLLECTION in made.list_collection_names()
+    with page.expect_navigation(url=re.compile(r"/maintenance\?notice=")):
+        drop.click()
+    assert notice(tab) == f"Dropped collection upkeep.{HOSTILE_COLLECTION}."
+    assert made.list_collection_names() == ["kept"]
+    assert [(method, status) for method, _, status in tab.writes] == [("DELETE", 200)]
+    not_pwned(tab)
+
+
+def test_the_backup_page_writes_and_extracts_an_archive(
+    tab: Tab, console: Server, tmp_path: Any
+) -> None:
+    page = tab.page
+    before = list(console.client["shop"]["orders"].find().sort("_id"))
+    open_console(tab, console, "/backup")
+    assert page.locator("aside a.nav-current").text_content() == "Backup"
+    said = " ".join(page.locator("#server-paths").text_content().split())
+    assert "on the machine the server runs on, not on the one this browser is on" in said
+    # A recovery to a moment is a command to run, not a control.
+    recovery = page.locator("#pitr-restore")
+    assert "secantusd-mdb restore --source SOURCE" in recovery.text_content()
+    assert recovery.locator("form, button, input").count() == 0
+
+    archive = tmp_path / "it's a (store) & more.tar.gz"
+    form = page.locator("#backup-archive")
+    form.locator("input[name=output_path]").fill(str(archive))
+    assert submit(tab, form.get_by_role("button", name="Write backup archive")) == 200
+    assert notice(tab).startswith(f"Backup archive written to {archive} (")
+    assert archive.stat().st_size > 0
+    assert tab.writes[-1] == ("POST", "/backup/archive", 303)
+
+    target = tmp_path / "restored"
+    form = page.locator("#restore-archive")
+    form.locator("input[name=archive_path]").fill(str(archive))
+    form.locator("input[name=target_dir]").fill(str(target))
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 200
+    assert notice(tab).startswith("Extracted ") and "This server is unchanged" in notice(tab)
+    assert any(target.iterdir())
+
+    # Again: the directory is not empty, and the server says so. The form
+    # keeps the paths; over the files only with the box and the directory
+    # typed a second time.
+    form = page.locator("#restore-archive")
+    form.locator("input[name=archive_path]").fill(str(archive))
+    form.locator("input[name=target_dir]").fill(str(target))
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 400
+    assert "target directory is not empty" in errors(tab)[0]
+    form = page.locator("#restore-archive")
+    assert form.locator("input[name=archive_path]").input_value() == str(archive)
+    assert form.locator("input[name=target_dir]").input_value() == str(target)
+    form.locator("input[name=allow_existing]").check()
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 400
+    assert errors(tab)[0].startswith("To extract over a directory that is not empty, type")
+    form = page.locator("#restore-archive")
+    assert form.locator("input[name=allow_existing]").is_checked()
+    form.locator("input[name=confirm_target]").fill(str(target))
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 200
+    assert notice(tab).startswith("Extracted ")
+
+    # A path that is markup: the refusal and the field show it as text.
+    hostile = str(tmp_path / '<img src=x onerror="window.__pwned=1">' / "x.tar.gz")
+    form = page.locator("#backup-archive")
+    form.locator("input[name=output_path]").fill(hostile)
+    assert submit(tab, form.get_by_role("button", name="Write backup archive")) == 400
+    assert len(errors(tab)) == 1 and page.locator("div.notice").count() == 0
+    assert page.locator("#backup-archive input[name=output_path]").input_value() == hostile
+    not_pwned(tab)
+
+    pitr = tmp_path / "pitr"
+    form = page.locator("#base-snapshot")
+    form.locator("input[name=archive_dir]").fill(str(pitr))
+    assert submit(tab, form.get_by_role("button", name="Take base snapshot")) == 200
+    assert notice(tab).startswith("Base snapshot written to ")
+    assert [path.name.startswith("base-") for path in pitr.iterdir()] == [True]
+    # The server went on serving what it served.
+    assert list(console.client["shop"]["orders"].find().sort("_id")) == before
+
+
+def test_under_auth_a_reader_is_refused_maintenance_and_backup_on_the_page(
+    tab: Tab, secured: Server, tmp_path: Any
+) -> None:
+    page = tab.page
+    log_in(tab, secured, "reader", "reader-pw")
+    del tab.writes[:]
+    assert page.goto(f"{secured.base}/maintenance").status == 200
+    assert submit(tab, page.get_by_role("button", name="Force checkpoint (fsync)")) == 403
+    assert errors(tab)[0].startswith("not authorized on admin to execute command { fsync: ")
+    assert page.locator("aside.sidebar").count() == 1 and page.locator("div.notice").count() == 0
+
+    # A drop from the modal: the refusal in the modal, and nothing dropped.
+    page.locator("#maintenance-databases tbody tr", has_text="shop").get_by_role(
+        "button", name="Drop database"
+    ).click()
+    confirm_behind(tab, "shop", "Drop database").click()
+    refusal = page.locator("#modal div.error")
+    refusal.wait_for()
+    assert refusal.text_content().strip().startswith("not authorized on shop to execute command")
+    assert tab.writes[-1] == ("DELETE", "/maintenance/databases/shop", 403)
+
+    assert page.goto(f"{secured.base}/backup").status == 200
+    assert "reader@admin" in page.locator("#server-paths").text_content()
+    archive = tmp_path / "readers.tar.gz"
+    form = page.locator("#backup-archive")
+    form.locator("input[name=output_path]").fill(str(archive))
+    assert submit(tab, form.get_by_role("button", name="Write backup archive")) == 403
+    assert errors(tab)[0].startswith(
+        "not authorized on admin to execute command { secantusAdmin.backupArchive: "
+    )
+    assert page.locator("#backup-archive input[name=output_path]").input_value() == str(archive)
+    assert not archive.exists()
+    with pymongo.MongoClient(
+        f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+    ) as root:
+        assert root["shop"]["orders"].count_documents({}) == 3
+
+
+# --- slice 9: schema sampling and the geo plot ------------------------------
+
+#: A field name and an `_id` that would run if either were ever markup.
+PWN_FIELD = '<img src=x onerror="window.__pwned=1">'
+PWN_ID = '"></title></svg><script>window.__pwned=1</script><img src=x onerror="window.__pwned=1">'
+
+
+def requests_of(tab: Tab) -> list[str]:
+    """Record the address of every request the tab makes from now on."""
+    asked: list[str] = []
+    tab.page.on("request", lambda request: asked.append(request.url))
+    return asked
+
+
+def only_the_console(asked: list[str], srv: Server) -> None:
+    """Every request went to the console: no tile server, no CDN, no font."""
+    assert asked, "the page made no request at all"
+    elsewhere = [url for url in asked if not url.startswith(f"{srv.base}/")]
+    assert elsewhere == [], elsewhere
+
+
+def schema_paths(tab: Tab) -> dict[str, str]:
+    """Each row of the schema table: its path as shown, to its types."""
+    rows = tab.page.locator("#schema-paths tbody tr")
+    found = {}
+    for index in range(rows.count()):
+        cells = rows.nth(index).locator("td")
+        path = " ".join(cells.nth(0).text_content().replace("›", " › ").split())
+        found[path] = " ".join(cells.nth(2).text_content().split())
+    return found
+
+
+def test_the_schema_page_samples_a_collection_and_the_size_is_chosen(
+    tab: Tab, console: Server
+) -> None:
+    from bson.decimal128 import Decimal128
+    from bson.int64 import Int64
+
+    things = console.client["surveyed"]["things"]
+    things.insert_many(
+        [
+            {"_id": 1, "n": 1, "at": {"city": "x"}, "tags": ["a", Int64(2)]},
+            {"_id": 2, "n": Int64(2), PWN_FIELD: {"a.b": 1}},
+            {"_id": 3, "n": 2.5},
+            {"_id": 4, "n": Decimal128("1.5"), "</td><script>window.__pwned=1</script>": 1},
+        ]
+    )
+    page = tab.page
+    asked = requests_of(tab)
+    open_console(tab, console, "/db/surveyed/things")
+    with page.expect_navigation():
+        page.get_by_role("link", name="Schema", exact=True).click()
+    assert page.url == f"{console.base}/db/surveyed/things/schema"
+    assert page.locator("#schema-summary strong").first.text_content() == "4"
+    assert schema_paths(tab) == {
+        "</td><script>window.__pwned=1</script>": "int (1)",
+        f"{PWN_FIELD}": "object (1)",
+        f"{PWN_FIELD} › a.b": "int (1)",
+        "_id": "int (4)",
+        "at": "object (1)",
+        "at › city": "string (1)",
+        # BSON's four numbers, not JavaScript's one.
+        "n": "decimal (1) double (1) int (1) long (1)",
+        "tags": "array (1)",
+        "tags › [ ]": "long (1) string (1)",
+    }
+    # The names are text: no element was made of one.
+    assert page.locator("#schema-paths img, #schema-paths script").count() == 0
+    not_pwned(tab)
+
+    # The size is one of a short list, and "Sample again" asks for it.
+    size = page.locator("#schema-sample select[name=size]")
+    assert size.input_value() == "100"
+    assert [option.get_attribute("value") for option in size.locator("option").all()] == [
+        "100",
+        "500",
+        "1000",
+    ]
+    size.select_option("500")
+    with page.expect_navigation():
+        page.locator("#schema-sample").get_by_role("button", name="Sample again").click()
+    assert page.url == f"{console.base}/db/surveyed/things/schema?size=500"
+    assert page.locator("#schema-sample select[name=size]").input_value() == "500"
+    assert len(schema_paths(tab)) == 9
+    # The page's links: back to the documents, and on to the plot.
+    with page.expect_navigation():
+        page.locator(".page-actions").get_by_role("link", name="Geo", exact=True).click()
+    assert page.url == f"{console.base}/db/surveyed/things/geo"
+    assert page.locator("#geo-no-index").count() == 1 and page.locator("svg#geo-plot").count() == 0
+    not_pwned(tab)
+    assert tab.writes == []
+    only_the_console(asked, console)
+
+
+def test_the_geo_page_plots_the_geometries_and_asks_nothing_of_anywhere_else(
+    tab: Tab, console: Server
+) -> None:
+    places = console.client["surveyed"]["places"]
+    places.create_index([("loc", "2dsphere")])
+    places.create_index([("legacy", "2d")])
+    places.insert_many(
+        [
+            {"_id": 1, "loc": {"type": "Point", "coordinates": [-73.97, 40.77]}},
+            {
+                "_id": 2,
+                "loc": {"type": "LineString", "coordinates": [[-74.0, 40.7], [-73.9, 40.8]]},
+            },
+            {
+                "_id": 3,
+                "loc": {
+                    "type": "Polygon",
+                    "coordinates": [[[-74.0, 40.7], [-74.0, 40.8], [-73.9, 40.8], [-74.0, 40.7]]],
+                },
+            },
+            {
+                "_id": PWN_ID,
+                "loc": {
+                    "type": "Point",
+                    "coordinates": [-73.95, 40.75],
+                    "name": "</script><script>window.__pwned=1</script>",
+                    "onload": "window.__pwned=1",
+                },
+            },
+            {"_id": 5, "legacy": [10, 20]},
+            {"_id": 6, "legacy": {"x": 11, "y": 21}},
+        ]
+    )
+    page = tab.page
+    asked = requests_of(tab)
+    open_console(tab, console, "/db/surveyed/places")
+    with page.expect_navigation():
+        page.get_by_role("link", name="Geo", exact=True).click()
+    assert page.url == f"{console.base}/db/surveyed/places/geo"
+    assert "This is a plot, not a map." in page.locator("#geo-not-a-map").text_content()
+    plot = page.locator("svg#geo-plot")
+    assert plot.is_visible()
+    assert plot.locator("circle.geo-point").count() == 2
+    assert plot.locator("polyline.geo-line").count() == 1
+    assert plot.locator("path.geo-polygon").count() == 1
+    assert plot.locator("line.geo-grid").count() > 0
+    # The plot holds shapes, grid lines, labels and titles, and nothing a
+    # document brought with it.
+    kinds = plot.evaluate("svg => [...new Set([...svg.querySelectorAll('*')].map(e => e.tagName))]")
+    assert sorted(kinds) == ["circle", "line", "path", "polyline", "text", "title"]
+    handlers = plot.evaluate(
+        "svg => [svg, ...svg.querySelectorAll('*')].flatMap(e => e.getAttributeNames())"
+        ".filter(name => name.startsWith('on') || name === 'href')"
+    )
+    assert handlers == []
+    # A shape says whose it is, as text.
+    titles = [title.text_content() for title in plot.locator("title").all()]
+    assert titles == ["3", "2", "1", PWN_ID]
+    assert page.locator("main script, main img, main iframe").count() == 0
+    not_pwned(tab)
+
+    # The table lists the documents drawn, each a link to its page.
+    listed = page.locator("#geo-features tbody tr")
+    assert listed.count() == 4
+    assert [" ".join(listed.nth(i).text_content().split()) for i in range(4)] == [
+        "1 Point 1",
+        "2 LineString 2",
+        "3 Polygon 4",
+        f"{PWN_ID} Point 1",
+    ]
+
+    # The field is one of the collection's geo indexes; the size, one of a
+    # short list. "Sample again" asks for both.
+    field_choice = page.locator("#geo-sample select[name=field]")
+    assert [option.get_attribute("value") for option in field_choice.locator("option").all()] == [
+        "loc",
+        "legacy",
+    ]
+    size = page.locator("#geo-sample select[name=size]")
+    assert size.input_value() == "200"
+    assert [option.get_attribute("value") for option in size.locator("option").all()] == [
+        "100",
+        "200",
+        "500",
+        "1000",
+    ]
+    field_choice.select_option("legacy")
+    size.select_option("1000")
+    with page.expect_navigation():
+        page.locator("#geo-sample").get_by_role("button", name="Sample again").click()
+    assert page.url == f"{console.base}/db/surveyed/places/geo?field=legacy&size=1000"
+    assert page.locator("#geo-sample select[name=field]").input_value() == "legacy"
+    assert page.locator("#geo-sample select[name=size]").input_value() == "1000"
+    assert page.locator("svg#geo-plot circle.geo-point").count() == 2
+    assert page.locator("#geo-summary strong").first.text_content() == "6"
+
+    # A listed document's link is its page.
+    with page.expect_navigation():
+        page.locator("#geo-features tbody tr").first.get_by_role("link").click()
+    assert "/db/surveyed/places/docs/" in page.url
+    assert page.locator("aside.sidebar").count() == 1
+    not_pwned(tab)
+    assert tab.writes == []
+    only_the_console(asked, console)
+
+
+def test_under_auth_a_reader_is_refused_the_schema_and_geo_of_what_it_cannot_read(
+    tab: Tab, secured: Server
+) -> None:
+    with pymongo.MongoClient(
+        f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+    ) as root:
+        for name in ("shop", "ledger"):
+            root[name]["sites"].create_index([("loc", "2dsphere")])
+            root[name]["sites"].insert_one({"_id": 1, "loc": [1, 2], "hidden-field": 1})
+    page = tab.page
+    asked = requests_of(tab)
+    log_in(tab, secured, "reader", "reader-pw")
+    assert page.goto(f"{secured.base}/db/shop/sites/schema").status == 200
+    assert "hidden-field" in schema_paths(tab)
+    assert page.goto(f"{secured.base}/db/shop/sites/geo").status == 200
+    assert page.locator("svg#geo-plot circle.geo-point").count() == 1
+    for kind, command in (("schema", "aggregate"), ("geo", "listIndexes")):
+        assert page.goto(f"{secured.base}/db/ledger/sites/{kind}").status == 403
+        refusal = page.locator("div.error").text_content().strip()
+        assert refusal.startswith(
+            f'not authorized on ledger to execute command {{ {command}: "sites"'
+        ), refusal
+        assert page.locator("aside.sidebar").count() == 1
+        assert page.locator("svg#geo-plot, #schema-paths").count() == 0
+        assert "hidden-field" not in page.content()
+    only_the_console(asked, secured)

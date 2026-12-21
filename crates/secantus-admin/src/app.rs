@@ -474,7 +474,31 @@ impl App {
     }
 
     fn written(&self, request: &Request, visit: &Visit, form: &[(String, String)]) -> Response {
+        // A user who drops themselves has no session left to come back to:
+        // the server would refuse that connection's next command. The
+        // session ends here, and the browser is sent to the login.
+        let own = visit.login.is_some_and(|login| {
+            Pages::user_dropped_by(request)
+                .is_some_and(|(db, user)| db == login.db && user == login.user)
+        });
         match self.pages.write(request, visit, form) {
+            Some(Ok(response)) if own && response.status == 200 => {
+                if let Some(id) = request.cookie(session::COOKIE_NAME) {
+                    self.sessions.end(&id);
+                }
+                log::info!("admin console: a user dropped themselves; their session is over");
+                // To the script that asked (the modal's button): a reply it
+                // reads, not a redirect its request would follow unseen.
+                Response::html(200, String::new())
+                    .with_header("HX-Redirect", "/login")
+                    .with_header(
+                        "Set-Cookie",
+                        &format!(
+                            "{}=; Max-Age=0; HttpOnly; Path=/; SameSite=Strict",
+                            session::COOKIE_NAME
+                        ),
+                    )
+            }
             Some(Ok(response)) => response,
             Some(Err(error)) => self.failed(request, visit, &error),
             None => self.method_not_allowed(request, visit),

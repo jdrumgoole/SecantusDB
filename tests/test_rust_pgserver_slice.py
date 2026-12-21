@@ -657,6 +657,155 @@ def test_scalar_array_any_all(home: Path) -> None:
         assert exc.value.diag.sqlstate == "42883"
 
 
+def test_an_untyped_array_over_an_integer_key_is_read_as_integers(home: Path) -> None:
+    """`id <op> ANY / ALL ('{...}')` over an integer primary key.
+
+    The key is stored as `_id`, and the untyped literal's element type was
+    looked up under the column's name, missed, and parsed as `text`: every
+    comparison met strings, and `= ANY` returned no row, `<> ALL` every
+    row. Each answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE ak (id int PRIMARY KEY, s text)")
+        cur.execute("INSERT INTO ak SELECT g, 's' || g FROM generate_series(1, 6) g")
+        for where, want in [
+            ("id = any('{1,3}')", [1, 3]),
+            ("id <> all('{1,3}')", [2, 4, 5, 6]),
+            ("id < any('{2,4}')", [1, 2, 3]),
+            ("id = all('{3,3}')", [3]),
+            ("id > all('{5,2}')", [6]),
+            ("id = any('{}')", []),
+        ]:
+            cur.execute(f"SELECT id FROM ak WHERE {where} ORDER BY id")
+            assert [r[0] for r in cur.fetchall()] == want, where
+
+
+def test_boolean_tests_and_equalities_return_postgresqls_rows(home: Path) -> None:
+    """`IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column, lowered to
+    its comparison with the BooleanTest beside it as a `$comment`, and the
+    equalities `simplify_boolean_equality` folds, over NULLs, an absent
+    field, an index on the column, a join, an UPDATE and a DELETE. Each
+    answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    with _Server(home) as server, server.connect() as conn:
+        conn.autocommit = True
+        cur = conn.cursor()
+        for sql, want in [
+            ("create table r (a int primary key, t bool, u int)", None),
+            (
+                "insert into r select g, case when g % 4 = 0 then null else g % 3 = 0 end, g"
+                " from generate_series(1, 40) g",
+                None,
+            ),
+            ("insert into r (a, u) values (101, 1), (102, 2)", None),
+            ("create table ri (a int primary key, t bool)", None),
+            ("create index ri_t on ri (t)", None),
+            (
+                "insert into ri select g, case when g % 5 = 0 then null else g % 2 = 0 end"
+                " from generate_series(1, 40) g",
+                None,
+            ),
+            ("select count(*) from r where t is true", "10"),
+            ("select count(*) from r where t is not true", "32"),
+            ("select count(*) from r where t is false", "20"),
+            ("select count(*) from r where t is not false", "22"),
+            ("select count(*) from r where t is unknown", "12"),
+            ("select count(*) from r where t is not unknown", "30"),
+            ("select count(*) from r where not (t is true)", "32"),
+            ("select count(*) from r where t is not true or a < 5", "33"),
+            ("select count(*) from r where t is unknown and u > 30", "3"),
+            ("select count(*) from r where (u > 20) = false", "22"),
+            ("select count(*) from r where (u > 20) <> true", "22"),
+            ("select count(*) from r where t = false or t is null", "32"),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where t is true",
+                "2,4,6,8,12,14,16,18,22,24,26,28,32,34,36,38",
+            ),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where t is not true",
+                "1,3,5,7,9,10,11,13,15,17,19,20,21,23,25,27,29,30,31,33,35,37,39,40",
+            ),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where t is unknown",
+                "5,10,15,20,25,30,35,40",
+            ),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where not t",
+                "1,3,7,9,11,13,17,19,21,23,27,29,31,33,37,39",
+            ),
+            (
+                "select count(*) from r join ri using (a) where r.t is not false and ri.t is true",
+                "10",
+            ),
+            ("update r set u = -u where t is not true", None),
+            ("select count(*) from r where u < 0", "32"),
+            ("delete from r where t is unknown", None),
+            ("select count(*) from r", "30"),
+            ("delete from ri where t is false", None),
+            ("select count(*) from ri", "24"),
+        ]:
+            cur.execute(sql)
+            if want is not None:
+                assert str(cur.fetchone()[0]) == want, sql
+
+
+def test_any_and_all_of_every_operator_return_postgresqls_rows(home: Path) -> None:
+    """`col op ANY / ALL (array)` of each comparison operator, over a key,
+    text, numeric and timestamp, with NULL and empty arrays, in a scan, an
+    ordered LIMIT, a join, an UPDATE and a DELETE. The lowering carries the
+    ScalarArrayOpExpr beside its comparisons as a `$comment`, which every
+    row passes; each answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    with _Server(home) as server, server.connect() as conn:
+        conn.autocommit = True
+        cur = conn.cursor()
+        for sql in [
+            "create table k (a int primary key, b text, n numeric, t timestamp)",
+            "insert into k select g, 'v' || (g % 10), g * 1.5, timestamp '2020-01-01'"
+            " + g * interval '1 hour' from generate_series(1, 300) g",
+            "create table j (x int, y text)",
+            "insert into j select g % 50, 'w' || g from generate_series(1, 100) g",
+            "analyze k",
+            "analyze j",
+        ]:
+            cur.execute(sql)
+        for sql, want in [
+            ("select count(*) from k where a < any('{3,5}')", 4),
+            ("select count(*) from k where a <= all(array[3,5])", 3),
+            ("select count(*) from k where b < any(array['v2','v1'])", 60),
+            ("select count(*) from k where b <> any(array['v2','v1'])", 300),
+            ("select count(*) from k where b > all(array['v2','v1'])", 210),
+            ("select count(*) from k where n > any(array[400, 449.5])", 34),
+            ("select count(*) from k where n < all(array[3, 4.5])", 1),
+            (
+                "select count(*) from k where t > any(array[timestamp '2020-01-12 10:00',"
+                " timestamp '2020-01-13'])",
+                26,
+            ),
+            ("select count(*) from k where a < any(array[3, null])", 2),
+            ("select count(*) from k where a < all(array[3, null])", 0),
+            ("select count(*) from k where a > any('{}')", 0),
+            ("select count(*) from k where a > all('{}')", 300),
+            (
+                "select count(*) from k join j on k.a = j.x"
+                " where k.a < any('{10,20}') and j.y > any(array['w5'])",
+                23,
+            ),
+            ("select count(*) from k where a < any('{3,5}') or b = 'v7'", 34),
+        ]:
+            cur.execute(sql)
+            assert cur.fetchone()[0] == want, sql
+        cur.execute("select a from k where a < any('{3,5}') order by a desc limit 2")
+        assert cur.fetchall() == [(4,), (3,)]
+        cur.execute("update k set b = 'zz' where a < any('{3,5}') and a >= all('{2}')")
+        cur.execute("select count(*) from k where b = 'zz'")
+        assert cur.fetchone()[0] == 3
+        cur.execute("delete from k where a > all(array[295, 290])")
+        cur.execute("select count(*) from k")
+        assert cur.fetchone()[0] == 295
+
+
 def test_client_encoding_transcodes_both_directions(home: Path) -> None:
     """`client_encoding` is honoured on the way IN as well as OUT.
 

@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="modal-meta">
+  The newest entries of <code>local.oplog.rs</code>, read with a
+  <code>find</code>: nothing tails it. The table refreshes every 5 seconds
+  with the filter below. Entries are canonical Extended JSON.
+</p>
+
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+
+<form class="filter-form" method="get" action="/oplog">
+  <div class="filter-controls">
+    <label>
+      Window
+      <select name="limit">
+        {% for n in windows %}
+          <option value="{{ n }}" {% if n == limit %}selected{% endif %}>last {{ n }}</option>
+        {% endfor %}
+        {% if limit not in windows %}
+          <option value="{{ limit }}" selected>last {{ limit }}</option>
+        {% endif %}
+      </select>
+    </label>
+    <fieldset class="checkbox-group">
+      <legend>op</legend>
+      {% for op in ops %}
+        <label class="checkbox-label" title="{{ op.label }}">
+          <input type="checkbox" name="op" value="{{ op.op }}"
+                 {% if op.checked %}checked{% endif %} />
+          <code>{{ op.op }}</code>
+        </label>
+      {% endfor %}
+    </fieldset>
+    <label>
+      ns contains
+      <input type="text" name="ns" value="{{ ns_query }}" placeholder="appdb.users" autocomplete="off" />
+    </label>
+    <div class="modal-actions">
+      <button type="submit">Apply</button>
+    </div>
+  </div>
+</form>
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>ts</th>
+      <th>wall</th>
+      <th>op</th>
+      <th>ns</th>
+      <th>entry</th>
+    </tr>
+  </thead>
+  {% include "partials/oplog_rows.html" %}
+</table>
+{% endblock %}

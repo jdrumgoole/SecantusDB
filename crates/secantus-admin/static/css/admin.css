@@ -1174,12 +1174,73 @@ body {
 
 /* Geo viewer map */
 
-.geo-map {
-  height: 60vh;
-  min-height: 400px;
+/* The geo plot: an SVG the server writes. Not a map: a plain grid. */
+
+.geo-plot {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 70vh;
+  margin: 12px 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+
+.geo-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.geo-grid-label {
+  fill: var(--muted);
+  font-size: 12px;
+}
+
+.geo-polygon {
+  fill: var(--accent);
+  fill-opacity: 0.2;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.geo-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.geo-point {
+  fill: var(--accent);
+  fill-opacity: 0.6;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.geo-polygon:hover,
+.geo-line:hover,
+.geo-point:hover {
+  fill-opacity: 0.9;
+  stroke-width: 3;
+}
+
+/* The schema page: a path, step by step. A name may be long, and is the
+   user's text: it wraps and never widens the table. */
+
+.schema-path {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 48rem;
+}
+
+.schema-path .sep {
+  margin: 0 4px;
+  color: var(--muted);
+}
+
+.schema-element {
+  color: var(--muted);
+  font-style: italic;
 }
 
 /* JSON pretty-printer tokens. Light by default, overridden in

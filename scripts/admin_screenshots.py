@@ -1,20 +1,26 @@
 #!/usr/bin/env python
-"""Capture the admin web UI's documentation screenshots.
+"""Capture the admin console's documentation screenshots.
 
-Boots a throwaway SecantusDB on a fixed loopback port, seeds it with a
-small fictional dataset, starts the admin FastAPI app headless, and
-drives Playwright over every page in the UI — clicking, filling and
-submitting where a static ``GET`` would only show an empty form. The
-PNGs land in ``docs/screenshots/``, which is the single source for all
-three surfaces that show them: ``docs/admin.md`` references them directly,
-``README.md`` links them on raw.githubusercontent, and the Pelican build
-copies its four out at build time (``website/tasks.py`` SITE_SCREENSHOTS).
+Starts a throwaway ``secantusd-mdb`` with its admin console
+(``--admin-port 0``) on a fixed loopback port, seeds it with a small
+fictional dataset over the wire, and drives Playwright over every page of
+the console: clicking, filling and submitting where a static ``GET`` would
+only show an empty form. The PNGs land in ``docs/screenshots/``, which is
+the single source for all three surfaces that show them: ``docs/admin.md``
+references them directly, ``README.md`` links one on
+raw.githubusercontent, and the Pelican build copies its four out at build
+time (``website/tasks.py`` SITE_SCREENSHOTS).
+
+The console photographed is the one built into the server binary
+(``crates/secantus-admin``), so the script needs a built ``secantusd-mdb``:
+``--binary PATH``, else ``SECANTUSDB_BIN``, else the newest of
+``crates/secantusdb/target/{release,debug}``.
 
 Everything the shots contain is synthetic: fictional customers,
 ``user@example.com`` addresses, and a storage path under a temp dir that
 is rewritten to ``/var/lib/secantus`` in the DOM before the shutter
 fires. No developer home directory, hostname or real data appears in a
-committed image.
+committed image, and neither does the console's token.
 
 Regenerate on every release (the ``secantusdb-release`` skill lists this
 as a mandatory pre-flight step)::
@@ -31,12 +37,16 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import os
+import re
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
-import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,13 +65,18 @@ DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "screenshots"
 # alternate port), see CLAUDE.md "Tooling".
 DEFAULT_SERVER_PORT = 27018
 
-# A fixed token keeps the URL bar out of the equation; the window never
-# shows it, but a stable value makes reruns reproducible.
-ADMIN_TOKEN = "screenshot-token"
+# The two lines `secantusd-mdb` prints when it is ready: where it listens,
+# and (with `--admin-port`) the address that opens its console. The token in
+# the second is made anew at each start; it is never printed by this script
+# and is scrubbed from every page before the shutter.
+_LISTENING = re.compile(r"listening on (\S+):(\d+)")
+_ADMIN = re.compile(r"admin console on (http://[^/\s]+)/\?t=(\S+)")
 
 # The seeded storage directory is a temp path; show users the path they
 # would actually see in a deployment instead.
 DISPLAY_STORAGE_PATH = "/var/lib/secantus"
+#: What the script's own clients give as their operating system's version.
+DISPLAY_OS_VERSION = "0"
 
 
 # --------------------------------------------------------------------------
@@ -229,12 +244,10 @@ def seed(uri: str) -> None:
             ("app_writer", [{"role": "readWrite", "db": "shop"}]),
             ("ops", [{"role": "clusterMonitor", "db": "admin"}]),
         ):
-            with contextlib.suppress(Exception):
-                admin_db.command("createUser", username, pwd="not-a-real-password", roles=roles)
+            admin_db.command("createUser", username, pwd="not-a-real-password", roles=roles)
 
         # Profiling on, then some traffic, so the Profiler page has rows.
-        with contextlib.suppress(Exception):
-            shop.command("profile", 2)
+        shop.command("profile", 2)
         for status in _STATUSES:
             shop["orders"].count_documents({"status": status})
         list(shop["orders"].find({"total": {"$gte": 200}}).sort("placed_at", DESCENDING).limit(20))
@@ -271,20 +284,18 @@ def seed(uri: str) -> None:
         # every later operation writes a profile document, and those inserts
         # drown the oplog and change-stream pages in traffic the reader
         # didn't cause and can't interpret.
-        with contextlib.suppress(Exception):
-            shop.command("profile", 0)
+        shop.command("profile", 0)
     finally:
         client.close()
 
 
 # --------------------------------------------------------------------------
-# Server + admin app lifecycle
+# Server lifecycle
 # --------------------------------------------------------------------------
 
 
 def _port_is_free(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((host, port))
         except OSError:
@@ -292,152 +303,132 @@ def _port_is_free(host: str, port: int) -> bool:
     return True
 
 
-class AdminHarness:
-    """Throwaway SecantusDB + headless admin app, torn down on exit."""
+def find_binary(named: Path | None) -> Path:
+    """The ``secantusd-mdb`` to photograph: the one named, else
+    ``SECANTUSDB_BIN``, else the newest build under ``crates/secantusdb``."""
+    suffix = ".exe" if sys.platform == "win32" else ""
+    if named is None and os.environ.get("SECANTUSDB_BIN"):
+        named = Path(os.environ["SECANTUSDB_BIN"])
+    if named is not None:
+        if not named.is_file():
+            raise SystemExit(f"{named} is not a file: no secantusd-mdb there")
+        return named
+    target = REPO_ROOT / "crates" / "secantusdb" / "target"
+    built = [
+        path
+        for path in (target / kind / f"secantusd-mdb{suffix}" for kind in ("release", "debug"))
+        if path.is_file()
+    ]
+    if not built:
+        raise SystemExit(
+            "no secantusd-mdb is built. Build one (./inv rust-binary-build), or name one "
+            "with --binary or SECANTUSDB_BIN."
+        )
+    return max(built, key=lambda path: path.stat().st_mtime)
 
-    def __init__(
-        self,
-        *,
-        server_port: int,
-        keep_data: bool,
-        checkout: Path | None = None,
-    ) -> None:
+
+class AdminHarness:
+    """A throwaway ``secantusd-mdb`` serving its console, torn down on exit."""
+
+    def __init__(self, *, server_port: int, keep_data: bool, binary: Path) -> None:
         self._server_port = server_port
         self._keep_data = keep_data
-        self._checkout = checkout
+        self._binary = binary
         self._data_dir = Path(tempfile.mkdtemp(prefix="secantus-shots-"))
-        self._backup_root = self._data_dir / "backups"
-        self._server: Any = None
-        self._uvicorn: Any = None
-        self._thread: threading.Thread | None = None
-        self.app: Any = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader: threading.Thread | None = None
+        self._log: Any = None
+        self._ready = threading.Event()
+        self._output: deque[str] = deque(maxlen=200)
+        self.server_uri = ""
         self.base_url = ""
+        self.token = ""
 
     @property
     def data_dir(self) -> Path:
         return self._data_dir
 
-    @property
-    def server_uri(self) -> str:
-        """URI of the throwaway server the admin app is pointed at."""
-        return str(self._server.uri)
-
     def start(self) -> None:
-        from secantus import SecantusDBServer
-
         if not _port_is_free("127.0.0.1", self._server_port):
             raise SystemExit(
                 f"127.0.0.1:{self._server_port} is already in use. Stop whatever is "
                 f"listening there, or pass --server-port to pick another. The port is "
                 f"fixed on purpose so the header badge is identical across reruns."
             )
-        self._server = SecantusDBServer(
-            port=self._server_port,
-            storage_path=str(self._data_dir / "storage"),
-            # A slow heartbeat keeps the oplog / change-stream pages alive
-            # without a wall of noop rows in the shot.
-            noop_heartbeat_seconds=10.0,
+        # The log goes to a file beside the store: a pipe nobody reads fills.
+        self._log = (self._data_dir / "server.log").open("w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            [
+                str(self._binary),
+                "--port",
+                str(self._server_port),
+                "--storage-path",
+                str(self._data_dir / "storage"),
+                # The console, on a free loopback port.
+                "--admin-port",
+                "0",
+                # A slow heartbeat keeps the oplog / change-stream pages alive
+                # without a wall of noop rows in the shot.
+                "--noop-heartbeat-seconds",
+                "10",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=self._log,
+            text=True,
+            errors="replace",
+            # Its own process group on Windows, so stop() can send it the
+            # Ctrl+Break that asks it to shut down.
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
         )
-        self._server.start()
-        seed(self._server.uri)
-        self._start_admin(self._server.uri)
+        self._reader = threading.Thread(target=self._drain, daemon=True, name="shots-server-out")
+        self._reader.start()
+        if not self._ready.wait(60.0) or not (self.server_uri and self.base_url):
+            said = "".join(self._output).replace(self.token or "\0", "<token>")
+            self.stop()
+            raise SystemExit(f"{self._binary} did not start with its admin console:\n{said}")
+        seed(self.server_uri)
 
-    def _start_admin(self, uri: str) -> None:
-        import uvicorn
-
-        from secantus.admin import create_app
-
-        self.app = create_app(
-            mongo_uri=uri,
-            token=ADMIN_TOKEN,
-            history_path=self._data_dir / "history.db",
-            backup_root=self._backup_root,
-        )
-        if self._checkout is not None:
-            self._serve_from_checkout(self._checkout)
-        config = uvicorn.Config(
-            self.app,
-            host="127.0.0.1",
-            port=0,
-            log_level="warning",
-            lifespan="on",
-        )
-        self._uvicorn = uvicorn.Server(config)
-        self._thread = threading.Thread(target=self._uvicorn.run, daemon=True, name="admin-uvicorn")
-        self._thread.start()
-
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            servers = getattr(self._uvicorn, "servers", None)
-            if self._uvicorn.started and servers:
-                port = servers[0].sockets[0].getsockname()[1]
-                self.base_url = f"http://127.0.0.1:{port}"
-                return
-            time.sleep(0.05)
-        raise SystemExit("the admin app did not start within 30s")
-
-    def _serve_from_checkout(self, checkout: Path) -> None:
-        """Render templates and serve /static from a source checkout.
-
-        A git worktree normally borrows the main checkout's venv, whose
-        editable install resolves ``secantus`` to the *other* tree — so UI
-        edits made in the worktree are invisible to the app under capture,
-        and the screenshots quietly document the wrong code. Both asset
-        roots are redirectable at runtime: every router renders through
-        ``app.state.templates_dir``, and the ``/static`` mount is an
-        ordinary route whose sub-app can be swapped.
-        """
-        from fastapi.staticfiles import StaticFiles
-
-        admin_pkg = checkout / "src" / "secantus" / "admin"
-        templates = admin_pkg / "templates"
-        static = admin_pkg / "static"
-        for path in (templates, static):
-            if not path.is_dir():
-                raise SystemExit(f"--from-checkout: {path} does not exist")
-        self.app.state.templates_dir = str(templates)
-        for route in self.app.routes:
-            if getattr(route, "name", None) == "static":
-                route.app = StaticFiles(directory=static)
-                break
-        else:  # pragma: no cover - the mount is created in create_app
-            raise SystemExit("--from-checkout: no /static mount found on the app")
-        print(f"serving templates + static from {checkout}")
-
-    def make_backups(self) -> None:
-        """Take two checkpoint archives so the Backup page lists prior runs.
-
-        ``list_backups`` walks the backup root for directories (mongodump
-        output) and ``*.tar.gz`` files (native ``secantusAdmin.backupArchive``
-        output); the native command is the one that needs no external
-        ``mongodump`` binary, so it's what the shot uses. Failures are
-        raised, not suppressed — a swallowed error here is how the page
-        ends up photographed empty.
-        """
-        from pymongo import MongoClient
-
-        self._backup_root.mkdir(parents=True, exist_ok=True)
-        client: MongoClient[dict[str, Any]] = MongoClient(self._server.uri)
-        try:
-            for name in ("nightly-2026-01-06.tar.gz", "nightly-2026-01-07.tar.gz"):
-                client["admin"].command(
-                    "secantusAdmin.backupArchive",
-                    outputPath=str(self._backup_root / name),
-                )
-        finally:
-            client.close()
+    def _drain(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        for line in self._proc.stdout:
+            self._output.append(line)
+            listening = _LISTENING.search(line)
+            if listening and not self.server_uri:
+                self.server_uri = f"mongodb://{listening.group(1)}:{listening.group(2)}/"
+            admin = _ADMIN.search(line)
+            if admin:
+                self.base_url, self.token = admin.group(1), admin.group(2)
+                self._ready.set()
+        self._ready.set()
 
     def stop(self) -> None:
-        if self._uvicorn is not None:
-            self._uvicorn.should_exit = True
-        if self._thread is not None:
-            self._thread.join(timeout=10.0)
-        if self.app is not None:
-            with contextlib.suppress(Exception):
-                self.app.state.mongo.close()
-        if self._server is not None:
-            with contextlib.suppress(Exception):
-                self._server.stop()
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            # A clean shutdown, as an operator's: SIGTERM, or Ctrl+Break on
+            # Windows, which the server takes as one.
+            if sys.platform == "win32":
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        if self._reader is not None:
+            self._reader.join(timeout=5)
+            self._reader = None
+        if self._log is not None:
+            self._log.close()
+            self._log = None
+        if proc is not None and proc.returncode != 0:
+            print(
+                f"secantusd-mdb exited with status {proc.returncode}; its log is "
+                f"{self._data_dir / 'server.log'}",
+                file=sys.stderr,
+            )
+            self._keep_data = True
         if self._keep_data:
             print(f"data kept at {self._data_dir}")
         else:
@@ -450,7 +441,7 @@ class AdminHarness:
 
 
 def _settle(page: Any, ms: int = 400) -> None:
-    """Let HTMX swaps / Alpine renders / Chart.js animations finish."""
+    """Let htmx swaps / Alpine renders / Chart.js animations finish."""
     page.wait_for_timeout(ms)
 
 
@@ -498,23 +489,26 @@ def _background_load(uri: str) -> Iterator[None]:
 
 
 def _dashboard(page: Any, harness: AdminHarness) -> None:
-    """Wait for the metrics socket, then let the charts fill under load."""
+    """Wait for the metrics feed, then let the charts fill under load."""
     page.wait_for_function(
         "() => document.querySelector('.connection-status')?.textContent.trim() === 'live'",
         timeout=15_000,
     )
     with _background_load(harness.server_uri):
-        # ~1 sample/second; a dozen gives the sparklines a readable shape.
+        # ~1 sample/second; a dozen gives the charts a readable shape.
         _settle(page, 13_000)
 
 
 def _run_query(page: Any) -> None:
-    page.fill('form[x-show="kind === \'find\'"] input[name="db"]', "shop")
-    page.fill('form[x-show="kind === \'find\'"] input[name="coll"]', "orders")
-    page.fill('form[x-show="kind === \'find\'"] textarea[name="filter"]', '{"status": "shipped"}')
-    page.fill('form[x-show="kind === \'find\'"] textarea[name="sort"]', '{"placed_at": -1}')
-    page.click('form[x-show="kind === \'find\'"] button[type="submit"]')
-    _settle(page, 1200)
+    find = page.locator("#query-find")
+    find.locator("[name=db]").fill("shop")
+    find.locator("[name=coll]").fill("orders")
+    find.locator("[name=filter]").fill('{"status": "shipped"}')
+    find.locator("[name=sort]").fill('{"placed_at": -1}')
+    # Run is a form post: the page that answers is a new document.
+    with page.expect_navigation():
+        find.get_by_role("button", name="Run").click()
+    _settle(page, 600)
 
 
 def _fill_insert(page: Any) -> None:
@@ -529,11 +523,14 @@ def _fill_insert(page: Any) -> None:
 
 
 def _watch_changestream(page: Any, harness: AdminHarness) -> None:
-    """Start the tail, then write from a second client so events land."""
+    """The page's address names what to watch, so it is tailing already:
+    write from a driver so events land."""
     from pymongo import MongoClient
 
-    page.click('button:has-text("Watch")')
-    _settle(page, 600)
+    page.wait_for_function(
+        "() => document.querySelector('#changestream-status')?.textContent === 'tailing'",
+        timeout=15_000,
+    )
     client: MongoClient[dict[str, Any]] = MongoClient(harness.server_uri)
     try:
         coll = client["shop"]["orders"]
@@ -543,7 +540,10 @@ def _watch_changestream(page: Any, harness: AdminHarness) -> None:
         coll.delete_one({"order_no": "ORD-20269001"})
     finally:
         client.close()
-    _settle(page, 1800)
+    page.wait_for_function(
+        "() => document.querySelectorAll('.cs-event').length >= 4", timeout=15_000
+    )
+    _settle(page, 400)
 
 
 def _busy_connections(page: Any, harness: AdminHarness) -> None:
@@ -569,32 +569,13 @@ def _open_cursor(page: Any, harness: AdminHarness) -> None:
     client.close()
 
 
-# Create-index declares ``key: str = Form(...)``, so a fieldless POST fails
-# FastAPI's validation *before* the handler runs — the app renders
-# ``error.html`` (see the RequestValidationError handler in admin/app.py)
-# and no index is created. Routes without a required field are no good
-# here: an empty POST to ``/backup/dump`` doesn't fail at all, it runs a
-# real mongodump and returns the Backup page.
-_INVALID_FORM_ACTION = "/db/shop/orders/indexes"
-
-
-def _submit_invalid_form(page: Any) -> None:
-    """Trigger the friendly error page via a form missing a required field."""
-    page.evaluate(
-        """(action) => {
-            const f = document.createElement('form');
-            f.method = 'POST';
-            f.action = action;
-            document.body.appendChild(f);
-            f.submit();
-        }""",
-        _INVALID_FORM_ACTION,
+def _fill_backup(page: Any, harness: AdminHarness) -> None:
+    """Type the paths an operator would, so the page is not three empty forms.
+    Nothing is submitted: the page's commands write on the server's machine."""
+    page.locator("#backup-archive input[name=output_path]").fill(
+        f"{DISPLAY_STORAGE_PATH}-backups/nightly-2026-01-07.tar.gz"
     )
-    # Wait for the POST's response document, not the current one: the
-    # submit navigates, and touching the old execution context afterwards
-    # races the teardown.
-    page.wait_for_url(f"**{_INVALID_FORM_ACTION}", wait_until="load")
-    _settle(page, 400)
+    _settle(page, 200)
 
 
 @dataclass(frozen=True)
@@ -622,6 +603,9 @@ class Shot:
     allow_http_errors: bool = False
 
 
+# An address the console answers with its error page.
+ERROR_PATH = "/db/shop/orders/docs/not-a-document"
+
 SHOTS: tuple[Shot, ...] = (
     Shot(
         "dashboard",
@@ -633,7 +617,7 @@ SHOTS: tuple[Shot, ...] = (
     Shot(
         "server",
         "/server",
-        "The Server page: build info, target switching and the embedded-server controls.",
+        "The Server page: what the server is and how it was started.",
     ),
     Shot(
         "databases",
@@ -648,99 +632,95 @@ SHOTS: tuple[Shot, ...] = (
     Shot(
         "collection",
         "/db/shop/orders",
-        "The collection browser: paginated documents with an inline JSON viewer.",
+        "The collection browser: paginated documents with a JSON viewer.",
         tags=("readme",),
     ),
     Shot(
         "indexes",
         "/db/shop/orders/indexes",
-        "The Indexes page: every index with its key spec and unique / partial / multikey badges.",
+        "The Indexes page: every index with its key and its kind.",
     ),
     Shot(
         "explain",
         "/db/shop/orders/explain?filter=%7B%22status%22%3A%20%22shipped%22%7D"
         "&sort=%7B%22placed_at%22%3A%20-1%7D",
-        "Explain: the winning plan for a filter + sort, stage by stage.",
+        "Explain: the winning plan for a filter and a sort, stage by stage.",
         tags=("website",),
     ),
     Shot(
         "schema",
         "/db/shop/orders/schema",
-        "The schema sampler: inferred field types and coverage across a sample of documents.",
+        "The Schema page: field paths with their BSON types across a sample of documents.",
     ),
     Shot(
         "geo",
         "/db/shop/stores/geo",
-        "The geo viewer: documents from a 2dsphere-indexed collection plotted on a map.",
-        settle_ms=2000,
+        "The Geo page: the geometries of a 2dsphere-indexed collection.",
     ),
     Shot(
         "query",
         "/query",
-        "The Query page running a find, with results and saved query history.",
+        "The Query page running a find, with results and the query history.",
         prepare=lambda page, _h: _run_query(page),
         tags=("readme", "website"),
     ),
     Shot(
         "insert",
         "/insert",
-        "The Insert page: paste one document or an array and write it to any collection.",
+        "The Insert page: one document or an array, written to any collection.",
         prepare=lambda page, _h: _fill_insert(page),
     ),
-    Shot("users", "/users", "The Users page: accounts on a database with their granted roles."),
-    Shot("roles", "/roles", "The Roles page: every built-in role and the privileges it carries."),
+    Shot("users", "/users", "The Users page: the users of a database with their roles."),
+    Shot("roles", "/roles", "The Roles page: every role and what it allows."),
     Shot(
-        # Scoped to one collection rather than the default cluster scope:
-        # at cluster scope the profiler's own ``system.profile`` inserts
-        # crowd out the writes the shot is meant to show.
+        # Scoped to one collection, and named in the address: the page
+        # watches at once what its address names.
         "changestream",
         "/changestream?scope=coll&db=shop&coll=orders",
-        "The change-stream tail: live insert / update / delete events with resume tokens.",
+        "The change stream page: live insert, update and delete events with resume tokens.",
         prepare=_watch_changestream,
         tags=("website",),
     ),
     Shot(
         "connections",
         "/connections",
-        "The Connections page: current clients, with a kill control per operation.",
+        "The Connections page: current clients, with a kill control for each operation.",
         prepare=_busy_connections,
     ),
     Shot(
         "cursors",
         "/cursors",
-        "The Cursors page: open cursors, their namespace and idle time.",
+        "The Cursors page: open cursors and what opened each.",
         prepare=_open_cursor,
     ),
     Shot(
         "oplog",
         "/oplog",
-        "The Oplog page: recent entries with operation type, namespace and timestamp.",
+        "The Oplog page: recent entries with their operation, namespace and timestamp.",
     ),
     Shot(
         "profiler",
-        "/profiler",
-        "The Profiler page: slow operations captured by the database profiler.",
+        "/profiler?db=shop",
+        "The Profiler page: the profiling level and the operations it recorded.",
     ),
     Shot(
         "maintenance",
         "/maintenance",
-        "The Maintenance page: fsync, oplog / TTL pruning and drop controls.",
+        "The Maintenance page: checkpoint, prune, validate, compact and drop.",
     ),
-    Shot("logs", "/logs", "The Logs page: a live tail of the server's log buffer.", settle_ms=1200),
+    Shot("logs", "/logs", "The Logs page: the server's recent log lines.", settle_ms=1200),
     Shot(
         "backup",
         "/backup",
-        "The Backup page: dumps, archives, restores and point-in-time recovery.",
+        "The Backup page: write an archive, extract one, take a base snapshot.",
+        prepare=_fill_backup,
     ),
     Shot(
-        # Based on the page whose form the invalid POST targets. Basing it
-        # on the dashboard instead meant navigating away mid-Chart-init,
-        # and the torn-down resize observers logged errors that had nothing
-        # to do with the page being photographed.
+        # A document asked for by a token that names none: the console's
+        # own error page, with status 404.
         "error",
-        "/db/shop/orders/indexes",
-        "The friendly error page: a failed action keeps the sidebar and offers a way back.",
-        prepare=lambda page, _h: _submit_invalid_form(page),
+        ERROR_PATH,
+        "The error page: what went wrong, with the sidebar and a way back.",
         allow_http_errors=True,
     ),
 )
@@ -750,33 +730,29 @@ SHOTS: tuple[Shot, ...] = (
 # Empty-state detection
 # --------------------------------------------------------------------------
 
-# The "nothing to show" strings the page templates render. A screenshot of
-# one of these documents nothing — and it is the failure mode this harness
-# is most likely to drift into, because seeding that stops populating a
-# page still produces a perfectly valid-looking PNG.
-_EMPTY_STATES: tuple[str, ...] = (
-    "No backups yet",
-    "No collections",
-    "No databases",
-    "No documents",
-    "No entries yet",
-    "No events yet",
-    "No fields seen",
-    "No users on this database",
-)
+# A screenshot of a page saying "nothing here" documents nothing, and it is
+# the failure mode this harness is most likely to drift into, because
+# seeding that stops populating a page still produces a perfectly
+# valid-looking PNG. The console's templates mark every such message with
+# the class ``empty``.
 
-# Pages whose empty state is the honest thing to show: the Server page
-# lists previously-saved targets, and a first run legitimately has none.
-_EMPTY_STATE_OK: frozenset[str] = frozenset({"server", "error"})
+# Pages whose empty state is not the subject: the error page has no table.
+_EMPTY_STATE_OK: frozenset[str] = frozenset({"error"})
 
 
 def _empty_state(page: Any) -> str | None:
-    """Return the empty-state phrase visible on the page, if any."""
-    text = page.evaluate("() => document.body.innerText")
-    for phrase in _EMPTY_STATES:
-        if phrase in text:
-            return phrase
-    return None
+    """The text of an empty-state message visible on the page, if any."""
+    found = page.evaluate(
+        """() => {
+            for (const el of document.querySelectorAll('.empty')) {
+                if (el.offsetParent !== null && el.textContent.trim()) {
+                    return el.textContent.trim().replace(/\\s+/g, ' ');
+                }
+            }
+            return null;
+        }"""
+    )
+    return str(found) if found else None
 
 
 # --------------------------------------------------------------------------
@@ -833,14 +809,14 @@ def _scrub(page: Any, harness: AdminHarness) -> None:
     """Rewrite machine-specific strings out of the DOM before capture.
 
     Anything that names this developer's machine — the temp storage path,
-    the home directory, the auth token — becomes a neutral placeholder, so
-    a committed PNG carries nothing but the fictional dataset.
+    the home directory, the console's token — becomes a neutral placeholder,
+    so a committed PNG carries nothing but the fictional dataset.
     """
     replacements = [
         [str(harness.data_dir / "storage"), DISPLAY_STORAGE_PATH],
         [str(harness.data_dir), DISPLAY_STORAGE_PATH],
         [str(Path.home()), "/home/user"],
-        [ADMIN_TOKEN, "<token>"],
+        [harness.token, "<token>"],
         [socket.gethostname(), "localhost"],
     ]
     # Each rule above rewrites a PREFIX, so on Windows any path segments
@@ -869,12 +845,10 @@ def capture(
 ) -> tuple[list[Path], list[str]]:
     """Capture every shot; return the files written and any JS errors seen.
 
-    The browser errors are not incidental output — driving all 22 pages in
-    a real Chromium is the only JS-level exercise this UI gets, and a page
-    that throws during ``init()`` still screenshots fine while being
-    completely dead. Both bugs found when this harness was first written
-    (Alpine loading before Chart.js, and ``init()`` running twice) showed
-    up here and nowhere else, so the caller treats them as failures.
+    The browser errors are not incidental output: a page that throws
+    during ``init()`` still screenshots fine while being completely dead, so
+    the caller treats a script error as a failure. (The console's own
+    browser tests are ``tests/test_rust_admin_console_browser.py``.)
     """
     from playwright.sync_api import sync_playwright
 
@@ -909,7 +883,7 @@ def capture(
             page.on("console", _note_console)
             # One tokened navigation seeds the cookie; every later request
             # rides that instead of putting the token in each URL.
-            page.goto(f"{harness.base_url}/?t={ADMIN_TOKEN}", wait_until="load")
+            page.goto(f"{harness.base_url}/?t={harness.token}", wait_until="load")
             _settle(page, 800)
 
             for shot in shots:
@@ -926,7 +900,8 @@ def capture(
                 page.screenshot(path=str(path), full_page=shot.full_page)
                 written.append(path)
                 suffix = f"   ⚠ empty: {empty!r}" if empty else ""
-                print(f"  {path.relative_to(REPO_ROOT)}{suffix}")
+                shown = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+                print(f"  {shown}{suffix}")
                 if empty:
                     empty_pages.append(f"{shot.slug}: {empty!r}")
         finally:
@@ -937,7 +912,7 @@ def capture(
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="admin-screenshots",
-        description="Capture the admin UI screenshots used by the docs, README and website.",
+        description="Capture the admin console screenshots used by the docs, README and website.",
     )
     parser.add_argument(
         "--out",
@@ -975,22 +950,38 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--list", action="store_true", help="List the page slugs and exit.")
     parser.add_argument(
-        "--from-checkout",
+        "--binary",
         type=Path,
         default=None,
-        metavar="REPO",
+        metavar="PATH",
         help=(
-            "Serve templates and /static from this checkout instead of the "
-            "installed package. Use it when iterating on the UI in a git "
-            "worktree that borrows the main checkout's venv, where the "
-            "editable install would otherwise render the other tree's code."
+            "The secantusd-mdb whose console is photographed. Default: "
+            "SECANTUSDB_BIN, else the newest of crates/secantusdb/target/{release,debug}."
         ),
     )
     return parser.parse_args(argv)
 
 
+def _neutral_client_metadata() -> None:
+    """The driver puts this machine into every connection's handshake, and
+    the server's log, which the Logs page shows, keeps it: the operating
+    system's build and the tool the script was run from. Neither belongs
+    in a committed picture, so the script's clients say neither."""
+    from pymongo import pool_options
+
+    for name, _ in getattr(pool_options, "_AGENT_ENV_VARS", ()):
+        os.environ.pop(name, None)
+    generic = getattr(pool_options, "_GENERIC_AGENT_ENV_VAR", None)
+    if generic:
+        os.environ.pop(generic, None)
+    described = getattr(pool_options, "_METADATA", {}).get("os")
+    if isinstance(described, dict) and "version" in described:
+        described["version"] = DISPLAY_OS_VERSION
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    _neutral_client_metadata()
 
     if args.list:
         for shot in SHOTS:
@@ -1018,16 +1009,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    binary = find_binary(args.binary)
     harness = AdminHarness(
         server_port=args.server_port,
         keep_data=args.keep_data,
-        checkout=args.from_checkout,
+        binary=binary,
     )
     try:
-        print(f"starting SecantusDB on 127.0.0.1:{args.server_port} and seeding demo data...")
+        print(f"starting {binary} on 127.0.0.1:{args.server_port} and seeding demo data...")
         harness.start()
-        harness.make_backups()
-        print(f"admin app at {harness.base_url}; capturing {len(shots)} page(s):")
+        # Never the token: this line is read in a terminal and in CI logs.
+        print(f"admin console at {harness.base_url}; capturing {len(shots)} page(s):")
         written, js_errors, empty_pages = capture(
             harness,
             shots,
@@ -1056,7 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if js_errors:
-        print(f"\n{len(js_errors)} JavaScript error(s) in the admin UI:", file=sys.stderr)
+        print(f"\n{len(js_errors)} JavaScript error(s) in the admin console:", file=sys.stderr)
         for err in js_errors:
             print(f"  {err}", file=sys.stderr)
         print(

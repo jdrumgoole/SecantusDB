@@ -5362,6 +5362,15 @@ fn drop_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
 
 pub fn drop_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::stats_admin::drop_database_problem(doc)?;
+    // mongod keeps `admin`: its users and roles are there (measured 8.2.11,
+    // 2026-12-21). This server dropped it, users and all.
+    if ctx.db_name == "admin" {
+        return Err(CommandError::new(
+            20,
+            "IllegalOperation",
+            "Dropping the 'admin' database is prohibited.",
+        ));
+    }
     // Dropping `config` drops `config.transactions`, which mongod refuses on
     // a session (RM-1076, measured 8.2.11 on a replica set; every driver
     // sends `dropDatabase` on one). Without a session is not measured.
@@ -6050,6 +6059,13 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .filter(|op| all || op.active())
                 .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
                 .collect();
+            // `$all` lists a connection between its commands too; with
+            // access control on, not beside `$ownOps` (measured 8.2.11,
+            // 2026-12-20: `crate::ops::current_op_rows` has the detail).
+            if all && !(own && ctx.require_auth) {
+                let running = registry.snapshot();
+                rows.extend(registry.idle_connection_rows(&host, &running));
+            }
             // mongod 8.2.11 lists a session whose transaction is idle with or
             // without `$all`.
             if let Some(transactions) = &ctx.transactions {

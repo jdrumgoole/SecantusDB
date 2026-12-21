@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import empty_row %}
+{% block content %}
+<nav class="breadcrumb">
+  <a href="/users?db={{ db_name | uri }}">Users</a>
+  <span class="sep">/</span>
+  <span>Roles of database</span>
+  <span class="sep">/</span>
+  <form method="get" action="/roles" class="inline-form">
+    <input
+      type="text"
+      name="db"
+      value="{{ db_name }}"
+      class="confirm-input inline-db-input"
+      autocomplete="off"
+    />
+    <button type="submit">Switch</button>
+  </form>
+</nav>
+
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
+{% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+<p class="modal-meta">
+  The roles of <code>{{ db_name }}</code> and what each allows, as the server
+  lists them (<code>rolesInfo</code>). A role someone made can be changed and
+  dropped; the server's own cannot.
+</p>
+
+<details class="create-form-shell" {% if form.name or form.privileges or form.roles %}open{% endif %}>
+  <summary>+ New role</summary>
+  <form method="post" action="/roles?db={{ db_name | uri }}" class="filter-form">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="filter-controls">
+      <label>
+        Name
+        <input type="text" name="name" value="{{ form.name }}" required autocomplete="off" />
+      </label>
+    </div>
+    <label class="filter-label">
+      Privileges (Extended JSON array)
+      <textarea
+        name="privileges"
+        rows="3"
+        placeholder='[{"resource": {"db": "app", "collection": ""}, "actions": ["find"]}]'
+      >{{ form.privileges }}</textarea>
+    </label>
+    <label class="filter-label">
+      Inherited roles (Extended JSON array)
+      <input
+        type="text"
+        name="roles"
+        value="{{ form.roles }}"
+        autocomplete="off"
+        placeholder='["read", {"role": "readWrite", "db": "app"}]'
+      />
+    </label>
+    <div class="modal-actions">
+      <button type="submit">Create role</button>
+    </div>
+  </form>
+</details>
+
+<table class="data-table" id="roles-table">
+  <thead>
+    <tr>
+      <th>Role</th>
+      <th>Inherits</th>
+      <th>Privileges</th>
+      <th class="doc-actions-col">Actions</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+      <tr>
+        <td>
+          <code>{{ row.name }}</code>
+          {% if row.builtin %}<span class="muted">built-in</span>{% else %}<span class="badge">custom</span>{% endif %}
+        </td>
+        <td>
+          {% for role in row.inherits %}
+            <span class="badge">{{ role }}</span>
+          {% else %}
+            <span class="muted">—</span>
+          {% endfor %}
+        </td>
+        <td>
+          {% if row.privileges %}
+          <details>
+            <summary>{{ row.privileges | length }} resource{% if row.privileges | length != 1 %}s{% endif %}</summary>
+            {% for privilege in row.privileges %}
+              <div>
+                <code>{{ privilege.resource }}</code>
+                {% for action in privilege.actions %}
+                  <code class="action-pill">{{ action }}</code>
+                {% endfor %}
+              </div>
+            {% endfor %}
+          </details>
+          {% else %}
+            <span class="muted">none of its own</span>
+          {% endif %}
+        </td>
+        <td class="doc-actions">
+          {% if not row.builtin %}
+            <button
+              type="button"
+              class="btn-secondary"
+              hx-get="/roles/{{ db_name | uri }}/{{ row.name | uri }}/edit"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+            >Edit</button>
+            <button
+              type="button"
+              class="btn-danger"
+              hx-get="/roles/{{ db_name | uri }}/{{ row.name | uri }}/drop-confirm"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+            >Drop</button>
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      {{ empty_row(4, "No roles.") }}
+    {% endfor %}
+  </tbody>
+</table>
+
+<div id="modal"></div>
+{% endblock %}

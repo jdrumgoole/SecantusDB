@@ -142,7 +142,7 @@ pub(super) fn see_other(location: &str) -> Response {
 /// was to fill and whatever its status: `modal-shell.js` lets a reply
 /// bound for `#modal` be swapped in even when it is an error, which htmx
 /// on its own would drop without a word.
-fn into_modal(response: Response) -> Response {
+pub(super) fn into_modal(response: Response) -> Response {
     response
         .with_header("HX-Retarget", "#modal")
         .with_header("HX-Reswap", "innerHTML")
@@ -182,6 +182,31 @@ impl Pages {
             ("POST", ["query", "find"]) => self.query_find(visit, form),
             ("POST", ["query", "aggregate"]) => self.query_aggregate(visit, form),
             ("POST", ["query", "runCommand"]) => self.query_run_command(visit, form),
+            ("DELETE", ["connections", opid]) => self.kill_op(visit, opid),
+            ("DELETE", ["cursors", id]) => self.kill_cursor(visit, request, id),
+            ("POST", ["profiler"]) => self.set_profiler(visit, request, form),
+            ("POST", ["users"]) => self.create_user(visit, request, form),
+            ("POST", ["users", db, user, "password"]) => {
+                self.set_user_password(visit, db, user, form)
+            }
+            ("POST", ["users", db, user, "roles"]) => self.set_user_roles(visit, db, user, form),
+            ("DELETE", ["users", db, user]) => self.drop_user(visit, db, user),
+            ("POST", ["roles"]) => self.create_role(visit, request, form),
+            ("POST", ["roles", db, role]) => self.update_role(visit, db, role, form),
+            ("DELETE", ["roles", db, role]) => self.drop_role(visit, db, role),
+            ("POST", ["maintenance", action @ ("fsync" | "prune-oplog" | "prune-ttl")]) => {
+                self.maintenance_action(visit, action)
+            }
+            ("POST", ["maintenance", tool @ ("validate" | "compact")]) => {
+                self.collection_tool(visit, tool, form)
+            }
+            ("DELETE", ["maintenance", "databases", db]) => self.drop_database(visit, db),
+            ("DELETE", ["maintenance", "collections", db, coll]) => {
+                self.drop_collection(visit, db, coll)
+            }
+            ("POST", ["backup", "archive"]) => self.backup_archive(visit, form),
+            ("POST", ["backup", "restore-archive"]) => self.restore_archive(visit, form),
+            ("POST", ["backup", "base-snapshot"]) => self.base_snapshot(visit, form),
             _ => return None,
         })
     }
@@ -204,6 +229,18 @@ impl Pages {
             ["db", _, _, "indexes", "_rows"] => "GET, HEAD, DELETE",
             ["db", _, _, "indexes", _] => "DELETE",
             ["query", "find" | "aggregate" | "runCommand"] => "POST",
+            // The tables' bodies, and an operation or a cursor to kill.
+            ["connections" | "cursors", "_rows"] => "GET, HEAD",
+            ["connections" | "cursors", _] => "DELETE",
+            ["profiler" | "users" | "roles"] => "GET, HEAD, POST",
+            ["users", _, _, "password" | "roles"] => "GET, HEAD, POST",
+            ["users", _, _] => "DELETE",
+            ["roles", _, _] => "POST, DELETE",
+            ["maintenance", "fsync" | "prune-oplog" | "prune-ttl" | "validate" | "compact"] => {
+                "POST"
+            }
+            ["maintenance", "databases", _] | ["maintenance", "collections", _, _] => "DELETE",
+            ["backup", "archive" | "restore-archive" | "base-snapshot"] => "POST",
             _ => "GET, HEAD",
         }
     }
@@ -763,6 +800,8 @@ impl Pages {
                 self.index_drop_confirm(visit, db, coll, name)
             }
             ["db", db, coll, "explain"] => self.explain(visit, request, db, coll),
+            ["db", db, coll, "schema"] => self.schema_page(visit, request, db, coll),
+            ["db", db, coll, "geo"] => self.geo_page(visit, request, db, coll),
             ["query"] => self.query_page(visit, request),
             ["query", "_collections"] => Ok(self.insert_collections(visit, request)),
             ["query", "history", id] => Ok(self.query_history_entry(visit, id)),
@@ -770,6 +809,28 @@ impl Pages {
             ["db", db, coll, "docs", token, "delete-confirm"] => {
                 self.delete_confirm(visit, db, coll, token)
             }
+            ["connections"] => self.connections_page(visit),
+            ["connections", "_rows"] => self.connections_rows(visit),
+            ["connections", opid, "kill-confirm"] => self.kill_op_confirm(visit, opid),
+            ["cursors"] => self.cursors_page(visit),
+            ["cursors", "_rows"] => self.cursors_rows(visit),
+            ["cursors", id, "kill-confirm"] => self.kill_cursor_confirm(visit, request, id),
+            ["logs"] => self.logs_page(visit),
+            ["logs", "_lines"] => self.logs_lines(visit),
+            ["oplog"] => self.oplog_page(visit, request),
+            ["oplog", "_rows"] => self.oplog_rows(visit, request),
+            ["profiler"] => self.profiler_page(visit, request),
+            ["users"] => self.users_page(visit, request),
+            ["users", db, user, "password"] => self.user_password_modal(db, user),
+            ["users", db, user, "roles"] => self.user_roles_modal(visit, db, user),
+            ["users", db, user, "drop-confirm"] => self.user_drop_confirm(visit, db, user),
+            ["roles"] => self.roles_page(visit, request),
+            ["roles", db, role, "edit"] => self.role_edit_modal(visit, db, role),
+            ["roles", db, role, "drop-confirm"] => self.role_drop_confirm(db, role),
+            ["maintenance"] => self.maintenance_page(visit, request),
+            ["maintenance", "databases", db, "drop-confirm"] => self.drop_database_confirm(db),
+            ["maintenance", "drop-collection"] => self.drop_collection_confirm(request),
+            ["backup"] => self.backup_page(visit, request),
             _ => return None,
         })
     }

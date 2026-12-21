@@ -176,6 +176,20 @@ fn safe_number_long_for_hash(v: &Bson) -> i64 {
     }
 }
 
+/// `BSONElement::safeNumberLong`: a number as an int64, a double truncated
+/// (NaN is 0, out of range clamps) and a decimal rounded half to even.
+/// `None` for what is not a number.
+pub fn safe_number_long(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int32(i) => Some(i64::from(*i)),
+        Bson::Int64(i) => Some(*i),
+        // `as` saturates and sends NaN to 0.
+        Bson::Double(d) => Some(*d as i64),
+        Bson::Decimal128(_) => Some(decimal_to_long(v)),
+        _ => None,
+    }
+}
+
 /// `safeNumberLong` of a Decimal128: NaN is 0, out of range clamps, anything
 /// else rounds half to even (`Decimal128::toLong`'s default mode).
 fn decimal_to_long(v: &Bson) -> i64 {

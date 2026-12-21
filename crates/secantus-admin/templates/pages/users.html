@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import empty_row %}
+{% block content %}
+<nav class="breadcrumb">
+  <span>Users of database</span>
+  <span class="sep">/</span>
+  <form method="get" action="/users" class="inline-form">
+    <input
+      type="text"
+      name="db"
+      value="{{ db_name }}"
+      class="confirm-input inline-db-input"
+      autocomplete="off"
+    />
+    <button type="submit">Switch</button>
+  </form>
+  <span class="sep">/</span>
+  <a href="/roles?db={{ db_name | uri }}">Roles</a>
+</nav>
+
+{% if auth_off %}
+  <div class="flash flash-warn" id="auth-off">
+    Access control is off on this server (it was started without
+    <code>--auth</code>): users can be created and changed here, but no client
+    is asked to log in, and every client may do everything.
+  </div>
+{% endif %}
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
+{% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+{# A plain form: it carries the console's token in its hidden field, and
+   the reply is this page again. The password field is never given a value:
+   a form that was refused comes back with the name and the roles that were
+   typed, and the password to type again. #}
+<details class="create-form-shell" open>
+  <summary>+ New user</summary>
+  <form
+    class="filter-form"
+    method="post"
+    action="/users?db={{ db_name | uri }}"
+    autocomplete="off"
+  >
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <div class="filter-controls">
+      <label>
+        Username
+        <input type="text" name="username" value="{{ form.username }}" required autocomplete="off" />
+      </label>
+      <label>
+        Password
+        <input type="password" name="password" required autocomplete="new-password" />
+      </label>
+    </div>
+    <div class="filter-label">
+      Roles on <code>{{ db_name }}</code>
+      {% if roles_error %}
+        <p class="modal-meta">The server did not list this database's roles ({{ roles_error }}). Name the roles below.</p>
+      {% endif %}
+      <span class="roles-grid">
+        {% for role in roles %}
+          <label class="checkbox-label">
+            <input type="checkbox" name="roles" value="{{ role.value }}" {% if role.checked %}checked{% endif %} />
+            <code>{{ role.name }}</code>
+          </label>
+        {% endfor %}
+      </span>
+    </div>
+    <label class="filter-label">
+      More roles (a JSON array, as <code>createUser</code> takes it)
+      <input
+        type="text"
+        name="more_roles"
+        value="{{ form.more_roles }}"
+        autocomplete="off"
+        placeholder='[{"role": "readWrite", "db": "app"}, "read"]'
+      />
+    </label>
+    <div class="modal-actions">
+      <button type="submit">Create user</button>
+    </div>
+  </form>
+</details>
+
+<table class="data-table" id="users-table">
+  <thead>
+    <tr>
+      <th>User</th>
+      <th>Roles</th>
+      <th class="doc-actions-col">Actions</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for u in users %}
+      <tr>
+        <td><code>{{ u.name }}</code></td>
+        <td>
+          {% for r in u.roles %}
+            <span class="badge">{{ r }}</span>
+          {% else %}
+            <span class="muted">none</span>
+          {% endfor %}
+        </td>
+        <td class="doc-actions">
+          <button
+            type="button"
+            class="btn-secondary"
+            hx-get="/users/{{ db_name | uri }}/{{ u.name | uri }}/password"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+          >Password</button>
+          <button
+            type="button"
+            class="btn-secondary"
+            hx-get="/users/{{ db_name | uri }}/{{ u.name | uri }}/roles"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+          >Roles</button>
+          <button
+            type="button"
+            class="btn-danger"
+            hx-get="/users/{{ db_name | uri }}/{{ u.name | uri }}/drop-confirm"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+          >Drop</button>
+        </td>
+      </tr>
+    {% else %}
+      {{ empty_row(3, "No users on this database.") }}
+    {% endfor %}
+  </tbody>
+</table>
+
+<div id="modal"></div>
+{% endblock %}

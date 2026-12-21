@@ -3350,9 +3350,32 @@ pub(crate) fn select_list_computed(tree: &PlanNode, rows: usize) -> bool {
     computed > 0
 }
 
+/// What the renderers read of an EXPLAIN's options: its flags, never the
+/// facts its analysis found. A tree the planner port draws is printed from
+/// these alone, which the compiler holds the renderers to
+/// (`tasks/plan-pg-planner-port.md`, the `RenderFlags` refactor).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RenderFlags {
+    pub verbose: bool,
+    pub costs: bool,
+    pub timing: bool,
+    pub summary: bool,
+}
+
+impl From<&ExplainOptions> for RenderFlags {
+    fn from(o: &ExplainOptions) -> Self {
+        RenderFlags {
+            verbose: o.verbose,
+            costs: o.costs,
+            timing: o.timing,
+            summary: o.summary,
+        }
+    }
+}
+
 pub(crate) fn render_text(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> Vec<String> {
     let mut out = Vec::new();
@@ -3362,7 +3385,7 @@ pub(crate) fn render_text(
         n: &PlanNode,
         depth: usize,
         pad: usize,
-        options: &ExplainOptions,
+        options: &RenderFlags,
         actual: Option<usize>,
         out: &mut Vec<String>,
     ) {
@@ -3511,13 +3534,13 @@ pub(crate) fn render_text(
 /// `[{"Plan": {...}}]` value tree, keys in PostgreSQL's order.
 fn structured(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> serde_json_lite::Value {
     use serde_json_lite::Value;
     fn node(
         n: &PlanNode,
-        options: &ExplainOptions,
+        options: &RenderFlags,
         actual: Option<usize>,
         relationship: Option<&str>,
     ) -> Value {
@@ -3762,7 +3785,7 @@ fn structured(
 /// `FORMAT JSON`.
 pub(crate) fn render_json(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> String {
     structured(root, options, actual_rows).pretty(0)
@@ -3773,7 +3796,7 @@ pub(crate) fn render_json(
 /// trailing blank), strings double-quoted, numbers and booleans bare.
 pub(crate) fn render_yaml(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> String {
     use serde_json_lite::Value;
@@ -3833,7 +3856,7 @@ pub(crate) fn render_yaml(
 /// blanks as hyphens, a list's items as `<Item>` (plans as `<Plan>`).
 pub(crate) fn render_xml(
     root: &PlanNode,
-    options: &ExplainOptions,
+    options: &RenderFlags,
     actual_rows: Option<usize>,
 ) -> String {
     use serde_json_lite::Value;
@@ -4425,10 +4448,12 @@ pub(crate) fn attach_sort_keys(root: &mut PlanNode, keys: &Option<Vec<String>>) 
 
 /// Put a single-relation statement's WHERE on its scan, as PostgreSQL shows
 /// it: the conjuncts an index scan's key constrains as `Index Cond`, the
-/// rest as `Filter`. A plan with more than one scan is left alone.
+/// rest as `Filter`. A plan with more than one scan is left alone. `ranks`
+/// holds each qual's position in `baserestrictinfo` (empty: as listed).
 pub(crate) fn attach_scan_quals(
     root: &mut PlanNode,
     quals: &[(String, Option<String>)],
+    ranks: &[usize],
     or_arms: &secantus_pgplan::ruleutils::OrArms,
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) {
@@ -4450,7 +4475,7 @@ pub(crate) fn attach_scan_quals(
         return;
     };
     if !or_quals_on_scan(scan, quals, or_arms, index_columns) {
-        quals_on_scan(scan, quals, index_columns);
+        ranked_quals_on_scan(scan, quals, ranks, index_columns);
     }
 }
 
@@ -4738,6 +4763,19 @@ pub(crate) fn quals_on_scan(
     quals: &[(String, Option<String>)],
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) {
+    ranked_quals_on_scan(scan, quals, &[], index_columns);
+}
+
+/// [`quals_on_scan`], with each qual's position in the relation's
+/// `baserestrictinfo` (`ranks`, parallel to `quals`; empty: as listed):
+/// `match_clauses_to_index` gives an index column its clauses in that
+/// order, which is not the Filter's cost order (RP-1787).
+fn ranked_quals_on_scan(
+    scan: &mut PlanNode,
+    quals: &[(String, Option<String>)],
+    ranks: &[usize],
+    index_columns: &dyn Fn(&str) -> Vec<String>,
+) {
     drop_filter_placeholder(scan);
     // A clause a partial index's predicate implies is neither an index
     // qual nor a filter of its scan (`check_index_predicates`, RP-1412):
@@ -4751,11 +4789,12 @@ pub(crate) fn quals_on_scan(
         .to_string();
     let implied = |text: &String| scan.index_predicate.contains(&unqualify(text, &alias));
     let predicate = scan.index_predicate.clone();
-    let quals: Vec<(String, Option<String>)> = quals
+    let (quals, ranks): (Vec<(String, Option<String>)>, Vec<usize>) = quals
         .iter()
-        .filter(|(text, _)| !implied(text))
-        .cloned()
-        .collect();
+        .enumerate()
+        .filter(|(_, (text, _))| !implied(text))
+        .map(|(i, q)| (q.clone(), ranks.get(i).copied().unwrap_or(i)))
+        .unzip();
     let quals = quals.as_slice();
     let bitmap = scan.name.starts_with("Bitmap Heap Scan on ");
     let index_node = if bitmap {
@@ -4770,14 +4809,15 @@ pub(crate) fn quals_on_scan(
     let (cond, filter): (Vec<(&String, Option<&str>)>, Vec<&String>) = {
         let mut cond = Vec::new();
         let mut filter = Vec::new();
-        let mut keyed: Vec<(usize, &String, Option<&str>)> = Vec::new();
-        for (text, col) in quals {
+        let mut keyed: Vec<((usize, usize), &String, Option<&str>)> = Vec::new();
+        for ((text, col), rank) in quals.iter().zip(&ranks) {
             match col.as_ref().and_then(|c| keys.iter().position(|k| k == c)) {
-                Some(at) => keyed.push((at, text, col.as_deref())),
+                Some(at) => keyed.push(((at, *rank), text, col.as_deref())),
                 None => filter.push(text),
             }
         }
-        // In the index's column order (`fix_indexqual_references` keeps
+        // In the index's column order, and a column's clauses as
+        // `baserestrictinfo` holds them (`fix_indexqual_references` keeps
         // the path's index clauses, which `match_clauses_to_index` lists
         // column by column).
         keyed.sort_by_key(|(at, _, _)| *at);
@@ -9781,7 +9821,7 @@ mod bitmap_scan_tests {
                 vec![("(a = 6)".to_string(), Some("a".to_string()))],
             ],
         )];
-        attach_scan_quals(&mut heap, &quals, &arms, &|_| vec!["a".into()]);
+        attach_scan_quals(&mut heap, &quals, &[], &arms, &|_| vec!["a".into()]);
         assert_eq!(
             heap.details,
             vec![
@@ -9813,7 +9853,7 @@ mod bitmap_scan_tests {
             ("(b = 'v3'::text)".to_string(), None),
         ];
         let columns = |_: &str| vec!["a".to_string(), "c".to_string()];
-        attach_scan_quals(&mut scan, &quals, &Vec::new(), &columns);
+        attach_scan_quals(&mut scan, &quals, &[], &Vec::new(), &columns);
         assert_eq!(
             scan.details,
             vec![("Index Cond".to_string(), "(a < 100)".to_string())]
@@ -9822,7 +9862,7 @@ mod bitmap_scan_tests {
         heap.children
             .push(bitmap_index_scan("q_part", (0.0, 4.22, 10.0, 0)));
         heap.index_predicate = vec!["(b = 'v3'::text)".into()];
-        attach_scan_quals(&mut heap, &quals, &Vec::new(), &columns);
+        attach_scan_quals(&mut heap, &quals, &[], &Vec::new(), &columns);
         assert_eq!(
             heap.details,
             vec![(
@@ -9856,7 +9896,7 @@ mod bitmap_scan_tests {
                 Some("relkind".to_string()),
             ),
         ];
-        attach_scan_quals(&mut heap, &quals, &Vec::new(), &|_| {
+        attach_scan_quals(&mut heap, &quals, &[], &Vec::new(), &|_| {
             vec!["relname".into(), "relnamespace".into()]
         });
         assert_eq!(
@@ -9907,6 +9947,7 @@ mod heap_fetches_tests {
             summary: false,
             format: format.into(),
             scan_quals: Vec::new(),
+            scan_qual_ranks: Vec::new(),
             scan_or_arms: Vec::new(),
             scan_in_lengths: Vec::new(),
             scan_array_quals: None,
@@ -9961,17 +10002,17 @@ mod heap_fetches_tests {
         // PostgreSQL 15.19 (RP-360).
         let n = index_only_scan();
         assert_eq!(
-            render_text(&n, &options("text"), Some(39)),
+            render_text(&n, &(&options("text")).into(), Some(39)),
             vec![
                 "Index Only Scan using i on pg_attribute (actual rows=39 loops=1)",
                 "  Index Cond: (attrelid = '1259'::oid)",
                 "  Heap Fetches: 0",
             ]
         );
-        assert_eq!(render_text(&n, &options("text"), None).len(), 2);
+        assert_eq!(render_text(&n, &(&options("text")).into(), None).len(), 2);
         // The structured formats: the actuals after the costs, then the
         // quals, the recheck count and the fetches.
-        let json = render_json(&n, &options("json"), Some(39));
+        let json = render_json(&n, &(&options("json")).into(), Some(39));
         let at = |k: &str| json.find(k).unwrap_or_else(|| panic!("{k} in {json}"));
         assert!(at("\"Actual Loops\"") < at("\"Index Cond\""));
         assert!(at("\"Index Cond\"") < at("\"Rows Removed by Index Recheck\": 0"));
@@ -9987,7 +10028,7 @@ mod heap_fetches_tests {
         n.details.push(("Filter".into(), "(b = 'v5'::text)".into()));
         n.removed_by_filter = Some(26);
         assert_eq!(
-            render_text(&n, &options("text"), Some(3)),
+            render_text(&n, &(&options("text")).into(), Some(3)),
             vec![
                 "Index Scan using k_pkey on k (actual rows=3 loops=1)",
                 "  Index Cond: (a < 30)",
@@ -9995,10 +10036,13 @@ mod heap_fetches_tests {
                 "  Rows Removed by Filter: 26",
             ]
         );
-        assert_eq!(render_text(&n, &options("text"), None).len(), 3);
+        assert_eq!(render_text(&n, &(&options("text")).into(), None).len(), 3);
         n.removed_by_filter = Some(0);
-        assert_eq!(render_text(&n, &options("text"), Some(3)).len(), 3);
-        let json = render_json(&n, &options("json"), Some(3));
+        assert_eq!(
+            render_text(&n, &(&options("text")).into(), Some(3)).len(),
+            3
+        );
+        let json = render_json(&n, &(&options("json")).into(), Some(3));
         let at = |k: &str| json.find(k).unwrap_or_else(|| panic!("{k} in {json}"));
         assert!(at("\"Index Cond\"") < at("\"Rows Removed by Index Recheck\": 0"));
         assert!(at("\"Rows Removed by Index Recheck\"") < at("\"Filter\""));
@@ -10016,7 +10060,7 @@ mod heap_fetches_tests {
                 "Index Only Scan",
             ),
         ] {
-            let json = render_json(&PlanNode::new(name), &options("json"), None);
+            let json = render_json(&PlanNode::new(name), &(&options("json")).into(), None);
             assert!(
                 json.contains(&format!("\"Node Type\": \"{kind}\"")),
                 "{json}"
@@ -10025,7 +10069,7 @@ mod heap_fetches_tests {
         }
         let json = render_json(
             &PlanNode::new("Index Scan using k_pkey on k"),
-            &options("json"),
+            &(&options("json")).into(),
             None,
         );
         assert!(json.contains("\"Scan Direction\": \"Forward\""), "{json}");

@@ -9023,7 +9023,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # 15.20 cluster: a boolean column and its NOT cost no operator, and a
     # NOT is the complement of the column, NULLs included.
     "a bare boolean column costs no operator": (
-        "RP-2016",
+        "RP-2016:fixed",
         _BOOLEAN,
         "explain select b from d where t",
         [
@@ -9032,7 +9032,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a not of a boolean column with nulls is the complement of the column": (
-        "RP-2016",
+        "RP-2016:fixed",
         _BOOLEAN_NULLS,
         "explain select b from dn where not t",
         [
@@ -9043,7 +9043,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Found likewise: `= false` is folded to the NOT, and IS TRUE is
     # `booltestsel`'s.
     "a boolean column equal to false prints as its not": (
-        "RP-2017",
+        "RP-2017:fixed",
         _BOOLEAN,
         "explain (costs off) select b from d where t = false",
         [
@@ -9052,12 +9052,124 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an is true over a boolean column is priced": (
-        "RP-2017",
+        "RP-2017:fixed",
         _BOOLEAN,
         "explain select b from d where t is true",
         [
             "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
             "  Filter: (t IS TRUE)",
+        ],
+    ),
+    # Measured likewise (RP-2016, RP-2017): every form
+    # `simplify_boolean_equality` and `negate_clause` leave as the column,
+    # its NOT or a BooleanTest, priced by `boolvarsel` / `booltestsel` at
+    # no operator.
+    "a boolean column equal to true prints as the column": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where t = true",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: t",
+        ],
+    ),
+    "a boolean column unequal to true prints as its not": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t <> true",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (NOT t)",
+        ],
+    ),
+    "a constant equal to a boolean column prints as the column": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where true = t",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: t",
+        ],
+    ),
+    "a not of a boolean equality to true is the not of the column": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where not (t = true)",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (NOT t)",
+        ],
+    ),
+    "an is not true over a boolean column with nulls counts the nulls": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t is not true",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (t IS NOT TRUE)",
+        ],
+    ),
+    "an is false over a boolean column with nulls is its false share": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t is false",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: (t IS FALSE)",
+        ],
+    ),
+    "an is unknown over a boolean column is its null fraction": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t is unknown",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=250 width=3)",
+            "  Filter: (t IS UNKNOWN)",
+        ],
+    ),
+    "an is unknown over a boolean column without nulls is one row": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where t is unknown",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=1 width=3)",
+            "  Filter: (t IS UNKNOWN)",
+        ],
+    ),
+    "a not of an is true is an is not true": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where not (t is true)",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (t IS NOT TRUE)",
+        ],
+    ),
+    "a boolean column beside a range costs only the range": (
+        "RP-2016:fixed",
+        _BOOLEAN,
+        "explain select b from d where a < 10 and t = false",
+        [
+            "Seq Scan on d  (cost=0.00..17.50 rows=5 width=3)",
+            "  Filter: ((NOT t) AND (a < 10))",
+        ],
+    ),
+    "a boolean column in an or costs its other arm": (
+        "RP-2016:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t or a < 10",
+        [
+            "Seq Scan on dn  (cost=0.00..17.50 rows=257 width=3)",
+            "  Filter: (t OR (a < 10))",
+        ],
+    ),
+    "a comparison equal to false is its negator": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where (a > 5) = false",
+        [
+            "Seq Scan on d  (cost=0.00..17.50 rows=5 width=3)",
+            "  Filter: (a <= 5)",
         ],
     ),
     # Found likewise: the expression on the indexed side is its Index
@@ -27510,12 +27622,182 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # An index's quals in the WHERE's order, not the Filter's cost order
     # (RP-1787), measured on 15.20.
     "an index cond keeps the where's order": (
-        "RP-1787",
+        "RP-1787:fixed",
         _ANALYSED,
         "explain select * from k where a in (1, 2, 3) and a < 10",
         [
             "Index Scan using k_pkey on k  (cost=0.28..16.86 rows=1 width=7)",
             "  Index Cond: ((a = ANY ('{1,2,3}'::integer[])) AND (a < 10))",
+        ],
+    ),
+    # The same clauses written the other way round print the other way
+    # round: an index column's clauses are `baserestrictinfo`'s, as
+    # written (RP-1787), measured on 15.20.
+    "an index cond keeps the where's order when the cheaper is first": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a < 10 and a in (1, 2, 3)",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..16.86 rows=1 width=7)",
+            "  Index Cond: ((a < 10) AND (a = ANY ('{1,2,3}'::integer[])))",
+        ],
+    ),
+    "an index cond keeps two bounds as written": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a > 2 and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.42 rows=7 width=7)",
+            "  Index Cond: ((a > 2) AND (a < 10))",
+        ],
+    ),
+    "an index cond keeps two bounds as written the other way": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a < 10 and a > 2",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.42 rows=7 width=7)",
+            "  Index Cond: ((a < 10) AND (a > 2))",
+        ],
+    ),
+    "an index cond keeps a null test where it was written": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a is not null and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.46 rows=9 width=7)",
+            "  Index Cond: ((a IS NOT NULL) AND (a < 10))",
+        ],
+    ),
+    # `= ANY` of an untyped literal is of the column's array type
+    # (`make_scalar_array_op`), an index qual and printed folded (RP-1804),
+    # measured on 15.20.
+    "an any of an untyped array over the key is its index cond": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{1,2}')",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{1,2}'::integer[]))",
+        ],
+    ),
+    "an any of an untyped text array is a filter of its type": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where b = any('{v1,v2}')",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=200 width=7)",
+            "  Filter: (b = ANY ('{v1,v2}'::text[]))",
+        ],
+    ),
+    # An empty `= ANY` selects nothing (`scalararraysel`), one row after
+    # the clamp, and costs no operator a row.
+    "an any of an empty array selects one row and costs nothing": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where a = any('{}'::int[])",
+        [
+            "Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "  Filter: (a = ANY ('{}'::integer[]))",
+        ],
+    ),
+    # `predtest` reads an `= ANY` of a constant array as the OR of its
+    # elements' equalities: an empty one is FALSE and proves any filter,
+    # and `{1,2}` proves `a <> 7` but not `a <> 2`.
+    "an index cond of an empty any proves the filter": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{}'::int[]) and b <> 'x'",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..4.30 rows=1 width=7)",
+            "  Index Cond: (a = ANY ('{}'::integer[]))",
+        ],
+    ),
+    "an index cond of an any proves what each element proves": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{1,2}') and a <> 7",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{1,2}'::integer[]))",
+        ],
+    ),
+    "an index cond of an any leaves what an element does not prove": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{1,2}') and a <> 2",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{1,2}'::integer[]))",
+            "  Filter: (a <> 2)",
+        ],
+    ),
+    # A ScalarArrayOpExpr of any operator is one clause, priced by
+    # `scalararraysel` at half an operator an element, and an index qual
+    # only as ANY of a B-tree operator; measured on 15.20.
+    "an all of an equality is one filter, not two equalities": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = all(array[3, 5])",
+        [
+            "Seq Scan on k  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (a = ALL ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an any of a range over the key is one index cond": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a < any(array[3, 5])",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.66 rows=6 width=7)",
+            "  Index Cond: (a < ANY ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an all of a range is no index qual": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a < all(array[3, 5])",
+        [
+            "Seq Scan on k  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (a < ALL ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an any of a range without an index is priced by scalararraysel": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where a < any(array[3, 5])",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=6 width=7)",
+            "  Filter: (a < ANY ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an all of a range is the product of its elements' selectivities": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where a > all(array[3, 5])",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=992 width=7)",
+            "  Filter: (a > ALL ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an all of one element costs half an operator": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = all(array[3])",
+        [
+            "Seq Scan on k  (cost=0.00..16.25 rows=1 width=7)",
+            "  Filter: (a = ALL ('{3}'::integer[]))",
+        ],
+    ),
+    # A `column = constant` joins an equivalence class and is put back
+    # after the column's other clauses (`generate_base_implied_equalities`).
+    "an index cond puts a constant equality after the column's other clauses": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a = 5 and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: ((a < 10) AND (a = 5))",
         ],
     ),
     # A DESC index read backwards for an ascending order (RP-1788),

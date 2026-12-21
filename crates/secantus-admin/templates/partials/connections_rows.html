@@ -1,0 +1,57 @@
+{% from "partials/_macros.html" import empty_row %}
+{# The table's body. Every value is text: a client's `appName` and a
+   user's name are whatever the client chose. #}
+<tbody
+  id="connections-tbody"
+  {% if refresh %}
+  hx-get="/connections/_rows"
+  hx-trigger="every 5s, connections-changed from:body"
+  hx-swap="outerHTML"
+  {% endif %}
+>
+  {% if poll_error %}
+    <tr><td colspan="7"><div class="error">{{ poll_error }}</div></td></tr>
+  {% else %}
+  {% for r in rows %}
+    <tr>
+      <td>
+        <code>{{ r.desc }}</code>
+        {% if r.own %}<span class="badge" title="One of the admin console's own connections">this console</span>{% endif %}
+      </td>
+      <td>
+        {% if r.client %}<code>{{ r.client }}</code>{% else %}<span class="muted">—</span>{% endif %}
+        {% if r.app %}<span class="muted">{{ r.app }}</span>{% endif %}
+      </td>
+      <td>
+        {% for user in r.users %}<code>{{ user }}</code> {% else %}<span class="muted">—</span>{% endfor %}
+      </td>
+      <td>
+        {% if r.op %}<code>{{ r.op }}</code>{% else %}<span class="muted">—</span>{% endif %}
+        {% if r.command %}<code>{{ r.command }}</code>{% endif %}
+        {% if r.ns %}<span class="muted">{{ r.ns }}</span>{% endif %}
+      </td>
+      <td>
+        {% if r.active %}<span class="badge">active</span>{% else %}<span class="muted">idle</span>{% endif %}
+        {% if r.secs is not none %}<span class="muted">{{ r.secs }}s</span>{% endif %}
+        {% if r.kill_pending %}<span class="badge badge-error">kill pending</span>{% endif %}
+      </td>
+      <td>{% if r.opid is not none %}<code>{{ r.opid }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td class="doc-actions">
+        {% if r.opid is not none %}
+        <button
+          type="button"
+          class="btn-danger"
+          hx-get="/connections/{{ r.opid }}/kill-confirm"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+        >Kill</button>
+        {% else %}
+          <span class="muted" title="No operation is running on this connection">—</span>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    {{ empty_row(7, "Nothing is running.") }}
+  {% endfor %}
+  {% endif %}
+</tbody>

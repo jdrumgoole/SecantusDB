@@ -90,9 +90,25 @@ pub fn plan_select(
         clausesel::where_clauses(&select.filter, pattern)
             .ok_or_else(|| unmodelled("a clause of the WHERE"))?
     };
+    let column = |f: &str| rel_info.columns.iter().find(|c| c.field == f);
+    // `eval_const_expressions`' `simplify_boolean_equality`.
+    let clauses = clausesel::bool_vars(clauses, &|f| {
+        column(f).is_some_and(|c| c.pg_type.trim_start_matches("pg_catalog.") == "bool")
+    });
     let mut fields: Vec<String> = Vec::new();
     fields_of(&clauses, &mut fields);
-    let column = |f: &str| rel_info.columns.iter().find(|c| c.field == f);
+    // A boolean column an index holds is an index clause of its own
+    // (`match_boolean_index_clause`), which is not modelled.
+    let mut booleans = Vec::new();
+    boolean_fields(&clauses, &mut booleans);
+    if booleans.iter().any(|f| {
+        rel_info
+            .indexes
+            .iter()
+            .any(|ix| ix.columns.iter().any(|c| &c.field == f))
+    }) {
+        return Err(unmodelled("a boolean column an index holds"));
+    }
     let leads_btree = |f: &str| {
         rel_info.indexes.iter().any(|ix| {
             ix.kind == IndexKind::Btree && ix.columns.first().is_some_and(|c| c.field == f)
@@ -626,12 +642,26 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::NotIn(f, _)
             | WhereClause::Null(f, _)
             | WhereClause::Param(f, ..)
-            | WhereClause::Pattern(f, ..) => {
+            | WhereClause::Pattern(f, ..)
+            | WhereClause::ScalarArray(f, ..)
+            | WhereClause::BoolVar(f, _)
+            | WhereClause::BoolTest(f, _) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }
             }
             WhereClause::Or(arms) => arms.iter().for_each(|a| fields_of(a, out)),
+        }
+    }
+}
+
+/// The fields of the boolean columns the clauses test alone, at any depth.
+fn boolean_fields(items: &[WhereClause], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            WhereClause::BoolVar(f, _) | WhereClause::BoolTest(f, _) => out.push(f.clone()),
+            WhereClause::Or(arms) => arms.iter().for_each(|a| boolean_fields(a, out)),
+            _ => {}
         }
     }
 }

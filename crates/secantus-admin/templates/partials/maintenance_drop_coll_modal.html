@@ -1,0 +1,52 @@
+{# The drop confirmation. The namespace to type is read from
+   ``data-confirm``, never written into the Alpine expression. #}
+<div
+  class="modal-overlay"
+  x-data="{ confirm: '' }"
+  data-confirm="{{ db_name }}.{{ coll_name }}"
+  x-init="setupModal($el)"
+  @click.self="closeModal()"
+  @keydown.escape.window="closeModal()"
+>
+  <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-header">
+      <h2 id="modal-title">Drop collection</h2>
+      <button
+        type="button"
+        class="modal-close"
+        aria-label="Close"
+        @click="closeModal()"
+      >×</button>
+    </header>
+    <div class="modal-body">
+      <p>
+        You are about to drop the collection <code>{{ coll_name }}</code> of
+        the database <code>{{ db_name }}</code>, with its documents and
+        indexes. This cannot be undone.
+      </p>
+      <p>Type the namespace <code>{{ db_name }}.{{ coll_name }}</code> to confirm:</p>
+      <input
+        type="text"
+        class="confirm-input"
+        x-model="confirm"
+        autocomplete="off"
+        autofocus
+      />
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          @click="closeModal()"
+        >Cancel</button>
+        <button
+          type="button"
+          class="btn-danger"
+          x-bind:disabled="confirm !== $root.dataset.confirm"
+          hx-delete="/maintenance/collections/{{ db_name | uri }}/{{ coll_name | uri }}"
+          hx-swap="none"
+          hx-on::after-request="if(event.detail.successful) closeModal()"
+        >Drop collection</button>
+      </div>
+    </div>
+  </div>
+</div>

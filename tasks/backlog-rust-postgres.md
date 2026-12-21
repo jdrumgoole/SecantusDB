@@ -2722,38 +2722,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join's on conjunct over one table precedes the where's in its filter]
       Backlog-ID: RP-2013
 
-- [ ] **A qual on a boolean column is priced as an equality.**
-      PostgreSQL charges a bare boolean column and its `NOT` no operator
-      (`cost_qual_eval` prices a `Var` and a `BoolExpr` at nothing), and
-      estimates `NOT col` as `1 - ` the selectivity of `col`
-      (`clause_selectivity` of a NOT clause over `boolvarsel`); `col =
-      false` is folded to `NOT col` first (`simplify_boolean_equality`).
-      This server lowers `col` / `NOT col` to `{col: true}` / `{col:
-      false}` and prices each as an equality: one operator a row, and
-      `NOT col` the share of FALSE rows, which leaves out the NULLs. With
-      `d (a int, b text, t bool)` of 1000 rows analysed, `explain select b
-      from d where t` prints `Seq Scan on d (cost=0.00..17.50 rows=500
-      width=3)`, where a private PostgreSQL 15.20 cluster prints
-      `cost=0.00..15.00`; with a quarter of `t` NULL, `explain select b
-      from dn where not t` prints `rows=500` where it prints `rows=750`.
-      Every scan, index scan Filter and join over such a qual is 0.0025 a
-      row too dear. Found while working RP-1550.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a bare boolean column costs no operator], tests/backlog/test_rp_explain_costs.py::test_plan[a not of a boolean column with nulls is the complement of the column]
-      Backlog-ID: RP-2016
-
-- [ ] **`col = true` / `col = false` print as written, and `IS TRUE` /
-      `IS NOT FALSE` over a boolean column are unpriced.** With `d (a int,
-      b text, t bool)` of 1000 rows analysed, `explain select b from d
-      where t = false` prints `Filter: (t = false)`, where a private
-      PostgreSQL 15.20 cluster prints `Filter: (NOT t)`
-      (`simplify_boolean_equality`), and `explain select b from d where t
-      is true` prints an unpriced `Seq Scan on d (cost=0.00..0.00 rows=0
-      width=0)` where it prints `(cost=0.00..15.00 rows=500 width=3)`
-      over `Filter: (t IS TRUE)` (`booltestsel`). Found while working
-      RP-1550.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a boolean column equal to false prints as its not], tests/backlog/test_rp_explain_costs.py::test_plan[an is true over a boolean column is priced]
-      Backlog-ID: RP-2017
-
 - [ ] **A parameterized join's inner index scan never marks the dead
       entries it meets.** After `update k set b = 'z' where a = 3`
       (committed), `select k.b from e join k on e.a = k.a where e.a in
@@ -4480,20 +4448,6 @@ a regression test.
       Measured on private 15.19 and 15.20 clusters.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns above an initplan's scan is a hashaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a key the primary key determines above an initplan's scan], tests/backlog/test_rp_explain_costs.py::test_plan[an initplan with a from is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a sum of a function call above an initplan's scan is priced]
       Backlog-ID: RP-440
-- [ ] **An index scan's Index Cond lists its column's quals in cost order.**
-      `explain select * from k where a in (1, 2, 3) and a < 10` prints
-      `Index Cond: ((a < 10) AND (a = ANY (...)))`; PostgreSQL 15.20 keeps
-      the WHERE's order, `((a = ANY ('{1,2,3}'::integer[])) AND (a <
-      10))`, and so `((a < 10) AND (a IS NOT NULL))` for `a < 10 and a is
-      not null`. `explain_scan_quals` sorts the conjuncts as a Filter's
-      (`order_qual_clauses` by cost, `order_scan_quals`), and
-      `quals_on_scan` takes the index's from that list; an index's quals
-      are `match_clauses_to_index`'s, the relation's `baserestrictinfo` in
-      the WHERE's order (equivalence-class constants put back after). The
-      Index Cond needs the conjuncts' written positions beside the sorted
-      list. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an index cond keeps the where's order]
-      Backlog-ID: RP-1787
 - [ ] **A min over an index declared DESC is unpriced.** Over `create
       index dd_x on dd (x desc)`, `min(x)` is left an unpriced Aggregate
       (`index_leads_ascending` declines it), where PostgreSQL 15.20 reads
@@ -4866,16 +4820,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
 EXPLAIN with costs, over analysed tables. The gap tests are in
 `tests/backlog/test_rp_found_rp1070.py`.
 
-- [ ] **OPEN -- EXPLAIN prints an indexed `= ANY` of an array as a
-      Filter.** Over `a(n int, b int)` indexed on `n`, 2,000 analysed rows
-      `i%200`, `n = any(array[1,2]::int[])` (or `any(array[1,2])`, or
-      `any('{1,2}'::int[])`) is a Bitmap Heap Scan at 15.20's costs
-      (`8.71..17.96 rows=20`), but its `Recheck Cond: (n = ANY
-      ('{1,2}'::integer[]))` is printed as a `Filter:` and its Bitmap Index
-      Scan has no `Index Cond`. The same IN list, `n in (1, 2)`, prints
-      both. A `text` column is the same. Only the plan's text differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_any_of_an_array_is_an_index_cond
-      Backlog-ID: RP-1804
 
 ## Found while working RP-1070 (2026-12-02)
 
@@ -7143,13 +7087,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       also choose a grouping's order, a bound is still read trimmed.)
       Verify: tests/backlog/test_rp_found_rp1313.py::test_two_bounds_alike_but_for_their_blanks
       Backlog-ID: RP-1589
-
-- [ ] **EXPLAIN does not price BETWEEN SYMMETRIC or a range against ANY.** `b between symmetric 19 and 15` and `b >= any(array[1900])` print
-      `(cost=0.00..0.00 rows=0 width=0)`; 15.20 says `(cost=0.00..51.00
-      rows=5)` and `(cost=0.00..33.50 rows=101)` (`scalararraysel`). A
-      `char(n)` column is the same.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_symmetric_or_any_range_is_priced
-      Backlog-ID: RP-1591
 
 - [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
       with a Bind value, `explain select b from t where c >= $1` prints
