@@ -4579,12 +4579,18 @@ pub(crate) fn priced_by_operator_count(n: &pg_query::protobuf::Node) -> bool {
 /// [`priced_by_operator_count`], and where `calls`, a call of a built-in
 /// [`plain_call_procost`] prices too.
 fn priced_by(n: &pg_query::protobuf::Node, calls: bool) -> bool {
+    priced_by_calls(n, calls, false)
+}
+
+/// [`priced_by`], a VOLATILE built-in's call priced too where `volatile`.
+fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) -> bool {
     use pg_query::protobuf::AExprKind;
-    let priced_by_operator_count = |x: &pg_query::protobuf::Node| priced_by(x, calls);
+    let priced_by_operator_count =
+        |x: &pg_query::protobuf::Node| priced_by_calls(x, calls, volatile);
     match n.node.as_ref() {
         Some(N::ColumnRef(_) | N::AConst(_)) => true,
         Some(N::FuncCall(f)) if calls => {
-            plain_call_procost(f).is_some() && f.args.iter().all(priced_by_operator_count)
+            call_procost(f, volatile).is_some() && f.args.iter().all(priced_by_operator_count)
         }
         Some(N::TypeCast(t)) => matches!(
             t.arg.as_deref().and_then(|a| a.node.as_ref()),
@@ -4640,6 +4646,12 @@ pub struct KeyBound {
 /// (`match_clause_to_indexcol`), not a user's function, and a plain call
 /// -- no aggregate or window decoration, no VARIADIC, no named argument.
 pub fn plain_call_procost(f: &pg_query::protobuf::FuncCall) -> Option<f64> {
+    call_procost(f, false)
+}
+
+/// [`plain_call_procost`], a VOLATILE built-in's too where `volatile`:
+/// `cost_qual_eval` charges a call its `procost` whatever its volatility.
+fn call_procost(f: &pg_query::protobuf::FuncCall, volatile: bool) -> Option<f64> {
     if f.agg_star
         || f.agg_distinct
         || f.func_variadic
@@ -4655,11 +4667,29 @@ pub fn plain_call_procost(f: &pg_query::protobuf::FuncCall) -> Option<f64> {
     let name = crate::func_name(f)?;
     if !crate::funcsig::is_builtin_function_name(&name)
         || crate::correlated::user_function_for(&name, &f.args).is_some()
-        || crate::correlated::volatile_builtin(&name, f.args.len())
+        || (!volatile && crate::correlated::volatile_builtin(&name, f.args.len()))
     {
         return None;
     }
     crate::sort_input::builtin_uniform_procost(&name)
+}
+
+/// What `cost_qual_eval` charges `n`, a scan's filter qual, a row, in
+/// `cpu_operator_cost` units: [`bound_operand_cost`], a VOLATILE call's
+/// `procost` charged too (`random() < 2`, RP-2113).
+pub(crate) fn filter_qual_cost(n: &pg_query::protobuf::Node) -> Option<f64> {
+    if !priced_by_calls(n, true, true) {
+        return None;
+    }
+    let mut procost = 0.0;
+    let mut node = n.clone();
+    let _ = walk_expr(&mut node, &mut |x| {
+        if let Some(N::FuncCall(f)) = x.node.as_ref() {
+            procost += call_procost(f, true).unwrap_or(0.0);
+        }
+        Ok(())
+    });
+    Some(qual_operators(n) + procost)
 }
 
 /// [`plain_call_procost`] of a planned column call (`ColumnExpr::Call`):

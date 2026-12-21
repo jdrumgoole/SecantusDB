@@ -6703,8 +6703,13 @@ fn qual_cost_and_class(
         });
         let n = &bare;
         // A call of a built-in costs its `procost` (RP-411).
-        let ops = crate::joins::bound_operand_cost(n)?;
+        let ops = crate::joins::filter_qual_cost(n)?;
         let cost = (ops + column_coercions(text, types) as f64) * OP;
+        // A clause with a volatile call joins no equivalence class
+        // (`check_mergejoinable`), and stays where it was written.
+        if crate::correlated::has_volatile_call(n) {
+            return Some((cost, None));
+        }
         if let Some(N::AExpr(e)) = n.node.as_ref() {
             if e.kind == AExprKind::AexprOp as i32 && crate::operator_name(e).ok()? == "=" {
                 if !literal(e.rexpr.as_deref()) {

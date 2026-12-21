@@ -7685,25 +7685,6 @@ differs.
       Backlog-ID: RP-2109
 
 
-## Found while working RP-1778 (2026-12-06)
-
-- [ ] **A Seq Scan whose Filter calls a volatile function is unpriced,
-      and its Filter prints the volatile qual last.** `explain select *
-      from e where random() < 2` (`e` analysed, 1,000 rows) prints `Seq
-      Scan on e  (cost=0.00..0.00 rows=0 width=0)`; a private PostgreSQL
-      15.20 cluster prints `(cost=0.00..20.00 rows=333 width=7)`: the
-      call's comparison is `DEFAULT_INEQ_SEL` (`scalarineqsel` over no
-      Var), its cost the call's and the operator's `procost`. Beside an
-      equality (`where a % 3 = 0 and random() < 2`) 15.20 prints
-      `((random() < '2'::double precision) AND ((a % 3) = 0))`: the
-      equality joins an EquivalenceClass with its constant and is
-      regenerated after the other quals (`generate_base_implied_equalities`),
-      the order this server already prints beside a stable call (`abs(a) <
-      2`), but a volatile qual is written after the document filter.
-      Found while working RP-1778.
-      Verify: tests/backlog/test_rp_found_rp1778.py::test_a_volatile_filter_is_priced
-      Backlog-ID: RP-2113
-
 ## Found while working RP-390 (2026-12-06)
 
 - [ ] **An ON's OR with an equality arm over both tables is unpriced,

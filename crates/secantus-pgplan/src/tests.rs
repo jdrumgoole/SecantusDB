@@ -9420,3 +9420,25 @@ fn values_and_array_parts_of_two_categories_are_refused() {
     }
     take_error_location();
 }
+
+/// A comparison of a volatile call with a constant (RP-2113): measured on
+/// PostgreSQL 15.20 over 1,000 rows of five pages, `random() < 2` is
+/// `cost=0.00..20.00 rows=333`: the call's `procost` and the operator a
+/// row, `DEFAULT_INEQ_SEL` with no statistics. A column compared with one
+/// has no constant side.
+#[test]
+fn a_volatile_call_is_an_expression_read_each_row() {
+    let q = scan_expr_quals("select * from t where random() < 2").expect("priced");
+    assert_eq!(q.len(), 1);
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Lt, 2));
+    assert!(q[0].fields.is_empty() && !q[0].no_constant);
+    let q = scan_expr_quals("select * from t where 0.5 > random()").expect("priced");
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Lt, 2));
+    let q = scan_expr_quals("select * from t where n < random()").expect("priced");
+    assert!(q[0].no_constant);
+    // Inside an expression it is not modelled.
+    assert_eq!(
+        scan_expr_quals("select * from t where n + random() < 2"),
+        None
+    );
+}

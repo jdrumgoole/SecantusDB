@@ -59980,12 +59980,21 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
         return None;
     }
     let (op, l, r) = comparison_sides(e, def)?;
+    // A side that is a volatile call reads each row, though no column
+    // (RP-2113).
+    let volatile = |n: Option<&pg_query::protobuf::Node>| {
+        n.is_some_and(|n| volatile_call_side(n, def).is_some())
+    };
+    let (l_reads, r_reads) = (
+        !l.fields.is_empty() || volatile(e.lexpr.as_deref()),
+        !r.fields.is_empty() || volatile(e.rexpr.as_deref()),
+    );
     // Both sides read the relation, one of them an expression (`(a)::text
     // || 'x'::text = b`): `get_restriction_variable` finds no
     // pseudo-constant side, so `eqsel` answers `DEFAULT_EQ_SEL`, `neqsel`
     // its complement and `scalarineqsel` `DEFAULT_INEQ_SEL` (RP-1390).
     // Two bare columns are left to the lowered filter.
-    if !l.fields.is_empty() && !r.fields.is_empty() {
+    if l_reads && r_reads {
         if l.var && r.var {
             return None;
         }
@@ -60006,7 +60015,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
         });
     }
     // The expression on the left; the other side a constant.
-    let (expr, op) = match (l.fields.is_empty(), r.fields.is_empty()) {
+    let (expr, op) = match (!l_reads, !r_reads) {
         (false, true) => (l, op),
         (true, false) => (
             r,
@@ -60342,8 +60351,10 @@ fn comparison_sides(
         ">=" => Op::Ge,
         _ => return None,
     };
-    let l = expr_side(e.lexpr.as_deref()?, def)?;
-    let r = expr_side(e.rexpr.as_deref()?, def)?;
+    let side =
+        |n: &pg_query::protobuf::Node| volatile_call_side(n, def).or_else(|| expr_side(n, def));
+    let l = side(e.lexpr.as_deref()?)?;
+    let r = side(e.rexpr.as_deref()?)?;
     // A float or numeric side and an integer or inexact other: the
     // comparison `oper_select_candidate` resolves, each side coerced to
     // its input (`(a + '1'::double precision) > '5'::double precision`).
@@ -60358,6 +60369,61 @@ fn comparison_sides(
         (l, r)
     };
     Some((op, l, r))
+}
+
+/// A call of a VOLATILE built-in over constants (`random()`) as a
+/// comparison's side (RP-2113): no constant, for it is evaluated for each
+/// row (`contain_volatile_functions`), and an expression with no
+/// statistics that reads no column (`examine_variable` finds no
+/// relation), its cost the call's `procost`. `None` for anything else; a
+/// volatile call inside an expression is declined by [`expr_side`].
+fn volatile_call_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
+    let Some(N::FuncCall(f)) = n.node.as_ref() else {
+        return None;
+    };
+    if f.agg_star
+        || f.agg_distinct
+        || f.func_variadic
+        || f.over.is_some()
+        || f.agg_filter.is_some()
+        || !f.agg_order.is_empty()
+    {
+        return None;
+    }
+    let name = func_name(f)?;
+    if !funcsig::is_builtin_function_name(&name)
+        || correlated::user_function_for(&name, &f.args).is_some()
+        || !correlated::volatile_builtin(&name, f.args.len())
+    {
+        return None;
+    }
+    let mut types = Vec::with_capacity(f.args.len());
+    let mut texts = Vec::with_capacity(f.args.len());
+    for a in &f.args {
+        let arg = expr_side(a, def)?;
+        if !arg.fields.is_empty() {
+            return None;
+        }
+        types.push(arg.ty);
+        texts.push(arg.text);
+    }
+    let (params, ret) = if types.is_empty() {
+        (Vec::new(), funcsig::zero_arg_result_type(&name)?)
+    } else {
+        funcsig::call_overload(&name, &types)?
+    };
+    let procost = sort_input::builtin_overload_procost(&name, &params)?;
+    if procost.fract() != 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(ExprSide {
+        text: format!("{name}({})", texts.join(", ")),
+        operators: procost as u32,
+        ty: ret,
+        fields: Vec::new(),
+        var: false,
+    })
 }
 
 /// Two sides of one type outside the integer and string families
