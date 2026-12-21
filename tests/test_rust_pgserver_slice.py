@@ -681,6 +681,107 @@ def test_an_untyped_array_over_an_integer_key_is_read_as_integers(home: Path) ->
             assert [r[0] for r in cur.fetchall()] == want, where
 
 
+def test_is_distinct_from_returns_postgresqls_rows(home: Path) -> None:
+    """`IS [NOT] DISTINCT FROM` a constant over an integer, text, timestamp
+    and numeric column with NULLs and absent fields, its NOT, two ROW
+    constructors (`make_row_distinct_op`'s OR of their columns', where a
+    NULL field is a value), in a scan, an OR, over a key, a join, an UPDATE
+    and a DELETE; then two rows with a NULL in a select list, a CASE, a
+    join's ON and a HAVING. The lowering marks the DistinctExpr beside its
+    comparison as a `$comment`. Each answer is PostgreSQL 15.20's (measured
+    2026-12-21); `main` answered every row comparison with a NULL field as
+    though the rows' `=` were NULL.
+    """
+    with _Server(home) as server, server.connect() as conn:
+        conn.autocommit = True
+        cur = conn.cursor()
+        for steps in (
+            [
+                (
+                    "create table x (a int primary key, n int, s text, ts timestamp, m numeric)",
+                    None,
+                ),
+                ("create index x_n on x (n)", None),
+                (
+                    "insert into x select g, case when g % 5 = 0 then null else g % 4 end, "
+                    "case when g % 7 = 0 then null else 's' || (g % 3) end, case when g % 6 = "
+                    "0 then null else timestamp '2020-01-01' + (g % 3) * interval '1 day' end, "
+                    "case when g % 8 = 0 then null else (g % 3) * 1.5 end from "
+                    "generate_series(1, 60) g",
+                    None,
+                ),
+                ("insert into x (a) values (101), (102)", None),
+                ("select count(*) from x where n is distinct from 1", "50"),
+                ("select count(*) from x where n is not distinct from 1", "12"),
+                ("select count(*) from x where not (n is distinct from 1)", "12"),
+                ("select count(*) from x where not (n is not distinct from 1)", "50"),
+                ("select count(*) from x where s is distinct from 's1'", "45"),
+                ("select count(*) from x where ts is distinct from '2020-01-02'", "42"),
+                ("select count(*) from x where ts is not distinct from '2020-01-02'", "20"),
+                ("select count(*) from x where m is distinct from 1.5", "44"),
+                ("select count(*) from x where m is not distinct from 3", "17"),
+                ("select count(*) from x where (n, s) is distinct from (1, 's1')", "59"),
+                ("select count(*) from x where (n, s) is not distinct from (1, 's1')", "3"),
+                ("select count(*) from x where (n, s) is not distinct from (null, 's2')", "3"),
+                (
+                    "select count(*) from x where n is distinct from 1 or s is not distinct "
+                    "from 's0'",
+                    "53",
+                ),
+                ("select count(*) from x where a is not distinct from 7", "1"),
+                ("select count(*) from x where a is distinct from 7 and a < 10", "8"),
+                (
+                    "select count(*) from x x1 join x x2 on x1.a = x2.n where x2.s is distinct "
+                    "from 's1'",
+                    "26",
+                ),
+                ("update x set m = -1 where n is not distinct from 2", None),
+                ("select count(*) from x where m = -1", "12"),
+                ("delete from x where (n, s) is distinct from (3, 's0')", None),
+                ("select count(*) from x", "4"),
+            ],
+            [
+                ("create table x (a int primary key, n int, s text)", None),
+                (
+                    "insert into x values (1, null, 's2'), (2, null, 's2'), (3, 1, 's2'), (4, "
+                    "null, null)",
+                    None,
+                ),
+                (
+                    "select string_agg(((n, s) is not distinct from (null, 's2'))::text, ',' "
+                    "order by a) from x",
+                    "true,true,false,false",
+                ),
+                (
+                    "select string_agg(case when (n, s) is distinct from (null, 's2') then 'd' "
+                    "else 's' end, ',' order by a) from x",
+                    "s,s,d,d",
+                ),
+                (
+                    "select count(*) from x x1 join x x2 on (x1.n, x1.s) is not distinct from "
+                    "(x2.n, x2.s)",
+                    "6",
+                ),
+                (
+                    "select count(*) from (select n, s from x group by n, s having (n, s) is "
+                    "not distinct from (null, 's2')) q",
+                    "1",
+                ),
+            ],
+        ):
+            for sql, want in steps:
+                cur.execute(sql)
+                if want is not None:
+                    assert str(cur.fetchone()[0]) == want, sql
+            cur.execute("drop table x")
+        cur.execute(
+            "select (1, null::int) is distinct from (1, null::int),"
+            " (1, 2) is distinct from (1, null), row(null, null) is not distinct from "
+            "row(null, null)"
+        )
+        assert cur.fetchone() == (False, True, True)
+
+
 def test_boolean_tests_and_equalities_return_postgresqls_rows(home: Path) -> None:
     """`IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column, lowered to
     its comparison with the BooleanTest beside it as a `$comment`, and the

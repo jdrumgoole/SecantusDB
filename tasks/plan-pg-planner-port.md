@@ -432,6 +432,29 @@ right before and after.
   old planner draws an Index Scan. The port declines such a column ("a
   boolean column an index holds"), so these plans are unchanged.
 
+**PR 10 (2026-12-21): IS DISTINCT FROM (RP-1960).**
+- The lowering marks `col IS [NOT] DISTINCT FROM <constant>` with a
+  `$comment` (`DistinctExpr`, `DistinctExpr NOT`). `lower_negated` flips
+  one into the other.
+- The port reads it as `WhereClause::Distinct`: the complement of its
+  `=`'s selectivity (and the NOT that complement's), one operator, never
+  an index qual or an equality.
+- `const_quals` expands two ROW constructors as `make_row_distinct_op`
+  does.
+- **Wrong answer fixed here:** the per-row evaluator compared two ROW
+  constructors by the rows' `=`, so a NULL field made `(n, s) IS NOT
+  DISTINCT FROM (NULL, 's2')` false. It is now the OR of the pairs' IS
+  DISTINCT FROM.
+- **Findings, for a later PR:**
+  - The row expansion and PostgreSQL's `make_nulltest_from_distinct` (`a
+    IS DISTINCT FROM NULL` is `(a IS NOT NULL)`) belong to parse analysis,
+    so a view stores them. This server still prints both as written. The
+    NULL one needs a NullTest with `argisrow = false`, which our evaluator
+    does not distinguish (a composite column's fields would be tested).
+  - RP-1959's RowCompareExpr (`rowcomparesel`, and an index qual from its
+    leading column, `Index Cond: (a <= 3)`) is the next base-rel
+    mechanism.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

@@ -645,7 +645,8 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::Pattern(f, ..)
             | WhereClause::ScalarArray(f, ..)
             | WhereClause::BoolVar(f, _)
-            | WhereClause::BoolTest(f, _) => {
+            | WhereClause::BoolTest(f, _)
+            | WhereClause::Distinct(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }

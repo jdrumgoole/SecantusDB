@@ -20723,7 +20723,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a scan filtered by is distinct from": (
-        "RP-1960",
+        "RP-1960:fixed",
         _ANALYSED,
         "explain select * from e where (a is distinct from 3) or (b is distinct from 'x')",
         [
@@ -20732,12 +20732,79 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a scan filtered by rows not distinct": (
-        "RP-1960",
+        "RP-1960:fixed",
         _ANALYSED,
         "explain select * from e where (a, b) is not distinct from (3, 'x')",
         [
             "Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
             "  Filter: ((NOT (a IS DISTINCT FROM 3)) AND (NOT (b IS DISTINCT FROM 'x'::text)))",
+        ],
+    ),
+    # Measured likewise (RP-1960): a DistinctExpr is the complement of its
+    # `=` at one operator, its NOT that complement's, never an index qual;
+    # a row's is `make_row_distinct_op`'s OR of its columns'.
+    "a scan filtered by a column distinct from a constant": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from e where a is distinct from 3",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=999 width=7)",
+            "  Filter: (a IS DISTINCT FROM 3)",
+        ],
+    ),
+    "a scan filtered by a column not distinct from a constant": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from e where a is not distinct from 3",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (NOT (a IS DISTINCT FROM 3))",
+        ],
+    ),
+    "a not of is distinct from is is not distinct from": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from e where not (a is distinct from 3)",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (NOT (a IS DISTINCT FROM 3))",
+        ],
+    ),
+    "a scan filtered by rows distinct": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from e where (a, b) is distinct from (3, 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=1000 width=7)",
+            "  Filter: ((a IS DISTINCT FROM 3) OR (b IS DISTINCT FROM 'x'::text))",
+        ],
+    ),
+    "is distinct from beside a range keeps the written order": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from e where b is distinct from 'v3' and a < 10",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=8 width=7)",
+            "  Filter: ((b IS DISTINCT FROM 'v3'::text) AND (a < 10))",
+        ],
+    ),
+    "is not distinct from over a key is no index qual": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from k where a is not distinct from 3",
+        [
+            "Seq Scan on k  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (NOT (a IS DISTINCT FROM 3))",
+        ],
+    ),
+    "is distinct from over a key filters its index scan": (
+        "RP-1960:fixed",
+        _ANALYSED,
+        "explain select * from k where a is distinct from 3 and a < 5",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.36 rows=4 width=7)",
+            "  Index Cond: (a < 5)",
+            "  Filter: (a IS DISTINCT FROM 3)",
         ],
     ),
     "a scan filtered by a row compared within a row": (
