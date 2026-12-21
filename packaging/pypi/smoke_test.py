@@ -6,7 +6,8 @@ Two shapes, matching the two wheels per platform:
   change stream, two servers at once, stop and reopen in one process, a start
   failure, a forked child where there is ``fork()``), the subprocess
   ``MongoServer(embedded=False)`` and that its ``stop()`` closes the store
-  cleanly, the PostgreSQL server and both console scripts. Needs ``pymongo``
+  cleanly, the admin console in both modes (``admin=True``), the PostgreSQL
+  server and both console scripts. Needs ``pymongo``
   and ``psycopg[binary]`` installed beside the wheel. On Windows the wheel
   carries no ``secantusd-pg`` yet: there ``PostgresServer`` must say so, and
   ``secantusd-pg`` is no console script.
@@ -88,6 +89,29 @@ def full() -> None:
             mode = "in-process" if embedded else "child process"
             print(f"MongoDB server OK ({mode}):", server.uri)
         assert storage is not None and not storage.exists(), f"{storage} was not removed"
+
+    # The admin console, in both modes: the address the launcher hands over
+    # opens it, and nothing is served without the token.
+    import urllib.error
+    import urllib.request
+
+    for embedded in (True, False):
+        with MongoServer(embedded=embedded, admin=True) as server:
+            assert server.admin_url and server.admin_address and server.admin_token
+            assert server.admin_token not in repr(server), "the token is in the repr"
+            with urllib.request.urlopen(server.admin_url, timeout=30) as reply:
+                assert reply.status == 200 and b"Dashboard" in reply.read()
+            host, port = server.admin_address
+            try:
+                urllib.request.urlopen(f"http://{host}:{port}/db", timeout=30)
+            except urllib.error.HTTPError as refused:
+                assert refused.code == 401, refused.code
+            else:
+                raise AssertionError("the admin console served a page without its token")
+            mode = "in-process" if embedded else "child process"
+            # Never the token: this output is a CI log.
+            print(f"admin console OK ({mode}): http://{host}:{port}/")
+        assert server.admin_url is None
 
     # The child process's stop() is a clean shutdown, not a kill: the store's
     # lock file is emptied only by a clean close (on Windows, where

@@ -309,10 +309,13 @@ the console has no way around access control, so it cannot create one.
 Without `--auth` there is no login, and the console may do what any client
 of such a server may.
 
-A request that changes something (logging in and out, so far) must carry
-the token in the `X-Admin-Token` header or in the form's own hidden field;
-the cookie alone is refused, so another site's page in the same browser
-cannot make one.
+A request that changes something (every write a page makes, a query, and
+logging in and out) must carry the token in the `X-Admin-Token` header or
+in the form's own hidden field; the cookie alone is refused, so another
+site's page in the same browser cannot make one.
+
+[Admin console](admin.md) describes the pages, the token and what the
+console deliberately does not do.
 
 ### Windows service
 

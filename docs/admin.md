@@ -1,614 +1,499 @@
-# Admin web UI
+# Admin console
 
-:::{warning}
-The admin UI is part of the **deprecated Python package** (`secantus.admin`).
-It is not in the PyPI wheel, which carries only the Rust servers and the
-`secantusdb` launcher, and it is not tested in CI. It is a plain `pymongo`
-client, so it drives `secantusd-mdb` like any other MongoDB-wire server; run it
-from a source checkout of the repository.
-:::
+`secantusd-mdb` serves its own admin console: a set of web pages for
+browsing and administering the server it runs in. It is part of the server
+binary, so it is wherever the server is: the release binaries, the
+`secantus-mdb` crate, and the `SecantusDB` package on PyPI. Nothing else is
+installed, and the pages load nothing from the network: the scripts, the
+stylesheet and the charts are compiled into the binary.
 
-SecantusDB ships an optional local web UI — a FastAPI app served behind
-a [pywebview](https://pywebview.flowrl.com) window — for browsing
-collections, watching live metrics, managing users, tailing change
-streams, profiling slow queries, running maintenance, and taking
-backups — including point-in-time recovery — against any SecantusDB (or
-any MongoDB-wire-compatible) server the user already has running.
+The console is **off by default**. It administers only the server that
+serves it; there is no "connect to another server" page. The PostgreSQL
+server, `secantusd-pg`, has no console yet.
 
-It's **dev-tool shaped**, not a production console. The window connects
-over loopback and gates HTTP access with a fixed local token. The one
-page that talks to the outside world is the
-[Geo viewer](#admin-geo-viewer), which loads its basemap tiles
-from OpenStreetMap; nothing else the UI does leaves your machine.
-`--uri` picks the target it opens against; from there the
-[Server page](#server-server) can switch targets without a restart.
+## Turn it on
 
-## Install
-
-The UI lives behind the `admin` extra of the repository's Python package, so
-it doesn't pull a FastAPI / uvicorn / pywebview dependency closure into
-anything else. From a source checkout:
+### From the command line
 
 ```bash
-uv sync --extra admin
+secantusd-mdb --port 27018 --storage-path ./data --admin-port 0
 ```
 
-The extra brings in `fastapi`, `uvicorn[standard]`, `jinja2`, `httpx`,
-`pywebview`, and `python-multipart`. Every script, stylesheet and marker
-the UI uses (HTMX, Alpine, Chart.js, Leaflet) is vendored in the package
-— no CDN is contacted at runtime. The Geo page's *map tiles* are the sole
-exception; see the note in [Geo viewer](#admin-geo-viewer).
+`--admin-port 0` takes a free port; any other number is that port. After
+its usual `listening on` line the server prints the address that opens the
+console:
 
-## Launch
-
-There are three equivalent ways to start the UI; all of them invoke
-the same `secantus.admin.cli:main` entry point.
-
-### Console script
-
-```bash
-secantus-admin --uri mongodb://127.0.0.1:27017
+```text
+secantusd-mdb listening on 127.0.0.1:27018
+admin console on http://127.0.0.1:53212/?t=TOKEN
 ```
 
-### Module
+Open that address in a browser. The `listening on` line is unchanged and
+still comes first, so anything that parses it keeps working.
 
-```bash
-python -m secantus.admin --uri mongodb://127.0.0.1:27017
+| Flag | TOML key | Default | Meaning |
+|---|---|---|---|
+| `--admin-port PORT` | `[admin] port` | off | Serve the console on this port. `0` takes a free one. |
+| `--admin-bind ADDR` | `[admin] bind` | `127.0.0.1` | The address the console binds. No effect without a port. |
+
+A port the console cannot have is a failure to start: the server exits
+with `failed to start the admin console on ADDR:PORT: ...` rather than
+run without the console it was asked for.
+
+### From the configuration file
+
+```toml
+# secantusd.toml
+[admin]
+port = 8765          # 0: a free port; leave the key out for no console
+bind = "127.0.0.1"   # the default
 ```
 
-### Invoke task
+A flag overrides the file. [Configuration](configuration.md#admin-console)
+has the whole file and how the server finds it.
 
-From a checkout:
+### From Python
 
-```bash
-uv run python -m invoke admin --uri mongodb://127.0.0.1:27017
+The `SecantusDB` package's launcher starts the console with the server:
+
+```python
+from secantusdb import MongoServer
+
+with MongoServer(admin=True) as server:
+    print(server.admin_url)       # http://127.0.0.1:53212/?t=TOKEN
+    input("Enter stops the server ")
 ```
 
-Each opens a pywebview window pointed at the local FastAPI app and
-holds the process open until you close the window (or hit `Ctrl-C`).
-
-### CLI flags
-
-| Flag | Default | Notes |
+| Argument | Default | Meaning |
 |---|---|---|
-| `--uri` | `mongodb://127.0.0.1:27017` | Target server. Any URI a `pymongo.MongoClient` accepts works — including credentials for an `--auth` server (`mongodb://user:pass@host:port/?authSource=admin`). Must be `mongodb://` or `mongodb+srv://`; a `postgresql://` URI aimed at SecantusDB's SQL server is refused at startup with an explanation. |
-| `--port` | `0` (OS-assigned) | Local HTTP port for the FastAPI app. Bound to `127.0.0.1` only. |
-| `--no-window` | off | Run headless without opening pywebview. Used in CI and tests; the same URL works in any browser. |
-| `--token` | unset | Override the auth token for this launch. |
-| `--token-path` | `~/.secantus/admin-token` | File to read or persist the default token in. |
+| `admin` | `False` | `True` serves the console on a free loopback port. |
+| `admin_port` | `None` | Serve the console on this port (`0`: a free one). Giving a port turns the console on by itself. |
 
-### Headless / behind your own browser
+| Attribute | Value |
+|---|---|
+| `admin_url` | The address that opens the console, token included. `None` when no console is served. |
+| `admin_address` | The console's `(host, port)`, or `None`. |
+| `admin_token` | The token alone, or `None`. |
 
-`--no-window` lets you point a browser at the UI yourself — useful on
-remote dev boxes:
+It works for the in-process server (the default) and for the child process
+(`MongoServer(embedded=False, admin=True)`). The launcher always binds the
+console to `127.0.0.1`; to bind another address, run the binary with
+`--admin-bind`. The token is never in `repr(server)`, and the launcher
+keeps the child process's `admin console on` line in `server.output` with
+the token replaced by `<token>`. If the console cannot start, `start()`
+raises `ServerStartError`. `PostgresServer` takes neither argument.
+
+## The token
+
+Every page needs the console's token. The server makes it from the
+operating system's random source at each start, so a restart ends every
+address that carried the old one. It is accepted three ways:
+
+| Where | Form |
+|---|---|
+| The address | `?t=TOKEN`. The reply sets the cookie below, so only the first request needs it. |
+| A request header | `X-Admin-Token: TOKEN`, for scripts. |
+| A cookie | `secantus-admin-token`, `HttpOnly`, `SameSite=Strict`. |
+
+The comparison takes the same time whether or not the token matches.
+Without the token every address answers `401`, except two:
+
+- `GET /healthz`, which answers JSON: `{"ok": true, "version": "...",
+  "mongo_ok": true, "mongo_detail": "ok"}`. `mongo_ok` is whether the
+  server answered a `ping`.
+- `/static/...`, the console's own scripts and stylesheet.
 
 ```bash
-secantus-admin --uri mongodb://127.0.0.1:27017 --port 8765 --no-window
-# open http://127.0.0.1:8765/?t=<token>  in a browser
+curl -H "X-Admin-Token: $TOKEN" http://127.0.0.1:53212/db
+curl http://127.0.0.1:53212/healthz
 ```
 
-The token is printed to the launcher log. Or pass `--token <fixed>` so
-you can bookmark a stable URL.
+**Treat the token as a password.** On a server without `--auth`, whoever
+has it can do through the console what any client of that server can do,
+which is everything. It is in the server's standard output, in the address
+bar, and in the browser's history for the one address that carried it.
 
-## Security model
+## Logging in, on a server started with `--auth`
 
-The UI is loopback-only and gated by a token. There is no separate
-admin-UI auth layer — the assumption is that anyone running the
-process on a machine has full local trust.
+With [access control](authentication.md) on, the token only opens the
+port. The console then asks for a database user: a name, a password and
+the user's authentication database. The server checks them with
+SCRAM-SHA-256, as it checks a driver's, and every page of that browser
+session runs **as that user**, through the server's own access control.
 
-* The FastAPI app binds to `127.0.0.1` and refuses non-loopback
-  bindings. Forwarding the port is up to you.
-* Every non-`/healthz`, non-`/static/*` request must carry the token.
-  The middleware accepts it via `?t=<token>` query parameter (used on
-  first page load), an `X-Admin-Token` header (HTMX / fetch calls), or
-  a `secantus-admin-token` cookie set on first successful auth
-  (HttpOnly, SameSite=Strict, scoped to `/`).
-* WebSocket routes (`/ws/metrics`, `/ws/changes/*`) accept the token
-  via query string or cookie — browsers can't send custom headers on
-  the WS handshake.
-* The token is **persistent across launches** by default. First launch
-  generates a 32-byte URL-safe token and writes it to
-  `~/.secantus/admin-token` (mode `0600`). Subsequent launches reuse
-  it, so a bookmarked window URL keeps working.
-* When the target server runs with `--auth`, embed the credentials in
-  the URI: `mongodb://alice:secret@127.0.0.1:27017/?authSource=admin`.
-  The UI's pymongo client uses them like any other tool would.
+- The console has no privileges of its own. A page the user's roles do
+  not allow shows the server's refusal, with status `403`. The databases
+  page lists what `listDatabases` answers that user.
+- A leaked token alone gives nobody data: it reaches the login form.
+- The console keeps no password.
+- A session ends when you log out, after 30 minutes without use, or when
+  the server stops. At most 64 are held; the one used longest ago makes
+  room for a new login.
+- After three failed logins from one address the next is made to wait,
+  from one second up to thirty.
+- The first user is still created by a client on the server's own machine
+  (`mongosh`, a driver), as on `mongod`. The console cannot create one,
+  because it has no way around access control.
 
-## Server detection & feature gating
+Without `--auth` there is no login, and a page runs as any client of such
+a server does.
 
-The admin app is a plain pymongo client, so a single build can drive any
-of the three MongoDB-wire servers — the SecantusDB **Python** server, the
-SecantusDB **Rust** server, or a real **`mongod`**. They don't implement
-quite the same command surface: the proprietary `secantusAdmin.*`
-maintenance / backup / PITR commands exist only on SecantusDB, and no
-`mongod` will ever have them. Rather than let you click a button that
-returns `CommandNotFound`, the app **probes the target once at connect**
-(and again on every target swap) and gates its feature buttons to what
-that server actually supports.
+## Requests that change something
 
-Detection reads the server's own self-identification — no configuration,
-no guessing:
+A request that is not a `GET` or a `HEAD` (every form, every button that
+writes, logging in and out, and the query page's Run) must carry the token
+in the `X-Admin-Token` header or in the form's hidden field. **The cookie
+alone is refused** with `403`, so a page of another site, open in the same
+browser, cannot make the console write. Such a request is also refused
+when the browser says it came from another site (`Sec-Fetch-Site`,
+`Origin`). The console's own pages do this themselves; a script has to
+send the header:
 
-* `serverStatus.secantus.server` is `"python"` / `"rust"` on the two
-  SecantusDB servers;
-* `buildInfo.secantusVersion` is present on both (absent on `mongod`).
+```bash
+curl -X POST -H "X-Admin-Token: $TOKEN" \
+     --data-urlencode 'db=shop' --data-urlencode 'coll=orders' \
+     --data-urlencode 'docs={"_id": 1}' \
+     http://127.0.0.1:53212/insert
+```
 
-The detected server type shows as a pill next to the target badge in the
-page header (**SecantusDB (Python)**, **SecantusDB (Rust)**, or
-**MongoDB `<version>`**).
+An address asked with a method it does not take answers `405`, with the
+methods it does take in `Allow`. A request with the token may have a body
+of up to 32 MiB (the documents of an insert or an edit); one without is
+read to 64 KiB at most.
 
-### Why there is no per-server feature table
+What the server refuses is shown in the server's own words and is never
+reported as done: status `400` for a refused write, `403` when access
+control refused it, `502` for a page whose command the server refused.
 
-There used to be one — a hardcoded list of what the Rust server "hadn't
-ported yet". It is worth explaining why it's gone, because the failure
-mode is instructive and the temptation to add one back is real.
+## The pages
 
-The table went stale within days of being written. The Rust server grew
-`restoreArchive`, oplog and TTL pruning, role grant/revoke, `killOp`, a
-real `getLog` ring buffer and real slow-op profiling — and the table went
-on claiming otherwise for months. The console dutifully hid all six
-behind disabled buttons, on a server that implements every one of them.
-That is the exact inverse of the failure this machinery exists to
-prevent, and nothing surfaced it, because a hidden button raises no
-error. Worse, the tests asserted the table's values, so the suite stayed
-green the whole time.
+```{note}
+The pictures on this page are regenerated at each release by
+`invoke admin-screenshots`. Until the first release that includes the
+built-in console, they show the earlier Python console, whose pages have
+the same names and layout but differ in detail: the Server page has no
+target switching, the Backup page runs no `mongodump`, and the Geo page
+is a plot without map tiles.
+```
 
-So capability knowledge is now **positive-only**:
-
-* **SecantusDB targets start fully permissive.** The two servers track
-  each other's command surface closely. Assuming parity and being
-  occasionally wrong costs one honest `CommandNotFound` you can see;
-  assuming a gap that has since closed silently removes working
-  functionality with no signal to anyone.
-* **A feature is withdrawn only on evidence.** When a gated command
-  actually comes back `CommandNotFound` (code 59), the button disappears
-  for the rest of the session. Negative knowledge is learned from the
-  live server, never hardcoded, so the console cannot drift out of step
-  with either server again. Switching targets re-probes and resets.
-* **`mongod` keeps a static profile**, because its negatives are
-  *definitional* rather than a snapshot of a moving target: no `mongod`
-  implements `secantusAdmin.*`, and the standard admin commands it does
-  implement are stable.
-
-An unreachable or not-yet-probed target is likewise fully permissive, so
-a transiently-down server never hides a working button.
-
-What that means per target:
-
-| Feature (page) | Wire command | SecantusDB | `mongod` |
-|---|---|:--:|:--:|
-| Native checkpoint backup (`/backup`) | `secantusAdmin.backupArchive` | offered | — |
-| Native archive restore (`/backup`) | `secantusAdmin.restoreArchive` | offered | — |
-| Base snapshot for point-in-time recovery (`/backup`) | `secantusAdmin.archiveBaseSnapshot` | offered | — |
-| Prune oplog / TTL (`/maintenance`) | `secantusAdmin.pruneOplog` / `.pruneTtl` | offered | — |
-| Edit user roles (`/users`) | `grantRolesToUser` / `revokeRolesFromUser` | offered | ✅ |
-| Kill connection (`/connections`) | `killOp` | offered | ✅ |
-| Logs (`/logs`) | `getLog` | offered | ✅ |
-| Profiler (`/profiler`) | `profile` | offered | ✅ |
-
-"Offered" means exactly that — the control is shown, and it disappears
-only if that specific server answers `CommandNotFound` when you use it.
-Both SecantusDB servers currently implement every row above; the column
-is deliberately not split by flavour, because splitting it is how the
-stale table happened.
-
-`mongodump` / `mongorestore` backups (`/backup`) and every other page go
-through standard wire commands and work against all three. The gate is
-UI-only — a command that slips through still returns a clean error, never
-a traceback.
-
-## Page tour
-
-The sidebar lists every page. Each is a thin client over a real wire
-command — there's no parallel data store, no schema-shadow inside the
-admin app.
-
-Every screenshot below is generated, not hand-captured: `invoke
-admin-screenshots` boots a throwaway SecantusDB, seeds it with a
-fictional shop dataset, drives each page with Playwright and writes the
-PNGs into `docs/screenshots/`. They are regenerated on every release, so
-what you see is the UI as of the version you're reading. See
-[Regenerating the screenshots](#regenerating-the-screenshots).
+Every page is the command a driver would run, as whoever is logged in.
+Documents and replies are shown as canonical Extended JSON, in which
+every value names its type (`{"$numberInt": "5"}`,
+`{"$numberLong": "5"}`), so an `int32` and an `int64` are never shown
+alike.
 
 ### Dashboard (`/`)
 
-KPI tiles (uptime, current / total connections, total commands, wire
-requests) plus four sparklines (insert / query / update / delete
-ops/sec) driven by a 1 Hz WebSocket from `/ws/metrics`. The server
-samples `serverStatus` every second, computes per-tick deltas, and
-broadcasts to subscribed clients. Reconnects automatically with
-exponential backoff capped at 15 seconds.
+Uptime, connections, the six `opcounters` and the requests counted, as
+tiles and four charts, from one `serverStatus` a second sent over
+Server-Sent Events (`/events/metrics`). The charts start empty when the
+page loads.
 
 ![The dashboard: live server metrics, operation counters and per-second charts.](screenshots/admin-dashboard.png)
 
-### Databases & collections (`/db`, `/db/{db}`, `/db/{db}/{coll}`)
+### Server (`/server`)
 
-* `/db` — table of databases via `listDatabases`.
-* `/db/{db}` — collections in a database with `count`, `dataSize`,
-  `indexSize`, and a `capped` badge for capped collections.
-* `/db/{db}/{coll}` — paginated document viewer. Filter is parsed via
-  `bson.json_util.loads` so Extended JSON like `{"$oid": "..."}`
-  works. Sort is `_id` ascending or descending; pagination is a
-  stateless skip-ID cursor (`_id > last_seen`). Per-row Edit and
-  Delete buttons open typed-confirmation modals — Edit replaces the
-  whole document via `replace_one` (with `_id` immutability enforced
-  server-side); Delete requires typing the collection name to confirm.
+What the server is: its address, its version and the MongoDB version it
+answers as, its storage path and engine, its replica set name, and whether
+access control and TLS are on.
+
+![The Server page: what the server is and how it was started.](screenshots/admin-server.png)
+
+### Databases and collections (`/db`, `/db/{db}`, `/db/{db}/{coll}`)
+
+The databases `listDatabases` answers; a database's collections with their
+document counts and sizes; a collection's documents, page by page, with a
+filter and a sort. A database's page creates a collection (with any option
+`create` takes), modifies one (`collMod`) and renames one, to another
+database too. A collection's page edits and deletes a document, each in a
+modal, the delete after its `_id` has been typed.
+
+An edit replaces the document the editor was opened on and nothing else:
+it cannot create a document or change an `_id`, and if the document was
+changed or deleted by anyone else meanwhile the save is refused (`409`)
+and what was typed is kept.
+
+Pages are cut by `_id`, with no cursor held on the server between them, so
+the filter must not name `_id`, and paging needs an `_id` that is an
+ObjectId, a 32- or 64-bit integer, a string, a Decimal128 or binary data.
 
 ![The Databases page: every database with its collection and size totals.](screenshots/admin-databases.png)
 
 ![A database's collections, with document counts and storage sizes.](screenshots/admin-collections.png)
 
-![The collection browser: paginated documents with an inline JSON viewer.](screenshots/admin-collection.png)
+![The collection browser: paginated documents with a JSON viewer.](screenshots/admin-collection.png)
 
-The collection viewer's page-actions row links to four narrower
-inspectors: **Indexes**, **Explain plan**, **Schema**, and **Geo**.
+### Indexes and explain (`/db/{db}/{coll}/indexes`, `/db/{db}/{coll}/explain`)
 
-### Indexes & explain (`/db/{db}/{coll}/indexes`, `/explain`)
+**Indexes** lists a collection's indexes with their keys and what each is
+(unique, sparse, hidden, partial, TTL, collation, `2dsphere` and the other
+kinds), creates one, and drops one after its name has been typed. The
+form's key and options go to the server as given: whether this server has
+that kind of index is the server's to say, and its refusal is shown.
+`_id_` is not offered for dropping.
 
-* Index list with badges for `unique`, `sparse`, `multikey`, `partial`,
-  `TTL Ns`, `collation <locale>/<strength>`, `2dsphere`, `2d`, `hashed`.
-  Create form takes a key spec (Extended JSON) plus optional `unique` /
-  `sparse` / partial filter expression / TTL / collation. Collation is a
-  JSON document and must carry a `locale` — e.g.
-  `{"locale": "en", "strength": 2}` for case-insensitive matching; a
-  missing locale is rejected in the form rather than producing a murkier
-  server-side error. Drop button gated by typed-confirm; the `_id_`
-  index can never be dropped.
-* Explain visualizer renders the `winningPlan` as a depth-indented
-  tree — `FETCH > IXSCAN { indexName, keyPattern, direction }` when an
-  index covers the query, `COLLSCAN` (red-coded) otherwise. Multi-field
-  sort acceleration shows up naturally as the IXSCAN row's direction
-  marker.
+**Explain** runs `explain` of a `find` (filter, sort, hint) with
+`executionStats`, and shows the winning plan's stages as a tree, the
+indexes they name, the documents returned and the keys and documents
+examined, above the server's whole reply.
 
-![The Indexes page: every index with its key spec and unique / partial / multikey badges.](screenshots/admin-indexes.png)
+![The Indexes page: every index with its key and its kind.](screenshots/admin-indexes.png)
 
-![Explain: the winning plan for a filter plus sort, stage by stage.](screenshots/admin-explain.png)
+![Explain: the winning plan for a filter and a sort, stage by stage.](screenshots/admin-explain.png)
 
-### Schema sampler (`/db/{db}/{coll}/schema`)
+### Schema (`/db/{db}/{coll}/schema`)
 
-Samples up to 1000 documents via `$sample`, walks every dotted path
-(including arrays of objects), and renders presence percentage, BSON
-type histogram, and the ten most common scalar values per field. Use
-this on an unfamiliar collection to size up its shape without
-guessing.
+A random sample of the collection (`$sample` of 100, 500 or 1,000
+documents) and, for each field path in it, the share of sampled documents
+that have it and the BSON types of its values with their counts. Types
+carry the names `$type` gives them, so `int`, `long`, `double` and
+`decimal` are four types. The field `b` of `a` and a field named `a.b` are
+two rows, and the elements of an array are a step of their own (`[ ]`).
 
-![The schema sampler: inferred field types and coverage across a sample of documents.](screenshots/admin-schema.png)
+The work is bounded: at most 250,000 values walked, 500 distinct paths
+listed, 16 levels entered, and no path listed whose names are longer than
+512 bytes together. The page says so when a bound is reached.
 
-(admin-geo-viewer)=
-### Geo viewer (`/db/{db}/{coll}/geo`)
+![The Schema page: field paths with their BSON types across a sample of documents.](screenshots/admin-schema.png)
 
-For collections with a `2dsphere` or `2d` index, drops the first 200
-sampled documents onto a Leaflet map. GeoJSON `Point` / `Polygon` /
-`LineString` and legacy `[lng, lat]` pairs are both rendered as vector
-circles; `_id` shows in the popup. Empty-state links the user to the
-indexes page when no geo index exists.
+### Geo (`/db/{db}/{coll}/geo`)
 
-```{note}
-This is the one page that reaches the network. The basemap tiles come
-from OpenStreetMap (`tile.openstreetmap.org`), so opening it tells a
-third party your IP and, from the tiles requested, roughly where your
-data sits. Every other page — and every script, stylesheet and marker on
-this one — is served from the package itself. If that trade isn't one you
-want to make, don't open the Geo page.
-```
+For a collection with a `2dsphere` or `2d` index: a plot of the geometries
+a random sample holds at the indexed field (`$sample` of 100, 200, 500 or
+1,000 documents). GeoJSON `Point`, `LineString`, `Polygon`, their `Multi`
+forms and `GeometryCollection` are drawn, and legacy coordinate pairs.
 
-![The geo viewer: documents from a 2dsphere-indexed collection plotted on a map.](screenshots/admin-geo.png)
+**It is a plot, not a map**: longitude across, latitude up, a plain grid,
+no coastlines and no tiles, because the console fetches nothing from
+anywhere. It holds at most 20,000 vertices; a document that would pass
+that is counted and not drawn. Under it, the first 100 documents drawn are
+listed with links to their pages.
 
-### Users + roles (`/users`, `/roles`)
-
-`/users` lists users on a "home database" (defaults to `admin`,
-switchable via the inline picker). Per-row actions:
-
-* **Password** — typed-confirm modal that runs `updateUser` with the
-  new `pwd`.
-* **Roles** — checkbox grid of the roles bound to the current home db
-  or `admin`; submit diffs against the user's current bindings and
-  emits `grantRolesToUser` / `revokeRolesFromUser` as needed.
-* **Drop** — typed-confirm modal (must type the username) that runs
-  `dropUser`.
-
-The role list comes from the **connected target**, via `rolesInfo` with
-built-in roles included, unioned with the names in
-`secantus.rbac.BUILT_IN_ROLES` as a floor so a target that can't answer
-still renders a usable picker. That matters because the console can point
-at the Rust server or a real `mongod`, either of which may recognise
-roles this package's own table doesn't list — a custom role created with
-`createRole`, most obviously. For the same reason the submitted names
-aren't filtered against the local table: the server is the authority, so
-an unknown role comes back as an honest `RoleNotFound` rather than being
-silently dropped from the request.
-
-`/roles` shows every role's action set as inline pills plus flag badges
-(`any_db`, `cluster`, `admin_only`); a role the target reports but this
-package has no action table for is listed with a `custom` badge and no
-pills, rather than inventing privileges that haven't been read. Custom
-roles can be **created** (name, privileges, inherited roles as one
-Extended-JSON document) and **dropped** from the page; editing an
-existing role in place is still deferred — drop and re-create it.
-
-![The Users page: accounts on a database with their granted roles.](screenshots/admin-users.png)
-
-![The Roles page: every built-in role and the privileges it carries.](screenshots/admin-roles.png)
-
-### Change-stream tail (`/changestream`)
-
-Pick a scope (cluster, db, coll), hit Watch, and a WebSocket-driven
-event log fills the page. Each event renders as a card with the
-`operationType` badge, the namespace, an Extended-JSON pre block, a
-"Copy resume token" button, and a **Resume from here** action that
-restarts the stream after that event. The watch options cover the real
-debugging surface: `fullDocument` and `fullDocumentBeforeChange`
-modes, all three start points (`resumeAfter`, `startAfter`,
-`startAtOperationTime`), and a pipeline filter — all round-tripped
-through the URL so a shared link reproduces the same stream. A DDL
-filter toggle drops `create` / `drop` / `createIndexes` /
-`dropIndexes` / `rename` / `modify` / `invalidate` events when off. A
-rejected option is reported as a readable error frame rather than a
-bare disconnect.
-
-The bridge from pymongo's sync `ChangeStream` to async runs the cursor
-in a thread (`asyncio.to_thread(stream.try_next)`); the cursor is
-closed cleanly on disconnect.
-
-![The change-stream tail: live insert / update / delete events with resume tokens.](screenshots/admin-changestream.png)
+![The Geo page: the geometries of a 2dsphere-indexed collection.](screenshots/admin-geo.png)
 
 ### Query (`/query`)
 
-Three Alpine-toggled tabs that ride a single `queryPage` component
-in `static/js/query.js`:
+Runs a `find` (limit 50, at most 200), an `aggregate` (limit 200, at most
+1,000) or any command, typed as Extended JSON. The command box is a shell:
+nothing is filtered, and a refusal is shown with the server's whole reply.
+The page leaves no cursor of its own open.
 
-* **find** — db, collection, filter / sort / projection (Extended
-  JSON), limit clamped to ≤ 200.
-* **aggregate** — db, collection, pipeline (Extended JSON array),
-  limit clamped to ≤ 1000.
-* **runCommand** — db, command (Extended JSON object).
+The last 50 submissions the server accepted are kept for each user in the
+server's own store, in `local.secantus.adminQueryHistory` (the page lists
+20). A user sees only their own. Credentials are not kept: a value under a
+key named like one (`pwd`, `password`, `secret`, `token`, `apiKey` and the
+like, at any depth), the payload of a `saslStart`, `saslContinue` or
+`authenticate`, and the console's own token are stored as `"<redacted>"`.
 
-Results render as Extended-JSON pre blocks. Every successful submit
-is recorded in a per-URI history at `~/.secantus/admin.db` (SQLite,
-capped at 50 entries per URI). Click a "Recent" row to repopulate the
-active form via `fetch(/query/history/{id})`.
-
-![The Query page running a find, with results and saved query history.](screenshots/admin-query.png)
+![The Query page running a find, with results and the query history.](screenshots/admin-query.png)
 
 ### Insert (`/insert`)
 
-A dedicated page for adding documents — a sibling to Query rather
-than a fourth tab, because the input shape (one or more documents,
-no filter / sort / projection) doesn't fit the find / aggregate /
-runCommand mould.
+Inserts one document, a JSON array of documents, or one document a line,
+into a named collection. An insert that fails part-way says how many went
+in.
 
-* **db / coll** — datalist-backed inputs reusing the same
-  `listDatabases` / `listCollections` sources as Query.
-* **Document(s)** — Extended-JSON textarea. Accepts a single
-  object `{...}` or a JSON array `[{...}, {...}]`; both shapes
-  route through `insertMany`.
+![The Insert page: one document or an array, written to any collection.](screenshots/admin-insert.png)
 
-The response renders inline below the form with the inserted
-`_id`s.
+### Users and roles (`/users`, `/roles`)
 
-![The Insert page: paste one document or an array and write it to any collection.](screenshots/admin-insert.png)
+**Users**: the users of a database; create one, change a password, replace
+a user's roles, drop one behind its typed name. **Roles**: the roles of a
+database and what each allows, the server's own included; create, change
+and drop a role. On a server without `--auth` the Users page says that
+access control is off.
 
-### Server (`/server`)
+A password typed here goes to the server in the logged-in user's own
+`createUser` or `updateUser` and is kept nowhere: not in an address, a log
+line, the query history or a reply.
 
-Target-switching plus the embedded server's lifecycle:
+![The Users page: the users of a database with their roles.](screenshots/admin-users.png)
 
-* **Embedded SecantusDB server** — start / stop the in-process
-  server. Optional `storage_path` selects an on-disk directory;
-  blank defaults to a per-launch tempdir. Starting it switches
-  the admin app's target to the embedded URI automatically.
-  A **Server** dropdown picks the flavour — *Python server* or
-  *Rust server* — and appears only when the compiled Rust extension
-  (`_secantus_server`) is installed, since a plain `pip install` may
-  not carry it. Asking for the Rust server without it says so rather
-  than failing obscurely. The running flavour is shown next to the
-  URI; stop the server before starting the other one.
-* **Switch to a new target** — accepts any URI the CLI's
-  `--uri` flag would accept, credentials inline.
-  Open WebSocket clients (dashboard metrics, change-stream tail)
-  keep their queues and start streaming from the new server on
-  the next tick.
-* **Recently used** — table of prior targets. Per-row Switch
-  / Forget actions. The "current" target is tagged with a badge
-  and has no actions.
+![The Roles page: every role and what it allows.](screenshots/admin-roles.png)
 
-![The Server page: build info, target switching and the embedded-server controls.](screenshots/admin-server.png)
+### Change stream (`/changestream`)
 
-### Connections + cursors (`/connections`, `/cursors`)
+Watches a collection, a database or the whole server, and shows each event
+as it arrives, newest first, at most 200, over Server-Sent Events
+(`/events/changes/{scope}`). `fullDocument`, `fullDocumentBeforeChange`,
+`resumeAfter`, `startAfter`, `startAtOperationTime` and a pipeline of
+further stages go to the server as given. An event's resume token can be
+copied and the stream opened again from just after it. The stream's cursor
+is killed when the page is left.
 
-Both views read from `currentOp`'s `inprog` array and auto-refresh
-every 5 s.
+At most 16 live feeds (dashboards and change streams together) are served
+at once; one more is answered `503` with `Retry-After`.
 
-* `/connections` — conn_id, client `host:port`, user, last op,
-  active flag, connected_at. Per-row Kill button issues `killOp`
-  against the connection's `opid` (one-to-one with `conn_id`):
-  SecantusDB shuts the socket via `shutdown(SHUT_RDWR)`, any
-  in-flight command finishes, the thread exits, the row vanishes on
-  the next refresh.
-* `/cursors` — live tailable / batched cursors with badges for
-  `tailable` and `awaitData`. Per-row Kill button issues
-  `killCursors` over the wire.
+![The change stream page: live insert, update and delete events with resume tokens.](screenshots/admin-changestream.png)
 
-![The Connections page: current clients, with a kill control per operation.](screenshots/admin-connections.png)
+### Connections and cursors (`/connections`, `/cursors`)
 
-![The Cursors page: open cursors, their namespace and idle time.](screenshots/admin-cursors.png)
+**Connections**: what `currentOp` answers, refreshed every 5 seconds, with
+**Kill** (`killOp`) behind the typed opid. **Cursors**: the open cursors,
+with **Kill** (`killCursors`) behind the typed namespace. The console's
+own connections and change streams are in both lists, marked
+`this console`.
+
+![The Connections page: current clients, with a kill control for each operation.](screenshots/admin-connections.png)
+
+![The Cursors page: open cursors and what opened each.](screenshots/admin-cursors.png)
 
 ### Oplog (`/oplog`)
 
-Browses the synthetic [`local.oplog.rs`](change-streams.md#querying-the-oplog-directly)
-collection — paged entry viewer that auto-refreshes every 5 s. Three
-filter controls:
+The newest entries of `local.oplog.rs`, with a window (50, 500 or 5,000),
+the kinds of entry and a namespace to look for. It is read with a `find`
+each time: nothing tails the oplog.
 
-* **Window** — last 50 / 500 / 5000 entries (`find().sort("ts",
-  -1).limit(N)`).
-* **op** — checkboxes for `i` / `u` / `d` / `c` / `n` (insert /
-  update / delete / command / noop).
-* **ns contains** — substring match on the namespace (regex-escaped
-  so dots stay literal).
-
-Each row collapses to ts / op badge / ns by default; an inline
-`<details>` toggle expands to the full Extended-JSON entry body
-(`o` for the operation payload, `o2` for the update predicate,
-`wall` for the wall-clock timestamp, etc.).
-
-![The Oplog page: recent entries with operation type, namespace and timestamp.](screenshots/admin-oplog.png)
+![The Oplog page: recent entries with their operation, namespace and timestamp.](screenshots/admin-oplog.png)
 
 ### Profiler (`/profiler`)
 
-Per-database settings form drives the `profile` command:
+A database's profiling level and the server's `slowms` and `sampleRate`,
+changed with the `profile` command, and the newest 50 entries of that
+database's `system.profile`.
 
-* **Level** — `0` off, `1` slow ops only (`millis ≥ slowms`),
-  `2` every op.
-* **slowms** — slow-op threshold in milliseconds.
-* **sampleRate** — `0.0`–`1.0` (level 1+ records `sampleRate`
-  fraction of qualifying ops).
-
-Below the form, a recent-50 entries table reads
-`<db>.system.profile`. Each row shows op type, namespace, latency
-in ms, ok flag, optional user, and the full Extended-JSON profile
-entry in a pre block.
-
-The profile collection is auto-created as a 10 MB capped collection
-on first profile-write. The dispatch path skips profiling against
-`system.profile` itself (any op, not just inserts), handshake / cursor
-continuation, SCRAM rounds, and the `profile` command — so reads of
-the profile collection don't generate more profile entries.
-
-![The Profiler page: slow operations captured by the database profiler.](screenshots/admin-profiler.png)
+![The Profiler page: the profiling level and the operations it recorded.](screenshots/admin-profiler.png)
 
 ### Maintenance (`/maintenance`)
 
-Five buttons in two zones:
+**Force checkpoint** (`fsync`), **Prune oplog**
+(`secantusAdmin.pruneOplog`) and **Prune TTL** (`secantusAdmin.pruneTtl`);
+**Validate** and **Compact** for a named collection, with the server's
+reply shown whole; and a danger zone that drops a database behind its
+typed name, or a collection behind its typed namespace. `compact` has a
+`force` box, which a replica-set primary needs, as on `mongod`.
 
-* **Safe** — Force checkpoint (`fsync`), Prune oplog
-  (`secantusAdmin.pruneOplog`), Prune TTL
-  (`secantusAdmin.pruneTtl`). Each POSTs to its endpoint and
-  re-renders the page with a flash banner.
-* **Danger zone** — per-database Drop button + a Drop collection
-  form. Both open typed-confirm modals that require the user to type
-  the target name verbatim before the wire command is issued.
-
-![The Maintenance page: fsync, oplog / TTL pruning and drop controls.](screenshots/admin-maintenance.png)
+![The Maintenance page: checkpoint, prune, validate, compact and drop.](screenshots/admin-maintenance.png)
 
 ### Logs (`/logs`)
 
-Fetches `getLog("global")` every 2 seconds via HTMX polling. The
-server-side ring buffer (`secantus.logbuf.LogBuffer`) holds the last
-5000 lines.
+The lines `getLog` keeps, newest first, refreshed every 2 seconds.
 
-![The Logs page: a live tail of the server's log buffer.](screenshots/admin-logs.png)
+![The Logs page: the server's recent log lines.](screenshots/admin-logs.png)
 
 ### Backup (`/backup`)
 
-Lists existing backups under `~/.secantus/backups/` (both mongodump
-output directories and native `.tar.gz` archive files) and offers
-two backup paths plus a per-row restore action that adapts to the
-backup type.
+Three commands, each run by the server process on the server's machine:
 
-* **Run mongodump now** — shells out to the official `mongodump`
-  binary. Portable BSON dump that any `mongod` can ingest. A
-  preflight check looks for `mongodump` / `mongorestore` on PATH
-  and disables this path with an "install mongo-tools" hint when
-  they're missing.
-* **Run native checkpoint backup** — issues
-  `secantusAdmin.backupArchive` over the wire. The server forces a
-  WT checkpoint, opens a `backup:` cursor (so the data files stay
-  read-shareable for the cursor's lifetime — works cross-platform
-  including Windows), and tars the consistent file set into a
-  single `.tar.gz` under the same backup root. Restore is "extract
-  + start a new SecantusDB pointing at the extracted dir" — fast
-  + atomic vs mongodump, but SecantusDB-specific.
+| Control | Command | What it does |
+|---|---|---|
+| Write backup archive | `secantusAdmin.backupArchive` | Writes a `.tar.gz` of a checkpoint to the path typed. |
+| Extract an archive | `secantusAdmin.restoreArchive` | Extracts an archive into the directory typed. |
+| Take a base snapshot | `secantusAdmin.archiveBaseSnapshot` | Takes a base snapshot for [point-in-time recovery](recovery.md). |
 
-Per-row restore picks the right action based on backup type:
+**Every path on the page is a path on the machine the server runs on.**
+The console passes what was typed to the command; it never opens, lists,
+reads or writes a file itself. Extracting over a directory that is not
+empty needs a box ticked and the directory typed a second time. The server
+refuses a path that is its own data directory or inside it.
 
-* **Restore** (mongodump directories) → runs `mongorestore` against
-  the named directory.
-* **Extract** (native `.tar.gz` archives) → issues
-  `secantusAdmin.restoreArchive` to extract the archive into a
-  server-side target directory shown in the form's editable text
-  field. The running server's own storage is **not** touched —
-  hot in-place restore can't be done safely over a live WT
-  connection without restructuring how connection threads cache
-  WT sessions, and isn't how real mongod's restore tooling works
-  either. After extraction completes, restart SecantusDB with
-  `--storage-path <target>` to switch to the restored data.
+![The Backup page: write an archive, extract one, take a base snapshot.](screenshots/admin-backup.png)
 
-Both restore endpoints guard against directory traversal in their
-form values (`/` and `..` are rejected with an "invalid backup
-name" / "invalid target directory" flash).
+### Errors
 
-For offline restore (when the source SecantusDB isn't running),
-use the bundled CLI:
+A request that fails is answered with an ordinary page: the sidebar, what
+the server said, and a way back.
 
-```bash
-secantus-restore-archive --archive PATH.tar.gz --target-dir PATH
+![The error page: what went wrong, with the sidebar and a way back.](screenshots/admin-error.png)
+
+## What it deliberately does not do
+
+- **No TLS.** The console is plain HTTP. On `127.0.0.1` that stays on the
+  machine. Bound anywhere else with `--admin-bind`, the token and
+  everything the console shows cross the network unencrypted; the server
+  warns once at startup. To reach a console on another machine, forward
+  the port over SSH (`ssh -L 8765:127.0.0.1:8765 host`) or put a TLS
+  proxy in front of it.
+- **No other server.** The console administers the server it runs in.
+  There are no saved connections and no target switching.
+- **No map tiles.** The Geo page is a plot. Nothing on any page is
+  fetched from another origin.
+- **No restore into the running server.** An archive is extracted into a
+  directory, which you then start a server on. A running server's store
+  is never restored into.
+- **No point-in-time restore command.** The server has no
+  `restoreToTimestamp` command. The Backup page shows the offline command
+  to run on the server's machine instead:
+
+  ```bash
+  secantusd-mdb restore --source SOURCE --target-dir NEW_DIRECTORY --to-timestamp SECONDS[,ORDINAL]
+  ```
+
+  `secantusd-mdb restore --help` has the rest; see
+  [Recovery](recovery.md).
+- **No `mongodump` or `mongorestore`**, no list of the files in a backup
+  directory, and no default backup directory: none of these is a command
+  of the logged-in user.
+- **No Content-Security-Policy header yet.** Replies carry
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+- **No console for `secantusd-pg`.**
+
+## Security notes
+
+Stated plainly, so that you can decide where to turn the console on:
+
+1. **Without `--auth` the token is the only guard**, and it guards
+   everything the server can do, the command box and `dropDatabase`
+   included. Run the console on loopback, on a machine whose users you
+   trust.
+2. **The token is printed** on the server's standard output and is in the
+   address that opens the console. Anyone who can read that output, the
+   process's supervisor log, or the browser's history has it until the
+   server restarts. The cookie and the header keep it out of every later
+   address.
+3. **Plain HTTP.** See above: never bind it to a network you do not
+   control without a tunnel or a TLS proxy.
+4. **Under `--auth`, a session is as powerful as its user.** A user with
+   `root` can drop databases from a browser tab. The write gate stops
+   another site from using that tab; it does not stop the person at the
+   keyboard.
+5. **Paths on the Backup page are the server process's.** A user who may
+   run `secantusAdmin.backupArchive` can make the server write a file
+   wherever the server's operating-system account can. That is the
+   command's privilege, which the console does not widen and cannot
+   narrow. A directory another server is running on is not detected.
+6. **Stored data is hostile text, and is treated as text.** Names,
+   documents and error messages are escaped by the template engine; no
+   page builds markup or script from them. The Geo plot is drawn from
+   numbers the server parsed, never from a stored string.
+7. **The console can be made to work.** A page runs a real command: a
+   sample, an `explain`, a `validate`. Each has a bound of its own where
+   one is possible (sample sizes, limits, `maxTimeMS` on a sample), but a
+   command typed into the query page runs as typed.
+8. **It is a beta**, as the server is. No outside audit has been made of
+   it.
+
+## Scripting it
+
+Every page is a `GET` that a script can read with the header, and every
+write is a form post. There is no separate JSON API: a script that needs
+data should talk to the server with a driver, which is what the console
+does on your behalf.
+
+```python
+import urllib.request
+
+from secantusdb import MongoServer
+
+with MongoServer(admin=True) as server:
+    host, port = server.admin_address
+    request = urllib.request.Request(
+        f"http://{host}:{port}/healthz",
+        headers={"X-Admin-Token": server.admin_token},
+    )
+    print(urllib.request.urlopen(request).read())
 ```
-
-Same validation, no wire-protocol round-trip. Pass
-`--allow-existing` to overlay into a non-empty target dir.
-
-#### Point-in-time recovery
-
-A backup archive captures one instant. **PITR** stitches a *base
-snapshot* together with the oplog segments written after it, so you can
-recover to any moment inside the archived window rather than only to the
-moment a backup happened to run.
-
-It needs one piece of server-side setup: start SecantusDB with
-`--oplog-archive-dir <dir>` so the oplog rows that pruning would
-otherwise discard are archived into `<dir>` as segments. The panel's two
-actions then work against that same directory:
-
-* **Take base snapshot** — issues `secantusAdmin.archiveBaseSnapshot`,
-  writing `base-<headSeq>.tar.gz` into the archive directory. There is
-  **no background scheduler**: something has to call this periodically,
-  whether that's you clicking the button or a cron job. Recovery can only
-  reach back as far as the oldest base snapshot still present.
-* **Recover** — issues `secantusAdmin.restoreToTimestamp`, a command of the
-  deprecated Python server. `secantusd-mdb` does not have it and answers
-  `CommandNotFound` (59): recover with the
-  [`secantusd-mdb restore`](recovery.md) subcommand instead. The *source*
-  can be a PITR archive directory, a `.tar.gz` from a native checkpoint
-  backup, or a stopped server's data directory. Leave **Recover to**
-  blank to replay the whole oplog, or give an ISO-8601 wall-clock time to
-  stop there. Tick **preserve oplog** to carry the replayed oplog onto
-  the restored directory, which lets a change stream resume across the
-  restore point; the default is a fresh timeline, like `mongorestore`.
-
-Recovery is **offline-shaped**, exactly like archive extract: it writes a
-new directory and never touches the running server's storage. The success
-message tells you what to start — `--storage-path <target>` — and the
-form rejects `..` in either path.
-
-![The Backup page: dumps, archives, restores and point-in-time recovery.](screenshots/admin-backup.png)
-
-### When something goes wrong
-
-A rejected form doesn't dump a traceback or a bare JSON error object.
-FastAPI's validation failures are caught app-wide and re-rendered as an
-ordinary page — same sidebar, one-line summary of what was missing, and
-Back / Dashboard buttons — so a mistyped index spec leaves you somewhere
-you can navigate out of rather than on a dead JSON page.
-
-![The friendly error page: a failed action keeps the sidebar and offers a way back.](screenshots/admin-error.png)
 
 ## Regenerating the screenshots
 
-The images throughout this page are generated by
-`scripts/admin_screenshots.py`, which:
-
-1. starts a throwaway SecantusDB on `127.0.0.1:27018` (a fixed port, so
-   the "connected to" badge reads identically across runs),
-2. seeds it with a fictional shop dataset — invented customers,
-   `example.com` addresses, public landmark coordinates — plus indexes of
-   every shape, users, profiler entries and backup archives, so no page
-   is photographed empty,
-3. serves the admin app headless and drives all 22 pages with Playwright,
-   filling and submitting forms where a bare `GET` would only show a
-   blank one, and
-4. rewrites machine-specific strings (the temp storage path, the home
-   directory, the hostname, the auth token) out of the DOM before each
-   shot, so a committed PNG carries nothing about the machine that made
-   it.
+`scripts/admin_screenshots.py` starts a `secantusd-mdb` with
+`--admin-port 0` on a temporary store, seeds it with a fictional shop
+dataset, drives every page in headless Chromium and writes
+`docs/screenshots/admin-*.png`. It rewrites the machine's paths, its host
+name and the console's token out of each page before the picture is
+taken. It needs a built `secantusd-mdb` (`./inv rust-binary-build`, or
+`SECANTUSDB_BIN`):
 
 ```bash
 uv sync --extra screenshots
@@ -616,111 +501,9 @@ uv run playwright install chromium   # once
 uv run python -m invoke admin-screenshots
 ```
 
-Useful flags while iterating: `--only <slug>` for a single page (`--list`
-prints the slugs), `--headed` to watch the browser work, and
-`--from-checkout <repo>` to render a working tree's templates and static
-assets rather than the installed package's — which is what you want in a
-git worktree that borrows another checkout's virtualenv.
-
-Two guardrails make a bad regeneration loud rather than silent. The
-script fails if any page logs a JavaScript error, and it warns if a page
-was shot showing its "nothing here yet" empty state. Driving all 22 pages
-in a real browser is the only JS-level exercise this UI gets — the run
-that introduced these screenshots surfaced four live bugs that way, from
-a script-ordering mistake that stopped the dashboard's metrics socket
-from ever opening to Leaflet markers 404ing on unvendored images.
-
-`tests/test_docs_screenshots.py` checks that every page in the script has
-an image on disk and a reference in this document. It cannot tell a
-*stale* image from a fresh one, so regeneration is a release step — see
-the `secantusdb-release` skill.
-
-## Files written to disk
-
-The UI persists three small artifacts in `~/.secantus/`:
-
-| Path | Format | Purpose |
-|---|---|---|
-| `~/.secantus/admin-token` | UTF-8 string | URL-safe token, mode `0600`. Generated on first launch. |
-| `~/.secantus/admin.db` | SQLite | Console query history (per-URI ring, 50 entries each) **and** recent target URIs. Mode `0600`, in a `0700` directory — see below. |
-| `~/.secantus/backups/<UTC-stamp>/` | mongodump output | One directory per `mongodump` run. |
-| `~/.secantus/backups/archive-<UTC-stamp>.tar.gz` | gzipped tar | One archive per native-checkpoint-backup run. |
-
-Everything else lives in process memory. The token file is the only
-thing you need to remove if you want a clean slate (`rm
-~/.secantus/admin-token`); next launch will generate a fresh one.
-
-**`admin.db` holds credentials.** The recent-targets table stores each
-target URI *verbatim*, password included — deliberately, because the
-"switch to this target" buttons have to be able to reconnect and a
-scrubbed URI can't authenticate. (Console *history* is scrubbed through
-`display_uri` before it's written; the target list can't be.) The file is
-therefore created mode `0600` inside a `0700` directory, matching the
-token beside it — the directory too, because SQLite's `-wal` / `-journal`
-sidecars are created on demand and would otherwise land at the process
-umask. Treat the file as a secret: it is one.
-
-## Limitations
-
-The gaps worth knowing about before you rely on a page. Full backlog at
-`tasks/backlog.md`.
-
-* **Hot in-place restore** isn't supported — restore extracts the
-  archive into a target directory the operator then points a *new*
-  SecantusDB process at. The running server's storage is never
-  modified. Real mongod restore tooling works the same way
-  ("stop mongod, swap dbpath, start mongod") so this matches what
-  ops scripts expect. Point-in-time recovery is offline-shaped for the
-  same reason.
-* **No PITR scheduler.** Base snapshots are taken only when something
-  asks for one. A recovery window exists only for the period covered by
-  archived oplog segments *after* a base snapshot that still exists.
-* **The SQL / PostgreSQL-wire server has no admin UI**, and this is a
-  deliberate scoping decision rather than an oversight: every page here
-  is a pymongo client. Pointing `--uri` at a `postgresql://` target is
-  rejected at startup with an explanation rather than an opaque pymongo
-  parse error.
-* **Collection browsing needs a sortable scalar `_id`.** Pagination is
-  skip-ID based, and round-trips `ObjectId`, `int`, `str`, `Decimal128`,
-  `UUID` and `Binary`. A document- or array-valued `_id` can't be encoded
-  into a page cursor. The filter box also can't contain `_id` while
-  paginating, since a user `_id` clause collides with the cursor's own
-  range clause.
-* **Some server features are reachable only through `/query`'s
-  `runCommand` box** — `collMod`, `createCollection` and validators,
-  `renameCollection`, and custom-role creation all ship server-side but
-  have no dedicated panel yet.
-* **Profiler entries** populate the mongod-faithful subset (`ts`,
-  `op`, `ns`, `command`, `millis`, `ok`, `client`, `user`, `errMsg` /
-  `errCode`). The `planSummary` / `keysExamined` / `docsExamined` /
-  `nreturned` fields would need post-handler stats plumbing and are
-  not included.
-
-## Programmatic use
-
-To embed the app, construct the FastAPI app directly via
-`secantus.admin.create_app` (here pointed at a `secantusd-mdb` started by the
-`secantusdb` launcher):
-
-```python
-from httpx import ASGITransport, AsyncClient
-from secantus.admin import create_app
-from secantusdb import MongoServer
-
-with MongoServer() as srv:
-    app = create_app(
-        mongo_uri=srv.uri,
-        token="testtoken",
-        history_path="/tmp/history.db",
-        backup_root="/tmp/backups",
-    )
-    async with AsyncClient(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-    ) as c:
-        r = await c.get("/healthz")
-        assert r.status_code == 200
-```
-
-`create_app` accepts `history_path` and `backup_root` overrides so
-tests don't pollute `~/.secantus/`.
+`--only <slug>` captures one page (`--list` prints the slugs), `--out
+<dir>` writes somewhere else, and `--headed` shows the browser. The script
+fails if a page logs a script error and reports a page photographed in an
+empty state. `tests/test_docs_screenshots.py` checks that every page in
+the script has an image and a reference here; it cannot tell a stale image
+from a fresh one, which is why regenerating is a release step.
