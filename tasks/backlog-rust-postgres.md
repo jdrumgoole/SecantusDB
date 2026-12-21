@@ -6130,20 +6130,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by an ordering of rows]
       Backlog-ID: RP-1959
 
-- [ ] **IS DISTINCT FROM in a scan's WHERE is unpriced, and over rows is
-      drawn as `(...)`.** `explain select * from e where (a is distinct
-      from 3) or (b is distinct from 'x')` is in PostgreSQL 15.20 `Seq
-      Scan on e (cost=0.00..20.00 rows=1000 width=7)`; here every cost is
-      zero (`NOT (a IS DISTINCT FROM 3)` alike). `(a, b) is not distinct
-      from (3, 'x')` is there `Filter: ((NOT (a IS DISTINCT FROM 3)) AND
-      (NOT (b IS DISTINCT FROM 'x'::text)))` (`make_row_distinct_op`, an OR
-      of the columns' DistinctExprs, under a NOT that `negate_clause`
-      pushes down), `rows=1`; here `Filter: (...)` and every cost zero, and
-      `(a, b) is distinct from (3, 'x')` alike. The rows' answers are
-      right (1 and 999 rows over `(3, 'v3')`).
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by is distinct from], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by rows not distinct]
-      Backlog-ID: RP-1960
-
 - [ ] **A row compared within a compared row is drawn as its columns.**
       `explain select * from e where ((a, b), a) = ((3, 'x'), 3)` is in
       PostgreSQL 15.20 `Filter: ((ROW(a, b) = '(3,x)'::record) AND (a =

@@ -58,6 +58,11 @@ pub enum WhereClause {
     /// `col IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column, a
     /// `BooleanTest` (`booltestsel`), costing no operator.
     BoolTest(String, crate::colstats::BoolTest),
+    /// `col IS DISTINCT FROM <constant>`, a DistinctExpr, or with the flag
+    /// its NOT (IS NOT DISTINCT FROM): `clause_selectivity` takes the
+    /// complement of the `=` it holds (and the NOT the complement of
+    /// that), at one operator; no index takes it.
+    Distinct(String, Bson, bool),
 }
 
 /// The conjunction with each comparison of a boolean column with `true`
@@ -190,6 +195,43 @@ fn boolean_test(doc: &Document) -> Option<WhereClause> {
     Some(WhereClause::BoolTest(field.clone(), kind))
 }
 
+/// An IS [NOT] DISTINCT FROM the lowering marked (`crate::DISTINCT_MARK`):
+/// the one `=` it holds, under a `$nor` for IS DISTINCT FROM.
+fn distinct(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
+    use crate::colstats::Op;
+    let not = match doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::DISTINCT_MARK)?
+        .trim()
+    {
+        "" => false,
+        "NOT" => true,
+        _ => return None,
+    };
+    let [inner] = doc.get_array("$and").ok()?.as_slice() else {
+        return None;
+    };
+    if doc.len() != 2 {
+        return None;
+    }
+    let mut equal = inner.as_document()?;
+    if !not {
+        let [e] = equal.get_array("$nor").ok()?.as_slice() else {
+            return None;
+        };
+        if equal.len() != 1 {
+            return None;
+        }
+        equal = e.as_document()?;
+    }
+    let mut clauses = lowered_clauses(equal, pattern)?;
+    let (Some(WhereClause::Cmp(f, Op::Eq, v)), None) = (clauses.pop(), clauses.pop()) else {
+        return None;
+    };
+    Some(WhereClause::Distinct(f, v, not))
+}
+
 fn scalar_array(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
     use crate::colstats::Op;
     let mark = doc.get_str("$comment").ok()?;
@@ -303,6 +345,7 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
                 WhereClause::Pattern(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::ScalarArray(f, .., n) => Some(*n as f64 * 0.5 + computed(f)),
                 WhereClause::BoolVar(..) | WhereClause::BoolTest(..) => Some(0.0),
+                WhereClause::Distinct(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
             }
         })
@@ -363,7 +406,11 @@ pub fn lowered_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<Whe
         pattern: &PatternOf,
     ) -> Option<()> {
         if doc.contains_key("$comment") {
-            out.push(boolean_test(doc).or_else(|| scalar_array(doc, pattern))?);
+            out.push(
+                boolean_test(doc)
+                    .or_else(|| distinct(doc, pattern))
+                    .or_else(|| scalar_array(doc, pattern))?,
+            );
             return Some(());
         }
         if let Some(c) = stored(doc) {
@@ -658,6 +705,16 @@ pub fn conjunction(
                 let sel = columns[i].bool_var_sel(&key(i, &Bson::Boolean(true))?)?;
                 others.push(if *negated { 1.0 - sel } else { sel });
             }
+            WhereClause::Distinct(f, v, not) => {
+                let i = at(f)?;
+                let k = key(i, v)?;
+                let datum = written(f, Op::Eq, &k);
+                let datum = datum.as_deref().unwrap_or(&k);
+                let equal = columns[i].clause_sel_written(Op::Eq, &k, datum)?;
+                // `1 - s1` for the DistinctExpr, and its NOT `1 -` that.
+                let distinct = 1.0 - equal;
+                others.push(if *not { 1.0 - distinct } else { distinct });
+            }
             WhereClause::BoolTest(f, test) => {
                 let i = at(f)?;
                 others.push(columns[i].bool_test_sel(*test, &key(i, &Bson::Boolean(true))?)?);
@@ -754,6 +811,10 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                 WhereClause::BoolVar(f, _) | WhereClause::BoolTest(f, _) => {
                     (f.clone(), Qual::Filter(0.0))
                 }
+                WhereClause::Distinct(f, ..) => (
+                    f.clone(),
+                    Qual::Filter(1.0 + crate::costsize::computed_ops(f)),
+                ),
                 WhereClause::Or(arms) => (
                     String::new(),
                     Qual::Filter(
@@ -880,6 +941,32 @@ mod tests {
                 "a".into(),
                 crate::colstats::BoolTest::IsNotTrue
             )])
+        );
+        let distinct = doc! {
+            "$and": [{ "$nor": [{ "a": 3 }] }],
+            "$comment": "DistinctExpr",
+        };
+        assert_eq!(
+            where_clauses(&distinct, &no_pattern),
+            Some(vec![WhereClause::Distinct(
+                "a".into(),
+                Bson::Int32(3),
+                false
+            )])
+        );
+        let not = doc! { "$and": [{ "a": 3 }], "$comment": "DistinctExpr NOT" };
+        assert_eq!(
+            where_clauses(&not, &no_pattern),
+            Some(vec![WhereClause::Distinct(
+                "a".into(),
+                Bson::Int32(3),
+                true
+            )])
+        );
+        // Neither is an index qual.
+        assert_eq!(
+            index_qual(&WhereClause::Distinct("a".into(), Bson::Int32(3), true)),
+            None
         );
         // Any other comment is no clause the planner knows.
         let other = doc! { "$and": [{ "a": 3 }], "$comment": "x" };

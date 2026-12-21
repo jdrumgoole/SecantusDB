@@ -97,6 +97,10 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
                         docs.push(item.as_document()?);
                     }
                 }
+                // IS NOT DISTINCT FROM's mark beside the equality it is
+                // lowered to: the NOT of a DistinctExpr is that `=`'s
+                // selectivity, at its one operator.
+                ("$comment", Bson::String(m)) if *m == format!("{} NOT", crate::DISTINCT_MARK) => {}
                 (k, _) if k.starts_with('$') => return None,
                 (_, Bson::Null) => return None,
                 (field, Bson::Document(ops)) if ops.keys().any(|k| k.starts_with('$')) => {

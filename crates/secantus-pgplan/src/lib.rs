@@ -55005,6 +55005,34 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct)
         ) {
             let not_distinct = AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNotDistinct);
+            // Two ROW constructors are `make_row_distinct_op`'s OR of each
+            // pair's IS DISTINCT FROM, in which a NULL field is a value:
+            // `(NULL, 's2') IS NOT DISTINCT FROM (NULL, 's2')` is true,
+            // where the rows' `=` is NULL.
+            if let (Some(N::RowExpr(l)), Some(N::RowExpr(r))) = (
+                e.lexpr.as_deref().and_then(|n| n.node.as_ref()),
+                e.rexpr.as_deref().and_then(|n| n.node.as_ref()),
+            ) {
+                if l.args.len() == r.args.len() && !l.args.is_empty() {
+                    let mut distinct = false;
+                    for (a, b) in l.args.iter().zip(&r.args) {
+                        let pair = pg_query::protobuf::Node {
+                            node: Some(N::AExpr(Box::new(AExpr {
+                                kind: AExprKind::AexprDistinct as i32,
+                                name: e.name.clone(),
+                                lexpr: Some(Box::new(a.clone())),
+                                rexpr: Some(Box::new(b.clone())),
+                                location: e.location,
+                            }))),
+                        };
+                        if const_value(&pair, params)? == Bson::Boolean(true) {
+                            distinct = true;
+                            break;
+                        }
+                    }
+                    return Ok(Bson::Boolean(distinct != not_distinct));
+                }
+            }
             let operand = |n: Option<&Box<pg_query::protobuf::Node>>| -> Result<Bson> {
                 const_value(
                     n.ok_or_else(|| Error::Parse("DISTINCT FROM with a missing operand".into()))?,
@@ -55967,6 +55995,16 @@ fn lower_negated(
                 }
                 Ok(AExprKind::AexprOpAll) => {
                     flipped.kind = AExprKind::AexprOpAny as i32;
+                }
+                // IS DISTINCT FROM is never NULL: its NOT is IS NOT
+                // DISTINCT FROM, and that one's NOT it.
+                Ok(AExprKind::AexprDistinct) => {
+                    flipped.kind = AExprKind::AexprNotDistinct as i32;
+                    return lower_distinct(&flipped, def, params);
+                }
+                Ok(AExprKind::AexprNotDistinct) => {
+                    flipped.kind = AExprKind::AexprDistinct as i32;
+                    return lower_distinct(&flipped, def, params);
                 }
                 Ok(AExprKind::AexprOp) => {}
                 _ => return Err(Error::Unsupported("this operator form".into())),
@@ -57194,9 +57232,9 @@ fn lower_distinct(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document
     eq.name = vec![string_node("=")];
     let equal = lower_aexpr(&eq, def, params)?;
     Ok(if not_distinct {
-        equal
+        doc! { "$and": [equal], "$comment": format!("{DISTINCT_MARK} NOT") }
     } else {
-        doc! { "$nor": [equal] }
+        doc! { "$and": [{ "$nor": [equal] }], "$comment": DISTINCT_MARK }
     })
 }
 
@@ -57558,6 +57596,13 @@ pub const SCALAR_ARRAY_MARK: &str = "ScalarArrayOpExpr";
 /// comparison it is lowered to: `BooleanTest IS_NOT_TRUE`. The planner
 /// prices it by `booltestsel`, which an equality's estimate is not.
 pub const BOOLEAN_TEST_MARK: &str = "BooleanTest";
+
+/// The `$comment` naming `col IS DISTINCT FROM <constant>` (`DistinctExpr`)
+/// or its NOT (`DistinctExpr NOT`, IS NOT DISTINCT FROM) beside the
+/// comparison it is lowered to: the planner prices it as `clause_selectivity`
+/// does a DistinctExpr, the complement of its `=` (and the NOT that
+/// complement's), at one operator, never as an index qual or an equality.
+pub const DISTINCT_MARK: &str = "DistinctExpr";
 
 /// `doc`, the comparisons `col op ANY / ALL (array)` is lowered to, with
 /// the node itself beside them as a `$comment` (a clause every row

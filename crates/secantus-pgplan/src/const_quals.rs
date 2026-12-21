@@ -228,6 +228,53 @@ pub(crate) fn simplify_boolean_equality(
     })
 }
 
+/// `make_row_distinct_op`: `ROW(a, b) IS DISTINCT FROM ROW(x, y)` is the
+/// OR of each pair's DistinctExpr, built pair by pair (`(d1 OR d2) OR
+/// d3`), and IS NOT DISTINCT FROM the NOT of that OR. `None` for any other
+/// node, for rows of unequal length (the error is parse analysis's), and
+/// for a row holding a row.
+fn row_distinct(n: &pg_query::protobuf::Node) -> Option<pg_query::protobuf::Node> {
+    let Some(N::AExpr(e)) = n.node.as_ref() else {
+        return None;
+    };
+    let kind = AExprKind::try_from(e.kind).ok()?;
+    if !matches!(kind, AExprKind::AexprDistinct | AExprKind::AexprNotDistinct) {
+        return None;
+    }
+    let fields = |side: Option<&pg_query::protobuf::Node>| match side?.node.as_ref()? {
+        N::RowExpr(r) if !r.args.iter().any(|a| matches!(a.node, Some(N::RowExpr(_)))) => {
+            Some(r.args.clone())
+        }
+        _ => None,
+    };
+    let (left, right) = (fields(e.lexpr.as_deref())?, fields(e.rexpr.as_deref())?);
+    if left.len() != right.len() || left.is_empty() {
+        return None;
+    }
+    let mut result: Option<pg_query::protobuf::Node> = None;
+    for (l, r) in left.into_iter().zip(right) {
+        let cmp = pg_query::protobuf::Node {
+            node: Some(N::AExpr(Box::new(pg_query::protobuf::AExpr {
+                kind: AExprKind::AexprDistinct as i32,
+                name: e.name.clone(),
+                lexpr: Some(Box::new(l)),
+                rexpr: Some(Box::new(r)),
+                location: e.location,
+            }))),
+        };
+        result = Some(match result {
+            None => cmp,
+            Some(prev) => bool_expr(BoolExprType::OrExpr, vec![prev, cmp]),
+        });
+    }
+    let result = result?;
+    Some(if kind == AExprKind::AexprNotDistinct {
+        bool_expr(BoolExprType::NotExpr, vec![result])
+    } else {
+        result
+    })
+}
+
 /// A non-NULL boolean constant as written: `true`, `false`, or a literal
 /// cast to `boolean` that `boolin` reads.
 fn boolean_literal(n: &pg_query::protobuf::Node) -> Option<bool> {
@@ -273,6 +320,7 @@ fn has_constant(n: &pg_query::protobuf::Node) -> bool {
         Some(N::NullTest(t)) => t.arg.as_deref().is_some_and(strict_fold::null_through),
         Some(N::AExpr(e)) => {
             simplify_boolean_equality(n).is_some()
+                || row_distinct(n).is_some()
                 || strict_fold::null_through(n)
                 || expand_between(e)
                     .is_some_and(|x| strict_fold::fold_expr(&mut x.clone()).unwrap_or(false))
@@ -310,6 +358,9 @@ fn simplify(n: pg_query::protobuf::Node) -> Result<pg_query::protobuf::Node> {
     // NOT (`simplify_boolean_equality`).
     if let Some(simplified) = simplify_boolean_equality(&n) {
         return simplify(simplified);
+    }
+    if let Some(expanded) = row_distinct(&n) {
+        return simplify(expanded);
     }
     // `transformAExprBetween` makes a BETWEEN its comparisons before the
     // planner folds them: one a NULL bound folds is taken apart.
@@ -834,6 +885,28 @@ mod tests {
         ] {
             assert_eq!(simplified(sql), want, "{sql}");
         }
+        // `make_row_distinct_op`, pair by pair, and NOT pushed down.
+        for (sql, want) in [
+            (
+                "select 1 from d where (a, b) is distinct from (3, 'x')",
+                "a IS DISTINCT FROM 3 OR b IS DISTINCT FROM 'x'",
+            ),
+            (
+                "select 1 from d where (a, b) is not distinct from (3, 'x')",
+                "NOT a IS DISTINCT FROM 3 AND NOT b IS DISTINCT FROM 'x'",
+            ),
+            (
+                "select 1 from d where (a, b, c) is distinct from (1, 2, 3)",
+                "a IS DISTINCT FROM 1 OR b IS DISTINCT FROM 2 OR c IS DISTINCT FROM 3",
+            ),
+        ] {
+            assert_eq!(simplified(sql), want, "{sql}");
+        }
+        // Rows of unequal length are parse analysis's error, left alone.
+        assert_eq!(
+            simplified("select 1 from d where (a, b) is distinct from (1, 2, 3)"),
+            "unchanged"
+        );
         // A NULL constant is no boolean equality: the comparison is NULL.
         assert_eq!(simplified("select 1 from d where t = null"), "Null");
         // Two constants, or a side that is not boolean, are left alone.
