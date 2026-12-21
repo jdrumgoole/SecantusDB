@@ -42,8 +42,6 @@
       </div>
       <nav>
         <ul>
-          {# A page of a later slice (tasks/plan-rust-admin-ui.md) is listed but
-             not linked, so the sidebar has its final shape and no dead link. #}
           {# On a server with access control, and until someone has logged
              in, no page is linked: each would lead back to the login. #}
           <li class="nav-server">{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Server</span>{% else %}<a href="/server" class="{% if active == 'server' %}nav-current{% endif %}">Server</a>{% endif %}</li>
@@ -58,9 +56,9 @@
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Cursors</span>{% else %}<a href="/cursors" class="{% if active == 'cursors' %}nav-current{% endif %}">Cursors</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Profiler</span>{% else %}<a href="/profiler" class="{% if active == 'profiler' %}nav-current{% endif %}">Profiler</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Oplog</span>{% else %}<a href="/oplog" class="{% if active == 'oplog' %}nav-current{% endif %}">Oplog</a>{% endif %}</li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Maintenance</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Maintenance</span>{% else %}<a href="/maintenance" class="{% if active == 'maintenance' %}nav-current{% endif %}">Maintenance</a>{% endif %}</li>
           <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Logs</span>{% else %}<a href="/logs" class="{% if active == 'logs' %}nav-current{% endif %}">Logs</a>{% endif %}</li>
-          <li><span class="nav-disabled" aria-disabled="true" title="Not in this build yet">Backup</span></li>
+          <li>{% if nav_locked %}<span class="nav-disabled" aria-disabled="true" title="Log in first">Backup</span>{% else %}<a href="/backup" class="{% if active == 'backup' %}nav-current{% endif %}">Backup</a>{% endif %}</li>
         </ul>
       </nav>
     </aside>

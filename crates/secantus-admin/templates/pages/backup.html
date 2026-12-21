@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block content %}
+{# Every path on this page is a path on the machine the server runs on,
+   read and written by the server process when it runs the command. The
+   console passes it to the command and does nothing else with it: it
+   opens, lists and reads nothing itself. #}
+<div class="flash flash-warn" id="server-paths">
+  Every path on this page is a path <strong>on the machine the server runs
+  on</strong>, not on the one this browser is on. The server process reads
+  and writes it, with that process's permissions, when it runs the command
+  as you{% if login %} (<code>{{ login.user }}@{{ login.db }}</code>){% endif %}. A relative
+  path is relative to the directory the server was started in.
+</div>
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
+{% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+<h2 class="section-title">Backup archive</h2>
+<p class="modal-meta">
+  <code>secantusAdmin.backupArchive</code> takes a checkpoint and writes
+  the whole store, its oplog included, to one <code>.tar.gz</code>, while
+  the server goes on serving. This page waits until the archive is written;
+  the rest of the console goes on meanwhile.
+</p>
+<form class="filter-form" method="post" action="/backup/archive" id="backup-archive">
+  <input type="hidden" name="admin_token" value="{{ form_token }}" />
+  <label class="filter-label">
+    Write the archive to (a file on the server)
+    <input
+      type="text"
+      name="output_path"
+      value="{{ form.output_path }}"
+      required
+      autocomplete="off"
+      placeholder="/backups/store.tar.gz"
+    />
+  </label>
+  <div class="modal-actions">
+    <button type="submit">Write backup archive</button>
+  </div>
+</form>
+
+<h2 class="section-title">Extract an archive</h2>
+<p class="modal-meta">
+  <code>secantusAdmin.restoreArchive</code> extracts a backup archive into
+  a directory. It does not change what this server is serving: a restore is
+  a new server started on the extracted directory
+  (<code>secantusd-mdb --storage-path</code> that directory), in place of
+  this one or beside it on another port.
+</p>
+<p class="modal-meta" id="restore-warning">
+  <strong>Never name a directory a server is running on</strong>, this
+  server's own data directory included: files extracted over a store that
+  is open destroy it.
+</p>
+<form class="filter-form" method="post" action="/backup/restore-archive" id="restore-archive">
+  <input type="hidden" name="admin_token" value="{{ form_token }}" />
+  <label class="filter-label">
+    Archive (a <code>.tar.gz</code> on the server)
+    <input
+      type="text"
+      name="archive_path"
+      value="{{ form.archive_path }}"
+      required
+      autocomplete="off"
+      placeholder="/backups/store.tar.gz"
+    />
+  </label>
+  <label class="filter-label">
+    Extract into (a directory on the server; new or empty)
+    <input
+      type="text"
+      name="target_dir"
+      value="{{ form.target_dir }}"
+      required
+      autocomplete="off"
+      placeholder="/restore/store"
+    />
+  </label>
+  <label class="checkbox-label">
+    <input type="checkbox" name="allow_existing" value="true" {% if form.allow_existing %}checked{% endif %} />
+    extract over a directory that is not empty (<code>allowExisting</code>):
+    files in it with an archived file's name are overwritten
+  </label>
+  <label class="filter-label">
+    To extract over a directory that is not empty, type the directory again
+    <input type="text" name="confirm_target" autocomplete="off" />
+  </label>
+  <div class="modal-actions">
+    <button type="submit" class="btn-danger">Extract archive</button>
+  </div>
+</form>
+
+<h2 class="section-title">Point-in-time recovery</h2>
+<p class="modal-meta">
+  Recovery to a moment needs a <strong>base snapshot</strong> and the oplog
+  written after it. A server started with
+  <code>--oplog-archive-dir DIR</code> writes the oplog entries it truncates
+  to that directory; <code>secantusAdmin.archiveBaseSnapshot</code> writes a
+  base snapshot (<code>base-&lt;head&gt;.tar.gz</code>) there. Nothing takes
+  one on a schedule: it is taken when this is pressed.
+</p>
+<form class="filter-form" method="post" action="/backup/base-snapshot" id="base-snapshot">
+  <input type="hidden" name="admin_token" value="{{ form_token }}" />
+  <label class="filter-label">
+    Archive directory (on the server)
+    <input
+      type="text"
+      name="archive_dir"
+      value="{{ form.archive_dir }}"
+      required
+      autocomplete="off"
+      placeholder="/pitr-archive"
+    />
+  </label>
+  <div class="modal-actions">
+    <button type="submit">Take base snapshot</button>
+  </div>
+</form>
+
+<h3 class="section-title">Recover to a point in time</h3>
+<div id="pitr-restore">
+  <p class="modal-meta">
+    This server has no command that replays an oplog to a timestamp, and a
+    running server's store cannot be restored into, so there is nothing to
+    press here. Recovery is run on the server's machine, with the
+    <code>restore</code> subcommand, against a source no server has open: an
+    archive directory, an extracted backup archive, or a stopped server's
+    data directory. It writes a new directory, and a new server is started
+    on that.
+  </p>
+  <pre class="doc-body">secantusd-mdb restore --source SOURCE --target-dir NEW_DIRECTORY --to-timestamp SECONDS[,ORDINAL]
+secantusd-mdb --storage-path NEW_DIRECTORY</pre>
+  <p class="modal-meta">
+    Without <code>--to-timestamp</code> the whole oplog is replayed;
+    <code>--preserve-oplog</code> carries the replayed oplog into the new
+    store, so that a change stream can resume across the restore point.
+    <code>secantusd-mdb restore --help</code> has the rest.
+  </p>
+</div>
+{% endblock %}

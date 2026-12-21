@@ -30,6 +30,7 @@ use crate::render::Templates;
 use crate::session::Login;
 
 mod indexes;
+mod maint;
 mod ops;
 mod query;
 mod users;

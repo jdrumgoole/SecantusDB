@@ -700,6 +700,45 @@ fn write_routes() -> Vec<WriteRoute> {
         secantus_admin::pagination::encode_id(&Bson::Int32(1)).unwrap()
     );
     vec![
+        ("POST", "/maintenance/fsync".to_string(), vec![]),
+        ("POST", "/maintenance/prune-oplog".to_string(), vec![]),
+        ("POST", "/maintenance/prune-ttl".to_string(), vec![]),
+        (
+            "POST",
+            "/maintenance/validate".to_string(),
+            vec![("db", "shop"), ("coll", "c")],
+        ),
+        (
+            "POST",
+            "/maintenance/compact".to_string(),
+            vec![("db", "shop"), ("coll", "c"), ("force", "true")],
+        ),
+        ("DELETE", "/maintenance/databases/shop".to_string(), vec![]),
+        (
+            "DELETE",
+            "/maintenance/collections/shop/c".to_string(),
+            vec![],
+        ),
+        (
+            "POST",
+            "/backup/archive".to_string(),
+            vec![("output_path", "forged.tar.gz")],
+        ),
+        (
+            "POST",
+            "/backup/restore-archive".to_string(),
+            vec![
+                ("archive_path", "forged.tar.gz"),
+                ("target_dir", "forged-dir"),
+                ("allow_existing", "true"),
+                ("confirm_target", "forged-dir"),
+            ],
+        ),
+        (
+            "POST",
+            "/backup/base-snapshot".to_string(),
+            vec![("archive_dir", "forged-archive")],
+        ),
         ("DELETE", "/connections/1".to_string(), vec![]),
         (
             "POST",
@@ -1618,5 +1657,118 @@ fn under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403() {
         ]),
     );
     assert_eq!(again.status, 401, "{}", again.body);
+    server.stop();
+}
+
+#[test]
+fn under_auth_maintenance_and_backup_are_the_users_own_commands() {
+    let mut server = start(true);
+    let (address, token) = console_under_auth(&mut server);
+    let token_cookie = format!("{TOKEN_COOKIE}={token}");
+    let token_header = format!("X-Admin-Token: {token}");
+    // No session: the login, and nothing about the server.
+    for url in ["/maintenance", "/backup"] {
+        let reply = http(address, url, &token_cookie, None);
+        assert_eq!(reply.status, 303, "{url}");
+        assert_eq!(reply.header("location"), Some("/login"), "{url}");
+    }
+    let reader = log_in(address, &token, "reader", "reader-pw");
+    // The pages are shown to anyone logged in: the maintenance page lists
+    // the databases the server lists for this user, and the backup page
+    // asks the server nothing.
+    let page = http(address, "/maintenance", &reader, None);
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page
+        .body
+        .contains("/maintenance/databases/shop/drop-confirm"));
+    assert!(!page.body.contains("/maintenance/databases/hr/"));
+    let page = http(address, "/backup", &reader, None);
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("(<code>reader@admin</code>)"));
+
+    // What `reader` may not run is the server's refusal, on the page, with
+    // a 403: the path it quotes is text, and stays in its field.
+    let cookie = format!("Cookie: {reader}");
+    let refused = send(
+        address,
+        "POST",
+        "/backup/archive",
+        &[cookie.clone(), token_header.clone()],
+        Some(&[("output_path", "%3Cb%3Ex%3C%2Fb%3E%22%27.tar.gz")]),
+    );
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(
+        refused.body.contains(
+            "<div class=\"error\">not authorized on admin to execute command { \
+             secantusAdmin.backupArchive: 1, outputPath: &quot;&lt;b&gt;x&lt;&#x2f;b&gt;"
+        ),
+        "{}",
+        refused.body
+    );
+    assert!(!refused.body.contains("<b>x"), "{}", refused.body);
+    assert!(refused
+        .body
+        .contains("value=\"&lt;b&gt;x&lt;&#x2f;b&gt;&quot;&#x27;.tar.gz\""));
+    let refused = send(
+        address,
+        "POST",
+        "/maintenance/validate",
+        &[cookie.clone(), token_header.clone()],
+        Some(&[("db", "shop"), ("coll", "c")]),
+    );
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(
+        refused.body.contains(
+            "<div class=\"error\">not authorized on shop to execute command { validate: "
+        ),
+        "{}",
+        refused.body
+    );
+    // A drop from the modal: the refusal in the modal, and the browser is
+    // sent nowhere.
+    let refused = send(
+        address,
+        "DELETE",
+        "/maintenance/collections/shop/c",
+        &[cookie, token_header.clone(), "HX-Request: true".to_string()],
+        None,
+    );
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert_eq!(refused.header("hx-retarget"), Some("#modal"));
+    assert_eq!(refused.header("hx-redirect"), None);
+    assert!(refused
+        .body
+        .contains("not authorized on shop to execute command { drop: "));
+
+    // `root` may: the command is run, as root.
+    let root = format!("Cookie: {}", log_in(address, &token, "root", "root-pw"));
+    let dropped = send(
+        address,
+        "DELETE",
+        "/maintenance/collections/shop/c",
+        &[
+            root.clone(),
+            token_header.clone(),
+            "HX-Request: true".to_string(),
+        ],
+        None,
+    );
+    assert_eq!(dropped.status, 200, "{}", dropped.body);
+    assert_eq!(dropped.body, "");
+    assert_eq!(dropped.header("hx-refresh"), None);
+    let sent_to = dropped.header("hx-redirect").expect("an HX-Redirect");
+    assert!(sent_to.starts_with("/maintenance?notice="), "{sent_to}");
+    let fsync = send(
+        address,
+        "POST",
+        "/maintenance/fsync",
+        &[root, token_header],
+        Some(&[("admin_token", &token)]),
+    );
+    assert_eq!(fsync.status, 303, "{}", fsync.body);
+    assert_eq!(
+        fsync.header("location"),
+        Some("/maintenance?notice=Checkpoint%20taken%3A%20fsync%20answered%20numFiles%201.")
+    );
     server.stop();
 }
