@@ -17487,17 +17487,16 @@ impl PgHandler {
         // part quoted on its own (`s567.t`, not `"s567.t"`), unless the
         // search path finds it by its bare name (`TypeIsVisible`, RP-1398).
         let (schema, bare) = secantus_pgplan::schemas::split_key(name);
-        if schema != "public" && secantus_pgplan::schemas::type_visible_name(name) == bare {
+        // A `public` type is no exception: with `public` off the path it
+        // prints `public.h` (RP-1929).
+        if secantus_pgplan::schemas::type_visible_name(name) == bare {
             return secantus_pgplan::scalar::quote_identifier(&bare);
         }
-        if schema != "public" {
-            return format!(
-                "{}.{}",
-                secantus_pgplan::scalar::quote_identifier(&schema),
-                secantus_pgplan::scalar::quote_identifier(&bare)
-            );
-        }
-        secantus_pgplan::scalar::quote_identifier(name)
+        format!(
+            "{}.{}",
+            secantus_pgplan::scalar::quote_identifier(&schema),
+            secantus_pgplan::scalar::quote_identifier(&bare)
+        )
     }
 
     /// A type name's oid, resolving BUILTINS first, then user types

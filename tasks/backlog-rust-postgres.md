@@ -6471,16 +6471,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **A `public` type prints bare when `public` is off the path.** With
-      `public` off the path, `drop function f(public.h)` is 42883 `function
-      f(h) does not exist`; PostgreSQL 15.20 names it `f(public.h)`
-      (`format_type_be` qualifies a type `TypeIsVisible` does not find).
-      `display_type_name` (`secantus-pg`) prints every `public` type bare;
-      its bare keys are ambiguous (`enums()` keeps every schema's enum by
-      its bare name), so the check needs the type's own schema, not
-      `type_oid_by_name`.
-      Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
-      Backlog-ID: RP-1929
 
 ## Found while working RP-1394 (2026-12-03)
 
