@@ -5511,24 +5511,6 @@ Measured on PostgreSQL 15.20 (port 5415); every statement is VALUES-only or
 a bare expression. The gap tests are in
 `tests/backlog/test_rp_jsonpath_input_errors.py`.
 
-- [ ] **A jsonpath scanner error's text is not `jsonpath_yyerror`'s.**
-      `select '1a'::jsonpath` is 42601 "syntax error, trailing junk after
-      numeric literal at or near "1a" of jsonpath input" where 15.20 has no
-      `syntax error, ` prefix; the scanner's other errors (`'$."\u12"'`
-      invalid unicode sequence, `'$.a."b'` unexpected end of quoted string)
-      add the prefix and quote the WHOLE input where 15.20 quotes the token
-      the scanner was on (`"\u12"`) or says `at end of jsonpath input`.
-      The grammar's errors quote the token text this lexer kept, where
-      15.20 quotes flex's `yytext` for the rule that returned it: a keyword
-      or name ended by a blank is reported at the blank (`'strict lax $'`
-      is at `" "`), and one ended by a special character or the end of the
-      input (`'x'`) at `end of jsonpath input`. A numeric literal
-      `numeric_in` cannot hold (`'$.a[1.5e999999]'`) is 22003 "value
-      overflows numeric format" on 15.20, not a 42601. The fix is a port of
-      `jsonpath_scan.l`'s rules and `jsonpath_yyerror`, each token keeping
-      the `yytext` its rule leaves.
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_scanner_error_text
-      Backlog-ID: RP-1808
 - [ ] **An untyped literal no row reaches is never read by its type's
       input function.** `select 'x'::int from (values (1)) s(k) where
       false` is zero rows here; on 15.20 it is 22P02 at the literal (8), as

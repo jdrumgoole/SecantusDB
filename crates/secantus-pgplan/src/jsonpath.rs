@@ -183,92 +183,191 @@ enum Tok {
     Punct(&'static str),
 }
 
-fn syntax(input: &str, what: &str) -> Error {
+/// `jsonpath_yyerror`: the scanner's message, then `at or near` the text
+/// of the rule that raised it (flex's `yytext`), or `at end of jsonpath
+/// input` when the scanner stood at the end of the buffer.
+fn scan_error(what: &str, yytext: Option<&str>) -> Error {
     Error::Sqlstate(
         "42601",
-        format!(
-            "syntax error, {what} at or near \"{}\" of jsonpath input",
-            input.chars().take(40).collect::<String>()
-        ),
+        match yytext {
+            Some(t) => format!("{what} at or near \"{t}\" of jsonpath input"),
+            None => format!("{what} at end of jsonpath input"),
+        },
     )
 }
 
+/// `jsonpath_scan.l`'s `{special}` and `{blank}`; every other character is
+/// `{other}`.
 fn is_special(c: char) -> bool {
     "?%$.[]{}()|&!=<>@#,*:-+/\\\" \t\n\r\x0c".contains(c)
 }
 
-/// Tokens with their source text, for error messages.
-fn lex_raw(input: &str) -> Result<Vec<(Tok, String)>> {
+fn is_blank(c: char) -> bool {
+    " \t\n\r\x0c".contains(c)
+}
+
+fn is_other(c: char) -> bool {
+    !is_special(c)
+}
+
+/// The numeric rules at `i`, each flex's longest match: the length and kind
+/// of the best of `{real}`, `{decimal}`, `{decinteger}`, `{realfail}` and
+/// the `..._junk` rules (a number and one `{other}` character), in the
+/// scanner's rule order on a tie. `None`: no numeric rule matches.
+fn scan_number(chars: &[char], i: usize) -> Option<(usize, u8)> {
+    let n = chars.len();
+    let digits = |mut j: usize| {
+        while j < n && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        j
+    };
+    // The ends of `{decinteger}` and `{decimal}` (`digit*.digit+` or
+    // `digit+.digit*`) at `i`.
+    let int_end = digits(i);
+    let mut bases: Vec<(usize, u8)> = Vec::new(); // (end, kind)
+    const REAL: u8 = 0;
+    const DECIMAL: u8 = 1;
+    const INT: u8 = 2;
+    const REALFAIL: u8 = 3;
+    const JUNK: u8 = 4;
+    if int_end > i {
+        bases.push((int_end, INT));
+    }
+    if int_end < n && chars[int_end] == '.' {
+        let frac_end = digits(int_end + 1);
+        if int_end > i || frac_end > int_end + 1 {
+            bases.push((frac_end, DECIMAL));
+        }
+    }
+    let mut best: Option<(usize, u8)> = None;
+    let offer = |end: usize, kind: u8, best: &mut Option<(usize, u8)>| {
+        let better = match *best {
+            None => true,
+            Some((e, k)) => end > e || (end == e && kind < k),
+        };
+        if better {
+            *best = Some((end, kind));
+        }
+    };
+    for &(end, kind) in &bases {
+        offer(end, kind, &mut best);
+        if end < n && is_other(chars[end]) {
+            offer(end + 1, JUNK, &mut best);
+        }
+        if end < n && (chars[end] == 'e' || chars[end] == 'E') {
+            let mut j = end + 1;
+            if j < n && (chars[j] == '+' || chars[j] == '-') {
+                j += 1;
+                offer(j, REALFAIL, &mut best);
+            }
+            let e = digits(j);
+            if e > j {
+                offer(e, REAL, &mut best);
+                if e < n && is_other(chars[e]) {
+                    offer(e + 1, JUNK, &mut best);
+                }
+            }
+        }
+    }
+    best.map(|(end, kind)| (end - i, kind))
+}
+
+/// Tokens with the `yytext` the parser reports a syntax error at (`None`:
+/// at the end of the input), as `jsonpath_scan.l` leaves it for each.
+fn lex_raw(input: &str) -> Result<Vec<(Tok, Option<String>)>> {
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
+    let text = |a: usize, b: usize| -> String { chars[a..b].iter().collect() };
     let mut i = 0;
-    let mut out: Vec<Tok> = Vec::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let read_escaped = |i: &mut usize, end_quote: bool| -> Result<String> {
+    let mut out: Vec<(Tok, Option<String>)> = Vec::new();
+    // The `xq` / `xvq` / `xnq` states: a string's characters and escapes up
+    // to its closing quote (`quoted`) or the first special character.
+    let read_escaped = |i: &mut usize, quoted: bool| -> Result<String> {
         let mut s = String::new();
+        // Where the current run of `\u` escapes began, for
+        // `{unicode}*{unicodefail}`.
+        let mut unicode_run: Option<usize> = None;
         loop {
             if *i >= n {
-                if end_quote {
-                    return Err(syntax(input, "unexpected end of quoted string"));
+                if quoted {
+                    return Err(scan_error("unexpected end of quoted string", None));
                 }
                 return Ok(s);
             }
             let c = chars[*i];
-            if end_quote && c == '"' {
+            if quoted && c == '"' {
                 *i += 1;
                 return Ok(s);
             }
-            if !end_quote && (is_special(c) && c != '\\') {
+            if !quoted && is_special(c) && c != '\\' {
                 return Ok(s);
             }
-            if c == '\\' {
+            if c != '\\' {
+                unicode_run = None;
+                s.push(c);
                 *i += 1;
-                if *i >= n {
-                    return Err(syntax(input, "unexpected end after backslash"));
-                }
-                let e = chars[*i];
-                *i += 1;
-                match e {
-                    'b' => s.push('\u{8}'),
-                    'f' => s.push('\u{c}'),
-                    'n' => s.push('\n'),
-                    'r' => s.push('\r'),
-                    't' => s.push('\t'),
-                    'v' => s.push('\u{b}'),
-                    'x' => {
-                        let h: String = chars[*i..(*i + 2).min(n)].iter().collect();
-                        let v = u32::from_str_radix(&h, 16)
-                            .map_err(|_| syntax(input, "invalid hex character sequence"))?;
-                        s.push(char::from_u32(v).unwrap_or('\u{fffd}'));
-                        *i += 2;
-                    }
-                    'u' => {
-                        let (v, used) = if *i < n && chars[*i] == '{' {
-                            let end = chars[*i..].iter().position(|c| *c == '}').map(|p| *i + p);
-                            let end =
-                                end.ok_or_else(|| syntax(input, "invalid unicode sequence"))?;
-                            let h: String = chars[*i + 1..end].iter().collect();
-                            (u32::from_str_radix(&h, 16).ok(), end + 1 - *i)
-                        } else {
-                            let h: String = chars[*i..(*i + 4).min(n)].iter().collect();
-                            (u32::from_str_radix(&h, 16).ok(), 4)
-                        };
-                        let v = v.ok_or_else(|| syntax(input, "invalid unicode sequence"))?;
-                        *i += used;
-                        s.push(char::from_u32(v).unwrap_or('\u{fffd}'));
-                    }
-                    other => s.push(other),
-                }
                 continue;
             }
-            s.push(c);
-            *i += 1;
+            let start = *i;
+            if start + 1 >= n {
+                return Err(scan_error("unexpected end after backslash", Some("\\")));
+            }
+            let e = chars[start + 1];
+            if e != 'u' {
+                unicode_run = None;
+            }
+            *i = start + 2;
+            match e {
+                'b' => s.push('\u{8}'),
+                'f' => s.push('\u{c}'),
+                'n' => s.push('\n'),
+                'r' => s.push('\r'),
+                't' => s.push('\t'),
+                'v' => s.push('\u{b}'),
+                'x' => {
+                    let mut j = *i;
+                    while j < n && j < *i + 2 && chars[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                    if j < *i + 2 {
+                        return Err(scan_error(
+                            "invalid hex character sequence",
+                            Some(&text(start, j)),
+                        ));
+                    }
+                    let v = u32::from_str_radix(&text(*i, j), 16).unwrap_or(0xfffd);
+                    s.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                    *i = j;
+                }
+                'u' => {
+                    let run = *unicode_run.get_or_insert(start);
+                    let braced = *i < n && chars[*i] == '{';
+                    let h0 = if braced { *i + 1 } else { *i };
+                    let max = if braced { 6 } else { 4 };
+                    let mut j = h0;
+                    while j < n && j < h0 + max && chars[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                    let ok = if braced {
+                        j > h0 && j < n && chars[j] == '}'
+                    } else {
+                        j == h0 + 4
+                    };
+                    if !ok {
+                        return Err(scan_error("invalid unicode sequence", Some(&text(run, j))));
+                    }
+                    let v = u32::from_str_radix(&text(h0, j), 16).unwrap_or(0xfffd);
+                    s.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                    *i = if braced { j + 1 } else { j };
+                }
+                other => s.push(other),
+            }
         }
     };
     while i < n {
-        let start = i;
         let c = chars[i];
-        if c.is_whitespace() {
+        if is_blank(c) {
             i += 1;
             continue;
         }
@@ -276,93 +375,64 @@ fn lex_raw(input: &str) -> Result<Vec<(Tok, String)>> {
             let rest: String = chars[i + 2..].iter().collect();
             match rest.find("*/") {
                 Some(p) => i += 2 + rest[..p].chars().count() + 2,
-                None => return Err(syntax(input, "unexpected end of comment")),
+                None => return Err(scan_error("unexpected end of comment", None)),
             }
             continue;
         }
-        let two: String = chars[i..(i + 2).min(n)].iter().collect();
+        let two = text(i, (i + 2).min(n));
         if let Some(p) = ["&&", "||", "**", "<=", "==", "<>", "!=", ">="]
             .iter()
             .find(|p| two == **p)
         {
-            push_tok(&mut out, &mut spans, start, Tok::Punct(p));
+            out.push((Tok::Punct(p), Some(two)));
             i += 2;
             continue;
         }
         if c == '"' {
             i += 1;
-            push_tok(
-                &mut out,
-                &mut spans,
-                start,
-                Tok::Str(read_escaped(&mut i, true)?),
-            );
+            let s = read_escaped(&mut i, true)?;
+            out.push((Tok::Str(s), Some("\"".into())));
             continue;
         }
         if c == '$' {
             if i + 1 < n && chars[i + 1] == '"' {
                 i += 2;
-                push_tok(
-                    &mut out,
-                    &mut spans,
-                    start,
-                    Tok::Var(read_escaped(&mut i, true)?),
-                );
+                let s = read_escaped(&mut i, true)?;
+                out.push((Tok::Var(s), Some("\"".into())));
                 continue;
             }
-            if i + 1 < n && !is_special(chars[i + 1]) {
-                i += 1;
-                push_tok(
-                    &mut out,
-                    &mut spans,
-                    start,
-                    Tok::Var(read_escaped(&mut i, false)?),
-                );
+            // `\${other}+`: no escapes in an unquoted variable name.
+            let mut j = i + 1;
+            while j < n && is_other(chars[j]) {
+                j += 1;
+            }
+            if j > i + 1 {
+                out.push((Tok::Var(text(i + 1, j)), Some(text(i, j))));
+                i = j;
                 continue;
             }
-            push_tok(&mut out, &mut spans, start, Tok::Punct("$"));
+            out.push((Tok::Punct("$"), Some("$".into())));
             i += 1;
             continue;
         }
-        if c.is_ascii_digit() {
-            let start = i;
-            while i < n && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let mut real = false;
-            if i < n && chars[i] == '.' && i + 1 < n && chars[i + 1].is_ascii_digit() {
-                i += 1;
-                while i < n && chars[i].is_ascii_digit() {
-                    i += 1;
+        // The numeric rules against `{other}+`, the longest match winning
+        // and the numeric rules, listed first, winning a tie.
+        let mut other_end = i;
+        while other_end < n && is_other(chars[other_end]) {
+            other_end += 1;
+        }
+        if let Some((len, kind)) = scan_number(&chars, i) {
+            if len >= other_end - i {
+                let t = text(i, i + len);
+                i += len;
+                match kind {
+                    0 | 1 => out.push((Tok::Num(t.clone()), Some(t))),
+                    2 => out.push((Tok::Int(t.clone()), Some(t))),
+                    3 => return Err(scan_error("invalid numeric literal", Some(&t))),
+                    _ => return Err(scan_error("trailing junk after numeric literal", Some(&t))),
                 }
-                real = true;
+                continue;
             }
-            if i < n && (chars[i] == 'e' || chars[i] == 'E') {
-                let mut j = i + 1;
-                if j < n && (chars[j] == '+' || chars[j] == '-') {
-                    j += 1;
-                }
-                if j < n && chars[j].is_ascii_digit() {
-                    while j < n && chars[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    i = j;
-                    real = true;
-                } else {
-                    return Err(syntax(input, "invalid floating point number"));
-                }
-            }
-            if i < n && !is_special(chars[i]) && !chars[i].is_ascii_digit() {
-                return Err(syntax(input, "trailing junk after numeric literal"));
-            }
-            let text: String = chars[start..i].iter().collect();
-            push_tok(
-                &mut out,
-                &mut spans,
-                start,
-                if real { Tok::Num(text) } else { Tok::Int(text) },
-            );
-            continue;
         }
         if is_special(c) && c != '\\' {
             const PUNCT: &[&str] = &[
@@ -373,32 +443,19 @@ fn lex_raw(input: &str) -> Result<Vec<(Tok, String)>> {
             let p = PUNCT
                 .iter()
                 .find(|p| **p == s)
-                .ok_or_else(|| syntax(input, "unexpected character"))?;
-            push_tok(&mut out, &mut spans, start, Tok::Punct(p));
+                .expect("every special character");
+            out.push((Tok::Punct(p), Some(s)));
             i += 1;
             continue;
         }
-        push_tok(
-            &mut out,
-            &mut spans,
-            start,
-            Tok::Ident(read_escaped(&mut i, false)?),
-        );
+        // `xnq`: a name or keyword, ended by a blank (the rule leaves that
+        // blank in `yytext`) or by a special character or the end of the
+        // input (which leave nothing).
+        let s = read_escaped(&mut i, false)?;
+        let yytext = (i < n && is_blank(chars[i])).then(|| chars[i].to_string());
+        out.push((Tok::Ident(s), yytext));
     }
-    let raws: Vec<String> = spans
-        .iter()
-        .enumerate()
-        .map(|(k, (a, _))| {
-            let end = spans.get(k + 1).map_or(n, |(b, _)| *b);
-            chars[*a..end].iter().collect::<String>().trim().to_string()
-        })
-        .collect();
-    Ok(out.into_iter().zip(raws).collect())
-}
-
-fn push_tok(out: &mut Vec<Tok>, spans: &mut Vec<(usize, usize)>, start: usize, t: Tok) {
-    out.push(t);
-    spans.push((start, start));
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------
@@ -407,7 +464,7 @@ fn push_tok(out: &mut Vec<Tok>, spans: &mut Vec<(usize, usize)>, start: usize, t
 
 struct Parser<'a> {
     toks: Vec<Tok>,
-    raws: Vec<String>,
+    raws: Vec<Option<String>>,
     pos: usize,
     input: &'a str,
 }
@@ -448,7 +505,7 @@ impl Parser<'_> {
 
     fn err(&self) -> Error {
         let _ = self.input;
-        match self.raws.get(self.pos) {
+        match self.raws.get(self.pos).cloned().flatten() {
             None => Error::Sqlstate("42601", "syntax error at end of jsonpath input".into()),
             Some(raw) => Error::Sqlstate(
                 "42601",
@@ -711,8 +768,7 @@ impl Parser<'_> {
             }
             Some(Tok::Num(t)) | Some(Tok::Int(t)) => {
                 self.pos += 1;
-                let canonical = crate::numeric::canonical_numeric_text(&t)
-                    .map_err(|_| syntax(self.input, "invalid numeric literal"))?;
+                let canonical = crate::numeric::canonical_numeric_text(&t)?;
                 Node::new(Item::Num(canonical))
             }
             _ => return Err(self.err()),
@@ -832,7 +888,7 @@ impl Parser<'_> {
 /// Parse a jsonpath's text (`jsonpath_in`).
 pub fn parse(text: &str) -> Result<JsonPath> {
     let raw = lex_raw(text)?;
-    let (toks, raws): (Vec<Tok>, Vec<String>) = raw.into_iter().unzip();
+    let (toks, raws): (Vec<Tok>, Vec<Option<String>>) = raw.into_iter().unzip();
     let mut p = Parser {
         toks,
         raws,
@@ -2860,4 +2916,65 @@ fn parse_datetime(text: &str, template: Option<&str>) -> Result<Json> {
         }
     }
     Err(unrecognised())
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::parse;
+
+    fn err(text: &str) -> String {
+        parse(text).unwrap_err().to_string()
+    }
+
+    /// `jsonpath_scan.l`'s rules, each error at the `yytext` its rule leaves
+    /// (probed on PostgreSQL 15.20).
+    #[test]
+    fn scanner_errors_quote_yytext() {
+        let at = |m: &str, t: &str| format!("{m} at or near \"{t}\" of jsonpath input");
+        let junk = "trailing junk after numeric literal";
+        assert_eq!(err("1a"), at(junk, "1a"));
+        assert_eq!(err("1e"), at(junk, "1e"));
+        assert_eq!(err("1.5e3xy"), at(junk, "1.5e3x"));
+        assert_eq!(err("1.ab"), at(junk, "1.a"));
+        assert_eq!(err(".5x"), at(junk, ".5x"));
+        assert_eq!(err("1e5a"), at(junk, "1e5a"));
+        assert_eq!(err("1e+a"), at("invalid numeric literal", "1e+"));
+        // `{other}+` is longer than any numeric rule: a name.
+        assert_eq!(err("1ab"), "syntax error at end of jsonpath input");
+        assert_eq!(err("1abc def"), at("syntax error", " "));
+        assert_eq!(err("strict   lax $"), at("syntax error", " "));
+        assert_eq!(err("$.a.\"b\" \"c\""), at("syntax error", "\""));
+        assert_eq!(err("$x 1"), at("syntax error", "1"));
+        assert_eq!(err("$.5"), at("syntax error", ".5"));
+        assert_eq!(err("1.2.3"), at("syntax error", ".3"));
+        assert_eq!(
+            err("$.\"\\xZ\""),
+            at("invalid hex character sequence", "\\x")
+        );
+        assert_eq!(
+            err("$.\"\\x4\""),
+            at("invalid hex character sequence", "\\x4")
+        );
+        assert_eq!(err("$.a\\"), at("unexpected end after backslash", "\\"));
+        assert_eq!(
+            err("$.\"\\u{12\""),
+            at("invalid unicode sequence", "\\u{12")
+        );
+        assert_eq!(err("$.\"A\\u12\""), at("invalid unicode sequence", "\\u12"));
+        assert_eq!(
+            err("$.\"\\u0041\\u12\""),
+            at("invalid unicode sequence", "\\u0041\\u12")
+        );
+        assert_eq!(
+            err("$.a.\"b"),
+            "unexpected end of quoted string at end of jsonpath input"
+        );
+        assert_eq!(
+            err("$.a /* c"),
+            "unexpected end of comment at end of jsonpath input"
+        );
+        assert_eq!(err("$.a[1.5e999999]"), "value overflows numeric format");
+        assert!(parse("$[.5]").is_ok());
+        assert!(parse("$a\\u0041").is_err());
+    }
 }

@@ -198,10 +198,10 @@ SCANNER = {
 }
 
 
-@pytest.mark.backlog("RP-1808")
+@pytest.mark.backlog_fixed("RP-1808")
 @pytest.mark.parametrize("query", list(SCANNER))
 def test_jsonpath_scanner_error_text(query: str, dsn: str) -> None:
-    """`syntax error, ` before the scanner's message, and the token is the
+    """`syntax error, ` came before the scanner's message, and the token was the
     whole input (or the word before a blank)."""
     got = answer(dsn, query)
     assert got[:2] == SCANNER[query]
