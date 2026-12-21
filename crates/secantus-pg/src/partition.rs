@@ -1105,6 +1105,16 @@ impl PgHandler {
         rows: &[Document],
         err: PgWireError,
     ) -> PgWireError {
+        if parent_of(def).is_some() {
+            // A write to a partition (UPDATE or COPY naming it) is stored
+            // in its tree's root; the violated index is still the leaf's
+            // (RP-1558).
+            let root = self.partition_root(def);
+            return match Self::reshape_rows(def, &root, rows) {
+                Ok(shaped) => self.relabel_partition_error(&root, &shaped, err),
+                Err(_) => err,
+            };
+        }
         if !is_partitioned(def) {
             return err;
         }

@@ -436,13 +436,13 @@ def test_a_unique_sees_equal_wide_numerics(
     assert got[0] == sqlstate
 
 
-@pytest.mark.backlog("RP-1558")
+@pytest.mark.backlog_fixed("RP-1558")
 @pytest.mark.parametrize("how", ["copy t", "copy t1", "update t1"])
 def test_a_partitions_violation_names_the_leafs_constraint(
     conn: psycopg.Connection, how: str
 ) -> None:
-    """The violated index is the leaf's, `t1_a_b_key`. Here COPY and UPDATE
-    name the root's, `t_a_b_key`."""
+    """The violated index is the leaf's, `t1_a_b_key`. COPY and UPDATE
+    named the root's, `t_a_b_key`."""
     conn.execute("create table t (a text, b int, unique (a, b)) partition by list (b)")
     conn.execute("create table t1 partition of t for values in (1)")
     conn.execute("insert into t values ('k', 1), ('j', 1)")

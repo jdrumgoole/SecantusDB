@@ -4720,14 +4720,6 @@ Rust server over the same statements. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_intervals, tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_wide_numerics
       Backlog-ID: RP-1557
 
-- [ ] **A partition's 23505 names the root's constraint from COPY and
-      UPDATE.** Over `t` partitioned with a UNIQUE `(a, b)` and leaf `t1`,
-      a duplicate from `COPY t`, `COPY t1` or `UPDATE t1` names
-      `t1_a_b_key` on 15.20 and `t_a_b_key` here. INSERT is relabelled
-      (`relabel_partition_error`); these paths do not call it.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_partitions_violation_names_the_leafs_constraint
-      Backlog-ID: RP-1558
-
 - [ ] **A 23505 from MERGE, PL/pgSQL or an index build has no schema, table
       or constraint field.** 15.20 sends `public`, `t` and `t_a_key` from a
       MERGE and a `DO` block, and the index's name from `create unique

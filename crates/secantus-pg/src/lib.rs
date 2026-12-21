@@ -59321,12 +59321,27 @@ impl PgHandler {
                             .map_err(|e| self.relabel_partition_error(def, &moved, e))?;
                     }
                     for (id, set, unset) in writes {
-                        matched += self.update_rows(
-                            &upd.table,
-                            &bson::doc! {"_id": {"$eq": id}},
-                            &set,
-                            &unset,
-                        )?;
+                        matched += self
+                            .update_rows(
+                                &upd.table,
+                                &bson::doc! {"_id": {"$eq": id.clone()}},
+                                &set,
+                                &unset,
+                            )
+                            .map_err(|e| match def.as_ref() {
+                                // A partition's violation is its leaf's
+                                // index, the one the new row lands in
+                                // (RP-1558).
+                                Some(def) => {
+                                    let after: Vec<Document> = new_rows
+                                        .iter()
+                                        .filter(|r| row_id(r) == id)
+                                        .cloned()
+                                        .collect();
+                                    self.relabel_partition_error(def, &after, e)
+                                }
+                                None => e,
+                            })?;
                     }
                     // RETURNING shows each row's new version: its system
                     // columns (`ctid`, `xmin`, ...) as the write stamped
@@ -68891,7 +68906,7 @@ impl PgHandler {
                 }
                 let mut written_now = 0;
                 if !rows.is_empty() {
-                    let (table, _, mut rows) = self.copy_target(&def, rows.clone())?;
+                    let (table, target, mut rows) = self.copy_target(&def, rows.clone())?;
                     self.stamp_inserted(&table, &def, &mut rows)?;
                     let docs = rows
                         .iter()
@@ -68914,6 +68929,14 @@ impl PgHandler {
                             .and_then(|i| usize::try_from(i).ok());
                         let row = at.and_then(|i| rows.get(i));
                         let e = self.write_error(&state.table, &def, first, row);
+                        // A partitioned target's violation is the leaf's
+                        // index (RP-1558).
+                        let e = match row {
+                            Some(r) => {
+                                self.relabel_partition_error(&target, std::slice::from_ref(r), e)
+                            }
+                            None => e,
+                        };
                         return Err(match at.and_then(|i| kept_lines.get(i)) {
                             Some(line) => with_where_context(e, flush_context(line)),
                             None => e,
