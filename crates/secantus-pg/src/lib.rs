@@ -332,6 +332,10 @@ struct RelationSources {
     /// The temporary tables' names (`SpecialTables::temp`), not every
     /// definition (RP-1073).
     temps: std::collections::HashSet<String>,
+    /// The session's temp schema's key prefix (`pg_temp_3.`): a relation
+    /// stored under it -- a standalone composite, a sequence -- is
+    /// temporary, as its `relpersistence` is `t` (RP-1696).
+    temp_prefix: String,
     /// The index relations, listed at the first lookup that reaches them:
     /// a name found among the composites (every table's) never does, as
     /// PostgreSQL's backend reads one relation's index list only when a
@@ -356,7 +360,7 @@ impl RelationSources {
     }
 
     fn is_temp(&self, table: &str) -> bool {
-        self.temps.contains(table)
+        self.temps.contains(table) || table.starts_with(&self.temp_prefix)
     }
 
     fn indexes(&self) -> &[IndexRelation] {
@@ -404,7 +408,7 @@ impl RelationSources {
             .filter_map(|d| {
                 let name = d.get_str("_id").ok()?;
                 let oid = PgHandler::composite_relid(d)?;
-                Some((name.to_string(), oid, temps.contains(name)))
+                Some((name.to_string(), oid, self.is_temp(name)))
             })
             .chain(self.indexes().iter().map(|ix| {
                 let temp = temps.contains(ix.table.name.as_str());
@@ -414,7 +418,7 @@ impl RelationSources {
             .chain(
                 self.sequences
                     .iter()
-                    .map(|(n, oid)| (n.clone(), *oid, false)),
+                    .map(|(n, oid)| (n.clone(), *oid, self.is_temp(n))),
             )
             .collect()
     }
@@ -445,14 +449,14 @@ impl RelationSources {
             .map(|ix| ix.oid)
             .or_else(|| {
                 wanted(&|| false)
-                    .then(|| {
-                        self.views
-                            .iter()
-                            .chain(self.sequences.iter())
-                            .find(|(n, _)| n == name)
-                            .map(|(_, oid)| *oid)
-                    })
+                    .then(|| self.views.iter().find(|(n, _)| n == name))
                     .flatten()
+                    .or_else(|| {
+                        self.sequences
+                            .iter()
+                            .find(|(n, _)| n == name && wanted(&|| self.is_temp(n)))
+                    })
+                    .map(|(_, oid)| *oid)
             })
     }
 }
@@ -15710,6 +15714,7 @@ impl PgHandler {
         let sources = Rc::new(RelationSources {
             docs,
             temps,
+            temp_prefix,
             indexes,
             handler,
             views,

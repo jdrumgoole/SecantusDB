@@ -5052,13 +5052,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
       there.
       Verify: tests/backlog/test_rp_found_rp1370.py::test_composite_relation_has_its_own_oid
       Backlog-ID: RP-1693
-- [ ] **`pg_temp.c` of a temporary composite type is no `regclass`.** After
-      `create type pg_temp.c as (a int)`, `'pg_temp.c'::regclass` is 42P01
-      `relation "pg_temp.c" does not exist` and `to_regclass('pg_temp.c')`
-      is NULL; PostgreSQL 15.20 finds it by each. `'c'::regclass` works
-      here, as does `pg_temp.t` of a table.
-      Verify: tests/backlog/test_rp_found_rp1370.py::test_temp_composite_regclass
-      Backlog-ID: RP-1696
 - [ ] **A system catalog has no system columns.** `select count(xmin) > 0
       from pg_type` (or of `pg_class` or `pg_description`, or `ctid`) is
       42703 `column "xmin" does not exist`; on PostgreSQL 15.20 a catalog
