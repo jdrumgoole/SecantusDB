@@ -38063,6 +38063,28 @@ pub fn apply_typed_operator(op: &str, a: &Bson, b: &Bson, ty: &str) -> Result<Bs
             return out;
         }
     }
+    // A numeric compares by value (`numeric_cmp`), whatever its scale or
+    // storage form: a value too wide for Decimal128 is a document holding
+    // its text, which a by-value comparison of BSON would never call equal
+    // to the same number at another scale.
+    if matches!(ty, "numeric" | "decimal") && (is_wide_numeric(a) || is_wide_numeric(b)) {
+        if let (Some(x), Some(y)) = (numeric_text(a), numeric_text(b)) {
+            if let Some(ord) = compare_decimal_text(&x, &y) {
+                let hit = match op {
+                    "=" => Some(ord.is_eq()),
+                    "<>" | "!=" => Some(ord.is_ne()),
+                    "<" => Some(ord.is_lt()),
+                    "<=" => Some(ord.is_le()),
+                    ">" => Some(ord.is_gt()),
+                    ">=" => Some(ord.is_ge()),
+                    _ => None,
+                };
+                if let Some(hit) = hit {
+                    return Ok(Bson::Boolean(hit));
+                }
+            }
+        }
+    }
     eval_binary(op, a.clone(), b.clone())
 }
 

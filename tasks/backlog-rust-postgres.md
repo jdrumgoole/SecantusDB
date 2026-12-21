@@ -4708,18 +4708,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
 Rust server over the same statements. The gap tests are in
 `tests/backlog/test_rp_found_rp1340.py`.
 
-- [ ] **A UNIQUE admits equal intervals and equal wide numerics that are
-      stored differently.** `'1 day'` then `'24:00'` in an `interval`
-      UNIQUE, PRIMARY KEY or all-`=` EXCLUDE is 23505 (23P01) on 15.20 and
-      accepted here: the stored `{mon, day, us}` documents differ where
-      `interval_eq` compares the span. So are `1e41::numeric` and the same
-      value at `numeric(60,2)` in a UNIQUE or an EXCLUDE, since a numeric
-      too wide for Decimal128 is stored by its text; a PRIMARY KEY catches
-      that one (`wide_numeric_pk_conflict`). Duplicates are stored. The fix
-      keys each by its comparison value.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_intervals, tests/backlog/test_rp_found_rp1340.py::test_a_unique_sees_equal_wide_numerics
-      Backlog-ID: RP-1557
-
 - [ ] **A 23505 from MERGE, PL/pgSQL or an index build has no schema, table
       or constraint field.** 15.20 sends `public`, `t` and `t_a_key` from a
       MERGE and a `DO` block, and the index's name from `create unique

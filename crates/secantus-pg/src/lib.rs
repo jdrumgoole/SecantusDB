@@ -3457,6 +3457,15 @@ fn unique_needs_expression(def: &TableDef, col: &str) -> bool {
         .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
 }
 
+/// Whether a `numeric` column can hold a value too wide for Decimal128,
+/// which is stored by its text (so `1e41` and `1e41.00` are two storage
+/// keys though `numeric_eq` calls them equal): an unconstrained `numeric`,
+/// or one whose precision passes Decimal128's 34 digits.
+fn may_hold_wide_numeric(c: &secantus_pgcatalog::Column) -> bool {
+    matches!(c.pg_type.as_str(), "numeric" | "decimal")
+        && (c.typmod < 4 || ((c.typmod - 4) >> 16) & 0xffff > 34)
+}
+
 /// Whether a UNIQUE / PRIMARY KEY constraint covers a column whose equality
 /// the storage index over the stored form cannot see -- a `jsonb` (equal by
 /// value) or a nondeterministic collation -- so `check_collated_unique`
@@ -3465,6 +3474,8 @@ fn value_unique(def: &TableDef) -> bool {
     let special = |col: &str| {
         def.column(col).is_some_and(|c| {
             c.pg_type == "jsonb"
+                || c.pg_type == "interval"
+                || may_hold_wide_numeric(c)
                 || secantus_pgplan::collation::column_collation(c).is_some_and(|coll| {
                     secantus_pgplan::collation::resolve(&coll).is_ok_and(|r| !r.deterministic())
                 })
@@ -21542,13 +21553,18 @@ impl PgHandler {
         // A jsonb column is equal by VALUE (`{"x":1}` = `{"x":1.0}`), which the
         // storage index over its stored text cannot see either.
         let jsonb = |col: &str| def.column(col).is_some_and(|c| c.pg_type == "jsonb");
+        // An interval is equal by its span (`interval_eq` compares
+        // `interval_cmp_value`: 30-day months, 24-hour days), so `'1 day'`
+        // is `'24:00'` though the stored `{mon, day, us}` differ.
+        let interval = |col: &str| def.column(col).is_some_and(|c| c.pg_type == "interval");
         // Only the constraints with such a column, each judged before its
         // name is made: most tables have none (RP-014).
         let judged = |cols: &[String]| {
             cols.iter()
-                .any(|c| nondeterministic(c).is_some() || jsonb(c))
+                .any(|c| nondeterministic(c).is_some() || jsonb(c) || interval(c))
         };
-        let mut constraints: Vec<(String, Vec<String>)> = Vec::new();
+        // (name, columns, whether it is an all-`=` EXCLUDE: 23P01).
+        let mut constraints: Vec<(String, Vec<String>, bool)> = Vec::new();
         let pk: Vec<String> = def
             .columns
             .iter()
@@ -21561,11 +21577,11 @@ impl PgHandler {
                 .get_str("pk_name")
                 .map(str::to_string)
                 .unwrap_or_else(|_| format!("{}_pkey", def.name));
-            constraints.push((name, pk));
+            constraints.push((name, pk, false));
         }
         for u in &def.unique_constraints {
             if u.exclusion_ops.is_empty() && !u.deferrable && judged(&u.columns) {
-                constraints.push((u.name.clone(), u.columns.clone()));
+                constraints.push((u.name.clone(), u.columns.clone(), u.exclusion));
             }
         }
         if constraints.is_empty() {
@@ -21598,6 +21614,12 @@ impl PgHandler {
                         secantus_pgplan::json::jsonb_value_key(text)
                             .map_or_else(|| v.clone(), Bson::String)
                     }
+                    (None, Bson::Document(_)) if interval(c) => {
+                        match secantus_pgplan::Interval::from_bson(&v) {
+                            Some(iv) => Bson::String(format!("ivl{}", iv.comparable_micros())),
+                            None => v.clone(),
+                        }
+                    }
                     _ => group_key_ident(&Some(v.clone())).unwrap_or(v),
                 });
             }
@@ -21605,28 +21627,49 @@ impl PgHandler {
         };
         // Keys compared ENCODED, so a batch is one hash probe per row.
         let enc = |k: Vec<Bson>| bson::to_vec(&bson::doc! { "k": k }).unwrap_or_default();
-        for (name, cols) in &constraints {
-            let mut taken: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        for (name, cols, exclusion) in &constraints {
+            // Each key, with the row that holds it (for an EXCLUDE's DETAIL).
+            let mut taken: HashMap<Vec<u8>, &Document> = HashMap::new();
             for row in &stored {
                 if let Some(k) = key(row, cols)? {
-                    taken.insert(enc(k));
+                    taken.entry(enc(k)).or_insert(row);
                 }
             }
+            let shown = |row: &Document| -> String {
+                cols.iter()
+                    .map(|c| {
+                        // By its type's output function (RP-1438).
+                        let v = def.field_of(c).and_then(|f| row.get(&f));
+                        v.map(|v| detail_value_text(def.column(c), Some(v)))
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             for row in rows {
                 let Some(k) = key(row, cols)? else {
                     continue;
                 };
                 let k = enc(k);
-                if taken.contains(&k) {
-                    let shown: Vec<String> = cols
-                        .iter()
-                        .map(|c| {
-                            // By its type's output function (RP-1438).
-                            let v = def.field_of(c).and_then(|f| row.get(&f));
-                            v.map(|v| detail_value_text(def.column(c), Some(v)))
-                                .unwrap_or_default()
-                        })
-                        .collect();
+                if let Some(holder) = taken.get(&k) {
+                    if *exclusion {
+                        let cols = cols.join(", ");
+                        return Err(Self::constraint_error(
+                            "23P01",
+                            format!(
+                                "conflicting key value violates exclusion constraint \"{name}\""
+                            ),
+                            format!(
+                                "Key ({cols})=({}) conflicts with existing key ({cols})=({}).",
+                                shown(row),
+                                shown(holder)
+                            ),
+                            def,
+                            Some(name),
+                            None,
+                        ));
+                    }
+                    let shown = [shown(row)];
                     return Err(Self::constraint_error(
                         "23505",
                         format!("duplicate key value violates unique constraint \"{name}\""),
@@ -21640,7 +21683,7 @@ impl PgHandler {
                         None,
                     ));
                 }
-                taken.insert(k);
+                taken.entry(k).or_insert(row);
             }
         }
         Ok(())
@@ -22038,7 +22081,155 @@ impl PgHandler {
         rows: &[Document],
         replacing: &[Bson],
     ) -> PgWireResult<()> {
-        self.check_collated_unique(def, rows, replacing)
+        self.check_collated_unique(def, rows, replacing)?;
+        self.check_wide_numeric_unique(def, rows, replacing)
+    }
+
+    /// Enforce each UNIQUE constraint over a `numeric` column that can hold
+    /// a value too wide for Decimal128. Such a value is stored by its text,
+    /// so the storage index sees `1e41` and `1e41::numeric(60,2)` as two
+    /// keys where `numeric_eq` -- comparing values, not scales -- makes them
+    /// one. A wide value carries its scale-free sort key (`__numkey`), so
+    /// each row is looked up by VALUE through the column's index: a wide new
+    /// value against both storage forms, a narrow one against the wide rows
+    /// alone (two narrow values the index compares already). Rows the write
+    /// replaces are not conflicts, and the batch is checked against itself.
+    fn check_wide_numeric_unique(
+        &self,
+        def: &TableDef,
+        rows: &[Document],
+        replacing: &[Bson],
+    ) -> PgWireResult<()> {
+        let wide_col = |col: &str| def.column(col).is_some_and(may_hold_wide_numeric);
+        for u in &def.unique_constraints {
+            if !u.exclusion_ops.is_empty() || u.deferrable || !u.columns.iter().any(|c| wide_col(c))
+            {
+                continue;
+            }
+            let Some(fields) = u
+                .columns
+                .iter()
+                .map(|c| def.field_of(c))
+                .collect::<Option<Vec<String>>>()
+            else {
+                continue;
+            };
+            // The batch's keys so far, by value; a clash between two
+            // narrow keys is the storage index's to report.
+            let mut narrow_seen: HashMap<Vec<u8>, Vec<Bson>> = HashMap::new();
+            let mut wide_seen: HashMap<Vec<u8>, Vec<Bson>> = HashMap::new();
+            for row in rows {
+                let values: Vec<Bson> = fields
+                    .iter()
+                    .map(|f| row.get(f).cloned().unwrap_or(Bson::Null))
+                    .collect();
+                if !u.nulls_not_distinct && values.contains(&Bson::Null) {
+                    continue;
+                }
+                // Only a key with a wide value can slip past the index.
+                let any_wide = values.iter().any(secantus_pgplan::is_wide_numeric);
+                let mut clauses: Vec<Bson> = Vec::new();
+                let mut probe = true;
+                for ((c, f), v) in u.columns.iter().zip(&fields).zip(&values) {
+                    let clause = if wide_col(c) && secantus_pgplan::is_numeric(v) {
+                        if secantus_pgplan::is_wide_numeric(v) {
+                            secantus_pgplan::numeric::numeric_filter(f, "$eq", v)
+                        } else {
+                            // A narrow value meets a stored wide one only
+                            // through its sort key.
+                            secantus_pgplan::numeric_text(v).map(|t| {
+                                bson::doc! {
+                                    f.clone(): { "$gte": Document::new() },
+                                    format!("{f}.{}", secantus_pgplan::numeric::WIDE_NUMERIC_SORT_KEY):
+                                        secantus_pgplan::numeric::numeric_sort_key(&t),
+                                }
+                            })
+                        }
+                    } else {
+                        Some(bson::doc! { f.clone(): v.clone() })
+                    };
+                    match clause {
+                        Some(cl) => clauses.push(Bson::Document(cl)),
+                        None => probe = false,
+                    }
+                }
+                let key = bson::to_vec(&bson::doc! {
+                    "k": values.iter().map(|v| group_key_ident(&Some(v.clone())).unwrap_or(Bson::Null)).collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+                let mut clash: Option<Vec<Bson>> = wide_seen
+                    .get(&key)
+                    .or_else(|| any_wide.then(|| narrow_seen.get(&key)).flatten())
+                    .cloned();
+                if clash.is_none() && probe {
+                    let filter = bson::doc! { "$and": clauses };
+                    let hits = self
+                        .storage
+                        .find_matching(self.db(), &def.name, &filter)
+                        .map_err(|e| Self::storage_err("could not check the unique key", e))?;
+                    clash = hits
+                        .iter()
+                        .filter_map(|raw| decode_doc(raw).ok())
+                        .find(|d| stored_row_id(d).is_none_or(|old| !replacing.contains(&old)))
+                        .map(|d| {
+                            fields
+                                .iter()
+                                .map(|f| d.get(f).cloned().unwrap_or(Bson::Null))
+                                .collect()
+                        });
+                }
+                if let Some(existing) = clash {
+                    let show = |vals: &[Bson]| -> String {
+                        u.columns
+                            .iter()
+                            .zip(vals)
+                            .map(|(c, v)| detail_value_text(def.column(c), Some(v)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let cols = u.columns.join(", ");
+                    if u.exclusion {
+                        return Err(Self::constraint_error(
+                            "23P01",
+                            format!(
+                                "conflicting key value violates exclusion constraint \"{}\"",
+                                u.name
+                            ),
+                            format!(
+                                "Key ({cols})=({}) conflicts with existing key ({cols})=({}).",
+                                show(&values),
+                                show(&existing)
+                            ),
+                            def,
+                            Some(&u.name),
+                            None,
+                        ));
+                    }
+                    let shown = [show(&values)];
+                    return Err(Self::constraint_error(
+                        "23505",
+                        format!(
+                            "duplicate key value violates unique constraint \"{}\"",
+                            u.name
+                        ),
+                        format!(
+                            "Key ({})=({}) already exists.",
+                            u.columns.join(", "),
+                            shown.join(", ")
+                        ),
+                        def,
+                        Some(&u.name),
+                        None,
+                    ));
+                }
+                if any_wide {
+                    wide_seen.insert(key, values);
+                } else {
+                    narrow_seen.insert(key, values);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `CREATE [UNIQUE] INDEX`.
