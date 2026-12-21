@@ -681,6 +681,75 @@ def test_an_untyped_array_over_an_integer_key_is_read_as_integers(home: Path) ->
             assert [r[0] for r in cur.fetchall()] == want, where
 
 
+def test_boolean_tests_and_equalities_return_postgresqls_rows(home: Path) -> None:
+    """`IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column, lowered to
+    its comparison with the BooleanTest beside it as a `$comment`, and the
+    equalities `simplify_boolean_equality` folds, over NULLs, an absent
+    field, an index on the column, a join, an UPDATE and a DELETE. Each
+    answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    with _Server(home) as server, server.connect() as conn:
+        conn.autocommit = True
+        cur = conn.cursor()
+        for sql, want in [
+            ("create table r (a int primary key, t bool, u int)", None),
+            (
+                "insert into r select g, case when g % 4 = 0 then null else g % 3 = 0 end, g"
+                " from generate_series(1, 40) g",
+                None,
+            ),
+            ("insert into r (a, u) values (101, 1), (102, 2)", None),
+            ("create table ri (a int primary key, t bool)", None),
+            ("create index ri_t on ri (t)", None),
+            (
+                "insert into ri select g, case when g % 5 = 0 then null else g % 2 = 0 end"
+                " from generate_series(1, 40) g",
+                None,
+            ),
+            ("select count(*) from r where t is true", "10"),
+            ("select count(*) from r where t is not true", "32"),
+            ("select count(*) from r where t is false", "20"),
+            ("select count(*) from r where t is not false", "22"),
+            ("select count(*) from r where t is unknown", "12"),
+            ("select count(*) from r where t is not unknown", "30"),
+            ("select count(*) from r where not (t is true)", "32"),
+            ("select count(*) from r where t is not true or a < 5", "33"),
+            ("select count(*) from r where t is unknown and u > 30", "3"),
+            ("select count(*) from r where (u > 20) = false", "22"),
+            ("select count(*) from r where (u > 20) <> true", "22"),
+            ("select count(*) from r where t = false or t is null", "32"),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where t is true",
+                "2,4,6,8,12,14,16,18,22,24,26,28,32,34,36,38",
+            ),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where t is not true",
+                "1,3,5,7,9,10,11,13,15,17,19,20,21,23,25,27,29,30,31,33,35,37,39,40",
+            ),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where t is unknown",
+                "5,10,15,20,25,30,35,40",
+            ),
+            (
+                "select string_agg(a::text, ',' order by a) from ri where not t",
+                "1,3,7,9,11,13,17,19,21,23,27,29,31,33,37,39",
+            ),
+            (
+                "select count(*) from r join ri using (a) where r.t is not false and ri.t is true",
+                "10",
+            ),
+            ("update r set u = -u where t is not true", None),
+            ("select count(*) from r where u < 0", "32"),
+            ("delete from r where t is unknown", None),
+            ("select count(*) from r", "30"),
+            ("delete from ri where t is false", None),
+            ("select count(*) from ri", "24"),
+        ]:
+            cur.execute(sql)
+            if want is not None:
+                assert str(cur.fetchone()[0]) == want, sql
+
+
 def test_any_and_all_of_every_operator_return_postgresqls_rows(home: Path) -> None:
     """`col op ANY / ALL (array)` of each comparison operator, over a key,
     text, numeric and timestamp, with NULL and empty arrays, in a scan, an
