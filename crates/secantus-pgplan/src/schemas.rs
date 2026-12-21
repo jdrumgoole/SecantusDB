@@ -412,8 +412,9 @@ pub fn split_key(key: &str) -> (String, String) {
     }
     if let Some((s, n)) = key.split_once('.') {
         if is_user_schema(s)
-            || matches!(s, "pg_catalog" | "information_schema")
+            || matches!(s, "pg_catalog" | "information_schema" | "pg_toast")
             || s.starts_with("pg_temp_")
+            || s.starts_with("pg_toast_temp_")
         {
             return (s.to_string(), n.to_string());
         }
@@ -1402,6 +1403,12 @@ pub(crate) fn resolve_regclass_literals_in(node: &mut N) -> Result<()> {
     Ok(())
 }
 
+/// Is `name` a TOAST table's, `pg_toast_<oid>`?
+fn is_toast_table_name(name: &str) -> bool {
+    name.strip_prefix("pg_toast_")
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// PostgreSQL's answer for a relation no schema on the path holds.
 fn not_on_path(name: &str, location: i32) -> Error {
     if location >= 0 {
@@ -2019,6 +2026,24 @@ pub fn qualify(node: &mut N) -> Result<()> {
             {
                 return Err(not_on_path(&r.relname, r.location));
             }
+            // A TOAST table is found only in its own schema (RP-1845): the
+            // virtual relation that reads it answers any `pg_toast_<n>`.
+            if !ctes.contains(&r.relname) && is_toast_table_name(&r.relname) {
+                let found = if r.schemaname.is_empty() {
+                    path.iter()
+                        .any(|s| crate::relation_oid(Some(s), &r.relname).is_some())
+                } else {
+                    crate::relation_oid(Some(&r.schemaname), &r.relname).is_some()
+                };
+                if !found {
+                    let written = if r.schemaname.is_empty() {
+                        r.relname.clone()
+                    } else {
+                        format!("{}.{}", r.schemaname, r.relname)
+                    };
+                    return Err(not_on_path(&written, r.location));
+                }
+            }
             let bare = r.relname.clone();
             if let Some(s) = qualify_reference(r, &ctes, trivial) {
                 if !schemas.contains(&s) {
@@ -2398,6 +2423,8 @@ pub fn qualify(node: &mut N) -> Result<()> {
 fn node_mentions_schema(node: &N) -> bool {
     let names_schema = |r: &RangeVar| {
         !r.catalogname.is_empty()
+            // A TOAST table's name is checked against its schema (RP-1845).
+            || is_toast_table_name(&r.relname)
             || (!r.schemaname.is_empty()
                 && (!is_builtin(&r.schemaname)
                     || keyed_in_builtin(&r.schemaname, &r.relname)

@@ -42086,7 +42086,11 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
         // there, stored `information_schema.name`.
         Some("information_schema") => system_relation("information_schema", name)
             .or_else(|| user(&format!("information_schema.{name}"), Some(false))),
-        Some(s @ "pg_toast") => system_relation(s, name),
+        // A user table's TOAST table is stored `pg_toast.pg_toast_<oid>`
+        // (RP-1845).
+        Some(s @ "pg_toast") => {
+            system_relation(s, name).or_else(|| user(&format!("pg_toast.{name}"), Some(false)))
+        }
         // A table in another schema is stored under `schema.name`.
         Some(s) => user(&format!("{s}.{name}"), Some(false)),
     }

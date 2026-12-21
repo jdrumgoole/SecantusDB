@@ -346,9 +346,23 @@ struct RelationSources {
     handler: Option<std::sync::Weak<PgHandler>>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
+    /// The TOAST tables and their indexes, `(key, oid, temp)`, listed at
+    /// the first lookup of a name in a TOAST schema or of every relation,
+    /// through `handler` (RP-1845).
+    toasts: std::cell::OnceCell<Vec<(String, i64, bool)>>,
 }
 
 impl RelationSources {
+    fn toasts(&self) -> &[(String, i64, bool)] {
+        self.toasts.get_or_init(|| {
+            self.handler
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|h| h.toast_relations())
+                .unwrap_or_default()
+        })
+    }
+
     /// An index's relation key: it lives in its table's schema, so it
     /// carries that schema's key (`test_schema.ix`) like any relation there.
     fn index_key(ix: &IndexRelation) -> String {
@@ -421,6 +435,7 @@ impl RelationSources {
                     .iter()
                     .map(|(n, oid)| (n.clone(), *oid, self.is_temp(n))),
             )
+            .chain(self.toasts().iter().cloned())
             .collect()
     }
 
@@ -458,6 +473,17 @@ impl RelationSources {
                             .find(|(n, _)| n == name && wanted(&|| self.is_temp(n)))
                     })
                     .map(|(_, oid)| *oid)
+            })
+            .or_else(|| {
+                // Only a name in a TOAST schema lists the TOAST tables.
+                name.starts_with("pg_toast")
+                    .then(|| {
+                        self.toasts()
+                            .iter()
+                            .find(|(n, _, t)| n == name && wanted(&|| *t))
+                            .map(|(_, oid, _)| *oid)
+                    })
+                    .flatten()
             })
     }
 }
@@ -15774,6 +15800,7 @@ impl PgHandler {
             handler,
             views,
             sequences,
+            toasts: std::cell::OnceCell::new(),
         });
         (sources, temp_outside_keys)
     }
@@ -27381,6 +27408,39 @@ impl PgHandler {
         def.extra.get(Self::TOAST_RELID_KEY).and_then(bson_i64)
     }
 
+    /// Every TOAST table and TOAST index as a relation key and oid, with
+    /// its table's temp-ness: `pg_toast.pg_toast_<table oid>` and
+    /// `pg_toast.pg_toast_<table oid>_index`, a temp table's in its
+    /// session's `pg_toast_temp_N`, as `create_toast_table` names them
+    /// (RP-1845).
+    fn toast_relations(&self) -> Vec<(String, i64, bool)> {
+        let Ok(defs) = self.shared_table_defs() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for t in defs.iter() {
+            let Some(toast) = Self::toast_relid(t) else {
+                continue;
+            };
+            let Some(table_oid) = self.relation_oid(&t.name) else {
+                continue;
+            };
+            // Not marked temporary: a temp table's TOAST table is found in
+            // `pg_toast_temp_N` by that qualified name alone.
+            let (schema, temp) = match t.name.split_once('.') {
+                Some((s, _)) if s.starts_with("pg_temp_") => (Self::toast_temp_schema(s), false),
+                _ => ("pg_toast".to_string(), false),
+            };
+            out.push((format!("{schema}.pg_toast_{table_oid}"), toast, temp));
+            out.push((
+                format!("{schema}.pg_toast_{table_oid}_index"),
+                toast + 1,
+                temp,
+            ));
+        }
+        out
+    }
+
     /// The namespace a table's TOAST table is in: `pg_toast`, or for a
     /// temporary table its session's `pg_toast_temp_N`, which PostgreSQL's
     /// `InitTempTableNamespace` makes beside `pg_temp_N`.
@@ -28023,6 +28083,12 @@ impl PgHandler {
         Some(def)
     }
 
+    /// Is `name` a TOAST table's, `pg_toast_<oid>`?
+    fn is_toast_table_name(name: &str) -> bool {
+        name.strip_prefix("pg_toast_")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     /// Could `name` be a virtual relation? See [`Self::virtual_table_base`].
     fn may_be_virtual(name: &str) -> bool {
         name.starts_with("pg_") || name.starts_with("information_schema.")
@@ -28037,6 +28103,19 @@ impl PgHandler {
         // all: each lookup of a table asks first (RP-014).
         if !Self::may_be_virtual(name) {
             return None;
+        }
+        // A TOAST table, `pg_toast_<oid>`: `chunk_id`, `chunk_seq` and
+        // `chunk_data`, as `create_toast_table` makes it. Nothing is moved
+        // out of line here, so it holds no rows (RP-1845).
+        if Self::is_toast_table_name(name) {
+            return Some(TableDef::new(
+                name,
+                vec![
+                    Column::new("chunk_id", "oid", false),
+                    Column::new("chunk_seq", "int4", false),
+                    Column::new("chunk_data", "bytea", false),
+                ],
+            ));
         }
         match name {
             // `information_schema` keeps its SCHEMA in the name, because its
@@ -29083,6 +29162,7 @@ impl PgHandler {
             }
             "pg_depend" => self.pg_depend_rows(&def),
             "pg_publication_namespace" => Vec::new(),
+            other if Self::is_toast_table_name(other) => Vec::new(),
             "information_schema.columns" => {
                 let f = |name: &str| def.field_of(name).expect("column");
                 let db = self.db().to_string();

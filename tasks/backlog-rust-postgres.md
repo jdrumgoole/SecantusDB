@@ -6293,25 +6293,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
       Backlog-ID: RP-1843
 
-## Found while working RP-1140 (2026-12-03)
-
-- [ ] **A TOAST table cannot be named.** Since RP-1140 a table that needs
-      one has its TOAST table and index in `pg_class`, `pg_index`,
-      `pg_attribute` and `pg_depend`, but nothing resolves the name
-      `pg_toast.pg_toast_<oid>`: `reltoastrelid::regclass` prints the bare
-      oid where PostgreSQL 15.20 prints `pg_toast.pg_toast_<oid>`,
-      `to_regclass` of that name is NULL, and a superuser's `select
-      count(*) from pg_toast.pg_toast_<oid>` is 42P01 (`relation
-      "pg_toast_<oid>" does not exist`, the schema dropped) where
-      PostgreSQL returns 0. `resolve_regclass` (secantus-pgplan) finds
-      only PostgreSQL's own relations in `pg_toast`, and the planner's
-      user relations do not include TOAST tables. Also left: a table a
-      store created before RP-1140 has no TOAST table recorded, so it
-      keeps `reltoastrelid` 0. Its oid would have come from the counter
-      when the table was made.
-      Verify: tests/backlog/test_rp_found_rp1140.py::test_a_toast_table_is_named_by_regclass_and_readable
-      Backlog-ID: RP-1845
-
 ## Found while working RP-1104 (2026-11-27)
 
 - [ ] **A GROUP BY over a join with no constant fixing its key is an
