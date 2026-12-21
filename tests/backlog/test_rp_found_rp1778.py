@@ -44,7 +44,7 @@ def test_a_per_row_where_stops_at_the_limit(
     assert run(fresh_db(_dsn(rust_pg)), _ANALYSED + setup, query) == expected
 
 
-@pytest.mark.backlog("RP-2113")
+@pytest.mark.backlog_fixed("RP-2113")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -65,6 +65,7 @@ def test_a_per_row_where_stops_at_the_limit(
     ],
 )
 def test_a_volatile_filter_is_priced(query: str, expected: list[str], rust_pg: Any) -> None:
-    """The scan prints all zeros, and the volatile qual after the equality
+    """A volatile call's comparison is priced, `DEFAULT_INEQ_SEL` with no
+    statistics, and printed before an equality its class regenerates
     (RP-2113)."""
     assert run(fresh_db(_dsn(rust_pg)), _ANALYSED, query) == expected

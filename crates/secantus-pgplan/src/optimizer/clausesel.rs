@@ -1033,7 +1033,14 @@ fn comparison_selectivity(quals: &[crate::ExprQual], tuples: f64) -> Option<f64>
     // A restriction with no constant side is `eqsel`'s `colstats::DEFAULT_EQ_SEL`
     // (RP-1117), `neqsel`'s complement of it or `scalarineqsel`'s
     // `DEFAULT_INEQ_SEL` (RP-1390), a clause of its own.
-    let (fixed, quals): (Vec<_>, Vec<_>) = quals.iter().partition(|q| q.no_constant);
+    // So is a comparison of an expression that reads no column (a
+    // volatile call, RP-2113): `examine_variable` finds no relation, so
+    // `get_variable_numdistinct` guesses `DEFAULT_NUM_DISTINCT` (`eqsel`
+    // is `DEFAULT_EQ_SEL`), and `clauselist_selectivity` pairs no range
+    // over it, a clause of no base relation.
+    let (fixed, quals): (Vec<_>, Vec<_>) = quals
+        .iter()
+        .partition(|q| q.no_constant || q.fields.is_empty());
     let mut exprs: Vec<&str> = Vec::new();
     for q in &quals {
         if !exprs.contains(&q.expr.as_str()) {

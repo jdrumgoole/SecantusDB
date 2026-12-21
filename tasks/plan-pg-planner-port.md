@@ -523,6 +523,19 @@ analysis' constants and other types.** Closes RP-1769 and RP-423.
   `eqsel`, `neqsel` and `scalar*sel` (`areasel`, `matchingsel`, ...),
   which decline.
 
+**PR 14 (2026-12-21): a volatile call in a Filter.** Closes RP-2113.
+- A comparison whose side is a call of a VOLATILE built-in over
+  constants (`random() < 2`) is an expression clause the analysis reads
+  (`volatile_call_side`): no constant side, the call's `procost` charged
+  per row, and estimated with `examine_variable`'s no-relation defaults
+  (`DEFAULT_INEQ_SEL`, `DEFAULT_EQ_SEL`, no range pairing). The port now
+  routes such a residual.
+- Filter order prices the call too (`joins::filter_qual_cost`), and a
+  clause with a volatile call joins no equivalence class
+  (`check_mergejoinable`), so `a % 3 = 0` is regenerated after it.
+- Left: a volatile call inside an expression (`a + random() < 2`) still
+  declines.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
