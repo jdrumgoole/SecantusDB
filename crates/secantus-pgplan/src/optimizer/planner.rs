@@ -626,7 +626,8 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::NotIn(f, _)
             | WhereClause::Null(f, _)
             | WhereClause::Param(f, ..)
-            | WhereClause::Pattern(f, ..) => {
+            | WhereClause::Pattern(f, ..)
+            | WhereClause::ScalarArray(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }

@@ -10941,7 +10941,8 @@ impl PgHandler {
                     | WhereClause::NotIn(f, _)
                     | WhereClause::Null(f, _)
                     | WhereClause::Param(f, ..)
-                    | WhereClause::Pattern(f, ..) => {
+                    | WhereClause::Pattern(f, ..)
+                    | WhereClause::ScalarArray(f, ..) => {
                         if !out.contains(&f.as_str()) {
                             out.push(f);
                         }

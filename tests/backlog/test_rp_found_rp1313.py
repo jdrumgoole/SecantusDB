@@ -122,7 +122,7 @@ def test_a_second_scan_of_a_table_is_numbered(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1591")
+@pytest.mark.backlog_fixed("RP-1591")
 @pytest.mark.parametrize(
     ("where", "top"),
     [

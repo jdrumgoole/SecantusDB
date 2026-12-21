@@ -681,6 +681,62 @@ def test_an_untyped_array_over_an_integer_key_is_read_as_integers(home: Path) ->
             assert [r[0] for r in cur.fetchall()] == want, where
 
 
+def test_any_and_all_of_every_operator_return_postgresqls_rows(home: Path) -> None:
+    """`col op ANY / ALL (array)` of each comparison operator, over a key,
+    text, numeric and timestamp, with NULL and empty arrays, in a scan, an
+    ordered LIMIT, a join, an UPDATE and a DELETE. The lowering carries the
+    ScalarArrayOpExpr beside its comparisons as a `$comment`, which every
+    row passes; each answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    with _Server(home) as server, server.connect() as conn:
+        conn.autocommit = True
+        cur = conn.cursor()
+        for sql in [
+            "create table k (a int primary key, b text, n numeric, t timestamp)",
+            "insert into k select g, 'v' || (g % 10), g * 1.5, timestamp '2020-01-01'"
+            " + g * interval '1 hour' from generate_series(1, 300) g",
+            "create table j (x int, y text)",
+            "insert into j select g % 50, 'w' || g from generate_series(1, 100) g",
+            "analyze k",
+            "analyze j",
+        ]:
+            cur.execute(sql)
+        for sql, want in [
+            ("select count(*) from k where a < any('{3,5}')", 4),
+            ("select count(*) from k where a <= all(array[3,5])", 3),
+            ("select count(*) from k where b < any(array['v2','v1'])", 60),
+            ("select count(*) from k where b <> any(array['v2','v1'])", 300),
+            ("select count(*) from k where b > all(array['v2','v1'])", 210),
+            ("select count(*) from k where n > any(array[400, 449.5])", 34),
+            ("select count(*) from k where n < all(array[3, 4.5])", 1),
+            (
+                "select count(*) from k where t > any(array[timestamp '2020-01-12 10:00',"
+                " timestamp '2020-01-13'])",
+                26,
+            ),
+            ("select count(*) from k where a < any(array[3, null])", 2),
+            ("select count(*) from k where a < all(array[3, null])", 0),
+            ("select count(*) from k where a > any('{}')", 0),
+            ("select count(*) from k where a > all('{}')", 300),
+            (
+                "select count(*) from k join j on k.a = j.x"
+                " where k.a < any('{10,20}') and j.y > any(array['w5'])",
+                23,
+            ),
+            ("select count(*) from k where a < any('{3,5}') or b = 'v7'", 34),
+        ]:
+            cur.execute(sql)
+            assert cur.fetchone()[0] == want, sql
+        cur.execute("select a from k where a < any('{3,5}') order by a desc limit 2")
+        assert cur.fetchall() == [(4,), (3,)]
+        cur.execute("update k set b = 'zz' where a < any('{3,5}') and a >= all('{2}')")
+        cur.execute("select count(*) from k where b = 'zz'")
+        assert cur.fetchone()[0] == 3
+        cur.execute("delete from k where a > all(array[295, 290])")
+        cur.execute("select count(*) from k")
+        assert cur.fetchone()[0] == 295
+
+
 def test_client_encoding_transcodes_both_directions(home: Path) -> None:
     """`client_encoding` is honoured on the way IN as well as OUT.
 

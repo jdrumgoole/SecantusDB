@@ -6410,12 +6410,15 @@ fn qual_column(p: &Node) -> Option<String> {
         {
             column(e.lexpr.as_deref())
         }
-        // `col = ANY (array constant)`: a ScalarArrayOpExpr, which a
-        // B-tree searches by (`amsearcharray`), as it does the IN list
-        // that parses to one (RP-1804).
+        // `col op ANY (array constant)` of a B-tree operator: a
+        // ScalarArrayOpExpr, which a B-tree searches by (`amsearcharray`),
+        // as it does the IN list that parses to one (RP-1804).
         Some(N::AExpr(e))
             if e.kind == AExprKind::AexprOpAny as i32
-                && crate::operator_name(e).ok() == Some("=")
+                && matches!(
+                    crate::operator_name(e).ok(),
+                    Some("=" | "<" | "<=" | ">" | ">=")
+                )
                 && e.rexpr.as_deref().is_some_and(folded_constant) =>
         {
             column(e.lexpr.as_deref())

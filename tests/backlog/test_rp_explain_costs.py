@@ -27620,6 +27620,63 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (a <> 2)",
         ],
     ),
+    # A ScalarArrayOpExpr of any operator is one clause, priced by
+    # `scalararraysel` at half an operator an element, and an index qual
+    # only as ANY of a B-tree operator; measured on 15.20.
+    "an all of an equality is one filter, not two equalities": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = all(array[3, 5])",
+        [
+            "Seq Scan on k  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (a = ALL ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an any of a range over the key is one index cond": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a < any(array[3, 5])",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.66 rows=6 width=7)",
+            "  Index Cond: (a < ANY ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an all of a range is no index qual": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a < all(array[3, 5])",
+        [
+            "Seq Scan on k  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (a < ALL ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an any of a range without an index is priced by scalararraysel": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where a < any(array[3, 5])",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=6 width=7)",
+            "  Filter: (a < ANY ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an all of a range is the product of its elements' selectivities": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where a > all(array[3, 5])",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=992 width=7)",
+            "  Filter: (a > ALL ('{3,5}'::integer[]))",
+        ],
+    ),
+    "an all of one element costs half an operator": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = all(array[3])",
+        [
+            "Seq Scan on k  (cost=0.00..16.25 rows=1 width=7)",
+            "  Filter: (a = ALL ('{3}'::integer[]))",
+        ],
+    ),
     # A `column = constant` joins an equivalence class and is put back
     # after the column's other clauses (`generate_base_implied_equalities`).
     "an index cond puts a constant equality after the column's other clauses": (
