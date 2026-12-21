@@ -6888,6 +6888,8 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     cancel::check()?;
     pattern_ops(node)?;
     cancel::check()?;
+    split_indirections(node);
+    cancel::check()?;
     unknown_args::check_ambiguous(node)?;
     cancel::check()?;
     unknown_args::rewrite(node);
@@ -6905,6 +6907,71 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     // path hides.
     schemas::qualify(node)?;
     schemas::resolve_analysed_regclass_literals(node)
+}
+
+/// `(c).b[2]` is `((c).b)[2]`: PostgreSQL's `transformIndirection` walks
+/// an indirection chain left to right, gathering consecutive subscripts
+/// into one subscripting step and applying them before each field
+/// selection (RP-1605). A chain that mixes field names and subscripts is
+/// split here into that nesting -- each field its own step, each run of
+/// subscripts one -- so every later stage sees the forms it already reads.
+fn split_indirections(node: &mut N) {
+    let mixed = |i: &pg_query::protobuf::AIndirection| {
+        i.indirection
+            .iter()
+            .any(|x| matches!(x.node.as_ref(), Some(N::AIndices(_))))
+            && i.indirection
+                .iter()
+                .any(|x| !matches!(x.node.as_ref(), Some(N::AIndices(_))))
+    };
+    let wanted = node
+        .nodes()
+        .iter()
+        .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::AIndirection(i) if mixed(i)));
+    if !wanted {
+        return;
+    }
+    fn split(i: &mut pg_query::protobuf::AIndirection) {
+        if let Some(N::AIndirection(inner)) = i.arg.as_deref_mut().and_then(|a| a.node.as_mut()) {
+            split(inner);
+        }
+        let is_sub = |x: &pg_query::protobuf::Node| matches!(x.node.as_ref(), Some(N::AIndices(_)));
+        if !(i.indirection.iter().any(is_sub) && !i.indirection.iter().all(is_sub)) {
+            return;
+        }
+        let mut groups: Vec<Vec<pg_query::protobuf::Node>> = Vec::new();
+        for x in std::mem::take(&mut i.indirection) {
+            match groups.last_mut() {
+                Some(g) if is_sub(&x) && g.last().is_some_and(is_sub) => g.push(x),
+                _ => groups.push(vec![x]),
+            }
+        }
+        let last = groups.pop().expect("a mixed chain has two steps");
+        let mut cur = i.arg.take();
+        for g in groups {
+            cur = Some(Box::new(pg_query::protobuf::Node {
+                node: Some(N::AIndirection(Box::new(
+                    pg_query::protobuf::AIndirection {
+                        arg: cur,
+                        indirection: g,
+                    },
+                ))),
+            }));
+        }
+        i.arg = cur;
+        i.indirection = last;
+    }
+    // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
+    // outlives the loop; a chain is regrouped in place and no node the walk
+    // listed is freed (its argument and steps only move into new parents,
+    // keeping their boxes).
+    unsafe {
+        for (n, _, _) in node.nodes_mut() {
+            if let pg_query::NodeMut::AIndirection(i) = n {
+                split(&mut *i);
+            }
+        }
+    }
 }
 
 /// The text pattern comparisons `~<~` / `~<=~` / `~>=~` / `~>~` (the

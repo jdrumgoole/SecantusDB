@@ -6777,14 +6777,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **A field of a composite value cannot be subscripted in one step.**
-      `select (c).b[2] from t` is 0A000 `this field selection is not
-      supported yet`, as are `(c).b[1:1]` and `(row(1, array[2,
-      3])::ct).b[1]`; PostgreSQL 15.20 answers 7, `{6}` and 2 (`((c).b)[2]`
-      works here). A view over it is created, with the column typed
-      `integer[]` where 15.20 says `integer`, and fails when read.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_a_subscripted_field_of_a_composite
-      Backlog-ID: RP-1605
 - [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
       collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
       FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no
