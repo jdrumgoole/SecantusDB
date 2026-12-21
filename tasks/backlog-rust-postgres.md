@@ -2633,7 +2633,8 @@ a regression test.
       name, and `schemas::split_key` gives a bare key the schema `public`
       (`explain::name_relations` takes its `Schema` from it; where the
       scan's name gets its `public.` was not traced). A bare key naming a
-      catalog is the catalog, since `public` cannot hold one (RP-1657).
+      catalog is the catalog: a `public` relation of the name is keyed
+      `public.name` since RP-1657.
       Found while working RP-1541.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose names a catalog's schema pg_catalog]
       Backlog-ID: RP-2007
@@ -5034,13 +5035,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1362.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **`public` cannot hold a relation of a catalog's name.** `create
-      table public.pg_class (x int)` makes a table on PostgreSQL 15.20;
-      here it is 42P07, as `public`'s names and the catalogs' are both
-      stored bare. (A reference to a missing `public.pg_class` is 42P01
-      as there, since RP-1363.)
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name
-      Backlog-ID: RP-1657
 
 ## Found while working RP-1370 (2026-12-01)
 

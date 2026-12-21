@@ -41738,7 +41738,9 @@ pub fn table_is_visible(oid: i64) -> Option<bool> {
             );
         }
         let (schema, name) = schemas::split_key(&key);
-        if system_relation("pg_catalog", &name).is_some() || !path.contains(&schema) {
+        // `resolve_unqualified` walks `pg_catalog` where the path puts it
+        // (first, unless named), so a catalog's name hides the relation.
+        if !path.contains(&schema) {
             return Some(false);
         }
         return Some(schemas::resolve_unqualified(&name) == key);
@@ -41961,7 +41963,7 @@ pub(crate) fn relation_oid(schema: Option<&str>, name: &str) -> Option<i64> {
             })
             .or_else(catalog)
             .or_else(|| system_relation("pg_catalog", name)),
-        Some("public") => user(name, Some(false)),
+        Some("public") => user(&schemas::relation_key("public", name), Some(false)),
         Some(s) if s == "pg_temp" || s.starts_with("pg_temp_") => {
             let own = (s == "pg_temp" || schemas::temp_schema().as_deref() == Some(s))
                 .then(|| own_temp.as_deref().and_then(|k| user(k, Some(true))))

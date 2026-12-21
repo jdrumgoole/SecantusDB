@@ -39604,17 +39604,14 @@ impl PgHandler {
         let parts: Vec<&str> = text.split('.').map(|p| p.trim_matches('"')).collect();
         match parts.as_slice() {
             [.., schema, name] if secantus_pgplan::schemas::schema_exists(schema) => {
-                secantus_pgplan::schemas::relation_key(
-                    if (matches!(*schema, "pg_catalog" | "information_schema")
-                        && !secantus_pgplan::schemas::user_in_information_schema(schema, name))
-                        || schema.starts_with("pg_temp")
-                    {
-                        "public"
-                    } else {
-                        schema
-                    },
-                    name,
-                )
+                if (matches!(*schema, "pg_catalog" | "information_schema")
+                    && !secantus_pgplan::schemas::user_in_information_schema(schema, name))
+                    || schema.starts_with("pg_temp")
+                {
+                    (*name).to_string()
+                } else {
+                    secantus_pgplan::schemas::relation_key(schema, name)
+                }
             }
             [.., name] if parts.len() > 1 => (*name).to_string(),
             [name] => secantus_pgplan::schemas::resolve_unqualified(name),

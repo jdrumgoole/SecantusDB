@@ -44,7 +44,10 @@ impl PgHandler {
             .namespaces()
             .into_iter()
             .filter(|(n, _)| match n.as_str() {
-                "public" | "pg_toast" => false,
+                // `public` keeps its relations bare, but one named as a
+                // `pg_catalog` relation is keyed `public.name` (RP-1657).
+                "public" => true,
+                "pg_toast" => false,
                 "information_schema" => {
                     secantus_pgplan::schemas::information_schema_holds_user_objects()
                 }
@@ -76,6 +79,9 @@ impl PgHandler {
                 None => ("", v),
             };
             let (s, n) = body.split_once('.')?;
+            if s == "public" && !secantus_pgplan::schemas::public_shadows_catalog(n) {
+                return None;
+            }
             let i = spaces.iter().position(|(name, _)| name == s)?;
             Some((i, format!("{prefix}{n}")))
         };

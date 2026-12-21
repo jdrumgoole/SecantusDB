@@ -5344,7 +5344,11 @@ impl Printer<'_> {
                     Some((schema, bare)) => {
                         let on_path = crate::schemas::temp_schema().as_deref() == Some(schema)
                             || crate::schemas::search_path().iter().any(|s| s == schema);
-                        if !on_path {
+                        // A `public` relation a catalog's name hides is
+                        // not visible either (RP-1657).
+                        let hidden = schema == "public"
+                            && crate::schemas::resolve_unqualified(bare) != rv.relname;
+                        if !on_path || hidden {
                             self.buf.push_str(&q(schema));
                             self.buf.push('.');
                         }
