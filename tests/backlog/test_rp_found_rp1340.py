@@ -395,17 +395,19 @@ def test_like_resolves_a_schema(conn: psycopg.Connection) -> None:
         conn.execute(f"drop schema {schema} cascade")
 
 
-@pytest.mark.backlog("RP-1556")
+@pytest.mark.backlog_fixed("RP-1556")
 @pytest.mark.parametrize(
     "ddl",
     ["a int[] unique", "a int[], exclude (a with =)", "a int[], b int default 1, unique (a, b)"],
 )
 def test_a_unique_array_compares_the_whole_value(conn: psycopg.Connection, ddl: str) -> None:
     """`{1,3}` beside `{1,2}` is accepted, as `array_eq` compares the whole
-    array. Here the storage index keys each element: 23505 / 23P01."""
+    array, and a second `{1,2}` is refused. The storage index keyed each
+    element, so the first was 23505 / 23P01 too."""
     conn.execute(f"create table t ({ddl})")
     conn.execute("insert into t (a) values ('{1,2}')")
     assert _answer(conn, "insert into t (a) values ('{1,3}')") == ("ok", None)
+    assert _answer(conn, "insert into t (a) values ('{1,2}')")[0] in ("23505", "23P01")
 
 
 @pytest.mark.backlog("RP-1557")

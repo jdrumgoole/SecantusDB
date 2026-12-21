@@ -3443,12 +3443,18 @@ fn join_text_hash(v: &str) -> String {
 /// `bpchar`, which `bpcharcmp` compares with its trailing blanks ignored
 /// while the row keeps them (`ExprIndex` keys it by `bcTruelen`; Joe,
 /// 2026-11-18; RP-693).
+///
+/// An array column too: a storage index over it is multikey, one key per
+/// element as `mongod`'s is, where `array_eq` / `array_cmp` compare the
+/// whole value, so `{1,3}` would collide with `{1,2}` (RP-1556).
 fn unique_needs_expression(def: &TableDef, col: &str) -> bool {
-    def.column(col)
-        .is_some_and(|c| c.pg_type == "bpchar" && c.typmod <= 4)
-        || def
-            .field_of(col)
-            .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
+    def.column(col).is_some_and(|c| {
+        (c.pg_type == "bpchar" && c.typmod <= 4)
+            || c.pg_type.ends_with("[]")
+            || matches!(c.pg_type.as_str(), "int2vector" | "oidvector")
+    }) || def
+        .field_of(col)
+        .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
 }
 
 /// Whether a UNIQUE / PRIMARY KEY constraint covers a column whose equality

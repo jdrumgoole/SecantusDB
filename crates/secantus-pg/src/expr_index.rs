@@ -125,7 +125,10 @@ impl ExprIndex {
             return Ok(None);
         }
         Ok(Some(match values.len() {
-            1 => values.remove(0),
+            // An array alone is wrapped, as a key of several values is: a
+            // storage index over an array field is multikey, one key per
+            // element, where `array_eq` compares the whole value (RP-1556).
+            1 if !matches!(values[0], Bson::Array(_)) => values.remove(0),
             _ => Bson::Document(
                 values
                     .into_iter()
@@ -511,7 +514,9 @@ impl PgHandler {
                 name: ix.name.clone(),
                 oid: ix.oid,
                 field: Self::expression_index_field(&ix.name),
-                single: exprs.len() == 1,
+                // An array key is held wrapped (`ExprIndex::value`), so a
+                // WHERE cannot read it as the expression's value.
+                single: exprs.len() == 1 && !columns.iter().any(|c| c.pg_type.ends_with("[]")),
                 predicate,
                 columns,
             });

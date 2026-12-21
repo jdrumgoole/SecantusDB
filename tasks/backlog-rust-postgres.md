@@ -4708,21 +4708,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
 Rust server over the same statements. The gap tests are in
 `tests/backlog/test_rp_found_rp1340.py`.
 
-- [ ] **A UNIQUE over an array column refuses rows that only share an
-      element.** With `a int[] unique` holding `{1,2}`, inserting `{1,3}`
-      is 23505 here and accepted on 15.20; so are an all-`=` EXCLUDE
-      (23P01), a UNIQUE over `(a, b)`, `text[]`, and `create unique index`
-      over rows already holding both (`Key (a)=(1) is duplicated.`). A
-      PRIMARY KEY is right. The constraint is a plain storage unique index,
-      which is MULTIKEY over an array as `mongod`'s is: one key per element,
-      where `array_eq` / `array_cmp` compare the whole value. The fix keys
-      the whole array: the hidden expression field `unique_needs_expression`
-      gives an unsized `bpchar` would be multikey too unless it wraps the
-      array. The DETAIL shows one element (`Key (a)=(1)`) for the same
-      reason.
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_unique_array_compares_the_whole_value
-      Backlog-ID: RP-1556
-
 - [ ] **A UNIQUE admits equal intervals and equal wide numerics that are
       stored differently.** `'1 day'` then `'24:00'` in an `interval`
       UNIQUE, PRIMARY KEY or all-`=` EXCLUDE is 23505 (23P01) on 15.20 and
