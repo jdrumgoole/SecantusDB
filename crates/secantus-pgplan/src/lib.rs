@@ -55844,6 +55844,30 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         } else {
             (lhs, rhs)
         };
+        // `anyarray || NULL::elem` is `array_append`, which appends a NULL
+        // element; only a NULL of an ARRAY type is `array_cat`'s no-op
+        // (`array['v1'] || null::text` is `{v1,NULL}` on PostgreSQL 15).
+        if op == "||" {
+            let is_arr = |v: &Bson| matches!(v, Bson::Array(_)) || arrays::is_bounded(v);
+            let null_elem = |node: Option<&pg_query::protobuf::Node>, v: &Bson| {
+                *v == Bson::Null
+                    && node.is_some_and(|n| {
+                        let t = static_type(n, v);
+                        let bare_null = matches!(&n.node, Some(N::AConst(c)) if c.isnull);
+                        !bare_null
+                            && !unknown_operand(Some(n))
+                            && !t.is_empty()
+                            && t != "unknown"
+                            && !t.ends_with("[]")
+                    })
+            };
+            if is_arr(&lhs) && null_elem(e.rexpr.as_deref(), &rhs) {
+                return arrays::call("array_append", &[lhs, rhs]);
+            }
+            if is_arr(&rhs) && null_elem(e.lexpr.as_deref(), &lhs) {
+                return arrays::call("array_prepend", &[lhs, rhs]);
+            }
+        }
         // money arithmetic types from the operands (`cash.c`); there is no
         // prefix minus for money.
         if e.lexpr.is_none()

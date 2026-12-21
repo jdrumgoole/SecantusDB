@@ -6018,16 +6018,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
 
-- [ ] **`anyarray || NULL` of the element type drops the element.**
-      `select array['v1'] || null::text` is `{v1}` here and `{v1,NULL}` on
-      PostgreSQL 15.20: `text[] || text` is `array_append`, which appends
-      a NULL element, as `array_cat` with a NULL array does not. So
-      `select count(*) from e left join s on e.a = s.a where exists
-      (select 1 from e e9 where e9.ar || s.b = array['v1'])` answers 794
-      where PostgreSQL answers 34.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_an_array_appends_a_null_element
-      Backlog-ID: RP-1978
-
 - [ ] **`LIKE ANY` is refused.** `select 'v1' like any (select b from
       e)` and `select 'v1' like any (array['v1', 'x'])` each raise 42883
       `operator does not exist: text ~~ text`; PostgreSQL 15.20 answers
