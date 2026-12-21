@@ -113,11 +113,11 @@ def test_values_and_array_of_unmatched_types_are_refused(
     assert _answer(dsn, query) == ("error", "42804", position)
 
 
-@pytest.mark.backlog("RP-1842")
+@pytest.mark.backlog_fixed("RP-1842")
 def test_a_case_when_condition_that_is_not_boolean_is_refused(dsn: str) -> None:
     """PostgreSQL refuses `case when a then 1 end` over an `int` column as
     42804 ("argument of CASE/WHEN must be type boolean, not type integer")
-    at the condition. Here it returns a NULL per row."""
+    at the condition. It returned a NULL per row here."""
     assert _answer(dsn, "select case when a then 1 end from pt") == ("error", "42804", "18")
 
 

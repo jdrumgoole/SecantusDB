@@ -6275,14 +6275,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_found_rp1293.py::test_a_limit_with_a_variable_or_a_text_argument_is_refused
       Backlog-ID: RP-1840
 
-- [ ] **A CASE/WHEN condition that is not boolean is accepted.** `select
-      case when a then 1 end from pt` (`a int`) returns a NULL per row
-      here; PostgreSQL 15.20 refuses it as 42804 "argument of CASE/WHEN
-      must be type boolean, not type integer" at 18 (`coerce_to_boolean`
-      in `transformCaseExpr`).
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_a_case_when_condition_that_is_not_boolean_is_refused
-      Backlog-ID: RP-1842
-
 - [ ] **`integer = text` is not refused as an undefined operator in a row
       comparison, an IN list or `= ANY(array)`.** PostgreSQL 15.20 has no
       such operator: `select row(1,2) = row(1, 'x'||1)` is 42883 at 17,

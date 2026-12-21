@@ -2323,7 +2323,9 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
                 for w in &c.args {
                     if let Some(N::CaseWhen(w)) = w.node.as_ref() {
                         if let Some(e) = w.expr.as_deref() {
-                            unknown_as_boolean(e, scope)?;
+                            // `coerce_to_boolean` under "CASE/WHEN": a typed
+                            // non-boolean condition is 42804 (RP-1842).
+                            clause_is_boolean(e, scope, "CASE/WHEN")?;
                         }
                     }
                 }
@@ -2764,6 +2766,21 @@ fn check_select(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     parent: Option<&Scope>,
 ) -> Result<()> {
+    check_select_values(s, outer_ctes, lookup, parent, true)
+}
+
+/// `check_select`, with `values_common_type` false for an INSERT's own
+/// bare VALUES list: `transformInsertStmt` coerces each row's expressions
+/// to the target columns' types and never calls `select_common_type`
+/// across the rows (`insert into g values (1, 2), (true, default)` is
+/// "column "a" is of type integer but expression is of type boolean").
+fn check_select_values(
+    s: &pg_query::protobuf::SelectStmt,
+    outer_ctes: &[Cte],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    parent: Option<&Scope>,
+    values_common_type: bool,
+) -> Result<()> {
     let ctes = with_ctes(s.with_clause.as_ref(), outer_ctes, lookup, parent)?;
     // A set operation's arms each have their own FROM, under the same parent.
     if let Some(l) = s.larg.as_deref() {
@@ -2823,7 +2840,7 @@ fn check_select(
             _ => None,
         })
         .collect();
-    if let Some(width) = rows.first().map(|r| r.len()) {
+    if let Some(width) = rows.first().map(|r| r.len()).filter(|_| values_common_type) {
         if rows.iter().all(|r| r.len() == width) {
             for k in 0..width {
                 let parts: Vec<&pg_query::protobuf::Node> = rows.iter().map(|r| &r[k]).collect();
@@ -3414,7 +3431,18 @@ fn check_in(node: &N, outer: &[Cte], lookup: &dyn Fn(&str) -> Option<TableDef>) 
         N::InsertStmt(i) => {
             let ctes = with_ctes(i.with_clause.as_ref(), outer, lookup, None)?;
             match i.select_stmt.as_deref().and_then(|n| n.node.as_ref()) {
-                Some(N::SelectStmt(sel)) => check_select(sel, &ctes, lookup, None),
+                Some(N::SelectStmt(sel)) => {
+                    // `isGeneralSelect`: a VALUES list with no ORDER BY,
+                    // LIMIT, OFFSET, locking or WITH of its own is the
+                    // INSERT's rows, not a query.
+                    let general = sel.values_lists.is_empty()
+                        || !sel.sort_clause.is_empty()
+                        || sel.limit_offset.is_some()
+                        || sel.limit_count.is_some()
+                        || !sel.locking_clause.is_empty()
+                        || sel.with_clause.is_some();
+                    check_select_values(sel, &ctes, lookup, None, general)
+                }
                 _ => Ok(()),
             }
         }
