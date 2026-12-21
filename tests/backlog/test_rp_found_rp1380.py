@@ -185,10 +185,10 @@ def test_three_part_type_name(dsn: str) -> None:
     assert got[3][2] == str(q.index("postgres.") + 1)
 
 
-@pytest.mark.backlog("RP-1871")
+@pytest.mark.backlog_fixed("RP-1871")
 def test_like_expanded_in_place(dsn: str) -> None:
-    """CREATE TABLE's `LIKE` is resolved ahead of the columns written
-    before it: `(x s1380.sh, like nosuch)` is 42P01 for `nosuch` here.
+    """CREATE TABLE's `LIKE` was resolved ahead of the columns written
+    before it: `(x s1380.sh, like nosuch)` was 42P01 for `nosuch`.
     PostgreSQL transforms the table elements in order
     (`transformCreateStmt`), so the shell column is refused first."""
     q = "create table s1380.l (x s1380.sh, like nosuch)"

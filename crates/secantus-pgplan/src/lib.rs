@@ -15939,6 +15939,14 @@ fn expand_table_like(
     let mut elts = Vec::new();
     for e in &c.table_elts {
         let Some(N::TableLikeClause(like)) = e.node.as_ref() else {
+            // `transformCreateStmt` transforms the elements in order, so a
+            // column written before a LIKE has its type resolved first: a
+            // shell there is refused ahead of the LIKE's relation (RP-1871).
+            if let Some(N::ColumnDef(cd)) = e.node.as_ref() {
+                if let Some(tn) = cd.type_name.as_ref() {
+                    refuse_shell_column_type(tn)?;
+                }
+            }
             elts.push(e.clone());
             continue;
         };

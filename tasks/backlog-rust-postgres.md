@@ -6440,19 +6440,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where not equal over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where range its index serves], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where or over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class with two constants is a one-time false filter], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class constant beside an index on its member]
       Backlog-ID: RP-1347
 
-## Found while working RP-1380 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1380.py`.
-
-- [ ] **CREATE TABLE resolves `LIKE` ahead of the columns before it.**
-      `create table t (x s.sh, like nosuch)` is 42P01 `relation "nosuch"
-      does not exist` here; PostgreSQL 15.20 transforms the table elements
-      in order (`transformCreateStmt`), so the shell column is refused
-      first, 42704 `type "s.sh" is only a shell`.
-      Verify: tests/backlog/test_rp_found_rp1380.py::test_like_expanded_in_place
-      Backlog-ID: RP-1871
-
 ## Found while working RP-1377 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
