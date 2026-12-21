@@ -6653,13 +6653,6 @@ analysed tables.
       would not be drawn as PostgreSQL nests it.
       Verify: tests/backlog/test_rp_function_join_order.py::test_explain_prices_a_join_of_functions
       Backlog-ID: RP-1527
-- [ ] **An unknown function's unknown argument is reported second.**
-      PostgreSQL transforms a FROM function's arguments before it looks the
-      function up, so `select 1 from no_such_fn(y)` is 42703 (`column "y"
-      does not exist`). Here it is 42883 (`function no_such_fn(text) does
-      not exist`); found while working RP-1521.
-      Verify: tests/backlog/test_rp_function_join_order.py::test_a_from_functions_arguments_are_resolved_first
-      Backlog-ID: RP-1528
 
 ## Found while working RP-1302 (2026-12-01)
 
