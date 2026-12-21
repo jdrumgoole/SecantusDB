@@ -12,6 +12,7 @@
 //! has no estimate, and the scan prints PostgreSQL's layout with zeros.
 
 use super::*;
+use secantus_pgplan::optimizer::clausesel::expr_selectivity;
 use secantus_pgplan::{colstats, costsize, hashagg};
 
 mod cte_scan_cost;
@@ -12916,120 +12917,6 @@ fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
     )
 }
 
-/// `clauselist_selectivity` over comparisons of expressions with
-/// constants, none with statistics (`examine_variable`): each expression a
-/// column of `tuples` rows with no `pg_statistic` row, so two bounds on one
-/// expression pair as a range does.
-fn expr_selectivity(
-    quals: &[secantus_pgplan::ExprQual],
-    tuples: f64,
-    lowered: &dyn Fn(&Document) -> Option<f64>,
-) -> Option<f64> {
-    let (clauses, comparisons): (Vec<_>, Vec<_>) =
-        quals.iter().cloned().partition(|q| q.clause.is_some());
-    let mut sel = match comparisons.is_empty() {
-        true => 1.0,
-        false => comparison_selectivity(&comparisons, tuples)?,
-    };
-    for q in &clauses {
-        sel *= clause_selectivity(q.clause.as_ref()?, tuples, lowered)?;
-    }
-    Some(sel)
-}
-
-/// `clause_selectivity` of an [`secantus_pgplan::ExprClause`] (RP-1432):
-/// a null test's or a boolean test's default, a lowered filter's estimate
-/// from the table's statistics (`lowered`), a boolean test's clause or its
-/// complement (`booltestsel` with no statistics), or an OR's arms combined
-/// `s1 + s2 - s1 * s2` (`clauselist_selectivity_or`).
-fn clause_selectivity(
-    clause: &secantus_pgplan::ExprClause,
-    tuples: f64,
-    lowered: &dyn Fn(&Document) -> Option<f64>,
-) -> Option<f64> {
-    use secantus_pgplan::ExprClause;
-    Some(match clause {
-        ExprClause::Fixed(s) => *s,
-        ExprClause::Lowered(filter) => lowered(filter)?,
-        ExprClause::Group { quals, negated } => {
-            let s = expr_selectivity(quals, tuples, lowered)?;
-            if *negated {
-                1.0 - s
-            } else {
-                s
-            }
-        }
-        ExprClause::Or(arms) => {
-            let mut s1 = 0.0;
-            for arm in arms {
-                let s2 = expr_selectivity(arm, tuples, lowered)?;
-                s1 = s1 + s2 - s1 * s2;
-            }
-            s1
-        }
-    })
-}
-
-/// `clauselist_selectivity` over comparisons of expressions with
-/// constants (see [`expr_selectivity`]).
-fn comparison_selectivity(quals: &[secantus_pgplan::ExprQual], tuples: f64) -> Option<f64> {
-    use secantus_pgplan::colstats::Column;
-    // A restriction with no constant side is `eqsel`'s `DEFAULT_EQ_SEL`
-    // (RP-1117), `neqsel`'s complement of it or `scalarineqsel`'s
-    // `DEFAULT_INEQ_SEL` (RP-1390), a clause of its own.
-    let (fixed, quals): (Vec<_>, Vec<_>) = quals.iter().partition(|q| q.no_constant);
-    let mut exprs: Vec<&str> = Vec::new();
-    for q in &quals {
-        if !exprs.contains(&q.expr.as_str()) {
-            exprs.push(&q.expr);
-        }
-    }
-    let columns: Vec<Column> = exprs
-        .iter()
-        .map(|_| Column {
-            stats: None,
-            unique: false,
-            boolean: false,
-            numeric: false,
-            scalar: None,
-            ordered: false,
-            string: false,
-            c_collation: false,
-            actual: None,
-            pad: 0,
-            tuples,
-        })
-        .collect();
-    // A pattern match is `patternsel` over an expression with no
-    // statistics (RP-423).
-    let mut others: Vec<f64> = fixed
-        .iter()
-        .map(|q| match q.op {
-            secantus_pgplan::colstats::Op::Eq => DEFAULT_EQ_SEL,
-            secantus_pgplan::colstats::Op::Ne => 1.0 - DEFAULT_EQ_SEL,
-            _ => secantus_pgplan::colstats::DEFAULT_INEQ_SEL,
-        })
-        .collect();
-    for q in &quals {
-        if let Some((pattern, insensitive, negated, regex)) = &q.pattern {
-            let column = Column {
-                string: true,
-                ..columns[0].clone()
-            };
-            others.push(column.pattern_sel(pattern, *insensitive, *negated, *regex)?);
-        }
-    }
-    let clauses: Vec<(&Column, secantus_pgplan::colstats::Op, Vec<u8>)> = quals
-        .iter()
-        .filter(|q| q.pattern.is_none())
-        .map(|q| {
-            let i = exprs.iter().position(|e| *e == q.expr)?;
-            Some((&columns[i], q.op, Vec::new()))
-        })
-        .collect::<Option<_>>()?;
-    secantus_pgplan::colstats::clauselist_with(&clauses, &others)
-}
-
 /// An `IN` list's cost counts every element, NULLs included
 /// (`estimate_array_length`), though the lowered filter -- where a NULL
 /// would match a NULL column -- drops them; its selectivity keeps counting
@@ -14699,10 +14586,6 @@ pub(crate) type SemiJoinEstimate = (
 
 /// The most further equality clauses [`hash_join_of`] prices.
 const MORE_HASH_CLAUSES: usize = 3;
-
-/// `eqsel`'s answer where it finds no variable compared with a constant
-/// (`selfuncs.h`).
-const DEFAULT_EQ_SEL: f64 = 0.005;
 
 /// The Hash Semi Join of `a`, the outer side, to `b` hashed (RP-411):
 /// `final_cost_hashjoin`'s JOIN_SEMI over `compute_semi_anti_join_factors`

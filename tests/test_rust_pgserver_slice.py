@@ -782,6 +782,68 @@ def test_is_distinct_from_returns_postgresqls_rows(home: Path) -> None:
         assert cur.fetchone() == (False, True, True)
 
 
+def test_the_planner_port_plans_a_residual_of_expression_clauses(home: Path) -> None:
+    """A WHERE whose residual is comparisons of expressions with constants
+    is planned by the port (planner port PR 12): each conjunct is a clause
+    `clause_selectivity` reads with no statistics of its own -- `eqsel`'s,
+    `scalarineqsel`'s or `patternsel`'s default, two bounds on one
+    expression a range -- and `cost_qual_eval` charges its operators per
+    row. The diff mode records the port's own plan of each (it recorded
+    `not_routed: Residual` before), and EXPLAIN prints PostgreSQL 15.20's
+    plan (`w` as created here, private cluster, 2026-12-21)."""
+    import json
+
+    want = {
+        "select * from w where length(b) > 2": [
+            "Seq Scan on w  (cost=0.00..21.00 rows=333 width=8)",
+            "  Filter: (length(b) > 2)",
+        ],
+        "select a from w where abs(a) > 5 order by b limit 3": [
+            "Limit  (cost=25.30..25.31 rows=3 width=8)",
+            "  ->  Sort  (cost=25.30..26.14 rows=333 width=8)",
+            "        Sort Key: b",
+            "        ->  Seq Scan on w  (cost=0.00..21.00 rows=333 width=8)",
+            "              Filter: (abs(a) > 5)",
+        ],
+        "select * from w where a + 1 < 10 and a + 1 > 5": [
+            "Seq Scan on w  (cost=0.00..26.00 rows=5 width=8)",
+            "  Filter: (((a + 1) < 10) AND ((a + 1) > 5))",
+        ],
+        "select * from w where a < 20 and length(b) > 1": [
+            "Index Scan using w_a on w  (cost=0.28..8.70 rows=6 width=8)",
+            "  Index Cond: (a < 20)",
+            "  Filter: (length(b) > 1)",
+        ],
+        "select * from w where lower(b) like 'v1%'": [
+            "Seq Scan on w  (cost=0.00..21.00 rows=5 width=8)",
+            "  Filter: (lower(b) ~~ 'v1%'::text)",
+        ],
+        "select * from w where a * 2 <> 10 and b <> 'x'": [
+            "Seq Scan on w  (cost=0.00..23.50 rows=994 width=8)",
+            "  Filter: ((b <> 'x'::text) AND ((a * 2) <> 10))",
+        ],
+    }
+    sink = home / "planner_diff.jsonl"
+    env = {"SECANTUS_PG_PLANNER": "diff", "SECANTUS_PG_PLANNER_DIFF_FILE": str(sink)}
+    with _Server(home, env=env) as server, server.connect() as conn:
+        conn.execute("create table w (a int, b text)")
+        conn.execute("insert into w select i, 'v' || i from generate_series(1, 1000) i")
+        conn.execute("create index w_a on w (a)")
+        conn.execute("analyze w")
+        for sql, lines in want.items():
+            got = [r[0] for r in conn.execute(f"explain {sql}").fetchall()]
+            assert got == lines, sql
+    recorded = {}
+    for line in sink.read_text().splitlines():
+        entry = json.loads(line)
+        recorded[entry["sql"].removeprefix("explain ")] = entry["new"]
+    for sql, lines in want.items():
+        plan = recorded[sql].get("plan")
+        assert plan is not None, (sql, recorded[sql])
+        # The port's own node lines are PostgreSQL's.
+        assert plan.splitlines() == [x for x in lines if "cost=" in x], sql
+
+
 def test_orderings_of_rows_return_postgresqls_rows(home: Path) -> None:
     """`(a, b) < (2, 'b')` and its kin, lowered to the OR over the columns
     of the equalities before one and its strict comparison, with the

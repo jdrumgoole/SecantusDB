@@ -478,6 +478,30 @@ right before and after.
   - A row with an expression or a column on both sides is still a
     residual.
 
+**PR 12 (2026-12-21): a residual of expression clauses.**
+- A WHERE whose residual is only comparisons of expressions with
+  constants (`ExplainOptions::scan_expr_quals`, the analysis'
+  `clause_selectivity` reading of each conjunct) now routes to the port
+  for EXPLAIN (`optimizer::routes_with`). Each is a clause with no
+  statistics of its own (`examine_variable`): `eqsel`'s, `scalarineqsel`'s
+  or `patternsel`'s default, two bounds on one expression a range, a null
+  or boolean test's own estimate; `cost_qual_eval` charges its operators
+  per row as a qpqual, since no index the port plans holds an expression.
+- `expr_selectivity` and its two helpers moved from `scan_estimate.rs` to
+  `optimizer::clausesel`, which both planners now call.
+- The executor plans no residual (it has no analysis), so it keeps the old
+  planner's scan; EXPLAIN keeps the port's plan only where its scan is
+  the one `executor_scan` reads (RP-1120's rule).
+- Measured: `planner_port_baseline.py --full` unchanged (400 same and
+  right, 27 same and wrong, 10 fixes, 0 regressions); the node-line run
+  leaves 25 `not routed Residual`, the residuals the analysis does not
+  read.
+- **Findings, for a later PR:** the analysis reads no decimal literal
+  (`(a)::numeric = 5.0`, RP-1769; `(a * 1.5) > 3`, RP-423), no
+  comparison of a type it does not compare (`c::tsquery = 'a'`, RP-423),
+  and no volatile call over no column (`random() < 2`, RP-2113): those
+  residuals stay with the old planner, unpriced.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
