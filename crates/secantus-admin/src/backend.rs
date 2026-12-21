@@ -1,4 +1,4 @@
-//! What the console needs from the server it runs in.
+//! What the console needs from the server it administers.
 
 use std::sync::Arc;
 
@@ -12,7 +12,8 @@ pub struct ServerInfo {
     pub version: String,
     /// `host:port` of the wire-protocol listener.
     pub address: String,
-    /// The store's directory, when the embedder said.
+    /// The store's directory, when the server would say (`getCmdLineOpts`,
+    /// which a server with access control does not answer before a login).
     pub storage_path: Option<String>,
     /// The replica set the server names itself a member of, if any.
     pub replica_set: Option<String>,
@@ -36,6 +37,20 @@ pub const APP_NAME: &str = "SecantusDB admin console";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError(pub String);
 
+/// How a [`BackendError`] begins when the command was sent whole and the
+/// server closed the connection before any byte of a reply. That is how a
+/// server answers a `shutdown` it accepts (mongod too: a driver reports a
+/// network error), so the query page reads it as one and not as a fault.
+pub const UNANSWERED: &str = "the server closed the connection without a reply";
+
+impl BackendError {
+    /// Whether the command was sent and the server closed the connection
+    /// in place of replying (see [`UNANSWERED`]).
+    pub fn unanswered(&self) -> bool {
+        self.0.starts_with(UNANSWERED)
+    }
+}
+
 impl std::fmt::Display for BackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -46,8 +61,9 @@ impl std::error::Error for BackendError {}
 
 /// The server the console administers.
 ///
-/// The console holds no storage and no server state. `secantus-server`
-/// implements this over `secantus_commands::dispatch`, in-process.
+/// The console holds no storage and no server state. `wire::WireBackend`
+/// implements this as a client of the server over its wire protocol; the
+/// tests implement it with fakes.
 pub trait Backend: Send + Sync + 'static {
     /// A new client of the server, with the state a wire connection has
     /// and nothing more: no one is authenticated on it. The console has no
@@ -59,6 +75,14 @@ pub trait Backend: Send + Sync + 'static {
 
     /// What the server is.
     fn server_info(&self) -> ServerInfo;
+
+    /// Whether the connection the server numbers `connection_id` (the
+    /// `connectionId` of a `currentOp` row) is one this console has open:
+    /// the operations page marks those, so an operator about to kill one
+    /// sees that it is the console's own. What a client calls itself
+    /// (`appName`) does not decide it: any client may say it is the
+    /// console.
+    fn is_own_connection(&self, connection_id: i64) -> bool;
 
     /// Keep an entry of the query page's history for `owner` (a user, as
     /// `name@database`; empty on a server without access control), and
@@ -119,4 +143,24 @@ pub trait Connection: Send + Sync + 'static {
     /// as long as it is held, so whoever takes one for a session lets it go
     /// when the session ends.
     fn another(&self) -> Arc<dyn Connection>;
+
+    /// Told once a login on this connection has succeeded
+    /// ([`crate::session::log_in`]): who it now is, and the keys that login
+    /// derived from the password. A connection that is a socket keeps them,
+    /// in memory, to authenticate [`Connection::another`] and itself again
+    /// after its socket is lost; one that shares the server's own record of
+    /// who authenticated has no use for them, which is the default.
+    fn logged_in(&self, _credential: Credential) {}
+}
+
+/// Who logged in on a connection, and the keys to do it again as them
+/// without the password ([`crate::scram::SaltedKeys`]).
+#[derive(Debug, Clone)]
+pub struct Credential {
+    /// The user's name.
+    pub user: String,
+    /// The database the user is defined in.
+    pub db: String,
+    /// The password, salted and stretched, for the salt the server gave.
+    pub keys: crate::scram::SaltedKeys,
 }

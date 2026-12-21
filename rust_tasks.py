@@ -823,19 +823,42 @@ def rust_binary_test(c: Context) -> None:
 
     Builds WiredTiger if needed (``rust-wt-build``), then the WiredTiger-linking
     bin crate, then launches it from tests/test_rust_binary_smoke.py (ephemeral
-    port, pymongo round-trip, clean SIGTERM exit) and
-    tests/test_rust_admin_console.py (its admin console) in an isolated
+    port, pymongo round-trip, clean SIGTERM exit) and, with the admin console
+    built too (``rust-admin-build``), tests/test_rust_admin_console.py (the
+    console as its own program, pointed at the binary) in an isolated
     interpreter.
     Same WiredTiger / libclang prerequisites as ``rust-wt-test``.
     """
     wt = _build_wiredtiger()
     c.run(f"cd {_RUST_BINARY_DIR} && cargo build", pty=os.name != "nt", env=_rust_env(wt))
+    rust_admin_build(c)
     c.run(
         "uv run --no-project --with pymongo --with pytest "
         "python -m pytest tests/test_rust_binary_smoke.py tests/test_rust_admin_console.py "
         "-o addopts= -p no:cacheprovider -q",
         pty=os.name != "nt",
     )
+
+
+@task(name="rust-admin-build")
+def rust_admin_build(c: Context, release: bool = False) -> None:
+    """Build ``secantus-mdb-admin``, the MongoDB server's admin console.
+
+    A program of its own (crate ``secantus-admin``, a member of the clean
+    workspace): it links no WiredTiger and connects to a running
+    ``secantusd-mdb`` over the wire protocol. ``--release`` for an optimised
+    build. tests/test_rust_admin_console.py and its browser twin look for the
+    debug build here, beside the server's.
+    """
+    flag = " --release" if release else ""
+    c.run(
+        f"cd {_RUST_WORKSPACE_DIR} && cargo build -p secantus-admin --bin secantus-mdb-admin{flag}",
+        pty=os.name != "nt",
+        env=_rust_env(),
+    )
+    sub = "release" if release else "debug"
+    ext = ".exe" if os.name == "nt" else ""
+    print(f"binary: {_RUST_WORKSPACE_DIR}/target/{sub}/secantus-mdb-admin{ext}")
 
 
 @task(name="rust-binary-build")

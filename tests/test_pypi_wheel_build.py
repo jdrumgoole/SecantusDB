@@ -19,7 +19,6 @@ import io
 import struct
 import sys
 import tarfile
-import time
 import zipfile
 from pathlib import Path
 
@@ -114,13 +113,22 @@ def _pe() -> bytes:
     return b"MZ" + b"\x00" * 62 + b"PE\x00\x00"
 
 
-def _archive(assets: Path, stem: str, name: str, payload: bytes, *, sha: str | None = None) -> None:
+def _archive(
+    assets: Path,
+    stem: str,
+    name: str,
+    payload: bytes,
+    *,
+    sha: str | None = None,
+    beside: dict[str, bytes] | None = None,
+) -> None:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        info = tarfile.TarInfo(f"{stem}/{name}")
-        info.size = len(payload)
-        info.mode = 0o755
-        tar.addfile(info, io.BytesIO(payload))
+        for member, data in {name: payload, **(beside or {})}.items():
+            info = tarfile.TarInfo(f"{stem}/{member}")
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
     data = buf.getvalue()
     (assets / f"{stem}.tar.gz").write_bytes(data)
     digest = sha if sha is not None else hashlib.sha256(data).hexdigest()
@@ -376,6 +384,38 @@ def test_a_windows_secantusd_pg_goes_in_once_a_release_has_one(
         assert "secantusd-pg = secantusdb._cli:postgres" in entry_points
 
 
+def test_the_admin_console_rides_in_the_wheel_when_the_release_built_one(
+    assets: Path, tmp_path: Path
+) -> None:
+    """`secantus-mdb-admin` ships in the MongoDB server's archive from the
+    first release that builds it: both wheels carry it, executable, with a
+    console script, and its glibc counts toward the platform tag. An archive
+    from before that (the `assets` fixture as it is) gives wheels with
+    neither the binary nor the script."""
+    for wheel in _build_both(assets, tmp_path / "before"):
+        with zipfile.ZipFile(wheel) as zf:
+            assert not any("secantus-mdb-admin" in n for n in zf.namelist())
+            entry_points = zf.read("secantusdb-0.5.3b7.dist-info/entry_points.txt").decode()
+            assert "secantus-mdb-admin" not in entry_points
+
+    _archive(
+        assets,
+        f"secantusdb-0.5.3-beta.7-{TARGET}",
+        "secantusd-mdb",
+        _elf("2.17", "2.31"),
+        beside={"secantus-mdb-admin": _elf("2.38")},
+    )
+    abi3, fallback = _build_both(assets, tmp_path / "dist")
+    assert abi3.name == "secantusdb-0.5.3b7-cp310-abi3-manylinux_2_38_x86_64.whl"
+    assert fallback.name == "secantusdb-0.5.3b7-py3-none-manylinux_2_38_x86_64.whl"
+    for wheel in (abi3, fallback):
+        with zipfile.ZipFile(wheel) as zf:
+            info = zf.getinfo("secantusdb/bin/secantus-mdb-admin")
+            assert (info.external_attr >> 16) & 0o111, "the console is not executable"
+            entry_points = zf.read("secantusdb-0.5.3b7.dist-info/entry_points.txt").decode()
+            assert "secantus-mdb-admin = secantusdb._cli:mongodb_admin" in entry_points
+
+
 def test_linux_still_requires_secantusd_pg(assets: Path, tmp_path: Path) -> None:
     (assets / f"secantusd-pg-0.1.0-beta.2-{TARGET}.tar.gz").unlink()
     with pytest.raises(FileNotFoundError):
@@ -389,9 +429,6 @@ def test_linux_still_requires_secantusd_pg(assets: Path, tmp_path: Path) -> None
 # extension are tests/test_pypi_inprocess_server.py.
 
 
-_FAKE_TOKEN = "s3cr3t-T0ken_of-the.console"
-
-
 class _FakeRustServer:
     instances: list[_FakeRustServer] = []
 
@@ -399,11 +436,6 @@ class _FakeRustServer:
         self.storage_path = storage_path
         self.kwargs = kwargs
         self.address = ("127.0.0.1", 45678)
-        # As the extension: a console only when a port for one was passed.
-        port = kwargs.get("admin_port")
-        self.admin_url = (
-            None if port is None else f"http://127.0.0.1:{port or 45679}/?t={_FAKE_TOKEN}"
-        )
         self.stopped = 0
         self.abandoned = False
         self.stop_error: Exception | None = None
@@ -521,163 +553,3 @@ def test_postgres_server_has_no_embedded_argument() -> None:
     # until an in-process PostgreSQL server ships.
     with pytest.raises(TypeError):
         launcher.PostgresServer(embedded=True)  # type: ignore[call-arg]
-
-
-# --- the admin console option ------------------------------------------------
-#
-# `MongoServer(admin=True)` against stand-ins: what the launcher passes, what
-# it exposes, and that the console's token stays out of everything that is
-# shown or logged. Against the real extension and the real binary:
-# tests/test_pypi_inprocess_server.py and tests/test_pypi_child_server.py.
-
-
-def test_in_process_admin_passes_the_port_and_exposes_the_console(fake_extension) -> None:
-    with launcher.MongoServer(admin=True) as server:
-        (handle,) = _FakeRustServer.instances
-        assert handle.kwargs["admin_port"] == 0
-        assert server.admin_url == f"http://127.0.0.1:45679/?t={_FAKE_TOKEN}"
-        assert server.admin_address == ("127.0.0.1", 45679)
-        assert server.admin_token == _FAKE_TOKEN
-        # The token is a secret: not in the repr, which names the console.
-        assert _FAKE_TOKEN not in repr(server) and _FAKE_TOKEN not in str(server)
-        assert repr(server) == (
-            "<MongoServer (in-process) at 127.0.0.1:45678, admin console on 127.0.0.1:45679>"
-        )
-        assert _FAKE_TOKEN not in server.output
-    assert (server.admin_url, server.admin_address, server.admin_token) == (None, None, None)
-    assert repr(server) == "<MongoServer (in-process) not running>"
-
-    # A port of the caller's choosing turns the console on by itself.
-    _FakeRustServer.instances = []
-    with launcher.MongoServer(admin_port=8123) as server:
-        (handle,) = _FakeRustServer.instances
-        assert handle.kwargs["admin_port"] == 8123
-        assert server.admin_address == ("127.0.0.1", 8123)
-    # No console unless asked for one.
-    _FakeRustServer.instances = []
-    with launcher.MongoServer() as server:
-        (handle,) = _FakeRustServer.instances
-        assert "admin_port" not in handle.kwargs
-        assert (server.admin_url, server.admin_address, server.admin_token) == (None, None, None)
-        assert repr(server) == "<MongoServer (in-process) at 127.0.0.1:45678>"
-
-
-def test_a_console_asked_for_and_not_served_is_a_start_failure(
-    fake_extension, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # An extension that started the server and no console: never a server
-    # without the console the caller asked for.
-    class _NoConsole(_FakeRustServer):
-        def __init__(self, storage_path: str, **kwargs) -> None:
-            super().__init__(storage_path, **kwargs)
-            self.admin_url = None
-
-    monkeypatch.setattr(fake_extension, "RustServer", _NoConsole)
-    server = launcher.MongoServer(admin=True)
-    with pytest.raises(launcher.ServerStartError, match="did not start in-process"):
-        server.start()
-    (handle,) = _FakeRustServer.instances
-    assert handle.stopped == 1
-    assert server.storage_path is not None and not server.storage_path.exists()
-    assert server.admin_url is None
-
-
-@pytest.mark.parametrize("port", [-1, 65536])
-def test_an_admin_port_out_of_range_is_refused(port: int) -> None:
-    with pytest.raises(ValueError, match="admin_port"):
-        launcher.MongoServer(admin_port=port)
-
-
-def test_postgres_server_has_no_admin_argument() -> None:
-    # The console is the MongoDB server's: no argument that would do nothing.
-    with pytest.raises(TypeError):
-        launcher.PostgresServer(admin=True)  # type: ignore[call-arg]
-
-
-def _stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str):
-    """A `MongoServer` whose child process is this Python running `body`
-    with the arguments `secantusd-mdb` would have been given. Unlike the
-    `#!` stand-ins above, it runs on Windows too."""
-    script = tmp_path / "stand_in.py"
-    script.write_text(f"import sys, time\n{body}\n")
-    monkeypatch.setattr(launcher, "binary_path", lambda name: Path(sys.executable))
-
-    class _StandIn(launcher.MongoServer):
-        def _args(self, storage: Path) -> list[str]:
-            return [str(script), *super()._args(storage)]
-
-    return _StandIn
-
-
-def test_child_process_admin_reads_the_console_line_and_keeps_the_token_out_of_output(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The console's line comes after the listening line, as the binary
-    # prints them, here after a pause: start() must wait for it.
-    stand_in = _stand_in(
-        tmp_path,
-        monkeypatch,
-        "port = sys.argv[sys.argv.index('--admin-port') + 1]\n"
-        'print("secantusd-mdb listening on 127.0.0.1:41234", flush=True)\n'
-        "time.sleep(1)\n"
-        f'print("admin console on http://127.0.0.1:41235/?t={_FAKE_TOKEN}", flush=True)\n'
-        'print("asked for port " + port, flush=True)\n'
-        "time.sleep(60)",
-    )
-    server = stand_in(embedded=False, admin=True, startup_timeout=30).start()
-    try:
-        assert server.uri == "mongodb://127.0.0.1:41234/"
-        assert server.admin_url == f"http://127.0.0.1:41235/?t={_FAKE_TOKEN}"
-        assert server.admin_address == ("127.0.0.1", 41235)
-        assert server.admin_token == _FAKE_TOKEN
-        assert repr(server) == (
-            "<MongoServer (child process) at 127.0.0.1:41234, admin console on 127.0.0.1:41235>"
-        )
-        deadline = time.monotonic() + 20
-        while "asked for port" not in server.output and time.monotonic() < deadline:
-            time.sleep(0.05)
-        # `--admin-port 0`: a free port, on the binary's default loopback bind.
-        assert "asked for port 0" in server.output
-        # The line is kept for diagnosis, without the secret in it.
-        assert "admin console on http://127.0.0.1:41235/?t=<token>" in server.output
-        assert _FAKE_TOKEN not in server.output
-    finally:
-        server.stop()
-    assert (server.admin_url, server.admin_address, server.admin_token) == (None, None, None)
-
-
-def test_child_process_without_admin_passes_no_admin_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stand_in = _stand_in(
-        tmp_path,
-        monkeypatch,
-        'print("args " + " ".join(sys.argv[1:]), flush=True)\n'
-        'print("secantusd-mdb listening on 127.0.0.1:41234", flush=True)\n'
-        "time.sleep(60)",
-    )
-    server = stand_in(embedded=False, startup_timeout=30).start()
-    try:
-        assert "--admin" not in server.output and "args --port 0" in server.output
-        assert server.admin_url is None
-        assert repr(server) == "<MongoServer (child process) at 127.0.0.1:41234>"
-    finally:
-        server.stop()
-
-
-def test_a_child_that_serves_no_console_when_asked_is_a_start_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A binary that listens and then exits without its console (an old one
-    # would refuse the flag before listening; this is the worse case).
-    stand_in = _stand_in(
-        tmp_path,
-        monkeypatch,
-        'print("secantusd-mdb listening on 127.0.0.1:41234", flush=True)\n'
-        'print("failed to start the admin console on 127.0.0.1:1: taken", flush=True)\n'
-        "sys.exit(1)",
-    )
-    server = stand_in(embedded=False, admin_port=1, startup_timeout=30)
-    with pytest.raises(launcher.ServerStartError, match="failed to start the admin console"):
-        server.start()
-    assert server.admin_url is None and server._proc is None

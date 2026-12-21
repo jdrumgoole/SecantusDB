@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% block content %}
 {# The Python console's page switched between target servers and started an
-   embedded one. This console administers only the server it runs in, so the
-   page is what that server is. #}
+   embedded one. This console administers only the server it was started
+   for, so the page is what that server is. #}
 <p class="modal-meta">
-  This console is served by the server it describes, at
-  <code>{{ server.uri }}</code>.
+  This console is a program of its own, connected to the server it describes
+  at <code>{{ server.uri }}</code>.
 </p>
 
 {% for msg in errors %}

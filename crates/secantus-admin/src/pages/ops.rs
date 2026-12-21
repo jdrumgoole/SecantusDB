@@ -79,16 +79,11 @@ fn command_name(row: &Document, field: &str) -> Option<String> {
         .and_then(|command| command.keys().next().cloned())
 }
 
-/// Whether a `currentOp` row is of one of the console's own connections:
-/// it names the console in its client metadata, and it came over no
-/// socket.
-fn is_own_operation(row: &Document) -> bool {
-    row.get_str("appName") == Ok(crate::APP_NAME) && !row.contains_key("client")
-}
-
 /// The rows of `currentOp` that are operations and connections, as the
-/// table shows them: by connection, then by operation.
-fn operation_rows(inprog: &[Document]) -> Vec<Value> {
+/// table shows them: by connection, then by operation. `own` says whether
+/// a connection, by the server's id for it, is one of the console's
+/// ([`crate::Backend::is_own_connection`]).
+fn operation_rows(inprog: &[Document], own: &dyn Fn(i64) -> bool) -> Vec<Value> {
     let mut rows: Vec<(i64, i64, Value)> = inprog
         .iter()
         .filter(|row| row.get_str("type") == Ok("op"))
@@ -123,7 +118,7 @@ fn operation_rows(inprog: &[Document]) -> Vec<Value> {
                 "secs": integer(row.get("secs_running")),
                 "kill_pending": matches!(row.get("killPending"), Some(Bson::Boolean(true))),
                 "opid": opid,
-                "own": is_own_operation(row),
+                "own": integer(row.get("connectionId")).is_some_and(own),
             });
             (conn.unwrap_or(i64::MAX), opid.unwrap_or(i64::MAX), shown)
         })
@@ -370,7 +365,11 @@ impl Pages {
     /// `GET /connections`: the connections and what each is running.
     pub(super) fn connections_page(&self, visit: &Visit) -> Result<Response, PageError> {
         let (status, rows, error) = match client::current_ops(visit.conn) {
-            Ok(inprog) => (200, operation_rows(&inprog), None),
+            Ok(inprog) => (
+                200,
+                operation_rows(&inprog, &|id| self.backend.is_own_connection(id)),
+                None,
+            ),
             Err(e) => {
                 let (status, message) = refusal(e)?;
                 log::warn!("admin console: currentOp was refused: {message:?}");
@@ -393,7 +392,7 @@ impl Pages {
         let (status, fields) = match client::current_ops(visit.conn) {
             Ok(inprog) => (
                 200,
-                json!({"rows": operation_rows(&inprog), "refresh": true, "poll_error": null}),
+                json!({"rows": operation_rows(&inprog, &|id| self.backend.is_own_connection(id)), "refresh": true, "poll_error": null}),
             ),
             Err(e) => (STOP_POLLING, refused_rows("currentOp", e)?),
         };
@@ -405,7 +404,7 @@ impl Pages {
     pub(super) fn kill_op_confirm(&self, visit: &Visit, opid: &str) -> Result<Response, PageError> {
         let opid = operation_id(opid)?;
         let inprog = client::current_ops(visit.conn).map_err(PageError::from_client)?;
-        let row = operation_rows(&inprog)
+        let row = operation_rows(&inprog, &|id| self.backend.is_own_connection(id))
             .into_iter()
             .find(|row| row["opid"] == json!(opid));
         self.fragment(
@@ -813,22 +812,26 @@ mod tests {
 
     #[test]
     fn an_operation_row_is_what_current_op_said_and_no_more() {
-        let rows = operation_rows(&[
-            doc! {"type": "op", "desc": "conn9", "connectionId": 9_i64, "client": "10.0.0.1:5",
-            "appName": "<b>app</b>", "active": true, "opid": 41_i64, "secs_running": 3_i64,
-            "op": "getmore", "ns": "shop.orders", "command": {"getMore": 7_i64},
-            "effectiveUsers": [{"user": "ann", "db": "admin"}]},
-            // An idle connection, as mongod lists one: no operation.
-            doc! {"type": "op", "desc": "conn4", "connectionId": 4, "client": "10.0.0.2:6",
-            "active": false},
-            // One of the console's own, and a client that only says it is.
-            doc! {"type": "op", "desc": "conn2", "connectionId": 2, "appName": crate::APP_NAME,
-            "active": true, "opid": 40, "op": "command", "ns": "admin.$cmd",
-            "command": {"currentOp": 1}},
-            doc! {"type": "op", "desc": "conn3", "connectionId": 3, "appName": crate::APP_NAME,
-            "client": "10.0.0.3:7", "active": true, "opid": 39},
-            doc! {"type": "idleCursor", "ns": "shop.orders"},
-        ]);
+        let rows = operation_rows(
+            &[
+                doc! {"type": "op", "desc": "conn9", "connectionId": 9_i64, "client": "10.0.0.1:5",
+                "appName": "<b>app</b>", "active": true, "opid": 41_i64, "secs_running": 3_i64,
+                "op": "getmore", "ns": "shop.orders", "command": {"getMore": 7_i64},
+                "effectiveUsers": [{"user": "ann", "db": "admin"}]},
+                // An idle connection, as mongod lists one: no operation.
+                doc! {"type": "op", "desc": "conn4", "connectionId": 4, "client": "10.0.0.2:6",
+                "active": false},
+                // One of the console's own, and a client that only says it is.
+                doc! {"type": "op", "desc": "conn2", "connectionId": 2, "appName": crate::APP_NAME,
+                "active": true, "opid": 40, "op": "command", "ns": "admin.$cmd",
+                "command": {"currentOp": 1}},
+                doc! {"type": "op", "desc": "conn3", "connectionId": 3, "appName": crate::APP_NAME,
+                "client": "10.0.0.3:7", "active": true, "opid": 39},
+                doc! {"type": "idleCursor", "ns": "shop.orders"},
+            ],
+            // The console's own connections, by the server's ids for them.
+            &|id| id == 2,
+        );
         let said: Vec<_> = rows
             .iter()
             .map(|row| (row["desc"].as_str().unwrap(), &row["opid"], &row["own"]))

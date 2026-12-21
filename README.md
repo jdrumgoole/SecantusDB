@@ -306,21 +306,16 @@ with MongoServer() as server:
 
 ## Admin console
 
-`secantusd-mdb` has a web console built in: browse collections, watch live
-metrics, tail change streams, inspect query plans, manage users and take
-backups of the server it runs in. It is off unless you ask for it:
+`secantus-mdb-admin` is a web console for a running `secantusd-mdb`: browse
+collections, watch live metrics, tail change streams, inspect query plans,
+manage users and take backups. It is a program of its own that connects to
+the server as a driver does, and it ships beside the server in the release
+archives and the PyPI package:
 
 ```bash
-secantusd-mdb --port 27018 --storage-path ./data --admin-port 0
-# secantusd-mdb listening on 127.0.0.1:27018
+secantusd-mdb --port 27018 --storage-path ./data
+secantus-mdb-admin mongodb://127.0.0.1:27018
 # admin console on http://127.0.0.1:53212/?t=TOKEN     <- open this
-```
-
-```python
-from secantusdb import MongoServer
-
-with MongoServer(admin=True) as server:
-    print(server.admin_url)
 ```
 
 <img src="https://raw.githubusercontent.com/jdrumgoole/SecantusDB/main/docs/screenshots/admin-dashboard.png" alt="The SecantusDB admin dashboard: live server metrics, operation counters and per-second charts." width="900">

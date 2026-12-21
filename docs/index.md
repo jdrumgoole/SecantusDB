@@ -178,8 +178,9 @@ Project:
   [test coverage](coverage.md).
 - [MongoDB server releases](releases.md) — how a release is built, the
   version scheme and the platforms.
-- [Admin console](admin.md) — the web console built into `secantusd-mdb`:
-  `--admin-port`, or `MongoServer(admin=True)` from Python.
+- [Admin console](admin.md) — `secantus-mdb-admin`, the web console for a
+  running `secantusd-mdb`: a program of its own, started with the server's
+  address.
 
 ## License
 

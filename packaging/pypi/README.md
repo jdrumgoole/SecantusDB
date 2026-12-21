@@ -51,21 +51,21 @@ pick the port. The PostgreSQL server runs as a child process.
 
 ## The admin console
 
-The MongoDB server has a web console built in, for browsing and
-administering the server it runs in. It is off unless you ask for it:
+The package installs `secantus-mdb-admin`, a web console for browsing and
+administering a running MongoDB server. It is a program of its own: start
+it with the server's address, and open the address it prints.
 
-```python
-from secantusdb import MongoServer
-
-with MongoServer(admin=True) as server:
-    print(server.admin_url)   # open this address in a browser
-    input("Enter stops the server ")
+```bash
+secantusd-mdb --port 27018 --storage-path ./data
+secantus-mdb-admin mongodb://127.0.0.1:27018
+# admin console on http://127.0.0.1:53212/?t=TOKEN
 ```
 
-`admin_url` carries the console's token, made anew at each start: treat it
-as a password. The console listens on `127.0.0.1` only and is plain HTTP.
-From the shell it is `secantusd-mdb --admin-port 0`, which prints the same
-address. Its pages: https://secantusdb.com/docs/admin.html
+That address carries the console's token, made anew at each start: treat
+it as a password. The console listens on `127.0.0.1` unless told otherwise
+and is plain HTTP. From Python, `binary_path("secantus-mdb-admin")` is the
+binary, to start beside a `MongoServer` with its `uri`. Its pages:
+https://secantusdb.com/docs/admin.html
 
 ## Run a server from the shell
 

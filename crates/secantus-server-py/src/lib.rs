@@ -33,7 +33,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
-use secantus_server::{bind, AdminOptions, RunningServer, ServerConfig};
+use secantus_server::{bind, RunningServer, ServerConfig};
 use secantus_storage::{wt_config, Storage, StorageOptions};
 use secantus_storage_adapter::StorageAdapter;
 
@@ -154,13 +154,6 @@ impl RustServer {
     ///   repo's tests and the driver gauges need failpoints; `False` is
     ///   mongod's default and the `secantusd-mdb` daemon's, and is what the
     ///   PyPI package's in-process `MongoServer` passes.
-    /// * `admin_port` — serve the admin console (the daemon's `--admin-port`)
-    ///   on this port of `admin_bind`; `0` takes a free one. `None` (the
-    ///   default) serves none. Read where it is from `admin_url`. A port it
-    ///   cannot have is a failure to start, as the daemon makes it: the
-    ///   server is stopped, the store closed, and `RuntimeError` raised.
-    /// * `admin_bind` — the address the console binds (`--admin-bind`).
-    ///   Loopback by default: the console is plain HTTP.
     #[new]
     #[pyo3(signature = (
         storage_path,
@@ -182,8 +175,6 @@ impl RustServer {
         ttl_sweep_seconds = None,
         noop_heartbeat_seconds = None,
         enable_test_commands = true,
-        admin_port = None,
-        admin_bind = "127.0.0.1".to_string(),
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -206,8 +197,6 @@ impl RustServer {
         ttl_sweep_seconds: Option<f64>,
         noop_heartbeat_seconds: Option<f64>,
         enable_test_commands: bool,
-        admin_port: Option<u16>,
-        admin_bind: String,
     ) -> PyResult<Self> {
         let heartbeat = match noop_heartbeat_seconds {
             Some(secs) if !(secs.is_finite() && secs > 0.0) => {
@@ -334,41 +323,13 @@ impl RustServer {
                 }
             })
         };
-        let mut server = RustServer {
+        Ok(RustServer {
             running: Some(running),
             host: bound.ip().to_string(),
             port: bound.port(),
             ttl_monitor: Some((stop_ttl, ticker)),
             storage: Some(storage_for_close),
-        };
-        if let (Some(port), Some(running)) = (admin_port, server.running.as_mut()) {
-            let options = AdminOptions {
-                bind: admin_bind,
-                port,
-            };
-            if let Err(e) = running.start_admin(&options) {
-                // As the daemon: no console, no server. Stopped and closed
-                // here, so the caller is not left holding the store's lock.
-                let mut message = format!(
-                    "failed to start the admin console on {}:{}: {e}",
-                    options.bind, options.port
-                );
-                if let Err(closing) = server.shut_down() {
-                    message.push_str(&format!("; and then: {closing}"));
-                }
-                return Err(PyRuntimeError::new_err(message));
-            }
-        }
-        Ok(server)
-    }
-
-    /// The address that opens the admin console, `http://ADDR:PORT/?t=TOKEN`,
-    /// or `None` when none is served (no `admin_port`, or after `stop()`).
-    /// The token in it is a secret made anew for this server: whoever has
-    /// it reaches the console.
-    #[getter]
-    fn admin_url(&self) -> Option<String> {
-        self.running.as_ref().and_then(RunningServer::admin_url)
+        })
     }
 
     /// The bound `(host, port)`.

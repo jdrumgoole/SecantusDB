@@ -24,9 +24,6 @@ crate-type = ["rlib"]
 bson = { workspace = true }
 secantus-wire = { version = "=0.5.3-beta.199", path = "../secantus-wire" }
 secantus-commands = { version = "=0.5.3-beta.199", path = "../secantus-commands" }
-# The admin console served on a second port (`--admin-port`); this crate
-# implements its `Backend` over command dispatch.
-secantus-admin = { version = "=0.5.3-beta.199", path = "../secantus-admin" }
 # TLS / mTLS in the accept loop (R5c). `ring` crypto backend (no cmake/nasm
 # build, unlike aws-lc-rs). `rustls-pemfile` loads the PEM cert/key/CA;
 # `x509-parser` extracts the verified client cert's subject DN for MONGODB-X509.
@@ -51,5 +48,9 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_Services", "Win32_System_Console"] }
 
 [dev-dependencies]
+# `tests/admin.rs`: the admin console (`secantus-mdb-admin`) against this
+# server over its wire protocol. A test's dependency only: the server links
+# no console.
+secantus-admin = { version = "=0.5.3-beta.199", path = "../secantus-admin" }
 # Self-signed cert generation for the TLS integration tests (ring backend).
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

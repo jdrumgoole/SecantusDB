@@ -401,35 +401,6 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // Where this member is, for an index build's `commitReadyMembers`.
     storage.set_member_host(&running.member_host());
 
-    // The admin console (`--admin-port`), on its own port. A port it cannot
-    // have is a failure to start, as the server's own port is: `running`
-    // stops as this returns.
-    let admin_url = match &cli.admin {
-        Some(options) => {
-            let url = running.start_admin(options).map_err(|e| {
-                format!(
-                    "failed to start the admin console on {}:{}: {e}",
-                    options.bind, options.port
-                )
-            })?;
-            if running
-                .admin_address()
-                .is_some_and(|address| !address.ip().is_loopback())
-            {
-                // Said once, where the operator will see it: the console is
-                // plain HTTP, and its token is all that guards it.
-                eprintln!(
-                    "secantusd-mdb: warning: the admin console is bound to {}, not loopback: \
-                     it is plain HTTP, so its token and everything it shows cross the \
-                     network unencrypted",
-                    options.bind
-                );
-            }
-            Some(url)
-        }
-        None => None,
-    };
-
     // Background maintenance threads observe this flag and exit promptly (they
     // sleep in small increments) once shutdown is signalled.
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -487,11 +458,6 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // The smoke test (and any wrapping launcher) reads this line to learn the
     // bound address, so it must hit stdout before we block.
     println!("secantusd-mdb listening on {}", running.address());
-    // After it, never in place of it: launchers parse the line above. The
-    // token in this URL is what opens the console, for this run only.
-    if let Some(url) = &admin_url {
-        println!("admin console on {url}");
-    }
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
     if let Some(ready) = hooks.ready {

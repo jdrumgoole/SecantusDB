@@ -20,14 +20,10 @@ extension; anywhere else it skips.
 
 from __future__ import annotations
 
-import html
 import os
-import socket
 import subprocess
 import sys
 import textwrap
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pytest
@@ -200,84 +196,3 @@ def test_a_forked_child_leaves_the_parents_server_alone(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "fork OK" in result.stdout
-
-
-# --- the admin console (in-process) ---------------------------------------------
-
-
-def _get(url: str, token: str | None = None) -> tuple[int, str]:
-    """`(status, body)` of a GET, with the console's token as a header."""
-    request = urllib.request.Request(url, headers={"X-Admin-Token": token} if token else {})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as reply:
-            return reply.status, reply.read().decode()
-    except urllib.error.HTTPError as refused:
-        return refused.code, refused.read().decode()
-
-
-def _closed(address: tuple[str, int]) -> bool:
-    with socket.socket() as probe:
-        probe.settimeout(5)
-        return probe.connect_ex(address) != 0
-
-
-def test_admin_serves_the_console_in_process(tmp_path: Path) -> None:
-    with secantusdb.MongoServer(admin=True) as server:
-        assert server.embedded
-        url, address, token = server.admin_url, server.admin_address, server.admin_token
-        assert url is not None and address is not None and token is not None
-        assert address[0] == "127.0.0.1" and address[1] not in (0, server.port)
-        assert url == f"http://127.0.0.1:{address[1]}/?t={token}"
-        assert len(token) >= 32 and token not in repr(server)
-        assert f"admin console on 127.0.0.1:{address[1]}" in repr(server)
-        client = _client(server)
-        try:
-            client.shop.orders.insert_one({"_id": 1, "item": "from a driver"})
-        finally:
-            client.close()
-        # The address a beginner is given opens the console of THIS server.
-        status, page = _get(url)
-        assert status == 200 and "<h1>Dashboard</h1>" in page
-        status, page = _get(f"http://127.0.0.1:{address[1]}/db/shop/orders", token)
-        assert status == 200 and "from a driver" in page
-        status, page = _get(f"http://127.0.0.1:{address[1]}/server", token)
-        assert status == 200 and f"mongodb://127.0.0.1:{server.port}" in html.unescape(page)
-        # Without the token: nothing but /healthz.
-        assert _get(f"http://127.0.0.1:{address[1]}/db")[0] == 401
-        status, health = _get(f"http://127.0.0.1:{address[1]}/healthz")
-        assert status == 200 and '"mongo_ok":true' in health.replace(" ", "")
-    # Stopped with the server: the port is closed and the attributes are gone.
-    assert _closed(address)
-    assert (server.admin_url, server.admin_address, server.admin_token) == (None, None, None)
-
-
-def test_no_console_unless_asked_for_and_a_new_token_each_start(tmp_path: Path) -> None:
-    with secantusdb.MongoServer(tmp_path / "s") as server:
-        assert server.admin_url is None and "admin console" not in repr(server)
-    tokens = []
-    for _ in range(2):
-        with secantusdb.MongoServer(tmp_path / "s", admin=True) as server:
-            tokens.append(server.admin_token)
-    assert tokens[0] and tokens[1] and tokens[0] != tokens[1]
-
-
-def test_an_admin_port_that_is_taken_is_a_start_failure_and_frees_the_store(
-    tmp_path: Path,
-) -> None:
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", 0))
-        taken.listen(1)
-        port = taken.getsockname()[1]
-        server = secantusdb.MongoServer(tmp_path / "s", admin_port=port)
-        with pytest.raises(secantusdb.ServerStartError, match="admin console") as info:
-            server.start()
-        assert f"127.0.0.1:{port}" in str(info.value)
-        assert server.admin_url is None
-        # No server was left running without its console: the store's lock
-        # is free, and the same path starts at once.
-        with secantusdb.MongoServer(tmp_path / "s", admin=True) as again:
-            assert _get(again.admin_url or "")[0] == 200
-    # The port itself, once free, is the console's when asked for by number.
-    with secantusdb.MongoServer(tmp_path / "s", admin_port=port) as chosen:
-        assert chosen.admin_address == ("127.0.0.1", port)
-        assert _get(chosen.admin_url or "")[0] == 200

@@ -22,9 +22,9 @@ use bson::spec::BinarySubtype;
 use bson::{doc, Binary, Bson, Document};
 use subtle::ConstantTimeEq as _;
 
-use crate::backend::Connection;
+use crate::backend::{BackendError, Connection, Credential};
 use crate::gate;
-use crate::scram::{ScramClient, MECHANISM};
+use crate::scram::{ScramClient, Secret, MECHANISM};
 
 /// The session cookie.
 pub const COOKIE_NAME: &str = "secantus-admin-session";
@@ -78,16 +78,19 @@ fn is_ok(reply: &Document) -> bool {
         || matches!(reply.get("ok"), Some(Bson::Int32(1) | Bson::Int64(1)))
 }
 
+/// How a conversation's commands are run: [`Connection::run_command`], or a
+/// socket's exchange before there is a connection to speak of.
+pub type Run<'a> = dyn FnMut(&str, &Document) -> Result<Document, BackendError> + 'a;
+
 /// One step of the conversation: the server's payload, its conversation id
 /// and whether it calls the conversation done.
 fn step(
-    conn: &dyn Connection,
+    run: &mut Run<'_>,
     db: &str,
     command: Document,
 ) -> Result<(Vec<u8>, i32, bool), LoginError> {
     let name = command.keys().next().cloned().unwrap_or_default();
-    let reply = conn
-        .run_command(db, &command)
+    let reply = run(db, &command)
         .map_err(|e| LoginError::Failed(format!("{name} could not be run: {e}")))?;
     if !is_ok(&reply) {
         let message = reply.get_str("errmsg").unwrap_or("no errmsg").to_string();
@@ -124,15 +127,52 @@ fn step(
 /// SCRAM-SHA-256: `saslStart`, `saslContinue`, and the check of the
 /// server's signature. On `Ok` the connection is the user's. `password` is
 /// read, never kept and never logged.
+///
+/// The connection is then told who it is ([`Connection::logged_in`]), with
+/// the keys the conversation derived from the password: a connection that
+/// is a socket needs them to open [`Connection::another`] as the same user.
 pub fn log_in(
     conn: &dyn Connection,
     user: &str,
     password: &str,
     db: &str,
 ) -> Result<(), LoginError> {
+    let keys = converse(
+        &mut |db, command| conn.run_command(db, command),
+        user,
+        Secret::Password(password),
+        db,
+    )?;
+    conn.logged_in(Credential {
+        user: user.to_string(),
+        db: db.to_string(),
+        keys,
+    });
+    Ok(())
+}
+
+/// [`log_in`] with the keys an earlier login kept in place of the password:
+/// how a second connection of a user who logged in is authenticated. A
+/// server whose record of the user has changed since refuses it.
+pub fn log_in_again(run: &mut Run<'_>, credential: &Credential) -> Result<(), LoginError> {
+    converse(
+        run,
+        &credential.user,
+        Secret::Keys(&credential.keys),
+        &credential.db,
+    )
+    .map(|_| ())
+}
+
+fn converse(
+    run: &mut Run<'_>,
+    user: &str,
+    secret: Secret<'_>,
+    db: &str,
+) -> Result<crate::scram::SaltedKeys, LoginError> {
     let client = ScramClient::new(user).map_err(|e| LoginError::Failed(e.to_string()))?;
     let (server_first, conversation, _) = step(
-        conn,
+        run,
         db,
         doc! {
             "saslStart": 1,
@@ -142,11 +182,11 @@ pub fn log_in(
             "options": {"skipEmptyExchange": true},
         },
     )?;
-    let (client_final, signature) = client
-        .client_final(password, &server_first)
+    let (client_final, signature, keys) = client
+        .client_final_keeping(secret, &server_first)
         .map_err(|e| LoginError::Failed(e.to_string()))?;
     let (server_final, _, mut done) = step(
-        conn,
+        run,
         db,
         doc! {
             "saslContinue": 1,
@@ -161,7 +201,7 @@ pub fn log_in(
     if !done {
         // A server that does not skip the empty exchange closes with it.
         (_, _, done) = step(
-            conn,
+            run,
             db,
             doc! {
                 "saslContinue": 1,
@@ -175,7 +215,7 @@ pub fn log_in(
             "the server did not finish the SCRAM conversation".to_string(),
         ));
     }
-    Ok(())
+    Ok(keys)
 }
 
 struct Session {
