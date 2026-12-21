@@ -24657,7 +24657,30 @@ impl PgHandler {
                         self.check_owns_relation(&name, Some(kind))?
                     }
                     "trigger" => {
-                        if let Some((_, rel)) = names.split_last() {
+                        if let Some((trigger, rel)) = names.split_last() {
+                            // `get_object_address_relobject`: the relation
+                            // is opened first (42P01), then the trigger
+                            // looked up on it (42704).
+                            let table = Self::comment_relation(rel);
+                            if self.lookup(&table).is_none()
+                                && !self.views()?.iter().any(|(n, _)| *n == table)
+                            {
+                                return Err(missing_relation(&table));
+                            }
+                            let key = format!("{table}::{trigger}");
+                            if !self
+                                .trigger_docs()?
+                                .iter()
+                                .any(|d| d.get_str("_id") == Ok(key.as_str()))
+                            {
+                                return Err(Self::user_error(
+                                    "42704",
+                                    format!(
+                                        "trigger \"{trigger}\" for table \"{}\" does not exist",
+                                        secantus_pgplan::schemas::relname_of(&table)
+                                    ),
+                                ));
+                            }
                             self.check_owns_relation(
                                 &Self::comment_relation(rel),
                                 Some("relation"),
@@ -26319,6 +26342,40 @@ impl PgHandler {
             .collect()
     }
 
+    /// `CreatePolicy` / `AlterPolicy` transform a USING or WITH CHECK
+    /// expression against the table as the statement runs: a relation,
+    /// column or function it names is looked up then. Its parse state has
+    /// no query text (`make_parsestate(NULL)`), so the error has no
+    /// position.
+    fn analyse_policy_expression(&self, table: &str, expression: &str) -> PgWireResult<()> {
+        let (schema, name) = secantus_pgplan::schemas::split_key(table);
+        let sql = format!(
+            "SELECT 1 FROM {}.{} WHERE ({expression})",
+            quote_ident(&schema),
+            quote_ident(&name)
+        );
+        let tz = self.session_timezone();
+        self.with_executor_hooks(|| {
+            secantus_pgplan::resolve_regclass_literals(&sql)?;
+            // A subquery is planned (its relations looked up) but never
+            // run: the expression is analysed, not evaluated.
+            let run = |_: &Statement| Ok(Vec::new());
+            secantus_pgplan::plan_with_session_types_and_subqueries(
+                &sql,
+                &|n| self.lookup(n),
+                &[],
+                &[],
+                &tz,
+                Some(&run),
+            )
+        })
+        .map(|_| ())
+        .map_err(|e| {
+            secantus_pgplan::set_error_unpositioned();
+            Self::err(&e)
+        })
+    }
+
     fn policy(&self, change: secantus_pgplan::PolicyChange) -> PgWireResult<()> {
         use secantus_pgplan::PolicyChange as P;
         let missing_table = |t: &str| {
@@ -26374,6 +26431,9 @@ impl PgHandler {
                 for r in &roles {
                     self.grantee_name(r)?;
                 }
+                for e in using.iter().chain(check.iter()) {
+                    self.analyse_policy_expression(&table, e)?;
+                }
                 if find(&table, &name).is_some() {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -26409,6 +26469,9 @@ impl PgHandler {
                     return Err(not_a_table(&table)?);
                 }
                 let mut doc = find(&table, &name).ok_or_else(|| missing_policy(&name, &table))?;
+                for e in using.iter().chain(check.iter()) {
+                    self.analyse_policy_expression(&table, e)?;
+                }
                 if let Some(roles) = roles {
                     for r in &roles {
                         self.grantee_name(r)?;
@@ -39828,6 +39891,57 @@ impl PgHandler {
         Ok(())
     }
 
+    /// `process_owned_by` (sequence.c): the relation of `OWNED BY t.c` is
+    /// opened when the statement runs (42P01), must be a table or a view
+    /// (42809), and must have the column (42703).
+    fn check_sequence_owned_by(
+        &self,
+        options: &secantus_pgplan::SequenceOptions,
+    ) -> PgWireResult<()> {
+        let Some(owned_by) = options.owned_by.as_deref().filter(|o| !o.is_empty()) else {
+            return Ok(());
+        };
+        let Some((table, column)) = owned_by.rsplit_once('.') else {
+            return Err(Self::unpositioned_error(
+                "42601",
+                "invalid OWNED BY option".to_string(),
+            ));
+        };
+        let shown = secantus_pgplan::schemas::relname_of(table);
+        if let Some(def) = self.lookup(table) {
+            if def.column(column).is_none() {
+                return Err(Self::unpositioned_error(
+                    "42703",
+                    format!(
+                        "column \"{column}\" of relation \"{}\" does not exist",
+                        secantus_pgplan::schemas::split_key(table).1
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if self.views()?.iter().any(|(n, _)| n == table) {
+            return Ok(());
+        }
+        if self.relation_kind(table)?.is_some() {
+            return Err(Self::unpositioned_error(
+                "42809",
+                format!("sequence cannot be owned by relation \"{shown}\""),
+            ));
+        }
+        Err(Self::unpositioned_error(
+            "42P01",
+            format!("relation \"{shown}\" does not exist"),
+        ))
+    }
+
+    /// `user_error` for a lookup made outside parse analysis, which
+    /// PostgreSQL reports with no position.
+    fn unpositioned_error(sqlstate: &str, message: String) -> PgWireError {
+        secantus_pgplan::set_error_unpositioned();
+        Self::user_error(sqlstate, message)
+    }
+
     fn sequence_doc(&self, name: &str) -> PgWireResult<Option<Document>> {
         self.read_sequences(|| self.sequence_doc_here(name))
     }
@@ -53014,6 +53128,7 @@ impl PgHandler {
                 if temp && !self.temp_namespace_made() {
                     self.temp_namespace_steps();
                 }
+                self.check_sequence_owned_by(&options)?;
                 let mut doc = Self::new_sequence_doc(&name, &options)?;
                 doc.insert("oid", self.mint_global_oids(1)?);
                 doc.insert("owner", self.current_role_name());
@@ -53075,6 +53190,7 @@ impl PgHandler {
                     || options.cache.is_some()
                     || options.data_type.is_some()
                     || options.restart.is_some();
+                self.check_sequence_owned_by(&options)?;
                 Self::apply_sequence_options(&mut doc, &options)?;
                 self.storage
                     .delete_matching(

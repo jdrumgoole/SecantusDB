@@ -1334,6 +1334,48 @@ unsafe fn regclass_literal(n: &pg_query::NodeMut) -> Option<(String, i32)> {
     }
 }
 
+/// A statement whose expressions this server keeps as text and evaluates
+/// later -- an index or statistics key, a trigger's WHEN, a publication's
+/// or COPY FROM's WHERE -- is analysed by PostgreSQL as it runs, where
+/// `regclassin` looks a `'name'::regclass` literal up: a missing relation
+/// is 42P01 at the literal, whether or not any row is ever evaluated.
+pub(crate) fn resolve_analysed_regclass_literals(node: &mut N) -> Result<()> {
+    if !matches!(
+        &*node,
+        N::IndexStmt(_)
+            | N::CreateStatsStmt(_)
+            | N::CreateTrigStmt(_)
+            | N::CopyStmt(_)
+            | N::CreatePublicationStmt(_)
+            | N::AlterPublicationStmt(_)
+    ) {
+        return Ok(());
+    }
+    resolve_regclass_literals_in(node)
+}
+
+/// Look up every `'name'::regclass` literal (and sequence function's
+/// argument) under `node`, as `regclassin` does at analysis: the first
+/// missing relation is 42P01 at its literal.
+pub(crate) fn resolve_regclass_literals_in(node: &mut N) -> Result<()> {
+    // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
+    // outlives the loop and is not otherwise touched while they are used.
+    unsafe {
+        for (n, _, _) in node.nodes_mut() {
+            if let Some((name, location)) = regclass_literal(&n) {
+                if let Err(e) = crate::resolve_regclass(&name) {
+                    crate::set_regclass_literal_location(location);
+                    if location >= 0 {
+                        crate::set_error_location(location);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// PostgreSQL's answer for a relation no schema on the path holds.
 fn not_on_path(name: &str, location: i32) -> Error {
     if location >= 0 {

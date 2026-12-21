@@ -5027,17 +5027,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1363.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **Some statements accept a missing relation.** `alter sequence sq
-      owned by nosuch.a`, `grant usage on sequence nosuch to public`,
-      `comment on trigger g on nosuch is 'x'` and a `CREATE` or `ALTER
-      POLICY` whose USING reads `nosuch` are 42P01 `relation "nosuch" does
-      not exist` with no position on PostgreSQL 15.20; here each answers
-      its command tag. So does a `'nosuch'::regclass` in a policy's USING,
-      an index key over an empty table, a statistics expression, and a trigger's WHEN, a
-      publication's WHERE or `COPY ... FROM`'s (not in the gap test); all
-      but the policy's have the literal's position there.
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_missing_relation_refused
-      Backlog-ID: RP-1667
 
 ## Found while working RP-1362 (2026-12-01)
 

@@ -6847,6 +6847,20 @@ fn qualify_type_error(e: Error, node: &pg_query::protobuf::Node) -> Error {
     e
 }
 
+/// Look up every `'name'::regclass` literal `sql` holds, as parse
+/// analysis does (`regclassin`): for an expression this server keeps as
+/// text, such as a policy's USING, which PostgreSQL transforms when the
+/// statement runs.
+pub fn resolve_regclass_literals(sql: &str) -> Result<()> {
+    let parsed = parse_tree(sql)?;
+    for stmt in &parsed.stmts {
+        if let Some(mut n) = stmt.stmt.as_ref().and_then(|s| s.node.clone()) {
+            schemas::resolve_regclass_literals_in(&mut n)?;
+        }
+    }
+    Ok(())
+}
+
 /// The analysis-time rewrites every statement passes through before it is
 /// planned.
 fn rewrite_statement(node: &mut N) -> Result<()> {
@@ -6879,7 +6893,10 @@ fn rewrite_statement(node: &mut N) -> Result<()> {
     // Before `qualify`, which drops a schema it folds into a FROM item.
     schema_refs::check(node)?;
     cancel::check()?;
-    schemas::qualify(node)
+    // After `qualify`, whose own pass answers a name `public` off the
+    // path hides.
+    schemas::qualify(node)?;
+    schemas::resolve_analysed_regclass_literals(node)
 }
 
 /// The text pattern comparisons `~<~` / `~<=~` / `~>=~` / `~>~` (the
@@ -9280,6 +9297,10 @@ fn plan_create_trigger(t: &pg_query::protobuf::CreateTrigStmt) -> Result<Stateme
     };
     let when = match t.when_clause.as_deref() {
         Some(w) => {
+            // The statement's walk does not reach the WHEN clause.
+            if let Some(mut n) = w.node.clone() {
+                schemas::resolve_regclass_literals_in(&mut n)?;
+            }
             if !t.row && references_columns(w) {
                 return Err(Error::Sqlstate(
                     "42P17",
@@ -50352,6 +50373,11 @@ fn plan_copy(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<Statement> {
+    // COPY FROM's WHERE is analysed as the statement runs; the statement's
+    // walk does not reach it.
+    if let Some(mut n) = c.where_clause.as_deref().and_then(|w| w.node.clone()) {
+        schemas::resolve_regclass_literals_in(&mut n)?;
+    }
     if !c.filename.is_empty() {
         // An empty filename means STDIN/STDOUT, the only endpoints supported:
         // a server-side file would read or write the server's disk.

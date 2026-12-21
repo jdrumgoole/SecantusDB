@@ -608,7 +608,24 @@ impl PgHandler {
                     object.clone()
                 }
                 // Already the catalog key: the planner resolved the RangeVar.
-                "sequence" => object.clone(),
+                // `objectNamesToOids` opens it (`RangeVarGetRelid`):
+                // a missing name is 42P01, another kind 42809.
+                "sequence" => {
+                    if self.sequence_doc(object)?.is_none() {
+                        let shown = secantus_pgplan::schemas::relname_of(object);
+                        if self.relation_kind(object)?.is_some() {
+                            return Err(Self::user_error(
+                                "42809",
+                                format!("\"{shown}\" is not a sequence"),
+                            ));
+                        }
+                        return Err(Self::user_error(
+                            "42P01",
+                            format!("relation \"{shown}\" does not exist"),
+                        ));
+                    }
+                    object.clone()
+                }
                 "type" => {
                     if self.acl_catalog_row("pg_type", "typname", object).is_none() {
                         return Err(Self::user_error(
