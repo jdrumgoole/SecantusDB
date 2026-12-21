@@ -6440,20 +6440,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where not equal over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where range its index serves], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where or over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class with two constants is a one-time false filter], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class constant beside an index on its member]
       Backlog-ID: RP-1347
 
-## Found while working RP-1376 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1376.py`.
-
-- [ ] **A relation cannot be moved into `pg_catalog`.** `alter table s.c
-      set schema pg_catalog` is 0A000 `moving a relation into schema
-      "pg_catalog" is not supported` here; PostgreSQL 15.20 moves it for
-      a superuser (`AlterTableNamespace`; it is then `pg_catalog.c`).
-      A relation keyed in `pg_catalog` is not one the catalog readers
-      look for, so it is refused by name until they are.
-      Verify: tests/backlog/test_rp_found_rp1376.py::test_set_schema_into_pg_catalog
-      Backlog-ID: RP-1853
-
 ## Found while working RP-1375 (2026-12-04)
 
 Measured on a private PostgreSQL 15.20 cluster, over the gap tests'

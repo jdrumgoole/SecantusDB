@@ -40020,7 +40020,9 @@ impl PgHandler {
         match parts.as_slice() {
             [.., schema, name] if secantus_pgplan::schemas::schema_exists(schema) => {
                 if (matches!(*schema, "pg_catalog" | "information_schema")
-                    && !secantus_pgplan::schemas::user_in_information_schema(schema, name))
+                    && !secantus_pgplan::schemas::user_in_information_schema(schema, name)
+                    && !(*schema == "pg_catalog"
+                        && secantus_pgplan::schemas::user_in_pg_catalog(name)))
                     || schema.starts_with("pg_temp")
                 {
                     (*name).to_string()
