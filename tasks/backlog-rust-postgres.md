@@ -5511,18 +5511,6 @@ Measured on PostgreSQL 15.20 (port 5415); every statement is VALUES-only or
 a bare expression. The gap tests are in
 `tests/backlog/test_rp_jsonpath_input_errors.py`.
 
-- [ ] **An untyped literal no row reaches is never read by its type's
-      input function.** `select 'x'::int from (values (1)) s(k) where
-      false` is zero rows here; on 15.20 it is 22P02 at the literal (8), as
-      are `k + 'x'`, `'$ ?? x'::jsonpath` and `'{}'::jsonb @? '$ ?? x'`
-      under the same WHERE. `coerce_type` reads an untyped literal with the
-      target's input function during parse analysis, before any plan, so
-      the error does not depend on a row. This is not the planning-time
-      constant-folding scope decision above: that is
-      `eval_const_expressions`, which PostgreSQL's manual calls a quirk;
-      this is the literal's type being decided, which always happens.
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_untyped_literal_is_read_while_parsing
-      Backlog-ID: RP-1810
 
 ## Found while working RP-1066 (2026-12-03)
 

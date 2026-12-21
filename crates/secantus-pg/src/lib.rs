@@ -18394,7 +18394,12 @@ impl PgHandler {
         &self,
         sql: &str,
         declared: &[Option<String>],
+        only: Option<&dyn Fn(&str) -> bool>,
     ) -> Option<(PgWireError, usize)> {
+        // The probe's target type, `select '...'::<type>`, held to `only`.
+        let wanted = |probe: &str| {
+            only.is_none_or(|f| probe.rsplit_once("::").is_some_and(|(_, t)| f(t.trim())))
+        };
         let tz = self.session_timezone();
         let run = |stmt: &Statement| self.subquery_rows(stmt);
         let read = |probe: &str| -> Option<PgWireError> {
@@ -18427,6 +18432,9 @@ impl PgHandler {
             Some(err)
         };
         for (lit, probe) in sql_fn_validator::literal_casts(sql) {
+            if !wanted(&probe) {
+                continue;
+            }
             if let Some(err) = read(&probe) {
                 return Some((err, lit.at));
             }
@@ -18449,21 +18457,106 @@ impl PgHandler {
         };
         let inferred =
             secantus_pgplan::catalog_param_types_opt(&as_params, &with_bare, &column_type);
+        // Read ahead of a statement (`only`), a function's argument is
+        // left to the call: its type is the overload the call resolves,
+        // which a literal's own probe cannot see (`pg_lsn('0/16')` is a
+        // function-style cast, not `pg_lsn(numeric)`).
+        let operands: Option<Vec<usize>> = only.map(|_| {
+            sql_fn_validator::operand_literals(sql)
+                .into_iter()
+                .map(|l| l.at)
+                .collect()
+        });
         for (lit, ty) in bare.iter().zip(inferred.into_iter().skip(n)) {
             let Some(ty) = ty else {
                 continue;
             };
+            if operands.as_ref().is_some_and(|o| !o.contains(&lit.at)) {
+                continue;
+            }
             // The input function is passed a typmod of -1.
             let ty = match ty.find('(') {
                 Some(p) if !ty.starts_with("interval") => ty[..p].trim().to_string(),
                 _ => ty,
             };
             let probe = format!("select '{}'::{ty}", lit.value.replace('\'', "''"));
+            if !wanted(&probe) {
+                continue;
+            }
             if let Some(err) = read(&probe) {
                 return Some((err, lit.at));
             }
         }
         None
+    }
+
+    /// The input error parse analysis raises for an untyped string
+    /// literal of a top-level SELECT, positioned at the literal
+    /// (`constant_input_error`), or `None`. Only a SELECT the client sent
+    /// with a quoted literal in it is read: a statement a function, rule
+    /// or trigger runs was analysed when it was created.
+    /// A built-in type whose input function reads the text alone: no
+    /// catalog (`regclass`, a user type), no session setting (`DateStyle`,
+    /// `TimeZone`). Only these are read ahead of the statement, so the
+    /// read cannot refuse what the statement itself accepts.
+    fn context_free_input(ty: &str) -> bool {
+        // A quoted name is a type of that exact name: `"bigint"` is a
+        // user's type, not the keyword's int8.
+        let ty = ty.trim_start_matches("pg_catalog.");
+        !ty.contains('"')
+            && matches!(
+                ty.to_ascii_lowercase().as_str(),
+                "int"
+                    | "int2"
+                    | "int4"
+                    | "int8"
+                    | "integer"
+                    | "smallint"
+                    | "bigint"
+                    | "numeric"
+                    | "decimal"
+                    | "real"
+                    | "float4"
+                    | "float8"
+                    | "double precision"
+                    | "bool"
+                    | "boolean"
+                    | "json"
+                    | "jsonb"
+                    | "jsonpath"
+                    | "uuid"
+            )
+    }
+
+    fn unreached_literal_error(
+        &self,
+        query: &str,
+        param_types: &[Option<String>],
+    ) -> Option<PgWireError> {
+        if self
+            .statement_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            || !query.contains('\'')
+            || !query
+                .trim_start()
+                .get(..6)
+                .is_some_and(|w| w.eq_ignore_ascii_case("select"))
+        {
+            return None;
+        }
+        let n = param_types
+            .len()
+            .max(secantus_pgplan::max_param_number(query));
+        let mut declared = param_types.to_vec();
+        declared.resize(n, None);
+        let (mut err, at) =
+            self.constant_input_error(query, &declared, Some(&Self::context_free_input))?;
+        if let PgWireError::UserError(info) = &mut err {
+            let at = at.min(query.len());
+            info.position = Some((query[..at].chars().count() + 1).to_string());
+        }
+        Some(err)
     }
 
     fn check_sql_function_body(
@@ -18631,7 +18724,7 @@ impl PgHandler {
                 // COALESCE types is read by that type's input function
                 // while the statement is analysed, whether or not the
                 // expression is ever evaluated.
-                if let Some((err, at)) = self.constant_input_error(&bound, &declared) {
+                if let Some((err, at)) = self.constant_input_error(&bound, &declared, None) {
                     let at = sql_fn_params::original_offset(&spans, at);
                     return Some((err, Some(in_body(at))));
                 }
@@ -41848,9 +41941,23 @@ impl PgHandler {
         if walked_first {
             self.catalog_reads(query, &effects.pre);
         }
-        let result = self
+        // Parse analysis reads each untyped string literal a cast or an
+        // operator types with that type's input function (`coerce_type`),
+        // before anything runs: `select 'x'::int ... where false` is 22P02
+        // at the literal though no row reaches it (RP-1810).
+        // Checked once the statement has run: an error it raised comes
+        // from an expression analysis reaches first (`x > 1 and id = 'q'`
+        // is 42883 at the `>`), and a literal a row reached was read then.
+        let result = match self
             .run_typed_inner(query, params, param_types, max_rows)
-            .await;
+            .await
+        {
+            Ok(out) => match self.unreached_literal_error(query, param_types) {
+                Some(err) => Err(err),
+                None => Ok(out),
+            },
+            err => err,
+        };
         // A statement cancelled, or refused in an aborted block, never
         // reached parse analysis.
         let analysed = !matches!(
@@ -59242,7 +59349,7 @@ impl PgHandler {
                 // Analysis reads each string constant a cast or an
                 // operator types, evaluated or not (RP-511), at the
                 // constant.
-                if let Some((mut err, at)) = self.constant_input_error(&query, &declared) {
+                if let Some((mut err, at)) = self.constant_input_error(&query, &declared, None) {
                     if let (PgWireError::UserError(info), Some(start)) =
                         (&mut err, text.find(query.as_str()))
                     {

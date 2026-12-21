@@ -6454,6 +6454,24 @@ def test_boolean_casts_exist_only_for_integer_and_text(home: Path) -> None:
         assert str(ei.value).startswith('invalid input syntax for type boolean: "2021-01-01"')
 
 
+def test_unknown_beside_a_values_column_takes_its_type(home: Path) -> None:
+    """An unknown beside a column of a VALUES list in FROM takes that
+    column's type, as parse analysis resolves the operator: PostgreSQL
+    15.20 lists `prepare p as select k + $1 from (values (1)) s(k)` with
+    `{integer}`, and reads `'x'` in `k + 'x'` as an integer before any row
+    is read (22P02 at the literal, under `where false` too)."""
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("prepare p as select k + $1 from (values (1)) s(k)")
+        cur.execute("select parameter_types::text from pg_prepared_statements")
+        assert cur.fetchall() == [("{integer}",)]
+        cur.execute("select k + '2' from (values (1)) s(k)")
+        assert cur.fetchall() == [(3,)]
+        with pytest.raises(psycopg.errors.InvalidTextRepresentation) as ei:
+            cur.execute("select k + 'x' from (values (1)) s(k) where false")
+        assert ei.value.diag.statement_position == "12"
+
+
 def test_pg_prepared_statements_lists_protocol_prepared_statements(home: Path) -> None:
     """`pg_prepared_statements` shows the connection's NAMED protocol-level
     statements with PostgreSQL 15's columns (16's `result_types` is not one):

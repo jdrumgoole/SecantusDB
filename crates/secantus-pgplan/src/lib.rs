@@ -47530,6 +47530,7 @@ pub fn catalog_param_types_opt(
             tables
                 .iter()
                 .find_map(|t| column_type(t, ColumnRef::Name(&bare)))
+                .or_else(|| subselect_column_type(&parsed, &bare))
         };
         for (node, _, _, _) in parsed.nodes() {
             match node {
@@ -47543,12 +47544,28 @@ pub fn catalog_param_types_opt(
                         | (Some(N::ParamRef(p)), Some(N::ColumnRef(c))) => Some((c, p)),
                         _ => None,
                     };
-                    if let Some((c, p)) = pair {
+                    // `col = any($1)`: the parameter is an array, which
+                    // the column's type is not.
+                    let plain = e.kind == pg_query::protobuf::AExprKind::AexprOp as i32;
+                    if let Some((c, p)) = pair.filter(|_| plain) {
                         let i = usize::try_from(p.number)
                             .ok()
                             .and_then(|n| n.checked_sub(1));
+                        // The column's own type where the operator takes it
+                        // on both sides (a comparison, arithmetic); else the
+                        // one `oper` resolves for it, if any: `int ~~ $1` has
+                        // no operator, so `$1` stays unknown.
+                        let op = e.name.last().and_then(|n| match n.node.as_ref() {
+                            Some(N::String(s)) => Some(s.sval.as_str()),
+                            _ => None,
+                        });
+                        let known_left = matches!(l, Some(N::ColumnRef(_)));
+                        let ty = named_column_type(c).and_then(|t| match op {
+                            Some("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") | None => Some(t),
+                            Some(op) => crate::funcsig::unknown_operand_type(op, &t, known_left),
+                        });
                         if let Some(slot @ None) = i.and_then(|i| inferred.get_mut(i)) {
-                            *slot = named_column_type(c);
+                            *slot = ty;
                         }
                     }
                     // An operand of a known type gives an unknown one the
@@ -47563,6 +47580,9 @@ pub fn catalog_param_types_opt(
                         _ => None,
                     });
                     for (known_left, (this, other)) in [(false, (l, r)), (true, (r, l))] {
+                        if !plain {
+                            continue;
+                        }
                         let Some(N::ParamRef(p)) = this else {
                             continue;
                         };
@@ -47690,6 +47710,53 @@ pub fn catalog_param_types_opt(
         }
     }
     inferred
+}
+
+/// The type of column `name` of a subquery or VALUES list in FROM, where
+/// its first row (or its target) is a numeric constant or a cast:
+/// `k + $1` over `(values (1)) s(k)` makes `$1` an integer, as `k` is
+/// (RP-1810). `None` for anything it cannot type from the tree alone.
+fn subselect_column_type(parsed: &pg_query::protobuf::ParseResult, name: &str) -> Option<String> {
+    let typed = |n: &pg_query::protobuf::Node| match n.node.as_ref()? {
+        N::AConst(c) => numeric_const_type(c),
+        N::TypeCast(tc) => tc.type_name.as_ref().map(type_name_of),
+        _ => None,
+    };
+    parsed.nodes().into_iter().find_map(|(node, _, _, _)| {
+        let pg_query::NodeRef::RangeSubselect(rs) = node else {
+            return None;
+        };
+        let Some(N::SelectStmt(sel)) = rs.subquery.as_deref()?.node.as_ref() else {
+            return None;
+        };
+        let aliases: Vec<&str> = rs
+            .alias
+            .as_ref()
+            .map(|a| {
+                a.colnames
+                    .iter()
+                    .filter_map(|c| match c.node.as_ref() {
+                        Some(N::String(s)) => Some(s.sval.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let by_alias = aliases.iter().position(|a| *a == name);
+        if let Some(Some(N::List(row))) = sel.values_lists.first().map(|r| r.node.as_ref()) {
+            return typed(row.items.get(by_alias?)?);
+        }
+        let targets: Vec<&pg_query::protobuf::ResTarget> = sel
+            .target_list
+            .iter()
+            .filter_map(|t| match t.node.as_ref() {
+                Some(N::ResTarget(rt)) => Some(&**rt),
+                _ => None,
+            })
+            .collect();
+        let at = by_alias.or_else(|| targets.iter().position(|rt| rt.name == name))?;
+        typed(targets.get(at)?.val.as_deref()?)
+    })
 }
 
 /// The type a numeric constant has (`make_const`): `integer` within int4,
