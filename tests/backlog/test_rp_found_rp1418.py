@@ -554,10 +554,10 @@ def test_an_insert_select_of_fewer_columns_through_a_rule(rust_pg: Any) -> None:
     assert got == [(1, None)]
 
 
-@pytest.mark.backlog("RP-1723")
+@pytest.mark.backlog_fixed("RP-1723")
 def test_a_locking_cursor_locks_a_row_as_it_is_fetched(rust_pg: Any) -> None:
     """DECLARE locks no row, and FETCH the ones it returns: only they take
-    an xid. Here the cursor's rows are locked before the first FETCH."""
+    an xid. The cursor's rows were locked before the first FETCH."""
     with rust_pg.connect() as c:
         c.execute("drop table if exists w1418")
         c.execute("create table w1418 (a int primary key)")
@@ -565,3 +565,31 @@ def test_a_locking_cursor_locks_a_row_as_it_is_fetched(rust_pg: Any) -> None:
         declare = "declare w cursor for select * from w1418 for update"
         got = [_after(c, declare), _after(c, declare, "fetch w")]
     assert got == [(False, 0), (True, 1)]
+
+
+@pytest.mark.backlog_fixed("RP-1723")
+def test_a_locking_cursor_leaves_unfetched_rows_unlocked(rust_pg: Any) -> None:
+    """After FETCH 1 another session can lock the row not fetched yet, but
+    not the fetched one (55P03 under NOWAIT), as on PostgreSQL 15.20."""
+    with rust_pg.connect() as c, rust_pg.connect() as other:
+        c.execute("drop table if exists v1723")
+        c.execute("create table v1723 (a int primary key)")
+        c.execute("insert into v1723 values (1), (2), (3)")
+        c.execute("begin")
+        try:
+            c.execute("declare v cursor for select * from v1723 order by a for update")
+            assert c.execute("fetch 1 from v").fetchall() == [(1,)]
+            got = []
+            for a in (1, 2):
+                other.execute("begin")
+                try:
+                    other.execute(f"select * from v1723 where a = {a} for update nowait")
+                    got.append(None)
+                except psycopg.Error as e:
+                    got.append(e.sqlstate)
+                finally:
+                    other.execute("rollback")
+            assert got == ["55P03", None]
+            assert c.execute("fetch all from v").fetchall() == [(2,), (3,)]
+        finally:
+            c.execute("rollback")

@@ -1695,6 +1695,30 @@ impl PgHandler {
         count: i64,
         is_move: bool,
     ) -> PgWireResult<()> {
+        let Some(pos) = self
+            .cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .filter(|c| !c.failed)
+            .map(|c| c.pos)
+        else {
+            return Ok(());
+        };
+        self.fill_pending_rows(name, direction, count, is_move)?;
+        // The rows it reaches are locked as the executor returns them
+        // (`ExecLockRows`, RP-1723).
+        let (_, hi) = fetch_reach(pos, direction, count);
+        self.lock_cursor_rows(name, hi)
+    }
+
+    fn fill_pending_rows(
+        &self,
+        name: &str,
+        direction: secantus_pgplan::FetchDirection,
+        count: i64,
+        is_move: bool,
+    ) -> PgWireResult<()> {
         let pos = {
             let cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
             // A SCROLL cursor that projects a row again when it reads it
@@ -1736,6 +1760,33 @@ impl PgHandler {
         (out, ids)
     }
 
+    /// Run `f` with the row locks of the query it starts recorded rather
+    /// than taken, when `armed`, for the FETCHes that reach each row to
+    /// take (`lock_cursor_rows`, RP-1723).
+    fn with_cursor_row_locks<T>(
+        &self,
+        armed: bool,
+        f: impl FnOnce() -> T,
+    ) -> (T, Option<crate::CursorRowLocks>) {
+        if !armed {
+            return (f(), None);
+        }
+        let previous = self
+            .cursor_row_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(None);
+        let out = f();
+        let locks = std::mem::replace(
+            &mut *self
+                .cursor_row_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            previous,
+        );
+        (out, locks.flatten())
+    }
+
     /// Compute cursor `name`'s pending rows up to row `upto` (1-based), or
     /// all of them. The cursor lock is not held while they are computed: a
     /// row's select list may call a function that reads a cursor. An error
@@ -1760,11 +1811,17 @@ impl PgHandler {
             };
             (pending, wanted, cursor.current_of.is_some())
         };
-        let (pulled, ids) = self.with_cursor_ids(ids, || self.pull_rows(pending, wanted));
+        let starts = pending.is_unstarted();
+        let ((pulled, ids), row_locks) = self.with_cursor_row_locks(starts, || {
+            self.with_cursor_ids(ids, || self.pull_rows(pending, wanted))
+        });
         let mut cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cursor) = cursors.get_mut(name) else {
             return pulled.failure.map_or(Ok(()), Err);
         };
+        if row_locks.is_some() {
+            cursor.row_locks = row_locks;
+        }
         if let Some(schema) = pulled.schema {
             cursor.schema = schema;
         }
@@ -2216,12 +2273,16 @@ impl PgHandler {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(name)
                 .is_some_and(|c| c.current_of.is_some());
-            let (started, ids) =
-                self.with_cursor_ids(armed, || self.start_pending(*query, capture_typed));
+            let ((started, ids), row_locks) = self.with_cursor_row_locks(true, || {
+                self.with_cursor_ids(armed, || self.start_pending(*query, capture_typed))
+            });
             let mut cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
             let Some(cursor) = cursors.get_mut(name) else {
                 return;
             };
+            if row_locks.is_some() {
+                cursor.row_locks = row_locks;
+            }
             if let Some(schema) = started.schema {
                 cursor.schema = schema;
             }
@@ -2376,6 +2437,7 @@ impl PgHandler {
             returning: false,
             reproject: None,
             sources: Vec::new(),
+            row_locks: None,
         }))
     }
 

@@ -5433,6 +5433,10 @@ pub struct PgHandler {
     /// Armed with `cursor_capture` by a DECLARE over a simply updatable
     /// scan: each output row's stored `_id`, for `WHERE CURRENT OF`.
     cursor_ids: std::sync::Arc<Mutex<Option<Vec<Bson>>>>,
+    /// Armed (`Some`) while a cursor's query runs: its row locks are
+    /// recorded here rather than taken, for its FETCHes to take
+    /// (`CursorState::row_locks`, RP-1723).
+    cursor_row_locks: std::sync::Arc<Mutex<Option<Option<CursorRowLocks>>>>,
     /// Armed while a cursor's rows are computed from a select list that
     /// calls a VOLATILE function: each row's source, kept so a re-read
     /// projects it again (RP-962).
@@ -5832,6 +5836,23 @@ struct CursorState {
     /// The source row behind each row of `rows`, from `base`, while
     /// `reproject` is set.
     sources: Vec<Document>,
+    /// The row locks of a `FOR UPDATE` / `FOR SHARE` query not taken yet:
+    /// PostgreSQL's `ExecLockRows` locks each row as the executor returns
+    /// it, so DECLARE locks none and a FETCH (or MOVE) only the rows it
+    /// reaches (RP-1723).
+    row_locks: Option<CursorRowLocks>,
+}
+
+/// The row locks a cursor's run left to its FETCHes (`CursorState::row_locks`).
+pub(crate) struct CursorRowLocks {
+    /// The query's own table, and the lock it takes on it.
+    table: Option<(String, secantus_pgplan::RowLock)>,
+    /// The tables a `FOR UPDATE OF` names in a join.
+    targets: Vec<secantus_pgplan::LockTarget>,
+    /// The row behind each row of the result, in order.
+    docs: Vec<Document>,
+    /// How many of `docs` are locked already.
+    done: usize,
 }
 
 /// What `project_stream_into` projects a cursor's source rows with: a row
@@ -6168,6 +6189,7 @@ impl PgHandler {
             cursor_capture: std::sync::Arc::new(Mutex::new(None)),
             cursor_run: AtomicBool::new(false),
             cursor_ids: std::sync::Arc::new(Mutex::new(None)),
+            cursor_row_locks: std::sync::Arc::new(Mutex::new(None)),
             cursor_sources: std::sync::Arc::new(Mutex::new(None)),
             session_serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -42684,6 +42706,7 @@ impl PgHandler {
                                 returning: false,
                                 reproject: None,
                                 sources: Vec::new(),
+                                row_locks: None,
                             },
                         );
                     if holdable {
@@ -42792,6 +42815,7 @@ impl PgHandler {
                             returning: false,
                             reproject: None,
                             sources: Vec::new(),
+                            row_locks: None,
                         },
                     );
                 if holdable {
@@ -42852,6 +42876,7 @@ impl PgHandler {
                         returning: false,
                         reproject: None,
                         sources: Vec::new(),
+                        row_locks: None,
                     },
                 );
             if holdable {
@@ -47664,6 +47689,23 @@ impl PgHandler {
         if max_rows > 0 {
             docs.truncate(max_rows);
         }
+        // A cursor's run leaves its locks to the FETCHes that reach each
+        // row (`ExecLockRows`, RP-1723).
+        if row_lock.is_some() || !targets.is_empty() {
+            let mut armed = self
+                .cursor_row_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(slot @ None) = armed.as_mut() {
+                *slot = Some(CursorRowLocks {
+                    table: row_lock.map(|lock| (sel.table.clone(), lock)),
+                    targets,
+                    docs: docs.clone(),
+                    done: 0,
+                });
+                return Ok((docs, def));
+            }
+        }
         if let Some(lock) = row_lock {
             self.lock_selected_rows(&sel.table, &docs, lock)?;
         }
@@ -47860,6 +47902,36 @@ impl PgHandler {
     /// The rows `docs` of `table` are locked: `heap_lock_tuple` puts the
     /// locker's xid on each version, so the transaction needs one
     /// (`xids::lock_rows`).
+    /// Take the row locks cursor `name`'s run left (`CursorState::row_locks`)
+    /// on its rows up to row `upto` (1-based), or all of them: the rows a
+    /// FETCH or MOVE reaches, as `ExecLockRows` locks each row the
+    /// executor returns (RP-1723).
+    pub(crate) fn lock_cursor_rows(&self, name: &str, upto: Option<i64>) -> PgWireResult<()> {
+        let (table, targets, docs) = {
+            let mut cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(locks) = cursors.get_mut(name).and_then(|c| c.row_locks.as_mut()) else {
+                return Ok(());
+            };
+            let end = upto.map_or(locks.docs.len(), |h| {
+                usize::try_from(h).unwrap_or(0).min(locks.docs.len())
+            });
+            if end <= locks.done {
+                return Ok(());
+            }
+            let docs = locks.docs[locks.done..end].to_vec();
+            locks.done = end;
+            (locks.table.clone(), locks.targets.clone(), docs)
+        };
+        if let Some((table, lock)) = table {
+            self.lock_selected_rows(&table, &docs, lock)?;
+        }
+        for t in &targets {
+            let base = self.lock_target_rows(t, &docs)?;
+            self.lock_selected_rows(&t.table, &base, t.lock)?;
+        }
+        Ok(())
+    }
+
     fn note_rows_locked(
         &self,
         table: &str,
