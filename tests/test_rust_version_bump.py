@@ -174,3 +174,29 @@ def test_a_stale_install_command_is_reported(tmp_path: Path) -> None:
     (tmp_path / "README.md").write_text("cargo install secantus-pg --version 0.0.1\n")
     found = mod.doc_mismatches("pg", repo=tmp_path, crates=crates)
     assert len(found) == 1 and found[0].startswith("README.md:1: names 0.0.1")
+
+
+def test_the_admin_console_is_installed_at_the_mongodb_line_version(tmp_path: Path) -> None:
+    """`secantus-admin` is a pre-release like the server it administers, so
+    its install command names a version, and that version moves with the
+    MongoDB line. A bare `cargo install secantus-admin` takes the empty
+    `0.0.0` crate that claims the name."""
+    mod = _load()
+    readme = (REPO / "crates" / "secantus-admin" / "README.md").read_text(encoding="utf-8")
+    assert f"cargo install secantus-admin --version {mod.current_version()}" in readme
+
+    crates = _copy_manifests(tmp_path)
+    old = mod.current_version(crates)
+    page = tmp_path / "README.md"
+    page.write_text(
+        f"cargo install secantus-admin --version {old}\n"
+        f"cargo install secantus-mdb --version {old}\n"
+    )
+    assert mod.doc_mismatches("mdb", repo=tmp_path, crates=crates) == []
+    assert mod.bump_docs(old, "9.9.9-beta.1", "mdb", repo=tmp_path) == [page]
+    assert page.read_text() == (
+        "cargo install secantus-admin --version 9.9.9-beta.1\n"
+        "cargo install secantus-mdb --version 9.9.9-beta.1\n"
+    )
+    stale = mod.doc_mismatches("mdb", repo=tmp_path, crates=crates)
+    assert len(stale) == 2 and all("names 9.9.9-beta.1" in s for s in stale)

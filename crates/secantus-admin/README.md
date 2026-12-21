@@ -7,7 +7,7 @@ over the MongoDB wire protocol, as a driver does, and serves web pages for
 browsing and administering it.
 
 ```bash
-cargo install secantus-admin
+cargo install secantus-admin --version 0.5.3-beta.200   # a pre-release: cargo needs the version
 secantus-mdb-admin mongodb://127.0.0.1:27017
 # admin console on http://127.0.0.1:53212/?t=TOKEN
 ```
