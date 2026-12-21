@@ -1,7 +1,7 @@
 """RP-1353's mixed arrays, and the tests of the divergences found while
 working it (a view column over an array of a domain had no `pg_attribute`
-row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623, and RP-1627; open:
-RP-1624 to RP-1626, and RP-1628.
+row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623, RP-1625, RP-1626 and RP-1627; open:
+RP-1624 and RP-1628.
 
 The expected answers were measured on 2026-12-01 on a private, freshly
 initdb'd PostgreSQL 15.20 cluster, over `_SETUP`.
@@ -240,8 +240,8 @@ def test_domain_array_concatenated_with_its_base_array(conn: psycopg.Connection)
     assert got == [("{1,5}", "integer[]")]
 
 
-# The element prints bare on PostgreSQL; here as `(u1353.dd)::integer`.
-@pytest.mark.backlog("RP-1626")
+# The element printed bare on PostgreSQL, and here as `(u1353.dd)::integer`.
+@pytest.mark.backlog_fixed("RP-1626")
 def test_viewdef_of_a_domain_element_appended(conn: psycopg.Connection) -> None:
     got = [
         _view(conn, "select array_append(ad, dd) as x from u1353"),
@@ -250,6 +250,24 @@ def test_viewdef_of_a_domain_element_appended(conn: psycopg.Connection) -> None:
     assert got == [
         (["dint1353[]"], "SELECT array_append(u1353.ad, u1353.dd) AS x FROM u1353;"),
         (["dint1353[]"], "SELECT (u1353.ad || u1353.dd) AS x FROM u1353;"),
+    ]
+
+
+# The mirror: with the base's element among them, the common type is the
+# base, and the array of the domain is relabelled to the base's array.
+@pytest.mark.backlog_fixed("RP-1626")
+def test_viewdef_of_a_base_element_appended_to_a_domain_array(
+    conn: psycopg.Connection,
+) -> None:
+    got = [
+        _view(conn, f"select {e} as x from u1353")[1]
+        for e in ("array_append(ad, k)", "ad || k", "k || ad", "ad || ad")
+    ]
+    assert got == [
+        "SELECT array_append((u1353.ad)::integer[], u1353.k) AS x FROM u1353;",
+        "SELECT ((u1353.ad)::integer[] || u1353.k) AS x FROM u1353;",
+        "SELECT (u1353.k || (u1353.ad)::integer[]) AS x FROM u1353;",
+        "SELECT (u1353.ad || u1353.ad) AS x FROM u1353;",
     ]
 
 

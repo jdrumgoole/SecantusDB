@@ -5013,12 +5013,6 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       element the domain's CHECK refuses is returned.
       Verify: tests/backlog/test_rp_found_rp1353.py::test_union_of_a_domain_array_and_its_base_array
       Backlog-ID: RP-1624
-- [ ] **`pg_get_viewdef` relabels a domain element appended to its own
-      array.** `array_append(ad, dd)` and `ad || dd` print as written on
-      PostgreSQL 15.20, with `u.dd` bare, as `anycompatible` resolves to
-      the domain; here they print `(u.dd)::integer`.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_viewdef_of_a_domain_element_appended
-      Backlog-ID: RP-1626
 - [ ] **A `VALUES` list is evaluated whole, past a LIMIT.**
       `select x from (values (1::dpos), ((-1)::dpos)) v(x) limit 1` is `1`
       on PostgreSQL 15.20, whose Values Scan evaluates each row as it is

@@ -32028,6 +32028,21 @@ fn rewrite_domain_typeof(
                 }
             }
             Some(N::TypeCast(tc)) => changed |= relabel_own_domain_cast(tc, &scope),
+            // `||` over an array is `anycompatible(array)`: its type is the
+            // operands' element type when it is one type, a domain kept
+            // (`dint[] || dint` is `dint[]`, PostgreSQL 15.20), so a domain
+            // operand is typed as its domain, not its base.
+            Some(N::AExpr(e))
+                if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprOp)
+                    && operator_name(e) == Ok("||") =>
+            {
+                for side in [e.lexpr.as_deref_mut(), e.rexpr.as_deref_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    changed |= cast_domain_column(side, &scope);
+                }
+            }
             _ => {}
         }
         Ok(())
