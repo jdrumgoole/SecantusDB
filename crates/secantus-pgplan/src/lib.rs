@@ -5487,7 +5487,7 @@ fn array_subscript(
         let i = match idx
             .uidx
             .as_deref()
-            .map(|n| const_value(n, params))
+            .map(|n| subscript_value(n, params))
             .transpose()?
         {
             None | Some(Bson::Null) => return Ok(Bson::Null),
@@ -5531,9 +5531,18 @@ fn array_subscript(
     let bound = |n: Option<&pg_query::protobuf::Node>, dim: usize| -> Result<Option<i64>> {
         let Some(n) = n else { return Ok(None) };
         let rebase = 1 - lower.get(dim).copied().unwrap_or(1);
-        Ok(match const_value(n, params)? {
+        Ok(match subscript_value(n, params)? {
             Bson::Null => None,
-            v => Some(arrays::subscript_index(&v)? + shift + rebase),
+            // `transformContainerSubscripts` reports a subscript that will
+            // not coerce to `int4` at the subscript.
+            v => Some(
+                arrays::subscript_index(&v).inspect_err(|_| {
+                    if let Some(loc) = expr_location(n) {
+                        set_error_location(loc);
+                    }
+                })? + shift
+                    + rebase,
+            ),
         })
     };
     let mut subs = Vec::with_capacity(indirection.len());
@@ -5829,6 +5838,22 @@ pub fn error_unpositioned() -> bool {
 }
 
 /// Record where the error about to be raised points.
+/// One subscript's value. An untyped string literal is coerced to `int4`
+/// by its input function, as `transformContainerSubscripts` coerces an
+/// `unknown` subscript: `arr['1']` is element 1 and `arr['x']` is 22P02 at
+/// the literal. A typed value is left to `subscript_index`.
+fn subscript_value(n: &pg_query::protobuf::Node, params: &[Bson]) -> Result<Bson> {
+    use pg_query::protobuf::{a_const::Val, node::Node as N};
+    if let Some(N::AConst(c)) = n.node.as_ref() {
+        if let Some(Val::Sval(s)) = c.val.as_ref() {
+            return cast_value(Bson::String(s.sval.clone()), "integer").inspect_err(|_| {
+                set_error_location(c.location);
+            });
+        }
+    }
+    const_value(n, params)
+}
+
 pub fn set_error_location(location: i32) {
     if location >= 0 {
         ERROR_UNPOSITIONED.with(|u| u.set(false));

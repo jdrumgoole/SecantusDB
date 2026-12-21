@@ -272,11 +272,28 @@ def test_pg_get_viewdef_of_a_users_function(dsn: str) -> None:
     assert got == _printed("fi1352(t1352.k) AS x")
 
 
-@pytest.mark.backlog("RP-1609")
+@pytest.mark.backlog_fixed("RP-1609")
 def test_an_untyped_literal_array_subscript(dsn: str) -> None:
+    """An untyped literal subscript was coerced to `int4`, as 15.20 does."""
     with psycopg.connect(dsn, autocommit=True) as c:
         got = [_ask(c, f"select arr[{s}] from t1352") for s in ("'1'", "'x'")]
     assert got == [[(10,)], ("22P02", 'invalid input syntax for type integer: "x"')]
+
+
+@pytest.mark.backlog_fixed("RP-1609")
+def test_array_subscript_errors_are_placed(dsn: str) -> None:
+    """15.20 places a bad literal and a non-integer subscript at the subscript."""
+    got = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in ("select arr['x'] from t1352", "select arr[txt] from t1352"):
+            try:
+                c.execute(q)
+                got.append(None)
+            except psycopg.Error as e:
+                got.append((e.sqlstate, e.diag.statement_position))
+        rows = _ask(c, "select arr['1':'2'], arr[' 2 '] from t1352")
+    assert got == [("22P02", "12"), ("42804", "12")]
+    assert rows == [([10, 20], 20)]
 
 
 @pytest.mark.backlog("RP-1610")

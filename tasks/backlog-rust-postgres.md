@@ -6777,14 +6777,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **An untyped literal is not an array subscript.** `select arr['1']
-      from t` is 42804 `array subscript must have type integer`; 15.20
-      coerces the literal to `integer` and answers the element, and
-      `arr['x']` is 22P02 `invalid input syntax for type integer: "x"` at
-      the literal. Both are decided from the value here
-      (`arrays::subscript_index`), not from the subscript's type.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_an_untyped_literal_array_subscript
-      Backlog-ID: RP-1609
 - [ ] **`pg_get_expr` of a DEFAULT that was folded prints its value.**
       `default (array[4, 5])[2]` reads back as `5`, `default array[4, 5]`
       as `'{4,5}'::integer[]` and `default coalesce(null, 3)` as `3`;
