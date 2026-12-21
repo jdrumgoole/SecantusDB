@@ -75,6 +75,8 @@ _ADMIN = re.compile(r"admin console on (http://[^/\s]+)/\?t=(\S+)")
 # The seeded storage directory is a temp path; show users the path they
 # would actually see in a deployment instead.
 DISPLAY_STORAGE_PATH = "/var/lib/secantus"
+#: What the script's own clients give as their operating system's version.
+DISPLAY_OS_VERSION = "0"
 
 
 # --------------------------------------------------------------------------
@@ -960,8 +962,26 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _neutral_client_metadata() -> None:
+    """The driver puts this machine into every connection's handshake, and
+    the server's log, which the Logs page shows, keeps it: the operating
+    system's build and the tool the script was run from. Neither belongs
+    in a committed picture, so the script's clients say neither."""
+    from pymongo import pool_options
+
+    for name, _ in getattr(pool_options, "_AGENT_ENV_VARS", ()):
+        os.environ.pop(name, None)
+    generic = getattr(pool_options, "_GENERIC_AGENT_ENV_VAR", None)
+    if generic:
+        os.environ.pop(generic, None)
+    described = getattr(pool_options, "_METADATA", {}).get("os")
+    if isinstance(described, dict) and "version" in described:
+        described["version"] = DISPLAY_OS_VERSION
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    _neutral_client_metadata()
 
     if args.list:
         for shot in SHOTS:
