@@ -151,6 +151,7 @@ impl PgHandler {
 
         // Each serial or identity column's CREATE SEQUENCE goes first: the
         // relation, then its `pg_sequence` row.
+        self.debug_serial_sequences("CREATE TABLE", &def.name, &def.columns);
         self.catalog_steps(2 * sequences);
         // `heap_create_with_catalog`; `StoreConstraints` makes the relation
         // visible before it stores what the parents gave.
@@ -186,11 +187,15 @@ impl PgHandler {
         // from the table's `pg_class` row.
         if Self::toast_relid(def).is_some() && !partitioned {
             self.catalog_steps(4);
+            if self.debug_reaches_client(crate::client_messages::DEBUG1) {
+                self.debug_toast_index_built(def);
+            }
         }
         // Each sequence's ALTER SEQUENCE ... OWNED BY.
         self.catalog_steps(sequences);
         if partition_of.is_none() {
             self.catalog_steps(2 * own_indexes);
+            self.debug_indexes_made(&def.name, &[], Some("CREATE TABLE /"));
         }
         // Each FOREIGN KEY: its constraint, then its four RI triggers, the
         // last of which the next change shares a command id with. The first

@@ -5293,20 +5293,29 @@ answers all pass on that cluster.
 - [ ] **Some of the backend's own DEBUG messages are missing.** Sent: the
       transaction trace (DEBUG5), the Parse and Bind messages (DEBUG2),
       `RangeVarGetRelidExtended`'s `relation "x" does not exist` (DEBUG1)
-      for a query's relation and a DROP's, and `reportDependentObjects`'
-      `drop auto-cascades to X` (DEBUG2), from `findDependentObjects`'
-      walk of `pg_depend` (`dependency.rs`). Still different from
-      PostgreSQL 15.20:
-      - an index build's lines at DEBUG1 (`CREATE TABLE / PRIMARY KEY will
-        create implicit index "t_pkey" for table "t"`, `building index
-        "t_pkey" on table "t" serially`, `index "t_pkey" can safely use
-        deduplication`), a serial column's `CREATE TABLE will create
-        implicit sequence "t_a_seq" for serial column "t.a"`, and ALTER
-        TABLE's `verifying table "t"` are not sent;
-      - `to_regclass('nosuch')` and `ALTER TABLE IF EXISTS nosuch` report
-        the relation at DEBUG1 there and not here, and so does a statement
-        a PL/pgSQL block or function runs, with that statement as the
-        report's internal query and the block's CONTEXT;
+      for a query's relation, a DROP's and `to_regclass`',
+      `reportDependentObjects`' `drop auto-cascades to X` (DEBUG2), from
+      `findDependentObjects`' walk of `pg_depend` (`dependency.rs`), and
+      at DEBUG1 a serial or identity column's `CREATE TABLE will create
+      implicit sequence`, a constraint's `CREATE TABLE / PRIMARY KEY will
+      create implicit index` (`ALTER TABLE / ADD UNIQUE ...`), and each
+      `building index "x" on table "t" serially` with a B-tree's
+      deduplication verdict, for CREATE TABLE, CREATE INDEX, ALTER TABLE's
+      new constraint, TRUNCATE and REINDEX TABLE / INDEX
+      (`index_build_debug.rs`). Still different from PostgreSQL 15.20:
+      - a partition's indexes (`create table p1 partition of p ...`,
+        `create index on p (a)`, a partitioned table's TRUNCATE) are not
+        reported; nor are the builds of a rewrite (ALTER TABLE's `rewriting
+        table "t"` and its index builds, as `add column s serial` makes),
+        VACUUM FULL or CLUSTER, ALTER TABLE's `verifying table "t"`, or a
+        build that requests parallel workers (`with request for N parallel
+        workers`); `create table ... (like t including indexes)` announces
+        its indexes as `CREATE TABLE /` where PostgreSQL says `ALTER TABLE
+        / ADD`;
+      - `ALTER TABLE IF EXISTS nosuch` reports the relation at DEBUG1
+        there and not here, and so does a statement a PL/pgSQL block or
+        function runs, with that statement as the report's internal query
+        and the block's CONTEXT;
       - a DROP's objects are reported in oid order, and this server
         derives the oids of defaults (`attrdef_oid`), of some constraints
         and of the RI triggers from names, so those lines come out of

@@ -42945,6 +42945,16 @@ thread_local! {
     /// wire layer drains them into NoticeResponses.
     static PLAN_WARNINGS: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The relations `to_regclass` looked for and did not find, as
+    /// written (`schema.name` or `name`): `RangeVarGetRelidExtended` with
+    /// `missing_ok` reports each at DEBUG1 (RP-1420).
+    static MISSING_RELATIONS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The relations `to_regclass` did not find since the last call.
+pub fn take_missing_relations() -> Vec<String> {
+    MISSING_RELATIONS.with(|m| std::mem::take(&mut *m.borrow_mut()))
 }
 
 /// Install the session user for the statements that follow on this thread.
@@ -54398,8 +54408,16 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 Bson::String(name) => match resolve_regclass(&name) {
                     Ok(oid) => regclass_value(oid),
                     // `RangeVarGetRelid` with `missing_ok`: no such
-                    // relation, or no such schema, is NULL.
-                    Err(Error::UndefinedTable(_) | Error::Sqlstate("3F000", _)) => Bson::Null,
+                    // relation, or no such schema, is NULL, reported at
+                    // DEBUG1 under the name as written.
+                    Err(Error::UndefinedTable(_) | Error::Sqlstate("3F000", _)) => {
+                        if let Ok(parts) = split_relation_name(&name) {
+                            let n = parts.len();
+                            let written = parts[n.saturating_sub(2)..].join(".");
+                            MISSING_RELATIONS.with(|m| m.borrow_mut().push(written));
+                        }
+                        Bson::Null
+                    }
                     Err(e) => return Err(e),
                 },
                 _ => Bson::Null,

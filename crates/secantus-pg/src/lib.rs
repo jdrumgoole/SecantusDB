@@ -94,6 +94,7 @@ mod heap;
 mod heap_page;
 mod heap_store;
 mod ident;
+mod index_build_debug;
 mod info_columns;
 mod join_analyze;
 mod join_order;
@@ -22384,8 +22385,14 @@ impl PgHandler {
             Some(n) => n.clone(),
             None => {
                 // PostgreSQL's ChooseRelationName: `<table>_<cols>_idx`, then
-                // a number appended until it is free.
-                let cols: Vec<&str> = ci.columns.iter().map(|(c, _)| c.as_str()).collect();
+                // a number appended until it is free. The columns are
+                // `ChooseIndexColumnNames`', the INCLUDE ones after the keys.
+                let cols: Vec<&str> = ci
+                    .columns
+                    .iter()
+                    .map(|(c, _)| c.as_str())
+                    .chain(ci.include.iter().map(String::as_str))
+                    .collect();
                 let table = secantus_pgplan::schemas::split_key(&def.name).1;
                 let base = format!("{table}_{}_idx", cols.join("_"));
                 let mut candidate = base.clone();
@@ -43815,6 +43822,9 @@ impl PgHandler {
     }
 
     fn collect_planner_warnings(&self) {
+        for name in secantus_pgplan::take_missing_relations() {
+            self.debug_relation_missing(&name, None);
+        }
         for (sqlstate, message) in secantus_pgplan::take_warnings() {
             self.queue_notice(ErrorInfo::new("WARNING".into(), sqlstate, message));
         }
@@ -53153,6 +53163,7 @@ impl PgHandler {
                     self.btree_reindex(&table)?;
                 } else {
                     self.btree_built(&table, &indexes_before)?;
+                    self.debug_indexes_made(&table, &indexes_before, Some("ALTER TABLE / ADD"));
                 }
                 // Building an index records the heap's size, as CREATE
                 // INDEX does (`index_update_stats`): an index the statement
@@ -57385,6 +57396,7 @@ impl PgHandler {
                 // The build estimates the heap as it stood, then
                 // `index_update_stats` records its size (RP-956).
                 self.btree_built(&table, &before)?;
+                self.debug_indexes_made(&table, &before, None);
                 self.record_relstats(&table, false)?;
                 // The build read the heap: a sequential scan (RP-070).
                 let rows = self
@@ -58957,6 +58969,11 @@ impl PgHandler {
                     };
                     for t in &named {
                         self.btree_reindex(t)?;
+                        // REINDEX DATABASE also rebuilds the catalogs'
+                        // indexes, which this server does not keep.
+                        if command == "REINDEX" {
+                            self.debug_indexes_rebuilt(t);
+                        }
                     }
                     // Each index takes a new file (`reindex_index`).
                     if !indexes.is_empty()
@@ -58975,6 +58992,7 @@ impl PgHandler {
                             .map(|ix| (ix.table.name.clone(), ix.name));
                         if let Some((t, name)) = owner {
                             self.btree_reindex_one(&t, &name)?;
+                            self.debug_index_rebuilt(&t, &name);
                         }
                     }
                 }
@@ -60469,6 +60487,7 @@ impl PgHandler {
                     // live and dead tuples count from nothing (RP-070).
                     self.reset_heap(table)?;
                     self.btree_truncated(table)?;
+                    self.debug_indexes_rebuilt(table);
                     self.stat_truncated(table);
                     if self
                         .lookup(table)
