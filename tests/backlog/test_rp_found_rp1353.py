@@ -230,8 +230,8 @@ def test_union_of_a_domain_array_and_its_base_array(conn: psycopg.Connection) ->
     ]
 
 
-# `anycompatiblearray` reduces the domain to its base; here `dint1353[]`.
-@pytest.mark.backlog("RP-1625")
+# `anycompatiblearray` reduced the domain to its base; it was `dint1353[]`.
+@pytest.mark.backlog_fixed("RP-1625")
 def test_domain_array_concatenated_with_its_base_array(conn: psycopg.Connection) -> None:
     conn.execute("insert into u1353 (k, dd) values (5, 1)")
     got = conn.execute(

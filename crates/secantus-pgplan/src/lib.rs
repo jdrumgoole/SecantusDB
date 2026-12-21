@@ -37647,6 +37647,25 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                     // / `array_prepend`, typed as the array; a vector is its
                     // element's array (RP-601).
                     if let Some(t) = l.iter().chain(r.iter()).find(|t| t.ends_with("[]")) {
+                        // `anycompatible(array)` (`select_common_type_from_oids`):
+                        // the elements' type when every one is the same, a
+                        // domain kept; otherwise their bases' common type
+                        // (`dint[] || int[]` is `integer[]`, RP-1625).
+                        let elems: Vec<&str> = l
+                            .iter()
+                            .chain(r.iter())
+                            .map(|t| t.strip_suffix("[]").unwrap_or(t))
+                            .filter(|t| *t != "unknown")
+                            .collect();
+                        if elems.len() == 2 && elems[0] != elems[1] {
+                            let base = |t: &str| {
+                                crate::domains::domain_base(t).unwrap_or_else(|| t.to_string())
+                            };
+                            if let Some(c) = optype::select_common(&base(elems[0]), &base(elems[1]))
+                            {
+                                return format!("{c}[]");
+                            }
+                        }
                         (*t).clone()
                     } else if let Some(e) = l
                         .iter()
