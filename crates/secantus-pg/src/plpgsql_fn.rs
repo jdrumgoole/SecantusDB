@@ -755,8 +755,7 @@ pub fn static_queries(create_sql: &str) -> Option<Vec<String>> {
                             0 => q.to_string(),
                             // An assignment, `target := value`.
                             3..=5 => {
-                                let (_, value) =
-                                    q.split_once(":=").or_else(|| q.split_once('='))?;
+                                let (_, value) = split_assignment(q)?;
                                 format!("SELECT {value}")
                             }
                             _ => format!("SELECT {q}"),
@@ -774,6 +773,12 @@ pub fn static_queries(create_sql: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     walk(&f, &mut out)?;
     Some(out)
+}
+
+/// An assignment's value: the text after its `:=` or `=` (PL/pgSQL's
+/// `assign_operator` takes either), or all of it when it has neither.
+fn assigned_value(text: &str) -> &str {
+    split_assignment(text).map_or(text, |(_, r)| r)
 }
 
 /// An assignment statement's text split at its `:=` (or `=`) into the
@@ -1961,7 +1966,7 @@ fn expr_position(text: &str, raw: &str, sql: &str, at: usize) -> Option<usize> {
     }
     // The part of `text` the query holds: all of it, or an assignment's
     // value (`x := <value>`, which may be wrapped in a cast to `x`'s type).
-    let part = [text, text.split_once(":=").map_or("", |(_, r)| r.trim())]
+    let part = [text, split_assignment(text).map_or("", |(_, r)| r.trim())]
         .into_iter()
         .find(|p| !p.is_empty() && raw.contains(*p))?;
     let in_raw = raw_c.len() - raw[raw.find(part)?..].chars().count();
@@ -2845,11 +2850,7 @@ impl Interp<'_> {
         let (text, mode) =
             expr_query(e).ok_or_else(|| PlError::new("XX000", "an expression without a query"))?;
         let body = match mode {
-            3 | 4 => text
-                .split_once(":=")
-                .map_or(text, |(_, r)| r)
-                .trim()
-                .to_string(),
+            3 | 4 => assigned_value(text).trim().to_string(),
             _ => text.to_string(),
         };
         self.eval_body(body, text, mode)
@@ -2871,7 +2872,7 @@ impl Interp<'_> {
             .filter(|(_, mode)| *mode != 0)
             .and_then(|(text, mode)| {
                 let body = match mode {
-                    3 | 4 => text.split_once(":=").map_or(text, |(_, r)| r).trim(),
+                    3 | 4 => assigned_value(text).trim(),
                     _ => text,
                 };
                 self.expression_type(body)
@@ -2930,11 +2931,7 @@ impl Interp<'_> {
         let (text, mode) =
             expr_query(e).ok_or_else(|| PlError::new("XX000", "an expression without a query"))?;
         let body = match mode {
-            3 | 4 => text
-                .split_once(":=")
-                .map_or(text, |(_, r)| r)
-                .trim()
-                .to_string(),
+            3 | 4 => assigned_value(text).trim().to_string(),
             _ => text.to_string(),
         };
         self.eval_typed_body(ty, body, text, mode)
@@ -3410,7 +3407,7 @@ impl Interp<'_> {
         if secantus_pgplan::domains::user_domain(ty).is_none() {
             if let Some((text, mode)) = expr_query(e) {
                 let body = match mode {
-                    3 | 4 => text.split_once(":=").map_or(text, |(_, r)| r).trim(),
+                    3 | 4 => assigned_value(text).trim(),
                     _ => text,
                 };
                 return self.eval_typed_body(Some(ty.to_string()), body.to_string(), text, mode);
@@ -3419,7 +3416,7 @@ impl Interp<'_> {
         let v = self.eval(e)?;
         let bound = expr_query(e).and_then(|(text, mode)| {
             let body = match mode {
-                3 | 4 => text.split_once(":=").map_or(text, |(_, r)| r).trim(),
+                3 | 4 => assigned_value(text).trim(),
                 _ => text,
             };
             self.bind(&format!("SELECT {body}")).ok()
@@ -3453,7 +3450,7 @@ impl Interp<'_> {
         if !matches!(v, Bson::Null) && secantus_pgplan::record_values(&v).is_none() {
             let (text, mode) = expr_query(e)
                 .ok_or_else(|| PlError::new("XX000", "an expression without a query"))?;
-            let body = text.split_once(":=").map_or(text, |(_, r)| r).trim();
+            let body = assigned_value(text).trim();
             let src = self
                 .expression_type(body)
                 .unwrap_or_else(|| "text".to_string());
@@ -4965,5 +4962,21 @@ mod rp573_declarations {
         assert_eq!(declared_type_offset(body, &d(1, "Y", "nosuch ")), Some(44));
         assert_eq!(declared_type_offset(body, &d(2, "a", "nosuch")), Some(71));
         assert_eq!(declared_type_offset(body, &d(1, "z", "nosuch")), None);
+    }
+}
+
+#[cfg(test)]
+mod assignment_operator {
+    use super::*;
+
+    /// `=` is an assignment operator as `:=` is, and a `=` inside a
+    /// subscript or the value is not the one that splits.
+    #[test]
+    fn assigned_value_takes_either_operator() {
+        assert_eq!(assigned_value("x := 5").trim(), "5");
+        assert_eq!(assigned_value("x = 5").trim(), "5");
+        assert_eq!(assigned_value("new.a = 42").trim(), "42");
+        assert_eq!(assigned_value("x[(a = b)::int] = a = b").trim(), "a = b");
+        assert_eq!(assigned_value("x := a = b").trim(), "a = b");
     }
 }

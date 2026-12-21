@@ -6463,15 +6463,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1376.py`.
 
-- [ ] **A PL/pgSQL assignment written with `=` assigns the comparison.**
-      `x = 5` (and `new.a = 42` in a trigger) is evaluated as the boolean
-      `x = 5` and assigned: `x int` gets 22P02 `invalid input syntax for
-      type integer: "f"`, and a trigger's `new.a = 42` leaves `a` NULL.
-      PostgreSQL 15.20 takes `=` as `:=` (`assign_operator` in pl_gram.y).
-      `split_assignment` in `plpgsql_fn.rs` splits at either, but `eval`,
-      `assign_field`, `eval_output` and `assign_record` strip only `:=`.
-      Verify: tests/backlog/test_rp_found_rp1376.py::test_plpgsql_assignment_with_equals
-      Backlog-ID: RP-1852
 - [ ] **A relation cannot be moved into `pg_catalog`.** `alter table s.c
       set schema pg_catalog` is 0A000 `moving a relation into schema
       "pg_catalog" is not supported` here; PostgreSQL 15.20 moves it for

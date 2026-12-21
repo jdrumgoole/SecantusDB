@@ -288,9 +288,9 @@ def test_unique_index_named_without_schema(dsn: str) -> None:
     assert got[2] == [("u_a_key",), ("u_b_c_key",), ("u_c_key",)]
 
 
-@pytest.mark.backlog("RP-1852")
+@pytest.mark.backlog_fixed("RP-1852")
 def test_plpgsql_assignment_with_equals(dsn: str) -> None:
-    """`=` is PL/pgSQL's assignment operator as `:=` is."""
+    """`=` was taken as PL/pgSQL's assignment operator, as `:=` is."""
     got = answers(
         dsn,
         [
