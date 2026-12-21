@@ -7238,13 +7238,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       Verify: tests/backlog/test_rp_found_rp1313.py::test_two_bounds_alike_but_for_their_blanks
       Backlog-ID: RP-1589
 
-- [ ] **EXPLAIN does not price BETWEEN SYMMETRIC or a range against ANY.** `b between symmetric 19 and 15` and `b >= any(array[1900])` print
-      `(cost=0.00..0.00 rows=0 width=0)`; 15.20 says `(cost=0.00..51.00
-      rows=5)` and `(cost=0.00..33.50 rows=101)` (`scalararraysel`). A
-      `char(n)` column is the same.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_symmetric_or_any_range_is_priced
-      Backlog-ID: RP-1591
-
 - [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
       with a Bind value, `explain select b from t where c >= $1` prints
       the `Seq Scan` alone, priced; 15.20 prints the value below it,

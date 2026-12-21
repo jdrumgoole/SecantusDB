@@ -65,6 +65,11 @@ pub enum Qual {
     /// `col NOT IN (...)` of this many values (`<> ALL`): never an index
     /// qual.
     NotIn(usize),
+    /// `col < ANY (...)` (or `<=`, `>`, `>=`; `true` for a lower bound) of
+    /// an array of this many elements: an index qual a B-tree scans once
+    /// an element (`num_sa_scans`), costing half an operator an element
+    /// a row.
+    RangeIn(bool, usize),
 }
 
 /// From this many elements a constant `IN` / `NOT IN` list is a hashed
@@ -170,7 +175,9 @@ fn qual_cost<'a>(quals: impl Iterator<Item = &'a (String, Qual)>) -> f64 {
         .map(|(f, q)| {
             let own = match q {
                 Qual::In(n, _) | Qual::NotIn(n) if *n >= HASHED_SAOP => 2.0 * CPU_OPERATOR_COST,
-                Qual::In(n, _) | Qual::NotIn(n) => CPU_OPERATOR_COST * *n as f64 * 0.5,
+                Qual::In(n, _) | Qual::NotIn(n) | Qual::RangeIn(_, n) => {
+                    CPU_OPERATOR_COST * *n as f64 * 0.5
+                }
                 Qual::Filter(ops) => CPU_OPERATOR_COST * ops,
                 Qual::IsNull(_) => 0.0,
                 _ => CPU_OPERATOR_COST,
@@ -203,8 +210,8 @@ fn column_selectivity<'a>(quals: impl Iterator<Item = &'a Qual>, ndistinct: f64)
             Qual::Ne => sel *= 1.0 - eq,
             Qual::Filter(_) | Qual::IsNull(_) | Qual::NotIn(_) => {}
             Qual::In(_, n) => sel *= (eq * *n as f64).min(1.0),
-            Qual::Range(true) => lower = true,
-            Qual::Range(false) => upper = true,
+            Qual::Range(true) | Qual::RangeIn(true, _) => lower = true,
+            Qual::Range(false) | Qual::RangeIn(false, _) => upper = true,
         }
     }
     match (lower, upper) {
@@ -414,13 +421,15 @@ fn index_cost_loops(
     let iq: Vec<&Qual> = iq.into_iter().chain(later_quals).collect();
     let mut num_sa = 1.0;
     for q in &iq {
-        if let Qual::In(n, _) = q {
+        if let Qual::In(n, _) | Qual::RangeIn(_, n) = q {
             if *n > 1 {
                 num_sa *= *n as f64;
             }
         }
     }
-    let saop = iq.iter().any(|q| matches!(q, Qual::In(..)));
+    let saop = iq
+        .iter()
+        .any(|q| matches!(q, Qual::In(..) | Qual::RangeIn(..)));
     let unique_eq =
         index.unique && !index.hash && !saop && iq.iter().any(|q| matches!(q, Qual::Eq));
     let mut nit = if unique_eq {

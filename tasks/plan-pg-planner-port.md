@@ -406,6 +406,19 @@ element for ANY and ALL alike, an index qual only for ANY of a B-tree
 operator, `btcostestimate`'s `num_sa_scans`, and the executor's bound
 from `_bt_preprocess_array_keys` (`a < ANY (3, 5)` is `a < 5`).
 
+**PR 8 (2026-12-21).** The ScalarArrayOpExpr above, built:
+- **The node.** `lower_scalar_array` puts it beside its comparisons as a
+  `$comment` (`ScalarArrayOpExpr ANY < 2`), and `clausesel` reads it as
+  one `WhereClause::ScalarArray`; `= ANY` / `<> ALL` stay `In` /
+  `NotIn`.
+- **The estimate.** `scalararraysel` gives its selectivity.
+- **The cost.** `Qual::RangeIn` is an `ANY` of a B-tree ordering operator:
+  an index qual with `num_sa_scans`.
+- **The drawing.** `qual_column` names its column.
+
+The executor's index bound is the storage router's, and its rows were
+right before and after.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

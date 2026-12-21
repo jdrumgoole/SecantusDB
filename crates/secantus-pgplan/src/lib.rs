@@ -57440,6 +57440,7 @@ fn lower_scalar_array(
         .collect::<Result<Vec<_>>>()?;
     let mut nonnull = Vec::new();
     let mut saw_null = false;
+    let length = elems.len();
     for el in elems {
         let el = reg_oid_operand(el);
         if el == Bson::Null {
@@ -57448,6 +57449,10 @@ fn lower_scalar_array(
             nonnull.push(el);
         }
     }
+    // Any other operator than `= ANY` and `<> ALL` is lowered to one
+    // comparison an element; the planner reads the node it was from the
+    // marker (`scalar_array_node`).
+    let node = |doc: Document| scalar_array_node(doc, is_any, &op, length);
     if is_any {
         // ANY: a NULL element cannot help; an empty (or all-NULL) array matches
         // nothing. An empty one stays a clause on its column, an empty
@@ -57480,12 +57485,12 @@ fn lower_scalar_array(
             .collect();
         if mql == "$ne" {
             // Each `$ne` arm already carries its own not-null guard.
-            return Ok(doc! { "$or": clauses });
+            return Ok(node(doc! { "$or": clauses }));
         }
-        return Ok(doc! { "$and": [
+        return Ok(node(doc! { "$and": [
             doc! { "$or": clauses },
             doc! { &field: { "$ne": Bson::Null } },
-        ]});
+        ]}));
     }
     // ALL: a NULL element makes it unsatisfiable; an empty array is vacuously
     // true (every row, including a NULL column).
@@ -57516,7 +57521,26 @@ fn lower_scalar_array(
         .map(|v| scalar_filter(def, &field, mql, v))
         .collect();
     arms.push(doc! { &field: { "$ne": Bson::Null } });
-    Ok(doc! { "$and": arms })
+    Ok(node(doc! { "$and": arms }))
+}
+
+/// The marker [`scalar_array_node`] puts beside a ScalarArrayOpExpr's
+/// lowered comparisons.
+pub const SCALAR_ARRAY_MARK: &str = "ScalarArrayOpExpr";
+
+/// `doc`, the comparisons `col op ANY / ALL (array)` is lowered to, with
+/// the node itself beside them as a `$comment` (a clause every row
+/// passes): `ScalarArrayOpExpr ANY < 2` for an array of two elements,
+/// NULLs counted. The planner prices and plans the node as PostgreSQL
+/// does (`scalararraysel`, an index qual for ANY of a B-tree operator),
+/// not as the comparisons' AND or OR.
+fn scalar_array_node(doc: Document, any: bool, op: &str, length: usize) -> Document {
+    let op = if op == "!=" { "<>" } else { op };
+    let quantifier = if any { "ANY" } else { "ALL" };
+    doc! {
+        "$and": [doc],
+        "$comment": format!("{SCALAR_ARRAY_MARK} {quantifier} {op} {length}"),
+    }
 }
 
 /// A `regtype` / `regclass` operand, reduced to the OID a stored column holds.
