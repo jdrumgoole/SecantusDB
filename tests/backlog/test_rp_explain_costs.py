@@ -27510,12 +27510,125 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # An index's quals in the WHERE's order, not the Filter's cost order
     # (RP-1787), measured on 15.20.
     "an index cond keeps the where's order": (
-        "RP-1787",
+        "RP-1787:fixed",
         _ANALYSED,
         "explain select * from k where a in (1, 2, 3) and a < 10",
         [
             "Index Scan using k_pkey on k  (cost=0.28..16.86 rows=1 width=7)",
             "  Index Cond: ((a = ANY ('{1,2,3}'::integer[])) AND (a < 10))",
+        ],
+    ),
+    # The same clauses written the other way round print the other way
+    # round: an index column's clauses are `baserestrictinfo`'s, as
+    # written (RP-1787), measured on 15.20.
+    "an index cond keeps the where's order when the cheaper is first": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a < 10 and a in (1, 2, 3)",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..16.86 rows=1 width=7)",
+            "  Index Cond: ((a < 10) AND (a = ANY ('{1,2,3}'::integer[])))",
+        ],
+    ),
+    "an index cond keeps two bounds as written": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a > 2 and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.42 rows=7 width=7)",
+            "  Index Cond: ((a > 2) AND (a < 10))",
+        ],
+    ),
+    "an index cond keeps two bounds as written the other way": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a < 10 and a > 2",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.42 rows=7 width=7)",
+            "  Index Cond: ((a < 10) AND (a > 2))",
+        ],
+    ),
+    "an index cond keeps a null test where it was written": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a is not null and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.46 rows=9 width=7)",
+            "  Index Cond: ((a IS NOT NULL) AND (a < 10))",
+        ],
+    ),
+    # `= ANY` of an untyped literal is of the column's array type
+    # (`make_scalar_array_op`), an index qual and printed folded (RP-1804),
+    # measured on 15.20.
+    "an any of an untyped array over the key is its index cond": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{1,2}')",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{1,2}'::integer[]))",
+        ],
+    ),
+    "an any of an untyped text array is a filter of its type": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where b = any('{v1,v2}')",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=200 width=7)",
+            "  Filter: (b = ANY ('{v1,v2}'::text[]))",
+        ],
+    ),
+    # An empty `= ANY` selects nothing (`scalararraysel`), one row after
+    # the clamp, and costs no operator a row.
+    "an any of an empty array selects one row and costs nothing": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from e where a = any('{}'::int[])",
+        [
+            "Seq Scan on e  (cost=0.00..15.00 rows=1 width=7)",
+            "  Filter: (a = ANY ('{}'::integer[]))",
+        ],
+    ),
+    # `predtest` reads an `= ANY` of a constant array as the OR of its
+    # elements' equalities: an empty one is FALSE and proves any filter,
+    # and `{1,2}` proves `a <> 7` but not `a <> 2`.
+    "an index cond of an empty any proves the filter": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{}'::int[]) and b <> 'x'",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..4.30 rows=1 width=7)",
+            "  Index Cond: (a = ANY ('{}'::integer[]))",
+        ],
+    ),
+    "an index cond of an any proves what each element proves": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{1,2}') and a <> 7",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{1,2}'::integer[]))",
+        ],
+    ),
+    "an index cond of an any leaves what an element does not prove": (
+        "RP-1804:fixed",
+        _ANALYSED,
+        "explain select * from k where a = any('{1,2}') and a <> 2",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..12.59 rows=2 width=7)",
+            "  Index Cond: (a = ANY ('{1,2}'::integer[]))",
+            "  Filter: (a <> 2)",
+        ],
+    ),
+    # A `column = constant` joins an equivalence class and is put back
+    # after the column's other clauses (`generate_base_implied_equalities`).
+    "an index cond puts a constant equality after the column's other clauses": (
+        "RP-1787:fixed",
+        _ANALYSED,
+        "explain select * from k where a = 5 and a < 10",
+        [
+            "Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)",
+            "  Index Cond: ((a < 10) AND (a = 5))",
         ],
     ),
     # A DESC index read backwards for an ascending order (RP-1788),

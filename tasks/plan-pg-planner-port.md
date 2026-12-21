@@ -384,6 +384,28 @@ port reads is also filled for the same statement with a residual added,
 which the old planner still draws. The single-table aggregates read them
 too. A channel is deleted in the slice that routes its last reader.
 
+**Base-rel items, PR 7 (2026-12-21).** Slice 1 closes family 5 and
+family 3's single-table items one mechanism at a time. This PR prints an
+index column's conditions in `baserestrictinfo`'s order (RP-1787), makes
+an `= ANY` of a constant array an index qual (RP-1804), prices an empty
+`= ANY` as `scalararraysel` does, and gives `predtest` the OR an `= ANY`
+of a constant array is. Its probe found a wrong answer on `main`, fixed
+here: an untyped array over an integer primary key was read as text.
+
+It also found what PR 8 takes: every `ANY` / `ALL` with an operator other
+than `= ANY` and `<> ALL` is planned by both planners as its separate
+comparisons. `a < ANY (array[3, 5])` over a key is a BitmapOr where
+PostgreSQL 15.20 reads one Index Scan (`Index Cond: (a < ANY (...))`,
+`0.28..12.66 rows=6`); `a = ALL (...)` and `a < ALL (...)` are index scans
+where it reads a Seq Scan (`17.50 rows=1`); `a > ALL ('{3,5}')` is 995
+rows where it estimates 992. The port needs the node itself: a lowered
+form that keeps the ScalarArrayOpExpr (`$comment` is a clause the matcher
+passes, so it can carry it beside the evaluable form), `scalararraysel`
+with its disjoint estimate, `cost_qual_eval`'s half an operator an
+element for ANY and ALL alike, an index qual only for ANY of a B-tree
+operator, `btcostestimate`'s `num_sa_scans`, and the executor's bound
+from `_bt_preprocess_array_keys` (`a < ANY (3, 5)` is `a < 5`).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

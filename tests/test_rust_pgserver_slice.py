@@ -657,6 +657,30 @@ def test_scalar_array_any_all(home: Path) -> None:
         assert exc.value.diag.sqlstate == "42883"
 
 
+def test_an_untyped_array_over_an_integer_key_is_read_as_integers(home: Path) -> None:
+    """`id <op> ANY / ALL ('{...}')` over an integer primary key.
+
+    The key is stored as `_id`, and the untyped literal's element type was
+    looked up under the column's name, missed, and parsed as `text`: every
+    comparison met strings, and `= ANY` returned no row, `<> ALL` every
+    row. Each answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    with _Server(home) as server, server.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE ak (id int PRIMARY KEY, s text)")
+        cur.execute("INSERT INTO ak SELECT g, 's' || g FROM generate_series(1, 6) g")
+        for where, want in [
+            ("id = any('{1,3}')", [1, 3]),
+            ("id <> all('{1,3}')", [2, 4, 5, 6]),
+            ("id < any('{2,4}')", [1, 2, 3]),
+            ("id = all('{3,3}')", [3]),
+            ("id > all('{5,2}')", [6]),
+            ("id = any('{}')", []),
+        ]:
+            cur.execute(f"SELECT id FROM ak WHERE {where} ORDER BY id")
+            assert [r[0] for r in cur.fetchall()] == want, where
+
+
 def test_client_encoding_transcodes_both_directions(home: Path) -> None:
     """`client_encoding` is honoured on the way IN as well as OUT.
 

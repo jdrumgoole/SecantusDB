@@ -4314,6 +4314,11 @@ pub struct ExplainOptions {
     /// `Filter` print it: each AND conjunct's text and, for an index-usable
     /// one, the column it constrains.
     pub scan_quals: Vec<(String, Option<String>)>,
+    /// Each of `scan_quals`' position in the relation's `baserestrictinfo`
+    /// (`scan_quals` itself is in `order_qual_clauses`' order): the order
+    /// an index column's clauses take in its `Index Cond` (RP-1787). Empty
+    /// where not known.
+    pub scan_qual_ranks: Vec<usize>,
     /// Each of `scan_quals`' `OR` conjuncts, by its text: per arm, that
     /// arm's conjuncts as `scan_quals` holds them, for a BitmapOr's Bitmap
     /// Index Scans (RP-378).
@@ -14711,6 +14716,7 @@ fn plan_explain_statement_options(
         summary: false,
         format: "text".into(),
         scan_quals: Vec::new(),
+        scan_qual_ranks: Vec::new(),
         scan_or_arms: Vec::new(),
         scan_in_lengths: Vec::new(),
         scan_array_quals: None,
@@ -14997,9 +15003,12 @@ fn plan_explain_statement_options(
         sublinks
     };
     cancel::check()?;
-    let scan_quals = ruleutils::with_init_plans(&init_sublinks, || {
-        explain_scan_quals(&query, lookup).unwrap_or_default()
-    });
+    let (scan_quals, scan_qual_ranks): (Vec<_>, Vec<_>) =
+        ruleutils::with_init_plans(&init_sublinks, || {
+            explain_scan_quals(&query, lookup).unwrap_or_default()
+        })
+        .into_iter()
+        .unzip();
     cancel::check()?;
     options.scan_alias = scan_alias(&query);
     options.cte_scan_qual = explain_cte_scan_qual(&query, lookup);
@@ -15283,6 +15292,7 @@ fn plan_explain_statement_options(
         }
     }
     options.scan_quals = scan_quals;
+    options.scan_qual_ranks = scan_qual_ranks;
     options.scan_or_arms = scan_or_arms;
     options.setop_quals = setop_quals;
     options.join_conds = join_conds;
@@ -57291,12 +57301,10 @@ fn lower_scalar_array(
             .ok_or_else(|| Error::Parse("ANY/ALL with no array operand".into()))?,
         params,
     )?;
-    let elem_type = def
-        .columns
-        .iter()
-        .find(|c| c.name == field)
-        .map(|c| c.pg_type.as_str())
-        .unwrap_or("text");
+    // The column by its stored field: a primary key is stored as `_id`,
+    // and read under its name its untyped array was parsed as text and
+    // matched nothing (`a = any('{1,2}')` over the key returned no row).
+    let elem_type = field_type(def, &field).unwrap_or("text");
     if elem_type == "jsonb" || field_type(def, &field) == Some("jsonb") {
         return Err(Error::Unsupported("a jsonb comparison".into()));
     }
@@ -57395,7 +57403,13 @@ fn lower_scalar_array(
     }
     if is_any {
         // ANY: a NULL element cannot help; an empty (or all-NULL) array matches
-        // nothing.
+        // nothing. An empty one stays a clause on its column, an empty
+        // `$in`, which matches nothing either, NULL included: the planner
+        // prices it as `scalararraysel` does, a selectivity of 0 and no
+        // operator a row.
+        if nonnull.is_empty() && !saw_null {
+            return Ok(doc! { &field: { "$in": [] } });
+        }
         if nonnull.is_empty() {
             return Ok(match_nothing());
         }
@@ -60478,11 +60492,13 @@ fn explain_series_scan(
     Some(((alias, filter), qual))
 }
 
-/// A statement over ONE relation: its WHERE's conjuncts for EXPLAIN.
+/// A statement over ONE relation: its WHERE's conjuncts for EXPLAIN, each
+/// with its position in the relation's `baserestrictinfo`
+/// ([`ruleutils::explain_conjuncts_ranked`]).
 fn explain_scan_quals(
     query: &N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
-) -> Option<Vec<(String, Option<String>)>> {
+) -> Option<Vec<(ruleutils::PrintedConjunct, usize)>> {
     let (table, where_clause) = scan_where(query)?;
     let mut def = match scanned_cte_def(query, &table, lookup) {
         Some(def) => def,
@@ -60492,7 +60508,12 @@ fn explain_scan_quals(
     if let Some(alias) = scan_alias(query) {
         def.name = alias;
     }
-    ruleutils::explain_conjuncts(where_clause, &def)
+    Some(
+        ruleutils::explain_conjuncts_ranked(where_clause, &def)?
+            .into_iter()
+            .map(|((printed, _), rank)| (printed, rank))
+            .collect(),
+    )
 }
 
 /// The WHERE of a SELECT over one of its own CTEs that PostgreSQL does
@@ -60676,7 +60697,7 @@ mod rp350_const_classes {
         let quals = explain_scan_quals(&query, &lookup)
             .unwrap_or_default()
             .into_iter()
-            .map(|(text, _)| text)
+            .map(|((text, _), _)| text)
             .collect();
         (gates, quals)
     }

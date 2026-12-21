@@ -475,8 +475,15 @@ pub fn conjunction(
             WhereClause::In(f, values) | WhereClause::NotIn(f, values) => {
                 let i = at(f)?;
                 let keys: Vec<Vec<u8>> = values.iter().map(|v| key(i, v)).collect::<Option<_>>()?;
+                // An empty array (`scalararraysel`): the OR over no element
+                // of `= ANY` selects nothing, the AND of `<> ALL` everything.
                 if keys.is_empty() {
-                    return None;
+                    others.push(if matches!(item, WhereClause::In(..)) {
+                        0.0
+                    } else {
+                        1.0
+                    });
+                    continue;
                 }
                 others.push(if matches!(item, WhereClause::In(..)) {
                     columns[i].in_sel(&keys)?

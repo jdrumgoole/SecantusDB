@@ -2582,8 +2582,24 @@ impl<'a> Printer<'a> {
                 if !matches!(op.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=") {
                     return None;
                 }
-                let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+                let (l, mut r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
                 let lt = self.typ(l)?;
+                // An untyped literal on the right is the array of the
+                // operator's right input, resolved against an unknown
+                // (`make_scalar_array_op`), and folded to a constant of
+                // that array type: `n = ANY ('{1,2}'::integer[])`.
+                let cast;
+                if self.typ(r)? == "unknown" {
+                    let (_, input) = Self::compare_coercion(&lt, "unknown")?;
+                    cast = Node {
+                        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                            arg: Some(Box::new(r.clone())),
+                            type_name: Some(crate::type_name_node(&format!("{input}[]"))),
+                            location: -1,
+                        }))),
+                    };
+                    r = &cast;
+                }
                 let at = self.typ(r)?;
                 let elem = at.strip_suffix("[]")?.to_string();
                 let (lw, ew) = Self::compare_coercion(&lt, &elem)?;
@@ -6260,14 +6276,33 @@ pub fn explain_conjuncts(
     )
 }
 
+/// A conjunct as [`explain_conjuncts`] prints it: its text, and the
+/// column an index could take it on.
+pub type PrintedConjunct = (String, Option<String>);
+
 /// A conjunct as [`explain_conjuncts`] prints it, with its [`qual_cost`].
-pub type CostedConjunct = ((String, Option<String>), Option<f64>);
+pub type CostedConjunct = (PrintedConjunct, Option<f64>);
 
 /// [`explain_conjuncts`], each conjunct with its [`qual_cost`].
 pub fn explain_conjuncts_costed(
     where_clause: &pg_query::protobuf::Node,
     def: &TableDef,
 ) -> Option<Vec<CostedConjunct>> {
+    Some(
+        explain_conjuncts_ranked(where_clause, def)?
+            .into_iter()
+            .map(|(costed, _)| costed)
+            .collect(),
+    )
+}
+
+/// [`explain_conjuncts_costed`], each conjunct with its position in the
+/// relation's `baserestrictinfo` ([`qual_permutations`]): an index scan's
+/// `Index Cond` lists a column's clauses in that order, not by cost.
+pub fn explain_conjuncts_ranked(
+    where_clause: &pg_query::protobuf::Node,
+    def: &TableDef,
+) -> Option<Vec<(CostedConjunct, usize)>> {
     let mut parts = Vec::new();
     and_clauses(where_clause, &mut parts);
     parts
@@ -6295,11 +6330,18 @@ pub fn explain_conjuncts_costed(
                 .map(|(p, (text, _))| qual_cost(p, text, &types))
                 .collect();
             let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
-            let order = qual_permutation(&parts, &texts, &types)
-                .unwrap_or_else(|| (0..printed.len()).collect());
+            let (restrict, order) =
+                qual_permutations(&parts, &texts, &types).unwrap_or_else(|| {
+                    let written: Vec<usize> = (0..printed.len()).collect();
+                    (written.clone(), written)
+                });
+            let mut rank = vec![0; printed.len()];
+            for (at, i) in restrict.into_iter().enumerate() {
+                rank[i] = at;
+            }
             order
                 .into_iter()
-                .map(|i| (printed[i].clone(), costs[i]))
+                .map(|i| ((printed[i].clone(), costs[i]), rank[i]))
                 .collect()
         })
 }
@@ -6365,6 +6407,16 @@ fn qual_column(p: &Node) -> Option<String> {
             if e.kind == AExprKind::AexprIn as i32
                 && crate::operator_name(e).ok() == Some("=")
                 && constants(e.rexpr.as_deref()) =>
+        {
+            column(e.lexpr.as_deref())
+        }
+        // `col = ANY (array constant)`: a ScalarArrayOpExpr, which a
+        // B-tree searches by (`amsearcharray`), as it does the IN list
+        // that parses to one (RP-1804).
+        Some(N::AExpr(e))
+            if e.kind == AExprKind::AexprOpAny as i32
+                && crate::operator_name(e).ok() == Some("=")
+                && e.rexpr.as_deref().is_some_and(folded_constant) =>
         {
             column(e.lexpr.as_deref())
         }
@@ -6441,6 +6493,19 @@ fn qual_permutation(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<usize>> {
+    qual_permutations(parts, texts, types).map(|(_, order)| order)
+}
+
+/// [`qual_permutation`], with before it the positions of `parts` as the
+/// relation's `baserestrictinfo` holds them: as written, each class's
+/// clauses moved after the rest, before `order_qual_clauses` sorts them
+/// by cost. That is the order `match_clauses_to_index` gives an index
+/// column's clauses (RP-1787).
+fn qual_permutations(
+    parts: &[std::borrow::Cow<'_, Node>],
+    texts: &[&str],
+    types: &dyn Fn(&str) -> Option<String>,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut keyed = Vec::with_capacity(texts.len());
     // Each class member's key, and whether it is a member of an equality
     // with no constant, whose keys hold no location: a class sharing a
@@ -6465,8 +6530,9 @@ fn qual_permutation(
     }
     // The classes' clauses after the rest, then a stable sort by cost.
     keyed.sort_by_key(|k| k.0);
+    let restrict = keyed.iter().map(|(_, _, i)| *i).collect();
     keyed.sort_by(|a, b| a.1.total_cmp(&b.1));
-    Some(keyed.into_iter().map(|(_, _, i)| i).collect())
+    Some((restrict, keyed.into_iter().map(|(_, _, i)| i).collect()))
 }
 
 /// A printed clause's per-row cost (`cost_qual_eval`) in operators, each

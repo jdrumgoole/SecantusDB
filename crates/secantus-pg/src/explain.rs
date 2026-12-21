@@ -4448,10 +4448,12 @@ pub(crate) fn attach_sort_keys(root: &mut PlanNode, keys: &Option<Vec<String>>) 
 
 /// Put a single-relation statement's WHERE on its scan, as PostgreSQL shows
 /// it: the conjuncts an index scan's key constrains as `Index Cond`, the
-/// rest as `Filter`. A plan with more than one scan is left alone.
+/// rest as `Filter`. A plan with more than one scan is left alone. `ranks`
+/// holds each qual's position in `baserestrictinfo` (empty: as listed).
 pub(crate) fn attach_scan_quals(
     root: &mut PlanNode,
     quals: &[(String, Option<String>)],
+    ranks: &[usize],
     or_arms: &secantus_pgplan::ruleutils::OrArms,
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) {
@@ -4473,7 +4475,7 @@ pub(crate) fn attach_scan_quals(
         return;
     };
     if !or_quals_on_scan(scan, quals, or_arms, index_columns) {
-        quals_on_scan(scan, quals, index_columns);
+        ranked_quals_on_scan(scan, quals, ranks, index_columns);
     }
 }
 
@@ -4761,6 +4763,19 @@ pub(crate) fn quals_on_scan(
     quals: &[(String, Option<String>)],
     index_columns: &dyn Fn(&str) -> Vec<String>,
 ) {
+    ranked_quals_on_scan(scan, quals, &[], index_columns);
+}
+
+/// [`quals_on_scan`], with each qual's position in the relation's
+/// `baserestrictinfo` (`ranks`, parallel to `quals`; empty: as listed):
+/// `match_clauses_to_index` gives an index column its clauses in that
+/// order, which is not the Filter's cost order (RP-1787).
+fn ranked_quals_on_scan(
+    scan: &mut PlanNode,
+    quals: &[(String, Option<String>)],
+    ranks: &[usize],
+    index_columns: &dyn Fn(&str) -> Vec<String>,
+) {
     drop_filter_placeholder(scan);
     // A clause a partial index's predicate implies is neither an index
     // qual nor a filter of its scan (`check_index_predicates`, RP-1412):
@@ -4774,11 +4789,12 @@ pub(crate) fn quals_on_scan(
         .to_string();
     let implied = |text: &String| scan.index_predicate.contains(&unqualify(text, &alias));
     let predicate = scan.index_predicate.clone();
-    let quals: Vec<(String, Option<String>)> = quals
+    let (quals, ranks): (Vec<(String, Option<String>)>, Vec<usize>) = quals
         .iter()
-        .filter(|(text, _)| !implied(text))
-        .cloned()
-        .collect();
+        .enumerate()
+        .filter(|(_, (text, _))| !implied(text))
+        .map(|(i, q)| (q.clone(), ranks.get(i).copied().unwrap_or(i)))
+        .unzip();
     let quals = quals.as_slice();
     let bitmap = scan.name.starts_with("Bitmap Heap Scan on ");
     let index_node = if bitmap {
@@ -4793,14 +4809,15 @@ pub(crate) fn quals_on_scan(
     let (cond, filter): (Vec<(&String, Option<&str>)>, Vec<&String>) = {
         let mut cond = Vec::new();
         let mut filter = Vec::new();
-        let mut keyed: Vec<(usize, &String, Option<&str>)> = Vec::new();
-        for (text, col) in quals {
+        let mut keyed: Vec<((usize, usize), &String, Option<&str>)> = Vec::new();
+        for ((text, col), rank) in quals.iter().zip(&ranks) {
             match col.as_ref().and_then(|c| keys.iter().position(|k| k == c)) {
-                Some(at) => keyed.push((at, text, col.as_deref())),
+                Some(at) => keyed.push(((at, *rank), text, col.as_deref())),
                 None => filter.push(text),
             }
         }
-        // In the index's column order (`fix_indexqual_references` keeps
+        // In the index's column order, and a column's clauses as
+        // `baserestrictinfo` holds them (`fix_indexqual_references` keeps
         // the path's index clauses, which `match_clauses_to_index` lists
         // column by column).
         keyed.sort_by_key(|(at, _, _)| *at);
@@ -9804,7 +9821,7 @@ mod bitmap_scan_tests {
                 vec![("(a = 6)".to_string(), Some("a".to_string()))],
             ],
         )];
-        attach_scan_quals(&mut heap, &quals, &arms, &|_| vec!["a".into()]);
+        attach_scan_quals(&mut heap, &quals, &[], &arms, &|_| vec!["a".into()]);
         assert_eq!(
             heap.details,
             vec![
@@ -9836,7 +9853,7 @@ mod bitmap_scan_tests {
             ("(b = 'v3'::text)".to_string(), None),
         ];
         let columns = |_: &str| vec!["a".to_string(), "c".to_string()];
-        attach_scan_quals(&mut scan, &quals, &Vec::new(), &columns);
+        attach_scan_quals(&mut scan, &quals, &[], &Vec::new(), &columns);
         assert_eq!(
             scan.details,
             vec![("Index Cond".to_string(), "(a < 100)".to_string())]
@@ -9845,7 +9862,7 @@ mod bitmap_scan_tests {
         heap.children
             .push(bitmap_index_scan("q_part", (0.0, 4.22, 10.0, 0)));
         heap.index_predicate = vec!["(b = 'v3'::text)".into()];
-        attach_scan_quals(&mut heap, &quals, &Vec::new(), &columns);
+        attach_scan_quals(&mut heap, &quals, &[], &Vec::new(), &columns);
         assert_eq!(
             heap.details,
             vec![(
@@ -9879,7 +9896,7 @@ mod bitmap_scan_tests {
                 Some("relkind".to_string()),
             ),
         ];
-        attach_scan_quals(&mut heap, &quals, &Vec::new(), &|_| {
+        attach_scan_quals(&mut heap, &quals, &[], &Vec::new(), &|_| {
             vec!["relname".into(), "relnamespace".into()]
         });
         assert_eq!(
@@ -9930,6 +9947,7 @@ mod heap_fetches_tests {
             summary: false,
             format: format.into(),
             scan_quals: Vec::new(),
+            scan_qual_ranks: Vec::new(),
             scan_or_arms: Vec::new(),
             scan_in_lengths: Vec::new(),
             scan_array_quals: None,
