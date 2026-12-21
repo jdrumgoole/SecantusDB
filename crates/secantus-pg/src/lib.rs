@@ -285,6 +285,13 @@ pub(crate) struct UserRange {
     /// the range leaves them.
     pub(crate) multirange_schema: String,
     pub(crate) multirange: String,
+    /// The constructors' schema and the range's and multirange's
+    /// constructor names (bare keys): `DefineRange` names them when the
+    /// range is made, in the range's schema, and renaming or moving either
+    /// type leaves them (PostgreSQL 15.20).
+    pub(crate) constructor_schema: String,
+    pub(crate) constructor: String,
+    pub(crate) multirange_constructor: String,
 }
 
 #[derive(Clone)]
@@ -7712,16 +7719,25 @@ impl PgHandler {
             })
             .collect();
         secantus_pgplan::set_user_multiranges(multiranges);
+        // Constructors that live apart from their type: made in the range's
+        // schema under the names the types had then, which a rename or a
+        // SET SCHEMA of either type leaves.
         secantus_pgplan::set_user_multirange_constructors(
             user_ranges
                 .iter()
-                .filter(|r| r.multirange_schema != r.schema)
-                .map(|r| {
-                    (
-                        Self::type_resolution(&r.schema, &r.multirange),
-                        Self::type_resolution(&r.multirange_schema, &r.multirange),
-                    )
+                .flat_map(|r| {
+                    [
+                        (
+                            Self::type_resolution(&r.constructor_schema, &r.constructor),
+                            Self::type_resolution(&r.schema, &r.name),
+                        ),
+                        (
+                            Self::type_resolution(&r.constructor_schema, &r.multirange_constructor),
+                            Self::type_resolution(&r.multirange_schema, &r.multirange),
+                        ),
+                    ]
                 })
+                .filter(|(c, ty)| c != ty)
                 .collect(),
         );
         // Base types (shell or defined) resolve by name for casts and regtype;
@@ -17083,6 +17099,17 @@ impl PgHandler {
                 .get_str("multirange_schema")
                 .map(str::to_string)
                 .unwrap_or_else(|_| schema.clone());
+            // A row from before the constructors were recorded: the names
+            // the types carry now.
+            let constructor_schema = d
+                .get_str("constructor_schema")
+                .map_or_else(|_| schema.clone(), str::to_string);
+            let constructor = d
+                .get_str("constructor")
+                .map_or_else(|_| name.clone(), str::to_string);
+            let multirange_constructor = d
+                .get_str("multirange_constructor")
+                .map_or_else(|_| multirange.clone(), str::to_string);
             out.push(UserRange {
                 schema,
                 name,
@@ -17090,6 +17117,9 @@ impl PgHandler {
                 subtype,
                 multirange_schema,
                 multirange,
+                constructor_schema,
+                constructor,
+                multirange_constructor,
             });
         }
         out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
@@ -17554,13 +17584,18 @@ impl PgHandler {
     pub(crate) fn range_constructors(&self) -> Vec<RangeConstructor> {
         let mut out = Vec::new();
         for r in self.user_ranges().unwrap_or_default() {
-            let (name, oid, subtype) = (r.name, r.oid, r.subtype);
+            let (name, oid, subtype) = (
+                secantus_pgplan::pgtypes::user_type_catalog_name(&r.constructor).to_string(),
+                r.oid,
+                r.subtype,
+            );
             let sub = secantus_pgplan::pgtypes::oid_of_name(&subtype)
                 .or_else(|| self.type_oid_by_name(&subtype))
                 .unwrap_or(0);
             let multi = oid + Self::MULTIRANGE_TYPE_OID_OFFSET;
             let multi_name =
-                secantus_pgplan::pgtypes::user_type_catalog_name(&r.multirange).to_string();
+                secantus_pgplan::pgtypes::user_type_catalog_name(&r.multirange_constructor)
+                    .to_string();
             // Consecutive, in the order PostgreSQL makes them (an ORDER BY
             // a regprocedure is by oid), in a band of their own.
             let fn_oid = |n: usize| {
@@ -17642,16 +17677,15 @@ impl PgHandler {
     fn range_constructor_rows(&self, def: &TableDef) -> Vec<Document> {
         let field = |n: &str| def.field_of(n);
         let namespaces = self.namespaces();
-        let ranges = self.ranges_with_schema().unwrap_or_default();
+        let ranges = self.user_ranges().unwrap_or_default();
         self.range_constructors()
             .into_iter()
             .map(|(oid, name, args, ret, owner, src, variadic)| {
+                // In the schema the range was made in, wherever it is now.
                 let schema = ranges
                     .iter()
-                    .find(|(_, _, o, _)| {
-                        *o == owner || *o + Self::MULTIRANGE_TYPE_OID_OFFSET == owner
-                    })
-                    .map(|(s, _, _, _)| s.clone())
+                    .find(|r| r.oid == owner || r.oid + Self::MULTIRANGE_TYPE_OID_OFFSET == owner)
+                    .map(|r| r.constructor_schema.clone())
                     .unwrap_or_else(|| "public".into());
                 let ns = namespaces
                     .iter()
@@ -52125,6 +52159,11 @@ impl PgHandler {
                     // SET SCHEMA of the range.
                     "multirange": &multirange,
                     "multirange_schema": &multirange_schema,
+                    // The constructors' names and schema, which nothing
+                    // after this changes.
+                    "constructor_schema": &schema_name,
+                    "constructor": &name,
+                    "multirange_constructor": &multirange,
                 };
                 let bytes = encode_doc(&doc)
                     .map_err(|e| Self::storage_err("could not encode the type", e))?;

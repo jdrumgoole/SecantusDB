@@ -6440,24 +6440,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where not equal over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where range its index serves], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where in list over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class beside a where or over its column], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class with two constants is a one-time false filter], tests/backlog/test_rp_explain_costs.py::test_plan[an expression class constant beside an index on its member]
       Backlog-ID: RP-1347
 
-## Found while working RP-1377 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1377.py`.
-
-- [ ] **A range's constructors are renamed with it.** They are functions
-      `DefineRange` names when the range is made, in the range's schema:
-      after `alter type s.r rename to r2`, PostgreSQL 15.20 still runs
-      `s.r(1, 3)` and lists `r` in `pg_proc`, and `s.r2(1, 3)` is 42883.
-      This server resolves a constructor call by the type's current name
-      (`range_constructor_type`) and lists `pg_proc` from it
-      (`range_constructors`), so the old name is 42883 and the new one
-      runs. The multirange's constructors keep their name the same way
-      through an `alter type ... rename` of the multirange. The names
-      belong in the range's catalog row, as the multirange's name now is.
-      Verify: tests/backlog/test_rp_found_rp1377.py::test_range_constructors_keep_their_names
-      Backlog-ID: RP-1858
-
 ## Found while working RP-1376 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in

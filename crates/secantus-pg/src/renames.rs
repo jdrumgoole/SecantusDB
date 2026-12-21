@@ -657,6 +657,17 @@ impl PgHandler {
         if !doc.contains_key("multirange_schema") {
             doc.insert("multirange_schema", schema);
         }
+        // So do its constructors and its multirange's.
+        if !doc.contains_key("constructor_schema") {
+            doc.insert("constructor_schema", schema);
+        }
+        if !doc.contains_key("constructor") {
+            doc.insert("constructor", bare);
+        }
+        if !doc.contains_key("multirange_constructor") {
+            let m = doc.get_str("multirange").unwrap_or_default().to_string();
+            doc.insert("multirange_constructor", m);
+        }
     }
 
     /// The row of the range whose multirange is `target` (a catalog key):
@@ -679,6 +690,12 @@ impl PgHandler {
                 let mut doc = Document::clone(d);
                 doc.insert("multirange", owner.multirange.as_str());
                 doc.insert("multirange_schema", owner.multirange_schema.as_str());
+                doc.insert("constructor_schema", owner.constructor_schema.as_str());
+                doc.insert("constructor", owner.constructor.as_str());
+                doc.insert(
+                    "multirange_constructor",
+                    owner.multirange_constructor.as_str(),
+                );
                 doc
             }))
     }
