@@ -311,8 +311,8 @@ to work.
 The server answers `mongod`'s own diagnostics, so the tools that monitor a
 `mongod` work: `serverStatus`, `currentOp`, `top`, `dbStats`, `collStats`,
 and the `profile` command with `system.profile`.
-(The [admin web UI](admin.md) is a browser dashboard over the same
-commands; it runs from a source checkout and is not in the PyPI wheel.)
+(The server's own [admin console](admin.md), `--admin-port`, is a browser
+dashboard over the same commands.)
 
 For Prometheus / Datadog, scrape `serverStatus` over the wire on a
 1-second interval and pull the counters you care about:

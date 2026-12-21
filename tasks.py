@@ -949,6 +949,8 @@ def admin(
         "scale": "Device scale factor: 2 for retina PNGs, 1 for half the bytes.",
         "headed": "Show the browser while it drives the UI.",
         "list_pages": "List the page slugs and exit.",
+        "out": "Write the PNGs here instead of docs/screenshots/.",
+        "binary": "The secantusd-mdb to photograph (default: SECANTUSDB_BIN, else the newest).",
     },
 )
 def admin_screenshots(
@@ -957,12 +959,17 @@ def admin_screenshots(
     scale: int = 2,
     headed: bool = False,
     list_pages: bool = False,
+    out: str = "",
+    binary: str = "",
 ) -> None:
-    """Regenerate the admin-UI screenshots in docs/_static/screenshots/.
+    """Regenerate the admin console screenshots in docs/screenshots/.
 
-    Boots a throwaway SecantusDB with a fictional dataset, drives every
-    admin page with Playwright, and writes the PNGs the Sphinx docs, the
-    README and the marketing site all reference.
+    Starts a throwaway ``secantusd-mdb`` with its built-in admin console
+    (``--admin-port 0``) and a fictional dataset, drives every page of the
+    console with Playwright, and writes the PNGs the Sphinx docs, the
+    README and the marketing site all reference. It photographs the
+    console compiled into the binary, so build the binary first
+    (``./inv rust-binary-build``).
 
     **Run this on every release** — the shots are the only part of the
     docs that goes stale invisibly when the UI changes. The
@@ -977,14 +984,16 @@ def admin_screenshots(
         "uv",
         "run",
         "--extra",
-        "admin",
-        "--extra",
         "screenshots",
         "python",
         "scripts/admin_screenshots.py",
     ]
     if list_pages:
         cmd.append("--list")
+    if out:
+        cmd.extend(["--out", f'"{out}"'])
+    if binary:
+        cmd.extend(["--binary", f'"{binary}"'])
     for slug in (s.strip() for s in only.split(",")):
         if slug:
             cmd.extend(["--only", slug])

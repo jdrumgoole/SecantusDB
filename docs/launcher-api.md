@@ -24,7 +24,8 @@ Both serve a real TCP port on `127.0.0.1`; a driver connects as it would to
 ## Signatures
 
 ```python
-MongoServer(storage_path=None, *, port=0, startup_timeout=60.0, embedded=True)
+MongoServer(storage_path=None, *, port=0, startup_timeout=60.0, embedded=True,
+            admin=False, admin_port=None)
 PostgresServer(storage_path=None, *, port=0, startup_timeout=60.0)
 ```
 
@@ -34,6 +35,8 @@ PostgresServer(storage_path=None, *, port=0, startup_timeout=60.0)
 | `port` | TCP port; `0` (the default) picks a free one. Read the port in use from `server.port`. |
 | `startup_timeout` | Seconds to wait for a child process to report that it is listening. Not used by an in-process `MongoServer`, whose start is a library call. |
 | `embedded` (`MongoServer` only) | `True` (the default) runs the server inside this process. `False` runs the bundled `secantusd-mdb` binary as a child process. |
+| `admin` (`MongoServer` only) | `True` also serves the server's [admin console](admin.md) on a free port of `127.0.0.1`, in either mode. `False` (the default) serves none. |
+| `admin_port` (`MongoServer` only) | The console's port; `0` picks a free one. Giving a port turns the console on by itself. A port that cannot be had makes `start()` raise `ServerStartError`. |
 
 ## Members
 
@@ -49,6 +52,9 @@ call `start()` on entry and `stop()` on exit.
 | `output` | A child process's most recent output lines (up to 200), for diagnosing a failure. Always `""` for an in-process `MongoServer`, which writes to your process's stderr. |
 | `embedded` (`MongoServer`) | Whether this server runs in-process. |
 | `uri` (`MongoServer`) | `mongodb://127.0.0.1:<port>/`, for `pymongo` or any MongoDB driver. |
+| `admin_url` (`MongoServer`) | `http://127.0.0.1:<port>/?t=<token>`, the address that opens the admin console, or `None` when none is served. It carries the console's token: treat it as a password. |
+| `admin_address` (`MongoServer`) | The console's `(host, port)`, or `None`. |
+| `admin_token` (`MongoServer`) | The console's token, or `None`: what a script sends as the `X-Admin-Token` header. It is never in `repr(server)`, and `output` holds the binary's `admin console on` line with the token replaced by `<token>`. |
 | `dsn` (`PostgresServer`) | `postgresql://postgres@127.0.0.1:<port>/postgres`, for `psycopg` or any PostgreSQL driver. |
 
 ```python
