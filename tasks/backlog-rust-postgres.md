@@ -5321,16 +5321,6 @@ tests are in `tests/backlog/test_rp_found_rp860.py`.
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster, where
 every test in `tests/backlog/test_rp_found_rp1418.py` passes.
 
-- [ ] **A sequence's CACHE is recorded and not applied.** PostgreSQL
-      gives each session CACHE values at a time (`SeqTable`'s `last` and
-      `cached`), so two sessions taking turns at a CACHE 5 sequence get 1, 6,
-      2, 7; here 1, 2, 3, 4. `sequences::next` is `nextval_internal` for a
-      cache of one; what is missing is the fetch count and the session's
-      table, which `setval`, ALTER SEQUENCE, a new relfilenode and DISCARD
-      SEQUENCES each clear or reset.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_a_sequence_hands_out_its_cache
-      Backlog-ID: RP-1716
-
 - [ ] **A row `INSERT ... ON CONFLICT` skips takes an xid.**
       PostgreSQL checks the arbiter (`ExecCheckIndexConstraints`) before it
       writes anything. Here `insert_on_conflict` stamps the row and inserts

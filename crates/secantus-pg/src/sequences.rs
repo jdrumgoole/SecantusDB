@@ -39,18 +39,36 @@ pub(crate) struct State {
     pub(crate) is_called: bool,
 }
 
-/// `nextval`: the value it returns is the state's new `last_value`, and
-/// the flag says whether it logged. `checkpointed` is whether the sequence
-/// has not been logged since the last checkpoint. `None` past the bound of
-/// a sequence that does not cycle, which is left as it was.
-pub(crate) fn next(state: State, range: Range, checkpointed: bool) -> Option<(State, bool)> {
-    // One value is fetched (`CACHE` is recorded, not applied); when the
-    // sequence was never called that value is `last_value` itself.
-    let needed = i64::from(state.is_called);
-    let logs = state.log_cnt < needed || !state.is_called || checkpointed;
-    let mut value = (!state.is_called).then_some(state.last_value);
+/// What one `nextval_internal` fetch hands the session: the values from
+/// `first` to `last` (its `SeqTable` entry's `last` and `cached`), the
+/// sequence's new row, and whether it logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fetched {
+    pub(crate) state: State,
+    pub(crate) first: i64,
+    pub(crate) last: i64,
+    pub(crate) logs: bool,
+}
+
+/// `nextval_internal` past the session's cache: fetch up to `cache` values
+/// at once. `checkpointed` is whether the sequence has not been logged
+/// since the last checkpoint. `None` past the bound of a sequence that does
+/// not cycle, which is left as it was; a bound reached after the first value
+/// only cuts the fetch short.
+pub(crate) fn next(state: State, range: Range, cache: i64, checkpointed: bool) -> Option<Fetched> {
+    let cache = cache.max(1);
+    let mut fetch = cache;
+    let mut rescnt = 0;
+    let mut result = None;
+    let mut last = state.last_value;
+    // A sequence never called returns `last_value` itself first.
+    if !state.is_called {
+        rescnt = 1;
+        fetch -= 1;
+        result = Some(state.last_value);
+    }
     let mut log = state.log_cnt;
-    let mut fetch = needed;
+    let logs = log < fetch || !state.is_called || checkpointed;
     if logs {
         fetch += SEQ_LOG_VALS;
         log = fetch;
@@ -62,25 +80,84 @@ pub(crate) fn next(state: State, range: Range, checkpointed: bool) -> Option<(St
             .filter(|v| (range.min..=range.max).contains(v));
         at = match stepped {
             Some(v) => v,
-            // The values beyond the one returned are only for the log.
-            None if value.is_some() => break,
+            // The values beyond those returned are only for the log.
+            None if rescnt > 0 => break,
             None if range.cycle && range.increment > 0 => range.min,
             None if range.cycle => range.max,
             None => return None,
         };
         fetch -= 1;
-        if value.is_none() {
+        if rescnt < cache {
             log -= 1;
-            value = Some(at);
+            rescnt += 1;
+            last = at;
+            if rescnt == 1 {
+                result = Some(at);
+            }
         }
     }
-    let state = State {
-        last_value: value?,
-        // Less those there were not to fetch.
-        log_cnt: log - fetch,
-        is_called: true,
-    };
-    Some((state, logs))
+    Some(Fetched {
+        state: State {
+            last_value: last,
+            // Less those there were not to fetch.
+            log_cnt: log - fetch,
+            is_called: true,
+        },
+        first: result?,
+        last,
+        logs,
+    })
+}
+
+/// A session's entry for one sequence (`SeqTableData`): the values it has
+/// fetched and not handed out run from past `last` to `cached`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SessionSeq {
+    pub(crate) last: i64,
+    pub(crate) cached: i64,
+    pub(crate) increment: i64,
+    /// The sequence's storage generation when they were fetched: a new
+    /// relfilenode throws them away (`init_sequence`).
+    pub(crate) filenode: u64,
+}
+
+impl SessionSeq {
+    /// The next cached value, if one is left for this filenode.
+    pub(crate) fn take(&mut self, filenode: u64) -> Option<i64> {
+        if self.filenode != filenode || self.last == self.cached {
+            return None;
+        }
+        self.last += self.increment;
+        Some(self.last)
+    }
+}
+
+/// Each sequence's storage generation, `(store, database, relation)`: what
+/// `pg_class.relfilenode` tells a session's cache. In memory alone, as the
+/// caches are.
+type Filenodes = HashMap<(usize, String, String), u64>;
+
+fn filenodes() -> std::sync::MutexGuard<'static, Filenodes> {
+    static F: OnceLock<Mutex<Filenodes>> = OnceLock::new();
+    F.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sequence's storage generation.
+pub(crate) fn filenode(store: usize, db: &str, relation: &str) -> u64 {
+    filenodes()
+        .get(&(store, db.to_string(), relation.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The sequence has a new relfilenode (`ResetSequence`, a rewriting ALTER
+/// SEQUENCE): every session's cached values for it are gone.
+pub(crate) fn new_filenode(store: usize, db: &str, relation: &str) {
+    *filenodes()
+        .entry((store, db.to_string(), relation.to_string()))
+        .or_default() += 1;
 }
 
 /// A store's checkpoints, and how many there had been when each sequence,
@@ -149,9 +226,9 @@ mod tests {
         let mut s = NEW;
         (0..n)
             .map_while(|_| {
-                let (next, logs) = next(s, range, false)?;
-                s = next;
-                Some((s.last_value, s.log_cnt, logs))
+                let f = next(s, range, 1, false)?;
+                s = f.state;
+                Some((s.last_value, s.log_cnt, f.logs))
             })
             .collect()
     }
@@ -197,14 +274,17 @@ mod tests {
             last_value: -1,
             ..NEW
         };
-        let (one, logs) = next(start, r, false).unwrap();
-        assert_eq!((one.last_value, one.log_cnt, logs), (-1, 3, true));
+        let one = next(start, r, 1, false).unwrap();
+        assert_eq!(
+            (one.state.last_value, one.state.log_cnt, one.logs),
+            (-1, 3, true)
+        );
         let at_end = State {
             last_value: -10,
             log_cnt: 0,
             is_called: true,
         };
-        assert_eq!(next(at_end, r, false), None);
+        assert_eq!(next(at_end, r, 1, false), None);
     }
 
     #[test]
@@ -214,8 +294,40 @@ mod tests {
             log_cnt: 31,
             is_called: true,
         };
-        let (s, logs) = next(s, range(i64::MAX, false), true).unwrap();
-        assert_eq!((s.last_value, s.log_cnt, logs), (13, 32, true));
+        let f = next(s, range(i64::MAX, false), 1, true).unwrap();
+        assert_eq!(
+            (f.state.last_value, f.state.log_cnt, f.logs),
+            (13, 32, true)
+        );
+    }
+
+    /// `create sequence s cache 5`, PostgreSQL 15: the first fetch hands
+    /// out 1..5 and logs 32 past them; the row holds the last one cached.
+    #[test]
+    fn a_fetch_takes_the_cache() {
+        let f = next(NEW, range(i64::MAX, false), 5, false).unwrap();
+        assert_eq!((f.first, f.last, f.logs), (1, 5, true));
+        assert_eq!((f.state.last_value, f.state.log_cnt), (5, 32));
+        let g = next(f.state, range(i64::MAX, false), 5, false).unwrap();
+        assert_eq!((g.first, g.last, g.logs), (6, 10, false));
+        assert_eq!(g.state.log_cnt, 27);
+        // A bound cuts a fetch short.
+        let h = next(NEW, range(3, false), 5, false).unwrap();
+        assert_eq!((h.first, h.last), (1, 3));
+    }
+
+    #[test]
+    fn a_session_hands_out_its_cache_until_a_new_filenode() {
+        let mut e = SessionSeq {
+            last: 1,
+            cached: 3,
+            increment: 1,
+            filenode: 0,
+        };
+        assert_eq!(e.take(0), Some(2));
+        assert_eq!(e.take(1), None);
+        assert_eq!(e.take(0), Some(3));
+        assert_eq!(e.take(0), None);
     }
 
     #[test]

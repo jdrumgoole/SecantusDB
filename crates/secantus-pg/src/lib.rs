@@ -5279,6 +5279,9 @@ pub struct PgHandler {
     /// `currval` before any `nextval` in this session is 55000 even when
     /// another session has advanced it.
     session_currval: Mutex<HashMap<String, i64>>,
+    /// The values this session has fetched from each sequence and not yet
+    /// handed out (`seqhashtab`), by its relation.
+    session_seqs: Mutex<HashMap<String, sequences::SessionSeq>>,
     /// The value this session's most recent `nextval` / `setval` produced,
     /// whichever sequence it was, for `lastval()`.
     session_lastval: Mutex<Option<i64>>,
@@ -6132,6 +6135,7 @@ impl PgHandler {
             prepared: Mutex::new(Vec::new()),
             pending: txn_state::PendingCatalog::default(),
             session_currval: Mutex::new(HashMap::new()),
+            session_seqs: Mutex::new(HashMap::new()),
             session_lastval: Mutex::new(None),
             session_lastval_seq: Mutex::new(None),
             describe_cache: Mutex::new(HashMap::new()),
@@ -40486,7 +40490,32 @@ impl PgHandler {
         }
         self.note_txn_sequence(name);
         self.write_sequence_state(&doc, value, called, "could not set the sequence")?;
+        // This session's cached values are thrown away (`do_setval`);
+        // another session's are not.
+        self.forget_session_sequence(&doc)?;
         Ok(value)
+    }
+
+    /// Throw away what this session has cached of the sequence `doc`
+    /// (`elm->cached = elm->last`).
+    fn forget_session_sequence(&self, doc: &Document) -> PgWireResult<()> {
+        let relation = Self::sequence_relation_of(doc)?;
+        self.session_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&relation);
+        Ok(())
+    }
+
+    /// The sequence `doc` takes a new relfilenode: every session's cached
+    /// values of it are gone.
+    fn new_sequence_filenode(&self, doc: &Document) -> PgWireResult<()> {
+        sequences::new_filenode(
+            Arc::as_ptr(&self.storage) as usize,
+            self.db(),
+            &Self::sequence_relation_of(doc)?,
+        );
+        Ok(())
     }
 
     /// `currval(seq)`: the value this SESSION last drew from it.
@@ -46524,14 +46553,43 @@ impl PgHandler {
         let store = Arc::as_ptr(&self.storage) as usize;
         let needs_wal = self.sequence_needs_wal(&seq);
         let mut checkpointed = !needs_wal || sequences::checkpointed(store, self.db(), &relation);
+        let cache = int("cache").unwrap_or(1);
+        let filenode = sequences::filenode(store, self.db(), &relation);
         let mut logged = false;
+        let mut fetched = false;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
-            match sequences::next(state, range, checkpointed) {
-                Some((next, logs)) => {
-                    state = next;
-                    logged |= logs;
-                    checkpointed &= !(logs && needs_wal);
+            // A value this session fetched already is handed out with no
+            // read or write of the sequence (`nextval_internal`).
+            let cached = self
+                .session_seqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&relation)
+                .and_then(|e| e.take(filenode));
+            if let Some(v) = cached {
+                values.push(v);
+                continue;
+            }
+            match sequences::next(state, range, cache, checkpointed) {
+                Some(f) => {
+                    state = f.state;
+                    fetched = true;
+                    logged |= f.logs;
+                    checkpointed &= !(f.logs && needs_wal);
+                    self.session_seqs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            relation.clone(),
+                            sequences::SessionSeq {
+                                last: f.first,
+                                cached: f.last,
+                                increment: range.increment,
+                                filenode,
+                            },
+                        );
+                    values.push(f.first);
                 }
                 // A DESCENDING sequence runs into its MINIMUM, not its
                 // maximum, and PostgreSQL says so.
@@ -46548,12 +46606,11 @@ impl PgHandler {
                     ))));
                 }
             }
-            values.push(state.last_value);
         }
         if logged {
             self.note_sequence_logged(&seq)?;
         }
-        if !values.is_empty() {
+        if fetched {
             self.write_sequence_row(&seq, state, "could not advance the sequence")?;
         }
         Ok(values)
@@ -50448,7 +50505,7 @@ impl PgHandler {
                                 }
                                 .to_string(),
                             ),
-                            cache: None,
+                            cache: int("cache"),
                             no_min_value: false,
                             no_max_value: false,
                         };
@@ -53266,7 +53323,12 @@ impl PgHandler {
                 self.insert_sequence_catalog(&doc, "could not alter the sequence")?;
                 // The state, in the sequence's own relation: a RESTART
                 // moves it.
+                // The altering session's cache goes whatever changed; a
+                // rewrite (`need_seq_rewrite`) gives the sequence a new
+                // relfilenode, which every other session's cache sees.
+                self.forget_session_sequence(&doc)?;
                 if reallocates {
+                    self.new_sequence_filenode(&doc)?;
                     self.write_sequence_state(
                         &doc,
                         doc.get("last_value").and_then(bson_i64).unwrap_or(1),
@@ -58545,6 +58607,10 @@ impl PgHandler {
                     self.drop_session_temp_tables()?;
                 }
                 if what == "ALL" || what == "SEQUENCES" {
+                    self.session_seqs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     self.session_currval
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -60322,6 +60388,7 @@ impl PgHandler {
                 self.note_txn_sequence(seq);
                 self.write_sequence_state(&doc, start, false, "could not restart the sequence")?;
                 // `ResetSequence` gives it a new relfilenode.
+                self.new_sequence_filenode(&doc)?;
                 self.catalog_steps(1);
             }
         }

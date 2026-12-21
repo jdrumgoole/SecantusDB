@@ -16305,6 +16305,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                                     ("increment", o.increment),
                                     ("min_value", o.min_value),
                                     ("max_value", o.max_value),
+                                    ("cache", o.cache),
                                 ] {
                                     if let Some(v) = v {
                                         d.insert(key, v);
