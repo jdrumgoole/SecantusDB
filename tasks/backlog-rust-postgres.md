@@ -5273,12 +5273,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_a_locking_cursor_locks_a_row_as_it_is_fetched
       Backlog-ID: RP-1723
 
-- [ ] **`pg_stat_activity.client_addr` and `client_port` are NULL.**
-      PostgreSQL shows the connection's. The addresses are on the backend's
-      entry (`BackendEntry::addrs`), which `inet_client_addr()` reads.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_pg_stat_activity_shows_the_client
-      Backlog-ID: RP-1725
-
 ## Found while working RP-1230 (2026-11-30)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
