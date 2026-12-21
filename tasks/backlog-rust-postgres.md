@@ -6777,13 +6777,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **`pg_get_expr` of a DEFAULT that was folded prints its value.**
-      `default (array[4, 5])[2]` reads back as `5`, `default array[4, 5]`
-      as `'{4,5}'::integer[]` and `default coalesce(null, 3)` as `3`;
-      15.20 prints the expression: `(ARRAY[4, 5])[2]`, `ARRAY[4, 5]`,
-      `COALESCE(NULL::integer, 3)`.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_expr_of_a_constant_expression_default
-      Backlog-ID: RP-1610
 - [ ] **EXPLAIN puts a subscripted qual before a cheaper one.** `where
       arr[1] = 5 and txt is null` prints `Filter: ((arr[1] = 5) AND (txt
       IS NULL))`; 15.20 sorts the cheaper qual first (`order_qual_clauses`),

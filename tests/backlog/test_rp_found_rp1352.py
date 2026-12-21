@@ -296,7 +296,7 @@ def test_array_subscript_errors_are_placed(dsn: str) -> None:
     assert rows == [([10, 20], 20)]
 
 
-@pytest.mark.backlog("RP-1610")
+@pytest.mark.backlog_fixed("RP-1610")
 def test_pg_get_expr_of_a_constant_expression_default(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop table if exists d1352")
@@ -311,6 +311,32 @@ def test_pg_get_expr_of_a_constant_expression_default(dsn: str) -> None:
         )
         c.execute("drop table d1352")
     assert got == [("(ARRAY[4, 5])[2]",), ("ARRAY[4, 5]",), ("COALESCE(NULL::integer, 3)",)]
+
+
+@pytest.mark.backlog_fixed("RP-1610")
+def test_pg_get_expr_of_more_constant_expression_defaults(dsn: str) -> None:
+    """A slice, text elements and a COALESCE whose NULLs take a numeric type
+    print as written, as PostgreSQL 15.20 prints them."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists d1610")
+        c.execute(
+            "create table d1610 (a numeric default coalesce(null, 1, 2.5),"
+            " b text default coalesce(null, 'x'), c int[] default (array[1, 2, 3])[1:2],"
+            " d text[] default array['a', 'b'], e int default coalesce(null, null, 3))"
+        )
+        got = _ask(
+            c,
+            "select pg_get_expr(adbin, adrelid) from pg_attrdef"
+            " where adrelid = 'd1610'::regclass order by adnum",
+        )
+        c.execute("drop table d1610")
+    assert got == [
+        ("COALESCE(NULL::numeric, (1)::numeric, 2.5)",),
+        ("COALESCE(NULL::text, 'x'::text)",),
+        ("(ARRAY[1, 2, 3])[1:2]",),
+        ("ARRAY['a'::text, 'b'::text]",),
+        ("COALESCE(NULL::integer, NULL::integer, 3)",),
+    ]
 
 
 @pytest.mark.backlog("RP-1611")

@@ -12396,6 +12396,74 @@ fn ruleutils_default(node: &pg_query::protobuf::Node) -> Option<String> {
                     _ => Some(format!("({})::{ty}", render(tc.arg.as_deref()?)?)),
                 }
             }
+            // `cookDefault` does not fold a constant expression: an ARRAY
+            // constructor, a subscript of one and a COALESCE are stored as
+            // written and print back so (`ARRAY[4, 5]`, `(ARRAY[4, 5])[2]`,
+            // `COALESCE(NULL::integer, 3)`; measured on 15.20, RP-1610).
+            N::AArrayExpr(a) => {
+                let items: Option<Vec<String>> = a.elements.iter().map(render).collect();
+                Some(format!("ARRAY[{}]", items?.join(", ")))
+            }
+            // ruleutils parenthesises a subscripted expression that is not a
+            // Var, and a DEFAULT holds no Var.
+            N::AIndirection(ind) => {
+                let mut text = format!("({})", render(ind.arg.as_deref()?)?);
+                for i in &ind.indirection {
+                    let Some(N::AIndices(ix)) = i.node.as_ref() else {
+                        return None;
+                    };
+                    let upper = render(ix.uidx.as_deref()?)?;
+                    if ix.is_slice {
+                        let lower = match ix.lidx.as_deref() {
+                            Some(l) => render(l)?,
+                            None => String::new(),
+                        };
+                        text.push_str(&format!("[{lower}:{upper}]"));
+                    } else {
+                        text.push_str(&format!("[{upper}]"));
+                    }
+                }
+                Some(text)
+            }
+            // A NULL argument is coerced to the common type of the others,
+            // which ruleutils shows as a cast (`NULL::integer`).
+            N::CoalesceExpr(co) => {
+                let lit_type = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+                    Some(N::AConst(c)) => match c.val.as_ref() {
+                        Some(Val::Ival(_)) => Some("integer"),
+                        Some(Val::Fval(_)) => Some("numeric"),
+                        Some(Val::Boolval(_)) => Some("boolean"),
+                        Some(Val::Sval(_)) => Some("text"),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let types: Vec<&str> = co.args.iter().filter_map(lit_type).collect();
+                let ty = if types.contains(&"numeric") {
+                    "numeric"
+                } else {
+                    *types.first()?
+                };
+                if types
+                    .iter()
+                    .any(|t| *t != ty && !(ty == "numeric" && *t == "integer"))
+                {
+                    return None;
+                }
+                let args: Option<Vec<String>> = co
+                    .args
+                    .iter()
+                    .map(|a| match a.node.as_ref()? {
+                        N::AConst(c) if c.isnull => Some(format!("NULL::{ty}")),
+                        N::AConst(c) if ty == "numeric" && matches!(c.val, Some(Val::Ival(_))) => {
+                            Some(format!("({})::numeric", render(a)?))
+                        }
+                        _ if lit_type(a).is_some() => render(a),
+                        _ => None,
+                    })
+                    .collect();
+                Some(format!("COALESCE({})", args?.join(", ")))
+            }
             _ => None,
         }
     }
