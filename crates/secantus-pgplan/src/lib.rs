@@ -15177,6 +15177,7 @@ fn plan_explain_statement_options(
                     let cat = ruleutils::Catalog {
                         lookup,
                         view_sql: &none,
+                        functions: &crate::ruleutils::no_functions,
                     };
                     ruleutils::explain_join_sort_keys(s, &cat)
                 }
@@ -15306,6 +15307,7 @@ fn plan_explain_statement_options(
                 let cat = ruleutils::Catalog {
                     lookup,
                     view_sql: &none,
+                    functions: &crate::ruleutils::no_functions,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
                 // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),

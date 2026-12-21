@@ -236,6 +236,14 @@ pub struct Catalog<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<TableDef>,
     /// A view's definition SQL, by name.
     pub view_sql: &'a dyn Fn(&str) -> Option<String>,
+    /// The user's own functions named `name` (`pg_proc` rows outside
+    /// `pg_catalog`), which `get_func_expr` prints by name like a built-in.
+    pub functions: &'a dyn Fn(&str) -> Vec<crate::UserFn>,
+}
+
+/// A [`Catalog`] with no user functions.
+pub fn no_functions(_: &str) -> Vec<crate::UserFn> {
+    Vec::new()
 }
 
 struct Printer<'a> {
@@ -1041,6 +1049,11 @@ impl<'a> Printer<'a> {
                 let name = crate::func_name(f)?;
                 if let Some(t) = variadic_any(&name) {
                     return Some(t.into());
+                }
+                if names(&f.funcname).len() == 1 {
+                    if let Some(u) = self.user_function(f, &name) {
+                        return Some(base_type(&u.return_type));
+                    }
                 }
                 let Some((_, result)) = function_sig(&name) else {
                     // A domain argument resolves on its base type (`typ`),
@@ -3198,6 +3211,11 @@ impl<'a> Printer<'a> {
             return Some(());
         }
         let Some((arg_type, _)) = function_sig(&name) else {
+            if parts.len() == 1 {
+                if let Some(u) = self.user_function(f, &name) {
+                    return self.user_call(f, &u);
+                }
+            }
             return self.call_by_signature(f, &name);
         };
         self.buf.push_str(&q(&name));
@@ -3280,6 +3298,64 @@ impl<'a> Printer<'a> {
             self.buf.push_str(" OVER ");
             self.window_spec(over)?;
         }
+        Some(())
+    }
+
+    /// The one user function in `public` a plain call of `name` with `f`'s
+    /// arguments resolves to: an overload whose parameters are exactly the
+    /// arguments' types (no implied cast), and no built-in of that name
+    /// (`pg_catalog` is searched first). Anything else, `None`.
+    fn user_function(
+        &mut self,
+        f: &pg_query::protobuf::FuncCall,
+        name: &str,
+    ) -> Option<crate::UserFn> {
+        if f.agg_star
+            || f.agg_distinct
+            || f.agg_within_group
+            || f.over.is_some()
+            || !f.agg_order.is_empty()
+            || f.agg_filter.is_some()
+            || crate::funcsig::has_name(name)
+        {
+            return None;
+        }
+        let candidates = (self.cat.functions)(name);
+        if candidates.is_empty() {
+            return None;
+        }
+        let types = f
+            .args
+            .iter()
+            .map(|a| self.typ(a))
+            .collect::<Option<Vec<String>>>()?;
+        let mut hits = candidates.into_iter().filter(|u| {
+            u.schema == "public"
+                && !u.variadic
+                && !u.returns_set
+                && u.arg_types.len() == types.len()
+                && u.arg_types
+                    .iter()
+                    .zip(&types)
+                    .all(|(p, t)| base_type(p) == *t)
+        });
+        let one = hits.next()?;
+        hits.next().is_none().then_some(one)
+    }
+
+    /// `get_func_expr` of a call of the user's function `u`: its name (a
+    /// function `public` holds is visible, so unqualified) and each argument
+    /// as the analysed query carries it, `fi(t.k)`.
+    fn user_call(&mut self, f: &pg_query::protobuf::FuncCall, u: &crate::UserFn) -> Option<()> {
+        self.buf.push_str(&q(&u.name));
+        self.buf.push('(');
+        for (i, a) in f.args.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.expr(a)?;
+        }
+        self.buf.push(')');
         Some(())
     }
 
@@ -8071,6 +8147,7 @@ pub fn explain_joined_expr(
         let cat = Catalog {
             lookup: &none_lookup,
             view_sql: &none_views,
+            functions: &crate::ruleutils::no_functions,
         };
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
@@ -8131,6 +8208,7 @@ fn expr_node_printed_with(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
@@ -8177,6 +8255,7 @@ pub fn explain_sort_keys(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let targets: Vec<&Node> = s
         .target_list
@@ -8461,6 +8540,7 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -8520,6 +8600,7 @@ pub fn expr_def(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -8567,6 +8648,7 @@ pub fn statistics_expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -8884,6 +8966,7 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         viewdef(sql, written, &cat)
     }
@@ -8988,6 +9071,7 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         let cases = [
             (
@@ -9049,6 +9133,7 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         let want = " SELECT vd_u.id\n   FROM vd_u\n  WHERE (vd_u.id IN ( SELECT vd_u_1.id\n           FROM vd_u vd_u_1));";
         for sql in [
@@ -9620,6 +9705,7 @@ mod ec_relabel_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         join_conditions(&stmt(sql), &cat).unwrap()
     }
@@ -9675,6 +9761,7 @@ mod ec_relabel_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         let s = stmt("select 1 from a, b where a.a = b.t and b.b = 5");
         let mut conds = vec!["(a.a = b.t)".to_string()];
@@ -9710,6 +9797,7 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         join_where(s, &cat)
             .unwrap()
@@ -9728,6 +9816,7 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         join_or_arms(s, &cat)
     }
@@ -9776,6 +9865,7 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
+            functions: &crate::ruleutils::no_functions,
         };
         class_ranks(s, &cat)
     }
@@ -9933,6 +10023,7 @@ pub fn explain_verbose_scan(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let printer = |unqualified: bool| {
         let mut p = Printer::new(&cat, 0);
@@ -10125,6 +10216,7 @@ pub fn explain_verbose_agg(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let refname = scan.refname.clone();
     let print = |n: &Node, unqualified: bool| -> Option<String> {
@@ -10627,6 +10719,7 @@ pub fn explain_verbose_join(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
     };
     let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
         let (refname, def, _) = &sides[i];
@@ -11283,6 +11376,7 @@ mod out_parameter_function_tests {
         let cat = Catalog {
             lookup: &none_t,
             view_sql: &none_v,
+            functions: &crate::ruleutils::no_functions,
         };
         let got = viewdef(
             "SELECT * FROM pg_show_all_settings() AS A(n, s)",
@@ -11638,6 +11732,7 @@ pub fn explain_verbose_chain(
         let cat = Catalog {
             lookup: &none_lookup,
             view_sql: &none_views,
+            functions: &crate::ruleutils::no_functions,
         };
         let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
             let (refname, def, _) = &sides[i];

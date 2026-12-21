@@ -983,6 +983,11 @@ pub fn builtin_overloads(name: &str) -> Vec<Vec<String>> {
         .unwrap_or_default()
 }
 
+/// Is `name` a built-in function (any overload)?
+pub(crate) fn has_name(name: &str) -> bool {
+    sigs().contains_key(name)
+}
+
 pub(crate) fn has_exact(name: &str, args: &[String]) -> bool {
     sigs().get(name).is_some_and(|o| {
         o.iter().any(|s| {

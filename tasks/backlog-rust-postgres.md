@@ -6777,11 +6777,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **`pg_get_viewdef` prints a call of a user's function as written.**
-      Over `select fi(k) as x from t`, with `fi(int)` a SQL function, it
-      answers ` SELECT fi(k) AS x FROM t;`; 15.20 prints `fi(t.k)`.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_users_function
-      Backlog-ID: RP-1608
 - [ ] **An untyped literal is not an array subscript.** `select arr['1']
       from t` is 42804 `array subscript must have type integer`; 15.20
       coerces the literal to `integer` and answers the element, and

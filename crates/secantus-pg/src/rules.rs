@@ -871,9 +871,17 @@ impl PgHandler {
         let views = self.views().unwrap_or_default();
         let lookup = |n: &str| self.lookup(n);
         let view_sql = |n: &str| views.iter().find(|(v, _)| v == n).map(|(_, d)| d.clone());
+        let user_fns: Vec<secantus_pgplan::UserFn> = self
+            .user_function_docs()
+            .unwrap_or_default()
+            .iter()
+            .map(crate::user_fn_of)
+            .collect();
+        let functions = |n: &str| user_fns.iter().filter(|u| u.name == n).cloned().collect();
         let cat = secantus_pgplan::ruleutils::Catalog {
             lookup: &lookup,
             view_sql: &view_sql,
+            functions: &functions,
         };
         self.rule_docs()
             .iter()

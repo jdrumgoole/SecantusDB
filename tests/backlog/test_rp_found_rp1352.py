@@ -266,7 +266,7 @@ def test_pg_get_viewdef_of_collates_plain_and_pretty(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1608")
+@pytest.mark.backlog_fixed("RP-1608")
 def test_pg_get_viewdef_of_a_users_function(dsn: str) -> None:
     got = _view(dsn, "select fi1352(k) as x from t1352")[2]
     assert got == _printed("fi1352(t1352.k) AS x")
