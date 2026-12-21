@@ -5427,28 +5427,6 @@ Measured on PostgreSQL 15.19 (the shared reference on port 5415). The gap
 test is in `tests/backlog/test_rp_found_rp833.py`.
 
 
-## Found while working RP-1234 (2026-12-02)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
-test is in `tests/backlog/test_rp_found_rp1234.py`.
-
-- [ ] **The session's PL/pgSQL compile cache is keyed by the routine
-      alone, not by `compute_function_hashkey`.** PostgreSQL keeps one
-      compile per key -- the routine, the trigger (`trigOid`), the call's
-      input collation and the polymorphic arguments' resolved types -- and
-      each new key compiles, labelling the function under the search path
-      of the moment. Here every call after the first reuses the first
-      label: one trigger function behind two triggers, `f(text)` called
-      with `COLLATE "C"` after a default-collation call, and
-      `fp(anyelement)` called with an enum after an int, are each
-      relabelled on PostgreSQL once the path has moved. RP-1234 keeps the
-      compile CREATE FUNCTION made only where the validator's key is every
-      call's (no trigger, no collatable or polymorphic input), so a
-      polymorphic function called with `int4` (the type `plpgsql_validator`
-      resolves `anyelement` to) misses it here. A call would need its
-      input collation and its arguments' resolved types to key it.
-      Verify: tests/backlog/test_rp_found_rp1234.py::test_each_compile_key_labels_its_own_compile
-      Backlog-ID: RP-1779
 
 ## Found while working RP-1233 (2026-11-30)
 

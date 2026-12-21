@@ -3090,6 +3090,77 @@ thread_local! {
     static ROW_PARAMS_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
+thread_local! {
+    static CALL_COMPILE_KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The part of `compute_function_hashkey` a call adds to the routine: the
+/// polymorphic inputs' resolved types and the call's input collation, as
+/// [`compile_key`] writes them. `None` where the call site did not say.
+pub fn current_call_compile_key() -> Option<String> {
+    CALL_COMPILE_KEY.with(|c| c.borrow().clone())
+}
+
+/// Run `f` as a call whose compile key is `key`.
+pub(crate) fn with_call_compile_key<R>(key: String, f: impl FnOnce() -> R) -> R {
+    let previous = CALL_COMPILE_KEY.with(|c| c.replace(Some(key)));
+    let out = f();
+    CALL_COMPILE_KEY.with(|c| *c.borrow_mut() = previous);
+    out
+}
+
+/// The type `plpgsql_resolve_polymorphic_argtypes` gives the polymorphic
+/// parameter type `ty` when `plpgsql_validator` compiles (`int4`'s
+/// family); `None` for a type that is not polymorphic.
+pub fn validator_polymorphic_type(ty: &str) -> Option<&'static str> {
+    Some(match ty.trim().to_ascii_lowercase().as_str() {
+        "anyelement" | "anynonarray" | "anyenum" | "anycompatible" | "anycompatiblenonarray" => {
+            "int4"
+        }
+        "anyarray" | "anycompatiblearray" => "int4[]",
+        "anyrange" | "anycompatiblerange" => "int4range",
+        "anymultirange" | "anycompatiblemultirange" => "int4multirange",
+        _ => return None,
+    })
+}
+
+/// What `compute_function_hashkey` keys a compile by beyond the routine
+/// and its trigger: each polymorphic input's resolved type (`resolved[i]`,
+/// or the validator's `int4` family where `None`) and the input collation
+/// -- `collation` where the inputs carry one (`None` is the validator's
+/// `InvalidOid`), and none where no input is collatable.
+pub fn compile_key(
+    declared: &[String],
+    resolved: &[Option<String>],
+    collation: Option<&str>,
+) -> String {
+    // The routine fixes its other inputs' types, so only the polymorphic
+    // ones' are written.
+    let mut polymorphic = Vec::new();
+    let mut collatable = false;
+    for (i, ty) in declared.iter().enumerate() {
+        let ty = match validator_polymorphic_type(ty) {
+            Some(v) => {
+                let t = resolved
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| v.to_string());
+                polymorphic.push(t.clone());
+                t
+            }
+            None => ty.clone(),
+        };
+        collatable |= crate::collation::collatable(ty.trim_end_matches("[]"));
+    }
+    let coll = if collatable {
+        collation.unwrap_or("")
+    } else {
+        ""
+    };
+    format!("{}|{coll}", polymorphic.join(","))
+}
+
 /// The kind of the user function call now running (`Runtime` outside one).
 pub fn current_call_args() -> CallArgs {
     CALL_ARGS.with(|c| c.get())

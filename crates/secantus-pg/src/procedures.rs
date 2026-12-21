@@ -309,6 +309,7 @@ impl PgHandler {
                             nonatomic: true,
                             catalog_row: self.catalog_row(doc),
                             return_type: None,
+                            compile_key: crate::call_compile_key(&types, Some("default")),
                         },
                         &host,
                     )

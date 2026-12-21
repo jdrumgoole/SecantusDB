@@ -2398,22 +2398,35 @@ impl PlHost<'_> {
     }
 }
 
-/// Whether a call of the PL/pgSQL routine `def` finds the compile
-/// `plpgsql_validator` made at its CREATE in the session's cache.
-/// `plpgsql_compile` caches by `compute_function_hashkey`, and the
-/// validator's key differs from every call's for a trigger function (a
-/// call's carries the trigger's oid), one with a collatable input (a
-/// call's carries its input collation, the validator's none), and one with
-/// a polymorphic input (resolved to the call's types, the validator's to
-/// `int4`'s family). Measured on PostgreSQL 15.20 (RP-1234).
-fn validator_compile_is_reused(def: &secantus_pgplan::UserFunctionDef) -> bool {
+/// The compile key of a call with inputs of the types `arg_types` and the
+/// input collation `collation` (`secantus_pgplan::correlated::compile_key`),
+/// where the call site gave none: a polymorphic input as the validator
+/// resolves it.
+pub(crate) fn call_compile_key(arg_types: &[String], collation: Option<&str>) -> String {
+    secantus_pgplan::correlated::compile_key(arg_types, &[], collation)
+}
+
+/// A trigger call's compile key: `compute_function_hashkey` carries the
+/// trigger's oid, which the table and trigger name stand for here.
+pub(crate) fn trigger_compile_key(trigger: &str) -> String {
+    format!("trigger:{trigger}")
+}
+
+/// The compile key `plpgsql_validator` makes at CREATE: no trigger (a
+/// trigger function's call always has one), polymorphic inputs resolved to
+/// `int4`'s family and no input collation. Measured on PostgreSQL 15.20
+/// (RP-1234, RP-1779).
+fn validator_compile_key(def: &secantus_pgplan::UserFunctionDef) -> String {
     let ret = def.return_type.trim().to_ascii_lowercase();
-    ret != "trigger"
-        && ret != "pg_catalog.trigger"
-        && def.params.iter().all(|(_, ty)| {
-            let ty = plpgsql_fn::type_key(ty);
-            !is_polymorphic_type(&ty) && !secantus_pgplan::collation::collatable(&ty)
-        })
+    if ret == "trigger" || ret == "pg_catalog.trigger" {
+        return trigger_compile_key("");
+    }
+    let types: Vec<String> = def
+        .params
+        .iter()
+        .map(|(_, ty)| plpgsql_fn::type_key(ty))
+        .collect();
+    call_compile_key(&types, None)
 }
 
 /// A polymorphic pseudo-type (`IsPolymorphicType`).
@@ -2906,13 +2919,18 @@ impl plpgsql_fn::Host for PlHost<'_> {
         &self,
         create_sql: &str,
         row: Option<plpgsql_fn::CatalogRow>,
+        call_key: &str,
         label: &dyn Fn() -> String,
     ) -> String {
         let mut labels = self.h.pl_labels.lock().unwrap_or_else(|e| e.into_inner());
         // Cached by the routine's oid, and kept while its catalog row is the
         // one the compile read (`plpgsql_compile`'s `fn_xmin` / `fn_tid`
-        // check); a routine with no stamped row by its CREATE text.
-        let key = row.map_or_else(|| create_sql.to_string(), |r| format!("oid:{}", r.oid));
+        // check), with the rest of `compute_function_hashkey` (RP-1779); a
+        // routine with no stamped row by its CREATE text.
+        let key = row.map_or_else(
+            || create_sql.to_string(),
+            |r| format!("oid:{}:{call_key}", r.oid),
+        );
         match labels.get(&key) {
             Some((stamp, label)) if *stamp == row => label.clone(),
             _ => {
@@ -18178,8 +18196,8 @@ impl PgHandler {
             self.delete_type_doc(Self::FUNCTION_COLLECTION, &key)?;
         }
         self.insert_type_doc(Self::FUNCTION_COLLECTION, &key, doc)?;
-        if validator_compiled && validator_compile_is_reused(&def) {
-            self.keep_validator_compile(&key)?;
+        if validator_compiled {
+            self.keep_validator_compile(&key, &validator_compile_key(&def))?;
         }
         // The validator runs once the routine is in the catalog, so a body
         // calling itself resolves (`ProcedureCreate`, then
@@ -18209,7 +18227,7 @@ impl PgHandler {
     /// path of the CREATE) and enters it in the session's cache, which a
     /// call reuses while the routine's row stands -- so the session that
     /// made it keeps that label wherever its search path moves (RP-1234).
-    fn keep_validator_compile(&self, key: &str) -> PgWireResult<()> {
+    fn keep_validator_compile(&self, key: &str, call_key: &str) -> PgWireResult<()> {
         // The catalog as read is cached by its version: the new row is
         // seen once the version moves.
         bump_catalog_version();
@@ -18224,7 +18242,7 @@ impl PgHandler {
         self.install_user_types();
         let sql = plpgsql_create_sql(doc);
         // The row is new, so this compiles: the label is made now.
-        plpgsql_fn::Host::compiled_label(&PlHost { h: self }, &sql, row, &|| {
+        plpgsql_fn::Host::compiled_label(&PlHost { h: self }, &sql, row, call_key, &|| {
             plpgsql_fn::compile_label(&sql)
         });
         Ok(())
@@ -19301,6 +19319,8 @@ impl PgHandler {
                         nonatomic: false,
                         catalog_row: self.catalog_row(doc),
                         return_type: Some(u.return_type.as_str()),
+                        compile_key: secantus_pgplan::correlated::current_call_compile_key()
+                            .unwrap_or_else(|| call_compile_key(&u.arg_types, Some("default"))),
                     },
                     &host,
                 )

@@ -360,13 +360,16 @@ pub trait Host {
     /// keeps the label while the compiled function is cached, whatever the
     /// search path of a later call (RP-1034) -- until its catalog row is
     /// rewritten, which `row` tells (RP-1051). `label` makes it at a compile.
+    /// `call_key` is the rest of `compute_function_hashkey`: the trigger,
+    /// the resolved polymorphic types and the input collation (RP-1779).
     fn compiled_label(
         &self,
         create_sql: &str,
         row: Option<CatalogRow>,
+        call_key: &str,
         label: &dyn Fn() -> String,
     ) -> String {
-        let _ = (create_sql, row);
+        let _ = (create_sql, row, call_key);
         label()
     }
 }
@@ -434,6 +437,9 @@ pub struct Invocation<'a> {
     /// RETURN gives is cast to when the function exits; `None` for a
     /// trigger, a procedure or a DO block, which return no such value.
     pub return_type: Option<&'a str>,
+    /// What `compute_function_hashkey` adds to the routine for this call
+    /// (`call_compile_key`): its cached compile is the one of this key.
+    pub compile_key: String,
 }
 
 /// A routine's identity in the session's compile cache: its oid, and the
@@ -1688,7 +1694,9 @@ pub fn run(create_sql: &str, inv: Invocation<'_>, host: &dyn Host) -> Result<Out
         cursor_argrows: open_cursor::cursor_argrows(&f),
         expression_types: std::cell::RefCell::default(),
         return_src: None,
-        label: host.compiled_label(create_sql, inv.catalog_row, &|| function_label(create_sql)),
+        label: host.compiled_label(create_sql, inv.catalog_row, &inv.compile_key, &|| {
+            function_label(create_sql)
+        }),
         dyn_text: None,
         scopes: block_scope::scopes(&f),
         defaults: f

@@ -20917,7 +20917,10 @@ fn srf_rows(
                 u.columns.iter().map(|(_, t)| t.clone()).collect(),
             )
         };
-        let mut rows = match correlated::call_user_function(&u, &a, call.func_variadic)? {
+        let key = call_compile_key(&u, &call.args, &a);
+        let mut rows = match correlated::with_call_compile_key(key, || {
+            correlated::call_user_function(&u, &a, call.func_variadic)
+        })? {
             correlated::FnResult::Rows(_, _, rows) => rows,
             correlated::FnResult::Value(v) => vec![vec![v]],
         };
@@ -52360,6 +52363,42 @@ fn plan_truncate(
 pub(crate) const COLLATION_FOR_SCHEMA: &str = "\u{1f}";
 
 /// Evaluate that rewritten call, or `None` when `f` is not one.
+/// The compile key (`compute_function_hashkey`) of a call of the user
+/// function `u` with the argument expressions `nodes`, valued `values`: a
+/// polymorphic input's type is its argument's, and the input collation is
+/// an explicit `COLLATE` on an argument, else the default (RP-1779).
+fn call_compile_key(
+    u: &correlated::UserFn,
+    nodes: &[pg_query::protobuf::Node],
+    values: &[Bson],
+) -> String {
+    let resolved: Vec<Option<String>> = u
+        .arg_types
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| {
+            correlated::validator_polymorphic_type(ty)?;
+            Some(static_type(nodes.get(i)?, values.get(i)?))
+        })
+        .collect();
+    // `exprCollation` of an argument: an explicit COLLATE, through casts.
+    let explicit = nodes.iter().find_map(|n| {
+        let mut n = n;
+        loop {
+            match n.node.as_ref()? {
+                N::CollateClause(cc) => return Some(crate::collation::clause_name(cc)),
+                N::TypeCast(tc) => n = tc.arg.as_deref()?,
+                _ => return None,
+            }
+        }
+    });
+    correlated::compile_key(
+        &u.arg_types,
+        &resolved,
+        Some(explicit.as_deref().unwrap_or("default")),
+    )
+}
+
 fn collation_for_call(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Option<Result<Bson>> {
     let [schema, name] = f.funcname.as_slice() else {
         return None;
@@ -54000,8 +54039,11 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 .map(|a| const_value(a, params))
                 .collect::<Result<Vec<_>>>()?;
             let kind = correlated::call_args_kind(&f.args);
+            let key = call_compile_key(&u, &f.args, &args);
             let result = correlated::with_call_args_kind(kind, || {
-                correlated::call_user_function(&u, &args, f.func_variadic)
+                correlated::with_call_compile_key(key, || {
+                    correlated::call_user_function(&u, &args, f.func_variadic)
+                })
             })?;
             return match result {
                 correlated::FnResult::Value(v) => Ok(v),
