@@ -4288,30 +4288,6 @@ a regression test.
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[a left join over a nested pair restricted on its other table]
       Backlog-ID: RP-978
-- [ ] **EXPLAIN prints no estimate for a scan filtered by a comparison or
-      arithmetic over a type other than an integer or a string.** Calls
-      and casts of any built-in type are priced since 2026-12-02
-      (`expr_side` in `secantus-pgplan/src/lib.rs` types its nodes, and a
-      call costs its resolved overload's `procost`). Since 2026-12-02
-      (RP-411) arithmetic with a float4, float8 or numeric operand, and a
-      comparison of such an expression with an integer constant, are
-      priced (`inexact_arithmetic`, `coerce_side`: the operator
-      `funcsig::operator_inputs` resolves, an integer constant folded to
-      the input type's): `(a + 1)::numeric > 5` is `cost=0.00..23.50
-      rows=333`. Still zeros: a decimal literal, which `expr_side` does
-      not read (`(a * 1.5) > 3`, PostgreSQL 15.20's `Seq Scan on w
-      (cost=0.00..23.50 rows=333 width=10)` over `(((a)::numeric * 1.5) >
-      '3'::numeric)`; read it as `numeric`, and a float8 one as its
-      `float8out` text), and a comparison of any other type with a
-      constant (`c::tsquery = 'a'::tsquery` is `cost=0.00..23.50 rows=5`;
-      `expr_qual` compares only integers, strings, floats and numerics,
-      where it needs `unknown_operand_type` and the operator's
-      restriction estimator, `eqsel` / `scalarltsel` here).
-      (The regex estimates this item was first about are done, for every
-      regex PostgreSQL compiles: since RP-1305's space budget the NFA port
-      has no size caps of its own.) Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of numeric arithmetic compared with a constant]
-      Backlog-ID: RP-423
 - [ ] **EXPLAIN prints a tsquery constant as written, not as its
       type's output.** `explain select * from w where
       numnode(ts_rewrite(c::tsquery, 'a'::tsquery, 'b'::tsquery)) = 1`
@@ -5936,19 +5912,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join whose where fixes its numeric key], tests/backlog/test_rp_explain_costs.py::test_plan[a join whose where bounds its float8 key], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered past a float8 nan]
       Backlog-ID: RP-1416
 
-- [ ] **A scan filtered by a comparison over a cast column is unpriced.**
-      `explain select a from e where a = 5.0` (`e (a int, b text)`
-      analysed, 1000 rows) prints `Seq Scan on e (cost=0.00..0.00 rows=0
-      width=0)` over its `Filter: ((a)::numeric = 5.0)`; a private
-      PostgreSQL 15.20 cluster prints `cost=0.00..20.00 rows=5 width=4` (no
-      statistics on the cast expression: `eqsel`'s default 0.005), and a
-      Sort over it (`order by b`) is unpriced too where PostgreSQL's is
-      `cost=20.06..20.07 rows=5 width=7`. The cast keeps the column out of
-      the constant's equivalence class (`constant_in_class`), so an ORDER
-      BY of the column keeps its Sort: only the estimate is missing. Found
-      while working RP-1348.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a comparison over a cast column]
-      Backlog-ID: RP-1769
 
 ## Found while working RP-1027 (2026-11-26)
 

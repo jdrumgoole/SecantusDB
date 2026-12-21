@@ -70,6 +70,12 @@ pub enum WhereClause {
     /// (`match_rowcompare_to_indexcol` is not modelled: the planner
     /// declines a column an index holds).
     RowCompare(String, crate::colstats::Op, Bson, usize, bool),
+    /// A column compared with a constant of a type PostgreSQL casts the
+    /// column to (`(a)::numeric = 5.0`: [`crate::Coercion::Column`]), the
+    /// type named: a comparison of an expression, which no statistics and
+    /// no plain index are of, costing the cast and the operator. Made from
+    /// a comparison by [`coerced_columns`].
+    Coerced(String, crate::colstats::Op, String),
 }
 
 /// The conjunction with each comparison of a boolean column with `true`
@@ -87,6 +93,48 @@ pub fn bool_vars(clauses: Vec<WhereClause>, is_bool: &dyn Fn(&str) -> bool) -> V
             WhereClause::Or(arms) => {
                 WhereClause::Or(arms.into_iter().map(|a| bool_vars(a, is_bool)).collect())
             }
+            c => c,
+        })
+        .collect()
+}
+
+/// The conjunction with each comparison whose column is cast to its
+/// constant's type a [`WhereClause::Coerced`]: `oper_select_candidate`
+/// resolves `int4 = numeric` to `numeric_eq`, so the parser wraps the
+/// column's Var in its cast (`(a)::numeric = 5.0`), and `examine_variable`
+/// finds no statistics for that expression. The constant's type is its
+/// lowered value's (a decimal literal a `Decimal128`, a float8 a
+/// `Double`); `type_of` gives a column's.
+pub fn coerced_columns(
+    clauses: Vec<WhereClause>,
+    type_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<WhereClause> {
+    clauses
+        .into_iter()
+        .map(|c| match c {
+            WhereClause::Cmp(f, op, v) => {
+                let constant = match v {
+                    Bson::Decimal128(_) => Some("numeric"),
+                    Bson::Double(_) => Some("float8"),
+                    _ => None,
+                };
+                match (constant, type_of(&f)) {
+                    (Some(to), Some(column))
+                        if crate::initplan::coercion(
+                            column.trim_start_matches("pg_catalog."),
+                            to,
+                        ) == crate::Coercion::Column =>
+                    {
+                        WhereClause::Coerced(f, op, to.to_string())
+                    }
+                    _ => WhereClause::Cmp(f, op, v),
+                }
+            }
+            WhereClause::Or(arms) => WhereClause::Or(
+                arms.into_iter()
+                    .map(|a| coerced_columns(a, type_of))
+                    .collect(),
+            ),
             c => c,
         })
         .collect()
@@ -382,6 +430,7 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
             match c {
                 WhereClause::Cmp(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Param(_, _, coercion) => param_operators(*coercion),
+                WhereClause::Coerced(..) => param_operators(crate::Coercion::Column),
                 WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
                 WhereClause::In(f, v) | WhereClause::NotIn(f, v) => {
                     Some(v.len() as f64 * 0.5 + computed(f))
@@ -691,6 +740,27 @@ pub fn conjunction(
     written: &WrittenBound,
     only: Option<usize>,
 ) -> Option<f64> {
+    // Each cast column an expression of its own, with no statistics: two
+    // bounds on one pair as a range (`addRangeClause` matches the
+    // expression), none with its column's.
+    let mut casts: Vec<(usize, &str)> = Vec::new();
+    for item in items {
+        if let WhereClause::Coerced(f, _, to) = item {
+            let i = at(f)?;
+            if !casts.contains(&(i, to.as_str())) {
+                casts.push((i, to.as_str()));
+            }
+        }
+    }
+    let exprs: Vec<colstats::Column> = casts
+        .iter()
+        .map(|&(i, _)| colstats::Column {
+            stats: None,
+            unique: false,
+            boolean: false,
+            ..columns[i].clone()
+        })
+        .collect();
     let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
     let mut others: Vec<f64> = Vec::new();
     for item in items {
@@ -718,6 +788,11 @@ pub fn conjunction(
                     ..columns[at(f)?].clone()
                 };
                 others.push(expr.non_const_sel(*op));
+            }
+            WhereClause::Coerced(f, op, to) => {
+                let i = at(f)?;
+                let j = casts.iter().position(|&(k, t)| k == i && t == to)?;
+                cmps.push((&exprs[j], *op, exprs[j].non_const_sel(*op)));
             }
             WhereClause::Param(_, _, Coercion::Unknown) => return None,
             WhereClause::Param(f, op, _) => {
@@ -860,6 +935,10 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                 WhereClause::Param(_, _, k) if *k != Coercion::None => {
                     (String::new(), Qual::Filter(param_operators(*k)?))
                 }
+                WhereClause::Coerced(..) => (
+                    String::new(),
+                    Qual::Filter(param_operators(Coercion::Column)?),
+                ),
                 WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
                 WhereClause::ScalarArray(f, .., n) if index_qual(c).is_none() => {
                     (f.clone(), Qual::Filter(*n as f64 * 0.5))

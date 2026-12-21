@@ -502,6 +502,27 @@ right before and after.
   and no volatile call over no column (`random() < 2`, RP-2113): those
   residuals stay with the old planner, unpriced.
 
+**PR 13 (2026-12-21): a column cast to its constant's type, and the
+analysis' constants and other types.** Closes RP-1769 and RP-423.
+- `a = 5.0` lowers to `{a: Decimal128}`, the column's own comparison, but
+  the parser wraps the Var in a cast (`(a)::numeric = 5.0`), so
+  `examine_variable` finds no statistics. `clausesel::coerced_columns`
+  makes each such comparison a `WhereClause::Coerced` by
+  `initplan::coercion`'s rule (`Coercion::Column`): estimated as an
+  expression with no statistics, two bounds on one cast paired as a
+  range, the cast and operator charged per row, no index qual, and no
+  pathkey fixed by it.
+- The expression analysis reads a decimal literal as `make_const` types
+  it (`numeric`; `int8` when `scanint8` reads it), folds a number cast to
+  a float or numeric into that type's constant (`float8out`'s plain
+  notation only), and compares two sides of one other type
+  (`same_type_sides`) when the operator's `oprrest` is the estimator
+  `clause_selectivity`'s defaults model: `pg_binary_operators.tsv` carries
+  `oprrest` now, read from 15.20.
+- Left: a float output in exponent notation, and estimators other than
+  `eqsel`, `neqsel` and `scalar*sel` (`areasel`, `matchingsel`, ...),
+  which decline.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

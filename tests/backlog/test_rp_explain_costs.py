@@ -17105,7 +17105,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # RP-1348): a cast column's comparison has no statistics, so `eqsel`'s
     # default selectivity.
     "a scan filtered by a comparison over a cast column": (
-        "RP-1769",
+        "RP-1769:fixed",
         _ANALYSED,
         "explain select a from e where a = 5.0",
         [
@@ -30028,15 +30028,66 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (((a + 1))::numeric > '5'::numeric)",
         ],
     ),
-    # Still open: arithmetic of another type, `numeric_mul` over the
-    # integer column cast to numeric (15.20; here zeros).
+    # Fixed under RP-423: arithmetic with a decimal literal, `numeric_mul`
+    # over the integer column cast to numeric (15.20).
     "estimate of numeric arithmetic compared with a constant": (
-        "RP-423",
+        "RP-423:fixed",
         _ANALYSED_STRINGS,
         "explain select * from w where (a * 1.5) > 3",
         [
             "Seq Scan on w  (cost=0.00..23.50 rows=333 width=10)",
             "  Filter: (((a)::numeric * 1.5) > '3'::numeric)",
+        ],
+    ),
+    # Fixed under RP-423: a number cast to numeric or float8 is that
+    # type's constant, the integer column cast to it (15.20).
+    "estimate of arithmetic with a number cast to numeric": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where (a + 5::numeric) > 3",
+        [
+            "Seq Scan on w  (cost=0.00..23.50 rows=333 width=10)",
+            "  Filter: (((a)::numeric + '5'::numeric) > '3'::numeric)",
+        ],
+    ),
+    "estimate of arithmetic with a number cast to float8": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where (a * 1.5::float8) > 3",
+        [
+            "Seq Scan on w  (cost=0.00..23.50 rows=333 width=10)",
+            "  Filter: (((a)::double precision * '1.5'::double precision) > '3'::double precision)",
+        ],
+    ),
+    # Fixed under RP-423: a comparison of another type with a constant
+    # estimates by its operator's `oprrest`, `eqsel` here (15.20).
+    "estimate of an inet comparison with a constant": (
+        "RP-423:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where c::inet = '1.2.3.4'",
+        [
+            "Seq Scan on w  (cost=0.00..23.50 rows=5 width=10)",
+            "  Filter: ((c)::inet = '1.2.3.4'::inet)",
+        ],
+    ),
+    # Fixed under RP-1769: two bounds on the cast column pair as a range
+    # (`DEFAULT_RANGE_INEQ_SEL`), and its `<>` is `neqsel`'s default (15.20).
+    "a cast column bounded on both sides": (
+        "RP-1769:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where a > 1.5 and a < 3.5",
+        [
+            "Seq Scan on w  (cost=0.00..26.00 rows=5 width=10)",
+            "  Filter: (((a)::numeric > 1.5) AND ((a)::numeric < 3.5))",
+        ],
+    ),
+    "a cast column not equal to a decimal": (
+        "RP-1769:fixed",
+        _ANALYSED_STRINGS,
+        "explain select * from w where a <> 5.0",
+        [
+            "Seq Scan on w  (cost=0.00..21.00 rows=995 width=10)",
+            "  Filter: ((a)::numeric <> 5.0)",
         ],
     ),
     # Fixed under RP-423: a cast through text I/O is its output and input

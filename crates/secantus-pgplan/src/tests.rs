@@ -8412,6 +8412,83 @@ fn a_cast_of_a_column_is_an_expression_with_its_functions_cost() {
     // five pages on PostgreSQL 15.20).
     let q = scan_expr_quals("select * from t where n::numeric > 5").expect("priced");
     assert_eq!((q[0].op, q[0].operators), (colstats::Op::Gt, 2));
+    // A decimal literal is a numeric constant (RP-423), so an integer
+    // expression beside it is cast: `(a * 1.5) > 3` is three operators a
+    // row, `(((a)::numeric * 1.5) > '3'::numeric)` (PostgreSQL 15.20).
+    // Beside a float it is folded to the float's constant, `'2.5'::double
+    // precision`. (A bare column's `a = 5.0` lowers to its comparison, which
+    // the planner reads as the cast's, RP-1769.)
+    for (sql, op, operators) in [
+        ("select * from t where (n * 1.5) > 3", colstats::Op::Gt, 3),
+        ("select * from t where (n + 1) = 5.0", colstats::Op::Eq, 3),
+        ("select * from t where n::float8 > 2.5", colstats::Op::Gt, 2),
+        (
+            "select * from t where (n + 1) > 3000000000",
+            colstats::Op::Gt,
+            2,
+        ),
+    ] {
+        let q = scan_expr_quals(sql).unwrap_or_else(|| panic!("priced: {sql}"));
+        assert_eq!((q[0].op, q[0].operators), (op, operators), "{sql}");
+    }
+    // A number cast to a float or numeric is folded to its constant
+    // (`'1.5'::double precision`, `'5'::numeric`), and a comparison of
+    // another type estimates as its operator's estimator does, an untyped
+    // literal taking the other side's type: `(c)::tsquery = '''a'''::tsquery`
+    // is `cost=0.00..24.50 rows=5` over 1,000 rows of seven pages, three
+    // operators a row; its `<>` `rows=995`, its `<` `rows=333` (PostgreSQL
+    // 15.20).
+    for (sql, op, operators) in [
+        (
+            "select * from t where (n * 1.5::float8) > 3",
+            colstats::Op::Gt,
+            3,
+        ),
+        (
+            "select * from t where (n + 5::numeric) > 3",
+            colstats::Op::Gt,
+            3,
+        ),
+        (
+            "select * from t where name::tsquery = 'a'::tsquery",
+            colstats::Op::Eq,
+            3,
+        ),
+        (
+            "select * from t where name::tsquery = 'a'",
+            colstats::Op::Eq,
+            3,
+        ),
+        (
+            "select * from t where name::tsquery <> 'a'",
+            colstats::Op::Ne,
+            3,
+        ),
+        (
+            "select * from t where 'a' < name::tsquery",
+            colstats::Op::Gt,
+            3,
+        ),
+        (
+            "select * from t where name::inet = '1.2.3.4'",
+            colstats::Op::Eq,
+            3,
+        ),
+    ] {
+        let q = scan_expr_quals(sql).unwrap_or_else(|| panic!("priced: {sql}"));
+        assert_eq!((q[0].op, q[0].operators), (op, operators), "{sql}");
+    }
+    // A box's `<` estimates by `areasel`, which is not modelled.
+    assert_eq!(
+        scan_expr_quals("select * from t where name::box < '(1,1),(0,0)'"),
+        None
+    );
+    // A decimal literal folded to a float whose output is in exponent
+    // notation (`'1e+300'::double precision`) is not modelled.
+    assert_eq!(
+        scan_expr_quals("select * from t where n::float8 > 1e300"),
+        None
+    );
     // Not priced as an expression: a binary-coercible cast (a RelabelType
     // stripped before planning, RP-912, so a column qual), and a cast with
     // a type modifier.

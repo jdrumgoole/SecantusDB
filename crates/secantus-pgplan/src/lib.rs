@@ -59195,9 +59195,32 @@ fn coerce_side(s: &ExprSide, to: &str) -> Option<ExprSide> {
     if s.ty == to {
         return Some(s.clone());
     }
+    if s.fields.is_empty() && s.ty == "numeric" {
+        // A decimal literal folded to a float: `float8out` /
+        // `float4out` of its value, shortest exact, in plain notation for
+        // a decimal exponent in [-4, 15) / [-4, 6), outside which they
+        // print an exponent, which is not modelled.
+        let parsed: f64 = s.text.parse().ok()?;
+        #[allow(clippy::cast_possible_truncation)]
+        let (text, value, digits) = match to {
+            "float8" => (format!("{parsed}"), parsed, 15),
+            "float4" => (format!("{}", parsed as f32), f64::from(parsed as f32), 6),
+            _ => return None,
+        };
+        let plain = value == 0.0 || (1e-4..10f64.powi(digits)).contains(&value.abs());
+        if !value.is_finite() || !plain {
+            return None;
+        }
+        return Some(ExprSide {
+            text: format!("'{text}'::{}", display_type(to)),
+            operators: 0,
+            ty: to.to_string(),
+            fields: Vec::new(),
+            var: false,
+        });
+    }
     if s.fields.is_empty() {
-        // Only an integer literal (`expr_side` reads no other constant
-        // of these families) or an expression of them, folded already.
+        // An integer literal (or an expression of them, folded already).
         let value: i64 = s.text.parse().ok()?;
         return Some(ExprSide {
             text: format!("'{value}'::{}", display_type(to)),
@@ -59358,6 +59381,21 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 fields: Vec::new(),
                 var: false,
             },
+            // `make_const`'s `T_Float`: an integer too wide for int4
+            // that `scanint8` reads is int8, any other a numeric, its
+            // text as written (`5.0`, `1.5`).
+            Val::Fval(f) => ExprSide {
+                text: f.fval.clone(),
+                operators: 0,
+                ty: if f.fval.parse::<i64>().is_ok() {
+                    "int8"
+                } else {
+                    "numeric"
+                }
+                .to_string(),
+                fields: Vec::new(),
+                var: false,
+            },
             _ => return None,
         },
         N::AExpr(e) if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprOp) => {
@@ -59499,6 +59537,11 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             // literal to any other type, which is that type's constant
             // (`'a'::tsquery`).
             if arg.fields.is_empty() {
+                // A number cast to a float or numeric is that type's
+                // constant (`'5'::numeric`, `'1.5'::double precision`).
+                if arg.numeric() && matches!(ty.as_str(), "float4" | "float8" | "numeric") {
+                    return coerce_side(&arg, &ty);
+                }
                 let literal = arg.ty == "unknown";
                 let family = arg.family()?;
                 let side = ExprSide { ty, ..arg };
@@ -60003,8 +60046,9 @@ fn clause_reads(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Ve
 
 /// A comparison's operator and its two sides, typed as
 /// `oper_select_candidate` resolves it: of one family (integer or
-/// string), or numeric with a float or numeric side, each side coerced to
-/// the operator's input. `None` for any other operator or types.
+/// string), numeric with a float or numeric side, each side coerced to
+/// the operator's input, or of one other type ([`same_type_sides`]).
+/// `None` for any other operator or types.
 fn comparison_sides(
     e: &pg_query::protobuf::AExpr,
     def: &TableDef,
@@ -60030,12 +60074,52 @@ fn comparison_sides(
     let (l, r) = if (l.inexact() || r.inexact()) && l.numeric() && r.numeric() {
         let (lt, rt) = funcsig::operator_inputs(operator_name(e).ok()?, &l.ty, &r.ty)?;
         (coerce_side(&l, &lt)?, coerce_side(&r, &rt)?)
-    } else if l.family().is_none() || l.family() != r.family() {
+    } else if l.family().is_none() || r.family().is_none() {
+        same_type_sides(operator_name(e).ok()?, op, l, r)?
+    } else if l.family() != r.family() {
         return None;
     } else {
         (l, r)
     };
     Some((op, l, r))
+}
+
+/// Two sides of one type outside the integer and string families
+/// (`(c)::tsquery = 'a'::tsquery`), an untyped literal taking the other
+/// side's type as `oper_select_candidate` resolves `tsquery = unknown`
+/// (the literal folded to that type's constant): `Some` when that type's
+/// own operator `op` estimates by the restriction estimator
+/// `clause_selectivity`'s defaults model for `cmp` (`eqsel`, `neqsel`,
+/// `scalarltsel` and its kin), `None` for any other (`positionsel` of a
+/// point's `<`, `areasel` of a box's: RP-423).
+fn same_type_sides(
+    op: &str,
+    cmp: colstats::Op,
+    l: ExprSide,
+    r: ExprSide,
+) -> Option<(ExprSide, ExprSide)> {
+    use colstats::Op;
+    let ty = match (l.ty.as_str(), r.ty.as_str()) {
+        ("unknown", t) | (t, "unknown") => t.to_string(),
+        (a, b) if a == b => a.to_string(),
+        _ => return None,
+    };
+    let estimator = match cmp {
+        Op::Eq => "eqsel",
+        Op::Ne => "neqsel",
+        Op::Lt => "scalarltsel",
+        Op::Le => "scalarlesel",
+        Op::Gt => "scalargtsel",
+        Op::Ge => "scalargesel",
+    };
+    if ty == "unknown" || funcsig::binary_operator_estimator(op, &ty, &ty) != Some(estimator) {
+        return None;
+    }
+    let typed = |s: ExprSide| ExprSide {
+        ty: ty.clone(),
+        ..s
+    };
+    Some((typed(l), typed(r)))
 }
 
 /// A single-relation statement's table and WHERE.
