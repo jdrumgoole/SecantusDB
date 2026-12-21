@@ -2,8 +2,8 @@
 (`CREATE RULE` on a system catalog was accepted; fixed, its test is in
 `test_rp_found_rp1217.py`): a rule on a relation that takes none was stored
 or misreported (RP-1653, fixed); `ALTER RULE` looked for the rule before
-its relation (RP-1654, fixed); the other DDL on a system catalog is
-accepted (RP-1656); a role that did not own a table could change or drop
+its relation (RP-1654, fixed); the other DDL on a system catalog was
+accepted (RP-1656, fixed); a role that did not own a table could change or drop
 it (RP-1655, fixed: `test_rp_owner_checks.py` holds the rest); `public`
 cannot hold a table of a catalog's name (RP-1657);
 `CREATE RULE` does not find every relation of PostgreSQL's own, nor its
@@ -156,10 +156,11 @@ CATALOG_DDL = [
 ]
 
 
-@pytest.mark.backlog("RP-1656")
+@pytest.mark.backlog_fixed("RP-1656")
 @pytest.mark.parametrize("query", CATALOG_DDL)
 def test_ddl_on_a_system_catalog_refused(dsn: str, query: str) -> None:
-    """Each is refused for a superuser too (`allow_system_table_mods`)."""
+    """Each was accepted; it is refused for a superuser too
+    (`allow_system_table_mods`)."""
     assert answer(dsn, query) == (
         "42501",
         'permission denied: "pg_class" is a system catalog',

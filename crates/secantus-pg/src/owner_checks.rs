@@ -329,6 +329,49 @@ impl PgHandler {
     /// `check_drop_kinds`, after each name's kind; GRANT, LOCK and CREATE
     /// TRIGGER are privilege checks, made where those statements run.
     pub(crate) fn check_owner_for(&self, stmt: &Statement) -> PgWireResult<()> {
+        self.check_relation_owner_for(stmt)?;
+        self.refuse_catalog_ddl(stmt)
+    }
+
+    /// The `!allowSystemTableMods && IsSystemClass(...)` test PostgreSQL
+    /// makes after the owner test, in `RangeVarCallbackForAlterRelation`,
+    /// `RangeVarCallbackForDropRelation`, `truncate_check_rel`,
+    /// `DefineIndex`, `RangeVarCallbackForPolicy` and `CreateStatistics`:
+    /// 42501 `permission denied: "pg_class" is a system catalog`, for a
+    /// superuser too (RP-1656).
+    fn refuse_catalog_ddl(&self, stmt: &Statement) -> PgWireResult<()> {
+        match stmt {
+            Statement::AlterTable { table, .. }
+            | Statement::RenameTable { table, .. }
+            | Statement::RenameColumn { table, .. } => self.refuse_system_catalog(table),
+            Statement::CreateIndex(ci) => self.refuse_system_catalog(&ci.table),
+            Statement::Policy(
+                secantus_pgplan::PolicyChange::Create { table, .. }
+                | secantus_pgplan::PolicyChange::Alter { table, .. },
+            ) => self.refuse_system_catalog(table),
+            Statement::Catalog(secantus_pgplan::catalog_stmts::CatalogOp::CreateStatistics {
+                table,
+                ..
+            }) => self.refuse_system_catalog(table),
+            Statement::Truncate { tables, .. } => self.refuse_catalogs_in_order(tables),
+            Statement::DropTable(d) => self.refuse_catalogs_in_order(&d.tables),
+            _ => Ok(()),
+        }
+    }
+
+    /// Name by name, as PostgreSQL opens them: a catalog is refused unless
+    /// an earlier name is one the statement's own lookup reports first.
+    fn refuse_catalogs_in_order(&self, names: &[String]) -> PgWireResult<()> {
+        for name in names {
+            self.refuse_system_catalog(name)?;
+            if self.relation_kind(name)?.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_relation_owner_for(&self, stmt: &Statement) -> PgWireResult<()> {
         match stmt {
             Statement::AlterTable { table, .. }
             | Statement::RenameTable { table, .. }

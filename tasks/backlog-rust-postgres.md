@@ -5034,19 +5034,6 @@ Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1362.py`; each runs in a transaction it
 rolls back.
 
-- [ ] **The other DDL on a system catalog is accepted.** `ALTER TABLE` (add
-      a column, rename, enable a rule or row level security), `DROP TABLE`,
-      `TRUNCATE`, `CREATE INDEX`, `CREATE POLICY` and `CREATE STATISTICS` on
-      `pg_class` are 42501 `permission denied: "pg_class" is a system
-      catalog` on PostgreSQL 15.20, with no position; here each answers its
-      command tag (`ENABLE RULE` is the rule's 42704).
-      `refuse_system_catalog` (`rules.rs`), which `CREATE RULE` and `ALTER
-      RULE` use, is the check; each statement needs it at its own place in
-      PostgreSQL's order. `CREATE TRIGGER` is refused there too, but was
-      not compared: the built-in trigger function the probe named,
-      `suppress_redundant_updates_trigger`, is 42883 here.
-      Verify: tests/backlog/test_rp_found_rp1362.py::test_ddl_on_a_system_catalog_refused
-      Backlog-ID: RP-1656
 - [ ] **`public` cannot hold a relation of a catalog's name.** `create
       table public.pg_class (x int)` makes a table on PostgreSQL 15.20;
       here it is 42P07, as `public`'s names and the catalogs' are both
