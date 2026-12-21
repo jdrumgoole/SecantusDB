@@ -5386,28 +5386,6 @@ test is in `tests/backlog/test_rp_found_rp860.py`.
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
 gap tests are in `tests/backlog/test_rp_found_rp860.py`.
 
-- [ ] **A statement a function runs takes no lock on what it reads.**
-      PostgreSQL takes ACCESS SHARE on every relation a statement reads,
-      whoever runs it: a PL/pgSQL or SQL function's `select count(*) from
-      d` holds it on `d` to the transaction's end, and a read through a
-      view holds it on the view and on each table under it. Here only the
-      relations the client's SQL names are locked (`wait_for_table_locks`
-      reads them off its text), so a DROP TABLE or ALTER TABLE of a table a
-      function or a view read goes ahead beside the reader, where
-      PostgreSQL waits (55P03 under `lock_timeout`). Writes do lock since
-      RP-1459, by the planned statement's target, except a function's
-      write to a partitioned table: a write to a partition is planned
-      against its tree's root, so the root is not locked for a planned
-      target, and only the partition the row reaches is. The faithful fix
-      locks each nested statement's relations as the top level does, in
-      the PL host (`PlHost::query` / `execute` / `returning`), the rule and
-      CTE paths, and a view's expansion; DDL a function runs (an ALTER, a
-      CREATE INDEX) needs its `ddl_locks` too. Not modelled: PostgreSQL's
-      first UPDATE of a partition on a connection also takes ACCESS SHARE
-      on the partition's parent, as its relcache builds the partition
-      constraint (`generate_partition_qual`); a second does not.
-      Verify: tests/backlog/test_rp_found_rp860.py::test_a_statement_a_function_runs_locks_what_it_reads
-      Backlog-ID: RP-1773
 
 ## Found while working RP-751 (2026-11-10)
 

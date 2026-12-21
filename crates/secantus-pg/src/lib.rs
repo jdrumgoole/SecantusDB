@@ -2304,6 +2304,10 @@ fn inline_body_of(d: &Document, u: &secantus_pgplan::UserFn) -> Option<String> {
     ))
 }
 
+/// The relations a statement locks, each at its mode, and the tables it
+/// truncates (`PgHandler::statement_lock_modes`).
+type StatementLockModes = (Vec<(String, i32)>, Vec<String>);
+
 /// The server as the PL/pgSQL interpreter's host.
 struct PlHost<'a> {
     h: &'a PgHandler,
@@ -2375,6 +2379,9 @@ impl PlHost<'_> {
         // A function body runs with the caller's privileges (SECURITY
         // INVOKER, the default), checked like any statement of theirs.
         self.h.check_sql_privileges(sql).map_err(|e| pl_error(&e))?;
+        self.h
+            .lock_nested_statement(sql)
+            .map_err(|e| pl_error(&e))?;
         let run = |stmt: &Statement| self.h.subquery_rows(stmt);
         let declared: Vec<Option<String>> = types.iter().map(|t| Some(t.clone())).collect();
         // With the executor's hooks, as a top-level statement plans: a body
@@ -20469,10 +20476,75 @@ impl PgHandler {
     /// uncommitted write, which waited for those locks (RP-271).
     fn wait_for_table_locks(&self, sql: &str) -> PgWireResult<()> {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
-        let relations = secantus_pgplan::privileges::sql_relations(sql);
+        let (locks, truncates) = self.statement_lock_modes(sql)?;
+        for (table, mode) in locks {
+            self.log_access_exclusive_lock(&table, mode);
+            table_locks::acquire(
+                &table,
+                pid,
+                mode,
+                true,
+                false,
+                self.lock_wait_poll(),
+                Self::deadlock_error,
+            )?;
+            // PostgreSQL's TRUNCATE holds ShareLock on the table beside its
+            // AccessExclusiveLock (RP-047's measured shape).
+            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == &table) {
+                table_locks::acquire(
+                    &table,
+                    pid,
+                    table_locks::SHARE,
+                    true,
+                    false,
+                    self.lock_wait_poll(),
+                    Self::deadlock_error,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The locks a statement a function runs takes as it is parsed and
+    /// planned, as the client's own statement does (`wait_for_table_locks`):
+    /// a PL/pgSQL or SQL function's `select count(*) from d` holds ACCESS
+    /// SHARE on `d` to the transaction's end, and its write to a
+    /// partitioned table ROW EXCLUSIVE on the table it names (RP-1773).
+    pub(crate) fn lock_nested_statement(&self, sql: &str) -> PgWireResult<()> {
+        let (locks, truncates) = self.statement_lock_modes(sql)?;
+        for (table, mode) in locks {
+            self.lock_reached_relation(&table, mode)?;
+            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == &table) {
+                self.lock_reached_relation(&table, table_locks::SHARE)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each relation `sql` reaches, at the strongest mode the statement
+    /// takes on it, and the tables it truncates. A view's relations are
+    /// reached through it: the rewriter locks each table the view's query
+    /// reads, ACCESS SHARE (`AcquireRewriteLocks`), the view too (RP-1773).
+    fn statement_lock_modes(&self, sql: &str) -> PgWireResult<StatementLockModes> {
+        let mut relations = secantus_pgplan::privileges::sql_relations(sql);
         // A cancel that cut the parse short is taken here: the passes below
         // would each parse the statement again (RP-002).
         self.check_cancel()?;
+        let mut seen: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < relations.len() {
+            let name = relations[i].0.clone();
+            i += 1;
+            if seen.contains(&name) {
+                continue;
+            }
+            seen.push(name.clone());
+            if let Some(def) = secantus_pgplan::view_definition(&name) {
+                for (t, _) in secantus_pgplan::privileges::sql_relations(&def) {
+                    relations.push((t, "SELECT"));
+                }
+            }
+        }
         let row_locked = secantus_pgplan::privileges::row_locked_tables(sql);
         let truncates: Vec<String> = relations
             .iter()
@@ -20515,32 +20587,7 @@ impl PgHandler {
         // DDL waits for readers too: ALTER / DROP / rename / CLUSTER take
         // ACCESS EXCLUSIVE, CREATE INDEX takes SHARE.
         let ddl = secantus_pgplan::privileges::ddl_locks(sql);
-        for (table, mode) in dml.into_iter().chain(ddl) {
-            self.log_access_exclusive_lock(&table, mode);
-            table_locks::acquire(
-                &table,
-                pid,
-                mode,
-                true,
-                false,
-                self.lock_wait_poll(),
-                Self::deadlock_error,
-            )?;
-            // PostgreSQL's TRUNCATE holds ShareLock on the table beside its
-            // AccessExclusiveLock (RP-047's measured shape).
-            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == &table) {
-                table_locks::acquire(
-                    &table,
-                    pid,
-                    table_locks::SHARE,
-                    true,
-                    false,
-                    self.lock_wait_poll(),
-                    Self::deadlock_error,
-                )?;
-            }
-        }
-        Ok(())
+        Ok((dml.into_iter().chain(ddl).collect(), truncates))
     }
 
     /// Take `mode` on a relation a statement reaches without naming it, as
@@ -50084,9 +50131,10 @@ impl PgHandler {
         // (`wait_for_table_locks`), but one a function, a trigger, a rule
         // or a data-modifying CTE runs names a table the client's SQL did
         // not (RP-1459). Not a partitioned table: a write to a partition is
-        // planned against its tree's root, which PostgreSQL does not lock
-        // for it, and the partition a row reaches is locked as it does
-        // (`stamp_versions`, `note_deleted`).
+        // planned against its tree's root, which is no lock PostgreSQL takes
+        // for it; the table the statement names was locked as its text was
+        // read (`lock_nested_statement`, RP-1773), and the partition a row
+        // reaches is locked as it does (`stamp_versions`, `note_deleted`).
         let target = match &stmt {
             Statement::Insert(i) => Some(i.table.as_str()),
             Statement::Update(u) => Some(u.table.as_str()),

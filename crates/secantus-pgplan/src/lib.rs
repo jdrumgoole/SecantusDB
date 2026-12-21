@@ -15646,7 +15646,7 @@ fn expanded_view_oid(alias: &str) -> Option<i64> {
         .or_else(|| system_views::oid(&view))
 }
 
-pub(crate) fn view_definition(name: &str) -> Option<String> {
+pub fn view_definition(name: &str) -> Option<String> {
     PLAN_VIEWS.with(|v| {
         v.borrow()
             .iter()
