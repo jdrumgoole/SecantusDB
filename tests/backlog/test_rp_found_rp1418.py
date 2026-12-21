@@ -326,10 +326,10 @@ def test_a_session_knows_itself_on_every_thread(rust_pg: Any) -> None:
             c.close()
 
 
-@pytest.mark.backlog("RP-1725")
+@pytest.mark.backlog_fixed("RP-1725")
 def test_pg_stat_activity_shows_the_client(rust_pg: Any) -> None:
-    """`client_addr` and `client_port` are the connection's own. Here they
-    are NULL."""
+    """`client_addr` and `client_port` are the connection's own. They were
+    NULL."""
     with rust_pg.connect() as c:
         got = _one(
             c,

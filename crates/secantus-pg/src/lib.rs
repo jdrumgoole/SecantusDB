@@ -31994,15 +31994,16 @@ impl PgHandler {
                     .collect()
             }
             "pg_stat_activity" => {
-                let backends: Vec<(i32, BackendActivity)> = backend_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .map(|(pid, entry)| {
-                        let activity = entry.activity.lock().unwrap_or_else(|e| e.into_inner());
-                        (*pid, activity.clone())
-                    })
-                    .collect();
+                let backends: Vec<(i32, BackendActivity, Option<std::net::SocketAddr>)> =
+                    backend_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|(pid, entry)| {
+                            let activity = entry.activity.lock().unwrap_or_else(|e| e.into_inner());
+                            (*pid, activity.clone(), entry.addrs.get().map(|a| a.0))
+                        })
+                        .collect();
                 let field = |name: &str| def.field_of(name).expect("column");
                 let opt_time = |t: Option<bson::DateTime>| t.map_or(Bson::Null, Bson::DateTime);
                 // The server's background processes (RP-1141), in their
@@ -32048,7 +32049,7 @@ impl PgHandler {
                     d
                 };
                 let mut rows: Vec<Document> = launchers.into_iter().map(background_row).collect();
-                rows.extend(backends.into_iter().map(|(pid, a)| {
+                rows.extend(backends.into_iter().map(|(pid, a, client)| {
                     let mut d = Document::new();
                     d.insert(field("datid"), Bson::Int64(0));
                     d.insert(field("datname"), a.datname);
@@ -32057,9 +32058,17 @@ impl PgHandler {
                     d.insert(field("usesysid"), Bson::Int64(10));
                     d.insert(field("usename"), a.usename);
                     d.insert(field("application_name"), a.application_name);
-                    d.insert(field("client_addr"), Bson::Null);
+                    // The client's address and port, as `inet_client_addr()`
+                    // reads them; no host name, as with `log_hostname` off.
+                    let (addr, port) = client.map_or((Bson::Null, Bson::Null), |c| {
+                        (
+                            secantus_pgplan::scalar::inet_of(c.ip()),
+                            Bson::Int32(i32::from(c.port())),
+                        )
+                    });
+                    d.insert(field("client_addr"), addr);
                     d.insert(field("client_hostname"), Bson::Null);
-                    d.insert(field("client_port"), Bson::Null);
+                    d.insert(field("client_port"), port);
                     d.insert(field("backend_start"), Bson::DateTime(a.backend_start));
                     d.insert(field("xact_start"), Bson::Null);
                     d.insert(field("query_start"), opt_time(a.query_start));

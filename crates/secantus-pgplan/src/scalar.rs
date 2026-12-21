@@ -320,9 +320,14 @@ fn connection_addr(name: &str) -> Bson {
         (None, _) => Bson::Null,
         (Some(a), true) => Bson::Int32(i32::from(a.port())),
         // Carried as an `inet` is, its canonical `addr/masklen` text.
-        (Some(a), false) => crate::net::normalize_inet(&a.ip().to_canonical().to_string())
-            .map_or(Bson::Null, Bson::String),
+        (Some(a), false) => inet_of(a.ip()),
     }
+}
+
+/// An address as an `inet` value carries it: its canonical `addr/masklen`
+/// text, the form `inet_client_addr()` and `pg_stat_activity` answer.
+pub fn inet_of(ip: std::net::IpAddr) -> Bson {
+    crate::net::normalize_inet(&ip.to_canonical().to_string()).map_or(Bson::Null, Bson::String)
 }
 
 /// When the server started: `pg_postmaster_start_time()`, and
