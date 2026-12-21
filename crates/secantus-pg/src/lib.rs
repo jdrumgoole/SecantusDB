@@ -16250,20 +16250,21 @@ impl PgHandler {
     ) -> Vec<Response> {
         explain::draw_gather(&mut tree);
         explain::name_relations(&mut tree, options.verbose);
+        let flags = explain::RenderFlags::from(options);
         let (ty, lines) = if options.format == "json" {
             (
                 Type::JSON,
-                vec![explain::render_json(&tree, options, actual)],
+                vec![explain::render_json(&tree, &flags, actual)],
             )
         } else if options.format == "yaml" {
             (
                 Type::TEXT,
-                vec![explain::render_yaml(&tree, options, actual)],
+                vec![explain::render_yaml(&tree, &flags, actual)],
             )
         } else if options.format == "xml" {
-            (Type::XML, vec![explain::render_xml(&tree, options, actual)])
+            (Type::XML, vec![explain::render_xml(&tree, &flags, actual)])
         } else {
-            (Type::TEXT, explain::render_text(&tree, options, actual))
+            (Type::TEXT, explain::render_text(&tree, &flags, actual))
         };
         let schema = Arc::new(vec![self.field("QUERY PLAN".to_string(), ty)]);
         let schema_ref = schema.clone();
