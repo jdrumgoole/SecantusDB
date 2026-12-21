@@ -15216,6 +15216,10 @@ fn plan_explain_statement_options(
     // The WHERE's constants are simplified before anything is planned
     // (`eval_const_expressions`, `canonicalize_qual`; RP-409).
     options.dummy_relation = const_quals::simplify_statement(&mut query, lookup)?;
+    // `x = x` is `x IS NOT NULL` (`process_equivalence`; RP-1632).
+    if !options.dummy_relation {
+        const_quals::self_equalities(&mut query, lookup);
+    }
     relabel::strip_relabels(&mut query, lookup)?;
     // A column's equalities to constants become one equivalence class: the
     // scan keeps the first constant, each other distinct one is a `false`

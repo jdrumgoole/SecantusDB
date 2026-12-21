@@ -6790,14 +6790,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       No planner code reads `oprcanmerge`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an xid hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a box is a nested loop]
       Backlog-ID: RP-1631
-- [ ] **`x = x` is not made `x IS NOT NULL`.** `explain (costs off) select
-      1 from e where a = a` prints `Filter: (a = a)`; PostgreSQL 15.20
-      prints `Filter: (a IS NOT NULL)`, as `process_equivalence` replaces
-      a strict `=` of one expression with itself, once for each time it
-      is written (`b = b and b = b` is `((b IS NOT NULL) AND (b IS NOT
-      NULL))`). Beside a join it leaves the plan unpriced.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a column equal to itself is not null]
-      Backlog-ID: RP-1632
 - [ ] **A LEFT join on two or more clauses ordered by its nullable
       side's join key is unpriced.** Since RP-1757 such a join is priced
       alone and under an ORDER BY of a column no clause names; ordered by a
