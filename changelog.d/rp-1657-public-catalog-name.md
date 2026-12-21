@@ -12,3 +12,7 @@ PostgreSQL does.
 #### Fixed
 
 - Fixes RP-1657 (tests/backlog/test_rp_found_rp1362.py::test_public_can_hold_a_catalogs_name, tests/backlog/test_rp_found_rp1362.py::test_public_table_of_a_catalogs_name_kept_apart)
+
+The same change fixes RP-1645, the same gap filed earlier: `create table
+public.pg_class (zz int)` is `CREATE TABLE`
+(`tests/backlog/test_rp_found_rp1361.py::test_table_named_as_a_catalog`).

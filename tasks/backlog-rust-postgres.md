@@ -7348,12 +7348,7 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       `binary_upgrade_set_next_attribute_versions`).
       Verify: tests/backlog/test_rp_found_rp1361.py::test_rule_action_missing_function_type_operator
       Backlog-ID: RP-1644
-- [ ] **A user table cannot take a system catalog's name.** `create
-      table public.pg_class (zz int)` is `CREATE TABLE` on PostgreSQL (the
-      name is looked up in the schema it is created in); here it is 42P07
-      `relation "pg_class" already exists`.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_table_named_as_a_catalog
-      Backlog-ID: RP-1645
+
 - [ ] **WITH RECURSIVE does not see a later item that is not recursive.** `with
       recursive a1 as (select * from a2), a2 as (select 1 as q) select q
       from a1` is one row on PostgreSQL, which sorts the items by what they
