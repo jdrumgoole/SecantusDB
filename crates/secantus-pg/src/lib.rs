@@ -32185,11 +32185,9 @@ impl PgHandler {
             // to correspond to.
             "pg_locks" => {
                 let f = |name: &str| def.field_of(name).expect("column");
-                let db_oid = self
-                    .databases
-                    .all(&self.storage)
-                    .unwrap_or_default()
-                    .into_iter()
+                let all_dbs = self.databases.all(&self.storage).unwrap_or_default();
+                let db_oid = all_dbs
+                    .iter()
                     .find(|i| i.name == self.db())
                     .map_or(Bson::Null, |i| Bson::Int64(i.oid));
                 let blank = |kind: &str, pid: i32, mode: &str, granted: bool| {
@@ -32284,6 +32282,36 @@ impl PgHandler {
                         d.insert(f("transactionid"), Bson::Int64(xid as i64));
                         rows.push(d);
                     }
+                }
+                // The predicate locks of serializable transactions
+                // (`GetPredicateLockStatusData`): `SIReadLock`, granted,
+                // never fast-path, a finished transaction's until they are
+                // cleared.
+                let db_oids: HashMap<u64, i64> = all_dbs
+                    .iter()
+                    .map(|i| (ssi::db_key(&i.name), i.oid))
+                    .collect();
+                for (target, pid) in self.ssi(|s| s.predicate_locks()) {
+                    let (kind, db, rel, blk, off) = match target {
+                        ssi::Target::Relation { db, rel } => ("relation", db, rel, None, None),
+                        ssi::Target::Page { db, rel, blk } => ("page", db, rel, Some(blk), None),
+                        ssi::Target::Tuple { db, rel, blk, off } => {
+                            ("tuple", db, rel, Some(blk), Some(off))
+                        }
+                    };
+                    let mut d = blank(kind, pid, "SIReadLock", true);
+                    d.insert(
+                        f("database"),
+                        db_oids.get(&db).map_or(Bson::Null, |o| Bson::Int64(*o)),
+                    );
+                    d.insert(f("relation"), Bson::Int64(rel));
+                    if let Some(b) = blk {
+                        d.insert(f("page"), Bson::Int32(b as i32));
+                    }
+                    if let Some(o) = off {
+                        d.insert(f("tuple"), Bson::Int32(i32::from(o)));
+                    }
+                    rows.push(d);
                 }
                 rows
             }

@@ -6594,17 +6594,6 @@ analysed tables.
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced]
       Backlog-ID: RP-1491
-- [ ] **`pg_locks` does not list predicate locks.** In a SERIALIZABLE
-      transaction, after `select * from t`, PostgreSQL's `pg_locks` has a
-      row with mode `SIReadLock` (locktype `relation`, `page` or `tuple`,
-      granted, not fastpath) for each predicate lock
-      (`GetPredicateLockStatusData`); here it has none, though `ssi.rs`
-      holds them (`State::targets`). A committed transaction's locks stay
-      until they are cleared, with its pid and virtual transaction, which
-      an `Sxact` does not keep (`by_pid` forgets it), and a target names
-      its database by a hash, not its OID.
-      Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
-      Backlog-ID: RP-1504
 - [ ] **ANALYZE keeps other elements than PostgreSQL where they tie.**
       `compute_array_stats` keeps at most ten times the statistics target
       (1,000) most common elements. Where the cut falls among elements of
