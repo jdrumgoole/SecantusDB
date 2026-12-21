@@ -54,7 +54,7 @@ def _answer(dsn: str, query: str) -> object:
             c.rollback()
 
 
-@pytest.mark.backlog("RP-1839")
+@pytest.mark.backlog_fixed("RP-1839")
 @pytest.mark.parametrize(
     ("query", "position"),
     [
@@ -68,8 +68,8 @@ def test_an_assignment_of_a_mistyped_expression_is_refused(
     query: str, position: str, dsn: str
 ) -> None:
     """PostgreSQL refuses each as 42804 ("column "a" is of type integer but
-    expression is of type boolean") at the column it assigns (at the value,
-    for an INSERT), before any row is read. Here the boolean is written as 0 / 1, and the text is
+    expression is of type boolean") at the assigned expression, before any
+    row is read. The boolean was written as 0 / 1 here, and the text was
     tried as an integer row by row (22P02)."""
     assert _answer(dsn, query) == ("error", "42804", position)
 

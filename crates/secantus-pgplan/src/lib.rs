@@ -18271,7 +18271,20 @@ fn is_boolean_type(t: &str) -> bool {
 /// Before this the server coerced the text through the column's parser, so
 /// the psycopg binary-format string that PostgreSQL rejects was stored.
 fn check_assignment_type(column: &Column, node: &pg_query::protobuf::Node) -> Result<()> {
-    check_assignment_type_at(column, node).inspect_err(|e| {
+    check_assignment_type_in(column, node, None)
+}
+
+/// `check_assignment_type` for an expression that may read the columns of
+/// `def` (an UPDATE's SET list): an operator over them has the type its
+/// operator says (`set a = t || 'x'` is `text`, `set a = 1 > 0` is
+/// `boolean`), refused before any row is read as `transformAssignedExpr`
+/// does (RP-1839).
+fn check_assignment_type_in(
+    column: &Column,
+    node: &pg_query::protobuf::Node,
+    def: Option<&TableDef>,
+) -> Result<()> {
+    check_assignment_type_at(column, node, def).inspect_err(|e| {
         // PostgreSQL's cursor is at the expression (`exprLocation`): a
         // cast's `::`, a call's name.
         if matches!(e, Error::DatatypeMismatch(_)) {
@@ -18378,8 +18391,12 @@ fn expr_location(node: &pg_query::protobuf::Node) -> Option<i32> {
     }
 }
 
-fn check_assignment_type_at(column: &Column, node: &pg_query::protobuf::Node) -> Result<()> {
-    let from = match declared_expression_type(node) {
+fn check_assignment_type_at(
+    column: &Column,
+    node: &pg_query::protobuf::Node,
+    def: Option<&TableDef>,
+) -> Result<()> {
+    let from = match declared_expression_type(node).or_else(|| operator_result_type(node, def)) {
         Some(t) => t,
         // A function call or SQL value function has a known result type
         // (`SET n = now()` is 42804 over an integer column); a value-derived
@@ -18396,6 +18413,71 @@ fn check_assignment_type_at(column: &Column, node: &pg_query::protobuf::Node) ->
         },
     };
     assignable(column, &from, "expression")
+}
+
+/// The result type of a built-in operator expression whose type its
+/// operator fixes, as parse analysis resolves it: a comparison, a boolean
+/// connective or test is `boolean`, and `||` over a string (or an untyped
+/// literal) and anything but an array, `jsonb`, `bytea`, a bit string or a
+/// text-search type is `text` (`textcat` / `textanycat` / `anytextcat`).
+/// `None` when the type is not fixed that way, or an operand's type is not
+/// known here; the assignment is then left to the coercion as before.
+fn operator_result_type(node: &pg_query::protobuf::Node, def: Option<&TableDef>) -> Option<String> {
+    use pg_query::protobuf::AExprKind as K;
+    match node.node.as_ref()? {
+        N::BoolExpr(_) | N::NullTest(_) | N::BooleanTest(_) => Some("bool".to_string()),
+        N::AExpr(e) => {
+            let op = operator_name(e).ok()?;
+            if user_ops::defines(op) {
+                return None;
+            }
+            let kind = K::try_from(e.kind).ok()?;
+            match kind {
+                K::AexprDistinct | K::AexprNotDistinct => return Some("bool".to_string()),
+                K::AexprOp => {}
+                _ => return None,
+            }
+            match op {
+                "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => Some("bool".to_string()),
+                "||" => {
+                    let operand = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+                        let n = n?;
+                        match n.node.as_ref()? {
+                            N::AConst(c)
+                                if matches!(
+                                    c.val,
+                                    Some(pg_query::protobuf::a_const::Val::Sval(_))
+                                ) =>
+                            {
+                                Some("unknown".to_string())
+                            }
+                            N::ColumnRef(c) => {
+                                def?.column(&column_ref_name(c)?).map(|c| c.pg_type.clone())
+                            }
+                            N::TypeCast(_) => declared_expression_type(n),
+                            N::AExpr(_) => operator_result_type(n, def),
+                            _ => None,
+                        }
+                    };
+                    let (l, r) = (operand(e.lexpr.as_deref())?, operand(e.rexpr.as_deref())?);
+                    let other = |t: &str| {
+                        t.ends_with("[]")
+                            || matches!(
+                                t,
+                                "jsonb" | "bytea" | "bit" | "varbit" | "tsvector" | "tsquery"
+                            )
+                            || user_composite(t).is_some()
+                            || domains::user_domain(t).is_some()
+                    };
+                    let stringy = |t: &str| t == "unknown" || is_string_type(t);
+                    (!other(&l) && !other(&r) && (stringy(&l) || stringy(&r)))
+                        .then(|| "text".to_string())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// A column DEFAULT must be assignable to its column, typed by the
@@ -51677,7 +51759,7 @@ fn plan_update(
         } else {
             &**val
         };
-        check_assignment_type(column, val)?;
+        check_assignment_type_in(column, val, Some(&def))?;
         check_assigned_literal(column, val, params)?;
         // An assignment through a user cast (`AS ASSIGNMENT` / `AS
         // IMPLICIT`): the value is cast to the column's type, which the

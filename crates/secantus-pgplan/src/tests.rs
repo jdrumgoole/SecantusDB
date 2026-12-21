@@ -3496,6 +3496,28 @@ fn assigning_a_text_typed_expression_to_a_non_text_column_is_42804() {
     plan_typed("insert into t (n) values ($1)", &[None]).expect("untyped coerces");
 }
 
+/// An assigned operator expression has the type its operator fixes, and a
+/// mismatch is refused while planning (RP-1839): a comparison is `boolean`,
+/// `||` over a string column is `text`. Into a string column both store.
+#[test]
+fn an_assigned_operator_expression_is_typed_by_its_operator() {
+    for (sql, from) in [
+        ("update t set n = 1 > 0", "boolean"),
+        ("insert into t (n) values (1 > 0)", "boolean"),
+        ("update t set n = name || 'x'", "text"),
+    ] {
+        let err = plan_ok_err(sql);
+        assert_eq!(err.sqlstate(), "42804", "{sql}");
+        assert_eq!(
+            err.to_string(),
+            format!("column \"n\" is of type integer but expression is of type {from}"),
+            "{sql}"
+        );
+    }
+    plan("update t set name = name || 'x'", &lookup).expect("text into text");
+    plan("update t set name = n || 'x'", &lookup).expect("integer || unknown is text");
+}
+
 fn plan_ok_err(sql: &str) -> Error {
     plan(sql, &lookup).expect_err("should refuse")
 }

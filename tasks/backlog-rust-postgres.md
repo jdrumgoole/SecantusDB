@@ -6276,19 +6276,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1293 (2026-12-03)
 
-- [ ] **An INSERT or UPDATE of a mistyped expression is accepted, and a
-      boolean is written as an integer.** `update pt set a = 1 < 0` over
-      an `int` column writes 0 here; PostgreSQL 15.20 refuses it before
-      any row is read as 42804 ("column "a" is of type integer but
-      expression is of type boolean") at the column (19). `insert into
-      pt (a) values (1 > 0)` is written too (PostgreSQL: 42804 at 28),
-      where `insert ... select t || 'x'` is already refused. `set a = t
-      || 'x'` is tried as an integer row by row here (22P02, or nothing
-      over an empty table), and `set (a, b) = (1, t || 'x')` likewise
-      (PostgreSQL: 42804 at 28).
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_an_assignment_of_a_mistyped_expression_is_refused
-      Backlog-ID: RP-1839
-
 - [ ] **A LIMIT / OFFSET with a column reference or a text argument is
       refused with the wrong error.** `select * from pt limit a+1` is 0A000
       "ColumnRef is not supported yet" here; PostgreSQL 15.20 says 42P10
