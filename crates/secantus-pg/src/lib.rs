@@ -11044,7 +11044,8 @@ impl PgHandler {
                     | WhereClause::BoolVar(f, _)
                     | WhereClause::BoolTest(f, _)
                     | WhereClause::Distinct(f, ..)
-                    | WhereClause::RowCompare(f, ..) => {
+                    | WhereClause::RowCompare(f, ..)
+                    | WhereClause::Coerced(f, ..) => {
                         if !out.contains(&f.as_str()) {
                             out.push(f);
                         }

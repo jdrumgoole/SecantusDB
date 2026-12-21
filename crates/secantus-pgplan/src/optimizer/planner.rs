@@ -99,6 +99,8 @@ pub fn plan_select(
     let clauses = clausesel::bool_vars(clauses, &|f| {
         column(f).is_some_and(|c| c.pg_type.trim_start_matches("pg_catalog.") == "bool")
     });
+    // The parser's cast of a column to its constant's type.
+    let clauses = clausesel::coerced_columns(clauses, &|f| column(f).map(|c| c.pg_type.clone()));
     let mut fields: Vec<String> = Vec::new();
     fields_of(&clauses, &mut fields);
     // A boolean column an index holds is an index clause of its own
@@ -163,7 +165,9 @@ pub fn plan_select(
     let exprs = analysed.expr_quals.unwrap_or_default();
     if !exprs.is_empty() {
         let lowered = |d: &Document| {
-            let items = clausesel::where_clauses(d, pattern)?;
+            let items = clausesel::coerced_columns(clausesel::where_clauses(d, pattern)?, &|f| {
+                column(f).map(|c| c.pg_type.clone())
+            });
             let mut inner = Vec::new();
             fields_of(&items, &mut inner);
             if inner.iter().any(|f| at(f).is_none()) {
@@ -692,7 +696,8 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::BoolVar(f, _)
             | WhereClause::BoolTest(f, _)
             | WhereClause::Distinct(f, ..)
-            | WhereClause::RowCompare(f, ..) => {
+            | WhereClause::RowCompare(f, ..)
+            | WhereClause::Coerced(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }
@@ -1428,6 +1433,69 @@ mod tests {
         );
         // 1270 x 0.005 (`b = 'x'`) x 0.005: one row.
         assert!(lines(&p)[0].contains("rows=1 "), "{p:?}");
+    }
+
+    #[test]
+    fn a_column_cast_to_its_constants_type_is_an_expression() {
+        // `a = 5.0` (RP-1769) lowers to the column's comparison with a
+        // decimal, but PostgreSQL compares `(a)::numeric = 5.0`: no
+        // statistics, the cast and `numeric_eq` per row (22.70 + 1270 x
+        // 0.005), no index on `a` taking it, and no equivalence class
+        // fixing `a`, so an ORDER BY of it keeps its Sort.
+        let five = || Bson::Decimal128("5.0".parse().expect("literal"));
+        let mut catalog = Never::new();
+        catalog.indexes.push(IndexOptInfo {
+            name: "e_a".into(),
+            kind: IndexKind::Btree,
+            columns: vec![IndexColumn {
+                field: "a".into(),
+                descending: false,
+                nulls_first: false,
+            }],
+            include: vec![],
+            unique: false,
+            pages: 5.0,
+            tuples: 1270.0,
+            tree_height: 1,
+            predicate: None,
+        });
+        let p = plan(
+            &select(&["a"], doc! { "a": five() }, &[]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(
+            lines(&p)[0].starts_with("Seq Scan on e  (cost=0.00..29.05 rows=6 "),
+            "{p:?}"
+        );
+        let p = plan(
+            &select(&["a"], doc! { "a": five() }, &["a"]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(lines(&p)[0].starts_with("Sort  "), "{p:?}");
+        // Two bounds on the cast pair as a range (`DEFAULT_RANGE_INEQ_SEL`);
+        // a float8 constant casts the integer column too.
+        let range = doc! { "$and": [
+            { "a": { "$gt": Bson::Decimal128("1.5".parse().expect("literal")) } },
+            { "a": { "$lt": Bson::Decimal128("3.5".parse().expect("literal")) } },
+        ] };
+        let p = plan(&select(&["a"], range, &[]), Analysed::default(), &catalog);
+        assert!(lines(&p)[0].contains("rows=6 "), "{p:?}");
+        let p = plan(
+            &select(&["a"], doc! { "a": 5.0 }, &[]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(lines(&p)[0].contains("cost=0.00..29.05 rows=6 "), "{p:?}");
+        // An integer constant is the column's own clause, which the index
+        // takes.
+        let p = plan(
+            &select(&["a"], doc! { "a": 5 }, &[]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(!lines(&p)[0].starts_with("Seq Scan"), "{p:?}");
     }
 
     #[test]

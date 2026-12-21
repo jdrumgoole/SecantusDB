@@ -1,758 +1,758 @@
-!~	bpchar	text	bool
-!~	name	text	bool
-!~	text	text	bool
-!~*	bpchar	text	bool
-!~*	name	text	bool
-!~*	text	text	bool
-!~~	bpchar	text	bool
-!~~	bytea	bytea	bool
-!~~	name	text	bool
-!~~	text	text	bool
-!~~*	bpchar	text	bool
-!~~*	name	text	bool
-!~~*	text	text	bool
-#	bit	bit	bit
-#	box	box	box
-#	int2	int2	int2
-#	int4	int4	int4
-#	int8	int8	int8
-#	line	line	point
-#	lseg	lseg	point
-##	line	lseg	point
-##	lseg	box	point
-##	lseg	lseg	point
-##	point	box	point
-##	point	line	point
-##	point	lseg	point
-#-	jsonb	text[]	jsonb
-#>	json	text[]	json
-#>	jsonb	text[]	jsonb
-#>>	json	text[]	text
-#>>	jsonb	text[]	text
-%	int2	int2	int2
-%	int4	int4	int4
-%	int8	int8	int8
-%	numeric	numeric	numeric
-&	bit	bit	bit
-&	inet	inet	inet
-&	int2	int2	int2
-&	int4	int4	int4
-&	int8	int8	int8
-&	macaddr	macaddr	macaddr
-&	macaddr8	macaddr8	macaddr8
-&&	anyarray	anyarray	bool
-&&	anymultirange	anymultirange	bool
-&&	anymultirange	anyrange	bool
-&&	anyrange	anymultirange	bool
-&&	anyrange	anyrange	bool
-&&	box	box	bool
-&&	circle	circle	bool
-&&	inet	inet	bool
-&&	polygon	polygon	bool
-&&	tsquery	tsquery	tsquery
-&<	anymultirange	anymultirange	bool
-&<	anymultirange	anyrange	bool
-&<	anyrange	anymultirange	bool
-&<	anyrange	anyrange	bool
-&<	box	box	bool
-&<	circle	circle	bool
-&<	polygon	polygon	bool
-&<|	box	box	bool
-&<|	circle	circle	bool
-&<|	polygon	polygon	bool
-&>	anymultirange	anymultirange	bool
-&>	anymultirange	anyrange	bool
-&>	anyrange	anymultirange	bool
-&>	anyrange	anyrange	bool
-&>	box	box	bool
-&>	circle	circle	bool
-&>	polygon	polygon	bool
-*	anymultirange	anymultirange	anymultirange
-*	anyrange	anyrange	anyrange
-*	box	point	box
-*	circle	point	circle
-*	float4	float4	float4
-*	float4	float8	float8
-*	float4	money	money
-*	float8	float4	float8
-*	float8	float8	float8
-*	float8	interval	interval
-*	float8	money	money
-*	int2	int2	int2
-*	int2	int4	int4
-*	int2	int8	int8
-*	int2	money	money
-*	int4	int2	int4
-*	int4	int4	int4
-*	int4	int8	int8
-*	int4	money	money
-*	int8	int2	int8
-*	int8	int4	int8
-*	int8	int8	int8
-*	int8	money	money
-*	interval	float8	interval
-*	money	float4	money
-*	money	float8	money
-*	money	int2	money
-*	money	int4	money
-*	money	int8	money
-*	numeric	numeric	numeric
-*	path	point	path
-*	point	point	point
-*<	record	record	bool
-*<=	record	record	bool
-*<>	record	record	bool
-*=	record	record	bool
-*>	record	record	bool
-*>=	record	record	bool
-+	aclitem[]	aclitem	aclitem[]
-+	anymultirange	anymultirange	anymultirange
-+	anyrange	anyrange	anyrange
-+	box	point	box
-+	circle	point	circle
-+	date	int4	date
-+	date	interval	timestamp
-+	date	time	timestamp
-+	date	timetz	timestamptz
-+	float4	float4	float4
-+	float4	float8	float8
-+	float8	float4	float8
-+	float8	float8	float8
-+	inet	int8	inet
-+	int2	int2	int2
-+	int2	int4	int4
-+	int2	int8	int8
-+	int4	date	date
-+	int4	int2	int4
-+	int4	int4	int4
-+	int4	int8	int8
-+	int8	inet	inet
-+	int8	int2	int8
-+	int8	int4	int8
-+	int8	int8	int8
-+	interval	date	timestamp
-+	interval	interval	interval
-+	interval	time	time
-+	interval	timestamp	timestamp
-+	interval	timestamptz	timestamptz
-+	interval	timetz	timetz
-+	money	money	money
-+	numeric	numeric	numeric
-+	numeric	pg_lsn	pg_lsn
-+	path	path	path
-+	path	point	path
-+	pg_lsn	numeric	pg_lsn
-+	point	point	point
-+	time	date	timestamp
-+	time	interval	time
-+	timestamp	interval	timestamp
-+	timestamptz	interval	timestamptz
-+	timetz	date	timestamptz
-+	timetz	interval	timetz
--	aclitem[]	aclitem	aclitem[]
--	anymultirange	anymultirange	anymultirange
--	anyrange	anyrange	anyrange
--	box	point	box
--	circle	point	circle
--	date	date	int4
--	date	int4	date
--	date	interval	timestamp
--	float4	float4	float4
--	float4	float8	float8
--	float8	float4	float8
--	float8	float8	float8
--	inet	inet	int8
--	inet	int8	inet
--	int2	int2	int2
--	int2	int4	int4
--	int2	int8	int8
--	int4	int2	int4
--	int4	int4	int4
--	int4	int8	int8
--	int8	int2	int8
--	int8	int4	int8
--	int8	int8	int8
--	interval	interval	interval
--	jsonb	int4	jsonb
--	jsonb	text	jsonb
--	jsonb	text[]	jsonb
--	money	money	money
--	numeric	numeric	numeric
--	path	point	path
--	pg_lsn	numeric	pg_lsn
--	pg_lsn	pg_lsn	numeric
--	point	point	point
--	time	interval	time
--	time	time	interval
--	timestamp	interval	timestamp
--	timestamp	timestamp	interval
--	timestamptz	interval	timestamptz
--	timestamptz	timestamptz	interval
--	timetz	interval	timetz
-->	json	int4	json
-->	json	text	json
-->	jsonb	int4	jsonb
-->	jsonb	text	jsonb
-->>	json	int4	text
-->>	json	text	text
-->>	jsonb	int4	text
-->>	jsonb	text	text
--|-	anymultirange	anymultirange	bool
--|-	anymultirange	anyrange	bool
--|-	anyrange	anymultirange	bool
--|-	anyrange	anyrange	bool
-/	box	point	box
-/	circle	point	circle
-/	float4	float4	float4
-/	float4	float8	float8
-/	float8	float4	float8
-/	float8	float8	float8
-/	int2	int2	int2
-/	int2	int4	int4
-/	int2	int8	int8
-/	int4	int2	int4
-/	int4	int4	int4
-/	int4	int8	int8
-/	int8	int2	int8
-/	int8	int4	int8
-/	int8	int8	int8
-/	interval	float8	interval
-/	money	float4	money
-/	money	float8	money
-/	money	int2	money
-/	money	int4	money
-/	money	int8	money
-/	money	money	float8
-/	numeric	numeric	numeric
-/	path	point	path
-/	point	point	point
-<	anyarray	anyarray	bool
-<	anyenum	anyenum	bool
-<	anymultirange	anymultirange	bool
-<	anyrange	anyrange	bool
-<	bit	bit	bool
-<	bool	bool	bool
-<	box	box	bool
-<	bpchar	bpchar	bool
-<	bytea	bytea	bool
-<	char	char	bool
-<	circle	circle	bool
-<	date	date	bool
-<	date	timestamp	bool
-<	date	timestamptz	bool
-<	float4	float4	bool
-<	float4	float8	bool
-<	float8	float4	bool
-<	float8	float8	bool
-<	inet	inet	bool
-<	int2	int2	bool
-<	int2	int4	bool
-<	int2	int8	bool
-<	int4	int2	bool
-<	int4	int4	bool
-<	int4	int8	bool
-<	int8	int2	bool
-<	int8	int4	bool
-<	int8	int8	bool
-<	interval	interval	bool
-<	jsonb	jsonb	bool
-<	lseg	lseg	bool
-<	macaddr	macaddr	bool
-<	macaddr8	macaddr8	bool
-<	money	money	bool
-<	name	name	bool
-<	name	text	bool
-<	numeric	numeric	bool
-<	oid	oid	bool
-<	oidvector	oidvector	bool
-<	path	path	bool
-<	pg_lsn	pg_lsn	bool
-<	record	record	bool
-<	text	name	bool
-<	text	text	bool
-<	tid	tid	bool
-<	time	time	bool
-<	timestamp	date	bool
-<	timestamp	timestamp	bool
-<	timestamp	timestamptz	bool
-<	timestamptz	date	bool
-<	timestamptz	timestamp	bool
-<	timestamptz	timestamptz	bool
-<	timetz	timetz	bool
-<	tsquery	tsquery	bool
-<	tsvector	tsvector	bool
-<	uuid	uuid	bool
-<	varbit	varbit	bool
-<	xid8	xid8	bool
-<->	box	box	float8
-<->	box	lseg	float8
-<->	box	point	float8
-<->	circle	circle	float8
-<->	circle	point	float8
-<->	circle	polygon	float8
-<->	line	line	float8
-<->	line	lseg	float8
-<->	line	point	float8
-<->	lseg	box	float8
-<->	lseg	line	float8
-<->	lseg	lseg	float8
-<->	lseg	point	float8
-<->	path	path	float8
-<->	path	point	float8
-<->	point	box	float8
-<->	point	circle	float8
-<->	point	line	float8
-<->	point	lseg	float8
-<->	point	path	float8
-<->	point	point	float8
-<->	point	polygon	float8
-<->	polygon	circle	float8
-<->	polygon	point	float8
-<->	polygon	polygon	float8
-<->	tsquery	tsquery	tsquery
-<<	anymultirange	anymultirange	bool
-<<	anymultirange	anyrange	bool
-<<	anyrange	anymultirange	bool
-<<	anyrange	anyrange	bool
-<<	bit	int4	bit
-<<	box	box	bool
-<<	circle	circle	bool
-<<	inet	inet	bool
-<<	int2	int4	int2
-<<	int4	int4	int4
-<<	int8	int4	int8
-<<	point	point	bool
-<<	polygon	polygon	bool
-<<=	inet	inet	bool
-<<|	box	box	bool
-<<|	circle	circle	bool
-<<|	point	point	bool
-<<|	polygon	polygon	bool
-<=	anyarray	anyarray	bool
-<=	anyenum	anyenum	bool
-<=	anymultirange	anymultirange	bool
-<=	anyrange	anyrange	bool
-<=	bit	bit	bool
-<=	bool	bool	bool
-<=	box	box	bool
-<=	bpchar	bpchar	bool
-<=	bytea	bytea	bool
-<=	char	char	bool
-<=	circle	circle	bool
-<=	date	date	bool
-<=	date	timestamp	bool
-<=	date	timestamptz	bool
-<=	float4	float4	bool
-<=	float4	float8	bool
-<=	float8	float4	bool
-<=	float8	float8	bool
-<=	inet	inet	bool
-<=	int2	int2	bool
-<=	int2	int4	bool
-<=	int2	int8	bool
-<=	int4	int2	bool
-<=	int4	int4	bool
-<=	int4	int8	bool
-<=	int8	int2	bool
-<=	int8	int4	bool
-<=	int8	int8	bool
-<=	interval	interval	bool
-<=	jsonb	jsonb	bool
-<=	lseg	lseg	bool
-<=	macaddr	macaddr	bool
-<=	macaddr8	macaddr8	bool
-<=	money	money	bool
-<=	name	name	bool
-<=	name	text	bool
-<=	numeric	numeric	bool
-<=	oid	oid	bool
-<=	oidvector	oidvector	bool
-<=	path	path	bool
-<=	pg_lsn	pg_lsn	bool
-<=	record	record	bool
-<=	text	name	bool
-<=	text	text	bool
-<=	tid	tid	bool
-<=	time	time	bool
-<=	timestamp	date	bool
-<=	timestamp	timestamp	bool
-<=	timestamp	timestamptz	bool
-<=	timestamptz	date	bool
-<=	timestamptz	timestamp	bool
-<=	timestamptz	timestamptz	bool
-<=	timetz	timetz	bool
-<=	tsquery	tsquery	bool
-<=	tsvector	tsvector	bool
-<=	uuid	uuid	bool
-<=	varbit	varbit	bool
-<=	xid8	xid8	bool
-<>	anyarray	anyarray	bool
-<>	anyenum	anyenum	bool
-<>	anymultirange	anymultirange	bool
-<>	anyrange	anyrange	bool
-<>	bit	bit	bool
-<>	bool	bool	bool
-<>	bpchar	bpchar	bool
-<>	bytea	bytea	bool
-<>	char	char	bool
-<>	circle	circle	bool
-<>	date	date	bool
-<>	date	timestamp	bool
-<>	date	timestamptz	bool
-<>	float4	float4	bool
-<>	float4	float8	bool
-<>	float8	float4	bool
-<>	float8	float8	bool
-<>	inet	inet	bool
-<>	int2	int2	bool
-<>	int2	int4	bool
-<>	int2	int8	bool
-<>	int4	int2	bool
-<>	int4	int4	bool
-<>	int4	int8	bool
-<>	int8	int2	bool
-<>	int8	int4	bool
-<>	int8	int8	bool
-<>	interval	interval	bool
-<>	jsonb	jsonb	bool
-<>	lseg	lseg	bool
-<>	macaddr	macaddr	bool
-<>	macaddr8	macaddr8	bool
-<>	money	money	bool
-<>	name	name	bool
-<>	name	text	bool
-<>	numeric	numeric	bool
-<>	oid	oid	bool
-<>	oidvector	oidvector	bool
-<>	pg_lsn	pg_lsn	bool
-<>	point	point	bool
-<>	record	record	bool
-<>	text	name	bool
-<>	text	text	bool
-<>	tid	tid	bool
-<>	time	time	bool
-<>	timestamp	date	bool
-<>	timestamp	timestamp	bool
-<>	timestamp	timestamptz	bool
-<>	timestamptz	date	bool
-<>	timestamptz	timestamp	bool
-<>	timestamptz	timestamptz	bool
-<>	timetz	timetz	bool
-<>	tsquery	tsquery	bool
-<>	tsvector	tsvector	bool
-<>	uuid	uuid	bool
-<>	varbit	varbit	bool
-<>	xid	int4	bool
-<>	xid	xid	bool
-<>	xid8	xid8	bool
-<@	anyarray	anyarray	bool
-<@	anyelement	anymultirange	bool
-<@	anyelement	anyrange	bool
-<@	anymultirange	anymultirange	bool
-<@	anymultirange	anyrange	bool
-<@	anyrange	anymultirange	bool
-<@	anyrange	anyrange	bool
-<@	box	box	bool
-<@	circle	circle	bool
-<@	jsonb	jsonb	bool
-<@	lseg	box	bool
-<@	lseg	line	bool
-<@	point	box	bool
-<@	point	circle	bool
-<@	point	line	bool
-<@	point	lseg	bool
-<@	point	path	bool
-<@	point	polygon	bool
-<@	polygon	polygon	bool
-<@	tsquery	tsquery	bool
-<^	box	box	bool
-<^	point	point	bool
-=	aclitem	aclitem	bool
-=	anyarray	anyarray	bool
-=	anyenum	anyenum	bool
-=	anymultirange	anymultirange	bool
-=	anyrange	anyrange	bool
-=	bit	bit	bool
-=	bool	bool	bool
-=	box	box	bool
-=	bpchar	bpchar	bool
-=	bytea	bytea	bool
-=	char	char	bool
-=	cid	cid	bool
-=	circle	circle	bool
-=	date	date	bool
-=	date	timestamp	bool
-=	date	timestamptz	bool
-=	float4	float4	bool
-=	float4	float8	bool
-=	float8	float4	bool
-=	float8	float8	bool
-=	inet	inet	bool
-=	int2	int2	bool
-=	int2	int4	bool
-=	int2	int8	bool
-=	int4	int2	bool
-=	int4	int4	bool
-=	int4	int8	bool
-=	int8	int2	bool
-=	int8	int4	bool
-=	int8	int8	bool
-=	interval	interval	bool
-=	jsonb	jsonb	bool
-=	line	line	bool
-=	lseg	lseg	bool
-=	macaddr	macaddr	bool
-=	macaddr8	macaddr8	bool
-=	money	money	bool
-=	name	name	bool
-=	name	text	bool
-=	numeric	numeric	bool
-=	oid	oid	bool
-=	oidvector	oidvector	bool
-=	path	path	bool
-=	pg_lsn	pg_lsn	bool
-=	record	record	bool
-=	text	name	bool
-=	text	text	bool
-=	tid	tid	bool
-=	time	time	bool
-=	timestamp	date	bool
-=	timestamp	timestamp	bool
-=	timestamp	timestamptz	bool
-=	timestamptz	date	bool
-=	timestamptz	timestamp	bool
-=	timestamptz	timestamptz	bool
-=	timetz	timetz	bool
-=	tsquery	tsquery	bool
-=	tsvector	tsvector	bool
-=	uuid	uuid	bool
-=	varbit	varbit	bool
-=	xid	int4	bool
-=	xid	xid	bool
-=	xid8	xid8	bool
->	anyarray	anyarray	bool
->	anyenum	anyenum	bool
->	anymultirange	anymultirange	bool
->	anyrange	anyrange	bool
->	bit	bit	bool
->	bool	bool	bool
->	box	box	bool
->	bpchar	bpchar	bool
->	bytea	bytea	bool
->	char	char	bool
->	circle	circle	bool
->	date	date	bool
->	date	timestamp	bool
->	date	timestamptz	bool
->	float4	float4	bool
->	float4	float8	bool
->	float8	float4	bool
->	float8	float8	bool
->	inet	inet	bool
->	int2	int2	bool
->	int2	int4	bool
->	int2	int8	bool
->	int4	int2	bool
->	int4	int4	bool
->	int4	int8	bool
->	int8	int2	bool
->	int8	int4	bool
->	int8	int8	bool
->	interval	interval	bool
->	jsonb	jsonb	bool
->	lseg	lseg	bool
->	macaddr	macaddr	bool
->	macaddr8	macaddr8	bool
->	money	money	bool
->	name	name	bool
->	name	text	bool
->	numeric	numeric	bool
->	oid	oid	bool
->	oidvector	oidvector	bool
->	path	path	bool
->	pg_lsn	pg_lsn	bool
->	record	record	bool
->	text	name	bool
->	text	text	bool
->	tid	tid	bool
->	time	time	bool
->	timestamp	date	bool
->	timestamp	timestamp	bool
->	timestamp	timestamptz	bool
->	timestamptz	date	bool
->	timestamptz	timestamp	bool
->	timestamptz	timestamptz	bool
->	timetz	timetz	bool
->	tsquery	tsquery	bool
->	tsvector	tsvector	bool
->	uuid	uuid	bool
->	varbit	varbit	bool
->	xid8	xid8	bool
->=	anyarray	anyarray	bool
->=	anyenum	anyenum	bool
->=	anymultirange	anymultirange	bool
->=	anyrange	anyrange	bool
->=	bit	bit	bool
->=	bool	bool	bool
->=	box	box	bool
->=	bpchar	bpchar	bool
->=	bytea	bytea	bool
->=	char	char	bool
->=	circle	circle	bool
->=	date	date	bool
->=	date	timestamp	bool
->=	date	timestamptz	bool
->=	float4	float4	bool
->=	float4	float8	bool
->=	float8	float4	bool
->=	float8	float8	bool
->=	inet	inet	bool
->=	int2	int2	bool
->=	int2	int4	bool
->=	int2	int8	bool
->=	int4	int2	bool
->=	int4	int4	bool
->=	int4	int8	bool
->=	int8	int2	bool
->=	int8	int4	bool
->=	int8	int8	bool
->=	interval	interval	bool
->=	jsonb	jsonb	bool
->=	lseg	lseg	bool
->=	macaddr	macaddr	bool
->=	macaddr8	macaddr8	bool
->=	money	money	bool
->=	name	name	bool
->=	name	text	bool
->=	numeric	numeric	bool
->=	oid	oid	bool
->=	oidvector	oidvector	bool
->=	path	path	bool
->=	pg_lsn	pg_lsn	bool
->=	record	record	bool
->=	text	name	bool
->=	text	text	bool
->=	tid	tid	bool
->=	time	time	bool
->=	timestamp	date	bool
->=	timestamp	timestamp	bool
->=	timestamp	timestamptz	bool
->=	timestamptz	date	bool
->=	timestamptz	timestamp	bool
->=	timestamptz	timestamptz	bool
->=	timetz	timetz	bool
->=	tsquery	tsquery	bool
->=	tsvector	tsvector	bool
->=	uuid	uuid	bool
->=	varbit	varbit	bool
->=	xid8	xid8	bool
->>	anymultirange	anymultirange	bool
->>	anymultirange	anyrange	bool
->>	anyrange	anymultirange	bool
->>	anyrange	anyrange	bool
->>	bit	int4	bit
->>	box	box	bool
->>	circle	circle	bool
->>	inet	inet	bool
->>	int2	int4	int2
->>	int4	int4	int4
->>	int8	int4	int8
->>	point	point	bool
->>	polygon	polygon	bool
->>=	inet	inet	bool
->^	box	box	bool
->^	point	point	bool
-?	jsonb	text	bool
-?#	box	box	bool
-?#	line	box	bool
-?#	line	line	bool
-?#	lseg	box	bool
-?#	lseg	line	bool
-?#	lseg	lseg	bool
-?#	path	path	bool
-?&	jsonb	text[]	bool
-?-	point	point	bool
-?-|	line	line	bool
-?-|	lseg	lseg	bool
-?|	jsonb	text[]	bool
-?|	point	point	bool
-?||	line	line	bool
-?||	lseg	lseg	bool
-@>	aclitem[]	aclitem	bool
-@>	anyarray	anyarray	bool
-@>	anymultirange	anyelement	bool
-@>	anymultirange	anymultirange	bool
-@>	anymultirange	anyrange	bool
-@>	anyrange	anyelement	bool
-@>	anyrange	anymultirange	bool
-@>	anyrange	anyrange	bool
-@>	box	box	bool
-@>	box	point	bool
-@>	circle	circle	bool
-@>	circle	point	bool
-@>	jsonb	jsonb	bool
-@>	path	point	bool
-@>	polygon	point	bool
-@>	polygon	polygon	bool
-@>	tsquery	tsquery	bool
-@?	jsonb	jsonpath	bool
-@@	jsonb	jsonpath	bool
-@@	text	text	bool
-@@	text	tsquery	bool
-@@	tsquery	tsvector	bool
-@@	tsvector	tsquery	bool
-@@@	tsquery	tsvector	bool
-@@@	tsvector	tsquery	bool
-^	float8	float8	float8
-^	numeric	numeric	numeric
-^@	text	text	bool
-|	bit	bit	bit
-|	inet	inet	inet
-|	int2	int2	int2
-|	int4	int4	int4
-|	int8	int8	int8
-|	macaddr	macaddr	macaddr
-|	macaddr8	macaddr8	macaddr8
-|&>	box	box	bool
-|&>	circle	circle	bool
-|&>	polygon	polygon	bool
-|>>	box	box	bool
-|>>	circle	circle	bool
-|>>	point	point	bool
-|>>	polygon	polygon	bool
-||	anycompatible	anycompatiblearray	anycompatiblearray
-||	anycompatiblearray	anycompatible	anycompatiblearray
-||	anycompatiblearray	anycompatiblearray	anycompatiblearray
-||	anynonarray	text	text
-||	bytea	bytea	bytea
-||	jsonb	jsonb	jsonb
-||	text	anynonarray	text
-||	text	text	text
-||	tsquery	tsquery	tsquery
-||	tsvector	tsvector	tsvector
-||	varbit	varbit	varbit
-~	bpchar	text	bool
-~	name	text	bool
-~	text	text	bool
-~*	bpchar	text	bool
-~*	name	text	bool
-~*	text	text	bool
-~<=~	bpchar	bpchar	bool
-~<=~	text	text	bool
-~<~	bpchar	bpchar	bool
-~<~	text	text	bool
-~=	box	box	bool
-~=	circle	circle	bool
-~=	point	point	bool
-~=	polygon	polygon	bool
-~>=~	bpchar	bpchar	bool
-~>=~	text	text	bool
-~>~	bpchar	bpchar	bool
-~>~	text	text	bool
-~~	bpchar	text	bool
-~~	bytea	bytea	bool
-~~	name	text	bool
-~~	text	text	bool
-~~*	bpchar	text	bool
-~~*	name	text	bool
-~~*	text	text	bool
+!~	bpchar	text	bool	regexnesel
+!~	name	text	bool	regexnesel
+!~	text	text	bool	regexnesel
+!~*	bpchar	text	bool	icregexnesel
+!~*	name	text	bool	icregexnesel
+!~*	text	text	bool	icregexnesel
+!~~	bpchar	text	bool	nlikesel
+!~~	bytea	bytea	bool	nlikesel
+!~~	name	text	bool	nlikesel
+!~~	text	text	bool	nlikesel
+!~~*	bpchar	text	bool	icnlikesel
+!~~*	name	text	bool	icnlikesel
+!~~*	text	text	bool	icnlikesel
+#	bit	bit	bit	-
+#	box	box	box	-
+#	int2	int2	int2	-
+#	int4	int4	int4	-
+#	int8	int8	int8	-
+#	line	line	point	-
+#	lseg	lseg	point	-
+##	line	lseg	point	-
+##	lseg	box	point	-
+##	lseg	lseg	point	-
+##	point	box	point	-
+##	point	line	point	-
+##	point	lseg	point	-
+#-	jsonb	text[]	jsonb	-
+#>	json	text[]	json	-
+#>	jsonb	text[]	jsonb	-
+#>>	json	text[]	text	-
+#>>	jsonb	text[]	text	-
+%	int2	int2	int2	-
+%	int4	int4	int4	-
+%	int8	int8	int8	-
+%	numeric	numeric	numeric	-
+&	bit	bit	bit	-
+&	inet	inet	inet	-
+&	int2	int2	int2	-
+&	int4	int4	int4	-
+&	int8	int8	int8	-
+&	macaddr	macaddr	macaddr	-
+&	macaddr8	macaddr8	macaddr8	-
+&&	anyarray	anyarray	bool	arraycontsel
+&&	anymultirange	anymultirange	bool	multirangesel
+&&	anymultirange	anyrange	bool	multirangesel
+&&	anyrange	anymultirange	bool	multirangesel
+&&	anyrange	anyrange	bool	rangesel
+&&	box	box	bool	areasel
+&&	circle	circle	bool	areasel
+&&	inet	inet	bool	networksel
+&&	polygon	polygon	bool	areasel
+&&	tsquery	tsquery	tsquery	-
+&<	anymultirange	anymultirange	bool	multirangesel
+&<	anymultirange	anyrange	bool	multirangesel
+&<	anyrange	anymultirange	bool	multirangesel
+&<	anyrange	anyrange	bool	rangesel
+&<	box	box	bool	positionsel
+&<	circle	circle	bool	positionsel
+&<	polygon	polygon	bool	positionsel
+&<|	box	box	bool	positionsel
+&<|	circle	circle	bool	positionsel
+&<|	polygon	polygon	bool	positionsel
+&>	anymultirange	anymultirange	bool	multirangesel
+&>	anymultirange	anyrange	bool	multirangesel
+&>	anyrange	anymultirange	bool	multirangesel
+&>	anyrange	anyrange	bool	rangesel
+&>	box	box	bool	positionsel
+&>	circle	circle	bool	positionsel
+&>	polygon	polygon	bool	positionsel
+*	anymultirange	anymultirange	anymultirange	-
+*	anyrange	anyrange	anyrange	-
+*	box	point	box	-
+*	circle	point	circle	-
+*	float4	float4	float4	-
+*	float4	float8	float8	-
+*	float4	money	money	-
+*	float8	float4	float8	-
+*	float8	float8	float8	-
+*	float8	interval	interval	-
+*	float8	money	money	-
+*	int2	int2	int2	-
+*	int2	int4	int4	-
+*	int2	int8	int8	-
+*	int2	money	money	-
+*	int4	int2	int4	-
+*	int4	int4	int4	-
+*	int4	int8	int8	-
+*	int4	money	money	-
+*	int8	int2	int8	-
+*	int8	int4	int8	-
+*	int8	int8	int8	-
+*	int8	money	money	-
+*	interval	float8	interval	-
+*	money	float4	money	-
+*	money	float8	money	-
+*	money	int2	money	-
+*	money	int4	money	-
+*	money	int8	money	-
+*	numeric	numeric	numeric	-
+*	path	point	path	-
+*	point	point	point	-
+*<	record	record	bool	scalarltsel
+*<=	record	record	bool	scalarlesel
+*<>	record	record	bool	neqsel
+*=	record	record	bool	eqsel
+*>	record	record	bool	scalargtsel
+*>=	record	record	bool	scalargesel
++	aclitem[]	aclitem	aclitem[]	-
++	anymultirange	anymultirange	anymultirange	-
++	anyrange	anyrange	anyrange	-
++	box	point	box	-
++	circle	point	circle	-
++	date	int4	date	-
++	date	interval	timestamp	-
++	date	time	timestamp	-
++	date	timetz	timestamptz	-
++	float4	float4	float4	-
++	float4	float8	float8	-
++	float8	float4	float8	-
++	float8	float8	float8	-
++	inet	int8	inet	-
++	int2	int2	int2	-
++	int2	int4	int4	-
++	int2	int8	int8	-
++	int4	date	date	-
++	int4	int2	int4	-
++	int4	int4	int4	-
++	int4	int8	int8	-
++	int8	inet	inet	-
++	int8	int2	int8	-
++	int8	int4	int8	-
++	int8	int8	int8	-
++	interval	date	timestamp	-
++	interval	interval	interval	-
++	interval	time	time	-
++	interval	timestamp	timestamp	-
++	interval	timestamptz	timestamptz	-
++	interval	timetz	timetz	-
++	money	money	money	-
++	numeric	numeric	numeric	-
++	numeric	pg_lsn	pg_lsn	-
++	path	path	path	-
++	path	point	path	-
++	pg_lsn	numeric	pg_lsn	-
++	point	point	point	-
++	time	date	timestamp	-
++	time	interval	time	-
++	timestamp	interval	timestamp	-
++	timestamptz	interval	timestamptz	-
++	timetz	date	timestamptz	-
++	timetz	interval	timetz	-
+-	aclitem[]	aclitem	aclitem[]	-
+-	anymultirange	anymultirange	anymultirange	-
+-	anyrange	anyrange	anyrange	-
+-	box	point	box	-
+-	circle	point	circle	-
+-	date	date	int4	-
+-	date	int4	date	-
+-	date	interval	timestamp	-
+-	float4	float4	float4	-
+-	float4	float8	float8	-
+-	float8	float4	float8	-
+-	float8	float8	float8	-
+-	inet	inet	int8	-
+-	inet	int8	inet	-
+-	int2	int2	int2	-
+-	int2	int4	int4	-
+-	int2	int8	int8	-
+-	int4	int2	int4	-
+-	int4	int4	int4	-
+-	int4	int8	int8	-
+-	int8	int2	int8	-
+-	int8	int4	int8	-
+-	int8	int8	int8	-
+-	interval	interval	interval	-
+-	jsonb	int4	jsonb	-
+-	jsonb	text	jsonb	-
+-	jsonb	text[]	jsonb	-
+-	money	money	money	-
+-	numeric	numeric	numeric	-
+-	path	point	path	-
+-	pg_lsn	numeric	pg_lsn	-
+-	pg_lsn	pg_lsn	numeric	-
+-	point	point	point	-
+-	time	interval	time	-
+-	time	time	interval	-
+-	timestamp	interval	timestamp	-
+-	timestamp	timestamp	interval	-
+-	timestamptz	interval	timestamptz	-
+-	timestamptz	timestamptz	interval	-
+-	timetz	interval	timetz	-
+->	json	int4	json	-
+->	json	text	json	-
+->	jsonb	int4	jsonb	-
+->	jsonb	text	jsonb	-
+->>	json	int4	text	-
+->>	json	text	text	-
+->>	jsonb	int4	text	-
+->>	jsonb	text	text	-
+-|-	anymultirange	anymultirange	bool	matchingsel
+-|-	anymultirange	anyrange	bool	matchingsel
+-|-	anyrange	anymultirange	bool	matchingsel
+-|-	anyrange	anyrange	bool	matchingsel
+/	box	point	box	-
+/	circle	point	circle	-
+/	float4	float4	float4	-
+/	float4	float8	float8	-
+/	float8	float4	float8	-
+/	float8	float8	float8	-
+/	int2	int2	int2	-
+/	int2	int4	int4	-
+/	int2	int8	int8	-
+/	int4	int2	int4	-
+/	int4	int4	int4	-
+/	int4	int8	int8	-
+/	int8	int2	int8	-
+/	int8	int4	int8	-
+/	int8	int8	int8	-
+/	interval	float8	interval	-
+/	money	float4	money	-
+/	money	float8	money	-
+/	money	int2	money	-
+/	money	int4	money	-
+/	money	int8	money	-
+/	money	money	float8	-
+/	numeric	numeric	numeric	-
+/	path	point	path	-
+/	point	point	point	-
+<	anyarray	anyarray	bool	scalarltsel
+<	anyenum	anyenum	bool	scalarltsel
+<	anymultirange	anymultirange	bool	multirangesel
+<	anyrange	anyrange	bool	rangesel
+<	bit	bit	bool	scalarltsel
+<	bool	bool	bool	scalarltsel
+<	box	box	bool	areasel
+<	bpchar	bpchar	bool	scalarltsel
+<	bytea	bytea	bool	scalarltsel
+<	char	char	bool	scalarltsel
+<	circle	circle	bool	areasel
+<	date	date	bool	scalarltsel
+<	date	timestamp	bool	scalarltsel
+<	date	timestamptz	bool	scalarltsel
+<	float4	float4	bool	scalarltsel
+<	float4	float8	bool	scalarltsel
+<	float8	float4	bool	scalarltsel
+<	float8	float8	bool	scalarltsel
+<	inet	inet	bool	scalarltsel
+<	int2	int2	bool	scalarltsel
+<	int2	int4	bool	scalarltsel
+<	int2	int8	bool	scalarltsel
+<	int4	int2	bool	scalarltsel
+<	int4	int4	bool	scalarltsel
+<	int4	int8	bool	scalarltsel
+<	int8	int2	bool	scalarltsel
+<	int8	int4	bool	scalarltsel
+<	int8	int8	bool	scalarltsel
+<	interval	interval	bool	scalarltsel
+<	jsonb	jsonb	bool	scalarltsel
+<	lseg	lseg	bool	-
+<	macaddr	macaddr	bool	scalarltsel
+<	macaddr8	macaddr8	bool	scalarltsel
+<	money	money	bool	scalarltsel
+<	name	name	bool	scalarltsel
+<	name	text	bool	scalarltsel
+<	numeric	numeric	bool	scalarltsel
+<	oid	oid	bool	scalarltsel
+<	oidvector	oidvector	bool	scalarltsel
+<	path	path	bool	-
+<	pg_lsn	pg_lsn	bool	scalarltsel
+<	record	record	bool	scalarltsel
+<	text	name	bool	scalarltsel
+<	text	text	bool	scalarltsel
+<	tid	tid	bool	scalarltsel
+<	time	time	bool	scalarltsel
+<	timestamp	date	bool	scalarltsel
+<	timestamp	timestamp	bool	scalarltsel
+<	timestamp	timestamptz	bool	scalarltsel
+<	timestamptz	date	bool	scalarltsel
+<	timestamptz	timestamp	bool	scalarltsel
+<	timestamptz	timestamptz	bool	scalarltsel
+<	timetz	timetz	bool	scalarltsel
+<	tsquery	tsquery	bool	scalarltsel
+<	tsvector	tsvector	bool	scalarltsel
+<	uuid	uuid	bool	scalarltsel
+<	varbit	varbit	bool	scalarltsel
+<	xid8	xid8	bool	scalarltsel
+<->	box	box	float8	-
+<->	box	lseg	float8	-
+<->	box	point	float8	-
+<->	circle	circle	float8	-
+<->	circle	point	float8	-
+<->	circle	polygon	float8	-
+<->	line	line	float8	-
+<->	line	lseg	float8	-
+<->	line	point	float8	-
+<->	lseg	box	float8	-
+<->	lseg	line	float8	-
+<->	lseg	lseg	float8	-
+<->	lseg	point	float8	-
+<->	path	path	float8	-
+<->	path	point	float8	-
+<->	point	box	float8	-
+<->	point	circle	float8	-
+<->	point	line	float8	-
+<->	point	lseg	float8	-
+<->	point	path	float8	-
+<->	point	point	float8	-
+<->	point	polygon	float8	-
+<->	polygon	circle	float8	-
+<->	polygon	point	float8	-
+<->	polygon	polygon	float8	-
+<->	tsquery	tsquery	tsquery	-
+<<	anymultirange	anymultirange	bool	multirangesel
+<<	anymultirange	anyrange	bool	multirangesel
+<<	anyrange	anymultirange	bool	multirangesel
+<<	anyrange	anyrange	bool	rangesel
+<<	bit	int4	bit	-
+<<	box	box	bool	positionsel
+<<	circle	circle	bool	positionsel
+<<	inet	inet	bool	networksel
+<<	int2	int4	int2	-
+<<	int4	int4	int4	-
+<<	int8	int4	int8	-
+<<	point	point	bool	positionsel
+<<	polygon	polygon	bool	positionsel
+<<=	inet	inet	bool	networksel
+<<|	box	box	bool	positionsel
+<<|	circle	circle	bool	positionsel
+<<|	point	point	bool	positionsel
+<<|	polygon	polygon	bool	positionsel
+<=	anyarray	anyarray	bool	scalarlesel
+<=	anyenum	anyenum	bool	scalarlesel
+<=	anymultirange	anymultirange	bool	multirangesel
+<=	anyrange	anyrange	bool	rangesel
+<=	bit	bit	bool	scalarlesel
+<=	bool	bool	bool	scalarlesel
+<=	box	box	bool	areasel
+<=	bpchar	bpchar	bool	scalarlesel
+<=	bytea	bytea	bool	scalarlesel
+<=	char	char	bool	scalarlesel
+<=	circle	circle	bool	areasel
+<=	date	date	bool	scalarlesel
+<=	date	timestamp	bool	scalarlesel
+<=	date	timestamptz	bool	scalarlesel
+<=	float4	float4	bool	scalarlesel
+<=	float4	float8	bool	scalarlesel
+<=	float8	float4	bool	scalarlesel
+<=	float8	float8	bool	scalarlesel
+<=	inet	inet	bool	scalarlesel
+<=	int2	int2	bool	scalarlesel
+<=	int2	int4	bool	scalarlesel
+<=	int2	int8	bool	scalarlesel
+<=	int4	int2	bool	scalarlesel
+<=	int4	int4	bool	scalarlesel
+<=	int4	int8	bool	scalarlesel
+<=	int8	int2	bool	scalarlesel
+<=	int8	int4	bool	scalarlesel
+<=	int8	int8	bool	scalarlesel
+<=	interval	interval	bool	scalarlesel
+<=	jsonb	jsonb	bool	scalarlesel
+<=	lseg	lseg	bool	-
+<=	macaddr	macaddr	bool	scalarlesel
+<=	macaddr8	macaddr8	bool	scalarlesel
+<=	money	money	bool	scalarlesel
+<=	name	name	bool	scalarlesel
+<=	name	text	bool	scalarlesel
+<=	numeric	numeric	bool	scalarlesel
+<=	oid	oid	bool	scalarlesel
+<=	oidvector	oidvector	bool	scalarlesel
+<=	path	path	bool	-
+<=	pg_lsn	pg_lsn	bool	scalarlesel
+<=	record	record	bool	scalarlesel
+<=	text	name	bool	scalarlesel
+<=	text	text	bool	scalarlesel
+<=	tid	tid	bool	scalarlesel
+<=	time	time	bool	scalarlesel
+<=	timestamp	date	bool	scalarlesel
+<=	timestamp	timestamp	bool	scalarlesel
+<=	timestamp	timestamptz	bool	scalarlesel
+<=	timestamptz	date	bool	scalarlesel
+<=	timestamptz	timestamp	bool	scalarlesel
+<=	timestamptz	timestamptz	bool	scalarlesel
+<=	timetz	timetz	bool	scalarlesel
+<=	tsquery	tsquery	bool	scalarlesel
+<=	tsvector	tsvector	bool	scalarlesel
+<=	uuid	uuid	bool	scalarlesel
+<=	varbit	varbit	bool	scalarlesel
+<=	xid8	xid8	bool	scalarlesel
+<>	anyarray	anyarray	bool	neqsel
+<>	anyenum	anyenum	bool	neqsel
+<>	anymultirange	anymultirange	bool	neqsel
+<>	anyrange	anyrange	bool	neqsel
+<>	bit	bit	bool	neqsel
+<>	bool	bool	bool	neqsel
+<>	bpchar	bpchar	bool	neqsel
+<>	bytea	bytea	bool	neqsel
+<>	char	char	bool	neqsel
+<>	circle	circle	bool	neqsel
+<>	date	date	bool	neqsel
+<>	date	timestamp	bool	neqsel
+<>	date	timestamptz	bool	neqsel
+<>	float4	float4	bool	neqsel
+<>	float4	float8	bool	neqsel
+<>	float8	float4	bool	neqsel
+<>	float8	float8	bool	neqsel
+<>	inet	inet	bool	neqsel
+<>	int2	int2	bool	neqsel
+<>	int2	int4	bool	neqsel
+<>	int2	int8	bool	neqsel
+<>	int4	int2	bool	neqsel
+<>	int4	int4	bool	neqsel
+<>	int4	int8	bool	neqsel
+<>	int8	int2	bool	neqsel
+<>	int8	int4	bool	neqsel
+<>	int8	int8	bool	neqsel
+<>	interval	interval	bool	neqsel
+<>	jsonb	jsonb	bool	neqsel
+<>	lseg	lseg	bool	neqsel
+<>	macaddr	macaddr	bool	neqsel
+<>	macaddr8	macaddr8	bool	neqsel
+<>	money	money	bool	neqsel
+<>	name	name	bool	neqsel
+<>	name	text	bool	neqsel
+<>	numeric	numeric	bool	neqsel
+<>	oid	oid	bool	neqsel
+<>	oidvector	oidvector	bool	neqsel
+<>	pg_lsn	pg_lsn	bool	neqsel
+<>	point	point	bool	neqsel
+<>	record	record	bool	neqsel
+<>	text	name	bool	neqsel
+<>	text	text	bool	neqsel
+<>	tid	tid	bool	neqsel
+<>	time	time	bool	neqsel
+<>	timestamp	date	bool	neqsel
+<>	timestamp	timestamp	bool	neqsel
+<>	timestamp	timestamptz	bool	neqsel
+<>	timestamptz	date	bool	neqsel
+<>	timestamptz	timestamp	bool	neqsel
+<>	timestamptz	timestamptz	bool	neqsel
+<>	timetz	timetz	bool	neqsel
+<>	tsquery	tsquery	bool	neqsel
+<>	tsvector	tsvector	bool	neqsel
+<>	uuid	uuid	bool	neqsel
+<>	varbit	varbit	bool	neqsel
+<>	xid	int4	bool	neqsel
+<>	xid	xid	bool	neqsel
+<>	xid8	xid8	bool	neqsel
+<@	anyarray	anyarray	bool	arraycontsel
+<@	anyelement	anymultirange	bool	multirangesel
+<@	anyelement	anyrange	bool	rangesel
+<@	anymultirange	anymultirange	bool	multirangesel
+<@	anymultirange	anyrange	bool	multirangesel
+<@	anyrange	anymultirange	bool	multirangesel
+<@	anyrange	anyrange	bool	rangesel
+<@	box	box	bool	contsel
+<@	circle	circle	bool	contsel
+<@	jsonb	jsonb	bool	matchingsel
+<@	lseg	box	bool	-
+<@	lseg	line	bool	-
+<@	point	box	bool	contsel
+<@	point	circle	bool	contsel
+<@	point	line	bool	-
+<@	point	lseg	bool	-
+<@	point	path	bool	-
+<@	point	polygon	bool	contsel
+<@	polygon	polygon	bool	contsel
+<@	tsquery	tsquery	bool	matchingsel
+<^	box	box	bool	positionsel
+<^	point	point	bool	positionsel
+=	aclitem	aclitem	bool	eqsel
+=	anyarray	anyarray	bool	eqsel
+=	anyenum	anyenum	bool	eqsel
+=	anymultirange	anymultirange	bool	eqsel
+=	anyrange	anyrange	bool	eqsel
+=	bit	bit	bool	eqsel
+=	bool	bool	bool	eqsel
+=	box	box	bool	eqsel
+=	bpchar	bpchar	bool	eqsel
+=	bytea	bytea	bool	eqsel
+=	char	char	bool	eqsel
+=	cid	cid	bool	eqsel
+=	circle	circle	bool	eqsel
+=	date	date	bool	eqsel
+=	date	timestamp	bool	eqsel
+=	date	timestamptz	bool	eqsel
+=	float4	float4	bool	eqsel
+=	float4	float8	bool	eqsel
+=	float8	float4	bool	eqsel
+=	float8	float8	bool	eqsel
+=	inet	inet	bool	eqsel
+=	int2	int2	bool	eqsel
+=	int2	int4	bool	eqsel
+=	int2	int8	bool	eqsel
+=	int4	int2	bool	eqsel
+=	int4	int4	bool	eqsel
+=	int4	int8	bool	eqsel
+=	int8	int2	bool	eqsel
+=	int8	int4	bool	eqsel
+=	int8	int8	bool	eqsel
+=	interval	interval	bool	eqsel
+=	jsonb	jsonb	bool	eqsel
+=	line	line	bool	eqsel
+=	lseg	lseg	bool	eqsel
+=	macaddr	macaddr	bool	eqsel
+=	macaddr8	macaddr8	bool	eqsel
+=	money	money	bool	eqsel
+=	name	name	bool	eqsel
+=	name	text	bool	eqsel
+=	numeric	numeric	bool	eqsel
+=	oid	oid	bool	eqsel
+=	oidvector	oidvector	bool	eqsel
+=	path	path	bool	eqsel
+=	pg_lsn	pg_lsn	bool	eqsel
+=	record	record	bool	eqsel
+=	text	name	bool	eqsel
+=	text	text	bool	eqsel
+=	tid	tid	bool	eqsel
+=	time	time	bool	eqsel
+=	timestamp	date	bool	eqsel
+=	timestamp	timestamp	bool	eqsel
+=	timestamp	timestamptz	bool	eqsel
+=	timestamptz	date	bool	eqsel
+=	timestamptz	timestamp	bool	eqsel
+=	timestamptz	timestamptz	bool	eqsel
+=	timetz	timetz	bool	eqsel
+=	tsquery	tsquery	bool	eqsel
+=	tsvector	tsvector	bool	eqsel
+=	uuid	uuid	bool	eqsel
+=	varbit	varbit	bool	eqsel
+=	xid	int4	bool	eqsel
+=	xid	xid	bool	eqsel
+=	xid8	xid8	bool	eqsel
+>	anyarray	anyarray	bool	scalargtsel
+>	anyenum	anyenum	bool	scalargtsel
+>	anymultirange	anymultirange	bool	multirangesel
+>	anyrange	anyrange	bool	rangesel
+>	bit	bit	bool	scalargtsel
+>	bool	bool	bool	scalargtsel
+>	box	box	bool	areasel
+>	bpchar	bpchar	bool	scalargtsel
+>	bytea	bytea	bool	scalargtsel
+>	char	char	bool	scalargtsel
+>	circle	circle	bool	areasel
+>	date	date	bool	scalargtsel
+>	date	timestamp	bool	scalargtsel
+>	date	timestamptz	bool	scalargtsel
+>	float4	float4	bool	scalargtsel
+>	float4	float8	bool	scalargtsel
+>	float8	float4	bool	scalargtsel
+>	float8	float8	bool	scalargtsel
+>	inet	inet	bool	scalargtsel
+>	int2	int2	bool	scalargtsel
+>	int2	int4	bool	scalargtsel
+>	int2	int8	bool	scalargtsel
+>	int4	int2	bool	scalargtsel
+>	int4	int4	bool	scalargtsel
+>	int4	int8	bool	scalargtsel
+>	int8	int2	bool	scalargtsel
+>	int8	int4	bool	scalargtsel
+>	int8	int8	bool	scalargtsel
+>	interval	interval	bool	scalargtsel
+>	jsonb	jsonb	bool	scalargtsel
+>	lseg	lseg	bool	-
+>	macaddr	macaddr	bool	scalargtsel
+>	macaddr8	macaddr8	bool	scalargtsel
+>	money	money	bool	scalargtsel
+>	name	name	bool	scalargtsel
+>	name	text	bool	scalargtsel
+>	numeric	numeric	bool	scalargtsel
+>	oid	oid	bool	scalargtsel
+>	oidvector	oidvector	bool	scalargtsel
+>	path	path	bool	-
+>	pg_lsn	pg_lsn	bool	scalargtsel
+>	record	record	bool	scalargtsel
+>	text	name	bool	scalargtsel
+>	text	text	bool	scalargtsel
+>	tid	tid	bool	scalargtsel
+>	time	time	bool	scalargtsel
+>	timestamp	date	bool	scalargtsel
+>	timestamp	timestamp	bool	scalargtsel
+>	timestamp	timestamptz	bool	scalargtsel
+>	timestamptz	date	bool	scalargtsel
+>	timestamptz	timestamp	bool	scalargtsel
+>	timestamptz	timestamptz	bool	scalargtsel
+>	timetz	timetz	bool	scalargtsel
+>	tsquery	tsquery	bool	scalargtsel
+>	tsvector	tsvector	bool	scalargtsel
+>	uuid	uuid	bool	scalargtsel
+>	varbit	varbit	bool	scalargtsel
+>	xid8	xid8	bool	scalargtsel
+>=	anyarray	anyarray	bool	scalargesel
+>=	anyenum	anyenum	bool	scalargesel
+>=	anymultirange	anymultirange	bool	multirangesel
+>=	anyrange	anyrange	bool	rangesel
+>=	bit	bit	bool	scalargesel
+>=	bool	bool	bool	scalargesel
+>=	box	box	bool	areasel
+>=	bpchar	bpchar	bool	scalargesel
+>=	bytea	bytea	bool	scalargesel
+>=	char	char	bool	scalargesel
+>=	circle	circle	bool	areasel
+>=	date	date	bool	scalargesel
+>=	date	timestamp	bool	scalargesel
+>=	date	timestamptz	bool	scalargesel
+>=	float4	float4	bool	scalargesel
+>=	float4	float8	bool	scalargesel
+>=	float8	float4	bool	scalargesel
+>=	float8	float8	bool	scalargesel
+>=	inet	inet	bool	scalargesel
+>=	int2	int2	bool	scalargesel
+>=	int2	int4	bool	scalargesel
+>=	int2	int8	bool	scalargesel
+>=	int4	int2	bool	scalargesel
+>=	int4	int4	bool	scalargesel
+>=	int4	int8	bool	scalargesel
+>=	int8	int2	bool	scalargesel
+>=	int8	int4	bool	scalargesel
+>=	int8	int8	bool	scalargesel
+>=	interval	interval	bool	scalargesel
+>=	jsonb	jsonb	bool	scalargesel
+>=	lseg	lseg	bool	-
+>=	macaddr	macaddr	bool	scalargesel
+>=	macaddr8	macaddr8	bool	scalargesel
+>=	money	money	bool	scalargesel
+>=	name	name	bool	scalargesel
+>=	name	text	bool	scalargesel
+>=	numeric	numeric	bool	scalargesel
+>=	oid	oid	bool	scalargesel
+>=	oidvector	oidvector	bool	scalargesel
+>=	path	path	bool	-
+>=	pg_lsn	pg_lsn	bool	scalargesel
+>=	record	record	bool	scalargesel
+>=	text	name	bool	scalargesel
+>=	text	text	bool	scalargesel
+>=	tid	tid	bool	scalargesel
+>=	time	time	bool	scalargesel
+>=	timestamp	date	bool	scalargesel
+>=	timestamp	timestamp	bool	scalargesel
+>=	timestamp	timestamptz	bool	scalargesel
+>=	timestamptz	date	bool	scalargesel
+>=	timestamptz	timestamp	bool	scalargesel
+>=	timestamptz	timestamptz	bool	scalargesel
+>=	timetz	timetz	bool	scalargesel
+>=	tsquery	tsquery	bool	scalargesel
+>=	tsvector	tsvector	bool	scalargesel
+>=	uuid	uuid	bool	scalargesel
+>=	varbit	varbit	bool	scalargesel
+>=	xid8	xid8	bool	scalargesel
+>>	anymultirange	anymultirange	bool	multirangesel
+>>	anymultirange	anyrange	bool	multirangesel
+>>	anyrange	anymultirange	bool	multirangesel
+>>	anyrange	anyrange	bool	rangesel
+>>	bit	int4	bit	-
+>>	box	box	bool	positionsel
+>>	circle	circle	bool	positionsel
+>>	inet	inet	bool	networksel
+>>	int2	int4	int2	-
+>>	int4	int4	int4	-
+>>	int8	int4	int8	-
+>>	point	point	bool	positionsel
+>>	polygon	polygon	bool	positionsel
+>>=	inet	inet	bool	networksel
+>^	box	box	bool	positionsel
+>^	point	point	bool	positionsel
+?	jsonb	text	bool	matchingsel
+?#	box	box	bool	areasel
+?#	line	box	bool	-
+?#	line	line	bool	-
+?#	lseg	box	bool	-
+?#	lseg	line	bool	-
+?#	lseg	lseg	bool	-
+?#	path	path	bool	-
+?&	jsonb	text[]	bool	matchingsel
+?-	point	point	bool	-
+?-|	line	line	bool	-
+?-|	lseg	lseg	bool	-
+?|	jsonb	text[]	bool	matchingsel
+?|	point	point	bool	-
+?||	line	line	bool	-
+?||	lseg	lseg	bool	-
+@>	aclitem[]	aclitem	bool	-
+@>	anyarray	anyarray	bool	arraycontsel
+@>	anymultirange	anyelement	bool	multirangesel
+@>	anymultirange	anymultirange	bool	multirangesel
+@>	anymultirange	anyrange	bool	multirangesel
+@>	anyrange	anyelement	bool	rangesel
+@>	anyrange	anymultirange	bool	multirangesel
+@>	anyrange	anyrange	bool	rangesel
+@>	box	box	bool	contsel
+@>	box	point	bool	contsel
+@>	circle	circle	bool	contsel
+@>	circle	point	bool	contsel
+@>	jsonb	jsonb	bool	matchingsel
+@>	path	point	bool	-
+@>	polygon	point	bool	contsel
+@>	polygon	polygon	bool	contsel
+@>	tsquery	tsquery	bool	matchingsel
+@?	jsonb	jsonpath	bool	matchingsel
+@@	jsonb	jsonpath	bool	matchingsel
+@@	text	text	bool	matchingsel
+@@	text	tsquery	bool	matchingsel
+@@	tsquery	tsvector	bool	tsmatchsel
+@@	tsvector	tsquery	bool	tsmatchsel
+@@@	tsquery	tsvector	bool	tsmatchsel
+@@@	tsvector	tsquery	bool	tsmatchsel
+^	float8	float8	float8	-
+^	numeric	numeric	numeric	-
+^@	text	text	bool	prefixsel
+|	bit	bit	bit	-
+|	inet	inet	inet	-
+|	int2	int2	int2	-
+|	int4	int4	int4	-
+|	int8	int8	int8	-
+|	macaddr	macaddr	macaddr	-
+|	macaddr8	macaddr8	macaddr8	-
+|&>	box	box	bool	positionsel
+|&>	circle	circle	bool	positionsel
+|&>	polygon	polygon	bool	positionsel
+|>>	box	box	bool	positionsel
+|>>	circle	circle	bool	positionsel
+|>>	point	point	bool	positionsel
+|>>	polygon	polygon	bool	positionsel
+||	anycompatible	anycompatiblearray	anycompatiblearray	-
+||	anycompatiblearray	anycompatible	anycompatiblearray	-
+||	anycompatiblearray	anycompatiblearray	anycompatiblearray	-
+||	anynonarray	text	text	-
+||	bytea	bytea	bytea	-
+||	jsonb	jsonb	jsonb	-
+||	text	anynonarray	text	-
+||	text	text	text	-
+||	tsquery	tsquery	tsquery	-
+||	tsvector	tsvector	tsvector	-
+||	varbit	varbit	varbit	-
+~	bpchar	text	bool	regexeqsel
+~	name	text	bool	regexeqsel
+~	text	text	bool	regexeqsel
+~*	bpchar	text	bool	icregexeqsel
+~*	name	text	bool	icregexeqsel
+~*	text	text	bool	icregexeqsel
+~<=~	bpchar	bpchar	bool	scalarlesel
+~<=~	text	text	bool	scalarlesel
+~<~	bpchar	bpchar	bool	scalarltsel
+~<~	text	text	bool	scalarltsel
+~=	box	box	bool	eqsel
+~=	circle	circle	bool	eqsel
+~=	point	point	bool	eqsel
+~=	polygon	polygon	bool	eqsel
+~>=~	bpchar	bpchar	bool	scalargesel
+~>=~	text	text	bool	scalargesel
+~>~	bpchar	bpchar	bool	scalargtsel
+~>~	text	text	bool	scalargtsel
+~~	bpchar	text	bool	likesel
+~~	bytea	bytea	bool	likesel
+~~	name	text	bool	likesel
+~~	text	text	bool	likesel
+~~*	bpchar	text	bool	iclikesel
+~~*	name	text	bool	iclikesel
+~~*	text	text	bool	iclikesel
