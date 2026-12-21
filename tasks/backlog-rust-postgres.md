@@ -5026,12 +5026,6 @@ and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
       row's 23514.
       Verify: tests/backlog/test_rp_found_rp1353.py::test_values_rows_past_a_limit_are_not_evaluated
       Backlog-ID: RP-1628
-- [ ] **`COALESCE` of an interval and a time is accepted.**
-      `coalesce('1 day'::interval, '10:00'::time)` is 42804 `COALESCE types
-      interval and time without time zone cannot be matched` on PostgreSQL
-      15.20 (categories T and D); here it answers the interval.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_coalesce_of_an_interval_and_a_time
-      Backlog-ID: RP-1627
 
 ## Found while working RP-1363 (2026-12-01)
 

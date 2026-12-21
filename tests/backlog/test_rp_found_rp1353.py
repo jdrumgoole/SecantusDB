@@ -1,7 +1,7 @@
 """RP-1353's mixed arrays, and the tests of the divergences found while
 working it (a view column over an array of a domain had no `pg_attribute`
-row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623; open: RP-1624 to
-RP-1627, and RP-1628.
+row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623, and RP-1627; open:
+RP-1624 to RP-1626, and RP-1628.
 
 The expected answers were measured on 2026-12-01 on a private, freshly
 initdb'd PostgreSQL 15.20 cluster, over `_SETUP`.
@@ -253,8 +253,8 @@ def test_viewdef_of_a_domain_element_appended(conn: psycopg.Connection) -> None:
     ]
 
 
-# 42804 on PostgreSQL; here the interval.
-@pytest.mark.backlog("RP-1627")
+# 42804 on PostgreSQL; the interval was answered before RP-1627.
+@pytest.mark.backlog_fixed("RP-1627")
 def test_coalesce_of_an_interval_and_a_time(conn: psycopg.Connection) -> None:
     assert _answer(conn, "coalesce('1 day'::interval, '10:00'::time)") == (
         "42804",
