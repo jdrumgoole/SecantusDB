@@ -5992,13 +5992,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
 
-- [ ] **`LIKE ANY` is refused.** `select 'v1' like any (select b from
-      e)` and `select 'v1' like any (array['v1', 'x'])` each raise 42883
-      `operator does not exist: text ~~ text`; PostgreSQL 15.20 answers
-      true to both (`~~` over each element or row).
-      Verify: tests/backlog/test_rp_nonnullable.py::test_like_any
-      Backlog-ID: RP-1979
-
 - [ ] **A FULL join a WHERE reduces to RIGHT is drawn as a LEFT join with
       its sides swapped.** `explain (costs off) select 1 from e full join
       s on e.a = s.a where s.a > 0` (`e` 1000 rows, `s` 300, analysed)

@@ -725,14 +725,14 @@ def test_an_array_appends_a_null_element(query: str, rows: list, conn: psycopg.C
     assert pg_answer(conn, query) == ("ok", rows)
 
 
-@pytest.mark.backlog("RP-1979")
+@pytest.mark.backlog_fixed("RP-1979")
 @pytest.mark.parametrize(
     "query",
     ["select 'v1' like any (select b from e)", "select 'v1' like any (array['v1', 'x'])"],
 )
 def test_like_any(query: str, conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20's answer; here 42883 `operator does not exist:
-    text ~~ text`."""
+    """PostgreSQL 15.20's answer; this raised 42883 `operator does not
+    exist: text ~~ text`."""
     assert pg_answer(conn, query) == ("ok", [(True,)])
 
 

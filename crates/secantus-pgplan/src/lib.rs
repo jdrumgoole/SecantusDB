@@ -49589,6 +49589,31 @@ pub(crate) fn eval_binary(op: &str, lhs: Bson, rhs: Bson) -> Result<Bson> {
     if lhs == Bson::Null || rhs == Bson::Null {
         return Ok(Bson::Null);
     }
+    // The LIKE operators by name, as `x LIKE ANY (...)` reaches them
+    // (`textlike` / `byteasubstrlike`, with the default `\` escape).
+    if let Some((insensitive, negated)) = match op {
+        "~~" => Some((false, false)),
+        "!~~" => Some((false, true)),
+        "~~*" => Some((true, false)),
+        "!~~*" => Some((true, true)),
+        _ => None,
+    } {
+        match (&lhs, &rhs) {
+            (Bson::String(s), Bson::String(p)) => {
+                let m = like_match::like_match(s, p, Some('\\'), insensitive)?;
+                return Ok(Bson::Boolean(m != negated));
+            }
+            (Bson::Binary(_), _) | (_, Bson::Binary(_)) if !insensitive => {
+                let m = like_match::like_match_bytes(
+                    &bytea::parse(&lhs)?,
+                    &bytea::parse(&rhs)?,
+                    Some(b'\\'),
+                )?;
+                return Ok(Bson::Boolean(m != negated));
+            }
+            _ => {}
+        }
+    }
     // An infinite date or timestamp (stored as its text) plus or minus a
     // finite interval or day count is itself, as PostgreSQL's extreme values
     // are (`timestamp_pl_interval`, `date_pli`) -- RP-060.
@@ -61377,4 +61402,24 @@ fn schema_elements(
         buckets[bucket].push(sql);
     }
     Ok((buckets.into_iter().flatten().collect(), foreign))
+}
+
+#[cfg(test)]
+mod like_any_tests {
+    use super::*;
+
+    /// `x LIKE ANY (array)` compares each element with `~~` by name, which
+    /// the ANY evaluator reaches through `eval_binary`.
+    #[test]
+    fn like_any_matches_each_element_by_pattern() {
+        let arr = |v: &[&str]| Bson::Array(v.iter().map(|s| Bson::String((*s).into())).collect());
+        let any = |op: &str, l: &str, r: &[&str], is_any: bool| {
+            eval_scalar_array_const(op, Bson::String(l.into()), arr(r), is_any).unwrap()
+        };
+        assert_eq!(any("~~", "v1", &["x", "v_"], true), Bson::Boolean(true));
+        assert_eq!(any("~~", "v1", &["x", "y"], true), Bson::Boolean(false));
+        assert_eq!(any("~~*", "V1", &["v%"], true), Bson::Boolean(true));
+        assert_eq!(any("!~~", "v1", &["x%", "y"], false), Bson::Boolean(true));
+        assert_eq!(any("~~", "a%", &["a\\%"], true), Bson::Boolean(true));
+    }
 }
