@@ -5328,11 +5328,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_on_conflict_checks_its_arbiter_before_it_writes
       Backlog-ID: RP-1718
 
-- [ ] **`ALTER STATISTICS ... SET STATISTICS` changes nothing.** It
-      answers ALTER STATISTICS, and `stxstattarget` does not change.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_statistics_records_its_target
-      Backlog-ID: RP-1721
-
 - [ ] **`INSERT INTO t SELECT` of fewer columns than `t` has is
       42601 when `t` has a conditional rule.** It is `table "__rule_in" has 1
       columns available but 2 columns specified`; PostgreSQL inserts the row,

@@ -304,8 +304,24 @@ impl PgHandler {
             CatalogOp::AlterStatistics {
                 name,
                 rename,
+                target,
                 missing_ok,
             } => {
+                // `AlterStatistics` (statscmds.c) range-checks the target
+                // before it looks the object up.
+                let target = match target {
+                    Some(t) if t < -1 => {
+                        return Err(Self::user_error(
+                            "22023",
+                            format!("statistics target {t} is too low"),
+                        ));
+                    }
+                    Some(t) if t > 10000 => {
+                        self.warning("01000", "lowering statistics target to 10000".into());
+                        Some(10000)
+                    }
+                    t => t,
+                };
                 let Some(mut doc) = self.catalog_doc(STATISTICS_COLLECTION, &name) else {
                     let what = format!("statistics object \"{name}\"");
                     if missing_ok {
@@ -328,6 +344,9 @@ impl PgHandler {
                     doc.insert("_id", &to);
                     self.put(STATISTICS_COLLECTION, &to, doc)?;
                     self.forget_statext_data(&name, Some(&to))?;
+                } else if let Some(t) = target {
+                    doc.insert("stattarget", t);
+                    self.put(STATISTICS_COLLECTION, &name, doc)?;
                 }
                 done()
             }
@@ -678,7 +697,10 @@ impl PgHandler {
                             f("stxowner"),
                             Bson::Int64(self.role_oid_of(d.get_str("owner").unwrap_or_default())),
                         );
-                        r.insert(f("stxstattarget"), Bson::Int32(-1));
+                        r.insert(
+                            f("stxstattarget"),
+                            Bson::Int32(d.get_i32("stattarget").unwrap_or(-1)),
+                        );
                         r.insert(f("stxkeys"), Bson::Array(keys));
                         r.insert(
                             f("stxkind"),

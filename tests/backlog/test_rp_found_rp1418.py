@@ -504,10 +504,10 @@ def test_a_grant_on_a_type_a_language_or_a_database_is_recorded(rust_pg: Any) ->
     assert got == [True, True, True]
 
 
-@pytest.mark.backlog("RP-1721")
+@pytest.mark.backlog_fixed("RP-1721")
 def test_alter_statistics_records_its_target(rust_pg: Any) -> None:
     """`ALTER STATISTICS ... SET STATISTICS` sets `stxstattarget`. Here it
-    changes nothing."""
+    changed nothing."""
     with rust_pg.connect() as c:
         c.execute("drop table if exists st1418")
         c.execute("create table st1418 (a int, b int)")
@@ -515,6 +515,27 @@ def test_alter_statistics_records_its_target(rust_pg: Any) -> None:
         c.execute("alter statistics sx1418 set statistics 10")
         got = _one(c, "select stxstattarget from pg_statistic_ext where stxname = 'sx1418'")
     assert got == 10
+
+
+@pytest.mark.backlog_fixed("RP-1721")
+def test_alter_statistics_target_bounds(rust_pg: Any) -> None:
+    """Above 10000 is lowered with a WARNING, -1 resets, below -1 is 22023
+    before the object is looked up (PostgreSQL 15.20)."""
+    with rust_pg.connect() as c:
+        c.execute("drop table if exists sb1721")
+        c.execute("create table sb1721 (a int, b int)")
+        c.execute("create statistics sxb1721 on a, b from sb1721")
+        seen: list[str] = []
+        c.add_notice_handler(lambda d: seen.append(d.message_primary or ""))
+        c.execute("alter statistics sxb1721 set statistics 20000")
+        q = "select stxstattarget from pg_statistic_ext where stxname = 'sxb1721'"
+        assert _one(c, q) == 10000
+        assert "lowering statistics target to 10000" in seen
+        c.execute("alter statistics sxb1721 set statistics -1")
+        assert _one(c, q) == -1
+        with pytest.raises(psycopg.Error) as e:
+            c.execute("alter statistics if exists nope1721 set statistics -2")
+        assert (e.value.sqlstate, str(e.value)) == ("22023", "statistics target -2 is too low")
 
 
 @pytest.mark.backlog("RP-1722")

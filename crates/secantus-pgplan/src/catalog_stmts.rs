@@ -41,6 +41,8 @@ pub enum CatalogOp {
     AlterStatistics {
         name: String,
         rename: Option<String>,
+        /// `SET STATISTICS n`: the new `stxstattarget` (RP-1721).
+        target: Option<i32>,
         missing_ok: bool,
     },
     DropStatistics {
@@ -241,6 +243,12 @@ pub(crate) fn plan_alter_statistics(s: &pg_query::protobuf::AlterStatsStmt) -> S
     Statement::Catalog(CatalogOp::AlterStatistics {
         name: last_name(&s.defnames),
         rename: None,
+        target: Some(
+            match s.stxstattarget.as_ref().and_then(|n| n.node.as_ref()) {
+                Some(N::Integer(i)) => i.ival,
+                _ => -1,
+            },
+        ),
         missing_ok: s.missing_ok,
     })
 }

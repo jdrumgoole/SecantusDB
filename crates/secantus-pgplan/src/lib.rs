@@ -7671,6 +7671,7 @@ fn plan_node(
                 catalog_stmts::CatalogOp::AlterStatistics {
                     name,
                     rename: Some(r.newname.clone()),
+                    target: None,
                     missing_ok: r.missing_ok,
                 },
             ))
