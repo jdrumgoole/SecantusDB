@@ -29,7 +29,7 @@ pub struct PlError {
     pub sqlstate: String,
     pub message: String,
     pub detail: Option<Box<str>>,
-    pub hint: Option<String>,
+    pub hint: Option<Box<str>>,
     /// The CONTEXT stack, innermost first, as PostgreSQL prints it (boxed:
     /// the error travels in every `Result` here and is kept small).
     pub context: Option<Box<str>>,
@@ -52,6 +52,20 @@ pub struct PlError {
     /// moves it into the internal query).
     /// (Four bytes: it sits in the flags' padding.)
     pub position: Option<std::num::NonZeroU32>,
+    /// The error's object fields (`errtableconstraint` and the like), kept
+    /// so a SQL error crossing the interpreter still names its schema,
+    /// table, column, type and constraint. Boxed, as `context` is.
+    pub fields: Option<Box<ErrorFields>>,
+}
+
+/// The schema, table, column, datatype and constraint fields of an error.
+#[derive(Debug, Clone, Default)]
+pub struct ErrorFields {
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub column: Option<String>,
+    pub datatype: Option<String>,
+    pub constraint: Option<String>,
 }
 
 impl PlError {
@@ -67,6 +81,7 @@ impl PlError {
             framed: false,
             internal: None,
             position: None,
+            fields: None,
         }
     }
 
@@ -1031,7 +1046,7 @@ pub fn return_with_value(create_sql: &str, shape: ReturnShape) -> Option<PlError
             _ => {}
         }
         let mut err = PlError::new(sqlstate, message.to_string());
-        err.hint = hint.map(String::from);
+        err.hint = hint.map(Box::from);
         err.position = u32::try_from(body[..*next_start].chars().count() + 1)
             .ok()
             .and_then(std::num::NonZeroU32::new);
@@ -4630,7 +4645,7 @@ impl Interp<'_> {
             err.sqlstate = "01000".into();
         }
         err.detail = detail.map(String::into_boxed_str);
-        err.hint = hint;
+        err.hint = hint.map(Box::from);
         if level >= 21 {
             return Err(err);
         }
@@ -4651,7 +4666,7 @@ impl Interp<'_> {
             &err.sqlstate,
             err.message,
             err.detail.map(String::from),
-            err.hint,
+            err.hint.map(String::from),
         );
         Ok(Flow::Next)
     }

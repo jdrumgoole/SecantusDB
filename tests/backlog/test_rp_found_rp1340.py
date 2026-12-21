@@ -519,7 +519,7 @@ def _fields(d: psycopg.errors.Diagnostic | None) -> tuple[str | None, ...] | Non
     return None if d is None else (d.sqlstate, d.table_name, d.constraint_name)
 
 
-@pytest.mark.backlog("RP-1559")
+@pytest.mark.backlog_fixed("RP-1559")
 @pytest.mark.parametrize(
     "statement",
     [
@@ -530,14 +530,14 @@ def _fields(d: psycopg.errors.Diagnostic | None) -> tuple[str | None, ...] | Non
 def test_a_violation_through_merge_or_plpgsql_keeps_its_fields(
     conn: psycopg.Connection, statement: str
 ) -> None:
-    """The error keeps its table and constraint fields. Here `PlError`
-    drops them."""
+    """The error keeps its table and constraint fields. `PlError` dropped
+    them."""
     conn.execute("create table t (a int unique)")
     conn.execute("insert into t values (1)")
     assert _fields(_diag(conn, statement)) == ("23505", "t", "t_a_key")
 
 
-@pytest.mark.backlog("RP-1559")
+@pytest.mark.backlog_fixed("RP-1559")
 @pytest.mark.parametrize(
     ("statement", "index"),
     [
@@ -551,7 +551,7 @@ def test_an_index_builds_violation_names_its_index(
     conn: psycopg.Connection, statement: str, index: str
 ) -> None:
     """`could not create unique index` carries the table and the index as its
-    constraint (`errtableconstraint`). Here it carries neither."""
+    constraint (`errtableconstraint`). It carried neither."""
     conn.execute("create table t (a int)")
     conn.execute("insert into t values (1), (1)")
     assert _fields(_diag(conn, statement)) == ("23505", "t", index)

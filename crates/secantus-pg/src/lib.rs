@@ -2677,14 +2677,27 @@ fn exits_transaction(sql: &str) -> bool {
 fn wire_pl_error(e: plpgsql_fn::PlError) -> PgWireError {
     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
     info.detail = e.detail.map(String::from);
-    info.hint = e.hint;
+    info.hint = e.hint.map(String::from);
     info.where_context = e.context.map(String::from);
     if let Some(internal) = e.internal {
         let (query, position) = *internal;
         info.internal_query = Some(query);
         info.internal_position = position.map(|p| p.to_string());
     }
+    set_pl_fields(&mut info, e.fields);
     PgWireError::UserError(Box::new(info))
+}
+
+/// An interpreter error's object fields, back on the wire error.
+pub(crate) fn set_pl_fields(info: &mut ErrorInfo, fields: Option<Box<plpgsql_fn::ErrorFields>>) {
+    if let Some(f) = fields {
+        let f = *f;
+        info.schema = f.schema;
+        info.table = f.table;
+        info.column = f.column;
+        info.datatype = f.datatype;
+        info.constraint = f.constraint;
+    }
 }
 
 /// A routine's `SET` clauses and SECURITY DEFINER role, in force for one
@@ -2800,7 +2813,7 @@ fn pl_error(e: &PgWireError) -> plpgsql_fn::PlError {
         PgWireError::UserError(info) => {
             let mut p = plpgsql_fn::PlError::new(&info.code, info.message.clone());
             p.detail = info.detail.as_deref().map(Box::from);
-            p.hint = info.hint.clone();
+            p.hint = info.hint.as_deref().map(Box::from);
             p.context = info.where_context.as_deref().map(Box::from);
             p.internal = info.internal_query.clone().map(|q| {
                 let at = info
@@ -2810,6 +2823,21 @@ fn pl_error(e: &PgWireError) -> plpgsql_fn::PlError {
                 Box::new((q, at))
             });
             p.position = info.position.as_deref().and_then(|p| p.parse().ok());
+            let fields = plpgsql_fn::ErrorFields {
+                schema: info.schema.clone(),
+                table: info.table.clone(),
+                column: info.column.clone(),
+                datatype: info.datatype.clone(),
+                constraint: info.constraint.clone(),
+            };
+            if fields.schema.is_some()
+                || fields.table.is_some()
+                || fields.column.is_some()
+                || fields.datatype.is_some()
+                || fields.constraint.is_some()
+            {
+                p.fields = Some(Box::new(fields));
+            }
             p.from_sql = true;
             p
         }
@@ -17991,7 +18019,7 @@ impl PgHandler {
                             .and_then(|o| o.position)
                     };
                     let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
-                    info.hint = e.hint;
+                    info.hint = e.hint.map(String::from);
                     // An error the grammar raises without a scanner position
                     // (an unknown condition name) is framed by the compile
                     // (`plpgsql_compile_error_callback`), not placed (RP-1040).
@@ -19437,7 +19465,8 @@ impl PgHandler {
             let to_wire = |e: plpgsql_fn::PlError| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
-                info.hint = e.hint;
+                set_pl_fields(&mut info, e.fields.clone());
+                info.hint = e.hint.map(String::from);
                 // Folding while inlining runs only the immutable / stable
                 // part of the body: an error from a nested function that ran
                 // as itself (a frame other than `during inlining`) was raised
@@ -20149,6 +20178,18 @@ impl PgHandler {
         columns: &[String],
         nulls_not_distinct: bool,
     ) -> PgWireResult<()> {
+        self.check_existing_unique_rows(table, def, name, columns, nulls_not_distinct)
+            .map_err(|e| Self::index_build_fields(e, def))
+    }
+
+    fn check_existing_unique_rows(
+        &self,
+        table: &str,
+        def: &TableDef,
+        name: &str,
+        columns: &[String],
+        nulls_not_distinct: bool,
+    ) -> PgWireResult<()> {
         let fields: Vec<String> = columns
             .iter()
             .map(|c| def.field_of(c).unwrap_or_else(|| c.clone()))
@@ -20270,9 +20311,12 @@ impl PgHandler {
         if !(text.contains("duplicate key") || text.contains("E11000")) {
             return e;
         }
-        Self::user_error(
-            "23505",
-            format!("could not create unique index \"{index}\""),
+        Self::index_build_fields(
+            Self::user_error(
+                "23505",
+                format!("could not create unique index \"{index}\""),
+            ),
+            def,
         )
     }
 
@@ -22237,6 +22281,16 @@ impl PgHandler {
         let def = self
             .lookup(&ci.table)
             .ok_or_else(|| Self::err(&PlanError::UndefinedTable(ci.table.clone())))?;
+        self.create_index_on(ci, &def)
+            .map_err(|e| Self::index_build_fields(e, &def))
+    }
+
+    fn create_index_on(
+        &self,
+        ci: secantus_pgplan::CreateIndex,
+        def: &TableDef,
+    ) -> PgWireResult<Vec<Response>> {
+        let def = def.clone();
         if ci.concurrent && partition::is_partitioned(&def) {
             return Err(Self::user_error(
                 "0A000",
@@ -22469,6 +22523,7 @@ impl PgHandler {
                 }
                 other => Self::storage_err("could not create the index", other),
             })
+            .map_err(|e| Self::index_build_fields(e, def))
     }
 
     /// `CREATE [OR REPLACE] VIEW`: the definition is planned now, so a view
@@ -26070,6 +26125,7 @@ impl PgHandler {
             out.map_err(|e| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
+                set_pl_fields(&mut info, e.fields.clone());
                 PgWireError::UserError(Box::new(info))
             })?;
         }
@@ -26114,6 +26170,7 @@ impl PgHandler {
             if let Err(e) = plpgsql_fn::Host::execute(&host, sql, &[], &[]) {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
+                set_pl_fields(&mut info, e.fields.clone());
                 out = Err(PgWireError::UserError(Box::new(info)));
                 break;
             }
@@ -33341,6 +33398,26 @@ impl PgHandler {
             shown.push(show(column, written.or_else(|| key_value.get(f))));
         }
         Ok(shown.join(", "))
+    }
+
+    /// A failed unique index build names its table and the index as the
+    /// constraint (`errtableconstraint` in `_bt_load` / `tuplesort`'s
+    /// duplicate report), as every 23505 does.
+    pub(crate) fn index_build_fields(e: PgWireError, def: &TableDef) -> PgWireError {
+        match e {
+            PgWireError::UserError(mut info) if info.code == "23505" && info.table.is_none() => {
+                if let Some(name) = info
+                    .message
+                    .strip_prefix("could not create unique index \"")
+                    .and_then(|n| n.strip_suffix('"'))
+                    .map(String::from)
+                {
+                    Self::set_constraint_fields(&mut info, &def.name, def, &name);
+                }
+                PgWireError::UserError(info)
+            }
+            e => e,
+        }
     }
 
     /// `errtableconstraint`'s fields. A temp or schema-qualified table's key

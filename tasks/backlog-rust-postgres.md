@@ -4702,24 +4702,6 @@ its domain through a join, a WITH, a FROM subquery and a set operation all
 of whose branches are of the domain (`domain_scope.rs`).
 
 
-## Found while working RP-1340 (2026-12-01)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
-Rust server over the same statements. The gap tests are in
-`tests/backlog/test_rp_found_rp1340.py`.
-
-- [ ] **A 23505 from MERGE, PL/pgSQL or an index build has no schema, table
-      or constraint field.** 15.20 sends `public`, `t` and `t_a_key` from a
-      MERGE and a `DO` block, and the index's name from `create unique
-      index` (plain or over an expression), `add unique` and `add primary
-      key`; here all three fields are missing. `PlError` carries none of
-      them, so a SQL error crossing it (and `merge_rows`, which runs its
-      writes through it) loses them; the index builds' `could not create
-      unique index` errors never set them (`errtableconstraint`).
-      Verify: tests/backlog/test_rp_found_rp1340.py::test_a_violation_through_merge_or_plpgsql_keeps_its_fields, tests/backlog/test_rp_found_rp1340.py::test_an_index_builds_violation_names_its_index
-      Backlog-ID: RP-1559
-
-
 ## Found while working RP-1070 (2026-11-30)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full

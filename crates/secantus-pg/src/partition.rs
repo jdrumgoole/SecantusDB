@@ -1207,7 +1207,8 @@ impl PgHandler {
             .map_err(|e| {
                 let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
                 info.detail = e.detail.map(String::from);
-                info.hint = e.hint;
+                crate::set_pl_fields(&mut info, e.fields);
+                info.hint = e.hint.map(String::from);
                 PgWireError::UserError(Box::new(info))
             })
     }
