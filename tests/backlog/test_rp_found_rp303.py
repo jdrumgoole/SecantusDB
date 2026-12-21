@@ -530,7 +530,7 @@ def test_a_from_less_aggregate_reads_a_result(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-1566")
+@pytest.mark.backlog_fixed("RP-1566")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -564,9 +564,10 @@ def test_a_from_less_aggregate_reads_a_result(
 def test_a_from_less_having_is_the_aggregates_filter(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The HAVING prints no `Filter` and the Aggregate is unpriced, under a
-    `Subquery Scan on __grp` (or `*grp*`) where its select list does not
-    name the aggregate (RP-1566)."""
+    """The HAVING printed no `Filter` and the Aggregate was unpriced, under
+    a `Subquery Scan on __grp` (or `*grp*`) where its select list did not
+    name the aggregate (RP-1566): the HAVING is the Agg's qual, priced by
+    `cost_agg`, and one with no aggregate also gates the Result."""
     assert _plan(rust_pg, query) == expected
 
 

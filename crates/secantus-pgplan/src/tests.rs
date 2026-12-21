@@ -844,6 +844,38 @@ fn having_plans_and_adds_the_aggregates_it_needs() {
     assert_eq!(err.sqlstate(), "42803");
 }
 
+/// A grouped HAVING's conjunct over grouping columns alone is the WHERE's,
+/// as `subquery_planner` moves it (RP-1566); one naming an aggregate, or a
+/// column not grouped, stays in the HAVING.
+#[test]
+fn a_grouped_having_over_keys_moves_to_the_where() {
+    match plan(
+        "SELECT n FROM t GROUP BY n HAVING n > 1 AND count(*) > 1",
+        &lookup,
+    )
+    .unwrap()
+    {
+        Statement::Aggregate(a) => {
+            assert!(!a.filter.is_empty(), "the key's test filters the scan");
+            assert!(matches!(a.having, Some(Having::Compare { .. })));
+        }
+        other => panic!("wrong statement: {other:?}"),
+    }
+    match plan("SELECT n FROM t GROUP BY n HAVING n > 1", &lookup).unwrap() {
+        Statement::Aggregate(a) => {
+            assert!(!a.filter.is_empty());
+            assert!(a.having.is_none());
+        }
+        other => panic!("wrong statement: {other:?}"),
+    }
+    // Over no GROUP BY nothing moves: the one group's row is returned
+    // whatever the input.
+    match plan("SELECT count(*) FROM t HAVING count(*) > 1", &lookup).unwrap() {
+        Statement::Aggregate(a) => assert!(a.filter.is_empty() && a.having.is_some()),
+        other => panic!("wrong statement: {other:?}"),
+    }
+}
+
 /// `count(DISTINCT col)` plans as an aggregate that dedups its input.
 #[test]
 fn count_distinct_plans_a_distinct_aggregate() {

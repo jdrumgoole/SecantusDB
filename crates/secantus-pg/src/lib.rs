@@ -11879,6 +11879,13 @@ impl PgHandler {
             };
             out = Cow::Owned(renamed);
         }
+        // A comparison of a numeric column with an exact constant is one
+        // clause to PostgreSQL's selectivity, whatever arms its storage
+        // forms lower it to (RP-1566: a HAVING over a grouping column
+        // moved to the WHERE is estimated as it was in the HAVING).
+        if let Some(folded) = fold_numeric_comparisons(&out) {
+            out = Cow::Owned(folded);
+        }
         out
     }
 
@@ -56349,7 +56356,7 @@ impl PgHandler {
                             && agg.group_by.is_empty()
                             && agg.grouping_sets.is_none()
                             && agg.groupings.is_empty()
-                            && agg.having.is_none()
+                            && (agg.having.is_none() || options.having_ops.is_some())
                             && agg.exprs.is_empty()
                             && agg.order.is_empty()
                             && agg.limit.is_none()
@@ -56430,7 +56437,12 @@ impl PgHandler {
                         // its result's width, over bare columns
                         // (`get_agg_clause_costs`; any aggregate since
                         // RP-2146, counts before).
-                        let clause = scan_estimate::agg_clause_costs(&agg.items);
+                        let clause = scan_estimate::agg_clause_costs(&agg.items).and_then(
+                            |(calls, finals, _)| {
+                                scan_estimate::output_agg_width(agg)
+                                    .map(|width| (calls, finals, width))
+                            },
+                        );
                         let counts = clause.is_some();
                         let clause = clause.unwrap_or_default();
                         let keys = &agg.group_by;
@@ -56466,7 +56478,14 @@ impl PgHandler {
                                 && scan_estimate::grouped_select_is_plain(agg)
                                 && agg.grouping_sets.is_none()
                                 && agg.groupings.is_empty()
-                                && agg.having.is_none()
+                                // A HAVING's cost and selectivity are
+                                // `cost_agg`'s over the groups (RP-1566):
+                                // the same on every path, so added below;
+                                // under a Sort its rows would move it.
+                                && (agg.having.is_none()
+                                    || (!ordered_agg
+                                        && options.having_ops.is_some()
+                                        && options.having_selectivity.is_some()))
                                 && agg.exprs.is_empty()
                                 && agg.order.is_empty() != ordered_agg
                                 && agg.order.iter().enumerate().all(|(i, o)| {
@@ -57044,23 +57063,67 @@ impl PgHandler {
                 }
                 explain::attach_series_scan(&mut tree, &options.series_scan);
                 explain::attach_function_scan(&mut tree, &options.function_scan);
+                // `cost_agg`'s quals over one relation (RP-1566): their
+                // per-row cost over the groups the paths above priced, and
+                // the groups they keep, clamped to one.
+                if let Statement::Aggregate(agg) = inner.as_ref() {
+                    if agg.having.is_some() && !agg.table.is_empty() && agg.sub.is_none() {
+                        explain::price_having(
+                            &mut tree,
+                            options.having_ops,
+                            options.having_selectivity,
+                            agg.group_by.is_empty(),
+                        );
+                    }
+                }
+                explain::attach_having_filter(&mut tree, &options.having_filter);
                 // A FROM-less aggregate's Aggregate reads the Result itself
-                // (RP-2140), `cost_agg`'s AGG_PLAIN over its one row.
-                if let (Statement::Aggregate(agg), Some(input)) =
-                    (inner.as_ref(), options.from_less_agg_input.as_deref())
+                // (RP-2140), `cost_agg`'s AGG_PLAIN over its one row, its
+                // HAVING the Agg's quals (RP-1566).
+                let from_less_agg = match inner.as_ref() {
+                    Statement::Aggregate(agg) => Some(agg),
+                    Statement::Select(sel) => match sel.sub.as_deref().map(|s| s.plan.as_ref()) {
+                        Some(Statement::Aggregate(agg)) if options.having_filter.is_some() => {
+                            Some(agg)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(agg), Some(input)) =
+                    (from_less_agg, options.from_less_agg_input.as_deref())
                 {
                     if let Some(result) = explain::pull_up_one_row(&mut tree, input) {
                         let plain = agg.group_by.is_empty()
                             && agg.grouping_sets.is_none()
-                            && agg.groupings.is_empty()
-                            && agg.having.is_none();
-                        if let (true, "Aggregate", Some(clause)) = (
+                            && agg.groupings.is_empty();
+                        let qual_ops = match &agg.having {
+                            None => Some(0),
+                            Some(_) => options.having_ops,
+                        };
+                        if let (true, "Aggregate", Some(clause), Some(ops)) = (
                             plain,
                             tree.name.as_str(),
                             scan_estimate::agg_clause_costs_of(&agg.items),
+                            qual_ops,
                         ) {
-                            tree.estimate =
-                                Some(scan_estimate::plain_agg_estimate_of(result, &clause));
+                            let (startup, total, rows, width) =
+                                scan_estimate::plain_agg_estimate_of(result, &clause);
+                            // `cost_agg`: the quals' per-row cost over its
+                            // one output row; the row clamped to one.
+                            let total = if agg.having.is_some() {
+                                total + f64::from(ops) * 0.0025
+                            } else {
+                                total
+                            };
+                            let width = match options.from_less_agg_tlist.as_deref() {
+                                Some(tlist) => match scan_estimate::result_estimate(tlist) {
+                                    Some(e) => e.3,
+                                    None => width,
+                                },
+                                None => width,
+                            };
+                            tree.estimate = Some((startup, total, rows, width));
                         }
                         if let (Some(out), "Aggregate") =
                             (&options.from_less_agg_output, tree.name.as_str())
@@ -64760,6 +64823,86 @@ fn encode_value(enc: &mut DataRowEncoder, v: Option<&Bson>) -> PgWireResult<()> 
 /// never projects. Comparison goes through `group_key_ident` so a numeric is
 /// matched by VALUE, the same rule the grouping itself uses, and a NULL on
 /// either side makes the comparison UNKNOWN (never true), as SQL has it.
+/// `numeric_filter`'s lowering of `field <op> <exact constant>` -- the
+/// `$or` of the Decimal128 arm, the wide `__numkey` arm and, for a lower
+/// bound, the NaN arm -- folded back to the one comparison
+/// `{field: {op: constant}}`, at the top of `filter` or among its `$and`
+/// conjuncts. `None` where nothing folds.
+fn fold_numeric_comparisons(filter: &Document) -> Option<Document> {
+    fn fold_or(arms: &[Bson]) -> Option<Document> {
+        let suffix = format!(".{}", secantus_pgplan::numeric::WIDE_NUMERIC_SORT_KEY);
+        let doc = |b: &Bson| match b {
+            Bson::Document(d) => Some(d.clone()),
+            _ => None,
+        };
+        let (narrow, wide) = (doc(arms.first()?)?, doc(arms.get(1)?)?);
+        // The wide arm: `{field: {$gte: {}}, field.__numkey: {op: key}}`.
+        let mut it = wide.iter();
+        let (field, bracket) = it.next()?;
+        let (wide_field, wide_cmp) = it.next()?;
+        if it.next().is_some()
+            || wide_field.strip_suffix(&suffix) != Some(field.as_str())
+            || *bracket != Bson::Document(bson::doc! { "$gte": Document::new() })
+        {
+            return None;
+        }
+        let Bson::Document(wide_cmp) = wide_cmp else {
+            return None;
+        };
+        let (op, _) = wide_cmp.iter().next().filter(|_| wide_cmp.len() == 1)?;
+        let nan = Bson::Decimal128("NaN".parse().ok()?);
+        let lower = matches!(op.as_str(), "$gt" | "$gte");
+        let expected_arms = if lower { 3 } else { 2 };
+        if arms.len() != expected_arms
+            || (lower && doc(&arms[2])? != bson::doc! { field.clone(): nan })
+        {
+            return None;
+        }
+        // The narrow arm of an exact constant compares with the same
+        // operator (`$eq` as the bare value).
+        let (narrow_field, narrow_cmp) = narrow.iter().next().filter(|_| narrow.len() == 1)?;
+        if narrow_field != field {
+            return None;
+        }
+        let value = match (op.as_str(), narrow_cmp) {
+            ("$eq", Bson::Decimal128(d)) => Bson::Decimal128(*d),
+            (_, Bson::Document(c)) if c.len() == 1 => match c.get(op) {
+                Some(v @ Bson::Decimal128(_)) => v.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(bson::doc! { field.clone(): { op.clone(): value } })
+    }
+    fn fold(d: &Document) -> Option<Document> {
+        if d.len() != 1 {
+            return None;
+        }
+        match d.iter().next()? {
+            (k, Bson::Array(arms)) if k == "$or" => fold_or(arms),
+            (k, Bson::Array(parts)) if k == "$and" => {
+                let mut changed = false;
+                let parts: Vec<Bson> = parts
+                    .iter()
+                    .map(|p| match p {
+                        Bson::Document(pd) => match fold(pd) {
+                            Some(f) => {
+                                changed = true;
+                                Bson::Document(f)
+                            }
+                            None => p.clone(),
+                        },
+                        _ => p.clone(),
+                    })
+                    .collect();
+                changed.then(|| bson::doc! { "$and": parts })
+            }
+            _ => None,
+        }
+    }
+    fold(filter)
+}
+
 fn having_holds(
     having: &secantus_pgplan::Having,
     key: &[Option<Bson>],

@@ -6735,7 +6735,7 @@ pub(crate) fn equality_members(n: &Node) -> Option<[String; 2]> {
 }
 
 /// A parse tree's debug text without the offsets where it was written.
-fn without_locations(text: &str) -> String {
+pub(crate) fn without_locations(text: &str) -> String {
     static LOCATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     LOCATION
         .get_or_init(|| regex::Regex::new(r"location: -?\d+").expect("a fixed pattern"))

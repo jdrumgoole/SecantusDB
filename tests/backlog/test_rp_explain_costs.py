@@ -9667,7 +9667,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a having prints its filter": (
-        "RP-1566",
+        "RP-1566:fixed",
         _ANALYSED,
         "explain (costs off) select count(*) from e having count(*) > 0",
         [
@@ -9677,7 +9677,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a grouped having prints its filter": (
-        "RP-1566",
+        "RP-1566:fixed",
         _ANALYSED,
         "explain (costs off) select e.b, count(*) from e group by e.b having count(*) > 0",
         [
@@ -9685,6 +9685,72 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Group Key: b",
             "  Filter: (count(*) > 0)",
             "  ->  Seq Scan on e",
+        ],
+    ),
+    "a having is priced": (
+        "RP-1566:fixed",
+        _ANALYSED,
+        "explain select count(*) from e having count(*) > 0",
+        [
+            "Aggregate  (cost=17.50..17.51 rows=1 width=8)",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=0)",
+        ],
+    ),
+    "a grouped having is priced": (
+        "RP-1566:fixed",
+        _ANALYSED,
+        "explain select e.b, count(*) from e group by e.b having count(*) > 0",
+        [
+            "HashAggregate  (cost=20.00..20.12 rows=3 width=11)",
+            "  Group Key: b",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
+        ],
+    ),
+    "a having on a group key is the scan's": (
+        "RP-1566:fixed",
+        _ANALYSED,
+        "explain select e.b, count(*) from e group by e.b having count(*) > 0 and e.b > 'v3'",
+        [
+            "HashAggregate  (cost=20.50..20.62 rows=3 width=11)",
+            "  Group Key: b",
+            "  Filter: (count(*) > 0)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=600 width=3)",
+            "        Filter: (b > 'v3'::text)",
+        ],
+    ),
+    "a having on a key reaches its index": (
+        "RP-1566:fixed",
+        _ANALYSED,
+        "explain (costs off) select k.a, count(*) from k group by k.a having k.a = 5",
+        [
+            "GroupAggregate",
+            "  Group Key: a",
+            "  ->  Index Only Scan using k_pkey on k",
+            "        Index Cond: (a = 5)",
+        ],
+    ),
+    "a having's own aggregate is priced": (
+        "RP-1566:fixed",
+        _ANALYSED,
+        "explain select e.b, count(*) from e group by e.b having count(*) > 0 and max(e.a) < 5",
+        [
+            "HashAggregate  (cost=22.50..22.65 rows=1 width=11)",
+            "  Group Key: b",
+            "  Filter: ((count(*) > 0) AND (max(a) < 5))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a having's range is priced": (
+        "RP-1566:fixed",
+        _ANALYSED,
+        "explain select e.b, count(*) from e group by e.b having count(*) > 0 and count(*) < 500",
+        [
+            "HashAggregate  (cost=20.00..20.15 rows=1 width=11)",
+            "  Group Key: b",
+            "  Filter: ((count(*) > 0) AND (count(*) < 500))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=3)",
         ],
     ),
     "an aggregate over a joined subquery prints the join": (

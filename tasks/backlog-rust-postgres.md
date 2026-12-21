@@ -6670,18 +6670,6 @@ rows each, `k.a` the primary key).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
       Backlog-ID: RP-1565
 
-- [ ] **A HAVING prints no `Filter`.** `explain (costs off) select count(*)
-      from e having count(*) > 0` prints `Aggregate` over `Seq Scan on e`;
-      PostgreSQL prints `Filter: (count(*) > 0)` under the Aggregate, and
-      under a HashAggregate's `Group Key` for `group by e.b having count(*)
-      > 0`. With costs on, the plan is unpriced too. With no FROM, `select
-      count(*) having count(*) > 0` prints no `Filter` either, and `select
-      1 having count(*) > 0` or `having false` reads the Aggregate through
-      a `Subquery Scan on *grp*` (`__grp`); PostgreSQL prints `Aggregate`
-      with `Filter:` straight over the `Result`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a having prints its filter], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped having prints its filter], tests/backlog/test_rp_found_rp303.py::test_a_from_less_having_is_the_aggregates_filter
-      Backlog-ID: RP-1566
-
 - [ ] **An aggregate over a subquery that joins prints a `Result`.**
       `explain (costs off) select count(*) from (select e.b from e join k
       on e.a = k.a) s` prints `Aggregate` over `Result`, with no join or
