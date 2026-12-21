@@ -5038,17 +5038,6 @@ rolls back.
       but the policy's have the literal's position there.
       Verify: tests/backlog/test_rp_found_rp1363.py::test_missing_relation_refused
       Backlog-ID: RP-1667
-- [ ] **A view, index or composite type is not found as the relation it
-      is.** On PostgreSQL 15.20 `lock table v`, `create table c (like v)`
-      (or a composite type), `comment on column v.x is 'x'` and `alter
-      table ix rename to iy` (an index) work, `select * from ix` is 42809
-      `"ix" is an index`, and `lock table ix` is 42809 `cannot lock
-      relation "ix"`. Here each is 42P01, or 42809 for the composite's
-      LIKE. `comment on column ix.a` of an index is 42809 `cannot set
-      comment on relation "ix"` there and 42P01 here (not in the gap
-      test).
-      Verify: tests/backlog/test_rp_found_rp1363.py::test_relation_of_another_kind
-      Backlog-ID: RP-1668
 
 ## Found while working RP-1362 (2026-12-01)
 

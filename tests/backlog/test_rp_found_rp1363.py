@@ -9,8 +9,8 @@ one at the name rather than its schema (RP-1663).
 
 Open: MERGE's three-part references (RP-1664), the notices of `ALTER ... IF
 EXISTS` (RP-1665) and `DROP ... IF EXISTS` (RP-1666), missing relations that
-are accepted (RP-1667), relations of another kind (RP-1668), `pg_catalog.`
-names (RP-1669). Positions (RP-1670) are fixed.
+are accepted (RP-1667), `pg_catalog.` names (RP-1669). Relations of another
+kind (RP-1668) are fixed. Positions (RP-1670) are fixed.
 
 Each statement runs in a transaction that is rolled back, after the module's
 setup. The expected answers were measured on PostgreSQL 15.20.
@@ -393,14 +393,42 @@ OTHER_KINDS: dict[str, Any] = {
     "alter table ix1363 rename to iy1363": "ALTER TABLE",
     "select * from ix1363": ("42809", '"ix1363" is an index', "15"),
     "lock table ix1363": ("42809", 'cannot lock relation "ix1363"', None),
+    "comment on column ix1363.x is 'x'": (
+        "42809",
+        'cannot set comment on relation "ix1363"',
+        None,
+    ),
 }
 
 
-@pytest.mark.backlog("RP-1668")
+@pytest.mark.backlog_fixed("RP-1668")
 @pytest.mark.parametrize("query", list(OTHER_KINDS))
 def test_relation_of_another_kind(dsn: str, query: str) -> None:
-    """Every kind of relation is found by its name in `pg_class`."""
+    """A view or an index was not found as the relation it is (42P01); now
+    each is found by its name, as in `pg_class`, and refused by its kind."""
     assert answer(dsn, query) == OTHER_KINDS[query]
+
+
+@pytest.mark.backlog_fixed("RP-1668")
+def test_relation_of_another_kind_reads_back(dsn: str) -> None:
+    """A view column's comment is `pg_description`'s, under the column's
+    attnum; a LIKE of a view copies its columns; an index made in the same
+    transaction is refused by its kind (PostgreSQL 15.20)."""
+    got = answer(
+        dsn,
+        "comment on column v1363.x is 'vx'",
+        "select col_description('v1363'::regclass, 1)",
+    )
+    assert got == [("vx",)]
+    got = answer(
+        dsn,
+        "create table t1363 (like v1363)",
+        "select attname, atttypid::regtype::text from pg_attribute"
+        " where attrelid = 't1363'::regclass and attnum > 0",
+    )
+    assert got == [("x", "integer")]
+    got = answer(dsn, "create index ix1363b on public.e1363 (id)", "select * from ix1363b")
+    assert got == ("42809", '"ix1363b" is an index', "15")
 
 
 @pytest.mark.backlog_fixed("RP-1669")

@@ -15884,8 +15884,9 @@ fn expand_table_like(
         let name = relation_name(rel);
         let Some(def) = lookup(&name) else {
             // `transformTableLikeClause` takes a composite type's relation
-            // too: its attributes become columns, with nothing else to copy.
-            if is_standalone_composite(&name) {
+            // too, and a view's: its attributes become columns, with nothing
+            // else to copy (a view has no defaults, constraints or indexes).
+            if is_standalone_composite(&name) || is_view(&name) {
                 if let Some(fields) = user_composite_fields(&name) {
                     for (field, ty) in fields {
                         let sql = format!("create table x ({} {ty})", q(&field));
@@ -43127,6 +43128,45 @@ pub fn set_standalone_composites(names: Vec<String>) {
 /// lookup (see [`deferred`]).
 pub fn defer_standalone_composites(build: impl FnOnce() -> Vec<String> + 'static) {
     STANDALONE_COMPOSITES.with(|c| c.defer(build));
+}
+
+thread_local! {
+    /// The tables holding an index of a bare name, asked of storage's
+    /// index-name lookup only when a missing relation's error is built:
+    /// relations of kind `i`, which a FROM or a DML names to be told "is an
+    /// index" (`table_open`) rather than that no relation has the name.
+    #[allow(clippy::type_complexity)]
+    static INDEX_OWNERS: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install the lookup of an index name's tables (see [`is_index_relation`]).
+pub fn set_index_owners(find: impl Fn(&str) -> Vec<String> + 'static) {
+    INDEX_OWNERS.with(|c| *c.borrow_mut() = Some(Box::new(find)));
+}
+
+/// Is `name` (a relation key: bare, or `schema.name`) an index? A bare name
+/// is looked for in the schemas on the search path.
+pub fn is_index_relation(name: &str) -> bool {
+    let qualified = name.contains('.');
+    let (schema, bare) = schemas::split_key(name);
+    let owners = INDEX_OWNERS.with(|c| c.borrow().as_ref().map(|f| f(&bare)).unwrap_or_default());
+    if owners.is_empty() {
+        return false;
+    }
+    let path = if qualified {
+        Vec::new()
+    } else {
+        schemas::search_path()
+    };
+    owners.iter().any(|t| {
+        let s = schemas::split_key(t).0;
+        if qualified {
+            s == schema
+        } else {
+            path.contains(&s)
+        }
+    })
 }
 
 /// Is `name` a standalone composite type?

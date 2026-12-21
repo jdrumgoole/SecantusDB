@@ -7542,6 +7542,48 @@ impl PgHandler {
                     .collect()
             });
         }
+        if self.block_wrote_catalog() {
+            // The block's own indexes are seen only through its
+            // transaction: listed now, from the tables that hold one.
+            let owners: Vec<(String, String)> = self
+                .in_open_transaction(|| {
+                    let mut out = Vec::new();
+                    for t in self
+                        .storage
+                        .indexed_collections(self.db())
+                        .map_err(|e| Self::storage_err("could not list the indexes", e))?
+                    {
+                        for ix in self
+                            .storage
+                            .list_indexes(self.db(), &t)
+                            .map_err(|e| Self::storage_err("could not list the indexes", e))?
+                        {
+                            if let Ok(n) = ix.get_str("name") {
+                                out.push((n.to_string(), t.clone()));
+                            }
+                        }
+                    }
+                    Ok(out)
+                })
+                .unwrap_or_default();
+            secantus_pgplan::set_index_owners(move |bare| {
+                owners
+                    .iter()
+                    .filter(|(n, _)| n == bare)
+                    .map(|(_, t)| t.clone())
+                    .collect()
+            });
+        } else {
+            // Read only when a missing relation's error is built.
+            let storage = Arc::downgrade(&self.storage);
+            let db = self.db().to_string();
+            secantus_pgplan::set_index_owners(move |bare| {
+                storage
+                    .upgrade()
+                    .and_then(|s| s.index_owners(&db, bare).ok())
+                    .unwrap_or_default()
+            });
+        }
         secantus_pgplan::defer_standalone_composites(move || {
             composite_docs
                 .iter()
@@ -24248,6 +24290,40 @@ impl PgHandler {
                         .comment_on_attribute(&name, doc, col, comment)?
                         .ok_or_else(|| missing_column(&name));
                 }
+                // A view's column: kept by the view's oid and the column's
+                // attnum, as `pg_description` keys it (objsubid).
+                if self.views()?.iter().any(|(n, _)| *n == name) {
+                    let (schema, bare) = secantus_pgplan::schemas::split_key(&name);
+                    let fields = self
+                        .view_row_type_named(&Self::type_resolution(&schema, &bare))
+                        .map(|(.., f)| f)
+                        .unwrap_or_default();
+                    let Some(at) = fields.iter().position(|(n, _)| n == col) else {
+                        return Err(missing_column(&name));
+                    };
+                    self.check_owns_relation(&name, Some("relation"))?;
+                    let Some(oid) = self.relation_oid(&name) else {
+                        return Err(Self::relation_missing(&name));
+                    };
+                    let subid = i64::try_from(at + 1).unwrap_or(i64::MAX);
+                    let id = format!("relation\0{oid}\0{subid}");
+                    let doc = comment
+                        .map(|c| bson::doc! {"_id": &id, "oid": oid, "subid": subid, "comment": c});
+                    return self.put_comment_doc(Self::COMMENT_COLLECTION, &id, doc);
+                }
+                // An index's column: `CommentObject` refuses the kind.
+                if self.lookup(&name).is_none() && self.find_index_by_name(&name)?.is_some() {
+                    let mut info = ErrorInfo::new(
+                        "ERROR".into(),
+                        "42809".into(), // wrong_object_type
+                        format!(
+                            "cannot set comment on relation \"{}\"",
+                            secantus_pgplan::schemas::relname_of(&name)
+                        ),
+                    );
+                    info.detail = Some(drop_kind::RelKind::Index.not_supported_detail());
+                    return Err(PgWireError::UserError(Box::new(info)));
+                }
                 let (name, mut def) = table_of(rel)?;
                 // A system column takes a comment too, under its negative
                 // attnum (`heap.c`'s `SysAtt`; RP-1694).
@@ -27304,11 +27380,15 @@ impl PgHandler {
             .filter_map(|b| decode_doc(b).ok())
             .collect();
         // By a relation's oid (RP-1695): read while the relation lives.
-        let by_oid: Vec<(i64, String)> = stored
+        let by_oid: Vec<(i64, i32, String)> = stored
             .iter()
             .filter_map(|d| {
                 Some((
                     d.get("oid").and_then(bson_i64)?,
+                    d.get("subid")
+                        .and_then(bson_i64)
+                        .and_then(|s| i32::try_from(s).ok())
+                        .unwrap_or(0),
                     d.get_str("comment").ok()?.to_string(),
                 ))
             })
@@ -27390,9 +27470,9 @@ impl PgHandler {
             }
             if !by_oid.is_empty() {
                 let live: HashSet<i64> = oids.values().copied().collect();
-                for (oid, c) in by_oid {
+                for (oid, subid, c) in by_oid {
                     if live.contains(&oid) || sequence_oids.contains(&oid) {
-                        out.push((oid, 0, c));
+                        out.push((oid, subid, c));
                     }
                 }
             }
@@ -32522,6 +32602,17 @@ impl PgHandler {
                     "ERROR".into(),
                     "42809".into(),
                     format!("\"{name}\" is a composite type"),
+                )));
+            }
+            // An index, likewise (`table_open`'s 42809).
+            if secantus_pgplan::is_index_relation(name) {
+                return PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "ERROR".into(),
+                    "42809".into(),
+                    format!(
+                        "\"{}\" is an index",
+                        secantus_pgplan::schemas::relname_of(name)
+                    ),
                 )));
             }
         }
@@ -52707,6 +52798,13 @@ impl PgHandler {
                         info.hint = Some("Use ALTER TYPE instead.".into());
                         return Err(PgWireError::UserError(Box::new(info)));
                     }
+                    // `ALTER TABLE` renames any relation but a composite
+                    // type: an index is renamed as `ALTER INDEX` would,
+                    // under the statement's own tag.
+                    if self.find_index_by_name(&table)?.is_some() {
+                        self.rename_index(&table, &to, missing_ok)?;
+                        return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
+                    }
                     if missing_ok {
                         // `RangeVarGetRelidExtended` names the relation
                         // without its schema (15.20).
@@ -58568,7 +58666,22 @@ impl PgHandler {
                 let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
                 for t in &tables {
                     if self.lookup(t).is_none() {
-                        return Err(Self::relation_missing(t));
+                        // `RangeVarCallbackForLockTable`: a view is locked
+                        // (and its tables through it); any kind but a
+                        // table, partitioned table or view is 42809.
+                        match self.relation_kind(t)? {
+                            Some(drop_kind::RelKind::View) => {}
+                            Some(_) => {
+                                return Err(Self::user_error(
+                                    "42809",
+                                    format!(
+                                        "cannot lock relation \"{}\"",
+                                        secantus_pgplan::schemas::relname_of(t)
+                                    ),
+                                ));
+                            }
+                            None => return Err(Self::relation_missing(t)),
+                        }
                     }
                     // `LockTableAclCheck` (RP-1655): SELECT for ACCESS SHARE;
                     // INSERT, UPDATE, DELETE or TRUNCATE for ROW EXCLUSIVE;
