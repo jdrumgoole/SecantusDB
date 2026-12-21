@@ -782,6 +782,126 @@ def test_is_distinct_from_returns_postgresqls_rows(home: Path) -> None:
         assert cur.fetchone() == (False, True, True)
 
 
+def test_orderings_of_rows_return_postgresqls_rows(home: Path) -> None:
+    """`(a, b) < (2, 'b')` and its kin, lowered to the OR over the columns
+    of the equalities before one and its strict comparison, with the
+    RowCompareExpr beside it as a `$comment`: each operator, a NOT (the
+    opposite ordering, NULL where the deciding pair holds a NULL), three
+    columns, an integer against a numeric, NULL constants, a commuted row,
+    an OR, a select list, a join, an index on the first column, an UPDATE,
+    a DELETE and bound parameters, over NULLs and an absent field. Each
+    answer is PostgreSQL 15.20's (measured 2026-12-21).
+    """
+    rows = "select string_agg(id::text, ',' order by id) from r where (a, b) < (%s, %s)"
+    with _Server(home) as server, server.connect() as conn:
+        conn.autocommit = True
+        cur = conn.cursor()
+        for sql, want in [
+            ("create table r (id int primary key, a int, b text, c numeric)", None),
+            ("create index r_a on r (a)", None),
+            (
+                (
+                    "insert into r values "
+                    "(1,1,'a',1.5),(2,2,'b',null),(3,2,null,2),(4,null,'c',3),(5,3,'a',0),(6,2,'a',2.5),(7,2,'c',1),(8,null,null,null),(9,1,'z',9),(10,3,'b',-1)"
+                ),
+                None,
+            ),
+            ("insert into r (id) values (11)", None),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (a, b) < (2, 'b')",
+                "1,6,9",
+            ),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (a, b) <= (2, 'b')",
+                "1,2,6,9",
+            ),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (a, b) > (2, 'a')",
+                "2,5,7,10",
+            ),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (a, b) >= (2, 'b')",
+                "2,5,7,10",
+            ),
+            (
+                (
+                    "select string_agg(id::text, ',' order by id) from r where not ((a, b) < "
+                    "(2, 'b'))"
+                ),
+                "2,5,7,10",
+            ),
+            (
+                (
+                    "select string_agg(id::text, ',' order by id) from r where not ((a, b) >= "
+                    "(2, 'b'))"
+                ),
+                "1,6,9",
+            ),
+            (
+                (
+                    "select string_agg(id::text, ',' order by id) from r where (a, b, c) < (2, "
+                    "'b', 3)"
+                ),
+                "1,6,9",
+            ),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (a, c) > (2, 1.5)",
+                "3,5,6,10",
+            ),
+            ("select string_agg(id::text, ',' order by id) from r where (a, c) > (2.5, 1)", "5,10"),
+            ("select count(*) from r where (a, b) < (2, null)", "2"),
+            ("select count(*) from r where (a, b) < (null, 'x')", "0"),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (2, 'b') > (a, b)",
+                "1,6,9",
+            ),
+            (
+                (
+                    "select string_agg(id::text, ',' order by id) from r where (a, b) < (2, "
+                    "'b') or id = 8"
+                ),
+                "1,6,8,9",
+            ),
+            (
+                (
+                    "select string_agg(id::text, ',' order by id) from r where not ((a, b) < "
+                    "(2, 'b') or id = 4)"
+                ),
+                "2,5,7,10",
+            ),
+            (
+                "select string_agg(id::text, ',' order by id) from r where (b, a) > ('a', 9)",
+                "2,4,7,9,10",
+            ),
+            (
+                (
+                    "select string_agg(coalesce(((a, b) < (2, 'b'))::text, 'N'), ',' order by "
+                    "id) from r"
+                ),
+                "true,false,N,N,false,true,false,N,true,false,N",
+            ),
+            (
+                (
+                    "select count(*) from r r1 join r r2 on r1.id = r2.a where (r2.a, r2.b) >= "
+                    "(2, 'b')"
+                ),
+                "4",
+            ),
+            ("update r set c = -5 where (a, b) >= (2, 'b')", None),
+            ("select string_agg(id::text, ',' order by id) from r where c = -5", "2,5,7,10"),
+            ("delete from r where not ((a, b) < (3, 'a'))", None),
+            ("select string_agg(id::text, ',' order by id) from r", "1,2,3,4,6,7,8,9,11"),
+        ]:
+            cur.execute(sql)
+            if want is not None:
+                assert str(cur.fetchone()[0]) == want, sql
+            if sql.startswith("insert into r (id)"):
+                cur.execute(rows, (2, "b"))
+                assert cur.fetchone()[0] == "1,6,9"
+        cur.execute(rows, (1, "z"))
+        assert cur.fetchone()[0] == "1"
+
+
 def test_boolean_tests_and_equalities_return_postgresqls_rows(home: Path) -> None:
     """`IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column, lowered to
     its comparison with the BooleanTest beside it as a `$comment`, and the

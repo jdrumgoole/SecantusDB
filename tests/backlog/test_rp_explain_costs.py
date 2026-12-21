@@ -20714,12 +20714,75 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a scan filtered by an ordering of rows": (
-        "RP-1959",
+        "RP-1959:fixed",
         _ANALYSED,
         "explain select * from e where (a, b) < (3, 'x')",
         [
             "Seq Scan on e  (cost=0.00..20.00 rows=2 width=7)",
             "  Filter: (ROW(a, b) < ROW(3, 'x'::text))",
+        ],
+    ),
+    "a scan filtered by an ordering of rows at or below": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from e where (a, b) <= (500, 'v3')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=500 width=7)",
+            "  Filter: (ROW(a, b) <= ROW(500, 'v3'::text))",
+        ],
+    ),
+    "a scan filtered by an ordering of rows above": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from e where (a, b) > (900, 'x')",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=100 width=7)",
+            "  Filter: (ROW(a, b) > ROW(900, 'x'::text))",
+        ],
+    ),
+    "a not of an ordering of rows stays a not": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from e where not ((a, b) < (300, 'x'))",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=701 width=7)",
+            "  Filter: (NOT (ROW(a, b) < ROW(300, 'x'::text)))",
+        ],
+    ),
+    "an ordering of three columns costs an operator each": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from e where (a, b, a) >= (3, 'x', 2)",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=998 width=7)",
+            "  Filter: (ROW(a, b, a) >= ROW(3, 'x'::text, 2))",
+        ],
+    ),
+    "an ordering of rows goes after a cheaper qual": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from e where (a, b) < (300, 'x') and b > 'v5'",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=120 width=7)",
+            "  Filter: ((b > 'v5'::text) AND (ROW(a, b) < ROW(300, 'x'::text)))",
+        ],
+    ),
+    "an ordering of rows under an or": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from e where (a, b) < (300, 'x') or a = 900",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=300 width=7)",
+            "  Filter: ((ROW(a, b) < ROW(300, 'x'::text)) OR (a = 900))",
+        ],
+    ),
+    "an ordering of rows led by a column no index holds": (
+        "RP-1959:fixed",
+        _ANALYSED,
+        "explain select * from k where (b, a) > ('v5', 3)",
+        [
+            "Seq Scan on k  (cost=0.00..20.00 rows=400 width=7)",
+            "  Filter: (ROW(b, a) > ROW('v5'::text, 3))",
         ],
     ),
     "a scan filtered by is distinct from": (

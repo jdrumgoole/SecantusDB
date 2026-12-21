@@ -4482,6 +4482,10 @@ fn operator_count(n: &pg_query::protobuf::Node) -> usize {
         crate::int_fold::replace_folded(x);
         if let Some(N::AExpr(e)) = x.node.as_ref() {
             count += match AExprKind::try_from(e.kind) {
+                // A RowCompareExpr: an operator a column.
+                Ok(AExprKind::AexprOp) if crate::ordered_rows(e).is_some() => {
+                    crate::ordered_rows(e).map_or(1, |(l, ..)| l.len())
+                }
                 Ok(
                     AExprKind::AexprOp
                     | AExprKind::AexprDistinct
@@ -4590,6 +4594,9 @@ fn priced_by(n: &pg_query::protobuf::Node, calls: bool) -> bool {
         Some(N::AExpr(e)) if in_list_of_constants(e).is_some() => {
             e.lexpr.as_deref().is_some_and(priced_by_operator_count)
         }
+        // An ordering of rows, its columns and constants.
+        Some(N::AExpr(e)) if crate::ordered_rows(e).is_some() => crate::ordered_rows(e)
+            .is_some_and(|(l, r, _)| l.iter().chain(r).all(priced_by_operator_count)),
         Some(N::AExpr(e)) => {
             matches!(
                 AExprKind::try_from(e.kind),

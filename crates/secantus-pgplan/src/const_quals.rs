@@ -151,6 +151,10 @@ fn negate(n: &pg_query::protobuf::Node) -> Option<pg_query::protobuf::Node> {
             if matches!(kind, AExprKind::AexprBetween | AExprKind::AexprNotBetween) {
                 return negate(&expand_between(e)?);
             }
+            // A RowCompareExpr has no negator: its NOT stays.
+            if crate::ordered_rows(e).is_some() {
+                return None;
+            }
             let negator = match (kind, crate::operator_name(e).ok()?) {
                 (AExprKind::AexprOp, "=") => "<>",
                 (AExprKind::AexprOp, "<>" | "!=") => "=",
@@ -907,6 +911,13 @@ mod tests {
             simplified("select 1 from d where (a, b) is distinct from (1, 2, 3)"),
             "unchanged"
         );
+        // A RowCompareExpr has no negator: its NOT stays, as a scalar
+        // ordering's does not.
+        assert_eq!(
+            simplified("select 1 from d where not ((a, b) < (3, 'x'))"),
+            "unchanged"
+        );
+        assert_eq!(simplified("select 1 from d where not (a < 3)"), "a >= 3");
         // A NULL constant is no boolean equality: the comparison is NULL.
         assert_eq!(simplified("select 1 from d where t = null"), "Null");
         // Two constants, or a side that is not boolean, are left alone.
