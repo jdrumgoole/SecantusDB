@@ -1,4 +1,12 @@
-# Plan: the admin console, in Rust, inside the servers
+# Plan: the admin console, in Rust
+
+**Superseded in one respect on 2026-12-21** (Joe: "Refactor the mongodb
+admin app as a seperate binary as opposed to an embedded tool"). The
+console was built inside `secantusd-mdb` as this plan describes, in ten
+slices, and was then made a program of its own before any release carried
+it. What follows is the plan as it was carried out; "Since 2026-12-21: a
+separate binary", at the end, is what is true now. Where the two disagree,
+that section wins.
 
 Decided by Joe on 2026-12-20, when asked whether `docs/admin.md` and
 `docs/opsboard.md` should stay published: "Rewrite those tools in rust and
@@ -86,6 +94,53 @@ exists.
 10. Packaging and docs: `MongoServer(admin=True)`, `docs/admin.md` rewritten
     for the packaged console, the screenshot task pointed at it, and the
     Python `secantus.admin` removed from what the docs and README describe.
+
+## Since 2026-12-21: a separate binary
+
+Three decisions (Joe, 2026-12-21):
+
+1. **No built-in mode is kept.** `secantusd-mdb` has no `--admin-port`, no
+   `--admin-bind` and no `[admin]` configuration section, and does not link
+   the console; `MongoServer` has no `admin` arguments or attributes, and
+   the in-process extension no `admin_port`. The console is only ever
+   started as its own program.
+2. **The binary is `secantus-mdb-admin`**, which leaves `secantus-pg-admin`
+   free for the PostgreSQL console. It is the `[[bin]]` of the
+   `secantus-admin` crate (`src/main.rs`).
+3. **The query history is kept in files beside the console**, in the
+   console's own state directory, a folder for each server address and a
+   file for each user. Nothing of it is written to the server:
+   `local.secantus.adminQueryHistory` is no longer written or read.
+
+What changed in the design above:
+
+- **`Backend` is implemented over the wire** (`src/wire.rs`,
+  `WireBackend`): a synchronous `OP_MSG` client on TCP, with TLS (rustls)
+  when the connection string asks for it. `secantus-server` no longer
+  implements it; its `tests/admin.rs` drives the console against a server
+  over the wire. The console crate depends on `secantus-core` for the
+  literal BSON decoder (`bsondoc`), never a serde decode.
+- **`secantus-mdb-admin [OPTIONS] [URI]`**: one server, directly. A
+  connection string with credentials, a host list, `mongodb+srv://` or an
+  option the console does not act on is refused by name. The server must
+  be running when the console starts; if it stops later the console goes
+  on running and its pages say so.
+- **Login under `--auth` is unchanged for the user**: the form, the
+  server's SCRAM-SHA-256, a session that runs as that user. For as long as
+  the session lasts the console holds SCRAM's salted key in memory (never
+  the password), so a second connection of the session and a reconnect
+  after the server restarts authenticate as the same user.
+- **The console's own connections** in `currentOp` are known by the
+  connection ids the server gave them, where the built-in console knew
+  them by having no client address.
+- **A `shutdown` the server accepts** is answered by the server closing
+  the connection, as mongod answers a driver. The query page reads that as
+  the command working.
+- **Packaging**: the release archives carry `secantus-mdb-admin` beside
+  `secantusd-mdb` (`release-binaries.yml`, a plain release build), and the
+  PyPI wheels carry it with a console script when the archive has it
+  (`packaging/pypi/build_wheels.py`). `./inv rust-admin-build` builds it;
+  `scripts/admin_screenshots.py` starts both programs.
 
 Then the PostgreSQL console (its own plan, on the other server's session),
 and the ops board decision.

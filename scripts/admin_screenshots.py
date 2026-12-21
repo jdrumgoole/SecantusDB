@@ -1,20 +1,22 @@
 #!/usr/bin/env python
 """Capture the admin console's documentation screenshots.
 
-Starts a throwaway ``secantusd-mdb`` with its admin console
-(``--admin-port 0``) on a fixed loopback port, seeds it with a small
-fictional dataset over the wire, and drives Playwright over every page of
-the console: clicking, filling and submitting where a static ``GET`` would
+Starts a throwaway ``secantusd-mdb`` on a fixed loopback port and its
+admin console, ``secantus-mdb-admin``, pointed at it, seeds the server with
+a small fictional dataset over the wire, and drives Playwright over every
+page of the console: clicking, filling and submitting where a static ``GET`` would
 only show an empty form. The PNGs land in ``docs/screenshots/``, which is
 the single source for all three surfaces that show them: ``docs/admin.md``
 references them directly, ``README.md`` links one on
 raw.githubusercontent, and the Pelican build copies its four out at build
 time (``website/tasks.py`` SITE_SCREENSHOTS).
 
-The console photographed is the one built into the server binary
-(``crates/secantus-admin``), so the script needs a built ``secantusd-mdb``:
-``--binary PATH``, else ``SECANTUSDB_BIN``, else the newest of
-``crates/secantusdb/target/{release,debug}``.
+The console photographed is the program ``secantus-mdb-admin``
+(``crates/secantus-admin``), a client of the server, so the script needs
+both built: the server from ``--binary PATH``, else ``SECANTUSDB_BIN``,
+else the newest of ``crates/secantusdb/target/{release,debug}``; the
+console from ``--console PATH``, else ``SECANTUS_ADMIN_BIN``, else the
+newest of ``crates/target/{release,debug}``.
 
 Everything the shots contain is synthetic: fictional customers,
 ``user@example.com`` addresses, and a storage path under a temp dir that
@@ -65,8 +67,8 @@ DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "screenshots"
 # alternate port), see CLAUDE.md "Tooling".
 DEFAULT_SERVER_PORT = 27018
 
-# The two lines `secantusd-mdb` prints when it is ready: where it listens,
-# and (with `--admin-port`) the address that opens its console. The token in
+# The line each program prints when it is ready: `secantusd-mdb` where it
+# listens, `secantus-mdb-admin` the address that opens it. The token in
 # the second is made anew at each start; it is never printed by this script
 # and is scrubbed from every page before the shutter.
 _LISTENING = re.compile(r"listening on (\S+):(\d+)")
@@ -327,13 +329,58 @@ def find_binary(named: Path | None) -> Path:
     return max(built, key=lambda path: path.stat().st_mtime)
 
 
-class AdminHarness:
-    """A throwaway ``secantusd-mdb`` serving its console, torn down on exit."""
+def find_console(named: Path | None) -> Path:
+    """The ``secantus-mdb-admin`` to photograph: the one named, else
+    ``SECANTUS_ADMIN_BIN``, else the newest build under ``crates/target``."""
+    suffix = ".exe" if sys.platform == "win32" else ""
+    if named is None and os.environ.get("SECANTUS_ADMIN_BIN"):
+        named = Path(os.environ["SECANTUS_ADMIN_BIN"])
+    if named is not None:
+        if not named.is_file():
+            raise SystemExit(f"{named} is not a file: no secantus-mdb-admin there")
+        return named
+    target = REPO_ROOT / "crates" / "target"
+    built = [
+        path
+        for path in (target / kind / f"secantus-mdb-admin{suffix}" for kind in ("release", "debug"))
+        if path.is_file()
+    ]
+    if not built:
+        raise SystemExit(
+            "no secantus-mdb-admin is built. Build one (./inv rust-admin-build), or name "
+            "one with --console or SECANTUS_ADMIN_BIN."
+        )
+    return max(built, key=lambda path: path.stat().st_mtime)
 
-    def __init__(self, *, server_port: int, keep_data: bool, binary: Path) -> None:
+
+def _stop(proc: subprocess.Popen[str] | None) -> None:
+    """A clean shutdown, as an operator's: SIGTERM, or Ctrl+Break on Windows,
+    which both programs take as one."""
+    if proc is None or proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        proc.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+class AdminHarness:
+    """A throwaway ``secantusd-mdb`` and a console for it, torn down on exit."""
+
+    def __init__(self, *, server_port: int, keep_data: bool, binary: Path, console: Path) -> None:
         self._server_port = server_port
         self._keep_data = keep_data
         self._binary = binary
+        self._console_binary = console
+        self._console: subprocess.Popen[str] | None = None
+        self._console_log: Any = None
+        self._console_reader: threading.Thread | None = None
+        self._console_ready = threading.Event()
         self._data_dir = Path(tempfile.mkdtemp(prefix="secantus-shots-"))
         self._proc: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
@@ -364,9 +411,6 @@ class AdminHarness:
                 str(self._server_port),
                 "--storage-path",
                 str(self._data_dir / "storage"),
-                # The console, on a free loopback port.
-                "--admin-port",
-                "0",
                 # A slow heartbeat keeps the oplog / change-stream pages alive
                 # without a wall of noop rows in the shot.
                 "--noop-heartbeat-seconds",
@@ -383,11 +427,41 @@ class AdminHarness:
         )
         self._reader = threading.Thread(target=self._drain, daemon=True, name="shots-server-out")
         self._reader.start()
-        if not self._ready.wait(60.0) or not (self.server_uri and self.base_url):
+        if not self._ready.wait(60.0) or not self.server_uri:
+            said = "".join(self._output)
+            self.stop()
+            raise SystemExit(f"{self._binary} did not start:\n{said}")
+        self._start_console()
+        seed(self.server_uri)
+
+    def _start_console(self) -> None:
+        """The console, a second program: pointed at the server, on a free
+        loopback port, its query history in the throwaway directory."""
+        self._console_log = (self._data_dir / "console.log").open("w", encoding="utf-8")
+        self._console = subprocess.Popen(
+            [
+                str(self._console_binary),
+                self.server_uri,
+                "--port",
+                "0",
+                "--state-dir",
+                str(self._data_dir / "console"),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=self._console_log,
+            text=True,
+            errors="replace",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+        )
+        self._console_reader = threading.Thread(
+            target=self._drain_console, daemon=True, name="shots-console-out"
+        )
+        self._console_reader.start()
+        if not self._console_ready.wait(60.0) or not self.base_url:
             said = "".join(self._output).replace(self.token or "\0", "<token>")
             self.stop()
-            raise SystemExit(f"{self._binary} did not start with its admin console:\n{said}")
-        seed(self.server_uri)
+            raise SystemExit(f"{self._console_binary} did not start:\n{said}")
 
     def _drain(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -396,26 +470,31 @@ class AdminHarness:
             listening = _LISTENING.search(line)
             if listening and not self.server_uri:
                 self.server_uri = f"mongodb://{listening.group(1)}:{listening.group(2)}/"
-            admin = _ADMIN.search(line)
-            if admin:
-                self.base_url, self.token = admin.group(1), admin.group(2)
                 self._ready.set()
         self._ready.set()
 
+    def _drain_console(self) -> None:
+        assert self._console is not None and self._console.stdout is not None
+        for line in self._console.stdout:
+            self._output.append(line)
+            admin = _ADMIN.search(line)
+            if admin:
+                self.base_url, self.token = admin.group(1), admin.group(2)
+                self._console_ready.set()
+        self._console_ready.set()
+
     def stop(self) -> None:
+        # The console first: it is the server's client.
+        console, self._console = self._console, None
+        _stop(console)
+        if self._console_reader is not None:
+            self._console_reader.join(timeout=5)
+            self._console_reader = None
+        if self._console_log is not None:
+            self._console_log.close()
+            self._console_log = None
         proc, self._proc = self._proc, None
-        if proc is not None and proc.poll() is None:
-            # A clean shutdown, as an operator's: SIGTERM, or Ctrl+Break on
-            # Windows, which the server takes as one.
-            if sys.platform == "win32":
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
-                proc.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=10)
+        _stop(proc)
         if self._reader is not None:
             self._reader.join(timeout=5)
             self._reader = None
@@ -955,8 +1034,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         metavar="PATH",
         help=(
-            "The secantusd-mdb whose console is photographed. Default: "
+            "The secantusd-mdb the console is pointed at. Default: "
             "SECANTUSDB_BIN, else the newest of crates/secantusdb/target/{release,debug}."
+        ),
+    )
+    parser.add_argument(
+        "--console",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "The secantus-mdb-admin photographed. Default: SECANTUS_ADMIN_BIN, else "
+            "the newest of crates/target/{release,debug}."
         ),
     )
     return parser.parse_args(argv)
@@ -1010,10 +1099,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     binary = find_binary(args.binary)
+    console = find_console(args.console)
     harness = AdminHarness(
         server_port=args.server_port,
         keep_data=args.keep_data,
         binary=binary,
+        console=console,
     )
     try:
         print(f"starting {binary} on 127.0.0.1:{args.server_port} and seeding demo data...")

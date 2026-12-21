@@ -452,8 +452,7 @@ impl Pages {
         // A command is named by its first field. The name is all the log
         // gets: what follows it may be a password.
         let name = command.keys().next().cloned().unwrap_or_default();
-        let (reply, ok) =
-            client::run_shell(visit.conn, db, &command).map_err(PageError::from_client)?;
+        let ran = client::run_shell(visit.conn, db, &command);
         let mut outcome = Outcome {
             kind: "runCommand",
             form,
@@ -463,12 +462,36 @@ impl Pages {
             results: None,
             history_errors: Vec::new(),
         };
+        let (reply, ok) = match ran {
+            Ok(answered) => answered,
+            // A server that accepts a shutdown closes the connection in
+            // place of replying, as mongod does: that is the command
+            // working, and there is no reply to show.
+            Err(ClientError::Backend(e)) if name == "shutdown" && e.unanswered() => {
+                log::info!("admin console: runCommand {name:?} on {db:?}");
+                outcome.notice = Some(
+                    "The server closed the connection without a reply, as it does when it \
+                     accepts a shutdown: it is stopping. This console goes on running, and \
+                     its pages answer again once a server is back at that address."
+                        .to_string(),
+                );
+                outcome.history_errors = self.remember(
+                    visit,
+                    "runCommand",
+                    &[("db", db), ("command", raw)],
+                    &["command"],
+                );
+                return self.query_rendered(visit, outcome);
+            }
+            Err(e) => return Err(PageError::from_client(e)),
+        };
         if ok {
             log::info!("admin console: runCommand {name:?} on {db:?}");
             let mut notices = Vec::new();
             if name == "shutdown" {
                 notices.push(
-                    "The server accepted the shutdown: it is stopping, and this console with it."
+                    "The server accepted the shutdown: it is stopping. This console goes on \
+                     running, and its pages answer again once a server is back at that address."
                         .to_string(),
                 );
             }

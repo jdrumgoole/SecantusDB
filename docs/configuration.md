@@ -72,10 +72,6 @@ cert_file = "/path/to/server.crt"   # PEM cert chain; both keys must be set toge
 key_file  = "/path/to/server.key"   # matching PEM private key
 ca_file   = "/path/to/ca.crt"       # optional: enables mTLS (verifies client certs)
 require_client_cert = false         # optional: true rejects clients without a cert
-
-[admin]
-# port = 0                          # serve the admin console on this port (0: a free one); unset: no console
-bind = "127.0.0.1"                  # the address the console binds; it is plain HTTP
 ```
 
 Every key is optional. An unknown key or table stops the server at startup
@@ -284,38 +280,6 @@ command-line only.
 | `--tls-key-file PATH` | `[tls] key_file` | Its PEM private key. |
 | `--tls-ca-file PATH` | `[tls] ca_file` | CA bundle client certificates are verified against. |
 | `--tls-require-client-cert` | `[tls] require_client_cert` | Refuse a client with no valid certificate. Needs `--tls-ca-file`. |
-
-### Admin console
-
-| Flag | TOML key | Default | Meaning |
-|---|---|---|---|
-| `--admin-port PORT` | `[admin] port` | off | Serve the admin console, a web page for browsing the server's databases, collections and documents, on this port. `0` takes a free port. With it the server prints, after its `listening on` line, `admin console on http://ADDR:PORT/?t=TOKEN`: the address that opens the console. The token is made anew at each start, and nothing but `/healthz` and the page's static files is served without it. |
-| `--admin-bind ADDR` | `[admin] bind` | `127.0.0.1` | The address the console binds. The console is plain HTTP, so on any other address its token and everything it shows cross the network unencrypted; the server warns at startup. No effect without a port. |
-
-On a server started with `--auth` the token only opens the port. The
-console then asks for a database user, a password and the user's
-authentication database, and the server checks them as it checks a
-driver's (SCRAM-SHA-256). Each page of that browser session runs as that
-user, through the server's own access control: it shows the databases the
-user may list, and a page the user's roles do not allow shows the server's
-refusal (status 403). The console keeps no password. A session ends when
-you log out, after 30 minutes without use, or when the server stops; at
-most 64 are held at once, and the one used longest ago makes room for a
-new login. After three failed logins from one address the next is made to
-wait, from one second up to thirty. The first user is still created by a
-client on the server's own machine (`mongosh`, a driver), as on `mongod`:
-the console has no way around access control, so it cannot create one.
-
-Without `--auth` there is no login, and the console may do what any client
-of such a server may.
-
-A request that changes something (every write a page makes, a query, and
-logging in and out) must carry the token in the `X-Admin-Token` header or
-in the form's own hidden field; the cookie alone is refused, so another
-site's page in the same browser cannot make one.
-
-[Admin console](admin.md) describes the pages, the token and what the
-console deliberately does not do.
 
 ### Windows service
 

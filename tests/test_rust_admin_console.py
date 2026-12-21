@@ -1,12 +1,13 @@
-"""The admin console `secantusd-mdb` serves on a second port (`--admin-port`).
+"""The admin console, `secantus-mdb-admin`, against a real `secantusd-mdb`.
 
-Starts the real binary on a store of its own, writes documents with pymongo,
-and reads the console's pages over HTTP with the standard library, as a
-browser would ask for them: that the console is announced after the listening
-line, that nothing but `/healthz` and `/static/` is served without its token,
-that the pages show what the store holds (databases, collections, documents,
-page by page), and that there is no console at all unless one is asked for
-(`tasks/plan-rust-admin-ui.md`, slice 1).
+Starts the server on a store of its own and the console as a second program
+pointed at it (`secantus-mdb-admin mongodb://host:port`), writes documents
+with pymongo, and reads the console's pages over HTTP with the standard
+library, as a browser would ask for them: that the console says where it is
+once it is listening, that nothing but `/healthz` and `/static/` is served
+without its token, that the pages show what the store holds (databases,
+collections, documents, page by page), and that the server itself serves no
+console and knows no option for one.
 
 On a server started with `--auth` the console has no privileges of its own:
 the token gets the login page and no data, the password is checked by the
@@ -25,8 +26,9 @@ BSON type saved untouched is stored byte for byte as it was.
 The pages themselves, over a fake backend, are tested in
 `crates/secantus-admin/tests/console.rs`.
 
-Skipped unless the binary is built (`./inv rust-binary-build`), or
-`SECANTUSDB_BIN` names one.
+Skipped unless both binaries are built (`./inv rust-binary-build`,
+`./inv rust-admin-build`), or `SECANTUSDB_BIN` and `SECANTUS_ADMIN_BIN` name
+them.
 """
 
 from __future__ import annotations
@@ -59,14 +61,14 @@ pymongo = pytest.importorskip("pymongo")
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 _BANNER = re.compile(r"secantusd-mdb listening on (\S+):(\d+)")
-#: The line after it: the console's address, and a 256-bit token in base64.
+#: What the console prints: its address, and a 256-bit token in base64.
 _ADMIN = re.compile(r"^admin console on (http://127\.0\.0\.1:(\d+))/\?t=([A-Za-z0-9_-]{43})$")
 COOKIE = "secantus-admin-token"
 SESSION = "secantus-admin-session"
 
 
-def _binary() -> pathlib.Path | None:
-    env = os.environ.get("SECANTUSDB_BIN")
+def _binary(variable: str, built: str) -> pathlib.Path | None:
+    env = os.environ.get(variable)
     if env:
         path = pathlib.Path(env)
         if not path.exists() and sys.platform == "win32" and not path.suffix:
@@ -74,16 +76,19 @@ def _binary() -> pathlib.Path | None:
         if not path.exists():
             # Naming a binary means "test THIS one": a skip here would let a
             # run that tested nothing pass (see test_rust_binary_smoke.py).
-            raise RuntimeError(f"SECANTUSDB_BIN={env!r} does not exist")
-        return path
-    built = executable(REPO / "crates/secantusdb/target/debug/secantusd-mdb")
-    return built if built.exists() else None
+            raise RuntimeError(f"{variable}={env!r} does not exist")
+        return path.resolve()
+    found = executable(REPO / built)
+    return found if found.exists() else None
 
 
-_BIN = _binary()
+_BIN = _binary("SECANTUSDB_BIN", "crates/secantusdb/target/debug/secantusd-mdb")
+#: The console: a member of the clean workspace, so it builds into its target.
+_ADMIN_BIN = _binary("SECANTUS_ADMIN_BIN", "crates/target/debug/secantus-mdb-admin")
 pytestmark = pytest.mark.skipif(
-    _BIN is None,
-    reason="secantusd-mdb not built (./inv rust-binary-build, or set SECANTUSDB_BIN)",
+    _BIN is None or _ADMIN_BIN is None,
+    reason="secantusd-mdb and secantus-mdb-admin are not both built (./inv rust-binary-build, "
+    "./inv rust-admin-build, or set SECANTUSDB_BIN and SECANTUS_ADMIN_BIN)",
 )
 
 
@@ -93,17 +98,68 @@ class Server:
     client: Any
     #: `host:port` of the wire listener, as the banner gives it.
     address: str
-    #: Everything the server printed up to and including its banner lines.
+    #: Everything the server printed up to and including its banner line.
     said: list[str]
     #: `http://127.0.0.1:<port>`, and the token; `None` with no console.
     base: str | None
     token: str | None
+    #: The console's process, and where it keeps the query page's history;
+    #: `None` with no console.
+    console: subprocess.Popen[str] | None = None
+    state: pathlib.Path | None = None
 
 
 @contextlib.contextmanager
-def server(store: pathlib.Path, *args: str) -> Iterator[Server]:
+def console_for(
+    address: str, state: pathlib.Path, *args: str, keep: list[str] | None = None
+) -> Iterator[tuple[subprocess.Popen[str], str, str]]:
+    """A `secantus-mdb-admin` pointed at the server at `address`, keeping
+    what is its own in `state`: its process, `http://127.0.0.1:<port>` and
+    its token. Stopped cleanly on the way out; a stop that is not clean
+    fails the test. `keep`: every line it prints is added to this list,
+    all of them by the end of the block."""
+    assert _ADMIN_BIN is not None
+    proc = subprocess.Popen(
+        [str(_ADMIN_BIN), f"mongodb://{address}", "--state-dir", str(state), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        **SPAWN_KWARGS,  # type: ignore[call-overload]
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        admin = _ADMIN.match(line.rstrip("\r\n"))
+        assert admin, f"the console did not say where it is: {line + proc.stdout.read()!r}"
+        reader = None
+        if keep is None:
+            drain(proc)
+        else:
+            keep.append(line)
+            reader = threading.Thread(target=lambda: keep.extend(proc.stdout), daemon=True)  # type: ignore[arg-type]
+            reader.start()
+        try:
+            yield proc, admin.group(1), admin.group(3)
+        finally:
+            stop_server(proc, timeout=60)
+            if reader is not None:
+                reader.join(30)
+    finally:
+        if proc.poll() is None:
+            stop_server(proc, timeout=60)
+    assert proc.returncode == 0, f"the console exited {proc.returncode}"
+
+
+@contextlib.contextmanager
+def server(
+    store: pathlib.Path, *args: str, console: bool = False, console_args: tuple[str, ...] = ()
+) -> Iterator[Server]:
     """A `secantusd-mdb` on `store` with `args`, stopped cleanly on the way
-    out; a stop that is not clean (exit code, or a hang) fails the test."""
+    out; a stop that is not clean (exit code, or a hang) fails the test.
+
+    `console`: with a `secantus-mdb-admin` pointed at it (`console_args` are
+    the console's own), which keeps its state beside the store and is
+    stopped first."""
     assert _BIN is not None
     proc = subprocess.Popen(
         [str(_BIN), "--port", "0", "--storage-path", str(store), *args],
@@ -124,21 +180,18 @@ def server(store: pathlib.Path, *args: str) -> Iterator[Server]:
             if banner or not line:
                 break
         assert banner, f"secantusd-mdb did not start: {''.join(said)!r}"
-        base = token = None
-        if "--admin-port" in args or "--config" in args:
-            # The very next line, never in place of the one launchers parse.
-            line = proc.stdout.readline()
-            said.append(line)
-            admin = _ADMIN.match(line.rstrip("\r\n"))
-            assert admin, f"no admin console line after the banner: {line!r}"
-            base, token = admin.group(1), admin.group(3)
         drain(proc)
         client = pymongo.MongoClient(
             host=banner.group(1), port=int(banner.group(2)), serverSelectionTimeoutMS=10_000
         )
         try:
             address = f"{banner.group(1)}:{banner.group(2)}"
-            yield Server(proc, client, address, said, base, token)
+            if console:
+                state = store.parent / f"{store.name}-console"
+                with console_for(address, state, *console_args) as (its, base, token):
+                    yield Server(proc, client, address, said, base, token, its, state)
+            else:
+                yield Server(proc, client, address, said, None, None)
         finally:
             client.close()
     finally:
@@ -215,7 +268,7 @@ def console(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
     """A server with a console, and a little data: `shop.orders` (25
     documents), `shop.capped` (a capped collection) and a collection whose
     name is markup."""
-    with server(tmp_path_factory.mktemp("admin-console"), "--admin-port", "0") as srv:
+    with server(tmp_path_factory.mktemp("admin-console"), console=True) as srv:
         shop = srv.client["shop"]
         shop["orders"].insert_many(
             [
@@ -232,9 +285,13 @@ def console(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
 HOSTILE = "<script>alert('c')</script>/a?b#c&d"
 
 
-def test_the_console_is_announced_after_the_listening_line(console: Server) -> None:
-    assert _BANNER.search(console.said[-2]), console.said
-    assert console.said[-1].startswith("admin console on http://127.0.0.1:"), console.said
+def test_the_console_says_where_it_is_and_the_server_says_nothing_of_one(
+    console: Server,
+) -> None:
+    # The server's own output ends at its listening line, as it always did.
+    assert _BANNER.search(console.said[-1]), console.said
+    assert "admin console" not in "".join(console.said)
+    # `console_for` read the console's line: its address and its token.
     assert console.base and console.token
     # A port of its own, on loopback, with a token from this launch.
     port = console.base.rsplit(":", 1)[1]
@@ -429,6 +486,8 @@ def test_the_server_page_describes_this_server(console: Server) -> None:
         ("MongoDB version it answers as", build["version"]),
         ("Replica set", "secantus"),
         ("Access control", "off"),
+        # The server's process, not the console's: the page is about the
+        # server, which is another program.
         ("Process id", str(console.proc.pid)),
     ):
         assert re.search(
@@ -494,7 +553,7 @@ def _create_users(srv: Server) -> None:
 def secured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
     """A server started with `--auth`, with a console, two users and two
     databases."""
-    with server(tmp_path_factory.mktemp("admin-auth"), "--auth", "--admin-port", "0") as srv:
+    with server(tmp_path_factory.mktemp("admin-auth"), "--auth", console=True) as srv:
         _create_users(srv)
         yield srv
 
@@ -722,7 +781,7 @@ def test_under_auth_a_post_that_carries_only_cookies_is_refused(secured: Server)
 
 
 def test_under_auth_repeated_failed_logins_are_made_to_wait(tmp_path: pathlib.Path) -> None:
-    with server(tmp_path / "store", "--auth", "--admin-port", "0") as srv:
+    with server(tmp_path / "store", "--auth", console=True) as srv:
         _create_users(srv)
         for _ in range(3):
             assert try_login(srv, "root", "guess").status == 401
@@ -736,53 +795,102 @@ def test_under_auth_repeated_failed_logins_are_made_to_wait(tmp_path: pathlib.Pa
         log_in(srv, "root", "root-pw")
 
 
-def test_the_config_file_turns_the_console_on(tmp_path: pathlib.Path) -> None:
-    config = tmp_path / "secantusd.toml"
-    config.write_text('[admin]\nport = 0\nbind = "127.0.0.1"\n', encoding="utf-8")
-    with server(tmp_path / "store", "--config", str(config)) as srv:
-        assert srv.base
-        assert fetch(srv.base + "/healthz").status == 200
-        assert page(srv, "/db").status == 200
-
-
-def test_there_is_no_console_unless_one_is_asked_for(tmp_path: pathlib.Path) -> None:
+def test_the_server_has_no_console_and_no_option_for_one(tmp_path: pathlib.Path) -> None:
+    assert _BIN is not None
     with server(tmp_path / "store") as srv:
         assert srv.base is None
         srv.client["t"]["c"].insert_one({"_id": 1})
+        # Nothing of a console's is in the store either.
+        assert "secantus.adminQueryHistory" not in srv.client["local"].list_collection_names()
     # Nothing it printed, from start to its clean stop, names a console.
     for reader in srv.proc.secantus_readers:  # type: ignore[attr-defined]
         reader.join(timeout=30)
     printed = "".join(srv.said) + "\n".join(srv.proc.secantus_tail)  # type: ignore[attr-defined]
     assert "listening on" in printed
     assert "admin console" not in printed
-
-
-def test_a_console_port_that_is_taken_is_a_failure_to_start(tmp_path: pathlib.Path) -> None:
-    assert _BIN is not None
-    with socket.socket() as held:
-        held.bind(("127.0.0.1", 0))
-        held.listen(1)
-        taken = held.getsockname()[1]
+    # The options the built-in console had are unknown ones now, refused
+    # like any other, and so is its section of the configuration file.
+    for option in ("--admin-port", "--admin-bind"):
         done = subprocess.run(
-            [
-                str(_BIN),
-                "--port",
-                "0",
-                "--storage-path",
-                str(tmp_path / "store"),
-                "--admin-port",
-                str(taken),
-            ],
+            [str(_BIN), "--port", "0", "--storage-path", str(tmp_path / "other"), option, "0"],
             capture_output=True,
             text=True,
             timeout=120,
             **SPAWN_KWARGS,  # type: ignore[call-overload]
         )
-    assert done.returncode != 0
+        assert done.returncode != 0, option
+        assert option in done.stderr, done.stderr
+        assert "listening on" not in done.stdout
+    assert (
+        "--admin-port"
+        not in subprocess.run(
+            [str(_BIN), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            **SPAWN_KWARGS,  # type: ignore[call-overload]
+        ).stdout
+    )
+
+
+def _console_alone(*args: str) -> subprocess.CompletedProcess[str]:
+    """`secantus-mdb-admin` with `args`, run until it exits."""
+    assert _ADMIN_BIN is not None
+    return subprocess.run(
+        [str(_ADMIN_BIN), *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        **SPAWN_KWARGS,  # type: ignore[call-overload]
+    )
+
+
+def test_a_console_port_that_is_taken_is_a_failure_to_start(tmp_path: pathlib.Path) -> None:
+    with server(tmp_path / "store") as srv, socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        taken = held.getsockname()[1]
+        done = _console_alone(
+            f"mongodb://{srv.address}", "--port", str(taken), "--state-dir", str(tmp_path / "state")
+        )
+    assert done.returncode == 1
     assert f"failed to start the admin console on 127.0.0.1:{taken}" in done.stderr, done.stderr
-    # It said so and stopped: it did not serve without the console it was asked for.
     assert "admin console on http" not in done.stdout
-    assert "listening on" not in done.stdout
+
+
+def test_a_console_does_not_start_without_its_server(tmp_path: pathlib.Path) -> None:
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        nothing_there = held.getsockname()[1]
+    done = _console_alone(
+        f"mongodb://127.0.0.1:{nothing_there}", "--state-dir", str(tmp_path / "state")
+    )
+    assert done.returncode == 1
+    assert f"no connection to the server at 127.0.0.1:{nothing_there}" in done.stderr, done.stderr
+    assert "admin console on http" not in done.stdout
+    assert not (tmp_path / "state").exists()
+
+
+def test_the_console_refuses_what_it_does_not_do_by_name() -> None:
+    for args, why in (
+        (("mongodb://root:pw@127.0.0.1:1",), "log in on the console's page"),
+        (("mongodb://a:1,b:2",), "one host"),
+        (("mongodb+srv://cluster.example",), "mongodb+srv"),
+        (("mongodb://127.0.0.1:1/?replicaSet=rs0",), "replicaSet is not supported"),
+        (("mongodb://127.0.0.1:1/?tls=true",), "needs tlsCAFile"),
+    ):
+        done = _console_alone(*args)
+        assert done.returncode == 1, args
+        assert why in done.stderr, done.stderr
+        assert "pw" not in done.stderr.replace("password", "")
+    usage = _console_alone("--admin-port", "0")
+    assert usage.returncode == 2
+    assert "unknown option --admin-port" in usage.stderr
+    shown = _console_alone("--help")
+    assert shown.returncode == 0 and "--state-dir" in shown.stdout
+    version = _console_alone("--version")
+    assert version.returncode == 0
+    assert re.fullmatch(r"secantus-mdb-admin \d+\.\d+\.\d+\S*\n", version.stdout), version.stdout
 
 
 # --- the pages that write ---------------------------------------------------
@@ -1517,7 +1625,7 @@ def test_each_write_route_refuses_a_request_that_carries_only_cookies(console: S
     works["refusals"].insert_many([{"_id": i, "v": "original"} for i in range(3)])
     works["refusals"].create_index([("v", 1)])
     address = _address_of(console, "works", "refusals", 0)
-    history = console.client["local"][HISTORY].count_documents({})
+    history = len(_history(console))
     names = sorted(works.list_collection_names())
     before = list(works["refusals"].find(sort=[("_id", 1)]))
     cookie = {"Cookie": f"{COOKIE}={console.token}"}
@@ -1566,7 +1674,7 @@ def test_each_write_route_refuses_a_request_that_carries_only_cookies(console: S
     assert list(works["refusals"].find(sort=[("_id", 1)])) == before
     assert works["refusals"].options() == {}
     assert sorted(works["refusals"].index_information()) == ["_id_", "v_1"]
-    assert console.client["local"][HISTORY].count_documents({}) == history
+    assert len(_history(console)) == history
 
 
 def test_an_address_asked_with_the_wrong_method_is_405(console: Server) -> None:
@@ -2354,18 +2462,38 @@ def test_run_command_runs_what_was_typed(console: Server) -> None:
         assert (mistyped.status, error_of(mistyped)) == (400, said), fields
 
 
-def _history(client: Any) -> list[dict[str, Any]]:
-    """What the server keeps of the history, oldest first."""
-    return list(client["local"][HISTORY].find().sort("_id", 1))
+def _history(srv: Server) -> list[dict[str, Any]]:
+    """What the console keeps of the history, in its own files, oldest
+    first: each entry with its `owner`, and its id as `_id`.
+
+    One folder for the server it is pointed at, and in it one file for each
+    owner, the newest entry first."""
+    assert srv.state is not None
+    folder = srv.state / "history" / srv.address.replace(":", "_")
+    kept: list[dict[str, Any]] = []
+    for file in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        of_owner = json.loads(file.read_text(encoding="utf-8"))
+        assert sorted(of_owner) == ["entries", "owner"], file
+        for entry in of_owner["entries"]:
+            assert sorted(entry) == ["at", "id", "kind", "payload"], entry
+            rest = {key: value for key, value in entry.items() if key != "id"}
+            kept.append({**rest, "_id": entry["id"], "owner": of_owner["owner"]})
+    # An id is an ObjectId's hex: it sorts as the entries were made.
+    return sorted(kept, key=lambda entry: entry["_id"])
 
 
-def test_the_history_is_kept_in_the_servers_store_without_credentials(
+def _nothing_of_the_history_is_in_the_store(client: Any) -> None:
+    """The console writes nothing to the server but its user's commands."""
+    assert HISTORY not in client["local"].list_collection_names()
+
+
+def test_the_history_is_kept_in_the_consoles_own_files_without_credentials(
     tmp_path: pathlib.Path,
 ) -> None:
     """A server of its own: what is in `local` is counted."""
     secrets = ("hunter2-secret", "another-secret", "third-secret", "fourth-secret")
     store = tmp_path / "store"
-    with server(store, "--admin-port", "0") as srv:
+    with server(store, console=True) as srv:
         assert srv.token
         client = srv.client
         client["works"]["h"].insert_many([{"_id": i, "qty": i} for i in range(5)])
@@ -2383,7 +2511,7 @@ def test_the_history_is_kept_in_the_servers_store_without_credentials(
         assert query(srv, "find", db="works", coll="h", filter='{"$nope": 1}').status == 400
         assert query(srv, "runCommand", db="works", command="{nope").status == 400
 
-        kept = _history(client)
+        kept = _history(srv)
         assert [(e["owner"], e["kind"]) for e in kept] == [
             ("", "find"),
             ("", "aggregate"),
@@ -2455,7 +2583,7 @@ def test_the_history_is_kept_in_the_servers_store_without_credentials(
 
         from bson import encode
 
-        kept = _history(client)
+        kept = _history(srv)
         assert len(kept) == 8
         everything = b"".join(encode(e) for e in kept)
         for secret in (*secrets, srv.token, "biwsbj1hbm4scj1mb3VydGgtc2VjcmV0"):
@@ -2495,37 +2623,63 @@ def test_the_history_is_kept_in_the_servers_store_without_credentials(
                 query(srv, "find", db="works", coll="h", filter=json.dumps({"qty": i})).status
                 == 200
             )
-        kept = _history(client)
+        kept = _history(srv)
         assert len(kept) == 50
         assert kept[0]["kind"] == "runCommand" and "comment" in kept[0]["payload"]
         assert json.loads(kept[-1]["payload"])["filter"] == '{"qty": 47}'
         assert len(history_of(page(srv, "/query"))) == 20
         newest = str(kept[-1]["_id"])
 
-    # The history is in the store: it is there when the server comes back.
-    with server(store, "--admin-port", "0") as again:
-        listed = history_of(page(again, "/query"))
-        assert len(listed) == 20 and listed[0] == (newest, "find")
-        assert again.client["local"][HISTORY].count_documents({}) == 50
+        _nothing_of_the_history_is_in_the_store(client)
+        if os.name == "posix":
+            # The files are the operator's alone.
+            folder = srv.state / "history" / srv.address.replace(":", "_")
+            assert folder.stat().st_mode & 0o777 == 0o700
+            assert {f.stat().st_mode & 0o777 for f in folder.iterdir()} == {0o600}
+
+    # The history is the console's, in its state directory: a console
+    # started again there has it, for the server at that address. (This
+    # server comes back on another port, so it is another server to the
+    # console, with a history of its own.)
+    with server(store, console=True) as again:
+        assert history_of(page(again, "/query")) == []
+        assert len(_history(srv)) == 50 and str(_history(srv)[-1]["_id"]) == newest
+        _nothing_of_the_history_is_in_the_store(again.client)
+    # Without one, none is kept and the page still runs the query.
+    with server(store, console=True, console_args=("--no-history",)) as bare:
+        assert query(bare, "find", db="works", coll="h").status == 200
+        assert history_of(page(bare, "/query")) == []
+        assert _history(bare) == []
 
 
 def test_a_shutdown_from_the_console_is_answered_and_the_server_stops_cleanly(
     tmp_path: pathlib.Path,
 ) -> None:
-    with server(tmp_path / "store", "--admin-port", "0") as srv:
+    with server(tmp_path / "store", console=True) as srv:
         srv.client["works"]["kept"].insert_one({"_id": 1, "v": "durable"})
         reply = query(srv, "runCommand", db="admin", command='{"shutdown": 1}')
+        # As mongod, the server answers an accepted shutdown by closing the
+        # connection (a driver sees AutoReconnect). The console says so on
+        # an ordinary page, and shows no reply, because there was none.
         assert reply.status == 200, error_of(reply)
         assert notices_of(reply) == [
-            "The server accepted the shutdown: it is stopping, and this console with it."
+            "The server closed the connection without a reply, as it does when it accepts "
+            "a shutdown: it is stopping. This console goes on running, and its pages "
+            "answer again once a server is back at that address."
         ]
-        assert results_of(reply)[0]["ok"] == 1.0
+        assert results_of(reply) == []
         assert '<aside class="sidebar">' in reply.text
         assert srv.proc.wait(timeout=120) == 0
+        # The console is a program of its own: it is still there, says the
+        # server is not, and stops only when it is stopped itself.
+        assert srv.console is not None and srv.console.poll() is None
+        health = fetch(srv.base + "/healthz")
+        assert health.status == 200 and json.loads(health.text)["mongo_ok"] is False
+        assert page(srv, "/db").status >= 500
+        assert [e["kind"] for e in _history(srv)] == ["runCommand"]
     # A clean stop: the store opens again, with what was written.
-    with server(tmp_path / "store", "--admin-port", "0") as again:
+    with server(tmp_path / "store") as again:
         assert again.client["works"]["kept"].find_one() == {"_id": 1, "v": "durable"}
-        assert [e["kind"] for e in _history(again.client)] == ["runCommand"]
 
 
 def test_under_auth_shutdown_is_for_a_user_whose_roles_allow_it(tmp_path: pathlib.Path) -> None:
@@ -2533,7 +2687,7 @@ def test_under_auth_shutdown_is_for_a_user_whose_roles_allow_it(tmp_path: pathli
     the server goes on serving; `root` stops it, and it stops cleanly. Until
     2026-12-20 `root` was refused too, so nobody could stop a server that
     asks for a login, from the console's query page or from a driver."""
-    with server(tmp_path / "store", "--auth", "--admin-port", "0") as srv:
+    with server(tmp_path / "store", "--auth", console=True) as srv:
         _create_users(srv)
         uri = "mongodb://{}@" + srv.address + "/"
         with pymongo.MongoClient(uri.format("root:root-pw")) as root:
@@ -2694,7 +2848,8 @@ def test_under_auth_a_query_is_the_users_own_and_so_is_its_history(secured: Serv
         # Each user's history is that user's: kept for `reader`, who may not
         # write (or read) `local`, and shown to no one else.
         assert query(secured, "find", root_cookie, db="ledger", coll="entries").status == 200
-        kept = list(root["local"][HISTORY].find().sort("_id", 1))
+        kept = _history(secured)
+        _nothing_of_the_history_is_in_the_store(root)
         assert [(e["owner"], e["kind"]) for e in kept] == [
             ("reader@admin", "find"),
             ("reader@admin", "runCommand"),
@@ -3114,7 +3269,7 @@ def test_a_server_stops_cleanly_with_feeds_open(tmp_path: pathlib.Path) -> None:
     """`server` fails the test if the stop is not clean or takes too long: a
     feed someone left open must not be what keeps a server from stopping."""
     with contextlib.ExitStack() as held:
-        with server(tmp_path / "store", "--admin-port", "0") as srv:
+        with server(tmp_path / "store", console=True) as srv:
             changes = held.enter_context(feed(srv, "/events/changes/cluster"))
             figures = held.enter_context(feed(srv, "/events/metrics"))
             assert changes.named("watching")["namespace"] == "<cluster>"
@@ -4211,7 +4366,7 @@ def test_under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403(
     tmp_path: pathlib.Path,
 ) -> None:
     """A server of its own: its root user is dropped."""
-    with server(tmp_path / "store", "--auth", "--admin-port", "0") as srv:
+    with server(tmp_path / "store", "--auth", console=True) as srv:
         assert srv.base and srv.token
         _create_users(srv)
         with as_root(srv) as root:
@@ -4272,12 +4427,12 @@ def test_under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403(
 
 @contextlib.contextmanager
 def recorded_server(store: pathlib.Path, *args: str) -> Iterator[tuple[Server, list[str]]]:
-    """A server whose every line of output is kept: the lines it has
-    printed so far, and after the block all of them."""
+    """A server and its console, every line of whose output is kept: the
+    lines the two have printed so far, and after the block all of them."""
     assert _BIN is not None
     lines: list[str] = []
     proc = subprocess.Popen(
-        [str(_BIN), "--port", "0", "--storage-path", str(store), "--admin-port", "0", *args],
+        [str(_BIN), "--port", "0", "--storage-path", str(store), *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -4287,7 +4442,7 @@ def recorded_server(store: pathlib.Path, *args: str) -> Iterator[tuple[Server, l
     reader = None
     try:
         assert proc.stdout is not None
-        banner = admin = None
+        banner = None
         for _ in range(20):
             line = proc.stdout.readline()
             lines.append(line)
@@ -4295,10 +4450,6 @@ def recorded_server(store: pathlib.Path, *args: str) -> Iterator[tuple[Server, l
             if banner or not line:
                 break
         assert banner, f"secantusd-mdb did not start: {''.join(lines)!r}"
-        line = proc.stdout.readline()
-        lines.append(line)
-        admin = _ADMIN.match(line.rstrip("\r\n"))
-        assert admin, f"no admin console line after the banner: {line!r}"
         reader = threading.Thread(target=lambda: lines.extend(proc.stdout), daemon=True)  # type: ignore[arg-type]
         reader.start()
         client = pymongo.MongoClient(
@@ -4306,7 +4457,9 @@ def recorded_server(store: pathlib.Path, *args: str) -> Iterator[tuple[Server, l
         )
         try:
             address = f"{banner.group(1)}:{banner.group(2)}"
-            yield Server(proc, client, address, lines, admin.group(1), admin.group(3)), lines
+            state = store.parent / f"{store.name}-console"
+            with console_for(address, state, keep=lines) as (its, base, token):
+                yield Server(proc, client, address, lines, base, token, its, state), lines
         finally:
             client.close()
     finally:
@@ -4375,8 +4528,17 @@ def test_a_password_typed_into_the_console_is_in_no_reply_and_no_history(
     with recorded_server(tmp_path / "store", "--auth") as (srv, _lines):
         _use_every_password(srv)
         with as_root(srv) as root:
-            kept = [str(entry) for entry in root["local"][HISTORY].find()]
-            assert _quoting(kept) == []
+            # Nothing these pages do is a query-page submission, so there
+            # may be no history at all: whatever the console has written
+            # under its state directory, history or not, holds no password.
+            assert srv.state is not None
+            written = [
+                file.read_text(encoding="utf-8", errors="replace")
+                for file in srv.state.rglob("*")
+                if file.is_file()
+            ]
+            assert _quoting(written) == []
+            _nothing_of_the_history_is_in_the_store(root)
             # Nor is it stored anywhere a user can read as it was typed.
             for user in root["shop"].command("usersInfo", 1, showCredentials=True)["users"]:
                 assert _quoting([str(user)]) == []
@@ -4412,10 +4574,8 @@ def upkeep(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
     TTL index has expired is there until the page's button deletes it."""
     root = tmp_path_factory.mktemp("admin-upkeep")
     config = root / "secantusd.toml"
-    config.write_text(
-        "[admin]\nport = 0\n\n[storage]\nttl_sweep_seconds = 3600\n", encoding="utf-8"
-    )
-    with server(root / "store", "--config", str(config)) as srv:
+    config.write_text("[storage]\nttl_sweep_seconds = 3600\n", encoding="utf-8")
+    with server(root / "store", "--config", str(config), console=True) as srv:
         srv.client["shop"]["orders"].insert_many(
             [{"_id": i, "item": f"widget-{i:02d}"} for i in range(1, 26)]
         )
@@ -4997,7 +5157,7 @@ def sampled(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
     from bson.decimal128 import Decimal128
     from bson.int64 import Int64
 
-    with server(tmp_path_factory.mktemp("admin-sampled"), "--admin-port", "0") as srv:
+    with server(tmp_path_factory.mktemp("admin-sampled"), console=True) as srv:
         survey = srv.client["survey"]
         survey["types"].insert_many(
             [

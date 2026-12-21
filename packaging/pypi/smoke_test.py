@@ -6,8 +6,8 @@ Two shapes, matching the two wheels per platform:
   change stream, two servers at once, stop and reopen in one process, a start
   failure, a forked child where there is ``fork()``), the subprocess
   ``MongoServer(embedded=False)`` and that its ``stop()`` closes the store
-  cleanly, the admin console in both modes (``admin=True``), the PostgreSQL
-  server and both console scripts. Needs ``pymongo``
+  cleanly, the PostgreSQL server, the MongoDB server's admin console and
+  every console script. Needs ``pymongo``
   and ``psycopg[binary]`` installed beside the wheel. On Windows the wheel
   carries no ``secantusd-pg`` yet: there ``PostgresServer`` must say so, and
   ``secantusd-pg`` is no console script.
@@ -90,29 +90,6 @@ def full() -> None:
             print(f"MongoDB server OK ({mode}):", server.uri)
         assert storage is not None and not storage.exists(), f"{storage} was not removed"
 
-    # The admin console, in both modes: the address the launcher hands over
-    # opens it, and nothing is served without the token.
-    import urllib.error
-    import urllib.request
-
-    for embedded in (True, False):
-        with MongoServer(embedded=embedded, admin=True) as server:
-            assert server.admin_url and server.admin_address and server.admin_token
-            assert server.admin_token not in repr(server), "the token is in the repr"
-            with urllib.request.urlopen(server.admin_url, timeout=30) as reply:
-                assert reply.status == 200 and b"Dashboard" in reply.read()
-            host, port = server.admin_address
-            try:
-                urllib.request.urlopen(f"http://{host}:{port}/db", timeout=30)
-            except urllib.error.HTTPError as refused:
-                assert refused.code == 401, refused.code
-            else:
-                raise AssertionError("the admin console served a page without its token")
-            mode = "in-process" if embedded else "child process"
-            # Never the token: this output is a CI log.
-            print(f"admin console OK ({mode}): http://{host}:{port}/")
-        assert server.admin_url is None
-
     # The child process's stop() is a clean shutdown, not a kill: the store's
     # lock file is emptied only by a clean close (on Windows, where
     # `terminate()` is TerminateProcess, this is the Ctrl+Break path).
@@ -182,8 +159,29 @@ def full() -> None:
         else:
             raise AssertionError("PostgresServer() started with no secantusd-pg")
 
+    # The MongoDB server's admin console: a program of its own, started
+    # beside a running server and pointed at it.
+    import urllib.request
+
+    with MongoServer() as server:
+        console = subprocess.Popen(
+            [os.fspath(binary_path("secantus-mdb-admin")), server.uri, "--no-history"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert console.stdout is not None
+            line = console.stdout.readline()
+            assert line.startswith("admin console on http://127.0.0.1:"), line
+            with urllib.request.urlopen(line.split(" on ", 1)[1].strip(), timeout=30) as reply:
+                assert reply.status == 200 and b"Dashboard" in reply.read()
+            print("admin console OK:", line.split("?", 1)[0].strip())
+        finally:
+            console.terminate()
+            console.wait(timeout=60)
+
     scripts = Path(sys.executable).parent
-    for command in ("secantusd-mdb", "secantusd-pg"):
+    for command in ("secantusd-mdb", "secantusd-pg", "secantus-mdb-admin"):
         script = shutil.which(command, path=os.fspath(scripts))
         if command == "secantusd-pg" and not _has(command):
             assert script is None, f"a {command} console script with no {command} binary"

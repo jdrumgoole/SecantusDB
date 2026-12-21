@@ -158,6 +158,104 @@ fn tls_hello_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// The admin console (`secantus-mdb-admin`) is a wire client of the server:
+/// `tls=true` in its connection string reaches a TLS server when the
+/// certificate is one it was told to trust (`tlsCAFile`), or when it was
+/// told not to check (`tlsAllowInvalidCertificates`). A certificate it was
+/// not told to trust, a certificate for another host name, and a plain
+/// connection to a TLS port are each a console that does not start.
+#[test]
+fn the_admin_console_connects_over_tls() {
+    use secantus_admin::wire::{Target, WireBackend};
+    use secantus_admin::Backend;
+
+    let tmp = std::env::temp_dir().join(format!("secantus-tls-admin-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (cert, key) = write_self_signed(&tmp);
+    let other = tmp.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (other_cert, _) = write_self_signed(&other);
+
+    let config = ServerConfig {
+        replica_set_name: None,
+        require_auth: false,
+        tls: Some(TlsOptions {
+            cert_file: cert.clone(),
+            key_file: key,
+            ca_file: None,
+            require_client_cert: false,
+        }),
+        ..ServerConfig::default()
+    };
+    let storage: Arc<dyn Storage> = Arc::new(NoStorage);
+    let cursors = Arc::new(CursorRegistry::new());
+    let mut server = bind("127.0.0.1:0", config, storage, cursors).unwrap();
+    let port = server.address().port();
+    // A path as a connection string's option value: percent-encoded.
+    let encoded = |path: &str| {
+        path.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let open = |uri: String| WireBackend::open(Target::parse(&uri).unwrap(), None);
+
+    // The certificate is for `localhost`, and trusted by name.
+    let trusted = open(format!(
+        "mongodb://localhost:{port}/?tls=true&tlsCAFile={}",
+        encoded(&cert)
+    ))
+    .unwrap();
+    assert!(trusted.server_info().tls_enabled);
+    let reply = trusted
+        .connect()
+        .run_command("admin", &doc! {"ping": 1})
+        .unwrap();
+    assert_eq!(reply.get_f64("ok").unwrap(), 1.0, "{reply:?}");
+    // A second connection of the same console is TLS too.
+    let again = trusted
+        .connect()
+        .run_command("admin", &doc! {"hello": 1})
+        .unwrap();
+    assert!(again.get_bool("isWritablePrimary").unwrap(), "{again:?}");
+
+    // Told not to check: any certificate, at any name.
+    let unchecked = open(format!(
+        "mongodb://127.0.0.1:{port}/?tls=true&tlsAllowInvalidCertificates=true"
+    ))
+    .unwrap();
+    let reply = unchecked
+        .connect()
+        .run_command("admin", &doc! {"ping": 1})
+        .unwrap();
+    assert_eq!(reply.get_f64("ok").unwrap(), 1.0, "{reply:?}");
+
+    // Another authority's certificate is not this server's.
+    let refused = open(format!(
+        "mongodb://localhost:{port}/?tls=true&tlsCAFile={}",
+        encoded(&other_cert)
+    ));
+    assert!(refused.is_err(), "an untrusted certificate was accepted");
+    // The right authority, the wrong name: refused, unless told otherwise.
+    let by_address = format!(
+        "mongodb://127.0.0.1:{port}/?tls=true&tlsCAFile={}",
+        encoded(&cert)
+    );
+    assert!(
+        open(by_address.clone()).is_err(),
+        "a certificate for another name was accepted"
+    );
+    open(format!("{by_address}&tlsAllowInvalidHostnames=true")).unwrap();
+    // A plain connection to a TLS port.
+    assert!(open(format!("mongodb://127.0.0.1:{port}")).is_err());
+
+    drop((trusted, unchecked));
+    server.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// RM-690: the Unix domain socket beside TCP.
 #[cfg(unix)]
 mod unix_socket {

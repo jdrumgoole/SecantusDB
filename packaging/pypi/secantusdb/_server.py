@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import urllib.parse
 import weakref
 from collections import deque
 from pathlib import Path
@@ -30,20 +29,6 @@ _WINDOWS = sys.platform == "win32"
 # "secantusd-mdb listening on 127.0.0.1:53211". Port 0 asks for an ephemeral
 # port, so this line is the only way to learn which one was picked.
 _LISTENING = re.compile(r"listening on (\S+):(\d+)")
-
-# With `--admin-port`, `secantusd-mdb` prints a second line after that one:
-# "admin console on http://127.0.0.1:53212/?t=<token>". The token is what
-# opens the console, so the line is read here and kept nowhere else.
-_ADMIN = re.compile(r"admin console on (http://\S+/\?t=)(\S+)")
-
-
-def _split_admin_url(url: str) -> tuple[tuple[str, int], str]:
-    """The ``(host, port)`` and the token of a console URL."""
-    parts = urllib.parse.urlsplit(url)
-    token = urllib.parse.parse_qs(parts.query).get("t", [""])[0]
-    if parts.scheme != "http" or not parts.hostname or not parts.port or not token:
-        raise ValueError("not an admin console URL")
-    return (parts.hostname, parts.port), token
 
 
 class ServerStartError(RuntimeError):
@@ -76,8 +61,9 @@ if hasattr(os, "register_at_fork"):
 
 
 def binary_path(name: str) -> Path:
-    """The path of a bundled binary: ``"secantusd-mdb"`` or ``"secantusd-pg"``."""
-    if name not in ("secantusd-mdb", "secantusd-pg"):
+    """The path of a bundled binary: ``"secantusd-mdb"``, ``"secantusd-pg"``
+    or ``"secantus-mdb-admin"`` (the MongoDB server's admin console)."""
+    if name not in ("secantusd-mdb", "secantusd-pg", "secantus-mdb-admin"):
         raise ValueError(f"unknown SecantusDB binary {name!r}")
     path = _BIN_DIR / (name + (".exe" if _WINDOWS else ""))
     if not path.is_file():
@@ -108,10 +94,6 @@ class _Server:
         self.storage_path: Path | None = None
         self.host = "127.0.0.1"
         self.port = 0
-        # Whether the binary was asked for its admin console, whose line
-        # start() then waits for as well; and the URL that line gave.
-        self._expects_admin = False
-        self._admin_url: str | None = None
 
     def _args(self, storage: Path) -> list[str]:
         raise NotImplementedError
@@ -140,8 +122,7 @@ class _Server:
         # banner: a pipe nobody reads fills at 64 KiB and the server blocks.
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self._reader.start()
-        started = self._ready.wait(self._startup_timeout) and self.port
-        if not started or (self._expects_admin and self._admin_url is None):
+        if not self._ready.wait(self._startup_timeout) or not self.port:
             self.stop()
             raise ServerStartError(
                 f"{self._binary} did not start within {self._startup_timeout}s:\n"
@@ -152,24 +133,12 @@ class _Server:
     def _drain(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
         for line in self._proc.stdout:
-            admin = _ADMIN.search(line) if self._expects_admin else None
-            if admin:
-                # Kept without its token: `output` and a start failure's
-                # message are shown and logged, and the token is a secret.
-                line = line.replace(admin.group(2), "<token>")
             self._output.append(line)
-            if self._ready.is_set():
-                continue
-            if admin:
-                self._admin_url = admin.group(1) + admin.group(2)
-            else:
+            if not self._ready.is_set():
                 match = _LISTENING.search(line)
                 if match:
                     self.host, self.port = match.group(1), int(match.group(2))
-            # The console's line follows the listening line: with a console
-            # asked for, the server is ready when both have been read.
-            if self.port and (self._admin_url is not None or not self._expects_admin):
-                self._ready.set()
+                    self._ready.set()
         # EOF: the server exited. Wake a start() still waiting for the banner.
         self._ready.set()
 
@@ -180,7 +149,6 @@ class _Server:
 
     def stop(self) -> None:
         proc, self._proc = self._proc, None
-        self._admin_url = None
         if proc is not None and proc.poll() is None:
             # Ask it to shut down, as a user would: SIGTERM, and on Windows
             # Ctrl+Break, which the binaries take as SIGTERM. `terminate()` there
@@ -229,21 +197,6 @@ class MongoServer(_Server):
     ``secantus`` replica set (change streams and transactions work), test
     commands off, TTL documents expired every 60 seconds.
 
-    ``admin=True`` also serves the server's admin console, a web page for
-    browsing and administering this server, on a free loopback port
-    (``admin_port=N`` picks the port, and turns the console on by itself).
-    It works in both modes. Open ``admin_url`` in a browser::
-
-        with MongoServer(admin=True) as server:
-            print(server.admin_url)
-
-    ``admin_url`` holds the console's token, made anew at each start:
-    whoever has it reaches the console, and without access control the
-    console can do what any client of the server can. ``admin_address``
-    is the console's ``(host, port)`` and ``admin_token`` the token alone;
-    all three are ``None`` when no console is being served. The console is
-    plain HTTP and the launcher binds it to ``127.0.0.1`` only.
-
     In-process, the server does not survive ``fork()`` into the child: a
     forked child can still connect to the parent's server through ``uri``,
     and leaving the parent's ``with`` block there does nothing, but
@@ -261,58 +214,19 @@ class MongoServer(_Server):
         port: int = 0,
         startup_timeout: float = 60.0,
         embedded: bool = True,
-        admin: bool = False,
-        admin_port: int | None = None,
     ) -> None:
         super().__init__(storage_path, port=port, startup_timeout=startup_timeout)
-        if admin_port is not None and not 0 <= admin_port <= 65535:
-            raise ValueError(f"admin_port must be between 0 and 65535, not {admin_port!r}")
         self.embedded = embedded
-        # The console's port when one is asked for (0: a free one), else None.
-        self._requested_admin_port: int | None = (
-            (admin_port or 0) if admin or admin_port is not None else None
-        )
-        self._expects_admin = self._requested_admin_port is not None
         self._handle: Any = None
         self._forked = False
 
     def _args(self, storage: Path) -> list[str]:
-        args = ["--port", str(self._requested_port), "--storage-path", str(storage)]
-        if self._requested_admin_port is not None:
-            # `--admin-bind` is left at the binary's default, 127.0.0.1.
-            args += ["--admin-port", str(self._requested_admin_port)]
-        return args
+        return ["--port", str(self._requested_port), "--storage-path", str(storage)]
 
     @property
     def uri(self) -> str:
         """A connection string for pymongo or any MongoDB driver."""
         return f"mongodb://{self.host}:{self.port}/"
-
-    @property
-    def admin_url(self) -> str | None:
-        """The address that opens the admin console, its token included, or
-        ``None`` when no console is being served. Treat it as a password."""
-        return self._admin_url
-
-    @property
-    def admin_address(self) -> tuple[str, int] | None:
-        """The admin console's ``(host, port)``, or ``None``."""
-        return _split_admin_url(self._admin_url)[0] if self._admin_url else None
-
-    @property
-    def admin_token(self) -> str | None:
-        """The admin console's token, or ``None``: what ``admin_url`` carries
-        as ``?t=``, and what a script sends as the ``X-Admin-Token`` header."""
-        return _split_admin_url(self._admin_url)[1] if self._admin_url else None
-
-    def __repr__(self) -> str:
-        # Never the token: a repr ends up in logs and tracebacks.
-        mode = "in-process" if self.embedded else "child process"
-        if self._handle is None and self._proc is None:
-            return f"<MongoServer ({mode}) not running>"
-        address = self.admin_address
-        console = f", admin console on {address[0]}:{address[1]}" if address else ""
-        return f"<MongoServer ({mode}) at {self.host}:{self.port}{console}>"
 
     @property
     def output(self) -> str:
@@ -348,13 +262,6 @@ class MongoServer(_Server):
         else:
             self.storage_path = self._requested_storage
             self.storage_path.mkdir(parents=True, exist_ok=True)
-        # Passed only when a console is asked for: the extension serves none
-        # by default, as the daemon does without `--admin-port`.
-        admin: dict[str, Any] = (
-            {"admin_port": self._requested_admin_port}
-            if self._requested_admin_port is not None
-            else {}
-        )
         try:
             # The daemon's defaults, so the two modes behave the same: the
             # single-node `secantus` replica set, mongod's test commands off,
@@ -365,18 +272,8 @@ class MongoServer(_Server):
                 replica_set_name="secantus",
                 enable_test_commands=False,
                 ttl_sweep_seconds=60.0,
-                **admin,
             )
-            if self._expects_admin:
-                # Checked here, not trusted: a console asked for and not
-                # served is a failure to start, never a server without one.
-                self._admin_url = self._handle.admin_url
-                _split_admin_url(self._admin_url or "")
         except Exception as exc:
-            handle, self._handle = self._handle, None
-            self._admin_url = None
-            if handle is not None:
-                handle.stop()
             self._remove_tempdir()
             raise ServerStartError(f"{self._binary} did not start in-process: {exc}") from exc
         self.host, self.port = self._handle.address
@@ -392,7 +289,6 @@ class MongoServer(_Server):
                 "this MongoServer was started in the parent process; only the parent can stop it"
             )
         handle, self._handle = self._handle, None
-        self._admin_url = None
         _RUNNING_IN_PROCESS.discard(self)
         if handle is not None:
             try:

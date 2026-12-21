@@ -1422,29 +1422,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "memo-map"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5449c8c750f1a07ea702bbd212bd999fceece9b3d1508b17023b3e174583124b"
-
-[[package]]
 name = "mimalloc"
 version = "0.1.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
-]
-
-[[package]]
-name = "minijinja"
-version = "2.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86886cf6dbf4e614b19c9a1eec9775f021869d7eadde0fc73921a81b90c9b4c9"
-dependencies = [
- "memo-map",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1589,12 +1572,6 @@ checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
 dependencies = [
  "base64ct",
 ]
-
-[[package]]
-name = "percent-encoding"
-version = "2.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "peresil"
@@ -2198,25 +2175,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "secantus-admin"
-version = "0.5.3-beta.199"
-dependencies = [
- "base64 0.22.1",
- "bson",
- "hmac 0.12.1",
- "log",
- "minijinja",
- "percent-encoding",
- "rand 0.9.5",
- "secantus-auth",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "secantus-auth"
 version = "0.5.3-beta.199"
 dependencies = [
@@ -2416,7 +2374,6 @@ dependencies = [
  "rand 0.9.5",
  "rustls",
  "rustls-pemfile",
- "secantus-admin",
  "secantus-commands",
  "secantus-wire",
  "toml",

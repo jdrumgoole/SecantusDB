@@ -1,7 +1,8 @@
-//! The admin console as this server serves it (`RunningServer::start_admin`),
-//! over a storage that holds users and nothing else, so it runs in the
-//! `rust` CI job: that it is off until asked for, that it is behind its
-//! token, that it stops with the server, and that on a server with access
+//! The admin console (`secantus-mdb-admin`: `secantus_admin`'s pages over
+//! its wire-protocol backend) against this server, as a client of it on a
+//! socket. The server holds users and nothing else, so this runs in the
+//! `rust` CI job: that the console is behind its token, that it is a
+//! program apart from the server, and that on a server with access
 //! control it has no privileges of its own. There the token gets the login
 //! page; the password is checked by the server's own SCRAM; each session's
 //! pages show what its user's roles allow, through the same access control
@@ -12,14 +13,18 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bson::{doc, Bson, Document};
 use secantus_admin::scram::ScramClient;
+use secantus_admin::wire::{Target, WireBackend};
+use secantus_admin::{AdminOptions, AdminServer};
 use secantus_commands::storage::{RawHint, Storage, StorageError, UpdateOutcome};
 use secantus_commands::CursorRegistry;
-use secantus_server::{bind, AdminOptions, RunningServer, ServerConfig};
+use secantus_server::{bind, RunningServer, ServerConfig};
 use secantus_wire::{build_op_msg_reply, Header, Op, HEADER_SIZE};
 
 /// A storage of users only: `bind` needs a storage, and a login needs
@@ -176,6 +181,45 @@ fn start_named(
     )
     .unwrap();
     (server, kept)
+}
+
+/// A console pointed at a server, as `secantus-mdb-admin` is: it stops when
+/// dropped, and its history files go with it.
+struct Console {
+    served: AdminServer,
+    /// Where it keeps the query page's history.
+    history: PathBuf,
+}
+
+impl Console {
+    fn url(&self) -> String {
+        self.served.url()
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.served.address()
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.served.stop();
+        let _ = std::fs::remove_dir_all(&self.history);
+    }
+}
+
+/// Start a console for `server`, connecting to it over its wire protocol.
+fn start_console(server: &RunningServer) -> Console {
+    static CONSOLES: AtomicUsize = AtomicUsize::new(0);
+    let history = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "admin-history-{}-{}",
+        std::process::id(),
+        CONSOLES.fetch_add(1, Ordering::SeqCst)
+    ));
+    let target = Target::parse(&server.uri()).unwrap();
+    let backend = WireBackend::open(target, Some(history.clone())).unwrap();
+    let served = AdminServer::start(&AdminOptions::default(), Arc::new(backend)).unwrap();
+    Console { served, history }
 }
 
 /// A wire client's connection: one socket, kept, as a driver's is.
@@ -338,29 +382,17 @@ fn http_get(address: SocketAddr, url: &str) -> (u16, String) {
 }
 
 #[test]
-fn there_is_no_console_until_one_is_started() {
+fn the_console_is_served_behind_its_token_and_is_a_program_apart() {
     let mut server = start(false);
-    assert_eq!(server.admin_url(), None);
-    assert_eq!(server.admin_address(), None);
-    server.stop();
-}
-
-#[test]
-fn the_console_is_served_behind_its_token_and_stops_with_the_server() {
-    let mut server = start(false);
-    let url = server.start_admin(&AdminOptions::default()).unwrap();
-    let address = server.admin_address().unwrap();
+    let mut console = start_console(&server);
+    let url = console.url();
+    let address = console.address();
     assert!(address.ip().is_loopback(), "{address}");
     assert_ne!(address, server.address(), "a port of its own");
-    assert_eq!(server.admin_url().as_deref(), Some(url.as_str()));
     let token = url
         .strip_prefix(&format!("http://{address}/?t="))
         .unwrap_or_else(|| panic!("{url}"));
     assert_eq!(token.len(), 43, "256 bits from the OS, base64: {token}");
-
-    // A second console is refused, and the first is still the one served.
-    assert!(server.start_admin(&AdminOptions::default()).is_err());
-    assert_eq!(server.admin_url().as_deref(), Some(url.as_str()));
 
     let (status, _) = http_get(address, "/");
     assert_eq!(status, 401);
@@ -368,6 +400,7 @@ fn the_console_is_served_behind_its_token_and_stops_with_the_server() {
     assert_eq!(status, 401);
     let (status, reply) = http_get(address, "/healthz");
     assert_eq!(status, 200);
+    // The server's own version, as its `buildInfo` gives it.
     assert!(
         reply.contains(&format!("\"version\":\"{}\"", secantus_server::VERSION)),
         "{reply}"
@@ -377,22 +410,46 @@ fn the_console_is_served_behind_its_token_and_stops_with_the_server() {
     let (status, reply) = http_get(address, &format!("/?t={token}"));
     assert_eq!(status, 200, "{reply}");
     assert!(reply.contains("<h1>Dashboard</h1>"));
-    // The header names the server the console runs in.
+    // The header names the server the console is pointed at.
     let wire = server.address().to_string();
     assert!(reply.contains(&wire.replace('/', "&#x2f;")), "{reply}");
     let (status, reply) = http_get(address, &format!("/db?t={token}"));
     assert_eq!(status, 200, "{reply}");
     let (status, reply) = http_get(address, &format!("/server?t={token}"));
     assert_eq!(status, 200, "{reply}");
-    assert!(reply.contains("&#x2f;data&#x2f;store"), "{reply}");
     assert!(reply.contains("<td>Access control</td>\n        <td><code>off</code></td>"));
 
+    // The server stops, and the console does not: it says the server
+    // cannot be had, on a page of its own and in its health.
     server.stop();
+    let (status, reply) = http_get(address, "/healthz");
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply.contains("\"mongo_ok\":false"), "{reply}");
+    let (status, _) = http_get(address, &format!("/db?t={token}"));
+    assert!(status >= 500, "{status}");
+
+    // And the console stops by itself.
+    console.served.stop();
     assert!(
         TcpStream::connect(address).is_err(),
-        "the console outlived its server"
+        "the console did not stop"
     );
-    assert_eq!(server.admin_url(), None);
+}
+
+#[test]
+fn a_console_does_not_start_without_its_server() {
+    let mut server = start(false);
+    let uri = server.uri();
+    server.stop();
+    let refused = WireBackend::open(Target::parse(&uri).unwrap(), None)
+        .err()
+        .expect("no server, no console");
+    assert!(
+        refused
+            .to_string()
+            .contains("no connection to the server at 127.0.0.1:"),
+        "{refused}"
+    );
 }
 
 const TOKEN_COOKIE: &str = "secantus-admin-token";
@@ -400,11 +457,12 @@ const SESSION_COOKIE: &str = "secantus-admin-session";
 
 /// A console on a server with access control and the two users: its
 /// address and its token.
-fn console_under_auth(server: &mut RunningServer) -> (SocketAddr, String) {
+fn console_under_auth(server: &RunningServer) -> (Console, SocketAddr, String) {
     create_users(server);
-    let url = server.start_admin(&AdminOptions::default()).unwrap();
-    let token = url.rsplit("?t=").next().unwrap().to_string();
-    (server.admin_address().unwrap(), token)
+    let console = start_console(server);
+    let token = console.url().rsplit("?t=").next().unwrap().to_string();
+    let address = console.address();
+    (console, address, token)
 }
 
 /// Log in through the page's form; the cookies of the session.
@@ -444,7 +502,7 @@ fn assert_a_wire_client_is_refused(server: &RunningServer) {
 #[test]
 fn under_auth_the_token_alone_gets_the_login_page_and_no_data() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     assert_a_wire_client_is_refused(&server);
 
     // No token: nothing, as on any server.
@@ -481,7 +539,7 @@ fn under_auth_the_token_alone_gets_the_login_page_and_no_data() {
 #[test]
 fn under_auth_a_wrong_password_is_refused_as_an_unknown_user_is() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let token_only = format!("{TOKEN_COOKIE}={token}");
     let try_login = |user: &str, password: &str, db: &str| {
         http(
@@ -530,7 +588,7 @@ fn under_auth_a_wrong_password_is_refused_as_an_unknown_user_is() {
 #[test]
 fn under_auth_a_root_user_sees_everything_and_logging_out_ends_it() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let cookies = log_in(address, &token, "root", "root-pw");
     for page in [
         "/",
@@ -591,7 +649,7 @@ fn under_auth_a_root_user_sees_everything_and_logging_out_ends_it() {
 #[test]
 fn under_auth_a_user_sees_its_database_and_a_403_on_another() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let cookies = log_in(address, &token, "reader", "reader-pw");
 
     // Its own database's pages.
@@ -802,7 +860,7 @@ fn write_routes() -> Vec<WriteRoute> {
 #[test]
 fn under_auth_a_write_is_the_sessions_users_and_never_the_consoles() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let token_cookie = format!("Cookie: {TOKEN_COOKIE}={token}");
     let token_header = format!("X-Admin-Token: {token}");
 
@@ -899,7 +957,7 @@ fn results(body: &str) -> Vec<String> {
 #[test]
 fn under_auth_a_query_runs_as_the_sessions_user_and_its_history_is_that_users() {
     let (mut server, storage) = start_keeping(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (console, address, token) = console_under_auth(&server);
     let token_cookie = format!("Cookie: {TOKEN_COOKIE}={token}");
     let token_header = format!("X-Admin-Token: {token}");
     let queries: [(&str, Vec<(&str, &str)>); 3] = [
@@ -1040,32 +1098,30 @@ fn under_auth_a_query_runs_as_the_sessions_user_and_its_history_is_that_users() 
     let mut wire = Wire::connect(server.address());
     wire.log_in("ann", "ann-secret-pw");
 
-    // The history: written by the server to its one namespace in `local`,
-    // each entry its user's, and no password or token in any of them.
-    // (The server's own inserts, its `admin.system.version` among them,
-    // are not the console's: none of them holds what a page was sent.)
-    let (written, others): (Vec<_>, Vec<_>) = storage
-        .inserted
-        .lock()
-        .unwrap()
-        .clone()
-        .into_iter()
-        .partition(|(_, _, doc)| doc.contains_key("payload") || doc.contains_key("owner"));
-    for (db, coll, doc) in &others {
+    // The history is the console's own, in its files: nothing of it is
+    // written to the server, and nothing the server was asked to store
+    // holds what a page was sent.
+    for (db, coll, doc) in storage.inserted.lock().unwrap().iter() {
         let text = doc.to_string();
         assert!(!text.contains("connectionStatus"), "{db}.{coll}: {text}");
         assert!(!text.contains("ann-secret-pw"), "{db}.{coll}: {text}");
+        assert!(!doc.contains_key("payload"), "{db}.{coll}: {text}");
+        assert_ne!(coll, "secantus.adminQueryHistory", "{db}: {text}");
     }
-    assert!(!written.is_empty());
-    let mut owners = Vec::new();
-    for (db, coll, entry) in &written {
-        assert_eq!(
-            (db.as_str(), coll.as_str()),
-            ("local", "secantus.adminQueryHistory")
-        );
-        let keys: Vec<&str> = entry.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["_id", "owner", "kind", "payload", "at"]);
-        let payload = entry.get_str("payload").unwrap();
+    // One folder for the server, one file in it for each user who ran
+    // something, and no password or token in any of them.
+    let folders: Vec<PathBuf> = std::fs::read_dir(&console.history)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    assert_eq!(
+        folders[0].file_name().unwrap().to_string_lossy(),
+        format!("127.0.0.1_{}", server.address().port())
+    );
+    let mut kept = BTreeMap::new();
+    for file in std::fs::read_dir(&folders[0]).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
         for secret in [
             "ann-secret-pw",
             "eve-pw",
@@ -1073,25 +1129,34 @@ fn under_auth_a_query_runs_as_the_sessions_user_and_its_history_is_that_users() 
             "reader-pw",
             "root-pw",
         ] {
-            assert!(!payload.contains(secret), "{secret} kept in {payload}");
+            assert!(!text.contains(secret), "{secret} kept in {text}");
         }
-        owners.push((
-            entry.get_str("owner").unwrap().to_string(),
-            entry.get_str("kind").unwrap().to_string(),
-        ));
+        let owner = text
+            .split("\"owner\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_string();
+        // Newest first in the file; oldest first here.
+        let mut kinds: Vec<String> = text
+            .split("\"kind\":\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().to_string())
+            .collect();
+        kinds.reverse();
+        kept.insert(owner, (kinds, text));
     }
-    let owner = |name: &str, kind: &str| (format!("{name}@admin"), kind.to_string());
+    let kinds = |owner: &str| kept.get(owner).map(|(kinds, _)| kinds.clone());
     assert_eq!(
-        owners,
-        [
-            owner("reader", "find"),
-            owner("reader", "aggregate"),
-            owner("reader", "runCommand"),
-            owner("reader", "runCommand"),
-            owner("root", "runCommand"),
-        ]
+        kept.keys().collect::<Vec<_>>(),
+        ["reader@admin", "root@admin"]
     );
-    let created = written.last().unwrap().2.get_str("payload").unwrap();
+    assert_eq!(
+        kinds("reader@admin").unwrap(),
+        ["find", "aggregate", "runCommand", "runCommand"]
+    );
+    assert_eq!(kinds("root@admin").unwrap(), ["runCommand"]);
+    let created = &kept["root@admin"].1;
     assert!(created.contains("createUser"), "{created}");
     assert!(created.contains("<redacted>"), "{created}");
     server.stop();
@@ -1147,7 +1212,7 @@ fn assert_it_was_slow(slow: std::thread::JoinHandle<(Reply, Duration)>) {
 #[test]
 fn under_auth_a_command_that_takes_long_holds_up_only_its_own_session() {
     let (mut server, _) = start_configured(true, true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let token_header = format!("X-Admin-Token: {token}");
     let root = format!("Cookie: {}", log_in(address, &token, "root", "root-pw"));
     let reader = format!("Cookie: {}", log_in(address, &token, "reader", "reader-pw"));
@@ -1186,9 +1251,9 @@ fn under_auth_a_command_that_takes_long_holds_up_only_its_own_session() {
 #[test]
 fn without_auth_a_command_that_takes_long_does_not_hold_up_the_pages() {
     let (mut server, _) = start_configured(false, true);
-    let url = server.start_admin(&AdminOptions::default()).unwrap();
-    let token = url.rsplit("?t=").next().unwrap().to_string();
-    let address = server.admin_address().unwrap();
+    let console = start_console(&server);
+    let token = console.url().rsplit("?t=").next().unwrap().to_string();
+    let address = console.address();
     let cookie = format!("Cookie: {TOKEN_COOKIE}={token}");
     let token_header = format!("X-Admin-Token: {token}");
     let mut wire = Wire::connect(server.address());
@@ -1311,7 +1376,7 @@ fn open_cursors(server: &RunningServer) -> i64 {
 #[test]
 fn under_auth_a_feed_needs_a_session_and_shows_what_its_user_may_see() {
     let (mut server, _) = start_named(true, false, Some("secantus"));
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let token_only = format!("{TOKEN_COOKIE}={token}");
     // No token: nothing. The token alone: the login, and no feed.
     for url in ["/events/metrics", "/events/changes/coll?db=shop&coll=c"] {
@@ -1443,7 +1508,7 @@ const OPERATIONS_AND_USERS: [&str; 7] = [
 #[test]
 fn under_auth_the_operations_and_users_pages_are_their_users_own() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
 
     // The token and no session: the login. The console cannot run
     // `currentOp` or `usersInfo` for anyone: it has no privileges.
@@ -1562,7 +1627,7 @@ fn under_auth_the_operations_and_users_pages_are_their_users_own() {
 #[test]
 fn under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let token_header = format!("X-Admin-Token: {token}");
     let mut wire = Wire::connect(server.address());
     wire.log_in("root", "root-pw");
@@ -1663,7 +1728,7 @@ fn under_auth_a_user_who_loses_its_place_gets_the_login_or_a_403() {
 #[test]
 fn under_auth_maintenance_and_backup_are_the_users_own_commands() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let token_cookie = format!("{TOKEN_COOKIE}={token}");
     let token_header = format!("X-Admin-Token: {token}");
     // No session: the login, and nothing about the server.
@@ -1776,7 +1841,7 @@ fn under_auth_maintenance_and_backup_are_the_users_own_commands() {
 #[test]
 fn under_auth_the_schema_and_geo_pages_are_reads_of_the_sessions_user() {
     let mut server = start(true);
-    let (address, token) = console_under_auth(&mut server);
+    let (_console, address, token) = console_under_auth(&server);
     let pages = [
         "/db/shop/c/schema",
         "/db/shop/c/geo",

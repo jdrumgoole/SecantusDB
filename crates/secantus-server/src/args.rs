@@ -134,9 +134,6 @@ pub struct CliArgs {
     pub startup_parameters: Vec<(String, bson::Bson)>,
     /// The Unix domain socket; `None` is `--nounixsocket`.
     pub unix_socket: Option<crate::UnixSocketOptions>,
-    /// The admin console (`--admin-port` / `--admin-bind`, `[admin]`), when
-    /// a port was given; `None` serves none.
-    pub admin: Option<crate::AdminOptions>,
 }
 
 /// An integer as mongod reads `--filePermissions`, with C's prefixes: a
@@ -232,10 +229,6 @@ impl CliArgs {
             block_compressor: cfg.block_compressor.clone(),
             startup_parameters: startup_parameters(cfg)?,
             unix_socket: cfg.unix_socket.clone(),
-            admin: cfg.admin_port.map(|port| crate::AdminOptions {
-                bind: cfg.admin_bind.clone(),
-                port,
-            }),
         })
     }
 
@@ -658,19 +651,6 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--tls-key-file" => tls_key_file = Some(take_value("--tls-key-file")?),
             "--tls-ca-file" => tls_ca_file = Some(take_value("--tls-ca-file")?),
             "--tls-require-client-cert" => tls_require_client_cert = true,
-            "--admin-port" => {
-                let raw = take_value("--admin-port")?;
-                o.admin_port = Some(raw.parse::<u16>().map_err(|_| {
-                    format!("--admin-port expects an integer in 0..=65535, got {raw:?}")
-                })?);
-            }
-            "--admin-bind" => {
-                let v = take_value("--admin-bind")?;
-                if v.trim().is_empty() {
-                    return Err("--admin-bind expects an address".to_string());
-                }
-                o.admin_bind = Some(v);
-            }
             "--oplog-archive-dir" => o.oplog_archive_dir = Some(take_value("--oplog-archive-dir")?),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -890,18 +870,6 @@ Windows service options (Windows only), as mongod's:
     --tls-ca-file PATH           PEM CA bundle to verify client certs (mTLS)
     --tls-require-client-cert    Reject clients without a valid X.509 cert;
                                  requires --tls-ca-file
-    --admin-port PORT            Serve the admin console (a web page for
-                                 browsing this server) on PORT; 0 picks an
-                                 ephemeral port. Its address is printed on
-                                 startup with the token that opens it, made
-                                 anew each start. With --auth the console
-                                 then asks for a database user and password,
-                                 and shows what that user may see. Off
-                                 unless given
-    --admin-bind ADDR            The address the admin console binds
-                                 (default: 127.0.0.1). It is plain HTTP: keep
-                                 it on loopback, or behind something that is
-                                 not. No effect without --admin-port
     --repair                     Repair the store at --storage-path and exit:
                                  verify every table, salvage one that fails,
                                  rebuild the indexes of the collections it held,
@@ -1075,44 +1043,6 @@ mod tests {
         assert_eq!(a.oplog_min_retention_hours, 0.0);
         assert_eq!(a.oplog_size_mb, None);
         assert_eq!(a.ttl_sweep_seconds, 60.0);
-    }
-
-    #[test]
-    fn the_admin_console_is_asked_for_by_its_port() {
-        assert_eq!(run(&[]).admin, None);
-        // An address alone asks for no console.
-        assert_eq!(run(&["--admin-bind", "0.0.0.0"]).admin, None);
-        assert_eq!(
-            run(&["--admin-port", "0"]).admin,
-            Some(crate::AdminOptions {
-                bind: "127.0.0.1".to_string(),
-                port: 0,
-            })
-        );
-        assert_eq!(
-            run(&["--admin-port=8081", "--admin-bind=::1"]).admin,
-            Some(crate::AdminOptions {
-                bind: "::1".to_string(),
-                port: 8081,
-            })
-        );
-        for bad in [
-            &["--admin-port"][..],
-            &["--admin-port", "x"],
-            &["--admin-port", "70000"],
-            &["--admin-port", "-1"],
-            &["--admin-bind"],
-            &["--admin-bind", ""],
-        ] {
-            assert!(parse(bad).is_err(), "{bad:?}");
-        }
-        // The flags are in the help.
-        let Ok(Parsed::Help(help)) = parse(&["--help"]) else {
-            panic!("--help did not parse");
-        };
-        assert!(help.contains("--admin-port PORT"));
-        assert!(help.contains("--admin-bind ADDR"));
-        assert!(help.contains("With --auth the console"));
     }
 
     #[test]

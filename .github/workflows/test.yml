@@ -1236,6 +1236,12 @@ jobs:
           SECANTUS_TEST_WINDOWS_SERVICE: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           whl=$(ls dist-storage/*.whl)
+          # The admin console is a program of its own, in the clean
+          # workspace: built here, and named to the tests by a path relative
+          # to the checkout (they add the .exe), so a console that is not
+          # there is an error and never a skip.
+          cargo build --manifest-path crates/Cargo.toml -p secantus-admin --bin secantus-mdb-admin
+          export SECANTUS_ADMIN_BIN=crates/target/debug/secantus-mdb-admin
           uv run --no-project --with pymongo --with pytest --with pytest-timeout --with "$whl" bash -c '
             set -e
             # Resolve through Python, not `command -v`: under Git Bash the latter
@@ -1248,8 +1254,8 @@ jobs:
             "$bin" --version
             # test_pypi_child_server.py: the PyPI launcher stops a
             # child-process server cleanly (Ctrl+Break on Windows).
-            # test_rust_admin_console.py: the admin console the binary
-            # serves with --admin-port.
+            # test_rust_admin_console.py: the admin console
+            # (secantus-mdb-admin, built above) pointed at the binary.
             SECANTUSDB_BIN="$bin" python -m pytest tests/test_rust_binary_smoke.py \
               tests/test_pypi_child_server.py \
               tests/test_rust_admin_console.py \
@@ -1480,6 +1486,9 @@ jobs:
           fi
           export SECANTUS_WT_INCLUDE="$wt/include" SECANTUS_WT_LIB="$wt"
           cargo build --manifest-path crates/secantusdb/Cargo.toml
+          # The admin console test_rust_admin_console.py points at it.
+          cargo build --manifest-path crates/Cargo.toml -p secantus-admin --bin secantus-mdb-admin
+          export SECANTUS_ADMIN_BIN=crates/target/debug/secantus-mdb-admin
           uv run --no-project --with pymongo --with pytest --with pytest-timeout \
             --with "$(ls dist-storage/*.whl)" \
             python -m pytest tests/test_rust_binary_smoke.py tests/test_rust_binary_pitr.py \
@@ -1737,7 +1746,10 @@ jobs:
       - name: Cache cargo registry + target (secantusdb debug)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          workspaces: crates/secantusdb -> target
+          # crates -> target: the admin console the live shard builds.
+          workspaces: |
+            crates/secantusdb -> target
+            crates -> target
           # Both shards build the same binary: one cache.
           shared-key: mdb-binary
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1757,9 +1769,16 @@ jobs:
         # middle of concurrent `j: true` writes in its DEFAULT mode, which
         # test_crash_recovery.py (data-nonlogged mode only) does not cover.
         # Keep the test list in step with the storage-engine job's macOS step.
+        # The admin console (secantus-mdb-admin) is a program of its own in
+        # the clean workspace; test_rust_admin_console.py points it at the
+        # binary. SECANTUS_ADMIN_BIN names it for this step and the browser
+        # step below, so a console that is not there is an error, not a skip.
         if: matrix.shard == 'live'
         run: |
           cargo build --manifest-path crates/secantusdb/Cargo.toml
+          cargo build --manifest-path crates/Cargo.toml -p secantus-admin --bin secantus-mdb-admin
+          echo "SECANTUS_ADMIN_BIN=$PWD/crates/target/debug/secantus-mdb-admin" >> "$GITHUB_ENV"
+          export SECANTUS_ADMIN_BIN="$PWD/crates/target/debug/secantus-mdb-admin"
           uv run python -m pytest tests/test_rust_binary_smoke.py tests/test_rust_binary_pitr.py \
             tests/test_rust_binary_crash_durability.py \
             tests/test_rust_crash_kill_loop.py \
@@ -1817,8 +1836,8 @@ jobs:
         # urllib, which cannot see what only a browser does. On 2026-12-20
         # every form of the console answered 403 in Chromium (a no-referrer
         # page submits with `Origin: null`) while that file passed in full.
-        # This step clicks through the forms and modals against the binary
-        # built above. SECANTUS_REQUIRE_BROWSER=1 makes a missing Playwright
+        # This step clicks through the forms and modals of the console built
+        # above, pointed at the binary built above. SECANTUS_REQUIRE_BROWSER=1 makes a missing Playwright
         # or Chromium a failure, never a skip. Playwright is the `screenshots`
         # extra; `--inexact` keeps what the earlier sync installed.
         # After the mongod comparison, not before it: installing Chromium's

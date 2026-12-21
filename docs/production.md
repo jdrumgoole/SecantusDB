@@ -311,7 +311,7 @@ to work.
 The server answers `mongod`'s own diagnostics, so the tools that monitor a
 `mongod` work: `serverStatus`, `currentOp`, `top`, `dbStats`, `collStats`,
 and the `profile` command with `system.profile`.
-(The server's own [admin console](admin.md), `--admin-port`, is a browser
+(The [admin console](admin.md), `secantus-mdb-admin`, is a browser
 dashboard over the same commands.)
 
 For Prometheus / Datadog, scrape `serverStatus` over the wire on a

@@ -65,15 +65,15 @@
     <main class="content">
       <header class="page-header">
         <h1>{{ title }}</h1>
-        {# The console is the server's own: one badge, naming the server it
-           runs in. The Python console's target switching and its "embedded
-           server" badge have no counterpart here. #}
-        <a class="server-badge" href="/server" title="The server this console runs in">
+        {# One console, one server: one badge, naming the server it was
+           started for. The Python console's target switching and its
+           "embedded server" badge have no counterpart here. #}
+        <a class="server-badge" href="/server" title="The server this console administers">
           <span class="server-badge-dot" aria-hidden="true"></span>
           <code>{{ server.uri }}</code>
         </a>
         <span class="server-kind server-kind-rust"
-              title="The server this console runs in">{{ server.label }}</span>
+              title="The server this console administers">{{ server.label }}</span>
         {# Who is logged in, on a server with access control: the pages show
            what this user may see. The form carries the console's token, as
            every form that changes something must (Gate::allows_write). #}
