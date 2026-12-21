@@ -432,6 +432,52 @@ right before and after.
   old planner draws an Index Scan. The port declines such a column ("a
   boolean column an index holds"), so these plans are unchanged.
 
+**PR 10 (2026-12-21): IS DISTINCT FROM (RP-1960).**
+- The lowering marks `col IS [NOT] DISTINCT FROM <constant>` with a
+  `$comment` (`DistinctExpr`, `DistinctExpr NOT`). `lower_negated` flips
+  one into the other.
+- The port reads it as `WhereClause::Distinct`: the complement of its
+  `=`'s selectivity (and the NOT that complement's), one operator, never
+  an index qual or an equality.
+- `const_quals` expands two ROW constructors as `make_row_distinct_op`
+  does.
+- **Wrong answer fixed here:** the per-row evaluator compared two ROW
+  constructors by the rows' `=`, so a NULL field made `(n, s) IS NOT
+  DISTINCT FROM (NULL, 's2')` false. It is now the OR of the pairs' IS
+  DISTINCT FROM.
+- **Findings, for a later PR:**
+  - The row expansion and PostgreSQL's `make_nulltest_from_distinct` (`a
+    IS DISTINCT FROM NULL` is `(a IS NOT NULL)`) belong to parse analysis,
+    so a view stores them. This server still prints both as written. The
+    NULL one needs a NullTest with `argisrow = false`, which our evaluator
+    does not distinguish (a composite column's fields would be tested).
+  - RP-1959's RowCompareExpr (`rowcomparesel`, and an index qual from its
+    leading column, `Index Cond: (a <= 3)`) is the next base-rel
+    mechanism.
+
+**PR 11 (2026-12-21): orderings of rows (RP-1959).**
+- `(a, b) < (3, 'x')` and its kin, over two ROW constructors of two or
+  more columns, were refused by the lowering, so they ran row by row as
+  a residual, and the plan was the old planner's unpriced one.
+- They are now lowered to the exact three-valued expansion (the OR over
+  the columns of the equalities before one and its strict comparison),
+  marked `RowCompareExpr <op> <n>[ NOT]`. The port reads that as
+  `WhereClause::RowCompare`:
+  - `rowcomparesel`: the first pair under the row's own operator, never
+    range-paired;
+  - one operator a column, in `cost_qual_eval` and in `order_qual_clauses`'
+    pricing too;
+  - a NOT stays a NOT, in `const_quals` as in `negate_clause`.
+- The executor's estimates for a table never analysed read the mark as
+  DEFAULT_INEQ_SEL.
+- **Findings, for a later PR:**
+  - An ordering whose first column an index holds is an index clause
+    (`match_rowcompare_to_indexcol`, `expand_indexqual_rowcompare`:
+    `Index Cond: (ROW(a, b) > ROW(8, 'x5'::text))`). The port declines
+    it, and the old planner prints a priced Seq Scan.
+  - A row with an expression or a column on both sides is still a
+    residual.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

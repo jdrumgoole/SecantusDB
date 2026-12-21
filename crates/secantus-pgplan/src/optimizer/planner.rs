@@ -109,6 +109,20 @@ pub fn plan_select(
     }) {
         return Err(unmodelled("a boolean column an index holds"));
     }
+    // An ordering of rows whose first column an index holds is an index
+    // clause (`match_rowcompare_to_indexcol`), which is not modelled.
+    let mut rows = Vec::new();
+    row_compare_fields(&clauses, &mut rows);
+    if rows.iter().any(|f| {
+        rel_info
+            .indexes
+            .iter()
+            .any(|ix| ix.columns.iter().any(|c| &c.field == f))
+    }) {
+        return Err(unmodelled(
+            "an ordering of rows over a column an index holds",
+        ));
+    }
     let leads_btree = |f: &str| {
         rel_info.indexes.iter().any(|ix| {
             ix.kind == IndexKind::Btree && ix.columns.first().is_some_and(|c| c.field == f)
@@ -645,12 +659,26 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::Pattern(f, ..)
             | WhereClause::ScalarArray(f, ..)
             | WhereClause::BoolVar(f, _)
-            | WhereClause::BoolTest(f, _) => {
+            | WhereClause::BoolTest(f, _)
+            | WhereClause::Distinct(f, ..)
+            | WhereClause::RowCompare(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }
             }
             WhereClause::Or(arms) => arms.iter().for_each(|a| fields_of(a, out)),
+        }
+    }
+}
+
+/// The first columns of the orderings of rows among the clauses, at any
+/// depth.
+fn row_compare_fields(items: &[WhereClause], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            WhereClause::RowCompare(f, ..) => out.push(f.clone()),
+            WhereClause::Or(arms) => arms.iter().for_each(|a| row_compare_fields(a, out)),
+            _ => {}
         }
     }
 }

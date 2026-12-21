@@ -90,6 +90,11 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
     let mut out = Vec::new();
     let mut docs = vec![filter];
     while let Some(doc) = docs.pop() {
+        // An ordering of rows: one operator a column (`cost_qual_eval`).
+        if let Some((columns, _)) = crate::row_compare_mark(doc) {
+            out.push((String::new(), Qual::Filter(columns as f64)));
+            continue;
+        }
         for (key, value) in doc {
             match (key.as_str(), value) {
                 ("$and", Bson::Array(items)) => {
@@ -97,6 +102,10 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
                         docs.push(item.as_document()?);
                     }
                 }
+                // IS NOT DISTINCT FROM's mark beside the equality it is
+                // lowered to: the NOT of a DistinctExpr is that `=`'s
+                // selectivity, at its one operator.
+                ("$comment", Bson::String(m)) if *m == format!("{} NOT", crate::DISTINCT_MARK) => {}
                 (k, _) if k.starts_with('$') => return None,
                 (_, Bson::Null) => return None,
                 (field, Bson::Document(ops)) if ops.keys().any(|k| k.starts_with('$')) => {

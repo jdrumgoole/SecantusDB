@@ -55163,6 +55163,34 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct)
         ) {
             let not_distinct = AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNotDistinct);
+            // Two ROW constructors are `make_row_distinct_op`'s OR of each
+            // pair's IS DISTINCT FROM, in which a NULL field is a value:
+            // `(NULL, 's2') IS NOT DISTINCT FROM (NULL, 's2')` is true,
+            // where the rows' `=` is NULL.
+            if let (Some(N::RowExpr(l)), Some(N::RowExpr(r))) = (
+                e.lexpr.as_deref().and_then(|n| n.node.as_ref()),
+                e.rexpr.as_deref().and_then(|n| n.node.as_ref()),
+            ) {
+                if l.args.len() == r.args.len() && !l.args.is_empty() {
+                    let mut distinct = false;
+                    for (a, b) in l.args.iter().zip(&r.args) {
+                        let pair = pg_query::protobuf::Node {
+                            node: Some(N::AExpr(Box::new(AExpr {
+                                kind: AExprKind::AexprDistinct as i32,
+                                name: e.name.clone(),
+                                lexpr: Some(Box::new(a.clone())),
+                                rexpr: Some(Box::new(b.clone())),
+                                location: e.location,
+                            }))),
+                        };
+                        if const_value(&pair, params)? == Bson::Boolean(true) {
+                            distinct = true;
+                            break;
+                        }
+                    }
+                    return Ok(Bson::Boolean(distinct != not_distinct));
+                }
+            }
             let operand = |n: Option<&Box<pg_query::protobuf::Node>>| -> Result<Bson> {
                 const_value(
                     n.ok_or_else(|| Error::Parse("DISTINCT FROM with a missing operand".into()))?,
@@ -56122,6 +56150,9 @@ fn lower_negated(
                 _ => Err(Error::Unsupported("this IS [NOT] NULL form".into())),
             }
         }
+        // The NOT of an ordering of rows stays a NOT (`negate_clause` has
+        // no RowCompareExpr case).
+        Some(N::AExpr(e)) if ordered_rows(e).is_some() => lower_row_compare(e, true, def, params),
         Some(N::AExpr(e)) => {
             let mut flipped = e.clone();
             match AExprKind::try_from(e.kind) {
@@ -56149,6 +56180,16 @@ fn lower_negated(
                 }
                 Ok(AExprKind::AexprOpAll) => {
                     flipped.kind = AExprKind::AexprOpAny as i32;
+                }
+                // IS DISTINCT FROM is never NULL: its NOT is IS NOT
+                // DISTINCT FROM, and that one's NOT it.
+                Ok(AExprKind::AexprDistinct) => {
+                    flipped.kind = AExprKind::AexprNotDistinct as i32;
+                    return lower_distinct(&flipped, def, params);
+                }
+                Ok(AExprKind::AexprNotDistinct) => {
+                    flipped.kind = AExprKind::AexprDistinct as i32;
+                    return lower_distinct(&flipped, def, params);
                 }
                 Ok(AExprKind::AexprOp) => {}
                 _ => return Err(Error::Unsupported("this operator form".into())),
@@ -57105,6 +57146,9 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
         }
         _ => return Err(Error::Unsupported("this operator form".into())),
     }
+    if ordered_rows(e).is_some() {
+        return lower_row_compare(e, false, def, params);
+    }
     let op = operator_name(e)?;
     // The regex operators are ordinary AexprOp, so they land here rather than
     // in the arm above.
@@ -57376,9 +57420,9 @@ fn lower_distinct(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document
     eq.name = vec![string_node("=")];
     let equal = lower_aexpr(&eq, def, params)?;
     Ok(if not_distinct {
-        equal
+        doc! { "$and": [equal], "$comment": format!("{DISTINCT_MARK} NOT") }
     } else {
-        doc! { "$nor": [equal] }
+        doc! { "$and": [{ "$nor": [equal] }], "$comment": DISTINCT_MARK }
     })
 }
 
@@ -57740,6 +57784,112 @@ pub const SCALAR_ARRAY_MARK: &str = "ScalarArrayOpExpr";
 /// comparison it is lowered to: `BooleanTest IS_NOT_TRUE`. The planner
 /// prices it by `booltestsel`, which an equality's estimate is not.
 pub const BOOLEAN_TEST_MARK: &str = "BooleanTest";
+
+/// The `$comment` naming `col IS DISTINCT FROM <constant>` (`DistinctExpr`)
+/// or its NOT (`DistinctExpr NOT`, IS NOT DISTINCT FROM) beside the
+/// comparison it is lowered to: the planner prices it as `clause_selectivity`
+/// does a DistinctExpr, the complement of its `=` (and the NOT that
+/// complement's), at one operator, never as an index qual or an equality.
+pub const DISTINCT_MARK: &str = "DistinctExpr";
+
+/// The `$comment` naming an ordering of two rows, a RowCompareExpr
+/// (`RowCompareExpr < 2`: the operator and the columns; ` NOT` after them
+/// under a NOT), beside its lowering: the planner prices it by its first
+/// pair's operator (`rowcomparesel`), at one operator a column
+/// (`cost_qual_eval`), never paired with another clause on the column.
+pub const ROW_COMPARE_MARK: &str = "RowCompareExpr";
+
+/// The columns of the ordering of rows `doc` is lowered to
+/// ([`ROW_COMPARE_MARK`]), and whether it is under a NOT; `None` for any
+/// other document.
+pub fn row_compare_mark(doc: &Document) -> Option<(usize, bool)> {
+    let mut words = doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(ROW_COMPARE_MARK)?
+        .split_whitespace();
+    words.next()?;
+    let columns = words.next()?.parse().ok()?;
+    Some((columns, words.next() == Some("NOT")))
+}
+
+/// The two rows and the operator of `(a, b) < (3, 'x')`: an ordering
+/// operator over two ROW constructors of the same two or more columns,
+/// which `make_row_comparison_op` keeps as a RowCompareExpr (rows of one
+/// column are the one operator expression, and `=` / `<>` the columns'
+/// AND / OR).
+pub(crate) fn ordered_rows(
+    e: &AExpr,
+) -> Option<(
+    &[pg_query::protobuf::Node],
+    &[pg_query::protobuf::Node],
+    &str,
+)> {
+    if e.kind != AExprKind::AexprOp as i32 {
+        return None;
+    }
+    let op = operator_name(e).ok()?;
+    if !matches!(op, "<" | "<=" | ">" | ">=") {
+        return None;
+    }
+    fn row(n: Option<&pg_query::protobuf::Node>) -> Option<&[pg_query::protobuf::Node]> {
+        match n?.node.as_ref()? {
+            N::RowExpr(r) => Some(r.args.as_slice()),
+            _ => None,
+        }
+    }
+    let (l, r) = (row(e.lexpr.as_deref())?, row(e.rexpr.as_deref())?);
+    (l.len() == r.len() && l.len() >= 2).then_some((l, r, op))
+}
+
+/// An ordering of rows ([`ordered_rows`]), or under `negated` its NOT, as
+/// `ExecEvalRowCompare` decides it: by the first pair that is not equal,
+/// NULL (no row) where that pair holds a NULL. That is the OR, over the
+/// columns, of the equalities of the columns before one AND its strict
+/// comparison -- the operator itself at the last column. A NOT is the
+/// opposite ordering, which the same pair decides and the same NULL makes
+/// NULL. Marked with [`ROW_COMPARE_MARK`]; any pair this lowering cannot
+/// take leaves the whole comparison to be evaluated row by row.
+fn lower_row_compare(
+    e: &AExpr,
+    negated: bool,
+    def: &TableDef,
+    params: &[Bson],
+) -> Result<Document> {
+    let (l, r, op) =
+        ordered_rows(e).ok_or_else(|| Error::Unsupported("this row comparison".into()))?;
+    let run = match (negated, op) {
+        (false, op) => op,
+        (true, "<") => ">=",
+        (true, "<=") => ">",
+        (true, ">") => "<=",
+        (true, _) => "<",
+    };
+    let strict = if run.starts_with('<') { "<" } else { ">" };
+    let pair = |i: usize, o: &str| -> Result<Document> {
+        let mut p = e.clone();
+        p.lexpr = Some(Box::new(l[i].clone()));
+        p.rexpr = Some(Box::new(r[i].clone()));
+        p.name = vec![string_node(o)];
+        lower_aexpr(&p, def, params).map_err(|_| Error::Unsupported("this row comparison".into()))
+    };
+    let n = l.len();
+    let mut arms = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut conj = (0..i).map(|j| pair(j, "=")).collect::<Result<Vec<_>>>()?;
+        conj.push(pair(i, if i + 1 == n { run } else { strict })?);
+        arms.push(if conj.len() == 1 {
+            conj.remove(0)
+        } else {
+            doc! { "$and": conj }
+        });
+    }
+    let not = if negated { " NOT" } else { "" };
+    Ok(doc! {
+        "$and": [{ "$or": arms }],
+        "$comment": format!("{ROW_COMPARE_MARK} {op} {n}{not}"),
+    })
+}
 
 /// `doc`, the comparisons `col op ANY / ALL (array)` is lowered to, with
 /// the node itself beside them as a `$comment` (a clause every row
