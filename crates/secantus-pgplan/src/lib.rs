@@ -4433,6 +4433,22 @@ pub struct ExplainOptions {
     /// `select where <its WHERE>`, its `One-Time Filter` and cost
     /// (`create_result_path`), which the Aggregate reads.
     pub from_less_agg_input: Option<Box<SelectConstant>>,
+    /// A HAVING over one relation, or no FROM, as its Agg's `Filter`
+    /// prints it (`show_upper_qual`, RP-1566): its conjuncts deparsed,
+    /// ANDed.
+    pub having_filter: Option<String>,
+    /// A FROM-less HAVING's `cost_qual_eval`, in operators: an Aggref and
+    /// a constant are free, an operator costs one (RP-1566). `None` for a
+    /// clause not modelled.
+    pub having_ops: Option<u32>,
+    /// A HAVING's `clauselist_selectivity` over the groups (RP-1566), where
+    /// it is one comparison of an aggregate with a constant: no statistics
+    /// describe an Aggref, so the operator's default. `None` otherwise.
+    pub having_selectivity: Option<f64>,
+    /// A FROM-less HAVING over a select list that names no aggregate
+    /// (RP-1566): that list, planned on its own, whose width is the
+    /// Aggregate's (the Agg computes the select list PostgreSQL's way).
+    pub from_less_agg_tlist: Option<Box<SelectConstant>>,
     /// Under VERBOSE, a two-relation join's lists as its nodes print them
     /// (RP-966).
     pub verbose_join: Option<ruleutils::VerboseJoin>,
@@ -5487,7 +5503,7 @@ fn array_subscript(
         let i = match idx
             .uidx
             .as_deref()
-            .map(|n| const_value(n, params))
+            .map(|n| subscript_value(n, params))
             .transpose()?
         {
             None | Some(Bson::Null) => return Ok(Bson::Null),
@@ -5531,9 +5547,18 @@ fn array_subscript(
     let bound = |n: Option<&pg_query::protobuf::Node>, dim: usize| -> Result<Option<i64>> {
         let Some(n) = n else { return Ok(None) };
         let rebase = 1 - lower.get(dim).copied().unwrap_or(1);
-        Ok(match const_value(n, params)? {
+        Ok(match subscript_value(n, params)? {
             Bson::Null => None,
-            v => Some(arrays::subscript_index(&v)? + shift + rebase),
+            // `transformContainerSubscripts` reports a subscript that will
+            // not coerce to `int4` at the subscript.
+            v => Some(
+                arrays::subscript_index(&v).inspect_err(|_| {
+                    if let Some(loc) = expr_location(n) {
+                        set_error_location(loc);
+                    }
+                })? + shift
+                    + rebase,
+            ),
         })
     };
     let mut subs = Vec::with_capacity(indirection.len());
@@ -5829,6 +5854,22 @@ pub fn error_unpositioned() -> bool {
 }
 
 /// Record where the error about to be raised points.
+/// One subscript's value. An untyped string literal is coerced to `int4`
+/// by its input function, as `transformContainerSubscripts` coerces an
+/// `unknown` subscript: `arr['1']` is element 1 and `arr['x']` is 22P02 at
+/// the literal. A typed value is left to `subscript_index`.
+fn subscript_value(n: &pg_query::protobuf::Node, params: &[Bson]) -> Result<Bson> {
+    use pg_query::protobuf::{a_const::Val, node::Node as N};
+    if let Some(N::AConst(c)) = n.node.as_ref() {
+        if let Some(Val::Sval(s)) = c.val.as_ref() {
+            return cast_value(Bson::String(s.sval.clone()), "integer").inspect_err(|_| {
+                set_error_location(c.location);
+            });
+        }
+    }
+    const_value(n, params)
+}
+
 pub fn set_error_location(location: i32) {
     if location >= 0 {
         ERROR_UNPOSITIONED.with(|u| u.set(false));
@@ -12371,6 +12412,74 @@ fn ruleutils_default(node: &pg_query::protobuf::Node) -> Option<String> {
                     _ => Some(format!("({})::{ty}", render(tc.arg.as_deref()?)?)),
                 }
             }
+            // `cookDefault` does not fold a constant expression: an ARRAY
+            // constructor, a subscript of one and a COALESCE are stored as
+            // written and print back so (`ARRAY[4, 5]`, `(ARRAY[4, 5])[2]`,
+            // `COALESCE(NULL::integer, 3)`; measured on 15.20, RP-1610).
+            N::AArrayExpr(a) => {
+                let items: Option<Vec<String>> = a.elements.iter().map(render).collect();
+                Some(format!("ARRAY[{}]", items?.join(", ")))
+            }
+            // ruleutils parenthesises a subscripted expression that is not a
+            // Var, and a DEFAULT holds no Var.
+            N::AIndirection(ind) => {
+                let mut text = format!("({})", render(ind.arg.as_deref()?)?);
+                for i in &ind.indirection {
+                    let Some(N::AIndices(ix)) = i.node.as_ref() else {
+                        return None;
+                    };
+                    let upper = render(ix.uidx.as_deref()?)?;
+                    if ix.is_slice {
+                        let lower = match ix.lidx.as_deref() {
+                            Some(l) => render(l)?,
+                            None => String::new(),
+                        };
+                        text.push_str(&format!("[{lower}:{upper}]"));
+                    } else {
+                        text.push_str(&format!("[{upper}]"));
+                    }
+                }
+                Some(text)
+            }
+            // A NULL argument is coerced to the common type of the others,
+            // which ruleutils shows as a cast (`NULL::integer`).
+            N::CoalesceExpr(co) => {
+                let lit_type = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+                    Some(N::AConst(c)) => match c.val.as_ref() {
+                        Some(Val::Ival(_)) => Some("integer"),
+                        Some(Val::Fval(_)) => Some("numeric"),
+                        Some(Val::Boolval(_)) => Some("boolean"),
+                        Some(Val::Sval(_)) => Some("text"),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let types: Vec<&str> = co.args.iter().filter_map(lit_type).collect();
+                let ty = if types.contains(&"numeric") {
+                    "numeric"
+                } else {
+                    *types.first()?
+                };
+                if types
+                    .iter()
+                    .any(|t| *t != ty && !(ty == "numeric" && *t == "integer"))
+                {
+                    return None;
+                }
+                let args: Option<Vec<String>> = co
+                    .args
+                    .iter()
+                    .map(|a| match a.node.as_ref()? {
+                        N::AConst(c) if c.isnull => Some(format!("NULL::{ty}")),
+                        N::AConst(c) if ty == "numeric" && matches!(c.val, Some(Val::Ival(_))) => {
+                            Some(format!("({})::numeric", render(a)?))
+                        }
+                        _ if lit_type(a).is_some() => render(a),
+                        _ => None,
+                    })
+                    .collect();
+                Some(format!("COALESCE({})", args?.join(", ")))
+            }
             _ => None,
         }
     }
@@ -14832,6 +14941,10 @@ fn plan_explain_statement_options(
         verbose_agg: None,
         from_less_agg_output: None,
         from_less_agg_input: None,
+        having_filter: None,
+        having_ops: None,
+        having_selectivity: None,
+        from_less_agg_tlist: None,
         verbose_join: None,
         verbose_chain: None,
         verbose_nested: None,
@@ -15130,12 +15243,24 @@ fn plan_explain_statement_options(
     cancel::check()?;
     let (scan_quals, scan_qual_ranks): (Vec<_>, Vec<_>) =
         ruleutils::with_init_plans(&init_sublinks, || {
-            explain_scan_quals(&query, lookup).unwrap_or_default()
+            explain_scan_quals(&having_moved_to_where(&query), lookup).unwrap_or_default()
         })
         .into_iter()
         .unzip();
     cancel::check()?;
     options.scan_alias = scan_alias(&query);
+    options.having_filter = explain_having_filter(&query, lookup);
+    (options.having_ops, options.having_selectivity) = match &query {
+        // What stays in the HAVING once the planner moved the rest
+        // (`grouped_having_to_where`).
+        N::SelectStmt(s) => {
+            match grouped_having_to_where(s).map_or(s.having_clause.clone(), |m| m.having_clause) {
+                Some(h) => (having_qual_ops(&h), having_selectivity(&h)),
+                None => (None, None),
+            }
+        }
+        _ => (None, None),
+    };
     options.cte_scan_qual = explain_cte_scan_qual(&query, lookup);
     (options.series_scan, options.series_qual) = match &query {
         N::SelectStmt(s) => match explain_series_scan(s) {
@@ -15177,6 +15302,7 @@ fn plan_explain_statement_options(
                     let cat = ruleutils::Catalog {
                         lookup,
                         view_sql: &none,
+                        functions: &crate::ruleutils::no_functions,
                     };
                     ruleutils::explain_join_sort_keys(s, &cat)
                 }
@@ -15306,6 +15432,7 @@ fn plan_explain_statement_options(
                 let cat = ruleutils::Catalog {
                     lookup,
                     view_sql: &none,
+                    functions: &crate::ruleutils::no_functions,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
                 // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),
@@ -15377,7 +15504,11 @@ fn plan_explain_statement_options(
             if s.from_clause.is_empty()
                 && s.op == pg_query::protobuf::SetOperation::SetopNone as i32 =>
         {
-            Some(s.where_clause.clone())
+            Some((
+                s.where_clause.clone(),
+                s.having_clause.clone(),
+                s.target_list.clone(),
+            ))
         }
         _ => None,
     };
@@ -15407,13 +15538,43 @@ fn plan_explain_statement_options(
     }
     // A FROM-less aggregate reads the one-row Result its WHERE gates
     // (RP-2140), planned as the FROM-less select of no columns it is.
-    if let (Statement::Aggregate(_), Some(where_clause)) = (&inner, from_less_where) {
-        let gate = pg_query::protobuf::SelectStmt {
-            where_clause,
-            ..Default::default()
-        };
-        if let Ok(Statement::SelectConstant(sc)) = plan_select_constant(&gate, params) {
-            options.from_less_agg_input = Some(Box::new(sc));
+    // A HAVING makes the statement an aggregate whatever its select list
+    // names (RP-1566). One with no aggregate in it is also a WHERE, which
+    // gates the Result (`subquery_planner` copies it there and keeps it in
+    // HAVING, as a plain aggregate returns its row over no input).
+    if let Some((where_clause, having, target_list)) = from_less_where {
+        if matches!(inner, Statement::Aggregate(_)) || having.is_some() {
+            let moved = having
+                .as_deref()
+                .filter(|h| !contains_aggregate_call(h))
+                .cloned();
+            let where_clause = match (where_clause, moved) {
+                (None, moved) => moved.map(Box::new),
+                (Some(w), None) => Some(w),
+                (Some(w), Some(h)) => Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                        boolop: BoolExprType::AndExpr as i32,
+                        args: vec![*w, h],
+                        ..Default::default()
+                    }))),
+                })),
+            };
+            let gate = pg_query::protobuf::SelectStmt {
+                where_clause,
+                ..Default::default()
+            };
+            if let Ok(Statement::SelectConstant(sc)) = plan_select_constant(&gate, params) {
+                options.from_less_agg_input = Some(Box::new(sc));
+            }
+            if !matches!(inner, Statement::Aggregate(_)) {
+                let tlist = pg_query::protobuf::SelectStmt {
+                    target_list,
+                    ..Default::default()
+                };
+                if let Ok(Statement::SelectConstant(sc)) = plan_select_constant(&tlist, params) {
+                    options.from_less_agg_tlist = Some(Box::new(sc));
+                }
+            }
         }
     }
     options.scan_quals = scan_quals;
@@ -33612,6 +33773,10 @@ fn plan_select(
     }
     cancel::check()?;
     if let Some(rewritten) = ungrouped_having(s)? {
+        return plan_select(&rewritten, lookup, params);
+    }
+    cancel::check()?;
+    if let Some(rewritten) = grouped_having_to_where(s) {
         return plan_select(&rewritten, lookup, params);
     }
     cancel::check()?;
@@ -61374,6 +61539,272 @@ fn explain_scan_quals(
             .map(|((printed, _), rank)| (printed, rank))
             .collect(),
     )
+}
+
+/// A grouped SELECT's HAVING conjuncts that `subquery_planner` moves to
+/// its WHERE (RP-1566): one with no aggregate, no function call (a
+/// volatile one must stay) and no subquery, whose every column is a bare
+/// GROUP BY key (any other is the 42803 the HAVING raises). `None` where
+/// there are none to move, or the GROUP BY has grouping sets. The second
+/// list is the conjuncts that stay.
+fn split_grouped_having(
+    s: &pg_query::protobuf::SelectStmt,
+) -> Option<(Vec<pg_query::protobuf::Node>, Vec<pg_query::protobuf::Node>)> {
+    let having = s.having_clause.as_deref()?;
+    if s.group_clause.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<Vec<String>> = Vec::new();
+    for g in &s.group_clause {
+        match g.node.as_ref() {
+            Some(N::ColumnRef(c)) => keys.push(column_ref_fields(c)),
+            Some(N::GroupingSet(_)) => return None,
+            _ => {}
+        }
+    }
+    let movable = |n: &pg_query::protobuf::Node| {
+        let mut ok = true;
+        let mut probe = n.clone();
+        let _ = walk_expr(&mut probe, &mut |x| {
+            match x.node.as_ref() {
+                Some(N::FuncCall(_) | N::SubLink(_) | N::GroupingFunc(_) | N::ParamRef(_)) => {
+                    ok = false
+                }
+                Some(N::ColumnRef(c)) => {
+                    let name = column_ref_fields(c);
+                    let last = name.last();
+                    // A key and the column agree on the name, and on
+                    // the relation where both are qualified.
+                    if name.is_empty()
+                        || !keys.iter().any(|k| {
+                            k.last() == last && (k.len() == 1 || name.len() == 1 || *k == name)
+                        })
+                    {
+                        ok = false
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        ok
+    };
+    let mut parts = Vec::new();
+    ruleutils::and_clauses(having, &mut parts);
+    let (moved, kept): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .map(std::borrow::Cow::into_owned)
+        .partition(|p| movable(p));
+    (!moved.is_empty()).then_some((moved, kept))
+}
+
+/// A column reference's names, empty where one is not a plain name (a
+/// `*`).
+fn column_ref_fields(c: &pg_query::protobuf::ColumnRef) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in &c.fields {
+        match f.node.as_ref() {
+            Some(N::String(st)) => out.push(st.sval.clone()),
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
+/// The AND of `args`, `None` for none.
+fn and_of(mut args: Vec<pg_query::protobuf::Node>) -> Option<Box<pg_query::protobuf::Node>> {
+    match args.len() {
+        0 => None,
+        1 => Some(Box::new(args.remove(0))),
+        _ => Some(Box::new(pg_query::protobuf::Node {
+            node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                boolop: BoolExprType::AndExpr as i32,
+                args,
+                ..Default::default()
+            }))),
+        })),
+    }
+}
+
+/// A grouped SELECT with the HAVING conjuncts [`split_grouped_having`]
+/// moves ANDed into its WHERE, as `subquery_planner` plans it (RP-1566):
+/// the scan filters the rows before they are grouped, which is the same
+/// answer, and the scan's path (an index, a GroupAggregate) sees them.
+fn grouped_having_to_where(
+    s: &pg_query::protobuf::SelectStmt,
+) -> Option<pg_query::protobuf::SelectStmt> {
+    let (moved, kept) = split_grouped_having(s)?;
+    let mut out = s.clone();
+    let mut wheres: Vec<pg_query::protobuf::Node> =
+        s.where_clause.as_deref().cloned().into_iter().collect();
+    wheres.extend(moved);
+    out.where_clause = and_of(wheres);
+    out.having_clause = and_of(kept);
+    Some(out)
+}
+
+/// [`grouped_having_to_where`] for EXPLAIN's own reading of the statement
+/// (its scan's quals); any other statement as it is.
+fn having_moved_to_where(query: &N) -> std::borrow::Cow<'_, N> {
+    if let N::SelectStmt(s) = query {
+        if let Some(out) = grouped_having_to_where(s) {
+            return std::borrow::Cow::Owned(N::SelectStmt(Box::new(out)));
+        }
+    }
+    std::borrow::Cow::Borrowed(query)
+}
+
+/// A HAVING's selectivity over the groups (RP-1566), where it is one
+/// comparison of an aggregate with a constant: an Aggref has no
+/// statistics, so `scalarineqsel`'s `DEFAULT_INEQ_SEL` for an inequality,
+/// `eqsel`'s `DEFAULT_EQ_SEL` for `=` and its complement for `<>`.
+fn having_selectivity(n: &pg_query::protobuf::Node) -> Option<f64> {
+    // `clauselist_selectivity` multiplies the conjuncts' selectivities,
+    // save a pair of inequalities on one expression, which it prices as a
+    // range (not modelled here).
+    let mut parts = Vec::new();
+    ruleutils::and_clauses(n, &mut parts);
+    if parts.len() > 1 {
+        // Each aggregate's inequalities: (a lower bound, an upper bound).
+        let mut ranges: Vec<(String, bool, bool)> = Vec::new();
+        let mut sel = 1.0;
+        for p in &parts {
+            let Some(N::AExpr(e)) = p.node.as_ref() else {
+                return None;
+            };
+            let op = operator_name(e).ok()?;
+            if matches!(op, "<" | "<=" | ">" | ">=") {
+                let side = |x: Option<&pg_query::protobuf::Node>| {
+                    x.filter(|x| matches!(x.node.as_ref(), Some(N::FuncCall(_))))
+                        .map(|x| ruleutils::without_locations(&format!("{x:?}")))
+                };
+                let on_left = side(e.lexpr.as_deref());
+                let left = on_left.is_some();
+                let key = on_left.or_else(|| side(e.rexpr.as_deref()))?;
+                let lower = matches!(op, ">" | ">=") == left;
+                match ranges.iter_mut().find(|(k, _, _)| *k == key) {
+                    None => ranges.push((key, lower, !lower)),
+                    Some(r) => {
+                        // A second bound on the same side keeps the
+                        // tighter one, not modelled.
+                        if (lower && r.1) || (!lower && r.2) {
+                            return None;
+                        }
+                        r.1 |= lower;
+                        r.2 |= !lower;
+                    }
+                }
+                continue;
+            }
+            sel *= having_selectivity(p)?;
+        }
+        // One bound is `DEFAULT_INEQ_SEL`; both on one expression, each at
+        // that default, is `DEFAULT_RANGE_INEQ_SEL` (`clauselist_selectivity`).
+        for (_, lo, hi) in &ranges {
+            sel *= if *lo && *hi { 0.005 } else { 1.0 / 3.0 };
+        }
+        return Some(sel);
+    }
+    let Some(N::AExpr(e)) = n.node.as_ref() else {
+        return None;
+    };
+    if AExprKind::try_from(e.kind) != Ok(AExprKind::AexprOp) {
+        return None;
+    }
+    let agg = |x: Option<&pg_query::protobuf::Node>| matches!(x.and_then(|x| x.node.as_ref()), Some(N::FuncCall(f)) if is_aggregate_call(f));
+    let konst = |x: Option<&pg_query::protobuf::Node>| {
+        matches!(x.and_then(|x| x.node.as_ref()), Some(N::AConst(_)))
+    };
+    let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
+    if !((agg(l) && konst(r)) || (konst(l) && agg(r))) {
+        return None;
+    }
+    match operator_name(e).ok()? {
+        "<" | "<=" | ">" | ">=" => Some(1.0 / 3.0),
+        "=" => Some(0.005),
+        "<>" | "!=" => Some(1.0 - 0.005),
+        _ => None,
+    }
+}
+
+/// Whether an expression calls an aggregate anywhere in it.
+fn contains_aggregate_call(n: &pg_query::protobuf::Node) -> bool {
+    let mut found = false;
+    let mut probe = n.clone();
+    let _ = walk_expr(&mut probe, &mut |x| {
+        if let Some(N::FuncCall(f)) = x.node.as_ref() {
+            found |= is_aggregate_call(f);
+        }
+        Ok(())
+    });
+    found
+}
+
+/// A HAVING's per-row `cost_qual_eval`, in operators (RP-1566): an
+/// operator costs one, an aggregate's value (an Aggref, computed by the
+/// Agg) and a constant nothing, AND / OR / NOT and a null test nothing
+/// beyond their arguments. `None` for any other shape.
+fn having_qual_ops(n: &pg_query::protobuf::Node) -> Option<u32> {
+    match n.node.as_ref()? {
+        N::AConst(_) => Some(0),
+        N::FuncCall(f) if is_aggregate_call(f) => Some(0),
+        N::BoolExpr(b) => b.args.iter().map(having_qual_ops).sum(),
+        N::NullTest(t) => having_qual_ops(t.arg.as_deref()?),
+        N::AExpr(e) if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprOp) => {
+            let l = match e.lexpr.as_deref() {
+                Some(l) => having_qual_ops(l)?,
+                None => 0,
+            };
+            Some(1 + l + having_qual_ops(e.rexpr.as_deref()?)?)
+        }
+        _ => None,
+    }
+}
+
+/// A HAVING as its Agg's `Filter` prints it (`show_upper_qual`,
+/// RP-1566): over one relation its conjuncts as a scan's are printed
+/// (columns unqualified), with no FROM constants folded as a `Result`'s
+/// are; two or more are ANDed in one parenthesised list. `None` for any
+/// other statement, or a clause not modelled.
+fn explain_having_filter(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Option<String> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 {
+        return None;
+    }
+    let written = s.having_clause.as_deref()?;
+    // The conjuncts the planner moves to the WHERE are the scan's.
+    let kept;
+    let having = match split_grouped_having(s) {
+        Some((_, rest)) => {
+            kept = and_of(rest)?;
+            kept.as_ref()
+        }
+        None => written,
+    };
+    let quals: Vec<String> = match s.from_clause.as_slice() {
+        [] => vec![ruleutils::explain_one_time_qual(having)?],
+        [item] => {
+            let Some(N::RangeVar(rv)) = item.node.as_ref() else {
+                return None;
+            };
+            let mut def = lookup(&rv.relname)?;
+            if let Some(alias) = scan_alias(query) {
+                def.name = alias;
+            }
+            ruleutils::explain_conjuncts(having, &def)?
+                .into_iter()
+                .map(|(printed, _)| printed)
+                .collect()
+        }
+        _ => return None,
+    };
+    match quals.as_slice() {
+        [one] => Some(one.clone()),
+        [] => None,
+        many => Some(format!("({})", many.join(" AND "))),
+    }
 }
 
 /// The WHERE of a SELECT over one of its own CTEs that PostgreSQL does

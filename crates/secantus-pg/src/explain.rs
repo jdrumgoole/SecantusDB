@@ -4082,6 +4082,96 @@ pub(crate) fn pull_up_one_row(
     Some(estimate)
 }
 
+/// A HAVING over one relation, priced as `cost_agg` does its quals
+/// (RP-1566) on an aggregate node the paths priced without them: `ops`
+/// operators a group added to the total, and the groups `selectivity`
+/// keeps, clamped to one (`clamp_row_est`). A plain aggregate's one row
+/// stays one. Any node not priced, or a HAVING not modelled, is left
+/// unpriced.
+pub(crate) fn price_having(
+    root: &mut PlanNode,
+    ops: Option<u32>,
+    selectivity: Option<f64>,
+    plain: bool,
+) {
+    const CPU_OPERATOR_COST: f64 = 0.0025;
+    if !matches!(
+        root.name.as_str(),
+        "Aggregate" | "HashAggregate" | "GroupAggregate"
+    ) {
+        return;
+    }
+    let Some((startup, total, groups, width)) = root.estimate else {
+        return;
+    };
+    let rows = if plain {
+        Some(groups)
+    } else {
+        selectivity.map(|sel| (groups * sel).round().max(1.0))
+    };
+    root.estimate = match (ops, rows) {
+        (Some(ops), Some(rows)) => Some((
+            startup,
+            total + groups * f64::from(ops) * CPU_OPERATOR_COST,
+            rows,
+            width,
+        )),
+        _ => None,
+    };
+}
+
+/// A HAVING is its Agg's qual, printed as the node's `Filter` after its
+/// `Group Key` (`show_upper_qual`, RP-1566). Draws it on the statement's
+/// aggregate node, under any Sort, Limit or Unique over it. A HAVING over
+/// a FROM-less statement whose select list names no aggregate is planned
+/// as a `__grp` subquery the select reads; PostgreSQL has no such node, so
+/// the Aggregate it scans takes its place. Leaves the tree as it is where
+/// it has no aggregate node to draw on.
+pub(crate) fn attach_having_filter(root: &mut PlanNode, filter: &Option<String>) {
+    let Some(filter) = filter else {
+        return;
+    };
+    fn is_agg(n: &PlanNode) -> bool {
+        matches!(
+            n.name.as_str(),
+            "Aggregate" | "HashAggregate" | "GroupAggregate"
+        )
+    }
+    fn find(n: &mut PlanNode) -> Option<&mut PlanNode> {
+        if is_agg(n) {
+            return Some(n);
+        }
+        let over = matches!(
+            n.name.as_str(),
+            "Sort" | "Limit" | "Unique" | "Incremental Sort"
+        );
+        if over && n.children.len() == 1 {
+            return find(&mut n.children[0]);
+        }
+        None
+    }
+    if (root.name == "Subquery Scan on __grp" || root.name == "Subquery Scan on *grp*")
+        && root.details.is_empty()
+        && root.children.len() == 1
+        && is_agg(&root.children[0])
+    {
+        let agg = root.children.remove(0);
+        *root = agg;
+    }
+    let Some(agg) = find(root) else {
+        return;
+    };
+    if agg.details.iter().any(|(k, _)| k == "Filter") {
+        return;
+    }
+    let at = agg
+        .details
+        .iter()
+        .rposition(|(k, _)| matches!(k.as_str(), "Output" | "Group Key" | "Sort Key"))
+        .map_or(0, |i| i + 1);
+    agg.details.insert(at, ("Filter".into(), filter.clone()));
+}
+
 /// A plain aggregate over a FROM `generate_series` (RP-2144): the
 /// executor reads the series as a FROM subquery, drawn as a `Subquery Scan
 /// on <alias>` over `Function Scan on generate_series <alias>_1`, both at
@@ -9938,6 +10028,10 @@ mod heap_fetches_tests {
             verbose_agg: None,
             from_less_agg_output: None,
             from_less_agg_input: None,
+            having_filter: None,
+            having_ops: None,
+            having_selectivity: None,
+            from_less_agg_tlist: None,
             verbose_join: None,
             verbose_chain: None,
             verbose_nested: None,

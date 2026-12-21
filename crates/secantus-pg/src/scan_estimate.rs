@@ -12296,7 +12296,29 @@ pub(crate) fn grouped_select_is_plain(agg: &secantus_pgplan::Aggregate) -> bool 
         .iter()
         .all(|(_, c)| matches!(c, OutputCol::Group(_) | OutputCol::Agg(_)))
         && (0..agg.group_by.len()).all(|i| count(OutputCol::Group(i)) <= 1)
-        && (0..agg.items.len()).all(|i| count(OutputCol::Agg(i)) == 1)
+        && (0..agg.items.len()).all(|i| {
+            // An aggregate only a HAVING names is computed, not output
+            // (RP-1566).
+            count(OutputCol::Agg(i)) == 1 || (agg.having.is_some() && count(OutputCol::Agg(i)) == 0)
+        })
+}
+
+/// The width of the aggregates `agg`'s select list outputs (RP-1566): one
+/// only its HAVING names is computed by the Agg and no column of its
+/// output. `None` where an aggregate is not priced.
+pub(crate) fn output_agg_width(agg: &secantus_pgplan::Aggregate) -> Option<i64> {
+    use secantus_pgplan::OutputCol;
+    let shown: Vec<secantus_pgplan::AggItem> = agg
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| agg.select.iter().any(|(_, c)| *c == OutputCol::Agg(*i)))
+        .map(|(_, it)| it.clone())
+        .collect();
+    if shown.is_empty() {
+        return Some(0);
+    }
+    agg_clause_costs(&shown).map(|c| c.2)
 }
 
 /// Whether two GROUP BY keys are the same key: a bare column by its field,

@@ -222,26 +222,81 @@ def test_pg_get_viewdef_of_a_composite_field(dsn: str) -> None:
     assert got == _printed("(t1352.c).a AS x")
 
 
-@pytest.mark.backlog("RP-1607")
+@pytest.mark.backlog_fixed("RP-1607")
 def test_pg_get_viewdef_of_a_collate(dsn: str) -> None:
+    """A COLLATE printed as written; PostgreSQL's CollateExpr arm now."""
     got = _view(dsn, 'select txt collate "C" as x from t1352')[2]
     assert got == _printed('(t1352.txt COLLATE "C") AS x')
 
 
-@pytest.mark.backlog("RP-1608")
+# PostgreSQL 15.20, plain and pretty: a COLLATE over an operator, inside a
+# call, of "default", and under a comparison.
+_COLLATES = (
+    'select (txt || \'a\') collate "C" as a, upper(txt collate "C") as b,'
+    ' txt collate "default" as c, txt collate "C" < \'x\' as d from t1352'
+)
+
+
+@pytest.mark.backlog_fixed("RP-1607")
+def test_pg_get_viewdef_of_collates_plain_and_pretty(dsn: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop view if exists v1352")
+        c.execute(f"create view v1352 as {_COLLATES}")
+        got = [_ask(c, f"select pg_get_viewdef('v1352'::regclass{p})") for p in ("", ", true")]
+        c.execute("drop view v1352")
+    assert got == [
+        [
+            (
+                " SELECT ((t1352.txt || 'a'::text) COLLATE \"C\") AS a,\n"
+                '    upper((t1352.txt COLLATE "C")) AS b,\n'
+                '    (t1352.txt COLLATE "default") AS c,\n'
+                "    ((t1352.txt COLLATE \"C\") < 'x'::text) AS d\n"
+                "   FROM t1352;",
+            )
+        ],
+        [
+            (
+                " SELECT (t1352.txt || 'a'::text) COLLATE \"C\" AS a,\n"
+                '    upper(t1352.txt COLLATE "C") AS b,\n'
+                '    t1352.txt COLLATE "default" AS c,\n'
+                "    (t1352.txt COLLATE \"C\") < 'x'::text AS d\n"
+                "   FROM t1352;",
+            )
+        ],
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1608")
 def test_pg_get_viewdef_of_a_users_function(dsn: str) -> None:
     got = _view(dsn, "select fi1352(k) as x from t1352")[2]
     assert got == _printed("fi1352(t1352.k) AS x")
 
 
-@pytest.mark.backlog("RP-1609")
+@pytest.mark.backlog_fixed("RP-1609")
 def test_an_untyped_literal_array_subscript(dsn: str) -> None:
+    """An untyped literal subscript was coerced to `int4`, as 15.20 does."""
     with psycopg.connect(dsn, autocommit=True) as c:
         got = [_ask(c, f"select arr[{s}] from t1352") for s in ("'1'", "'x'")]
     assert got == [[(10,)], ("22P02", 'invalid input syntax for type integer: "x"')]
 
 
-@pytest.mark.backlog("RP-1610")
+@pytest.mark.backlog_fixed("RP-1609")
+def test_array_subscript_errors_are_placed(dsn: str) -> None:
+    """15.20 places a bad literal and a non-integer subscript at the subscript."""
+    got = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in ("select arr['x'] from t1352", "select arr[txt] from t1352"):
+            try:
+                c.execute(q)
+                got.append(None)
+            except psycopg.Error as e:
+                got.append((e.sqlstate, e.diag.statement_position))
+        rows = _ask(c, "select arr['1':'2'], arr[' 2 '] from t1352")
+    assert got == [("22P02", "12"), ("42804", "12")]
+    assert rows == [([10, 20], 20)]
+
+
+@pytest.mark.backlog_fixed("RP-1610")
 def test_pg_get_expr_of_a_constant_expression_default(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("drop table if exists d1352")
@@ -256,6 +311,32 @@ def test_pg_get_expr_of_a_constant_expression_default(dsn: str) -> None:
         )
         c.execute("drop table d1352")
     assert got == [("(ARRAY[4, 5])[2]",), ("ARRAY[4, 5]",), ("COALESCE(NULL::integer, 3)",)]
+
+
+@pytest.mark.backlog_fixed("RP-1610")
+def test_pg_get_expr_of_more_constant_expression_defaults(dsn: str) -> None:
+    """A slice, text elements and a COALESCE whose NULLs take a numeric type
+    print as written, as PostgreSQL 15.20 prints them."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop table if exists d1610")
+        c.execute(
+            "create table d1610 (a numeric default coalesce(null, 1, 2.5),"
+            " b text default coalesce(null, 'x'), c int[] default (array[1, 2, 3])[1:2],"
+            " d text[] default array['a', 'b'], e int default coalesce(null, null, 3))"
+        )
+        got = _ask(
+            c,
+            "select pg_get_expr(adbin, adrelid) from pg_attrdef"
+            " where adrelid = 'd1610'::regclass order by adnum",
+        )
+        c.execute("drop table d1610")
+    assert got == [
+        ("COALESCE(NULL::numeric, (1)::numeric, 2.5)",),
+        ("COALESCE(NULL::text, 'x'::text)",),
+        ("(ARRAY[1, 2, 3])[1:2]",),
+        ("ARRAY['a'::text, 'b'::text]",),
+        ("COALESCE(NULL::integer, NULL::integer, 3)",),
+    ]
 
 
 @pytest.mark.backlog("RP-1611")

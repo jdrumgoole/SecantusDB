@@ -6633,18 +6633,6 @@ rows each, `k.a` the primary key).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's is null filter beside an expression qual is priced]
       Backlog-ID: RP-1565
 
-- [ ] **A HAVING prints no `Filter`.** `explain (costs off) select count(*)
-      from e having count(*) > 0` prints `Aggregate` over `Seq Scan on e`;
-      PostgreSQL prints `Filter: (count(*) > 0)` under the Aggregate, and
-      under a HashAggregate's `Group Key` for `group by e.b having count(*)
-      > 0`. With costs on, the plan is unpriced too. With no FROM, `select
-      count(*) having count(*) > 0` prints no `Filter` either, and `select
-      1 having count(*) > 0` or `having false` reads the Aggregate through
-      a `Subquery Scan on *grp*` (`__grp`); PostgreSQL prints `Aggregate`
-      with `Filter:` straight over the `Result`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a having prints its filter], tests/backlog/test_rp_explain_costs.py::test_plan[a grouped having prints its filter], tests/backlog/test_rp_found_rp303.py::test_a_from_less_having_is_the_aggregates_filter
-      Backlog-ID: RP-1566
-
 - [ ] **An aggregate over a subquery that joins prints a `Result`.**
       `explain (costs off) select count(*) from (select e.b from e join k
       on e.a = k.a) s` prints `Aggregate` over `Result`, with no join or
@@ -6740,32 +6728,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
-      collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
-      FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no
-      `CollateClause` arm).
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_collate
-      Backlog-ID: RP-1607
-- [ ] **`pg_get_viewdef` prints a call of a user's function as written.**
-      Over `select fi(k) as x from t`, with `fi(int)` a SQL function, it
-      answers ` SELECT fi(k) AS x FROM t;`; 15.20 prints `fi(t.k)`.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_users_function
-      Backlog-ID: RP-1608
-- [ ] **An untyped literal is not an array subscript.** `select arr['1']
-      from t` is 42804 `array subscript must have type integer`; 15.20
-      coerces the literal to `integer` and answers the element, and
-      `arr['x']` is 22P02 `invalid input syntax for type integer: "x"` at
-      the literal. Both are decided from the value here
-      (`arrays::subscript_index`), not from the subscript's type.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_an_untyped_literal_array_subscript
-      Backlog-ID: RP-1609
-- [ ] **`pg_get_expr` of a DEFAULT that was folded prints its value.**
-      `default (array[4, 5])[2]` reads back as `5`, `default array[4, 5]`
-      as `'{4,5}'::integer[]` and `default coalesce(null, 3)` as `3`;
-      15.20 prints the expression: `(ARRAY[4, 5])[2]`, `ARRAY[4, 5]`,
-      `COALESCE(NULL::integer, 3)`.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_expr_of_a_constant_expression_default
-      Backlog-ID: RP-1610
 - [ ] **EXPLAIN puts a subscripted qual before a cheaper one.** `where
       arr[1] = 5 and txt is null` prints `Filter: ((arr[1] = 5) AND (txt
       IS NULL))`; 15.20 sorts the cheaper qual first (`order_qual_clauses`),
