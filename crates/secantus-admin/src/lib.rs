@@ -28,7 +28,7 @@
 //!   (a document as text, and back, without changing a type) and `render`
 //!   (the templates, compiled in, auto-escaped).
 //!
-//! What is built so far is slices 1 to 7 of the plan: the pages that
+//! What is built so far is slices 1 to 8 of the plan: the pages that
 //! browse the server; the writes on those pages (create, modify and
 //! rename a collection; insert, edit and delete a document); a
 //! collection's indexes and the plan of a query on it; and the query page
@@ -46,6 +46,13 @@
 //! command a driver would run, as whoever logged in: the console adds no
 //! privilege, and a password typed into it goes to the server in that
 //! user's own `createUser` or `updateUser` and nowhere else.
+//!
+//! Slice 8 is maintenance (`fsync`, the two prunes, `validate`, `compact`,
+//! dropping a database or a collection behind its typed name) and backup
+//! (`secantusAdmin.backupArchive`, `restoreArchive`, `archiveBaseSnapshot`).
+//! The backup commands take paths on the server's machine: the console
+//! passes what was typed to the command and never opens, lists, reads or
+//! writes a path itself (`pages/maint.rs`).
 //!
 //! One thing is kept that is not a command of whoever logged in: the query
 //! page's [`history`], which the server writes to its own store through

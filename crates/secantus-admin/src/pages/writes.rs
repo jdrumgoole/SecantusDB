@@ -194,6 +194,19 @@ impl Pages {
             ("POST", ["roles"]) => self.create_role(visit, request, form),
             ("POST", ["roles", db, role]) => self.update_role(visit, db, role, form),
             ("DELETE", ["roles", db, role]) => self.drop_role(visit, db, role),
+            ("POST", ["maintenance", action @ ("fsync" | "prune-oplog" | "prune-ttl")]) => {
+                self.maintenance_action(visit, action)
+            }
+            ("POST", ["maintenance", tool @ ("validate" | "compact")]) => {
+                self.collection_tool(visit, tool, form)
+            }
+            ("DELETE", ["maintenance", "databases", db]) => self.drop_database(visit, db),
+            ("DELETE", ["maintenance", "collections", db, coll]) => {
+                self.drop_collection(visit, db, coll)
+            }
+            ("POST", ["backup", "archive"]) => self.backup_archive(visit, form),
+            ("POST", ["backup", "restore-archive"]) => self.restore_archive(visit, form),
+            ("POST", ["backup", "base-snapshot"]) => self.base_snapshot(visit, form),
             _ => return None,
         })
     }
@@ -223,6 +236,11 @@ impl Pages {
             ["users", _, _, "password" | "roles"] => "GET, HEAD, POST",
             ["users", _, _] => "DELETE",
             ["roles", _, _] => "POST, DELETE",
+            ["maintenance", "fsync" | "prune-oplog" | "prune-ttl" | "validate" | "compact"] => {
+                "POST"
+            }
+            ["maintenance", "databases", _] | ["maintenance", "collections", _, _] => "DELETE",
+            ["backup", "archive" | "restore-archive" | "base-snapshot"] => "POST",
             _ => "GET, HEAD",
         }
     }
@@ -807,6 +825,10 @@ impl Pages {
             ["roles"] => self.roles_page(visit, request),
             ["roles", db, role, "edit"] => self.role_edit_modal(visit, db, role),
             ["roles", db, role, "drop-confirm"] => self.role_drop_confirm(db, role),
+            ["maintenance"] => self.maintenance_page(visit, request),
+            ["maintenance", "databases", db, "drop-confirm"] => self.drop_database_confirm(db),
+            ["maintenance", "drop-collection"] => self.drop_collection_confirm(request),
+            ["backup"] => self.backup_page(visit, request),
             _ => return None,
         })
     }

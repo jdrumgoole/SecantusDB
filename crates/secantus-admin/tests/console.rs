@@ -85,6 +85,14 @@ struct Fake {
     profiling: Mutex<(BTreeMap<String, i32>, i64, f64)>,
     /// `(database, role)` to a role someone made.
     roles: Mutex<BTreeMap<(String, String), Document>>,
+    /// What the two pruning commands answer: oplog entries, TTL documents.
+    pruned: Mutex<(i64, i64)>,
+    /// The fake server's own file system, as far as the backup commands
+    /// wrote it: a path to what is there (`archive` or `store`).
+    files: Mutex<BTreeMap<String, String>>,
+    /// A command that waits at `hold`, as `hold` does, before it is
+    /// answered: one that takes as long as the test says.
+    slow: Mutex<Option<String>>,
     /// This fake, for the connections it opens.
     me: Weak<Fake>,
 }
@@ -104,6 +112,8 @@ struct FakeConnection {
     fake: Arc<Fake>,
     scram: Mutex<Option<ScramState>>,
     user: Mutex<Option<(String, String)>>,
+    /// A connection's commands take turns, as a socket's do.
+    turn: Mutex<()>,
 }
 
 fn unauthorized(message: String) -> Document {
@@ -131,6 +141,8 @@ fn sasl_reply(payload: Vec<u8>, done: bool) -> Document {
 
 impl Connection for FakeConnection {
     fn run_command(&self, db: &str, command: &Document) -> Result<Document, BackendError> {
+        // (A command that panicked, as one test has it do, had its turn.)
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let name = command
             .keys()
             .next()
@@ -206,9 +218,32 @@ impl Connection for FakeConnection {
             // `reader` reads.
             (
                 Some(_),
-                "insert" | "update" | "delete" | "create" | "collMod" | "renameCollection"
-                | "createIndexes" | "dropIndexes" | "createUser" | "updateUser" | "dropUser"
-                | "createRole" | "updateRole" | "dropRole" | "killOp" | "profile",
+                "insert"
+                | "update"
+                | "delete"
+                | "create"
+                | "collMod"
+                | "renameCollection"
+                | "createIndexes"
+                | "dropIndexes"
+                | "createUser"
+                | "updateUser"
+                | "dropUser"
+                | "createRole"
+                | "updateRole"
+                | "dropRole"
+                | "killOp"
+                | "profile"
+                | "fsync"
+                | "validate"
+                | "compact"
+                | "drop"
+                | "dropDatabase"
+                | "secantusAdmin.pruneOplog"
+                | "secantusAdmin.pruneTtl"
+                | "secantusAdmin.backupArchive"
+                | "secantusAdmin.restoreArchive"
+                | "secantusAdmin.archiveBaseSnapshot",
             ) => false,
             (Some(dbs), _) => dbs.iter().any(|d| d == db),
         };
@@ -234,6 +269,7 @@ impl Connection for FakeConnection {
             fake: self.fake.clone(),
             scram: Mutex::new(None),
             user: Mutex::new(self.user.lock().unwrap().clone()),
+            turn: Mutex::new(()),
         })
     }
 }
@@ -738,6 +774,143 @@ impl Fake {
         })
     }
 
+    /// The reply to a maintenance or backup command, if `command` is one:
+    /// what `secantusd-mdb` answered each on 2026-12-20
+    /// (`.scratch/probe8.py`), from a file system of the fake's own.
+    fn maintenance(&self, db: &str, command: &Document) -> Option<Document> {
+        let (name, target) = command.iter().next()?;
+        let text = |field: &str| command.get_str(field).unwrap_or_default().to_string();
+        let required = |field: &str| {
+            refused(
+                14,
+                "TypeMismatch",
+                format!("{name} requires {field}: <string>"),
+            )
+        };
+        Some(match name.as_str() {
+            "fsync" => {
+                assert_eq!(db, "admin", "fsync is run on admin");
+                doc! {"numFiles": 1, "ok": 1.0}
+            }
+            "secantusAdmin.pruneOplog" => {
+                doc! {"pruned": self.pruned.lock().unwrap().0, "ok": 1.0}
+            }
+            "secantusAdmin.pruneTtl" => doc! {"pruned": self.pruned.lock().unwrap().1, "ok": 1.0},
+            "validate" => {
+                let coll = target.as_str().unwrap();
+                let data = self.data.lock().unwrap();
+                match data.get(&(db.to_string(), coll.to_string())) {
+                    None => refused(
+                        26,
+                        "NamespaceNotFound",
+                        format!("Collection '{db}.{coll}' does not exist to validate."),
+                    ),
+                    Some(docs) => doc! {
+                        "valid": coll != "broken",
+                        "ns": format!("{db}.{coll}"),
+                        "nrecords": docs.len() as i32,
+                        "errors": if coll == "broken" {
+                            vec!["<b>an error the server found</b>"]
+                        } else {
+                            vec![]
+                        },
+                        "ok": 1.0,
+                    },
+                }
+            }
+            "compact" => {
+                if command.get_bool("force") == Ok(true) {
+                    doc! {"bytesFreed": 4096_i64, "ok": 1.0}
+                } else {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        "will not run compact on an active replica set primary as this will slow \
+                         down other running operations. use force:true to force"
+                            .to_string(),
+                    )
+                }
+            }
+            "dropDatabase" => {
+                if db == "admin" {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        "Dropping the 'admin' database is prohibited.".to_string(),
+                    )
+                } else {
+                    self.data.lock().unwrap().retain(|(d, _), _| d != db);
+                    doc! {"ok": 1.0}
+                }
+            }
+            "drop" => {
+                let coll = target.as_str().unwrap();
+                let key = (db.to_string(), coll.to_string());
+                match self.data.lock().unwrap().remove(&key) {
+                    Some(_) => doc! {"nIndexesWas": 1, "ns": format!("{db}.{coll}"), "ok": 1.0},
+                    None => doc! {"ok": 1.0},
+                }
+            }
+            "secantusAdmin.backupArchive" => {
+                let path = text("outputPath");
+                if path.is_empty() {
+                    required("outputPath")
+                } else if path.contains("no-such-dir") {
+                    refused(
+                        1,
+                        "InternalError",
+                        "create_archive: No such file or directory (os error 2)".to_string(),
+                    )
+                } else {
+                    let mut files = self.files.lock().unwrap();
+                    files.insert(path.clone(), "archive".to_string());
+                    doc! {"path": path, "sizeBytes": 2048_i64, "ok": 1.0}
+                }
+            }
+            "secantusAdmin.restoreArchive" => {
+                let (archive, target) = (text("archivePath"), text("targetDir"));
+                let mut files = self.files.lock().unwrap();
+                if archive.is_empty() {
+                    required("archivePath")
+                } else if target.is_empty() {
+                    required("targetDir")
+                } else if files.get(&archive).map(String::as_str) != Some("archive") {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        format!("restoreArchive: archive not found: {archive}"),
+                    )
+                } else if files.contains_key(&target)
+                    && command.get_bool("allowExisting") != Ok(true)
+                {
+                    refused(
+                        20,
+                        "IllegalOperation",
+                        format!(
+                            "restoreArchive: target directory is not empty (pass \
+                             allowExisting=true to overlay): {target}"
+                        ),
+                    )
+                } else {
+                    files.insert(target.clone(), "store".to_string());
+                    doc! {"targetDir": target, "fileCount": 7_i64, "archive": archive, "ok": 1.0}
+                }
+            }
+            "secantusAdmin.archiveBaseSnapshot" => {
+                let dir = text("archiveDir");
+                if dir.is_empty() {
+                    required("archiveDir")
+                } else {
+                    let path = format!("{dir}/base-00000000000000000042.tar.gz");
+                    let mut files = self.files.lock().unwrap();
+                    files.insert(path.clone(), "archive".to_string());
+                    doc! {"path": path, "sizeBytes": 1024_i64, "ok": 1.0}
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// The reply to `command` if it opens a change stream or reads one.
     fn change_stream(&self, db: &str, command: &Document) -> Option<Document> {
         let (name, target) = command.iter().next()?;
@@ -802,7 +975,8 @@ impl Fake {
             Some(Fault::Panic) => panic!("the fake backend was told to panic"),
             None => {}
         }
-        if name == "hold" {
+        let slow = self.slow.lock().unwrap().as_deref() == Some(name.as_str());
+        if name == "hold" || slow {
             // A command that takes as long as the test says.
             let (state, changed) = &self.hold;
             let mut state = state.lock().unwrap();
@@ -811,7 +985,9 @@ impl Fake {
             while !state.1 {
                 state = changed.wait(state).unwrap();
             }
-            return Ok(doc! {"held": true, "ok": 1.0});
+            if !slow {
+                return Ok(doc! {"held": true, "ok": 1.0});
+            }
         }
         if let Some(reply) = self.change_stream(db, command) {
             return Ok(reply);
@@ -820,6 +996,9 @@ impl Fake {
             return Ok(reply);
         }
         if let Some(reply) = self.operations(db, command) {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.maintenance(db, command) {
             return Ok(reply);
         }
         let mut data = self.data.lock().unwrap();
@@ -1267,6 +1446,7 @@ impl Backend for Fake {
             fake: self.me.upgrade().expect("the fake is alive"),
             scram: Mutex::new(None),
             user: Mutex::new(None),
+            turn: Mutex::new(()),
         })
     }
 
@@ -1551,19 +1731,13 @@ fn the_chrome_loads_alpine_last() {
 }
 
 #[test]
-fn pages_of_later_slices_are_listed_but_not_linked() {
+fn every_page_that_exists_is_linked_and_no_later_one_is() {
     let fake = Fake::with(&[("shop", "orders", numbered(2)), ("shop", "capped", vec![])]);
     let app = app(&fake);
     for url in ["/", "/db", "/db/shop", "/db/shop/orders", "/server"] {
         let html = app.handle(&authed(url)).body_text();
-        // The only links in the sidebar are the pages that exist.
-        for later in ["/maintenance", "/backup"] {
-            assert!(
-                !html.contains(&format!("href=\"{later}\"")),
-                "{url} links {later}"
-            );
-        }
-        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 2, "{url}");
+        // Every page the sidebar lists exists and is linked.
+        assert_eq!(html.matches("class=\"nav-disabled\"").count(), 0, "{url}");
         for link in [
             "href=\"/changestream\"",
             "href=\"/server\"",
@@ -1578,6 +1752,8 @@ fn pages_of_later_slices_are_listed_but_not_linked() {
             "href=\"/profiler\"",
             "href=\"/oplog\"",
             "href=\"/logs\"",
+            "href=\"/maintenance\"",
+            "href=\"/backup\"",
         ] {
             assert!(html.contains(link), "{url} lacks {link}");
         }
@@ -3072,6 +3248,16 @@ fn writes_run(fake: &Fake) -> Vec<String> {
                 "createRole",
                 "updateRole",
                 "dropRole",
+                "fsync",
+                "validate",
+                "compact",
+                "drop",
+                "dropDatabase",
+                "secantusAdmin.pruneOplog",
+                "secantusAdmin.pruneTtl",
+                "secantusAdmin.backupArchive",
+                "secantusAdmin.restoreArchive",
+                "secantusAdmin.archiveBaseSnapshot",
             ]
             .contains(&name.as_str())
         })
@@ -4258,6 +4444,47 @@ fn write_routes() -> Vec<WriteRoute> {
             vec![("privileges", "[]"), ("roles", "[]")],
         ),
         ("DELETE", "/roles/shop/forged".to_string(), vec![]),
+        ("POST", "/maintenance/fsync".to_string(), vec![]),
+        ("POST", "/maintenance/prune-oplog".to_string(), vec![]),
+        ("POST", "/maintenance/prune-ttl".to_string(), vec![]),
+        (
+            "POST",
+            "/maintenance/validate".to_string(),
+            vec![("db", "shop"), ("coll", "orders")],
+        ),
+        (
+            "POST",
+            "/maintenance/compact".to_string(),
+            vec![("db", "shop"), ("coll", "orders"), ("force", "true")],
+        ),
+        (
+            "DELETE",
+            "/maintenance/databases/forged".to_string(),
+            vec![],
+        ),
+        (
+            "DELETE",
+            "/maintenance/collections/shop/forged".to_string(),
+            vec![],
+        ),
+        (
+            "POST",
+            "/backup/archive".to_string(),
+            vec![("output_path", "/backups/forged.tar.gz")],
+        ),
+        (
+            "POST",
+            "/backup/restore-archive".to_string(),
+            vec![
+                ("archive_path", "/backups/forged.tar.gz"),
+                ("target_dir", "/restore/forged"),
+            ],
+        ),
+        (
+            "POST",
+            "/backup/base-snapshot".to_string(),
+            vec![("archive_dir", "/pitr/forged")],
+        ),
     ]
 }
 
@@ -4415,6 +4642,26 @@ fn an_address_asked_with_a_method_it_does_not_take_is_405_and_names_the_ones_it_
         ("PUT", "/roles/admin/auditor", "POST, DELETE"),
         ("POST", "/roles/admin/auditor/edit", "GET, HEAD"),
         ("DELETE", "/roles/admin/auditor/drop-confirm", "GET, HEAD"),
+        ("POST", "/maintenance", "GET, HEAD"),
+        ("GET", "/maintenance/fsync", "POST"),
+        ("DELETE", "/maintenance/prune-oplog", "POST"),
+        ("GET", "/maintenance/prune-ttl", "POST"),
+        ("GET", "/maintenance/validate", "POST"),
+        ("PUT", "/maintenance/compact", "POST"),
+        ("GET", "/maintenance/databases/shop", "DELETE"),
+        ("POST", "/maintenance/databases/shop", "DELETE"),
+        (
+            "POST",
+            "/maintenance/databases/shop/drop-confirm",
+            "GET, HEAD",
+        ),
+        ("POST", "/maintenance/drop-collection", "GET, HEAD"),
+        ("GET", "/maintenance/collections/shop/orders", "DELETE"),
+        ("POST", "/maintenance/collections/shop/orders", "DELETE"),
+        ("POST", "/backup", "GET, HEAD"),
+        ("GET", "/backup/archive", "POST"),
+        ("DELETE", "/backup/restore-archive", "POST"),
+        ("GET", "/backup/base-snapshot", "POST"),
     ] {
         let request = Request::new(method, url)
             .with_header("X-Admin-Token", TOKEN)
@@ -8320,4 +8567,903 @@ fn a_role_is_changed_and_dropped_and_a_hostile_name_is_text() {
         assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
         assert!(refused.body_text().contains("not found"), "{url}");
     }
+}
+
+// ------------------------------------------- slice 8: maintenance, backup --
+
+/// The commands of the maintenance and backup pages that were run, each
+/// without what a connection adds to it.
+fn maintenance_run(fake: &Fake) -> Vec<Document> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| {
+            name.starts_with("secantusAdmin.")
+                || ["fsync", "validate", "compact", "drop", "dropDatabase"].contains(&name.as_str())
+        })
+        .map(|(_, command)| command.clone())
+        .collect()
+}
+
+/// The notice the page at a reply's `Location` (or `HX-Redirect`) shows.
+fn notice_after(app: &App, response: &Response, header: &str, page: &str) -> String {
+    let location = response
+        .header(header)
+        .unwrap_or_else(|| panic!("no {header}: {}", response.body_text()))
+        .to_string();
+    assert!(
+        location.starts_with(&format!("{page}?notice=")),
+        "{location}"
+    );
+    assert!(
+        location.is_ascii() && !location.contains([' ', '<', '>', '"', '\'', '\r', '\n']),
+        "{location}"
+    );
+    let after = app.handle(&authed(&location));
+    assert_eq!(after.status, 200);
+    let html = after.body_text();
+    assert_chrome(&html);
+    unescape(between(&html, "<div class=\"notice\">", "</div>"))
+}
+
+fn errors_on(html: &str) -> Vec<String> {
+    html.split("<div class=\"error\">")
+        .skip(1)
+        .map(|rest| unescape(rest.split("</div>").next().unwrap()))
+        .collect()
+}
+
+/// What an `<input name=...>` of a page holds.
+fn input_value(html: &str, name: &str) -> String {
+    let field = between(html, &format!("name=\"{name}\""), ">");
+    match field.split("value=\"").nth(1) {
+        Some(rest) => unescape(rest.split('"').next().unwrap()),
+        None => String::new(),
+    }
+}
+
+#[test]
+fn the_maintenance_page_offers_each_command_and_runs_none() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        (HOSTILE_DB, "c", numbered(1)),
+    ]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/maintenance"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("class=\"nav-current\">Maintenance</a>"));
+    // Each plain form carries the token; each address is a POST's.
+    for action in [
+        "/maintenance/fsync",
+        "/maintenance/prune-oplog",
+        "/maintenance/prune-ttl",
+        "/maintenance/validate",
+    ] {
+        let form = between(&html, &format!("action=\"{action}\""), "</form>");
+        assert!(
+            form.contains("name=\"admin_token\" value=\"test-token\""),
+            "{action}"
+        );
+    }
+    assert!(html.contains("formaction=\"/maintenance/compact\""));
+    // The databases the server lists, each with its drop behind a modal;
+    // a name that is markup is text, and one encoded segment of an address.
+    assert_no_markup_from_names(&html);
+    let gets = hx_gets(&html);
+    assert_eq!(
+        gets,
+        [
+            "/maintenance/databases/%3Cscript%3Ealert%28%27db%27%29%3C%2Fscript%3E/drop-confirm",
+            "/maintenance/databases/shop/drop-confirm",
+            "/maintenance/drop-collection",
+        ]
+    );
+    assert!(!html.contains("hx-delete"));
+    // Looking at the page runs nothing but the listing.
+    let seen: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.0.clone())
+        .collect();
+    assert_eq!(seen, ["listDatabases"]);
+}
+
+#[test]
+fn fsync_and_the_prunes_are_one_command_each_and_say_what_the_server_answered() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    *fake.pruned.lock().unwrap() = (1, 12);
+    let app = app(&fake);
+    for (action, command, notice) in [
+        (
+            "fsync",
+            doc! {"fsync": 1},
+            "Checkpoint taken: fsync answered numFiles 1.",
+        ),
+        (
+            "prune-oplog",
+            doc! {"secantusAdmin.pruneOplog": 1},
+            "Pruned 1 entry from the oplog.",
+        ),
+        (
+            "prune-ttl",
+            doc! {"secantusAdmin.pruneTtl": 1},
+            "Deleted 12 expired documents.",
+        ),
+    ] {
+        fake.seen.lock().unwrap().clear();
+        let response = app.handle(&form(&format!("/maintenance/{action}"), &[]));
+        assert_eq!(response.status, 303, "{action}: {}", response.body_text());
+        assert_eq!(maintenance_run(&fake), [command], "{action}");
+        assert_eq!(
+            notice_after(&app, &response, "Location", "/maintenance"),
+            notice,
+            "{action}"
+        );
+    }
+    // Refused: the server's words on the page, and nothing reported done.
+    fake.fault(
+        "secantusAdmin.pruneOplog",
+        Fault::Refuse("the oplog is <busy> & 'locked'"),
+    );
+    let refused = app.handle(&form("/maintenance/prune-oplog", &[]));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(errors_on(&html), ["the oplog is <busy> & 'locked'"]);
+    assert!(!html.contains("<busy>") && !html.contains("class=\"notice\""));
+    assert_eq!(refused.header("Location"), None);
+}
+
+#[test]
+fn validate_and_compact_show_the_servers_reply_for_the_collection_named() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(3)),
+        ("shop", "broken", numbered(1)),
+        (HOSTILE_DB, HOSTILE_COLL, numbered(1)),
+    ]);
+    let app = app(&fake);
+    let valid = app.handle(&form(
+        "/maintenance/validate",
+        &[("db", "shop"), ("coll", "orders"), ("force", "true")],
+    ));
+    assert_eq!(valid.status, 200, "{}", valid.body_text());
+    // `force` is compact's: validate is sent without it.
+    assert_eq!(maintenance_run(&fake), [doc! {"validate": "orders"}]);
+    let html = valid.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("<span class=\"badge\">valid</span>"));
+    let reply: serde_json::Value = serde_json::from_str(&unescape(between(
+        &html,
+        "<pre class=\"doc-body\" id=\"tool-result\">",
+        "</pre>",
+    )))
+    .unwrap();
+    assert_eq!(reply["valid"], true);
+    assert_eq!(reply["ns"], "shop.orders");
+    // Canonical Extended JSON: a number says its type.
+    assert_eq!(reply["nrecords"]["$numberInt"], "3");
+    // What was typed stays in the form.
+    assert_eq!(input_value(&html, "db"), "shop");
+    assert_eq!(input_value(&html, "coll"), "orders");
+
+    // A collection the server finds fault with: its verdict, and what it
+    // found as text.
+    let broken = app
+        .handle(&form(
+            "/maintenance/validate",
+            &[("db", "shop"), ("coll", "broken")],
+        ))
+        .body_text();
+    assert!(broken.contains("<span class=\"badge badge-error\">not valid</span>"));
+    assert!(!broken.contains("<b>an error"));
+    assert!(unescape(&broken).contains("<b>an error the server found</b>"));
+
+    // Refused by the server, in its words; the names as typed, as text.
+    let missing = app.handle(&form(
+        "/maintenance/validate",
+        &[("db", HOSTILE_DB), ("coll", "<i>nope</i>")],
+    ));
+    assert_eq!(missing.status, 400);
+    let html = missing.body_text();
+    assert_eq!(
+        errors_on(&html),
+        [format!(
+            "Collection '{HOSTILE_DB}.<i>nope</i>' does not exist to validate."
+        )]
+    );
+    assert!(!html.contains("<i>nope</i>") && !html.contains("id=\"tool-result\""));
+    assert_no_markup_from_names(&html);
+    assert_eq!(input_value(&html, "db"), HOSTILE_DB);
+    assert_eq!(input_value(&html, "coll"), "<i>nope</i>");
+
+    // A hostile namespace that exists: its reply is text too.
+    let hostile = app.handle(&form(
+        "/maintenance/validate",
+        &[("db", HOSTILE_DB), ("coll", HOSTILE_COLL)],
+    ));
+    assert_eq!(hostile.status, 200);
+    assert_no_markup_from_names(&hostile.body_text());
+    assert_eq!(
+        fake.ran("validate").last().unwrap().get_str("validate"),
+        Ok(HOSTILE_COLL)
+    );
+
+    // Compact: this server is a replica-set primary, which refuses without
+    // `force`, as mongod's does. The box sends it.
+    fake.seen.lock().unwrap().clear();
+    let refused = app.handle(&form(
+        "/maintenance/compact",
+        &[("db", "shop"), ("coll", "orders")],
+    ));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert!(
+        errors_on(&html)[0].starts_with("will not run compact on an active replica set primary")
+    );
+    assert!(!html.contains("name=\"force\" value=\"true\" checked"));
+    let forced = app.handle(&form(
+        "/maintenance/compact",
+        &[("db", "shop"), ("coll", "orders"), ("force", "true")],
+    ));
+    assert_eq!(forced.status, 200);
+    let html = forced.body_text();
+    assert!(html.contains("name=\"force\" value=\"true\" checked"));
+    assert!(html.contains("<code>compact</code> of <code>shop.orders</code>"));
+    assert!(!html.contains(">valid</span>"));
+    let reply: serde_json::Value = serde_json::from_str(&unescape(between(
+        &html,
+        "<pre class=\"doc-body\" id=\"tool-result\">",
+        "</pre>",
+    )))
+    .unwrap();
+    assert_eq!(reply["bytesFreed"]["$numberLong"], "4096");
+    assert_eq!(
+        maintenance_run(&fake),
+        [
+            doc! {"compact": "orders"},
+            doc! {"compact": "orders", "force": true}
+        ]
+    );
+
+    // Nothing named: said by the page, and nothing is sent.
+    fake.seen.lock().unwrap().clear();
+    for fields in [
+        vec![("db", "shop")],
+        vec![("coll", "orders")],
+        vec![("db", ""), ("coll", "")],
+    ] {
+        for tool in ["validate", "compact"] {
+            let response = app.handle(&form(&format!("/maintenance/{tool}"), &fields));
+            assert_eq!(response.status, 400);
+            assert_eq!(
+                errors_on(&response.body_text()),
+                ["A database and a collection are required."]
+            );
+        }
+    }
+    assert!(maintenance_run(&fake).is_empty());
+}
+
+#[test]
+fn a_database_is_dropped_behind_its_typed_name() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        ("shop", "items", numbered(1)),
+        ("hr", "people", numbered(1)),
+        (HOSTILE_DB, HOSTILE_COLL, numbered(1)),
+    ]);
+    let app = app(&fake);
+    let page = app.handle(&authed("/maintenance")).body_text();
+    let confirm = hx_gets(&page)
+        .into_iter()
+        .find(|url| url.contains("%3Cscript"))
+        .unwrap();
+    let modal = fragment(&app, &confirm);
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert_no_markup_from_names(&html);
+    assert!(!html.contains("<aside"));
+    // What must be typed is data, never part of a script expression.
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        HOSTILE_DB
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    for expression in html
+        .split("x-data=\"")
+        .skip(1)
+        .chain(html.split("hx-on::after-request=\"").skip(1))
+    {
+        let expression = expression.split('"').next().unwrap();
+        assert!(!expression.contains("alert"), "{expression}");
+    }
+    // The modal itself runs nothing.
+    assert!(maintenance_run(&fake).is_empty());
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    assert_eq!(
+        delete,
+        "/maintenance/databases/%3Cscript%3Ealert%28%27db%27%29%3C%2Fscript%3E"
+    );
+    let dropped = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(dropped.body_text(), "");
+    assert_eq!(dropped.header("HX-Refresh"), None);
+    assert_eq!(
+        notice_after(&app, &dropped, "HX-Redirect", "/maintenance"),
+        format!("dropDatabase run on {HOSTILE_DB}: the server answered ok.")
+    );
+    assert_eq!(maintenance_run(&fake), [doc! {"dropDatabase": 1}]);
+    let left: Vec<String> = fake
+        .data
+        .lock()
+        .unwrap()
+        .keys()
+        .map(|k| k.0.clone())
+        .collect();
+    assert_eq!(left, ["hr", "shop", "shop"]);
+
+    // Refused by the server: its words, in the modal, and no redirect.
+    let refused = app.handle(&htmx("DELETE", "/maintenance/databases/admin", &[]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(
+        errors_on(&refused.body_text()),
+        ["Dropping the 'admin' database is prohibited."]
+    );
+    // A name with a slash in it is one segment, decoded once.
+    let slashed = app.handle(&htmx("DELETE", "/maintenance/databases/a%2Fb%252F", &[]));
+    assert_eq!(slashed.status, 200);
+    assert_eq!(
+        notice_after(&app, &slashed, "HX-Redirect", "/maintenance"),
+        "dropDatabase run on a/b%2F: the server answered ok."
+    );
+}
+
+#[test]
+fn a_collection_is_dropped_behind_its_typed_namespace() {
+    let fake = Fake::with(&[
+        ("shop", "orders", numbered(2)),
+        ("shop", "items", numbered(1)),
+        (HOSTILE_DB, HOSTILE_COLL, numbered(1)),
+    ]);
+    let app = app(&fake);
+    let enc = |text: &str| {
+        percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    // The form asks for the modal with the two names as its query.
+    let modal = fragment(
+        &app,
+        &format!(
+            "/maintenance/drop-collection?db={}&coll={}",
+            enc(HOSTILE_DB),
+            enc(HOSTILE_COLL)
+        ),
+    );
+    assert_eq!(modal.status, 200);
+    let html = modal.body_text();
+    assert_no_markup_from_names(&html);
+    assert_eq!(
+        unescape(between(&html, "data-confirm=\"", "\"")),
+        format!("{HOSTILE_DB}.{HOSTILE_COLL}")
+    );
+    assert!(html.contains("x-bind:disabled=\"confirm !== $root.dataset.confirm\""));
+    let delete = between(&html, "hx-delete=\"", "\"").to_string();
+    assert!(
+        delete.starts_with("/maintenance/collections/%3Cscript")
+            && delete.matches('/').count() == 4,
+        "{delete}"
+    );
+    assert!(maintenance_run(&fake).is_empty());
+    let dropped = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(dropped.status, 200, "{}", dropped.body_text());
+    assert_eq!(dropped.header("HX-Refresh"), None);
+    assert_eq!(
+        notice_after(&app, &dropped, "HX-Redirect", "/maintenance"),
+        format!("Dropped collection {HOSTILE_DB}.{HOSTILE_COLL}.")
+    );
+    assert_eq!(maintenance_run(&fake), [doc! {"drop": HOSTILE_COLL}]);
+    assert_eq!(fake.data.lock().unwrap().len(), 2);
+    // The same again: the server answers ok for a collection that is not
+    // there, and the page says that nothing was dropped.
+    let again = app.handle(&htmx("DELETE", &delete, &[]));
+    assert_eq!(
+        notice_after(&app, &again, "HX-Redirect", "/maintenance"),
+        format!(
+            "There was no collection {HOSTILE_DB}.{HOSTILE_COLL} to drop: the server dropped nothing."
+        )
+    );
+    assert_eq!(fake.data.lock().unwrap().len(), 2);
+
+    // A modal asked for without a name is an error modal, and a drop the
+    // server refuses is one too.
+    for url in [
+        "/maintenance/drop-collection",
+        "/maintenance/drop-collection?db=shop",
+        "/maintenance/drop-collection?db=&coll=orders",
+    ] {
+        let response = fragment(&app, url);
+        assert_eq!(response.status, 400, "{url}");
+        assert_eq!(response.header("HX-Retarget"), Some("#modal"), "{url}");
+        assert!(response
+            .body_text()
+            .contains("A database and a collection are required."));
+    }
+    fake.fault("drop", Fault::Refuse("can't drop <that> collection"));
+    let refused = app.handle(&htmx("DELETE", "/maintenance/collections/shop/orders", &[]));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(
+        errors_on(&refused.body_text()),
+        ["can't drop <that> collection"]
+    );
+    assert_eq!(stored(&fake, "shop", "orders").len(), 2);
+}
+
+#[test]
+fn the_backup_page_asks_the_server_nothing_and_says_whose_paths_these_are() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let response = app.handle(&authed("/backup"));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains("class=\"nav-current\">Backup</a>"));
+    assert!(fake.seen.lock().unwrap().is_empty());
+    assert!(html.contains(
+        "on the machine the server runs\n  on</strong>, not on the one this browser is on"
+    ));
+    for action in [
+        "/backup/archive",
+        "/backup/restore-archive",
+        "/backup/base-snapshot",
+    ] {
+        let form = between(&html, &format!("action=\"{action}\""), "</form>");
+        assert!(
+            form.contains("name=\"admin_token\" value=\"test-token\""),
+            "{action}"
+        );
+        assert!(html.contains(&format!("method=\"post\" action=\"{action}\"")));
+    }
+    // A restore to a point in time is not a button: the page says what is
+    // run instead, and offers nothing that would pretend to.
+    let pitr = between(&html, "id=\"pitr-restore\"", "</div>");
+    assert!(pitr.contains("secantusd-mdb restore --source SOURCE --target-dir NEW_DIRECTORY"));
+    assert!(!pitr.contains("<form") && !pitr.contains("<button"));
+    assert!(!html.contains("restoreToTimestamp") && !html.contains("mongodump"));
+    // No field is filled with a path of the console's own invention.
+    for name in [
+        "output_path",
+        "archive_path",
+        "target_dir",
+        "archive_dir",
+        "confirm_target",
+    ] {
+        assert_eq!(input_value(&html, name), "", "{name}");
+    }
+}
+
+/// A path nobody should have typed: every character in it is passed on.
+const HOSTILE_PATH: &str = " ../..\\C:/back ups/<img src=x onerror=alert(1)>'\"&;$(id)`x`.tar.gz ";
+
+#[test]
+fn a_backup_archive_is_the_servers_command_with_the_path_as_typed() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let written = app.handle(&form("/backup/archive", &[("output_path", HOSTILE_PATH)]));
+    assert_eq!(written.status, 303, "{}", written.body_text());
+    // The command and nothing else: no path is looked at before or after.
+    let seen: Vec<Document> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.1.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        [doc! {"secantusAdmin.backupArchive": 1, "outputPath": HOSTILE_PATH}]
+    );
+    let location = written.header("Location").unwrap().to_string();
+    let after = app.handle(&authed(&location)).body_text();
+    assert!(!after.contains("<img src=x"));
+    assert_eq!(
+        notice_after(&app, &written, "Location", "/backup"),
+        format!("Backup archive written to {HOSTILE_PATH} (2.0 KB, 2048 bytes).")
+    );
+
+    // Refused: the server's words, and the path still in its field.
+    let refused = app.handle(&form(
+        "/backup/archive",
+        &[("output_path", "/no-such-dir/<b>x</b>.tar.gz")],
+    ));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        errors_on(&html),
+        ["create_archive: No such file or directory (os error 2)"]
+    );
+    assert!(!html.contains("<b>x</b>") && !html.contains("class=\"notice\""));
+    assert_eq!(
+        input_value(&html, "output_path"),
+        "/no-such-dir/<b>x</b>.tar.gz"
+    );
+    // No path: the server says what it needs.
+    let empty = app.handle(&form("/backup/archive", &[]));
+    assert_eq!(empty.status, 400);
+    assert_eq!(
+        errors_on(&empty.body_text()),
+        ["secantusAdmin.backupArchive requires outputPath: <string>"]
+    );
+    // Longer than any path: refused by the console, and nothing is sent.
+    fake.seen.lock().unwrap().clear();
+    let long = "p".repeat(4097);
+    let too_long = app.handle(&form("/backup/archive", &[("output_path", &long)]));
+    assert_eq!(too_long.status, 400);
+    assert_eq!(
+        errors_on(&too_long.body_text()),
+        ["The archive's path is longer than 4096 bytes."]
+    );
+    assert!(fake.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_archive_is_extracted_where_the_form_says_and_over_files_only_when_asked_twice() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let archive = "/backups/a b.tar.gz";
+    let target = "/restore/<b>new</b> 'dir'";
+    // No such archive: the server's words, and what was typed.
+    let missing = app.handle(&form(
+        "/backup/restore-archive",
+        &[("archive_path", archive), ("target_dir", target)],
+    ));
+    assert_eq!(missing.status, 400);
+    let html = missing.body_text();
+    assert_eq!(
+        errors_on(&html),
+        [format!("restoreArchive: archive not found: {archive}")]
+    );
+    assert!(!html.contains("<b>new</b>"));
+    assert_eq!(input_value(&html, "archive_path"), archive);
+    assert_eq!(input_value(&html, "target_dir"), target);
+    assert_eq!(input_value(&html, "confirm_target"), "");
+
+    assert_eq!(
+        app.handle(&form("/backup/archive", &[("output_path", archive)]))
+            .status,
+        303
+    );
+    fake.seen.lock().unwrap().clear();
+    let extracted = app.handle(&form(
+        "/backup/restore-archive",
+        &[("archive_path", archive), ("target_dir", target)],
+    ));
+    assert_eq!(extracted.status, 303, "{}", extracted.body_text());
+    assert_eq!(
+        maintenance_run(&fake),
+        [doc! {
+            "secantusAdmin.restoreArchive": 1,
+            "archivePath": archive,
+            "targetDir": target,
+            "allowExisting": false,
+        }]
+    );
+    assert_eq!(
+        notice_after(&app, &extracted, "Location", "/backup"),
+        format!(
+            "Extracted 7 files from {archive} into {target}. This server is unchanged: to serve \
+             what was extracted, start a server with --storage-path set to that directory."
+        )
+    );
+    // The directory is no longer empty: the server refuses.
+    let again = app.handle(&form(
+        "/backup/restore-archive",
+        &[("archive_path", archive), ("target_dir", target)],
+    ));
+    assert_eq!(again.status, 400);
+    assert_eq!(
+        errors_on(&again.body_text()),
+        [format!(
+            "restoreArchive: target directory is not empty (pass allowExisting=true to overlay): \
+             {target}"
+        )]
+    );
+
+    // Over what is there: only with the box and the directory typed a
+    // second time, exactly. Otherwise nothing is sent.
+    fake.seen.lock().unwrap().clear();
+    for confirm in ["", "/restore/<b>new</b> 'dir' ", "/restore"] {
+        let unconfirmed = app.handle(&form(
+            "/backup/restore-archive",
+            &[
+                ("archive_path", archive),
+                ("target_dir", target),
+                ("allow_existing", "true"),
+                ("confirm_target", confirm),
+            ],
+        ));
+        assert_eq!(unconfirmed.status, 400, "{confirm:?}");
+        let html = unconfirmed.body_text();
+        assert!(errors_on(&html)[0].starts_with("To extract over a directory that is not empty"));
+        assert!(html.contains("name=\"allow_existing\" value=\"true\" checked"));
+        assert_eq!(input_value(&html, "confirm_target"), "");
+    }
+    assert!(maintenance_run(&fake).is_empty());
+    // The second typing without the box is not asked for and changes
+    // nothing: the server still refuses.
+    let no_box = app.handle(&form(
+        "/backup/restore-archive",
+        &[
+            ("archive_path", archive),
+            ("target_dir", target),
+            ("confirm_target", target),
+        ],
+    ));
+    assert_eq!(no_box.status, 400);
+    assert_eq!(
+        maintenance_run(&fake)[0].get_bool("allowExisting"),
+        Ok(false)
+    );
+    let over = app.handle(&form(
+        "/backup/restore-archive",
+        &[
+            ("archive_path", archive),
+            ("target_dir", target),
+            ("allow_existing", "true"),
+            ("confirm_target", target),
+        ],
+    ));
+    assert_eq!(over.status, 303, "{}", over.body_text());
+    assert_eq!(
+        maintenance_run(&fake)[1],
+        doc! {
+            "secantusAdmin.restoreArchive": 1,
+            "archivePath": archive,
+            "targetDir": target,
+            "allowExisting": true,
+        }
+    );
+}
+
+#[test]
+fn a_base_snapshot_is_taken_into_the_directory_named() {
+    let fake = Fake::with(&[("shop", "orders", numbered(2))]);
+    let app = app(&fake);
+    let dir = "/pitr/<i>archive</i>";
+    let taken = app.handle(&form("/backup/base-snapshot", &[("archive_dir", dir)]));
+    assert_eq!(taken.status, 303, "{}", taken.body_text());
+    assert_eq!(
+        maintenance_run(&fake),
+        [doc! {"secantusAdmin.archiveBaseSnapshot": 1, "archiveDir": dir}]
+    );
+    assert_eq!(
+        notice_after(&app, &taken, "Location", "/backup"),
+        format!(
+            "Base snapshot written to {dir}/base-00000000000000000042.tar.gz (1.0 KB, 1024 bytes)."
+        )
+    );
+    let empty = app.handle(&form("/backup/base-snapshot", &[("archive_dir", "")]));
+    assert_eq!(empty.status, 400);
+    assert_eq!(
+        errors_on(&empty.body_text()),
+        ["secantusAdmin.archiveBaseSnapshot requires archiveDir: <string>"]
+    );
+    fake.fault(
+        "secantusAdmin.archiveBaseSnapshot",
+        Fault::Refuse("archive_base_snapshot: <denied>"),
+    );
+    let refused = app.handle(&form("/backup/base-snapshot", &[("archive_dir", dir)]));
+    assert_eq!(refused.status, 400);
+    let html = refused.body_text();
+    assert_eq!(errors_on(&html), ["archive_base_snapshot: <denied>"]);
+    assert!(!html.contains("<i>archive</i>") && !html.contains("<denied>"));
+    assert_eq!(input_value(&html, "archive_dir"), dir);
+}
+
+/// Wait until the fake's slow command has started waiting.
+fn wait_until_held(fake: &Fake) {
+    let (state, changed) = &fake.hold;
+    let mut state = state.lock().unwrap();
+    while !state.0 {
+        state = changed.wait(state).unwrap();
+    }
+}
+
+fn let_go(fake: &Fake) {
+    let (state, changed) = &fake.hold;
+    *state.lock().unwrap() = (false, true);
+    changed.notify_all();
+}
+
+#[test]
+fn a_command_that_takes_long_holds_up_none_of_its_sessions_other_pages() {
+    for (url, fields, command) in [
+        (
+            "/backup/archive",
+            vec![("output_path", "/backups/slow.tar.gz")],
+            "secantusAdmin.backupArchive",
+        ),
+        (
+            "/backup/base-snapshot",
+            vec![("archive_dir", "/pitr")],
+            "secantusAdmin.archiveBaseSnapshot",
+        ),
+        (
+            "/maintenance/validate",
+            vec![("db", "shop"), ("coll", "orders")],
+            "validate",
+        ),
+        (
+            "/maintenance/compact",
+            vec![("db", "shop"), ("coll", "orders"), ("force", "true")],
+            "compact",
+        ),
+        ("/maintenance/fsync", vec![], "fsync"),
+        ("/maintenance/prune-ttl", vec![], "secantusAdmin.pruneTtl"),
+    ] {
+        // With access control: one session, whose pages take turns on one
+        // connection. The slow command must not have that connection.
+        let fake = shop_and_hr();
+        let app = Arc::new(app(&fake));
+        let root = log_in(&app, "root", "root-pw");
+        let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+        *fake.slow.lock().unwrap() = Some(command.to_string());
+        let slow = {
+            let (app, cookies, fields) = (app.clone(), cookies.clone(), fields.clone());
+            std::thread::spawn(move || {
+                app.handle(&form(url, &fields).with_header("Cookie", &cookies))
+            })
+        };
+        wait_until_held(&fake);
+        // The same session's pages answer meanwhile. Asked from a thread
+        // of their own, so that a console that waited would fail here and
+        // not hang the test.
+        let (tell, told) = std::sync::mpsc::channel();
+        let others = {
+            let (app, root) = (app.clone(), root.clone());
+            std::thread::spawn(move || {
+                for page in [
+                    "/db",
+                    "/db/shop/orders",
+                    "/maintenance",
+                    "/backup",
+                    "/users",
+                ] {
+                    tell.send((page, app.handle(&visit(page, &root)).status))
+                        .unwrap();
+                }
+            })
+        };
+        for _ in 0..5 {
+            let (page, status) = told
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{command}: the session's pages waited for it"));
+            assert_eq!(status, 200, "{command}: {page}");
+        }
+        others.join().unwrap();
+        assert!(!slow.is_finished(), "{command}");
+        let_go(&fake);
+        let response = slow.join().unwrap();
+        assert!(
+            response.status == 303 || response.status == 200,
+            "{command}: {}",
+            response.body_text()
+        );
+        // It ran as the session's user, on a connection of that user's.
+        assert_eq!(fake.ran(command).len(), 1, "{command}");
+    }
+}
+
+#[test]
+fn with_access_control_maintenance_and_backup_are_the_users_own_commands() {
+    let fake = shop_and_hr();
+    let app = app(&fake);
+    // No session: the login, whatever the token.
+    for url in [
+        "/maintenance",
+        "/backup",
+        "/maintenance/databases/shop/drop-confirm",
+    ] {
+        let response = app.handle(&authed(url).with_header("Cookie", TOKEN_COOKIE));
+        assert_eq!(response.status, 303, "{url}");
+        assert_eq!(response.header("Location"), Some("/login"), "{url}");
+    }
+    let reader = log_in(&app, "reader", "reader-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={reader}");
+    // The pages themselves: the maintenance page lists the databases the
+    // server lists for this user, and the backup page asks nothing.
+    let page = app.handle(&visit("/maintenance", &reader));
+    assert_eq!(page.status, 200);
+    let html = page.body_text();
+    assert!(html.contains("reader@admin"));
+    assert_eq!(
+        hx_gets(&html),
+        [
+            "/maintenance/databases/shop/drop-confirm",
+            "/maintenance/drop-collection"
+        ]
+    );
+    let backup = app.handle(&visit("/backup", &reader));
+    assert_eq!(backup.status, 200);
+    assert!(backup.body_text().contains("(<code>reader@admin</code>)"));
+
+    // Each thing `reader` may not do is the server's refusal, with a 403,
+    // on the page it was asked from, with what was typed still there.
+    let before = maintenance_run(&fake).len();
+    let refused = app.handle(
+        &form(
+            "/backup/archive",
+            &[("output_path", "/backups/<b>mine</b>.tar.gz")],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    let html = refused.body_text();
+    assert_chrome(&html);
+    assert_eq!(
+        errors_on(&html),
+        ["not authorized on admin to execute command { secantusAdmin.backupArchive: 1 }"]
+    );
+    assert_eq!(
+        input_value(&html, "output_path"),
+        "/backups/<b>mine</b>.tar.gz"
+    );
+    assert!(!html.contains("<b>mine</b>"));
+    let refused = app.handle(
+        &form(
+            "/maintenance/validate",
+            &[("db", "shop"), ("coll", "orders")],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    assert_eq!(
+        errors_on(&refused.body_text()),
+        ["not authorized on shop to execute command { validate: 1 }"]
+    );
+    let refused = app.handle(
+        &htmx("DELETE", "/maintenance/databases/shop", &[]).with_header("Cookie", &cookies),
+    );
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.header("HX-Retarget"), Some("#modal"));
+    assert_eq!(refused.header("HX-Redirect"), None);
+    assert_eq!(stored(&fake, "shop", "orders").len(), 3);
+    // The server was asked each time, as `reader`: the console decided
+    // nothing itself.
+    assert_eq!(maintenance_run(&fake).len(), before + 3);
+    assert!(fake.files.lock().unwrap().is_empty());
+
+    // `root` may.
+    let root = log_in(&app, "root", "root-pw");
+    let cookies = format!("{TOKEN_COOKIE}; {SESSION}={root}");
+    let written = app.handle(
+        &form(
+            "/backup/archive",
+            &[("output_path", "/backups/root.tar.gz")],
+        )
+        .with_header("Cookie", &cookies),
+    );
+    assert_eq!(written.status, 303, "{}", written.body_text());
+    assert_eq!(
+        fake.files.lock().unwrap().keys().collect::<Vec<_>>(),
+        ["/backups/root.tar.gz"]
+    );
+    let dropped = app.handle(
+        &htmx("DELETE", "/maintenance/collections/shop/orders", &[])
+            .with_header("Cookie", &cookies),
+    );
+    assert_eq!(dropped.status, 200);
+    assert!(dropped
+        .header("HX-Redirect")
+        .unwrap()
+        .starts_with("/maintenance?notice=Dropped"));
+    assert!(stored(&fake, "shop", "orders").is_empty());
 }

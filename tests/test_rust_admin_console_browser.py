@@ -1459,3 +1459,242 @@ def test_under_auth_the_operations_pages_are_refused_and_a_user_drops_itself(
         finally:
             if root.admin.command("usersInfo", "browser-boss")["users"]:
                 root.admin.command("dropUser", "browser-boss")
+
+
+# --- slice 8: maintenance and backup ---------------------------------------
+
+#: A database name that would end a quoted string in a script expression.
+HOSTILE_DB = "x'||(__pwned=1)||'<b>"
+#: A collection name that is script and markup.
+HOSTILE_COLLECTION = 'x\' || (window.__pwned = 1) || \'"<img src=x onerror="window.__pwned=2">'
+
+
+def submit(tab: Tab, button: Any) -> int:
+    """Press a plain form's button; the status of the page that comes back
+    (after the redirect, if the form was carried out)."""
+    with tab.page.expect_navigation() as arrived:
+        button.click()
+    status: int = arrived.value.status
+    return status
+
+
+def notice(tab: Tab) -> str:
+    return " ".join(tab.page.locator("div.notice").text_content().split())
+
+
+def errors(tab: Tab) -> list[str]:
+    return [" ".join(text.split()) for text in tab.page.locator("div.error").all_text_contents()]
+
+
+def test_the_maintenance_buttons_run_their_commands(tab: Tab, console: Server) -> None:
+    page = tab.page
+    open_console(tab, console, "/maintenance")
+    assert page.locator("aside a.nav-current").text_content() == "Maintenance"
+    for button, path, said in (
+        ("Force checkpoint (fsync)", "/maintenance/fsync", "Checkpoint taken: fsync answered"),
+        ("Prune oplog", "/maintenance/prune-oplog", "Pruned "),
+        ("Prune TTL", "/maintenance/prune-ttl", "Deleted "),
+    ):
+        assert submit(tab, page.get_by_role("button", name=button)) == 200
+        assert notice(tab).startswith(said), button
+        assert page.url.startswith(f"{console.base}/maintenance?notice=")
+        assert tab.writes[-1] == ("POST", path, 303), tab.writes
+    # The token went in the form, where the page put it.
+    assert all("x-admin-token" not in headers for headers in tab.write_headers)
+
+    # A collection of this test's own: others in this file change `shop`.
+    things = console.client["upkeep-tools"]["things"]
+    things.drop()
+    things.insert_many([{"_id": i} for i in range(4)])
+    tools = page.locator("#collection-tools")
+    tools.locator("input[name=db]").fill("upkeep-tools")
+    tools.locator("input[name=coll]").fill("things")
+    assert submit(tab, tools.get_by_role("button", name="Validate")) == 200
+    assert page.locator("#tool-result-title .badge").text_content() == "valid"
+    reply = json.loads(page.locator("#tool-result").text_content())
+    assert reply["valid"] is True and reply["ns"] == "upkeep-tools.things"
+    assert reply["nrecords"] in ({"$numberLong": "4"}, {"$numberInt": "4"})
+    # The form keeps what was typed. Compact is refused until it is forced.
+    tools = page.locator("#collection-tools")
+    assert tools.locator("input[name=coll]").input_value() == "things"
+    assert submit(tab, tools.get_by_role("button", name="Compact")) == 400
+    assert errors(tab)[0].startswith("will not run compact on an active replica set primary")
+    assert page.locator("#tool-result").count() == 0
+    tools = page.locator("#collection-tools")
+    tools.locator("input[name=force]").check()
+    assert submit(tab, tools.get_by_role("button", name="Compact")) == 200
+    assert "bytesFreed" in json.loads(page.locator("#tool-result").text_content())
+    assert page.locator("#collection-tools input[name=force]").is_checked()
+
+    # A name that is markup is shown, in the field and in the refusal, as text.
+    tools = page.locator("#collection-tools")
+    tools.locator("input[name=coll]").fill(HOSTILE_COLLECTION)
+    assert submit(tab, tools.get_by_role("button", name="Validate")) == 400
+    assert HOSTILE_COLLECTION in errors(tab)[0]
+    assert page.locator("#collection-tools input[name=coll]").input_value() == HOSTILE_COLLECTION
+    not_pwned(tab)
+    assert things.count_documents({}) == 4
+
+
+def test_a_database_is_dropped_behind_its_typed_name(tab: Tab, console: Server) -> None:
+    page = tab.page
+    console.client[HOSTILE_DB]["c"].insert_one({"_id": 1})
+    open_console(tab, console, "/maintenance")
+    its = page.locator("#maintenance-databases tbody tr", has_text=HOSTILE_DB)
+    its.get_by_role("button", name="Drop database").click()
+    page.locator("#modal .confirm-input").wait_for()
+    assert HOSTILE_DB in page.locator("#modal").text_content()
+    page.locator("#modal").get_by_role("button", name="Cancel").click()
+    page.locator("#modal .confirm-input").wait_for(state="detached")
+    assert tab.writes == [] and HOSTILE_DB in console.client.list_database_names()
+
+    its.get_by_role("button", name="Drop database").click()
+    drop = confirm_behind(tab, HOSTILE_DB, "Drop database")
+    with page.expect_navigation(url=re.compile(r"/maintenance\?notice=")):
+        drop.click()
+    assert notice(tab) == f"dropDatabase run on {HOSTILE_DB}: the server answered ok."
+    assert len(tab.writes) == 1 and tab.writes[0][0] == "DELETE" and tab.writes[0][2] == 200
+    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert HOSTILE_DB not in console.client.list_database_names()
+    assert page.locator("#maintenance-databases tbody tr", has_text=HOSTILE_DB).count() == 0
+    assert "shop" in console.client.list_database_names()
+    not_pwned(tab)
+
+    # One the server refuses: its words in the modal, which stays.
+    page.locator("#maintenance-databases tbody tr", has_text="local").get_by_role(
+        "button", name="Drop database"
+    ).click()
+    drop = confirm_behind(tab, "local", "Drop database")
+    drop.click()
+    refusal = page.locator("#modal div.error")
+    refusal.wait_for()
+    assert "Cannot drop 'local' database" in refusal.text_content()
+    assert tab.writes[-1][2] == 400
+    assert page.url.startswith(f"{console.base}/maintenance?notice=dropDatabase")
+
+
+def test_a_collection_is_dropped_behind_its_typed_namespace(tab: Tab, console: Server) -> None:
+    page = tab.page
+    made = console.client["upkeep"]
+    made[HOSTILE_COLLECTION].insert_one({"_id": 1})
+    made["kept"].insert_one({"_id": 1})
+    open_console(tab, console, "/maintenance")
+    form = page.locator("#drop-collection")
+    form.locator("input[name=db]").fill("upkeep")
+    form.locator("input[name=coll]").fill(HOSTILE_COLLECTION)
+    form.get_by_role("button", name="Drop collection").click()
+    drop = confirm_behind(tab, f"upkeep.{HOSTILE_COLLECTION}", "Drop collection")
+    assert tab.writes == [] and HOSTILE_COLLECTION in made.list_collection_names()
+    with page.expect_navigation(url=re.compile(r"/maintenance\?notice=")):
+        drop.click()
+    assert notice(tab) == f"Dropped collection upkeep.{HOSTILE_COLLECTION}."
+    assert made.list_collection_names() == ["kept"]
+    assert [(method, status) for method, _, status in tab.writes] == [("DELETE", 200)]
+    not_pwned(tab)
+
+
+def test_the_backup_page_writes_and_extracts_an_archive(
+    tab: Tab, console: Server, tmp_path: Any
+) -> None:
+    page = tab.page
+    before = list(console.client["shop"]["orders"].find().sort("_id"))
+    open_console(tab, console, "/backup")
+    assert page.locator("aside a.nav-current").text_content() == "Backup"
+    said = " ".join(page.locator("#server-paths").text_content().split())
+    assert "on the machine the server runs on, not on the one this browser is on" in said
+    # A recovery to a moment is a command to run, not a control.
+    recovery = page.locator("#pitr-restore")
+    assert "secantusd-mdb restore --source SOURCE" in recovery.text_content()
+    assert recovery.locator("form, button, input").count() == 0
+
+    archive = tmp_path / "it's a (store) & more.tar.gz"
+    form = page.locator("#backup-archive")
+    form.locator("input[name=output_path]").fill(str(archive))
+    assert submit(tab, form.get_by_role("button", name="Write backup archive")) == 200
+    assert notice(tab).startswith(f"Backup archive written to {archive} (")
+    assert archive.stat().st_size > 0
+    assert tab.writes[-1] == ("POST", "/backup/archive", 303)
+
+    target = tmp_path / "restored"
+    form = page.locator("#restore-archive")
+    form.locator("input[name=archive_path]").fill(str(archive))
+    form.locator("input[name=target_dir]").fill(str(target))
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 200
+    assert notice(tab).startswith("Extracted ") and "This server is unchanged" in notice(tab)
+    assert any(target.iterdir())
+
+    # Again: the directory is not empty, and the server says so. The form
+    # keeps the paths; over the files only with the box and the directory
+    # typed a second time.
+    form = page.locator("#restore-archive")
+    form.locator("input[name=archive_path]").fill(str(archive))
+    form.locator("input[name=target_dir]").fill(str(target))
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 400
+    assert "target directory is not empty" in errors(tab)[0]
+    form = page.locator("#restore-archive")
+    assert form.locator("input[name=archive_path]").input_value() == str(archive)
+    assert form.locator("input[name=target_dir]").input_value() == str(target)
+    form.locator("input[name=allow_existing]").check()
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 400
+    assert errors(tab)[0].startswith("To extract over a directory that is not empty, type")
+    form = page.locator("#restore-archive")
+    assert form.locator("input[name=allow_existing]").is_checked()
+    form.locator("input[name=confirm_target]").fill(str(target))
+    assert submit(tab, form.get_by_role("button", name="Extract archive")) == 200
+    assert notice(tab).startswith("Extracted ")
+
+    # A path that is markup: the refusal and the field show it as text.
+    hostile = str(tmp_path / '<img src=x onerror="window.__pwned=1">' / "x.tar.gz")
+    form = page.locator("#backup-archive")
+    form.locator("input[name=output_path]").fill(hostile)
+    assert submit(tab, form.get_by_role("button", name="Write backup archive")) == 400
+    assert len(errors(tab)) == 1 and page.locator("div.notice").count() == 0
+    assert page.locator("#backup-archive input[name=output_path]").input_value() == hostile
+    not_pwned(tab)
+
+    pitr = tmp_path / "pitr"
+    form = page.locator("#base-snapshot")
+    form.locator("input[name=archive_dir]").fill(str(pitr))
+    assert submit(tab, form.get_by_role("button", name="Take base snapshot")) == 200
+    assert notice(tab).startswith("Base snapshot written to ")
+    assert [path.name.startswith("base-") for path in pitr.iterdir()] == [True]
+    # The server went on serving what it served.
+    assert list(console.client["shop"]["orders"].find().sort("_id")) == before
+
+
+def test_under_auth_a_reader_is_refused_maintenance_and_backup_on_the_page(
+    tab: Tab, secured: Server, tmp_path: Any
+) -> None:
+    page = tab.page
+    log_in(tab, secured, "reader", "reader-pw")
+    del tab.writes[:]
+    assert page.goto(f"{secured.base}/maintenance").status == 200
+    assert submit(tab, page.get_by_role("button", name="Force checkpoint (fsync)")) == 403
+    assert errors(tab)[0].startswith("not authorized on admin to execute command { fsync: ")
+    assert page.locator("aside.sidebar").count() == 1 and page.locator("div.notice").count() == 0
+
+    # A drop from the modal: the refusal in the modal, and nothing dropped.
+    page.locator("#maintenance-databases tbody tr", has_text="shop").get_by_role(
+        "button", name="Drop database"
+    ).click()
+    confirm_behind(tab, "shop", "Drop database").click()
+    refusal = page.locator("#modal div.error")
+    refusal.wait_for()
+    assert refusal.text_content().strip().startswith("not authorized on shop to execute command")
+    assert tab.writes[-1] == ("DELETE", "/maintenance/databases/shop", 403)
+
+    assert page.goto(f"{secured.base}/backup").status == 200
+    assert "reader@admin" in page.locator("#server-paths").text_content()
+    archive = tmp_path / "readers.tar.gz"
+    form = page.locator("#backup-archive")
+    form.locator("input[name=output_path]").fill(str(archive))
+    assert submit(tab, form.get_by_role("button", name="Write backup archive")) == 403
+    assert errors(tab)[0].startswith(
+        "not authorized on admin to execute command { secantusAdmin.backupArchive: "
+    )
+    assert page.locator("#backup-archive input[name=output_path]").input_value() == str(archive)
+    assert not archive.exists()
+    with pymongo.MongoClient(
+        f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
+    ) as root:
+        assert root["shop"]["orders"].count_documents({}) == 3

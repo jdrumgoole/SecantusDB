@@ -1019,3 +1019,128 @@ pub fn update_role(
 pub fn drop_role(backend: &dyn Connection, db: &str, name: &str) -> Result<(), ClientError> {
     run(backend, db, doc! {"dropRole": name}).map(|_| ())
 }
+
+// ---- maintenance and backup ------------------------------------------------
+
+/// `fsync`: a checkpoint. What the server says it flushed (`numFiles`).
+pub fn fsync(backend: &dyn Connection) -> Result<i64, ClientError> {
+    run(backend, "admin", doc! {"fsync": 1}).map(|reply| as_i64(reply.get("numFiles")))
+}
+
+/// One of this server's two pruning commands (`secantusAdmin.pruneOplog`,
+/// `secantusAdmin.pruneTtl`): how many it says it pruned.
+pub fn prune(backend: &dyn Connection, command: &str) -> Result<i64, ClientError> {
+    let mut doc = Document::new();
+    doc.insert(command, 1);
+    run(backend, "admin", doc).map(|reply| as_i64(reply.get("pruned")))
+}
+
+/// `validate` or `compact` of one collection: the server's reply, whole.
+/// `force` is `compact`'s: a replica-set primary, which this server always
+/// is, refuses to compact without it.
+pub fn collection_tool(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+    command: &str,
+    force: bool,
+) -> Result<Document, ClientError> {
+    let mut doc = Document::new();
+    doc.insert(command, coll);
+    if force {
+        doc.insert("force", true);
+    }
+    run(backend, db, doc)
+}
+
+/// `dropDatabase`. The server's reply is `ok` and nothing else, whether
+/// there was such a database or not (as mongod 8.2's is).
+pub fn drop_database(backend: &dyn Connection, db: &str) -> Result<(), ClientError> {
+    run(backend, db, doc! {"dropDatabase": 1}).map(|_| ())
+}
+
+/// `drop`. Whether the server dropped a collection: it answers `ok` for one
+/// that is not there, and names the one it dropped (`ns`).
+pub fn drop_collection(
+    backend: &dyn Connection,
+    db: &str,
+    coll: &str,
+) -> Result<bool, ClientError> {
+    run(backend, db, doc! {"drop": coll}).map(|reply| reply.contains_key("ns"))
+}
+
+/// A path of a reply, and the size beside it.
+fn written(reply: &Document) -> Result<(String, i64), ClientError> {
+    let path = reply
+        .get_str("path")
+        .map_err(|_| ClientError::Shape("no path".to_string()))?;
+    Ok((path.to_string(), as_i64(reply.get("sizeBytes"))))
+}
+
+/// `secantusAdmin.backupArchive`: the store as one archive at
+/// `output_path`, a path on the server's machine that the server writes.
+/// Where the server says it wrote it, and how many bytes.
+pub fn backup_archive(
+    backend: &dyn Connection,
+    output_path: &str,
+) -> Result<(String, i64), ClientError> {
+    let reply = run(
+        backend,
+        "admin",
+        doc! {"secantusAdmin.backupArchive": 1, "outputPath": output_path},
+    )?;
+    written(&reply)
+}
+
+/// What `secantusAdmin.restoreArchive` says it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extracted {
+    pub target_dir: String,
+    pub archive: String,
+    pub files: i64,
+}
+
+/// `secantusAdmin.restoreArchive`: the server extracts the archive at
+/// `archive_path` into `target_dir`, both paths on its own machine.
+pub fn restore_archive(
+    backend: &dyn Connection,
+    archive_path: &str,
+    target_dir: &str,
+    allow_existing: bool,
+) -> Result<Extracted, ClientError> {
+    let reply = run(
+        backend,
+        "admin",
+        doc! {
+            "secantusAdmin.restoreArchive": 1,
+            "archivePath": archive_path,
+            "targetDir": target_dir,
+            "allowExisting": allow_existing,
+        },
+    )?;
+    let text = |field: &str| {
+        reply
+            .get_str(field)
+            .map(str::to_string)
+            .map_err(|_| ClientError::Shape(format!("no {field}")))
+    };
+    Ok(Extracted {
+        target_dir: text("targetDir")?,
+        archive: text("archive")?,
+        files: as_i64(reply.get("fileCount")),
+    })
+}
+
+/// `secantusAdmin.archiveBaseSnapshot`: a base snapshot for point-in-time
+/// recovery, written by the server into `archive_dir` on its own machine.
+pub fn archive_base_snapshot(
+    backend: &dyn Connection,
+    archive_dir: &str,
+) -> Result<(String, i64), ClientError> {
+    let reply = run(
+        backend,
+        "admin",
+        doc! {"secantusAdmin.archiveBaseSnapshot": 1, "archiveDir": archive_dir},
+    )?;
+    written(&reply)
+}

@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import empty_row %}
+{% block content %}
+{# Each control is a command of whoever is logged in: `fsync`,
+   `secantusAdmin.pruneOplog`, `secantusAdmin.pruneTtl`, `validate`,
+   `compact`, `dropDatabase` and `drop`. A plain form carries the console's
+   token in its hidden field; a drop is asked for from a modal, behind the
+   typed name. #}
+{% if notice %}
+  <div class="notice">{{ notice }}</div>
+{% endif %}
+{% for msg in errors %}
+  <div class="error">{{ msg }}</div>
+{% endfor %}
+
+<h2 class="section-title">Safe</h2>
+<p class="modal-meta">
+  These lose no data. <strong>Force checkpoint</strong> runs
+  <code>fsync</code>; the two prunes do now what the server otherwise does
+  in the background: truncate the oplog to its size and retention
+  (<code>secantusAdmin.pruneOplog</code>) and delete the documents a TTL
+  index has expired (<code>secantusAdmin.pruneTtl</code>).
+</p>
+<div class="page-actions">
+  <form method="post" action="/maintenance/fsync" class="inline-form">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <button type="submit" class="btn-secondary">Force checkpoint (fsync)</button>
+  </form>
+  <form method="post" action="/maintenance/prune-oplog" class="inline-form">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <button type="submit" class="btn-secondary">Prune oplog</button>
+  </form>
+  <form method="post" action="/maintenance/prune-ttl" class="inline-form">
+    <input type="hidden" name="admin_token" value="{{ form_token }}" />
+    <button type="submit" class="btn-secondary">Prune TTL</button>
+  </form>
+</div>
+
+<h2 class="section-title">Collection tools</h2>
+<p class="modal-meta">
+  <code>validate</code> checks a collection and its indexes and changes
+  nothing; <code>compact</code> gives the space a collection no longer uses
+  back to the file system. Either can take a while on a large collection:
+  this page waits for the server's answer, and the rest of the console goes
+  on meanwhile.
+</p>
+<form class="filter-form" method="post" action="/maintenance/validate" id="collection-tools">
+  <input type="hidden" name="admin_token" value="{{ form_token }}" />
+  <div class="filter-controls">
+    <label>
+      Database
+      <input type="text" name="db" value="{{ form.db }}" required autocomplete="off" />
+    </label>
+    <label>
+      Collection
+      <input type="text" name="coll" value="{{ form.coll }}" required autocomplete="off" />
+    </label>
+  </div>
+  <label class="checkbox-label">
+    <input type="checkbox" name="force" value="true" {% if form.force %}checked{% endif %} />
+    <code>force</code>, for <code>compact</code>: a replica-set primary, which
+    this server is, refuses to compact without it
+  </label>
+  <div class="modal-actions">
+    <button type="submit" formaction="/maintenance/validate">Validate</button>
+    <button type="submit" formaction="/maintenance/compact" class="btn-secondary">Compact</button>
+  </div>
+</form>
+{% if result %}
+  <h3 class="section-title" id="tool-result-title">
+    <code>{{ result.command }}</code> of <code>{{ result.ns }}</code>
+    {% if result.valid == "yes" %}<span class="badge">valid</span>{% endif %}
+    {% if result.valid == "no" %}<span class="badge badge-error">not valid</span>{% endif %}
+  </h3>
+  <p class="modal-meta">The server's reply, as canonical Extended JSON.</p>
+  <pre class="doc-body" id="tool-result">{{ result.json }}</pre>
+{% endif %}
+
+<h2 class="section-title">Danger zone</h2>
+<p class="modal-meta">
+  A drop cannot be undone. Each asks for the name to be typed before the
+  command is sent.
+</p>
+{% if databases_error %}
+  <div class="error">{{ databases_error }}</div>
+{% else %}
+  <table class="data-table" id="maintenance-databases">
+    <thead>
+      <tr>
+        <th>Database</th>
+        <th class="num">Size on disk</th>
+        <th class="doc-actions-col">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for db in databases %}
+        <tr>
+          <td><code>{{ db.name }}</code></td>
+          <td class="num">{{ db.size }}</td>
+          <td class="doc-actions">
+            <button
+              type="button"
+              class="btn-danger"
+              hx-get="/maintenance/databases/{{ db.name | uri }}/drop-confirm"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+            >Drop database</button>
+          </td>
+        </tr>
+      {% else %}
+        {{ empty_row(3, "No databases.") }}
+      {% endfor %}
+    </tbody>
+  </table>
+{% endif %}
+
+<h3 class="section-title">Drop collection</h3>
+{# htmx asks for the confirmation with the two names as the query: they
+   are never put into an address by a script. #}
+<form
+  class="filter-form"
+  id="drop-collection"
+  hx-get="/maintenance/drop-collection"
+  hx-target="#modal"
+  hx-swap="innerHTML"
+>
+  <div class="filter-controls">
+    <label>
+      Database
+      <input type="text" name="db" required autocomplete="off" />
+    </label>
+    <label>
+      Collection
+      <input type="text" name="coll" required autocomplete="off" />
+    </label>
+  </div>
+  <div class="modal-actions">
+    <button type="submit" class="btn-danger">Drop collection…</button>
+  </div>
+</form>
+
+<div id="modal"></div>
+{% endblock %}

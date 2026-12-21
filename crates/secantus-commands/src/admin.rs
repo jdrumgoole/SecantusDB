@@ -5362,6 +5362,15 @@ fn drop_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
 
 pub fn drop_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::stats_admin::drop_database_problem(doc)?;
+    // mongod keeps `admin`: its users and roles are there (measured 8.2.11,
+    // 2026-12-21). This server dropped it, users and all.
+    if ctx.db_name == "admin" {
+        return Err(CommandError::new(
+            20,
+            "IllegalOperation",
+            "Dropping the 'admin' database is prohibited.",
+        ));
+    }
     // Dropping `config` drops `config.transactions`, which mongod refuses on
     // a session (RM-1076, measured 8.2.11 on a replica set; every driver
     // sends `dropDatabase` on one). Without a session is not measured.

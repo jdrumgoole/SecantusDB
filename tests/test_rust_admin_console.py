@@ -442,9 +442,6 @@ def test_an_unknown_address_is_404_and_a_write_is_405(console: Server) -> None:
     assert missing.status == 404
     assert '<aside class="sidebar">' in missing.text
     assert "There is no page at this address." in missing.text
-    # Pages of later slices are not there yet, and are not linked.
-    assert page(console, "/maintenance").status == 404
-    assert 'href="/maintenance"' not in missing.text
     assert 'href="/query"' in missing.text
     for method in ("POST", "DELETE"):
         reply = fetch(
@@ -3184,9 +3181,6 @@ def test_the_operations_and_users_pages_are_served_and_linked(console: Server) -
         assert reply.status == 200, (path, error_of(reply))
         assert '<aside class="sidebar">' in reply.text, path
         assert error_of(reply) == [], path
-    for later in ("/maintenance", "/backup"):
-        assert page(console, later).status == 404
-        assert f'href="{later}"' not in chrome
     # The fragments that fetch themselves again.
     for path in ("/connections/_rows", "/cursors/_rows", "/logs/_lines", "/oplog/_rows"):
         reply = htmx(console, path)
@@ -4406,3 +4400,578 @@ def test_a_password_typed_into_the_console_is_in_nothing_the_server_prints(
     # The console's own lines never hold one, whatever the server's do.
     assert [line for line in printed if "admin console" in line] == []
     assert (printed, in_the_log, on_the_page) == ([], [], [])
+
+
+# --- slice 8: maintenance and backup ---------------------------------------
+
+
+@pytest.fixture(scope="module")
+def upkeep(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
+    """A server of this slice's own, so that what these tests drop, prune
+    and back up is no other test's. Its TTL sweep is an hour apart: what a
+    TTL index has expired is there until the page's button deletes it."""
+    root = tmp_path_factory.mktemp("admin-upkeep")
+    config = root / "secantusd.toml"
+    config.write_text(
+        "[admin]\nport = 0\n\n[storage]\nttl_sweep_seconds = 3600\n", encoding="utf-8"
+    )
+    with server(root / "store", "--config", str(config)) as srv:
+        srv.client["shop"]["orders"].insert_many(
+            [{"_id": i, "item": f"widget-{i:02d}"} for i in range(1, 26)]
+        )
+        yield srv
+
+
+def after_modal(srv: Server, reply: Reply) -> str:
+    """A modal's change, done: the notice on the page htmx is sent to. Never
+    a reload of the page the modal was on, which may be a form's reply."""
+    assert reply.status == 200 and reply.text == "", html.unescape(reply.text)
+    assert reply.headers["HX-Refresh"] is None
+    after = page(srv, reply.headers["HX-Redirect"])
+    assert after.status == 200
+    found = re.search(r'<div class="notice">([^<]*)</div>', after.text)
+    assert found, after.text
+    return html.unescape(found.group(1))
+
+
+def tool_reply(reply: Reply) -> dict[str, Any]:
+    """The server's reply as the collection tools show it."""
+    from bson import json_util
+
+    found = re.search(r'<pre class="doc-body" id="tool-result">(.*?)</pre>', reply.text, re.DOTALL)
+    assert found, html.unescape(reply.text)
+    shown_reply: dict[str, Any] = json_util.loads(html.unescape(found.group(1)))
+    return _without_times(shown_reply)
+
+
+def _without_times(reply: dict[str, Any]) -> dict[str, Any]:
+    """A reply without the two times the server ends every reply with."""
+    return {k: v for k, v in reply.items() if k not in ("$clusterTime", "operationTime")}
+
+
+def value_of(reply: Reply, name: str) -> str:
+    """What the page's field `name` holds."""
+    found = re.search(rf'name="{name}"\s+value="([^"]*)"', reply.text)
+    assert found, name
+    return html.unescape(found.group(1))
+
+
+def test_the_maintenance_and_backup_pages_are_served_and_linked(upkeep: Server) -> None:
+    chrome = page(upkeep, "/server").text
+    assert "nav-disabled" not in chrome
+    for path in ("/maintenance", "/backup"):
+        assert f'href="{path}"' in chrome, path
+        reply = page(upkeep, path)
+        assert reply.status == 200, (path, error_of(reply))
+        assert '<aside class="sidebar">' in reply.text and error_of(reply) == []
+    maintenance = page(upkeep, "/maintenance").text
+    assert 'hx-get="/maintenance/databases/shop/drop-confirm"' in maintenance
+    backup = page(upkeep, "/backup").text
+    # Whose paths these are, and what a restore to a moment is run with.
+    said = shown(backup)
+    assert "on the machine the server runs on" in said
+    assert "not on the one this browser is on" in said
+    assert "secantusd-mdb restore --source SOURCE --target-dir NEW_DIRECTORY" in backup
+    assert "restoreToTimestamp" not in backup and "mongodump" not in backup
+
+
+def test_fsync_and_the_prunes_are_the_servers_commands(upkeep: Server) -> None:
+    import datetime
+
+    files = upkeep.client.admin.command("fsync")["numFiles"]
+    done = post_form(upkeep, "/maintenance/fsync", {})
+    assert notice_of(upkeep, done) == f"Checkpoint taken: fsync answered numFiles {files}."
+
+    sessions = upkeep.client["upkeep"]["sessions"]
+    sessions.create_index("at", expireAfterSeconds=0)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    sessions.insert_many(
+        [{"_id": f"old-{i}", "at": now - datetime.timedelta(days=1 + i)} for i in range(3)]
+        + [{"_id": f"new-{i}", "at": now + datetime.timedelta(days=1 + i)} for i in range(2)]
+    )
+    done = post_form(upkeep, "/maintenance/prune-ttl", {})
+    assert notice_of(upkeep, done) == "Deleted 3 expired documents."
+    assert sorted(doc["_id"] for doc in sessions.find()) == ["new-0", "new-1"]
+    again = post_form(upkeep, "/maintenance/prune-ttl", {})
+    assert notice_of(upkeep, again) == "Deleted 0 expired documents."
+    assert sessions.count_documents({}) == 2
+
+    pruned = notice_of(upkeep, post_form(upkeep, "/maintenance/prune-oplog", {}))
+    assert re.fullmatch(r"Pruned \d+ (entry|entries) from the oplog\.", pruned), pruned
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+
+
+def test_validate_and_compact_show_the_servers_reply(upkeep: Server) -> None:
+    shop = upkeep.client["shop"]
+    valid = post_form(upkeep, "/maintenance/validate", {"db": "shop", "coll": "orders"})
+    assert valid.status == 200, error_of(valid)
+    assert '<span class="badge">valid</span>' in valid.text
+    # What a driver is answered, value for value and type for type.
+    assert tool_reply(valid) == _without_times(shop.command("validate", "orders"))
+    assert tool_reply(valid)["nrecords"] == 25
+    assert value_of(valid, "db") == "shop" and value_of(valid, "coll") == "orders"
+
+    for name in ("nope", HOSTILE):
+        missing = post_form(upkeep, "/maintenance/validate", {"db": "shop", "coll": name})
+        assert missing.status == 400, name
+        assert error_of(missing) == [server_says(lambda name=name: shop.command("validate", name))]
+        assert "<script>alert(" not in missing.text and 'id="tool-result"' not in missing.text
+        assert value_of(missing, "coll") == name
+
+    # A replica-set primary does not compact unless it is forced to.
+    unforced = post_form(upkeep, "/maintenance/compact", {"db": "shop", "coll": "orders"})
+    assert unforced.status == 400
+    assert error_of(unforced) == [server_says(lambda: shop.command("compact", "orders"))]
+    forced = post_form(
+        upkeep, "/maintenance/compact", {"db": "shop", "coll": "orders", "force": "true"}
+    )
+    assert forced.status == 200, error_of(forced)
+    assert (
+        tool_reply(forced).keys()
+        == _without_times(shop.command("compact", "orders", force=True)).keys()
+    )
+    assert "bytesFreed" in tool_reply(forced)
+    assert ">valid</span>" not in forced.text
+
+    unnamed = post_form(upkeep, "/maintenance/validate", {"db": "shop", "coll": ""})
+    assert unnamed.status == 400
+    assert error_of(unnamed) == ["A database and a collection are required."]
+    assert shop["orders"].count_documents({}) == 25
+
+
+def test_a_database_is_dropped_after_its_name_is_typed(upkeep: Server) -> None:
+    name = "it's&co=1;<b>"
+    doomed = upkeep.client[name]
+    doomed["a"].insert_one({"_id": 1})
+    doomed["b"].insert_one({"_id": 1})
+    listing = page(upkeep, "/maintenance")
+    assert "<b>" not in listing.text
+    links = [
+        html.unescape(link)
+        for link in re.findall(
+            r'hx-get="(/maintenance/databases/[^"]+/drop-confirm)"', listing.text
+        )
+    ]
+    (link,) = [
+        link
+        for link in links
+        if urllib.parse.unquote(link) == f"/maintenance/databases/{name}/drop-confirm"
+    ]
+    modal = htmx(upkeep, link)
+    assert modal.status == 200 and "<aside" not in modal.text and "<b>" not in modal.text
+    (confirm,) = re.findall(r'data-confirm="([^"]*)"', modal.text)
+    assert html.unescape(confirm) == name
+    assert 'x-bind:disabled="confirm !== $root.dataset.confirm"' in modal.text
+    (delete,) = re.findall(r'hx-delete="([^"]*)"', modal.text)
+    # Asking for the modal dropped nothing.
+    assert sorted(doomed.list_collection_names()) == ["a", "b"]
+
+    dropped = htmx(upkeep, html.unescape(delete), method="DELETE")
+    assert after_modal(upkeep, dropped) == f"dropDatabase run on {name}: the server answered ok."
+    assert name not in upkeep.client.list_database_names()
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+
+    # One the server refuses: its words, in the modal, and no redirect.
+    refused = htmx(upkeep, "/maintenance/databases/local", method="DELETE")
+    assert refused.status == 400
+    assert refused.headers["HX-Retarget"] == "#modal" and refused.headers["HX-Redirect"] is None
+    assert error_of(refused) == [server_says(lambda: upkeep.client.drop_database("local"))]
+
+
+def test_a_collection_is_dropped_after_its_namespace_is_typed(upkeep: Server) -> None:
+    name = "<img src=x onerror=alert(1)>/a?b#c&d"
+    works = upkeep.client["upkeep-drops"]
+    works[name].insert_one({"_id": 1})
+    works["kept"].insert_one({"_id": 1})
+    asked = urllib.parse.urlencode({"db": "upkeep-drops", "coll": name})
+    modal = htmx(upkeep, f"/maintenance/drop-collection?{asked}")
+    assert modal.status == 200 and "<img src=x" not in modal.text
+    (confirm,) = re.findall(r'data-confirm="([^"]*)"', modal.text)
+    assert html.unescape(confirm) == f"upkeep-drops.{name}"
+    (delete,) = re.findall(r'hx-delete="([^"]*)"', modal.text)
+    assert name in works.list_collection_names()
+
+    dropped = htmx(upkeep, html.unescape(delete), method="DELETE")
+    assert after_modal(upkeep, dropped) == f"Dropped collection upkeep-drops.{name}."
+    assert works.list_collection_names() == ["kept"]
+    # The server answers ok for a collection that is not there: the page
+    # does not say that one was dropped.
+    again = htmx(upkeep, html.unescape(delete), method="DELETE")
+    assert (
+        after_modal(upkeep, again)
+        == f"There was no collection upkeep-drops.{name} to drop: the server dropped nothing."
+    )
+    assert works.list_collection_names() == ["kept"]
+
+    unnamed = htmx(upkeep, "/maintenance/drop-collection?db=upkeep-drops&coll=")
+    assert unnamed.status == 400 and unnamed.headers["HX-Retarget"] == "#modal"
+    assert "A database and a collection are required." in unnamed.text
+
+
+_EXTRACTED = re.compile(
+    r"Extracted (\d+) files from (.*) into (.*)\. This server is unchanged: to serve what was "
+    r"extracted, start a server with --storage-path set to that directory\."
+)
+_WRITTEN = r" written to (.*) \(([0-9.]+ [KMG]?B), (\d+) bytes\)\."
+
+
+def test_a_backup_archive_is_written_extracted_and_served(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    admin = upkeep.client.admin
+    before = list(upkeep.client["shop"]["orders"].find().sort("_id"))
+    archive = tmp_path / "back ups" / "it's a store & more.tar.gz"
+    archive.parent.mkdir()
+    written = notice_of(upkeep, post_form(upkeep, "/backup/archive", {"output_path": str(archive)}))
+    found = re.fullmatch("Backup archive" + _WRITTEN, written)
+    assert found, written
+    # The file the server says it wrote is there, and is that long. (The
+    # test looks at the file system; the console never does.)
+    assert found.group(1) == str(archive)
+    assert archive.stat().st_size == int(found.group(3)) > 0
+
+    target = tmp_path / "restored"
+    fields = {"archive_path": str(archive), "target_dir": str(target)}
+    extracted = _EXTRACTED.fullmatch(
+        notice_of(upkeep, post_form(upkeep, "/backup/restore-archive", fields))
+    )
+    assert extracted and int(extracted.group(1)) > 0
+    assert os.path.samefile(extracted.group(2), archive)
+    assert os.path.samefile(extracted.group(3), target)
+
+    # The directory is no longer empty: the server refuses, in its words.
+    again = post_form(upkeep, "/backup/restore-archive", fields)
+    assert again.status == 400
+    assert error_of(again) == [
+        server_says(
+            lambda: admin.command(
+                "secantusAdmin.restoreArchive", archivePath=str(archive), targetDir=str(target)
+            )
+        )
+    ]
+    assert value_of(again, "archive_path") == str(archive)
+    assert value_of(again, "target_dir") == str(target)
+    # Over what is there: only with the box, and the directory typed twice.
+    stamp = sorted((path.name, path.stat().st_mtime_ns) for path in target.iterdir())
+    for confirm in ("", str(target) + " ", str(tmp_path)):
+        unconfirmed = post_form(
+            upkeep,
+            "/backup/restore-archive",
+            {**fields, "allow_existing": "true", "confirm_target": confirm},
+        )
+        assert unconfirmed.status == 400, confirm
+        (error,) = error_of(unconfirmed)
+        assert error.startswith("To extract over a directory that is not empty, type"), error
+    assert sorted((path.name, path.stat().st_mtime_ns) for path in target.iterdir()) == stamp
+    over = post_form(
+        upkeep,
+        "/backup/restore-archive",
+        {**fields, "allow_existing": "true", "confirm_target": str(target)},
+    )
+    assert _EXTRACTED.fullmatch(notice_of(upkeep, over))
+
+    # This server is unchanged, and a server started on what was extracted
+    # serves what was backed up.
+    assert list(upkeep.client["shop"]["orders"].find().sort("_id")) == before
+    with server(target) as restored:
+        assert list(restored.client["shop"]["orders"].find().sort("_id")) == before
+
+
+def test_an_archive_is_never_written_or_extracted_inside_the_running_store(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A restore with `allowExisting` into the directory the server runs on
+    replaced the open store's files: the server died at its next checkpoint
+    and the store did not open again (2026-12-21). The server refuses it,
+    however the path is spelled, and an archive written into the store too
+    (it could name one of the store's own files)."""
+    store = tmp_path / "store"
+    archive = tmp_path / "a.tar.gz"
+    with server(store) as srv:
+        admin = srv.client.admin
+        srv.client["shop"]["a"].insert_many([{"_id": i} for i in range(200)])
+        admin.command({"secantusAdmin.backupArchive": 1, "outputPath": str(archive)})
+        srv.client["shop"]["a"].insert_many([{"_id": i} for i in range(200, 300)])
+        respelled = str(store / ".." / "store")
+        refused = [
+            {"secantusAdmin.restoreArchive": 1, "targetDir": str(store), "allowExisting": True},
+            {"secantusAdmin.restoreArchive": 1, "targetDir": respelled, "allowExisting": True},
+            {"secantusAdmin.restoreArchive": 1, "targetDir": str(store / "inside")},
+            {"secantusAdmin.backupArchive": 1, "outputPath": str(store / "WiredTiger.wt")},
+            {"secantusAdmin.backupArchive": 1, "outputPath": str(store / "b.tar.gz")},
+            {"secantusAdmin.archiveBaseSnapshot": 1, "archiveDir": str(store / "base")},
+        ]
+        for command in refused:
+            if "targetDir" in command:
+                command["archivePath"] = str(archive)
+            with pytest.raises(pymongo.errors.OperationFailure) as error:
+                admin.command(command)
+            details = error.value.details or {}
+            assert details.get("code") == 20, (command, details)
+            assert "is inside the data directory of the running server" in details["errmsg"]
+        assert not (store / "inside").exists() and not (store / "base").exists()
+        # Beside the store is anybody's.
+        beside = admin.command(
+            {
+                "secantusAdmin.restoreArchive": 1,
+                "archivePath": str(archive),
+                "targetDir": str(tmp_path / "restored"),
+            }
+        )
+        assert beside["fileCount"] > 0
+        # The store is whole: it checkpoints, and is all there.
+        admin.command({"fsync": 1})
+        assert srv.client["shop"]["a"].count_documents({}) == 300
+        assert srv.client["shop"].command({"validate": "a"})["valid"] is True
+    with server(store) as again:
+        assert again.client["shop"]["a"].count_documents({}) == 300
+
+
+def test_a_backup_the_server_refuses_is_said_in_its_words(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    admin = upkeep.client.admin
+
+    def backup(path: str) -> Any:
+        return lambda: admin.command("secantusAdmin.backupArchive", outputPath=path)
+
+    def restore(archive: str, target: str) -> Any:
+        return lambda: admin.command(
+            "secantusAdmin.restoreArchive", archivePath=archive, targetDir=target
+        )
+
+    # A path that is markup, in a directory that is not there.
+    hostile = str(tmp_path / "<img src=x onerror=alert(1)>" / "'\"&;$(id)`x`.tar.gz")
+    refused = post_form(upkeep, "/backup/archive", {"output_path": hostile})
+    assert refused.status == 400
+    assert error_of(refused) == [server_says(backup(hostile))]
+    assert "<img src=x" not in refused.text and '<div class="notice">' not in refused.text
+    assert value_of(refused, "output_path") == hostile
+    empty = post_form(upkeep, "/backup/archive", {"output_path": ""})
+    assert empty.status == 400 and error_of(empty) == [server_says(backup(""))]
+    # Longer than any path: the console's refusal, and the server is not asked.
+    long = post_form(upkeep, "/backup/archive", {"output_path": "p" * 4097})
+    assert long.status == 400
+    assert error_of(long) == ["The archive's path is longer than 4096 bytes."]
+
+    # An archive that is not there, and a file that is not an archive: the
+    # server's words, and nothing of the file.
+    target = tmp_path / "nowhere"
+    missing = str(tmp_path / "no-such.tar.gz")
+    notes = tmp_path / "notes.txt"
+    notes.write_text("SECRET-LINE-OF-A-FILE\n" * 50, encoding="utf-8")
+    for archive in (missing, str(notes)):
+        refused = post_form(
+            upkeep, "/backup/restore-archive", {"archive_path": archive, "target_dir": str(target)}
+        )
+        assert refused.status == 400, archive
+        assert error_of(refused) == [server_says(restore(archive, str(target)))], archive
+        assert "SECRET-LINE" not in refused.text
+    # A base snapshot into a "directory" that is a file.
+    refused = post_form(upkeep, "/backup/base-snapshot", {"archive_dir": str(notes)})
+    assert refused.status == 400
+    assert error_of(refused) == [
+        server_says(
+            lambda: admin.command("secantusAdmin.archiveBaseSnapshot", archiveDir=str(notes))
+        )
+    ]
+    assert value_of(refused, "archive_dir") == str(notes)
+    assert notes.read_text(encoding="utf-8") == "SECRET-LINE-OF-A-FILE\n" * 50
+
+
+def test_a_base_snapshot_is_what_the_restore_subcommand_recovers_from(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    assert _BIN is not None
+    before = list(upkeep.client["shop"]["orders"].find().sort("_id"))
+    pitr = tmp_path / "pitr archive"
+    taken = notice_of(
+        upkeep, post_form(upkeep, "/backup/base-snapshot", {"archive_dir": str(pitr)})
+    )
+    found = re.fullmatch("Base snapshot" + _WRITTEN, taken)
+    assert found, taken
+    snapshot = pathlib.Path(found.group(1))
+    assert re.fullmatch(r"base-\d+\.tar\.gz", snapshot.name), snapshot
+    assert os.path.samefile(snapshot.parent, pitr)
+    assert snapshot.stat().st_size == int(found.group(3)) > 0
+
+    # What the page says to run for a recovery, run: it writes a directory a
+    # server then serves.
+    recovered = tmp_path / "recovered"
+    hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    ran = subprocess.run(
+        [str(_BIN), "restore", "--source", str(pitr), "--target-dir", str(recovered)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        **hidden,  # type: ignore[call-overload]
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    with server(recovered) as again:
+        assert list(again.client["shop"]["orders"].find().sort("_id")) == before
+
+
+def _upkeep_write_requests(scratch: pathlib.Path) -> list[tuple[str, str, dict[str, str] | None]]:
+    """The routes of slice 8 that change something."""
+    archive = str(scratch / "forged.tar.gz")
+    return [
+        ("POST", "/maintenance/fsync", {}),
+        ("POST", "/maintenance/prune-oplog", {}),
+        ("POST", "/maintenance/prune-ttl", {}),
+        ("POST", "/maintenance/validate", {"db": "shop", "coll": "orders"}),
+        ("POST", "/maintenance/compact", {"db": "shop", "coll": "orders", "force": "true"}),
+        ("DELETE", "/maintenance/databases/shop", None),
+        ("DELETE", "/maintenance/collections/shop/orders", None),
+        ("POST", "/backup/archive", {"output_path": archive}),
+        (
+            "POST",
+            "/backup/restore-archive",
+            {"archive_path": archive, "target_dir": str(scratch / "forged-dir")},
+        ),
+        ("POST", "/backup/base-snapshot", {"archive_dir": str(scratch / "forged-pitr")}),
+    ]
+
+
+def test_each_maintenance_and_backup_write_refuses_a_request_with_only_cookies(
+    upkeep: Server, tmp_path: pathlib.Path
+) -> None:
+    assert upkeep.base and upkeep.token
+    cookie = {"Cookie": f"{COOKIE}={upkeep.token}"}
+    with_token = {**cookie, "X-Admin-Token": upkeep.token}
+    for method, path, form in _upkeep_write_requests(tmp_path):
+        url = upkeep.base + path
+        for what, reply in (
+            ("cookies only", fetch(url, headers=cookie, method=method, form=form)),
+            (
+                "the token in the address",
+                fetch(f"{url}?t={upkeep.token}", headers=cookie, method=method, form=form),
+            ),
+            (
+                "another origin",
+                fetch(
+                    url,
+                    headers={**with_token, "Origin": "http://evil.example"},
+                    method=method,
+                    form=form,
+                ),
+            ),
+            (
+                "another site",
+                fetch(
+                    url,
+                    headers={**with_token, "Sec-Fetch-Site": "cross-site"},
+                    method=method,
+                    form=form,
+                ),
+            ),
+        ):
+            assert reply.status == 403, (method, path, what)
+            assert "This request was refused" in reply.text, (method, path, what)
+        assert fetch(url, method=method, form=form).status == 401, (method, path)
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_maintenance_or_backup_address_asked_with_the_wrong_method_is_405(
+    upkeep: Server,
+) -> None:
+    assert upkeep.base and upkeep.token
+    headers = {"X-Admin-Token": upkeep.token}
+    for method, path, allow in (
+        ("POST", "/maintenance", "GET, HEAD"),
+        ("GET", "/maintenance/fsync", "POST"),
+        ("DELETE", "/maintenance/prune-oplog", "POST"),
+        ("GET", "/maintenance/prune-ttl", "POST"),
+        ("GET", "/maintenance/validate", "POST"),
+        ("PUT", "/maintenance/compact", "POST"),
+        ("GET", "/maintenance/databases/shop", "DELETE"),
+        ("POST", "/maintenance/databases/shop/drop-confirm", "GET, HEAD"),
+        ("POST", "/maintenance/drop-collection", "GET, HEAD"),
+        ("GET", "/maintenance/collections/shop/orders", "DELETE"),
+        ("POST", "/backup", "GET, HEAD"),
+        ("GET", "/backup/archive", "POST"),
+        ("DELETE", "/backup/restore-archive", "POST"),
+        ("GET", "/backup/base-snapshot", "POST"),
+    ):
+        reply = fetch(upkeep.base + path, headers=headers, method=method)
+        assert reply.status == 405, (method, path)
+        assert reply.headers["Allow"] == allow, (method, path)
+    assert upkeep.client["shop"]["orders"].count_documents({}) == 25
+
+
+def test_under_auth_maintenance_and_backup_are_the_users_own_commands(
+    secured: Server, tmp_path: pathlib.Path
+) -> None:
+    assert secured.base and secured.token
+    for path in ("/maintenance", "/backup"):
+        reply = fetch(secured.base + path, headers=token_cookie(secured))
+        assert reply.status == 303 and reply.headers["Location"] == "/login", path
+
+    session = log_in(secured, "reader", "reader-pw")
+    cookie = _session_cookie(session)
+    # The pages are shown to anyone logged in. The maintenance page lists
+    # the databases the server lists for this user; the backup page says
+    # who the commands run as.
+    maintenance = fetch(secured.base + "/maintenance", headers=session)
+    assert maintenance.status == 200 and error_of(maintenance) == []
+    assert re.findall(r'hx-get="/maintenance/databases/([^"/]+)/', maintenance.text) == ["shop"]
+    backup = fetch(secured.base + "/backup", headers=session)
+    assert backup.status == 200 and "(<code>reader@admin</code>)" in backup.text
+
+    with as_root(secured) as root:
+        kept = (("shop", "orders"), ("ledger", "entries"))
+        counts = [root[name][coll].count_documents({}) for name, coll in kept]
+        # Each control, as `reader`: the server's refusal of that command,
+        # with a 403, on the page, and nothing done.
+        for method, path, form in _upkeep_write_requests(tmp_path):
+            command = {
+                "/maintenance/fsync": ("admin", "fsync"),
+                "/maintenance/prune-oplog": ("admin", "secantusAdmin.pruneOplog"),
+                "/maintenance/prune-ttl": ("admin", "secantusAdmin.pruneTtl"),
+                "/maintenance/validate": ("shop", "validate"),
+                "/maintenance/compact": ("shop", "compact"),
+                "/maintenance/databases/shop": ("shop", "dropDatabase"),
+                "/maintenance/collections/shop/orders": ("shop", "drop"),
+                "/backup/archive": ("admin", "secantusAdmin.backupArchive"),
+                "/backup/restore-archive": ("admin", "secantusAdmin.restoreArchive"),
+                "/backup/base-snapshot": ("admin", "secantusAdmin.archiveBaseSnapshot"),
+            }[path]
+            if form is None:
+                reply = htmx(secured, path, method=method, session=session)
+                assert reply.headers["HX-Retarget"] == "#modal", path
+                assert reply.headers["HX-Redirect"] is None, path
+            else:
+                reply = post_form(secured, path, form, cookies=cookie)
+                assert '<aside class="sidebar">' in reply.text and "reader@admin" in reply.text
+                assert reply.headers["Location"] is None, path
+            assert reply.status == 403, (path, error_of(reply))
+            (error,) = error_of(reply)
+            wanted = f"not authorized on {command[0]} to execute command {{ {command[1]}: "
+            assert error.startswith(wanted), (path, error)
+            assert '<div class="notice">' not in reply.text, path
+        assert list(tmp_path.iterdir()) == []
+        assert [root[name][coll].count_documents({}) for name, coll in kept] == counts
+
+        # `root` may: the same controls are carried out.
+        root["shop"]["scratch8"].insert_one({"_id": 1})
+        admin_session = log_in(secured, "root", "root-pw")
+        archive = tmp_path / "root.tar.gz"
+        done = post_form(
+            secured,
+            "/backup/archive",
+            {"output_path": str(archive)},
+            cookies=_session_cookie(admin_session),
+        )
+        assert done.status == 303, error_of(done)
+        assert archive.stat().st_size > 0
+        dropped = htmx(
+            secured,
+            "/maintenance/collections/shop/scratch8",
+            method="DELETE",
+            session=admin_session,
+        )
+        assert dropped.status == 200 and dropped.headers["HX-Redirect"].startswith(
+            "/maintenance?notice=Dropped"
+        )
+        assert "scratch8" not in root["shop"].list_collection_names()

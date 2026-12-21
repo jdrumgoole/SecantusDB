@@ -41,6 +41,8 @@ const TEMPLATES: &[(&str, &str)] = &[
     template!("pages/profiler.html"),
     template!("pages/users.html"),
     template!("pages/roles.html"),
+    template!("pages/maintenance.html"),
+    template!("pages/backup.html"),
     template!("partials/_macros.html"),
     template!("partials/doc_row.html"),
     template!("partials/doc_view_modal.html"),
@@ -60,6 +62,8 @@ const TEMPLATES: &[(&str, &str)] = &[
     template!("partials/user_drop_modal.html"),
     template!("partials/role_edit_modal.html"),
     template!("partials/role_drop_modal.html"),
+    template!("partials/maintenance_drop_db_modal.html"),
+    template!("partials/maintenance_drop_coll_modal.html"),
 ];
 
 /// Everything but RFC 3986's unreserved characters is encoded, `/`
