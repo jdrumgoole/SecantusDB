@@ -56,10 +56,11 @@ def _plan(dsn: str, index: str, query: str) -> list[str]:
     return [r[0] for r in rows]
 
 
-@pytest.mark.backlog("RP-1792")
+@pytest.mark.backlog_fixed("RP-1792")
 def test_a_qualified_indexed_expression_reads_its_index(dsn: str) -> None:
     """`lower(x.t) = 'x5'` over an alias is the index's condition on 15.20;
-    here it is a Filter on an unpriced Seq Scan."""
+    it was a Filter on an unpriced Seq Scan, the qualified operand not
+    matched with the index's `lower(t)` (RP-1792)."""
     plan = _plan(
         dsn,
         "create index {t}_l on {t}(lower(t))",

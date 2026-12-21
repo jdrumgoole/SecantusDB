@@ -6461,7 +6461,7 @@ pub fn explain_conjuncts_costed(
     def: &TableDef,
 ) -> Option<Vec<CostedConjunct>> {
     Some(
-        explain_conjuncts_ranked(where_clause, def)?
+        explain_conjuncts_ranked(where_clause, def, &def.name)?
             .into_iter()
             .map(|(costed, _)| costed)
             .collect(),
@@ -6471,10 +6471,19 @@ pub fn explain_conjuncts_costed(
 /// [`explain_conjuncts_costed`], each conjunct with its position in the
 /// relation's `baserestrictinfo` ([`qual_permutations`]): an index scan's
 /// `Index Cond` lists a column's clauses in that order, not by cost.
+///
+/// `relation` is the stored relation's name, where `def` is in scope
+/// under an alias (RP-967): its indexes are the relation's (RP-1792).
 pub fn explain_conjuncts_ranked(
     where_clause: &pg_query::protobuf::Node,
     def: &TableDef,
+    relation: &str,
 ) -> Option<Vec<(CostedConjunct, usize)>> {
+    let stored = (def.name != relation).then(|| TableDef {
+        name: relation.to_string(),
+        ..def.clone()
+    });
+    let stored = stored.as_ref().unwrap_or(def);
     let mut parts = Vec::new();
     and_clauses(where_clause, &mut parts);
     parts
@@ -6488,7 +6497,7 @@ pub fn explain_conjuncts_ranked(
             // field of the index keyed on it (`expr_where`), which is that
             // index's key (`match_index_to_operand`).
             let column = column.or_else(|| {
-                let (rewritten, _) = crate::expr_where::rewrite(p, def)?;
+                let (rewritten, _) = crate::expr_where::rewrite(p, stored)?;
                 qual_column(&rewritten).filter(|f| f.starts_with("__sqlexpr_"))
             });
             Some((text, column))

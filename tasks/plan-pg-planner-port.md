@@ -535,6 +535,21 @@ analysis' constants and other types.** Closes RP-1769 and RP-423.
   (`check_mergejoinable`), so `a % 3 = 0` is regenerated after it.
 - Left: a volatile call inside an expression (`a + random() < 2`) still
   declines.
+**PR 15 (2026-12-21): an indexed expression written through an
+alias.** Closes RP-1792.
+- `expr_where::rewrite` matched a comparison's operand with an index's
+  expression by deparsed text, so `lower(x.t)` was not `lower(t)`
+  (`match_index_to_operand` compares the expression, not its spelling).
+  A reference to one of the table's columns now has its qualifier taken
+  off first, as the filter already reads such a column.
+- `explain_conjuncts_ranked` takes the stored relation's name beside a
+  def in scope under its alias (RP-967), so an aliased scan's indexes are
+  found and the clause prints as its `Index Cond`.
+- **Finding, for the join slice:** a join over a scan of an expression
+  index is unpriced whether or not its expression is qualified (`from x,
+  z where lower(t) = 'x5' and x.a = z.c` is all zeros, 15.20
+  `cost=8.31..44.82`): the join's leaf is read through the index now, but
+  the join cost model prices no expression-index leaf.
 
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the

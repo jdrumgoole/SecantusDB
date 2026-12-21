@@ -4807,17 +4807,6 @@ each index expression's statistics (`analyze_index_expressions`), and a
 comparison of an expression an index keys alone is priced as its hidden
 field (`index_expression_fields`).
 
-- [ ] **OPEN -- A comparison of an indexed expression written through an
-      alias does not read the index.** With `x_l` on `lower(t)`, `select *
-      from x x where lower(x.t) = 'x5'` is `Index Scan using x_l on x x`
-      (`cost=0.28..8.29`, `Index Cond: (lower(t) = 'x5'::text)`) on 15.20,
-      and here an unpriced Seq Scan filtering every row; a join's `where
-      lower(f1.t) = 'x5'` is the same (15.20: the Index Scan under a Hash
-      Join, `cost=8.31..63.57`). `expr_where::rewrite` compares the
-      deparsed operand with the index's expression, and `lower(x.t)` is
-      not `lower(t)`. The rows are right; the scan reads the whole table.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_qualified_indexed_expression_reads_its_index
-      Backlog-ID: RP-1792
 - [ ] **OPEN -- A comparison of an indexed expression the index cannot
       serve is not estimated from the expression's statistics.** `lower(t)
       like 'x1%'` (in C.UTF-8 no B-tree serves LIKE) is a Seq Scan at
