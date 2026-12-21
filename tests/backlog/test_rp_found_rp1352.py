@@ -222,10 +222,48 @@ def test_pg_get_viewdef_of_a_composite_field(dsn: str) -> None:
     assert got == _printed("(t1352.c).a AS x")
 
 
-@pytest.mark.backlog("RP-1607")
+@pytest.mark.backlog_fixed("RP-1607")
 def test_pg_get_viewdef_of_a_collate(dsn: str) -> None:
+    """A COLLATE printed as written; PostgreSQL's CollateExpr arm now."""
     got = _view(dsn, 'select txt collate "C" as x from t1352')[2]
     assert got == _printed('(t1352.txt COLLATE "C") AS x')
+
+
+# PostgreSQL 15.20, plain and pretty: a COLLATE over an operator, inside a
+# call, of "default", and under a comparison.
+_COLLATES = (
+    'select (txt || \'a\') collate "C" as a, upper(txt collate "C") as b,'
+    ' txt collate "default" as c, txt collate "C" < \'x\' as d from t1352'
+)
+
+
+@pytest.mark.backlog_fixed("RP-1607")
+def test_pg_get_viewdef_of_collates_plain_and_pretty(dsn: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop view if exists v1352")
+        c.execute(f"create view v1352 as {_COLLATES}")
+        got = [_ask(c, f"select pg_get_viewdef('v1352'::regclass{p})") for p in ("", ", true")]
+        c.execute("drop view v1352")
+    assert got == [
+        [
+            (
+                " SELECT ((t1352.txt || 'a'::text) COLLATE \"C\") AS a,\n"
+                '    upper((t1352.txt COLLATE "C")) AS b,\n'
+                '    (t1352.txt COLLATE "default") AS c,\n'
+                "    ((t1352.txt COLLATE \"C\") < 'x'::text) AS d\n"
+                "   FROM t1352;",
+            )
+        ],
+        [
+            (
+                " SELECT (t1352.txt || 'a'::text) COLLATE \"C\" AS a,\n"
+                '    upper(t1352.txt COLLATE "C") AS b,\n'
+                '    t1352.txt COLLATE "default" AS c,\n'
+                "    (t1352.txt COLLATE \"C\") < 'x'::text AS d\n"
+                "   FROM t1352;",
+            )
+        ],
+    ]
 
 
 @pytest.mark.backlog("RP-1608")

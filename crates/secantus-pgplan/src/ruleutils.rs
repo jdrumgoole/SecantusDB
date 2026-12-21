@@ -1032,6 +1032,7 @@ impl<'a> Printer<'a> {
                     _ => return None,
                 }
             }
+            N::CollateClause(c) => self.typ_dom(c.arg.as_deref()?)?,
             N::BoolExpr(_) | N::NullTest(_) | N::BooleanTest(_) => "bool".into(),
             N::FuncCall(f) => {
                 if let Some((_, _, ret)) = self.schema_helper(f) {
@@ -2096,6 +2097,25 @@ impl<'a> Printer<'a> {
                     }
                     self.child(a, "", Parent::Bool(op))?;
                 }
+                if open {
+                    self.buf.push(')');
+                }
+            }
+            // `get_rule_expr`'s CollateExpr: the argument, parenthesised
+            // unless simple, then the collation's quoted name, the whole
+            // wrapped unless pretty.
+            N::CollateClause(c) => {
+                let name = c.collname.last().and_then(|n| match n.node.as_ref() {
+                    Some(N::String(s)) => Some(s.sval.clone()),
+                    _ => None,
+                })?;
+                let open = !self.pretty;
+                if open {
+                    self.buf.push('(');
+                }
+                self.child(c.arg.as_deref()?, "", Parent::Other)?;
+                self.buf.push_str(" COLLATE ");
+                self.buf.push_str(&crate::scalar::quote_identifier(&name));
                 if open {
                     self.buf.push(')');
                 }

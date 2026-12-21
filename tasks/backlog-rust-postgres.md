@@ -6777,12 +6777,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
-      collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
-      FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no
-      `CollateClause` arm).
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_pg_get_viewdef_of_a_collate
-      Backlog-ID: RP-1607
 - [ ] **`pg_get_viewdef` prints a call of a user's function as written.**
       Over `select fi(k) as x from t`, with `fi(int)` a SQL function, it
       answers ` SELECT fi(k) AS x FROM t;`; 15.20 prints `fi(t.k)`.
