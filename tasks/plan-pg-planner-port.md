@@ -455,6 +455,29 @@ right before and after.
     leading column, `Index Cond: (a <= 3)`) is the next base-rel
     mechanism.
 
+**PR 11 (2026-12-21): orderings of rows (RP-1959).**
+- `(a, b) < (3, 'x')` and its kin, over two ROW constructors of two or
+  more columns, were refused by the lowering, so they ran row by row as
+  a residual, and the plan was the old planner's unpriced one.
+- They are now lowered to the exact three-valued expansion (the OR over
+  the columns of the equalities before one and its strict comparison),
+  marked `RowCompareExpr <op> <n>[ NOT]`. The port reads that as
+  `WhereClause::RowCompare`:
+  - `rowcomparesel`: the first pair under the row's own operator, never
+    range-paired;
+  - one operator a column, in `cost_qual_eval` and in `order_qual_clauses`'
+    pricing too;
+  - a NOT stays a NOT, in `const_quals` as in `negate_clause`.
+- The executor's estimates for a table never analysed read the mark as
+  DEFAULT_INEQ_SEL.
+- **Findings, for a later PR:**
+  - An ordering whose first column an index holds is an index clause
+    (`match_rowcompare_to_indexcol`, `expand_indexqual_rowcompare`:
+    `Index Cond: (ROW(a, b) > ROW(8, 'x5'::text))`). The port declines
+    it, and the old planner prints a priced Seq Scan.
+  - A row with an expression or a column on both sides is still a
+    residual.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

@@ -90,6 +90,11 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
     let mut out = Vec::new();
     let mut docs = vec![filter];
     while let Some(doc) = docs.pop() {
+        // An ordering of rows: one operator a column (`cost_qual_eval`).
+        if let Some((columns, _)) = crate::row_compare_mark(doc) {
+            out.push((String::new(), Qual::Filter(columns as f64)));
+            continue;
+        }
         for (key, value) in doc {
             match (key.as_str(), value) {
                 ("$and", Bson::Array(items)) => {

@@ -6118,18 +6118,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1242 (2026-11-30)
 
-- [ ] **An ordering of rows in a scan's WHERE is unpriced.** `explain
-      select * from e where (a, b) < (3, 'x')` is in PostgreSQL 15.20 `Seq
-      Scan on e (cost=0.00..20.00 rows=2 width=7)`, `Filter: (ROW(a, b) <
-      ROW(3, 'x'::text))`: `make_row_comparison_op` keeps any operator but
-      `=` / `<>` over rows of two or more columns as a `RowCompareExpr`,
-      which `clause_selectivity` prices by its first columns' operator
-      (`rowcomparesel`). Here the Filter is right and every cost zero. (A
-      row `=` / `<>` and a row's IN list are the columns' comparisons since
-      RP-1415.)
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by an ordering of rows]
-      Backlog-ID: RP-1959
-
 - [ ] **A row compared within a compared row is drawn as its columns.**
       `explain select * from e where ((a, b), a) = ((3, 'x'), 3)` is in
       PostgreSQL 15.20 `Filter: ((ROW(a, b) = '(3,x)'::record) AND (a =

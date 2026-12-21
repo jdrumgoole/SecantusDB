@@ -561,6 +561,13 @@ pub fn filter_selectivity(filter: &Document, ndistinct: &dyn Fn(&str) -> f64) ->
     let mut clauses: Vec<&Document> = vec![filter];
     let mut flat: Vec<(&str, &Bson)> = Vec::new();
     while let Some(doc) = clauses.pop() {
+        // An ordering of rows is its first pair's inequality alone
+        // (`rowcomparesel`), `DEFAULT_INEQ_SEL` without statistics; a NOT
+        // its complement.
+        if let Some((_, not)) = crate::row_compare_mark(doc) {
+            sel *= if not { 2.0 / 3.0 } else { 1.0 / 3.0 };
+            continue;
+        }
         for (key, value) in doc {
             match (key.as_str(), value) {
                 ("$and", Bson::Array(items)) => {
