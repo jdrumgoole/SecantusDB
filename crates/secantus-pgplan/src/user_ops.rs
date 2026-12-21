@@ -81,6 +81,78 @@ fn builtin_symbol(function: &str) -> Option<&'static str> {
     })
 }
 
+/// The operand types a built-in binary operator function is declared over,
+/// read from its `pg_proc` name as PostgreSQL spells them: `int4eq` is
+/// `(int4, int4)`, `int48eq` `(int4, int8)`, `float84lt` `(float8, float4)`,
+/// `textcat` `(text, text)`. `None` when the name says nothing this table
+/// knows; the caller then keeps the function.
+fn builtin_operand_types(function: &str) -> Option<(&'static str, &'static str)> {
+    if function == "textcat" {
+        return Some(("text", "text"));
+    }
+    if let Some(rest) = function.strip_prefix("numeric_") {
+        return ["add", "sub", "mul", "div"]
+            .contains(&rest)
+            .then_some(("numeric", "numeric"));
+    }
+    let stem = ["mul", "div", "pl", "mi", "eq", "ne", "lt", "le", "gt", "ge"]
+        .iter()
+        .find_map(|s| function.strip_suffix(s))?;
+    let one = |t: &str| -> Option<&'static str> {
+        Some(match t {
+            "int2" | "2" => "int2",
+            "int4" | "4" => "int4",
+            "int8" | "8" => "int8",
+            "float4" => "float4",
+            "float8" => "float8",
+            "numeric" => "numeric",
+            "text" => "text",
+            "bool" => "bool",
+            "char" => "char",
+            "name" => "name",
+            "oid" => "oid",
+            "date" => "date",
+            "bpchar" => "bpchar",
+            "bytea" => "bytea",
+            "interval" => "interval",
+            "timestamp" => "timestamp",
+            "timestamptz" => "timestamptz",
+            "uuid" => "uuid",
+            _ => return None,
+        })
+    };
+    if let Some(t) = one(stem) {
+        return Some((t, t));
+    }
+    // A cross-type pair: `int48`, `int24`, `float84`, `float48`.
+    for prefix in ["int", "float"] {
+        if let Some(digits) = stem.strip_prefix(prefix) {
+            if digits.len() == 2 {
+                let (a, b) = digits.split_at(1);
+                let full = |d: &str| format!("{prefix}{d}");
+                let a = one(&full(a))?;
+                let b = one(&full(b))?;
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a built-in operator function takes `args` (`LookupFuncName`
+/// finds it by name and argument types, RP-1928).
+fn builtin_operands_match(
+    function: &str,
+    args: &[String],
+    same: impl Fn(&str, &str) -> bool,
+) -> bool {
+    match (builtin_operand_types(function), args) {
+        (Some((l, r)), [a, b]) => same(l, a) && same(r, b),
+        (Some(_), _) => false,
+        (None, _) => true,
+    }
+}
+
 /// The scalar function a built-in unary operator function is.
 fn builtin_unary(function: &str) -> Option<&'static str> {
     match function {
@@ -115,7 +187,10 @@ pub(crate) fn resolve_function(function: &str, left: Option<&str>, right: &str) 
     }) {
         return Ok(u.return_type);
     }
-    if let Some(sym) = builtin_symbol(function).filter(|_| left.is_some()) {
+    if let Some(sym) = builtin_symbol(function)
+        .filter(|_| left.is_some())
+        .filter(|_| builtin_operands_match(function, &args, same))
+    {
         return Ok(match sym {
             "=" | "<>" | "<" | "<=" | ">" | ">=" => "bool".into(),
             "||" => "text".into(),
@@ -313,4 +388,32 @@ pub fn internal_call_sql(prosrc: &str, nargs: usize) -> Option<String> {
     names.sort_by_key(|name| *name != prosrc);
     let name = names.into_iter().find(|name| scalar::is_scalar(name))?;
     Some(format!("SELECT {}({})", name, args.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_operator_function_is_found_by_its_argument_types() {
+        assert_eq!(
+            resolve_function("int4eq", Some("int4"), "int4").unwrap(),
+            "bool"
+        );
+        assert_eq!(
+            resolve_function("int48lt", Some("int4"), "int8").unwrap(),
+            "bool"
+        );
+        assert_eq!(
+            resolve_function("textcat", Some("text"), "text").unwrap(),
+            "text"
+        );
+        let e = resolve_function("int4eq", Some("text"), "text").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("function int4eq(text, text) does not exist"),
+            "{e}"
+        );
+        assert!(resolve_function("int48lt", Some("int8"), "int4").is_err());
+    }
 }

@@ -6485,13 +6485,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **CREATE OPERATOR does not check its FUNCTION's signature.**
-      `create operator #-# (leftarg = text, rightarg = text, function =
-      int4eq)` is made; PostgreSQL 15.20 refuses it 42883 `function
-      int4eq(text, text) does not exist` (`DefineOperator` looks the
-      function up by the operand types, `LookupFuncName`).
-      Verify: tests/backlog/test_rp_found_rp1396.py::test_create_operator_checks_the_function_signature
-      Backlog-ID: RP-1928
 - [ ] **A `public` type prints bare when `public` is off the path.** With
       `public` off the path, `drop function f(public.h)` is 42883 `function
       f(h) does not exist`; PostgreSQL 15.20 names it `f(public.h)`
