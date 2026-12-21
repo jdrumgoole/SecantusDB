@@ -5529,12 +5529,6 @@ a bare expression. The gap tests are in
       the `yytext` its rule leaves.
       Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_scanner_error_text
       Backlog-ID: RP-1808
-- [ ] **`jsonpath = unknown` is accepted.** `select '$.a'::jsonpath =
-      '$.b'` is false here; PostgreSQL 15.20 has no `=` (or any comparison)
-      for jsonpath and refuses it, 42883 "operator does not exist: jsonpath
-      = unknown" at the operator (24).
-      Verify: tests/backlog/test_rp_jsonpath_input_errors.py::test_jsonpath_has_no_equality_operator
-      Backlog-ID: RP-1809
 - [ ] **An untyped literal no row reaches is never read by its type's
       input function.** `select 'x'::int from (values (1)) s(k) where
       false` is zero rows here; on 15.20 it is 22P02 at the literal (8), as
