@@ -52979,7 +52979,17 @@ impl PgHandler {
                 }) {
                     return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
                 }
-                self.rewrite_catalog(&table, &def)?;
+                // PostgreSQL updates a catalog tuple only when the action
+                // changes it (`ATExecValidateConstraint` of a valid
+                // constraint, `mark_index_clustered` with none clustered,
+                // `EnableDisableTrigger` with no trigger to flip): an ALTER
+                // that changed nothing writes nothing, and takes no xid.
+                let unchanged = self
+                    .lookup(&table)
+                    .is_some_and(|old| old.to_document() == def.to_document());
+                if !unchanged {
+                    self.rewrite_catalog(&table, &def)?;
+                }
                 if partition::is_partitioned(&def) {
                     self.sync_partition_columns(&def, None)?;
                 }

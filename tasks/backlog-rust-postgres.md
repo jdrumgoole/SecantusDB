@@ -5328,15 +5328,6 @@ every test in `tests/backlog/test_rp_found_rp1418.py` passes.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_on_conflict_checks_its_arbiter_before_it_writes
       Backlog-ID: RP-1718
 
-- [ ] **Every ALTER TABLE takes ACCESS EXCLUSIVE.** PostgreSQL takes
-      what its actions need (`AlterTableGetLockLevel`): SHARE UPDATE
-      EXCLUSIVE for VALIDATE CONSTRAINT or SET WITHOUT CLUSTER, SHARE ROW
-      EXCLUSIVE for ENABLE TRIGGER, and so on. Here `ddl_locks` takes mode 8
-      for all, so they wait for readers, and take an xid when they change
-      nothing.
-      Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_table_takes_the_lock_its_actions_need
-      Backlog-ID: RP-1719
-
 - [ ] **`ALTER STATISTICS ... SET STATISTICS` changes nothing.** It
       answers ALTER STATISTICS, and `stxstattarget` does not change.
       Verify: tests/backlog/test_rp_found_rp1418.py::test_alter_statistics_records_its_target

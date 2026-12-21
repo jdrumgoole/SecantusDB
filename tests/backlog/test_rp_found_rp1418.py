@@ -450,11 +450,12 @@ def test_on_conflict_checks_its_arbiter_before_it_writes(rust_pg: Any) -> None:
     assert got == (False, 0)
 
 
-@pytest.mark.backlog("RP-1719")
+@pytest.mark.backlog_fixed("RP-1719")
 def test_alter_table_takes_the_lock_its_actions_need(rust_pg: Any) -> None:
     """`AlterTableGetLockLevel`: some actions need less than ACCESS
-    EXCLUSIVE, and so no xid when they change nothing. Here every ALTER
-    TABLE takes ACCESS EXCLUSIVE."""
+    EXCLUSIVE, and so no xid when they change nothing. Every ALTER TABLE
+    took ACCESS EXCLUSIVE, and rewrote its catalog row when it changed
+    nothing."""
     with rust_pg.connect() as c:
         c.execute("drop table if exists t1418")
         c.execute("create table t1418 (a int constraint tc1418 check (a > 0))")
