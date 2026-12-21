@@ -33349,7 +33349,12 @@ impl PgHandler {
             )
         };
         if !columns.is_empty() {
-            let cols = columns.join(", ");
+            // Each column as `quote_identifier` prints it (`"x.y"`; RP-1583).
+            let cols = columns
+                .iter()
+                .map(|c| secantus_pgplan::scalar::quote_identifier(c))
+                .collect::<Vec<_>>()
+                .join(", ");
             info.detail = Some(if exclusion {
                 match self.exclusion_detail(def, &cols, &shown, key_pattern, key_value) {
                     Ok(detail) => detail,
@@ -52476,17 +52481,11 @@ impl PgHandler {
                 let mut renamed_column = old.clone();
                 renamed_column.name = to.clone();
                 if old.is_written_bpchar_key() {
-                    // A name a filter cannot address keeps no field of its
-                    // own: the value goes back to its key field, trimmed.
+                    // The value as written moves to the new name's field
+                    // (`written_bpchar_field`; RP-1583).
                     renamed_column.set_key_field(&old.key_field());
-                    if renamed_column.is_written_bpchar_key() {
-                        self.rename_row_field(&table, &old.field(), &to)?;
-                    } else {
-                        let gone = old.field();
-                        self.rewrite_rows(&table, move |d| {
-                            d.remove(&gone);
-                            Ok(())
-                        })?;
+                    if renamed_column.field() != old.field() {
+                        self.rename_row_field(&table, &old.field(), &renamed_column.field())?;
                     }
                 } else if !old.pk {
                     self.rename_row_field(&table, &old.field(), &to)?;
@@ -52516,13 +52515,13 @@ impl PgHandler {
                 }
                 Self::rename_partition_key_column(&mut def, &column, &to)?;
                 // So does an index's key, expression and predicate (RP-1054).
-                let moved =
-                    (!old.pk || renamed_column.is_written_bpchar_key()).then(|| old.field());
+                let moved = (!old.pk || renamed_column.is_written_bpchar_key())
+                    .then(|| (old.field(), renamed_column.field()));
                 self.rename_column_in_indexes(
                     &table,
                     &column,
                     &to,
-                    moved.as_deref().map(|f| (f, to.as_str())),
+                    moved.as_ref().map(|(f, t)| (f.as_str(), t.as_str())),
                 )?;
                 if let Some(c) = def.columns.iter_mut().find(|c| c.name == column) {
                     c.name = to.clone();

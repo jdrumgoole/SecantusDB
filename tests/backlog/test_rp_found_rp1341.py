@@ -468,16 +468,58 @@ def test_a_join_on_bpchar_columns_ignores_their_blanks(conn: psycopg.Connection)
     assert got[4] == [(20, 1)]
 
 
-@pytest.mark.backlog("RP-1583")
+@pytest.mark.backlog_fixed("RP-1583")
 def test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks(conn: psycopg.Connection) -> None:
-    """15.20 keeps the blanks of any key column, whatever its name."""
+    """15.20 kept the blanks of any key column, whatever its name; a name a
+    filter cannot address now keeps its value in a field of its own."""
     got = _run(
         conn,
         'create table c ("x.y" bpchar, b bpchar, primary key ("x.y", b))',
         "insert into c values ('k ', 'b ')",
         'select octet_length("x.y"), octet_length(b) from c',
+        "insert into c values ('k', 'b')",
+        """select count(*) from c where "x.y" = 'k'""",
+        'alter table c rename column "x.y" to "$p.q"',
+        'select octet_length("$p.q") from c',
     )
     assert got[2] == [(2, 2)]
+    assert got[3] == ("23505", 'Key ("x.y", b)=(k, b) already exists.')
+    assert got[4] == [(1,)]
+    assert got[6] == [(2,)]
+
+
+@pytest.mark.backlog_fixed("RP-1583")
+def test_a_bpchar_key_named_like_a_key_field_is_keyed_trimmed(conn: psycopg.Connection) -> None:
+    """15.20: a `bpchar` key named `_id` or `__k` keeps its blanks, and is
+    still keyed by `bpchareq`."""
+    got = _run(
+        conn,
+        'create table d ("_id" bpchar primary key, v int)',
+        "insert into d values ('a  ', 1)",
+        "insert into d values ('a', 2)",
+        'select octet_length("_id"), v from d',
+        'create table s ("__k" bpchar primary key)',
+        "insert into s values ('q ')",
+        """delete from s where "__k" = 'q' returning octet_length("__k")""",
+    )
+    assert got[2] == ("23505", "Key (_id)=(a) already exists.")
+    assert got[3] == [(3, 1)]
+    assert got[6] == [(2,)]
+
+
+@pytest.mark.backlog_fixed("RP-1583")
+def test_a_composite_key_member_under_a_dotted_name_is_found(conn: psycopg.Connection) -> None:
+    """15.20: a filter on a composite key's `"x.y"` finds its row, and the
+    DETAIL quotes the name (the member was keyed at the path `_id.x.y`)."""
+    got = _run(
+        conn,
+        'create table p ("x.y" int, b int, primary key ("x.y", b))',
+        "insert into p values (1, 2)",
+        'select * from p where "x.y" = 1',
+        "insert into p values (1, 2)",
+    )
+    assert got[2] == [(1, 2)]
+    assert got[3] == ("23505", 'Key ("x.y", b)=(1, 2) already exists.')
 
 
 @pytest.mark.backlog_fixed("RP-1585")

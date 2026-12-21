@@ -4702,24 +4702,6 @@ its domain through a join, a WITH, a FROM subquery and a set operation all
 of whose branches are of the domain (`domain_scope.rs`).
 
 
-## Found while working RP-1341 (2026-12-01)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the
-Rust server over the same statements. The gap tests are in
-`tests/backlog/test_rp_found_rp1341.py`.
-
-- [ ] **A `bpchar` key column under a dotted, `$` or `__` name loses its
-      blanks.** `create table c ("x.y" bpchar, b bpchar, primary key
-      ("x.y", b))` keeps `b`'s blanks and not `"x.y"`'s; 15.20 keeps both.
-      Such a name cannot be a field a filter addresses, so the column is
-      stored only in its key field, trimmed
-      (`Column::takes_written_bpchar_key`), and renaming a key column to
-      such a name drops its values' blanks. It needs a field name of its
-      own, apart from the column's. The DETAIL of its 23505 also prints
-      `x.y` where 15.20 prints `"x.y"`.
-      Verify: tests/backlog/test_rp_found_rp1341.py::test_a_bpchar_key_under_a_dotted_name_keeps_its_blanks
-      Backlog-ID: RP-1583
-
 ## Found while working RP-1340 (2026-12-01)
 
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 and the

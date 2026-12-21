@@ -12781,7 +12781,7 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
                 c.pk = true;
                 c.nullable = false;
                 let key = if composite {
-                    format!("_id.{}", c.name)
+                    secantus_pgcatalog::composite_key_field(&c.name)
                 } else {
                     "_id".to_string()
                 };
@@ -16452,7 +16452,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     let composite = columns.iter().filter(|c| c.pk).count() > 1;
     for c in columns.iter_mut().filter(|c| c.pk) {
         let key = if composite {
-            format!("_id.{}", c.name)
+            secantus_pgcatalog::composite_key_field(&c.name)
         } else {
             "_id".to_string()
         };
