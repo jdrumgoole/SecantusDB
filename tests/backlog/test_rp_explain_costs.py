@@ -9023,7 +9023,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # 15.20 cluster: a boolean column and its NOT cost no operator, and a
     # NOT is the complement of the column, NULLs included.
     "a bare boolean column costs no operator": (
-        "RP-2016",
+        "RP-2016:fixed",
         _BOOLEAN,
         "explain select b from d where t",
         [
@@ -9032,7 +9032,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a not of a boolean column with nulls is the complement of the column": (
-        "RP-2016",
+        "RP-2016:fixed",
         _BOOLEAN_NULLS,
         "explain select b from dn where not t",
         [
@@ -9043,7 +9043,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # Found likewise: `= false` is folded to the NOT, and IS TRUE is
     # `booltestsel`'s.
     "a boolean column equal to false prints as its not": (
-        "RP-2017",
+        "RP-2017:fixed",
         _BOOLEAN,
         "explain (costs off) select b from d where t = false",
         [
@@ -9052,12 +9052,124 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "an is true over a boolean column is priced": (
-        "RP-2017",
+        "RP-2017:fixed",
         _BOOLEAN,
         "explain select b from d where t is true",
         [
             "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
             "  Filter: (t IS TRUE)",
+        ],
+    ),
+    # Measured likewise (RP-2016, RP-2017): every form
+    # `simplify_boolean_equality` and `negate_clause` leave as the column,
+    # its NOT or a BooleanTest, priced by `boolvarsel` / `booltestsel` at
+    # no operator.
+    "a boolean column equal to true prints as the column": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where t = true",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: t",
+        ],
+    ),
+    "a boolean column unequal to true prints as its not": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t <> true",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (NOT t)",
+        ],
+    ),
+    "a constant equal to a boolean column prints as the column": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where true = t",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: t",
+        ],
+    ),
+    "a not of a boolean equality to true is the not of the column": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where not (t = true)",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (NOT t)",
+        ],
+    ),
+    "an is not true over a boolean column with nulls counts the nulls": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t is not true",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (t IS NOT TRUE)",
+        ],
+    ),
+    "an is false over a boolean column with nulls is its false share": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t is false",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=500 width=3)",
+            "  Filter: (t IS FALSE)",
+        ],
+    ),
+    "an is unknown over a boolean column is its null fraction": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t is unknown",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=250 width=3)",
+            "  Filter: (t IS UNKNOWN)",
+        ],
+    ),
+    "an is unknown over a boolean column without nulls is one row": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where t is unknown",
+        [
+            "Seq Scan on d  (cost=0.00..15.00 rows=1 width=3)",
+            "  Filter: (t IS UNKNOWN)",
+        ],
+    ),
+    "a not of an is true is an is not true": (
+        "RP-2017:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where not (t is true)",
+        [
+            "Seq Scan on dn  (cost=0.00..15.00 rows=750 width=3)",
+            "  Filter: (t IS NOT TRUE)",
+        ],
+    ),
+    "a boolean column beside a range costs only the range": (
+        "RP-2016:fixed",
+        _BOOLEAN,
+        "explain select b from d where a < 10 and t = false",
+        [
+            "Seq Scan on d  (cost=0.00..17.50 rows=5 width=3)",
+            "  Filter: ((NOT t) AND (a < 10))",
+        ],
+    ),
+    "a boolean column in an or costs its other arm": (
+        "RP-2016:fixed",
+        _BOOLEAN_NULLS,
+        "explain select b from dn where t or a < 10",
+        [
+            "Seq Scan on dn  (cost=0.00..17.50 rows=257 width=3)",
+            "  Filter: (t OR (a < 10))",
+        ],
+    ),
+    "a comparison equal to false is its negator": (
+        "RP-2017:fixed",
+        _BOOLEAN,
+        "explain select b from d where (a > 5) = false",
+        [
+            "Seq Scan on d  (cost=0.00..17.50 rows=5 width=3)",
+            "  Filter: (a <= 5)",
         ],
     ),
     # Found likewise: the expression on the indexed side is its Index

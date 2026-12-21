@@ -52365,6 +52365,32 @@ fn lower_where_plain(
     }
     match node.node.as_ref() {
         Some(N::AExpr(e)) => lower_aexpr(e, def, params),
+        // `col IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean column: the
+        // comparison it is, a NULL failing IS TRUE and passing IS NOT TRUE,
+        // marked as the BooleanTest the planner prices (`booltestsel`).
+        Some(N::BooleanTest(t))
+            if t.arg
+                .as_deref()
+                .and_then(|a| bool_column_field(a, def))
+                .is_some() =>
+        {
+            use pg_query::protobuf::BoolTestType as B;
+            let field = t
+                .arg
+                .as_deref()
+                .and_then(|a| bool_column_field(a, def))
+                .expect("checked");
+            let (inner, kind) = match B::try_from(t.booltesttype) {
+                Ok(B::IsTrue) => (doc! { &field: true }, "IS_TRUE"),
+                Ok(B::IsNotTrue) => (doc! { &field: { "$ne": true } }, "IS_NOT_TRUE"),
+                Ok(B::IsFalse) => (doc! { &field: false }, "IS_FALSE"),
+                Ok(B::IsNotFalse) => (doc! { &field: { "$ne": false } }, "IS_NOT_FALSE"),
+                Ok(B::IsUnknown) => (doc! { &field: Bson::Null }, "IS_UNKNOWN"),
+                Ok(B::IsNotUnknown) => (doc! { &field: { "$ne": Bson::Null } }, "IS_NOT_UNKNOWN"),
+                _ => return Err(Error::Unsupported("this IS test".into())),
+            };
+            Ok(doc! { "$and": [inner], "$comment": format!("{BOOLEAN_TEST_MARK} {kind}") })
+        }
         // A bare boolean column -- `WHERE f`, `FILTER (WHERE f)`: TRUE rows
         // only, a NULL being no more TRUE than FALSE is.
         Some(N::ColumnRef(_)) if bool_column_field(node, def).is_some() => {
@@ -57527,6 +57553,11 @@ fn lower_scalar_array(
 /// The marker [`scalar_array_node`] puts beside a ScalarArrayOpExpr's
 /// lowered comparisons.
 pub const SCALAR_ARRAY_MARK: &str = "ScalarArrayOpExpr";
+
+/// The `$comment` naming a `BooleanTest` over a boolean column beside the
+/// comparison it is lowered to: `BooleanTest IS_NOT_TRUE`. The planner
+/// prices it by `booltestsel`, which an equality's estimate is not.
+pub const BOOLEAN_TEST_MARK: &str = "BooleanTest";
 
 /// `doc`, the comparisons `col op ANY / ALL (array)` is lowered to, with
 /// the node itself beside them as a `$comment` (a clause every row

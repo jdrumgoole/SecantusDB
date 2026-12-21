@@ -419,6 +419,19 @@ from `_bt_preprocess_array_keys` (`a < ANY (3, 5)` is `a < 5`).
 The executor's index bound is the storage router's, and its rows were
 right before and after.
 
+**PR 9 (2026-12-21): boolean quals (RP-2016, RP-2017).**
+- `const_quals` (the `eval_const_expressions` model) gains
+  `simplify_boolean_equality`, and `negate` inverts a BooleanTest.
+- The port reads a boolean column's equality as `WhereClause::BoolVar`
+  (`boolvarsel`, no operator), and a BooleanTest the lowering marks as
+  `WhereClause::BoolTest` (`booltestsel`).
+- **Finding, for a later PR:** a boolean column an index holds is an index
+  clause of its own (`match_boolean_index_clause`). PostgreSQL 15.20 then
+  draws a Bitmap Heap Scan with `Index Cond: (t = true)` and keeps `Filter:
+  t` (`predicate_implied_by` cannot prove `t` from `t = true`), where the
+  old planner draws an Index Scan. The port declines such a column ("a
+  boolean column an index holds"), so these plans are unchanged.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

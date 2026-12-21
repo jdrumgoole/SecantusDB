@@ -401,6 +401,17 @@ pub enum Op {
     Ge,
 }
 
+/// A `BooleanTest`'s kind: `IS [NOT] TRUE | FALSE | UNKNOWN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolTest {
+    IsTrue,
+    IsNotTrue,
+    IsFalse,
+    IsNotFalse,
+    IsUnknown,
+    IsNotUnknown,
+}
+
 /// A statistic key read as the number `convert_to_scalar` places in a
 /// histogram bin.
 pub type KeyScalar = fn(&[u8]) -> Option<f64>;
@@ -734,6 +745,60 @@ impl Column<'_> {
         } else {
             1.0 - freq_null
         }
+    }
+
+    /// `boolvarsel`: a boolean column alone is the clause `col = true`
+    /// (`var_eq_const`) where ANALYZE measured it, else 0.5. `true_key` is
+    /// `true`'s statistics key.
+    pub fn bool_var_sel(&self, true_key: &[u8]) -> Option<f64> {
+        if self.stats.is_none() {
+            return Some(0.5);
+        }
+        self.eq_sel(true_key, false)
+    }
+
+    /// `booltestsel` over a boolean column: from the null fraction and the
+    /// first most common value, whose frequency is TRUE's or else, with the
+    /// NULLs, the complement of TRUE's; without an MCV list half the
+    /// non-NULL rows are taken as TRUE; without statistics the default for
+    /// `UNKNOWN` and [`Self::bool_var_sel`] (or its complement) otherwise.
+    pub fn bool_test_sel(&self, test: BoolTest, true_key: &[u8]) -> Option<f64> {
+        let selec = match self.stats {
+            Some((s, slots)) => {
+                let freq_null = f64::from(s.null_frac);
+                match slots.mcv.first() {
+                    Some((value, freq)) => {
+                        let freq_true = if value.as_slice() == true_key {
+                            f64::from(*freq)
+                        } else {
+                            1.0 - f64::from(*freq) - freq_null
+                        };
+                        let freq_false = 1.0 - freq_true - freq_null;
+                        match test {
+                            BoolTest::IsUnknown => freq_null,
+                            BoolTest::IsNotUnknown => 1.0 - freq_null,
+                            BoolTest::IsTrue => freq_true,
+                            BoolTest::IsNotTrue => 1.0 - freq_true,
+                            BoolTest::IsFalse => freq_false,
+                            BoolTest::IsNotFalse => 1.0 - freq_false,
+                        }
+                    }
+                    None => match test {
+                        BoolTest::IsUnknown => freq_null,
+                        BoolTest::IsNotUnknown => 1.0 - freq_null,
+                        BoolTest::IsTrue | BoolTest::IsFalse => (1.0 - freq_null) / 2.0,
+                        BoolTest::IsNotTrue | BoolTest::IsNotFalse => (freq_null + 1.0) / 2.0,
+                    },
+                }
+            }
+            None => match test {
+                BoolTest::IsUnknown => DEFAULT_UNK_SEL,
+                BoolTest::IsNotUnknown => 1.0 - DEFAULT_UNK_SEL,
+                BoolTest::IsTrue | BoolTest::IsNotFalse => self.bool_var_sel(true_key)?,
+                BoolTest::IsFalse | BoolTest::IsNotTrue => 1.0 - self.bool_var_sel(true_key)?,
+            },
+        };
+        Some(selec.clamp(0.0, 1.0))
     }
 
     /// One clause's selectivity (`clause_selectivity`).
@@ -1415,6 +1480,63 @@ mod tests {
         let pair = [(&col, Op::Gt, unknown), (&col, Op::Lt, 0.099)];
         assert_eq!(clauselist_of(&pair, &[]), DEFAULT_RANGE_INEQ_SEL);
         assert_eq!(clauselist_of(&pair[..1], &[0.5]), 0.5 * unknown);
+    }
+
+    /// `booltestsel` and `boolvarsel` over `dn`'s column: a quarter TRUE,
+    /// half FALSE, a quarter NULL, FALSE the first MCV (PostgreSQL 15.20:
+    /// 250, 750, 500, 500, 250 and 750 rows of 1000).
+    #[test]
+    fn boolean_tests_follow_the_first_mcv_and_the_null_fraction() {
+        let (t, f) = (vec![1u8], vec![0u8]);
+        let slots = Slots {
+            mcv: vec![(f.clone(), 0.5), (t.clone(), 0.25)],
+            histogram: vec![],
+            correlation: None,
+            mcv_complete: true,
+            sorted: true,
+        };
+        let stats = crate::hashagg::ColumnStats {
+            null_frac: 0.25,
+            distinct: 2.0,
+            width: 1,
+        };
+        let col = Column {
+            stats: Some((stats, &slots)),
+            unique: false,
+            boolean: true,
+            numeric: false,
+            scalar: None,
+            ordered: false,
+            string: false,
+            c_collation: false,
+            actual: None,
+            pad: 0,
+            tuples: 1000.0,
+        };
+        let sel = |test| col.bool_test_sel(test, &t).unwrap();
+        assert_eq!(sel(BoolTest::IsTrue), 0.25);
+        assert_eq!(sel(BoolTest::IsNotTrue), 0.75);
+        assert_eq!(sel(BoolTest::IsFalse), 0.5);
+        assert_eq!(sel(BoolTest::IsNotFalse), 0.5);
+        assert_eq!(sel(BoolTest::IsUnknown), 0.25);
+        assert_eq!(sel(BoolTest::IsNotUnknown), 0.75);
+        assert_eq!(col.bool_var_sel(&t), Some(0.25));
+        // Without an MCV list half the non-NULL rows are taken as TRUE.
+        let bare = Slots {
+            mcv: vec![],
+            ..slots.clone()
+        };
+        let col = Column {
+            stats: Some((stats, &bare)),
+            ..col
+        };
+        assert_eq!(col.bool_test_sel(BoolTest::IsTrue, &t), Some(0.375));
+        assert_eq!(col.bool_test_sel(BoolTest::IsNotFalse, &t), Some(0.625));
+        // Without statistics: the defaults, and 0.5 for the column alone.
+        let col = Column { stats: None, ..col };
+        assert_eq!(col.bool_var_sel(&t), Some(0.5));
+        assert_eq!(col.bool_test_sel(BoolTest::IsFalse, &t), Some(0.5));
+        assert_eq!(col.bool_test_sel(BoolTest::IsUnknown, &t), Some(0.005));
     }
 
     #[test]

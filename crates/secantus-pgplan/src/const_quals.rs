@@ -117,6 +117,22 @@ fn negate(n: &pg_query::protobuf::Node) -> Option<pg_query::protobuf::Node> {
             BoolExprType::NotExpr => b.args.first().cloned(),
             BoolExprType::Undefined => None,
         },
+        N::BooleanTest(t) => {
+            use pg_query::protobuf::BoolTestType as B;
+            let mut t = t.clone();
+            t.booltesttype = match B::try_from(t.booltesttype).ok()? {
+                B::IsTrue => B::IsNotTrue,
+                B::IsNotTrue => B::IsTrue,
+                B::IsFalse => B::IsNotFalse,
+                B::IsNotFalse => B::IsFalse,
+                B::IsUnknown => B::IsNotUnknown,
+                B::IsNotUnknown => B::IsUnknown,
+                B::Undefined => return None,
+            } as i32;
+            Some(pg_query::protobuf::Node {
+                node: Some(N::BooleanTest(t)),
+            })
+        }
         N::NullTest(t) => {
             let mut t = t.clone();
             t.nulltesttype = if t.nulltesttype == pg_query::protobuf::NullTestType::IsNull as i32 {
@@ -166,6 +182,79 @@ fn negate(n: &pg_query::protobuf::Node) -> Option<pg_query::protobuf::Node> {
     }
 }
 
+/// `simplify_boolean_equality`, which `eval_const_expressions` applies to
+/// a boolean `=` or `<>` with one constant side: `x = true` and `x <>
+/// false` are `x`, `x = false` and `x <> true` are `NOT x` (which [`negate`] then pushes into `x`). `None` for any other
+/// node, and where the other side is not a boolean column or a boolean
+/// expression (a comparison, a NOT, AND or OR, an `IS` test).
+pub(crate) fn simplify_boolean_equality(
+    n: &pg_query::protobuf::Node,
+) -> Option<pg_query::protobuf::Node> {
+    let Some(N::AExpr(e)) = n.node.as_ref() else {
+        return None;
+    };
+    if e.kind != AExprKind::AexprOp as i32 {
+        return None;
+    }
+    let equal = match crate::operator_name(e).ok()? {
+        "=" => true,
+        "<>" | "!=" => false,
+        _ => return None,
+    };
+    let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+    let (value, other) = match (boolean_literal(l), boolean_literal(r)) {
+        (Some(v), None) => (v, r),
+        (None, Some(v)) => (v, l),
+        _ => return None,
+    };
+    let boolean = match other.node.as_ref()? {
+        N::ColumnRef(_) | N::BoolExpr(_) | N::NullTest(_) | N::BooleanTest(_) => true,
+        N::AExpr(o) => {
+            o.kind == AExprKind::AexprOp as i32
+                && matches!(
+                    crate::operator_name(o).ok(),
+                    Some("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
+                )
+        }
+        _ => false,
+    };
+    if !boolean {
+        return None;
+    }
+    Some(if value == equal {
+        other.clone()
+    } else {
+        bool_expr(BoolExprType::NotExpr, vec![other.clone()])
+    })
+}
+
+/// A non-NULL boolean constant as written: `true`, `false`, or a literal
+/// cast to `boolean` that `boolin` reads.
+fn boolean_literal(n: &pg_query::protobuf::Node) -> Option<bool> {
+    use pg_query::protobuf::a_const::Val;
+    match n.node.as_ref()? {
+        N::AConst(c) => match c.val.as_ref()? {
+            Val::Boolval(b) => Some(b.boolval),
+            _ => None,
+        },
+        N::TypeCast(t) => {
+            let ty = crate::type_name_to_string(t.type_name.as_ref()?);
+            if !matches!(ty.trim_start_matches("pg_catalog."), "bool" | "boolean") {
+                return None;
+            }
+            match t.arg.as_deref()?.node.as_ref()? {
+                N::AConst(c) => match c.val.as_ref()? {
+                    Val::Boolval(b) => Some(b.boolval),
+                    Val::Sval(text) => crate::bool_clauses::bool_in(&text.sval),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Does a constant appear anywhere in the qual's boolean structure, or a
 /// BETWEEN a NULL bound makes one, or a NOT that [`negate`] pushes down:
 /// the cheap test before cloning.
@@ -183,7 +272,8 @@ fn has_constant(n: &pg_query::protobuf::Node) -> bool {
         Some(N::BoolExpr(b)) => b.args.iter().any(has_constant),
         Some(N::NullTest(t)) => t.arg.as_deref().is_some_and(strict_fold::null_through),
         Some(N::AExpr(e)) => {
-            strict_fold::null_through(n)
+            simplify_boolean_equality(n).is_some()
+                || strict_fold::null_through(n)
                 || expand_between(e)
                     .is_some_and(|x| strict_fold::fold_expr(&mut x.clone()).unwrap_or(false))
         }
@@ -215,6 +305,11 @@ fn simplify(n: pg_query::protobuf::Node) -> Result<pg_query::protobuf::Node> {
             }));
         }
         return Ok(n);
+    }
+    // A boolean `=` / `<>` with a constant side is the other side or its
+    // NOT (`simplify_boolean_equality`).
+    if let Some(simplified) = simplify_boolean_equality(&n) {
+        return simplify(simplified);
     }
     // `transformAExprBetween` makes a BETWEEN its comparisons before the
     // planner folds them: one a NULL bound folds is taken apart.
@@ -715,6 +810,34 @@ mod tests {
             panic!("not a select")
         };
         (**s).clone()
+    }
+
+    #[test]
+    fn a_boolean_equality_with_a_constant_is_the_other_side_or_its_not() {
+        // `simplify_boolean_equality`, then `negate_clause`; measured on
+        // PostgreSQL 15.20.
+        for (sql, want) in [
+            ("select 1 from d where t = true", "t"),
+            ("select 1 from d where true = t", "t"),
+            ("select 1 from d where t <> false", "t"),
+            ("select 1 from d where t = false", "NOT t"),
+            ("select 1 from d where t != true", "NOT t"),
+            ("select 1 from d where t = 'f'::boolean", "NOT t"),
+            ("select 1 from d where (a > 5) = false", "a <= 5"),
+            ("select 1 from d where not (t = true)", "NOT t"),
+            ("select 1 from d where not (t is true)", "t IS NOT TRUE"),
+            (
+                "select 1 from d where not (t is unknown)",
+                "t IS NOT UNKNOWN",
+            ),
+            ("select 1 from d where t = false or a < 2", "NOT t OR a < 2"),
+        ] {
+            assert_eq!(simplified(sql), want, "{sql}");
+        }
+        // A NULL constant is no boolean equality: the comparison is NULL.
+        assert_eq!(simplified("select 1 from d where t = null"), "Null");
+        // Two constants, or a side that is not boolean, are left alone.
+        assert_eq!(simplified("select 1 from d where f(a) = true"), "unchanged");
     }
 
     /// The simplified WHERE as SQL, or the outcome's name.
