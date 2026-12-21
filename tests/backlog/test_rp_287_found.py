@@ -86,10 +86,10 @@ def test_a_macaddr8_is_passed_by_reference(pg: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1504")
+@pytest.mark.backlog_fixed("RP-1504")
 def test_pg_locks_lists_predicate_locks(pg: Any) -> None:
     """`pg_locks` has a `SIReadLock` row for each predicate lock
-    (`GetPredicateLockStatusData`); here it has none."""
+    (`GetPredicateLockStatusData`); it had none."""
     pg.execute("create table rp287_l (a int)")
     try:
         pg.execute("insert into rp287_l values (1)")
@@ -142,10 +142,10 @@ CALLS = {
 }
 
 
-@pytest.mark.backlog("RP-1505")
+@pytest.mark.backlog_fixed("RP-1505")
 @pytest.mark.parametrize("name", sorted(CALLS))
 def test_a_call_is_rewritten_wherever_it_is_written(pg: Any, name: str) -> None:
     """A built-in called with a named argument, an operator's function and a
-    cast in call form are refused (42883, 0A000) in these places."""
+    cast in call form were refused (42883, 0A000) in these places."""
     sql, expected = CALLS[name]
     assert pg_answer(pg, sql) == ("ok", [(expected,)])

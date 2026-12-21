@@ -7322,32 +7322,6 @@ impl PgHandler {
                 secantus_pgplan::set_constraint_defs(constraint_defs);
             }
         }
-        let mut sigs = self.function_sigs();
-        // A range's constructors, as `\df` prints them.
-        for (oid, _, args, ret, _, _, variadic) in self.range_constructors() {
-            let shown: Vec<String> = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    let t = self.range_constructor_type_name(*a);
-                    if variadic && i + 1 == args.len() {
-                        format!("VARIADIC {t}")
-                    } else {
-                        t
-                    }
-                })
-                .collect();
-            let text = shown.join(", ");
-            sigs.push((
-                oid,
-                text.clone(),
-                text,
-                self.range_constructor_type_name(ret),
-            ));
-        }
-        // An extension's functions (RP-228).
-        sigs.extend(self.extension_function_sigs());
-        secantus_pgplan::set_function_sigs(sigs);
         let mut arg_defaults = self.function_arg_defaults();
         static BUILTIN_ARG_DEFAULTS: OnceLock<Vec<(i64, Vec<Option<String>>)>> = OnceLock::new();
         arg_defaults.extend(
@@ -7861,6 +7835,37 @@ impl PgHandler {
         }
         secantus_pgplan::set_trigger_defs(self.trigger_defs());
         secantus_pgplan::set_statistics_defs(self.statistics_defs());
+        // Every function's signature text, printed once every type the
+        // session sees is installed above: `format_type_be` qualifies a
+        // type the search path does not find, and the domains, enums and
+        // composites it looks among are this statement's, not the last
+        // one's on this thread (a new store's `public.d822`).
+        let mut sigs = self.function_sigs();
+        // A range's constructors, as `\df` prints them.
+        for (oid, _, args, ret, _, _, variadic) in self.range_constructors() {
+            let shown: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let t = self.range_constructor_type_name(*a);
+                    if variadic && i + 1 == args.len() {
+                        format!("VARIADIC {t}")
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+            let text = shown.join(", ");
+            sigs.push((
+                oid,
+                text.clone(),
+                text,
+                self.range_constructor_type_name(ret),
+            ));
+        }
+        // An extension's functions (RP-228).
+        sigs.extend(self.extension_function_sigs());
+        secantus_pgplan::set_function_sigs(sigs);
         complete.get()
     }
 
@@ -17488,17 +17493,16 @@ impl PgHandler {
         // part quoted on its own (`s567.t`, not `"s567.t"`), unless the
         // search path finds it by its bare name (`TypeIsVisible`, RP-1398).
         let (schema, bare) = secantus_pgplan::schemas::split_key(name);
-        if schema != "public" && secantus_pgplan::schemas::type_visible_name(name) == bare {
+        // A `public` type is no exception: with `public` off the path it
+        // prints `public.h` (RP-1929).
+        if secantus_pgplan::schemas::type_visible_name(name) == bare {
             return secantus_pgplan::scalar::quote_identifier(&bare);
         }
-        if schema != "public" {
-            return format!(
-                "{}.{}",
-                secantus_pgplan::scalar::quote_identifier(&schema),
-                secantus_pgplan::scalar::quote_identifier(&bare)
-            );
-        }
-        secantus_pgplan::scalar::quote_identifier(name)
+        format!(
+            "{}.{}",
+            secantus_pgplan::scalar::quote_identifier(&schema),
+            secantus_pgplan::scalar::quote_identifier(&bare)
+        )
     }
 
     /// A type name's oid, resolving BUILTINS first, then user types
@@ -28438,6 +28442,7 @@ impl PgHandler {
                     secantus_pgcatalog::Column::new("partattrs", "int2vector", false),
                     secantus_pgcatalog::Column::new("partclass", "oidvector", false),
                     secantus_pgcatalog::Column::new("partcollation", "oidvector", false),
+                    secantus_pgcatalog::Column::new("partexprs", "pg_node_tree", false),
                 ],
             )),
             "pg_views" => Some(TableDef::new(
@@ -31435,6 +31440,24 @@ impl PgHandler {
                             |v: Vec<i64>| Bson::Array(v.into_iter().map(Bson::Int64).collect());
                         d.insert(f("partclass"), oids(classes));
                         d.insert(f("partcollation"), oids(collations));
+                        // `partexprs`: the expression keys' trees, in key
+                        // order, NULL when every key is a column. This
+                        // server keeps a `pg_node_tree` as the text
+                        // `pg_get_expr` prints (as `indexprs`, `adbin`), and
+                        // a list prints comma-separated, as ruleutils does.
+                        let exprs: Vec<String> = secantus_pgplan::partitions::table_key_entries(t)
+                            .into_iter()
+                            .filter(|(_, expression)| *expression)
+                            .map(|(k, _)| secantus_pgplan::ruleutils::expr_def(&k, t).unwrap_or(k))
+                            .collect();
+                        d.insert(
+                            f("partexprs"),
+                            if exprs.is_empty() {
+                                Bson::Null
+                            } else {
+                                Bson::String(exprs.join(", "))
+                            },
+                        );
                         Some(d)
                     })
                     .collect()
@@ -32167,11 +32190,9 @@ impl PgHandler {
             // to correspond to.
             "pg_locks" => {
                 let f = |name: &str| def.field_of(name).expect("column");
-                let db_oid = self
-                    .databases
-                    .all(&self.storage)
-                    .unwrap_or_default()
-                    .into_iter()
+                let all_dbs = self.databases.all(&self.storage).unwrap_or_default();
+                let db_oid = all_dbs
+                    .iter()
                     .find(|i| i.name == self.db())
                     .map_or(Bson::Null, |i| Bson::Int64(i.oid));
                 let blank = |kind: &str, pid: i32, mode: &str, granted: bool| {
@@ -32266,6 +32287,36 @@ impl PgHandler {
                         d.insert(f("transactionid"), Bson::Int64(xid as i64));
                         rows.push(d);
                     }
+                }
+                // The predicate locks of serializable transactions
+                // (`GetPredicateLockStatusData`): `SIReadLock`, granted,
+                // never fast-path, a finished transaction's until they are
+                // cleared.
+                let db_oids: HashMap<u64, i64> = all_dbs
+                    .iter()
+                    .map(|i| (ssi::db_key(&i.name), i.oid))
+                    .collect();
+                for (target, pid) in self.ssi(|s| s.predicate_locks()) {
+                    let (kind, db, rel, blk, off) = match target {
+                        ssi::Target::Relation { db, rel } => ("relation", db, rel, None, None),
+                        ssi::Target::Page { db, rel, blk } => ("page", db, rel, Some(blk), None),
+                        ssi::Target::Tuple { db, rel, blk, off } => {
+                            ("tuple", db, rel, Some(blk), Some(off))
+                        }
+                    };
+                    let mut d = blank(kind, pid, "SIReadLock", true);
+                    d.insert(
+                        f("database"),
+                        db_oids.get(&db).map_or(Bson::Null, |o| Bson::Int64(*o)),
+                    );
+                    d.insert(f("relation"), Bson::Int64(rel));
+                    if let Some(b) = blk {
+                        d.insert(f("page"), Bson::Int32(b as i32));
+                    }
+                    if let Some(o) = off {
+                        d.insert(f("tuple"), Bson::Int32(i32::from(o)));
+                    }
+                    rows.push(d);
                 }
                 rows
             }

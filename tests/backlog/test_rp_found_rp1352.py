@@ -175,14 +175,42 @@ def test_a_subscripts_implicit_cast_is_not_printed(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1605")
+@pytest.mark.backlog_fixed("RP-1605")
 def test_a_subscripted_field_of_a_composite(dsn: str) -> None:
+    """PostgreSQL 15.20's `transformIndirection` applies the subscripts
+    after the field selection. Each was 0A000 `this field selection is not
+    supported yet`."""
     with psycopg.connect(dsn, autocommit=True) as c:
         got = [
             _ask(c, f"select {e} from t1352")
             for e in ("(c).b[2]", "(c).b[1:1]", "(row(1, array[2, 3])::ct1352).b[1]")
         ]
     assert got == [[(7,)], [([6],)], [(2,)]]
+
+
+@pytest.mark.backlog_fixed("RP-1605")
+def test_a_view_over_a_subscripted_field_of_a_composite(dsn: str) -> None:
+    """15.20 reads the view, types `x` as `integer`, and prints the
+    subscript on the field selection with no parentheses of its own.
+    The view was created with `x` typed `integer[]` and failed when read."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop view if exists v1352")
+        c.execute("create view v1352 as select (c).b[2] as x, (c).b[1:1] as y from t1352")
+        got = (
+            _ask(c, "select * from v1352"),
+            _ask(
+                c,
+                "select atttypid::regtype::text from pg_attribute"
+                " where attrelid = 'v1352'::regclass order by attnum",
+            ),
+            _ask(c, "select pg_get_viewdef('v1352'::regclass)"),
+        )
+        c.execute("drop view v1352")
+    assert got == (
+        [(7, [6])],
+        [("integer",), ("integer[]",)],
+        _printed("(t1352.c).b[2] AS x,\n    (t1352.c).b[1:1] AS y"),
+    )
 
 
 @pytest.mark.backlog_fixed("RP-1606")

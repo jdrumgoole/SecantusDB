@@ -2172,7 +2172,13 @@ impl<'a> Printer<'a> {
                 let arg = ind.arg.as_deref()?;
                 self.typ(n)?;
                 let jsonb = self.typ(arg)? == "jsonb";
-                let bare = matches!(arg.node.as_ref(), Some(N::ColumnRef(_)));
+                // `need_parens` is false over a Var or a FieldSelect:
+                // `(t.c).b[2]` (RP-1605).
+                let bare = match arg.node.as_ref() {
+                    Some(N::ColumnRef(_)) => true,
+                    Some(N::AIndirection(f)) => field_names(f).is_some(),
+                    _ => false,
+                };
                 if !bare {
                     self.buf.push('(');
                 }

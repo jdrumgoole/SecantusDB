@@ -172,10 +172,7 @@ impl PgHandler {
 
     /// The database, as a predicate lock target names it.
     fn ssi_db(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.db().hash(&mut h);
-        h.finish()
+        ssi::db_key(self.db())
     }
 
     pub(crate) fn ssi<T>(&self, f: impl FnOnce(&mut ssi::State) -> T) -> T {

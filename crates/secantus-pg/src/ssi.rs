@@ -158,6 +158,9 @@ struct LocalLock {
 /// `SERIALIZABLEXACT`.
 #[derive(Debug)]
 struct Sxact {
+    /// `pid`: the backend that ran it, kept after it finishes (its
+    /// predicate locks still name it in `pg_locks`).
+    pid: i32,
     /// `SeqNo.lastCommitBeforeSnapshot`.
     last_commit_before_snapshot: u64,
     /// `SeqNo.earliestOutConflictCommit`.
@@ -240,6 +243,15 @@ fn states() -> &'static Mutex<HashMap<usize, State>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The key a predicate lock target names database `name` by
+/// (`pg_locks` maps it back to the database's OID).
+pub(crate) fn db_key(name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut h);
+    h.finish()
+}
+
 /// Run `f` on cluster `key`'s state; `next_xid` is the cluster's next
 /// xid.
 pub(crate) fn with<T>(key: usize, next_xid: u64, f: impl FnOnce(&mut State) -> T) -> T {
@@ -271,6 +283,26 @@ impl State {
 
     fn conflict(&self, c: usize) -> Conflict {
         self.conflicts[c].expect("a live conflict")
+    }
+
+    /// `GetPredicateLockStatusData`: every predicate lock held, with the
+    /// pid of the transaction holding it (one that has finished included,
+    /// until its locks are cleared), in target order.
+    pub(crate) fn predicate_locks(&self) -> Vec<(Target, i32)> {
+        let mut out: Vec<(Target, i32)> = self
+            .targets
+            .iter()
+            .flat_map(|(t, holders)| {
+                holders.iter().filter_map(move |&h| {
+                    self.sxacts
+                        .get(h)
+                        .and_then(Option::as_ref)
+                        .map(|s| (*t, s.pid))
+                })
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// The backend's serializable transaction, if it has one.
@@ -358,6 +390,7 @@ impl State {
             return None;
         }
         let sx = Sxact {
+            pid,
             last_commit_before_snapshot: self.last_commit_seq,
             earliest_out_conflict_commit: 0,
             prepare_seq: INVALID_SEQ,

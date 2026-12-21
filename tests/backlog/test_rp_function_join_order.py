@@ -278,8 +278,9 @@ def test_explain_prices_a_join_of_functions(pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1528")
+@pytest.mark.backlog_fixed("RP-1528")
 def test_a_from_functions_arguments_are_resolved_first(pg: Any) -> None:
-    """`ParseFuncOrColumn` is given arguments already transformed."""
+    """`ParseFuncOrColumn` was given arguments already transformed: an
+    unknown column in them was 42703 before the unknown function."""
     got = pg_answer(pg, "select 1 from no_such_fn(y)")
     assert got == ("err", "42703", 'column "y" does not exist')

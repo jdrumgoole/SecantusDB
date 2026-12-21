@@ -6434,16 +6434,6 @@ analysed `e` and `k`.
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1222.py`.
 
-- [ ] **A `public` type prints bare when `public` is off the path.** With
-      `public` off the path, `drop function f(public.h)` is 42883 `function
-      f(h) does not exist`; PostgreSQL 15.20 names it `f(public.h)`
-      (`format_type_be` qualifies a type `TypeIsVisible` does not find).
-      `display_type_name` (`secantus-pg`) prints every `public` type bare;
-      its bare keys are ambiguous (`enums()` keeps every schema's enum by
-      its bare name), so the check needs the type's own schema, not
-      `type_oid_by_name`.
-      Verify: tests/backlog/test_rp_found_rp1396.py::test_public_type_off_the_path_prints_qualified
-      Backlog-ID: RP-1929
 
 ## Found while working RP-1394 (2026-12-03)
 
@@ -6469,21 +6459,6 @@ Measured on PostgreSQL 15.20. The gap tests are in
       paths (`initial_cost_*`); no join costing here reads any of the four.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[enable_hashjoin off makes a merge join], tests/backlog/test_rp_explain_costs.py::test_plan[enable_material off makes no materialize]
       Backlog-ID: RP-1999
-
-## Found while working RP-1449 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
-`tests/backlog/test_rp_found_rp1449.py`.
-
-- [ ] **`pg_partitioned_table.partexprs` is always NULL.** For `partition
-      by range (x, (x + y))`, PostgreSQL's `partexprs` is the expression's
-      `nodeToString` tree, and `pg_get_expr(partexprs, partrelid)` prints
-      `(x + y)`; here the column is NULL. The catalog keeps each key
-      expression's SQL in `partition_by.columns` (flagged by
-      `partition_by.expression`), so the text is there; the tree, and
-      `pg_get_expr` over it, are what is missing.
-      Verify: tests/backlog/test_rp_found_rp1449.py::test_partexprs_holds_a_key_expression
-      Backlog-ID: RP-1965
 
 ## Found while working RP-1295 (2026-11-30)
 
@@ -6572,17 +6547,6 @@ analysed tables.
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced]
       Backlog-ID: RP-1491
-- [ ] **`pg_locks` does not list predicate locks.** In a SERIALIZABLE
-      transaction, after `select * from t`, PostgreSQL's `pg_locks` has a
-      row with mode `SIReadLock` (locktype `relation`, `page` or `tuple`,
-      granted, not fastpath) for each predicate lock
-      (`GetPredicateLockStatusData`); here it has none, though `ssi.rs`
-      holds them (`State::targets`). A committed transaction's locks stay
-      until they are cleared, with its pid and virtual transaction, which
-      an `Sxact` does not keep (`by_pid` forgets it), and a target names
-      its database by a hash, not its OID.
-      Verify: tests/backlog/test_rp_287_found.py::test_pg_locks_lists_predicate_locks
-      Backlog-ID: RP-1504
 - [ ] **ANALYZE keeps other elements than PostgreSQL where they tie.**
       `compute_array_stats` keeps at most ten times the statistics target
       (1,000) most common elements. Where the cut falls among elements of
@@ -6598,20 +6562,6 @@ analysed tables.
       `dynahash`'s table and `pg_qsort` (found while working RP-1514).
       Verify: tests/backlog/test_rp_1514.py::test_tied_elements_past_the_mcelem_cutoff_are_postgresqls
       Backlog-ID: RP-1518
-- [ ] **A call written in some places is not rewritten.** `func_cast::rewrite`
-      turns a built-in's named arguments, an operator's function (`int4pl`)
-      and a cast in call form (`date('2020-01-02')`) into what PostgreSQL
-      resolves them to, but not in `ARRAY[...]`, `VALUES`, `xmlelement`, an
-      aggregate's `FILTER`, a window's `ORDER BY` or `DISTINCT ON`: `select
-      array[make_interval(secs => 5)]` is 42883 (`function
-      make_interval(text) does not exist`), `select array[int4pl(1, 2)]`
-      and `select array[date('2020-01-02')]` 0A000. `rewrite` first looks
-      for such a call in `node.nodes()`; that it misses these is why
-      `select make_interval(secs => 1), array[make_interval(secs => 5)]`
-      answers: the first call makes it run, and it does rewrite an
-      `AArrayExpr`'s elements. For the others it may also have no slot.
-      Verify: tests/backlog/test_rp_287_found.py::test_a_call_is_rewritten_wherever_it_is_written
-      Backlog-ID: RP-1505
 - [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
       15.20 looks a bare name in `DISTINCT ON` up among the output columns
       first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select
@@ -6666,13 +6616,6 @@ analysed tables.
       would not be drawn as PostgreSQL nests it.
       Verify: tests/backlog/test_rp_function_join_order.py::test_explain_prices_a_join_of_functions
       Backlog-ID: RP-1527
-- [ ] **An unknown function's unknown argument is reported second.**
-      PostgreSQL transforms a FROM function's arguments before it looks the
-      function up, so `select 1 from no_such_fn(y)` is 42703 (`column "y"
-      does not exist`). Here it is 42883 (`function no_such_fn(text) does
-      not exist`); found while working RP-1521.
-      Verify: tests/backlog/test_rp_function_join_order.py::test_a_from_functions_arguments_are_resolved_first
-      Backlog-ID: RP-1528
 
 ## Found while working RP-1302 (2026-12-01)
 
@@ -6797,14 +6740,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1352.py`.
 
-- [ ] **A field of a composite value cannot be subscripted in one step.**
-      `select (c).b[2] from t` is 0A000 `this field selection is not
-      supported yet`, as are `(c).b[1:1]` and `(row(1, array[2,
-      3])::ct).b[1]`; PostgreSQL 15.20 answers 7, `{6}` and 2 (`((c).b)[2]`
-      works here). A view over it is created, with the column typed
-      `integer[]` where 15.20 says `integer`, and fails when read.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_a_subscripted_field_of_a_composite
-      Backlog-ID: RP-1605
 - [ ] **`pg_get_viewdef` prints a COLLATE as written.** Over `select txt
       collate "C" as x from t` it answers ` SELECT txt COLLATE "C" AS x
       FROM t;`; 15.20 prints `(t.txt COLLATE "C")` (the printer has no

@@ -187,9 +187,9 @@ def test_create_operator_checks_the_function_signature(rust_pg: Any) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1929")
+@pytest.mark.backlog_fixed("RP-1929")
 def test_public_type_off_the_path_prints_qualified(rust_pg: Any) -> None:
-    """`format_type_be` qualifies a `public` type when `public` is off the
+    """`format_type_be` qualified a `public` type when `public` was off the
     path, as DROP FUNCTION's 42883 names it."""
     check(
         rust_pg,
