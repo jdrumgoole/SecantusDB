@@ -6608,18 +6608,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
 
-- [ ] **A join's ON, or a NATURAL join's column pair, is not analysed.**
-      A statement PostgreSQL refuses returns rows here. `select e.b from e
-      left join (select distinct a from k) s on s.nosuch = e.a` is 42703
-      `column s.nosuch does not exist` on a private PostgreSQL 15.20
-      cluster; `select e.b from e left join k on k.a` (`a` an int) is 42804
-      `argument of JOIN/ON must be type boolean, not type integer`; and
-      `select e.b from e natural left join (select 'x' as a) s` is 42804
-      `JOIN/USING types integer and text cannot be matched`. Here each runs
-      and returns every row of `e`, and EXPLAIN plans it. Found while
-      working RP-1106.
-      Verify: tests/backlog/test_rp_found_rp1106.py::test_a_joins_condition_is_analysed
-      Backlog-ID: RP-1687
 - [ ] **A LEFT JOIN ON TRUE to a one-row subquery read outside the select
       list is not removed.** RP-1106 substitutes such a subquery's columns
       where the select list alone reads them and the join is the whole

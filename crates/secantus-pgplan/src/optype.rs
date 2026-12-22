@@ -787,6 +787,152 @@ fn merge_using(
     Some((merged, out))
 }
 
+/// The FROM subqueries `items` holds, through unaliased joins, each with
+/// its alias and output names, where every name can be told from the text
+/// alone: an alias list, an `AS` name or a plain column reference
+/// (`FigureColname`'s other cases are not judged).
+fn derived_names(items: &[&pg_query::protobuf::Node], out: &mut Vec<(String, Vec<String>)>) {
+    for item in items {
+        match item.node.as_ref() {
+            Some(N::JoinExpr(j)) if j.alias.is_none() => {
+                let sides: Vec<&pg_query::protobuf::Node> =
+                    j.larg.iter().chain(j.rarg.iter()).map(|b| &**b).collect();
+                derived_names(&sides, out);
+            }
+            Some(N::RangeSubselect(rs)) => {
+                let Some(alias) = rs.alias.as_ref() else {
+                    continue;
+                };
+                let Some(N::SelectStmt(q)) = rs.subquery.as_deref().and_then(|n| n.node.as_ref())
+                else {
+                    continue;
+                };
+                if q.op != pg_query::protobuf::SetOperation::SetopNone as i32
+                    || !q.values_lists.is_empty()
+                {
+                    continue;
+                }
+                let aliased = names_of_list(&alias.colnames);
+                let mut names = Vec::new();
+                let mut known = true;
+                for (k, t) in q.target_list.iter().enumerate() {
+                    let name = match t.node.as_ref() {
+                        Some(N::ResTarget(rt)) if !rt.name.is_empty() => Some(rt.name.clone()),
+                        Some(N::ResTarget(rt)) => {
+                            match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+                                Some(N::ColumnRef(c)) => {
+                                    match c.fields.last().and_then(|f| f.node.as_ref()) {
+                                        Some(N::String(s)) => Some(s.sval.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    match aliased.get(k).cloned().or(name) {
+                        Some(n) => names.push(n),
+                        None => known = false,
+                    }
+                }
+                if known {
+                    out.push((alias.aliasname.clone(), names));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 42703 `column s.x does not exist` for the first reference in `clause`
+/// to a column a FROM subquery of `items` does not output
+/// (`scanNSItemForColumn` finding none). A name two items share, or a
+/// subquery whose names cannot all be told, is left to the planner.
+fn derived_columns_exist(
+    clause: &pg_query::protobuf::Node,
+    items: &[&pg_query::protobuf::Node],
+) -> Result<()> {
+    let mut derived = Vec::new();
+    derived_names(items, &mut derived);
+    if derived.is_empty() {
+        return Ok(());
+    }
+    let mut first: Option<Error> = None;
+    let mut c = clause.clone();
+    crate::walk_expr(&mut c, &mut |node| {
+        if first.is_some() {
+            return Ok(());
+        }
+        let Some(N::ColumnRef(c)) = node.node.as_ref() else {
+            return Ok(());
+        };
+        let [q, col] = c.fields.as_slice() else {
+            return Ok(());
+        };
+        let (Some(N::String(q)), Some(N::String(col))) = (q.node.as_ref(), col.node.as_ref())
+        else {
+            return Ok(());
+        };
+        let mut hits = derived.iter().filter(|(a, _)| *a == q.sval);
+        if let (Some((_, names)), None) = (hits.next(), hits.next()) {
+            if !names.contains(&col.sval) {
+                set_error_location(c.location);
+                first = Some(Error::Sqlstate(
+                    "42703",
+                    format!("column {}.{} does not exist", q.sval, col.sval),
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    first.map_or(Ok(()), Err)
+}
+
+/// `select_common_type` over each USING / NATURAL column pair of `j`, whose
+/// sides `on` holds (`buildMergedJoinVar`): two typed columns of different
+/// categories are 42804 `JOIN/USING types ... cannot be matched`. A side
+/// this cannot type is left to the planner.
+fn using_types_match(j: &pg_query::protobuf::JoinExpr, on: &Scope) -> Result<()> {
+    if !on.complete || on.tables.len() != side_leaves(j) {
+        return Ok(());
+    }
+    let mut leaves = on.tables.iter().map(|(_, d)| d);
+    let (Some(left), Some(right)) = (
+        j.larg.as_deref().and_then(|l| item_columns(l, &mut leaves)),
+        j.rarg.as_deref().and_then(|r| item_columns(r, &mut leaves)),
+    ) else {
+        return Ok(());
+    };
+    let names: Vec<String> = if j.is_natural {
+        left.iter()
+            .filter(|l| right.iter().any(|r| r.name == l.name))
+            .map(|l| l.name.clone())
+            .collect()
+    } else {
+        names_of_list(&j.using_clause)
+    };
+    for u in &names {
+        let (Some(l), Some(r)) = (
+            left.iter().find(|c| c.name == *u),
+            right.iter().find(|c| c.name == *u),
+        ) else {
+            continue;
+        };
+        let (Some(lc), Some(rc)) = (part_category(&l.pg_type), part_category(&r.pg_type)) else {
+            continue;
+        };
+        if lc != rc {
+            return Err(Error::DatatypeMismatch(format!(
+                "JOIN/USING types {} and {} cannot be matched",
+                display_type(&l.pg_type),
+                display_type(&r.pg_type)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How many FROM leaves a FROM item holds: one, or a join's sides' sum.
 fn leaf_count(item: &pg_query::protobuf::Node) -> usize {
     match item.node.as_ref() {
@@ -2426,25 +2572,45 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             // (`transformJoinOnClause` sets the namespace to the join's
             // own). In `FROM e, s JOIN k ON b = k.a`, `b` is `k.b`
             // alone, so the `text = integer` is judged (RP-416).
+            let mut on = Scope {
+                tables: Vec::new(),
+                complete: true,
+                unresolved: false,
+                parent: scope.parent,
+                lookup: Some(cx.lookup),
+                ctes: cx.ctes.clone(),
+                merged: Vec::new(),
+                using_aliases: Vec::new(),
+                rowtypes: Vec::new(),
+            };
+            for side in j.larg.iter().chain(j.rarg.iter()) {
+                on.add(side, &cx.ctes, cx.lookup);
+            }
+            // `buildMergedJoinVar`: each USING / NATURAL column pair is
+            // typed by `select_common_type`, 42804 when the two sides are
+            // not of one category (RP-1687).
+            if j.is_natural || !j.using_clause.is_empty() {
+                using_types_match(j, &on)?;
+            }
             if let Some(q) = j.quals.as_deref() {
-                let mut on = Scope {
-                    tables: Vec::new(),
-                    complete: true,
-                    unresolved: false,
-                    parent: scope.parent,
-                    lookup: Some(cx.lookup),
-                    ctes: cx.ctes.clone(),
-                    merged: Vec::new(),
-                    using_aliases: Vec::new(),
-                    rowtypes: Vec::new(),
-                };
-                for side in j.larg.iter().chain(j.rarg.iter()) {
-                    on.add(side, &cx.ctes, cx.lookup);
-                }
+                let sides: Vec<&pg_query::protobuf::Node> =
+                    j.larg.iter().chain(j.rarg.iter()).map(|b| &**b).collect();
+                derived_columns_exist(q, &sides)?;
                 walk(q, &on, cx)?;
                 // Judged in the whole FROM list's scope: a relation missing
                 // anywhere in it leaves the literal to the planner.
                 unknown_as_boolean(q, scope)?;
+                // `transformJoinOnClause` coerces the ON to boolean
+                // (RP-1687): `on k.a` over an int is 42804.
+                if let Some(t) = not_boolean(q, &on) {
+                    let loc = crate::srf_place::leftmost(q);
+                    if loc >= 0 {
+                        set_error_location(loc);
+                    }
+                    return Err(Error::DatatypeMismatch(format!(
+                        "argument of JOIN/ON must be type boolean, not type {t}"
+                    )));
+                }
             }
         }
         N::SubLink(sl) => {
@@ -2824,6 +2990,7 @@ fn check_select_values(
         if parent.is_none() {
             no_aggregate_in_where(w)?;
         }
+        derived_columns_exist(w, &s.from_clause.iter().collect::<Vec<_>>())?;
         walk(w, &scope, &cx)?;
         clause_is_boolean(w, &scope, "WHERE")?;
     }
