@@ -662,7 +662,26 @@ impl PgHandler {
     /// statistics are modelled here, over the catalog's rows as they stand
     /// (all of them -- no catalog outgrows ANALYZE's sample), replaces
     /// `initdb`'s row for it. A column of another type keeps `initdb`'s.
-    pub(crate) fn analyze_catalogs(&self) -> PgWireResult<()> {
+    /// The statistics ANALYZE computed for its catalogs
+    /// (`columns`, from [`Self::analyze_catalog_columns`]) replace
+    /// `initdb`'s, and each catalog's `pg_class` measure is updated.
+    pub(crate) fn store_catalog_statistics(&self, columns: Document) -> PgWireResult<()> {
+        self.put_comment_doc(
+            Self::RELSTATS_COLLECTION,
+            CATALOG_STATISTICS,
+            Some(bson::doc! {"_id": CATALOG_STATISTICS, "catalogs": columns}),
+        )?;
+        self.update_catalog_relstats()
+    }
+
+    /// `do_analyze_rel` over the built-in catalogs `rels`: each column
+    /// whose `initdb` statistics row this server models goes into
+    /// `columns` under `"<relid>:<attnum>"`.
+    pub(crate) fn analyze_catalog_columns(
+        &self,
+        rels: &[i64],
+        columns: &mut Document,
+    ) -> PgWireResult<()> {
         let target = self
             .settings
             .lock()
@@ -707,14 +726,11 @@ impl PgHandler {
             std::sync::Arc::as_ptr(&self.storage) as usize,
             self.stats().db,
         );
-        let mut columns = Document::new();
-        let mut relids: Vec<i64> = builtin_rows()
+        let has_stats: std::collections::HashSet<i64> = builtin_rows()
             .iter()
             .filter_map(|r| int(Some(&r[0].1)))
             .collect();
-        relids.sort_unstable();
-        relids.dedup();
-        for rel in relids {
+        for &rel in rels.iter().filter(|r| has_stats.contains(r)) {
             let Some(name) = names.get(&rel) else {
                 continue;
             };
@@ -767,12 +783,7 @@ impl PgHandler {
                 }
             }
         }
-        self.put_comment_doc(
-            Self::RELSTATS_COLLECTION,
-            CATALOG_STATISTICS,
-            Some(bson::doc! {"_id": CATALOG_STATISTICS, "catalogs": columns}),
-        )?;
-        self.update_catalog_relstats()
+        Ok(())
     }
 
     /// `vac_update_relstats` of each built-in catalog a database-wide

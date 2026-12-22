@@ -5193,21 +5193,6 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_the_debug_messages_still_missing
       Backlog-ID: RP-1420
 
-- [ ] **A database-wide VACUUM or ANALYZE has no transaction for a
-      catalog.** On PostgreSQL 15.20 `get_all_vacuum_rels` lists every
-      table, materialized view and partitioned table in `pg_class`,
-      PostgreSQL's own included, and each is a relation of the command
-      with transactions of its own (`use_own_xacts`): in a database of 87
-      a bare `ANALYZE` traces 89 at DEBUG5, and a bare `VACUUM` one more
-      for each of the 45 with a toast table (134). Here a user's tables
-      have theirs (`PgHandler::vacuum`, RP-1421) and the catalogs are
-      analysed in the last one (`analyze_catalogs`), so the same commands
-      trace 18 and 23. The fix takes each catalog through `vacuum_rel` /
-      `analyze_rel` in `pg_class`'s order, under the xid and command ids
-      its statistics take.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_database_wide_analyze_traces_a_transaction_for_each_catalog
-      Backlog-ID: RP-1741
-
 ## Found while working RP-1437 (2026-12-02)
 
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The

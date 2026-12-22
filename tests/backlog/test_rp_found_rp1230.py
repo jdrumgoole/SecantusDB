@@ -1159,16 +1159,35 @@ def test_a_deferred_constraint_is_checked_as_its_transaction_commits(wire: Wire)
     assert wire.value("select count(*) from c1421") == "0"
 
 
-@pytest.mark.backlog("RP-1741")
+@pytest.mark.backlog_fixed("RP-1741")
 def test_a_database_wide_analyze_traces_a_transaction_for_each_catalog(wire: Wire) -> None:
     """`get_all_vacuum_rels` on PostgreSQL 15.20: a bare ANALYZE takes every
     table, materialized view and partitioned table in `pg_class`, the
     catalogs included, each in a transaction of its own between the
-    caller's and the last (89 for a database of 87). Here the catalogs are
-    analysed in the last one."""
+    caller's and the last (89 for a database of 87). This server analysed
+    the catalogs in the last one."""
     relations = wire.value("select count(*) from pg_class where relkind in ('r', 'm', 'p')")
     wire.run("set client_min_messages = debug5")
     started = [
         x for x in wire.run("analyze") if isinstance(x, str) and x.startswith("StartTransaction")
     ]
     assert len(started) == int(relations or 0) + 2
+
+
+@pytest.mark.backlog_fixed("RP-1741")
+def test_a_database_wide_vacuum_traces_a_transaction_for_each_catalog_and_toast(
+    wire: Wire,
+) -> None:
+    """RP-1741's VACUUM half, on PostgreSQL 15.20: a bare VACUUM takes each
+    relation of `pg_class`, the catalogs included, in a transaction of its
+    own, and one more for each with a toast table (134 for a database of
+    87, 45 of them toasted)."""
+    relations = wire.value("select count(*) from pg_class where relkind in ('r', 'm', 'p')")
+    toasted = wire.value(
+        "select count(*) from pg_class where relkind in ('r', 'm', 'p') and reltoastrelid <> 0"
+    )
+    wire.run("set client_min_messages = debug5")
+    started = [
+        x for x in wire.run("vacuum") if isinstance(x, str) and x.startswith("StartTransaction")
+    ]
+    assert len(started) == int(relations or 0) + int(toasted or 0) + 2
