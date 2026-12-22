@@ -289,13 +289,22 @@ def test_each_rewrite_moves_the_files_it_rewrites(pg: Any) -> None:
 
 
 @pytest.mark.backlog_fixed("RP-1829")
-def test_a_catalog_rewrite_moves_its_map_entry(pg: Any) -> None:
+def test_a_catalog_rewrite_moves_its_map_entry(tmp_path: Path) -> None:
     """PostgreSQL 15.20: VACUUM FULL of a mapped catalog moves its entry in
     the relation map, so `pg_relation_filenode('pg_class')` leaves 1259
     while `pg_class.relfilenode` stays 0; of an unmapped one it moves
     `relfilenode` itself; the catalog's indexes and TOAST table go with it,
     and REINDEX INDEX moves a catalog index alone. A shared catalog's move
-    is the cluster's, seen from every database."""
+    is the cluster's, seen from every database: so this test has a server
+    of its own, or the module's next reader of `pg_class`'s filenode
+    (`test_relation_filenode`) sees the move."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, server.connect() as pg:
+        _catalog_rewrite_moves_its_map_entry(pg)
+
+
+def _catalog_rewrite_moves_its_map_entry(pg: Any) -> None:
     pg.execute("vacuum full pg_class")
     pg.execute("vacuum full pg_namespace")
     pg.execute("reindex index pg_proc_oid_index")
