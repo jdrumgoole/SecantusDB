@@ -93,7 +93,22 @@ pub(crate) fn rewrite(
                 return None;
             }
         }
-        let printed = deparse_expr(n).ok()?;
+        // A column written through its relation's name or alias (`lower(x.t)`)
+        // is the column the index's expression names (`lower(t)`): the
+        // qualifier is taken off a reference to one of the table's columns,
+        // as the filter reads such a column (RP-1792).
+        let mut bare = n.clone();
+        let _ = crate::walk_expr(&mut bare, &mut |x| {
+            if let Some(N::ColumnRef(c)) = x.node.as_mut() {
+                if c.fields.len() > 1
+                    && column_ref_name(c).is_some_and(|name| def.column(&name).is_some())
+                {
+                    c.fields.drain(..c.fields.len() - 1);
+                }
+            }
+            Ok(())
+        });
+        let printed = deparse_expr(&bare).ok()?;
         indexes
             .iter()
             .find(|(sql, _)| *sql == printed)
@@ -175,4 +190,44 @@ pub(crate) fn rewrite(
         extended.columns.push(col);
     }
     Some((out, extended))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn where_of(sql: &str) -> pg_query::protobuf::Node {
+        let tree = pg_query::parse(&format!("select * from x y where {sql}")).expect("parses");
+        let Some(N::SelectStmt(s)) = tree.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+        else {
+            panic!("not a SELECT");
+        };
+        *s.where_clause.expect("a WHERE")
+    }
+
+    /// `match_index_to_operand` compares the expression, not its spelling:
+    /// a column written through its relation's alias is the index's
+    /// `lower(t)` (RP-1792). A name that is no column of the table keeps
+    /// its qualifier, and matches nothing.
+    #[test]
+    fn a_qualified_column_matches_the_index_expression() {
+        let def = TableDef::new("x", vec![Column::new("t", "text", false)]);
+        let hook = |table: &str| {
+            if table == "x" {
+                vec![("lower(t)".to_string(), "__sqlexpr_l".to_string())]
+            } else {
+                Vec::new()
+            }
+        };
+        with_expr_index_hook(&hook, || {
+            for sql in ["lower(t) = 'x5'", "lower(y.t) = 'x5'", "lower(x.t) = 'x5'"] {
+                let (w, _) = rewrite(&where_of(sql), &def).expect(sql);
+                assert!(format!("{w:?}").contains("__sqlexpr_l"), "{sql}");
+            }
+            assert!(rewrite(&where_of("lower(y.u) = 'x5'"), &def).is_none());
+        });
+    }
 }

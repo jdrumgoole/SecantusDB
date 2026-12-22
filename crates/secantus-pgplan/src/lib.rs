@@ -61534,7 +61534,7 @@ fn explain_scan_quals(
         def.name = alias;
     }
     Some(
-        ruleutils::explain_conjuncts_ranked(where_clause, &def)?
+        ruleutils::explain_conjuncts_ranked(where_clause, &def, &table)?
             .into_iter()
             .map(|((printed, _), rank)| (printed, rank))
             .collect(),
