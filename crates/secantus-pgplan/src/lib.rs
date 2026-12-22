@@ -5074,6 +5074,9 @@ fn refuse_named_args_to_unnamed_builtins(node: &N) -> Result<()> {
         let Some(name) = func_name(f) else {
             continue;
         };
+        if named_args::user_call_unmatched(f, &name) {
+            return Err(no_such_call(f, &name));
+        }
         if f.funcname.len() > 1 && !func_schema_is_pg_catalog(f) {
             continue;
         }

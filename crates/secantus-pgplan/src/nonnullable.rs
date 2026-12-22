@@ -1371,6 +1371,7 @@ mod tests {
             volatile,
             schema: "public".into(),
             arg_types: vec!["int4".into(); args],
+            arg_names: Vec::new(),
             return_type: "int4".into(),
             returns_set: false,
             columns: Vec::new(),

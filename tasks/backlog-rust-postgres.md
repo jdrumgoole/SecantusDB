@@ -7022,18 +7022,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
 Measured on PostgreSQL 15.20 (port 5415) with the objects of
 `tests/backlog/test_rp_nonnullable.py`'s `_SETUP`.
 
-- [ ] **A user function called with named arguments is 0A000.** With
-      `create function unamed(x int) returns int language sql as 'select x
-      * 2'`, `select unamed(x => 3)` is 6 in PostgreSQL 15.20 and
-      `NamedArgExpr is not supported yet` here, in a select list or a
-      WHERE alike. A built-in's named arguments are served
-      (`make_interval(days => ...)`); a user function's are not bound to
-      its parameter names. The non-NULL walk (`nonnullable.rs`) does not
-      inline such a call either, and should once it is served: PostgreSQL
-      makes `unamed(x => s.a) > 5` an inner join.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_user_function_called_with_named_arguments
-      Backlog-ID: RP-1974
-
 - [ ] **A SQL function recursing more than 200 deep is 54001.** `create
       function urec(int) returns int language sql as 'select case when $1
       > 0 then urec($1 - 1) else 0 end'`: `select urec(2000)` is 0 in

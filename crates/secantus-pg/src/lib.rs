@@ -2280,6 +2280,7 @@ fn user_fn_of(d: &Document) -> secantus_pgplan::UserFn {
         ),
         schema: d.get_str("schema").unwrap_or("public").to_string(),
         arg_types: strings("param_types"),
+        arg_names: strings("params"),
         return_type: d.get_str("return_tag").unwrap_or("text").to_string(),
         returns_set: d.get_bool("returns_set").unwrap_or(false)
             || d.get_bool("is_table").unwrap_or(false),
