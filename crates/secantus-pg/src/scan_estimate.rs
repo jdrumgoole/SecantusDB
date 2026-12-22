@@ -2364,8 +2364,11 @@ impl PgHandler {
             // index-only (`check_index_only`), its heap fetches cut by the
             // visibility map's all-visible fraction (`cost_index`); with
             // `enable_indexonlyscan` off it is a plain index scan.
-            let index_only =
-                self.index_only_scans() && leaf.read.iter().all(|f| ki.index.columns.contains(f));
+            let index_only = self.index_only_scans()
+                && leaf
+                    .read
+                    .iter()
+                    .all(|f| index_returns(&ki.index.columns, f));
             if index_only {
                 ki.index.visible = ki.allvisfrac;
             }
@@ -4685,12 +4688,12 @@ impl PgHandler {
 
     /// Whether an index of `table` keyed on expressions could serve one
     /// of `exprs` (`match_clause_to_index`), which is not modelled: one
-    /// whose keys mix expressions or several, or one keyed on the same
-    /// expression as a clause `expr_where` did not read as its hidden
-    /// field (`lower(t) || 'x'`, an expression over it), or on an
-    /// expression whose text is not known. One keyed on another
-    /// expression alone serves none, and is an index like any other to
-    /// the paths `exprs` filter.
+    /// whose keys are not each read from a field of their own (several
+    /// held in one, as before RP-1797), or one keying the same expression
+    /// as a clause `expr_where` did not read as its hidden field
+    /// (`lower(t) || 'x'`, an expression over it), or an expression whose
+    /// text is not known. One keying other expressions serves none, and
+    /// is an index like any other to the paths `exprs` filter.
     fn expression_index_could_match(
         &self,
         table: &str,
@@ -4705,7 +4708,7 @@ impl PgHandler {
         };
         if std::iter::once(first)
             .chain(keyed)
-            .any(|r| r.keys.len() > 1)
+            .any(|r| r.keys.len() > 1 && r.key_fields().is_none())
         {
             return true;
         }
@@ -5889,15 +5892,88 @@ impl PgHandler {
     /// equal to a non-NULL value of its type's operator family puts the
     /// constant in the key's equivalence class, so the pathkey is redundant
     /// (`pathkey_is_redundant`) and PostgreSQL sorts by the other keys
-    /// alone, or not at all. A computed key, a `jsonb` one and a column
-    /// cast first (`a = 5.0` over an integer, `constant_in_class`) stay.
+    /// alone, or not at all. A computed key the WHERE sets equal to a
+    /// constant is fixed so too, as a comparison of its own or, over an
+    /// index on the expression, of the index's hidden field (RP-1797). A
+    /// `jsonb` key and a column cast first (`a = 5.0` over an integer,
+    /// `constant_in_class`) stay.
+    /// Each expression an index of `table` keys in a hidden field of its
+    /// own: the expression normalized, the field, and its type.
+    pub(crate) fn indexed_expressions(&self, table: &str) -> Vec<(String, String, String)> {
+        let Some(def) = self.lookup(table) else {
+            return Vec::new();
+        };
+        if !self.has_expr_index(&def).unwrap_or(false) {
+            return Vec::new();
+        }
+        self.index_expression_columns(&def)
+            .into_iter()
+            .filter(|ix| ix.predicate.is_none())
+            .flat_map(|ix| ix.columns)
+            .filter_map(|c| {
+                Some((
+                    secantus_pgplan::normalized_expression(&c.sql)?,
+                    c.field?,
+                    c.pg_type,
+                ))
+            })
+            .collect()
+    }
+
+    /// The stored fields an index would give the ORDER BY keys `keys` in:
+    /// a column's own, and a computed key's the hidden field of an index
+    /// on its expression (`match_pathkeys_to_index` matching an index
+    /// expression). `None` where a computed key is no index's.
+    pub(crate) fn order_key_fields(
+        &self,
+        table: &str,
+        keys: &[&secantus_pgplan::OrderKey],
+    ) -> Option<Vec<String>> {
+        let indexed = std::cell::OnceCell::new();
+        keys.iter()
+            .map(|k| match &k.expr {
+                None => Some(k.field.clone()),
+                Some(e) => {
+                    let sql = secantus_pgplan::row_expression_sql(e)?;
+                    let indexed = indexed.get_or_init(|| self.indexed_expressions(table));
+                    indexed
+                        .iter()
+                        .find(|(s, _, _)| *s == sql)
+                        .map(|(_, f, _)| f.clone())
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Vec<bool> {
         let def = self.lookup(&sel.table);
+        let indexed = std::cell::OnceCell::new();
         sel.order
             .iter()
             .map(|k| {
-                if k.expr.is_some() || k.jsonb {
+                if k.jsonb {
                     return false;
+                }
+                if let Some(e) = &k.expr {
+                    let Some(sql) = secantus_pgplan::row_expression_sql(e) else {
+                        return false;
+                    };
+                    let ty = secantus_pgplan::column_expr_type(e);
+                    if sel
+                        .residual
+                        .as_ref()
+                        .is_some_and(|r| secantus_pgplan::residual_fixes_expression(r, &sql, ty))
+                    {
+                        return true;
+                    }
+                    let indexed = indexed.get_or_init(|| self.indexed_expressions(&sel.table));
+                    return indexed.iter().any(|(s, f, ty)| {
+                        *s == sql
+                            && matches!(
+                                key_constant(&sel.filter, f),
+                                Some(Some(v)) if constant_in_class(ty, &v)
+                            )
+                    });
                 }
                 let Some(col) = def
                     .as_ref()
@@ -6846,7 +6922,7 @@ impl PgHandler {
         if !by_key {
             let quals = costsize::conjuncts(filter);
             let covered = h.key_index.as_ref().is_some_and(|k| {
-                read.iter().all(|f| k.index.columns.contains(f))
+                read.iter().all(|f| index_returns(&k.index.columns, f))
                     && quals
                         .as_ref()
                         .is_some_and(|q| q.iter().all(|(f, _)| k.index.columns.contains(f)))
@@ -6919,7 +6995,8 @@ impl PgHandler {
         let held: Vec<String> = ix.keys.iter().filter_map(column).collect();
         let mut quals = Vec::new();
         crate::filter_fields(filter, &mut quals)?;
-        let only = self.index_only_scans() && read.iter().chain(&quals).all(|f| held.contains(f));
+        let only =
+            self.index_only_scans() && read.iter().chain(&quals).all(|f| index_returns(&held, f));
         Some((ix.name.clone(), only))
     }
 
@@ -8083,7 +8160,7 @@ impl PgHandler {
             let covering = fields
                 .iter()
                 .chain(named.iter())
-                .all(|f| ix.columns.contains(f));
+                .all(|f| index_returns(&ix.columns, f));
             if covering {
                 return None;
             }
@@ -8335,19 +8412,51 @@ impl PgHandler {
         // The indexes whose order is the ORDER BY's (`pathkeys_useful`):
         // each scanned whole or through its quals, for that order.
         let mut presorted: Vec<(costsize::Index, ScanIndex)> = Vec::new();
+        // A column a WHERE equality to a constant of its operator family
+        // fixes: its pathkey holds the constant, so an index's order is
+        // the ORDER BY's past it (`build_index_pathkeys` dropping a
+        // redundant pathkey, RP-1797).
+        let fixed = |c: &String| {
+            matches!(
+                key_constant(filter, c),
+                Some(Some(v)) if pt
+                    .def
+                    .columns
+                    .iter()
+                    .find(|x| x.field() == *c)
+                    .is_some_and(|x| constant_in_class(&x.pg_type, &v))
+            )
+        };
+        let shapes = self.btree_shapes(table);
         for ix in &mut indexes {
             if let Some(first) = want.order.first() {
-                match ix.columns.iter().position(|c| c == first) {
-                    // Its leading column, then the rest of the keys in
-                    // turn; leading with the first key alone would be an
+                let at = ix.columns.iter().position(|c| c == first);
+                let after_fixed = at.is_some_and(|at| ix.columns[..at].iter().all(fixed));
+                match at {
+                    // Its leading column, or the first past those the WHERE
+                    // fixes, then the rest of the keys in turn, each kept
+                    // one way (the scan reads it forwards or backwards);
+                    // leading with the first key alone would be an
                     // Incremental Sort, not modelled.
-                    Some(0) => {
+                    Some(at) if after_fixed => {
                         if ix.hash || ix.predicate.is_some() || ix.tuples.is_some() {
                             return None;
                         }
-                        if want.order.len() > ix.columns.len()
-                            || want.order.iter().zip(&ix.columns).any(|(o, c)| o != c)
+                        let rest = &ix.columns[at..];
+                        if want.order.len() > rest.len()
+                            || want.order.iter().zip(rest).any(|(o, c)| o != c)
                         {
+                            return None;
+                        }
+                        let shape = shapes
+                            .iter()
+                            .find(|s| s.key_fields() == ix.columns.as_slice());
+                        let one_way = shape.is_some_and(|s| {
+                            let d = s.descending(at);
+                            (at..at + want.order.len())
+                                .all(|i| s.descending(i) == d && s.nulls_first(i) == d)
+                        });
+                        if !one_way {
                             return None;
                         }
                         let mut ordered = ix.clone();
@@ -8357,7 +8466,7 @@ impl PgHandler {
                             .map(|f| (f.clone(), index_sel(f).unwrap_or(1.0)))
                             .collect();
                         let only = self.index_only_scans()
-                            && read.iter().all(|f| ordered.columns.contains(f));
+                            && read.iter().all(|f| index_returns(&ordered.columns, f));
                         if only {
                             ordered.visible = pt.allvisfrac;
                         }
@@ -8389,8 +8498,8 @@ impl PgHandler {
                             presorted.push((ordered, path));
                         }
                     }
-                    // Past earlier columns an equality may fix
-                    // (`pathkeys` dropping constants): not modelled.
+                    // Past earlier columns a clause other than an
+                    // equality to a constant names: not modelled.
                     Some(at) if ix.columns[..at].iter().all(|c| named.contains(c)) => {
                         return None;
                     }
@@ -8407,9 +8516,12 @@ impl PgHandler {
             if !named.contains(&lead) {
                 // Named only past its leading column: PostgreSQL's path
                 // through it reads the whole index (no bound qual in
-                // `btcostestimate`) for the rows an index that leads with
-                // those columns finds directly, so it never wins over that
-                // one. With no such index it is not modelled.
+                // `btcostestimate`: its leading column's selectivity is 1)
+                // for the rows an index that leads with those columns finds
+                // directly, so it never wins over that one. With no such
+                // index it is priced as that whole scan, its later
+                // columns' quals its index quals, as a partial index's
+                // unbounded path is (RP-1797).
                 let later: Vec<&String> = named
                     .iter()
                     .filter(|f| ix.columns[1..].contains(f))
@@ -8417,7 +8529,6 @@ impl PgHandler {
                 if later.iter().all(|f| leads.contains(f)) {
                     continue;
                 }
-                return None;
             }
             // The quals on its later key columns are index quals too.
             ix.later = ix.columns[1..]
@@ -8429,7 +8540,8 @@ impl PgHandler {
             // skipping the heap pages the visibility map marks.
             // `check_index_only`, which `enable_indexonlyscan = off` stops:
             // the path is then a plain index scan.
-            let only = self.index_only_scans() && read.iter().all(|f| ix.columns.contains(f));
+            let only =
+                self.index_only_scans() && read.iter().all(|f| index_returns(&ix.columns, f));
             if only {
                 ix.visible = pt.allvisfrac;
             }
@@ -8501,7 +8613,7 @@ impl PgHandler {
                     .chain(removed.iter())
                     .chain(exprs.iter().flat_map(|q| &q.fields))
                     .chain(named.iter().filter(|f| !p.fields.contains(f)))
-                    .all(|f| ix.columns.contains(f));
+                    .all(|f| index_returns(&ix.columns, f));
             if only {
                 ix.visible = pt.allvisfrac;
             }
@@ -10333,7 +10445,7 @@ impl PgHandler {
                     .iter()
                     .chain(named.iter())
                     .chain(removed.iter())
-                    .all(|f| ix.columns.contains(f));
+                    .all(|f| index_returns(&ix.columns, f));
             if later || ranged || !w.bitmap_ors.is_empty() {
                 return None;
             }
@@ -18154,4 +18266,13 @@ mod constant_in_class_tests {
             &Bson::String("2026-01-01".into())
         ));
     }
+}
+
+/// Whether an index keying `columns` returns stored field `f` to an
+/// index-only scan (`check_index_only`): a column it keys, never an
+/// expression index's hidden field, which holds an expression of columns
+/// the index does not return -- PostgreSQL pulls the expression's own
+/// columns from the query, and finds them in no index column (RP-1797).
+pub(crate) fn index_returns(columns: &[String], f: &str) -> bool {
+    !secantus_pgplan::is_expression_field(f) && columns.iter().any(|c| c == f)
 }

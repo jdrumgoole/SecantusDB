@@ -4825,14 +4825,6 @@ field (`index_expression_fields`).
       at these sizes; a scan reading many of their pages would not.
       Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_expression_index_has_its_pages
       Backlog-ID: RP-1796
-- [ ] **OPEN -- An index keying a column and an expression serves
-      neither.** Over an index on `(a, lower(t))`, `a = 5` is an Index Only
-      Scan (`cost=0.28..8.29`) on 15.20 and a Seq Scan here, and `lower(t)
-      = 'x50'` a Seq Scan at `cost=0.00..41.00` there and unpriced here.
-      `key_fields` maps only an index keyed on one expression alone to its
-      hidden field, which holds a document of every key for this one.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_index_keying_a_column_and_an_expression_serves_both
-      Backlog-ID: RP-1797
 
 ## Found while working RP-665 (2026-11-10)
 

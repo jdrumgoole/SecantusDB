@@ -93,7 +93,9 @@ pub mod typeout;
 mod typmod_cast;
 mod unread_ctes;
 pub mod vectors;
-pub use expr_where::with_expr_index_hook;
+pub use expr_where::{
+    is_expression_field, residual_fixes_expression, row_expression_sql, with_expr_index_hook,
+};
 pub mod array_assign;
 pub mod arrays;
 pub mod bits;
