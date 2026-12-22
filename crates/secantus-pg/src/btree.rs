@@ -453,9 +453,14 @@ impl PgHandler {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
             for (i, (f, dir)) in key.iter().enumerate() {
-                let d = matches!(dir, Bson::Int32(n) if *n < 0)
-                    || matches!(dir, Bson::Int64(n) if *n < 0);
                 let sql = key_sql.get(i).map(|s| s.to_ascii_uppercase());
+                // An index on one expression keeps its field ascending in
+                // storage; its key as written says `DESC`.
+                let d = matches!(dir, Bson::Int32(n) if *n < 0)
+                    || matches!(dir, Bson::Int64(n) if *n < 0)
+                    || sql
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(" DESC") || s.contains(" DESC NULLS "));
                 let nf = match sql.as_deref() {
                     Some(s) if s.contains(" NULLS FIRST") => true,
                     Some(s) if s.contains(" NULLS LAST") => false,

@@ -566,6 +566,33 @@ Closes RP-1793.
   `C.UTF-8` gap tests' 559, and under `COLLATE "C"` a B-tree serves a
   LIKE prefix, which under `C.UTF-8` it does not.
 
+**PR 17 (2026-12-22): an index keying columns and expressions.** Closes
+RP-1797.
+- An index keying several columns keeps each expression key in a hidden
+  field of its own (`__sqlexpr<k>_<index>`), and a bare column in its own
+  field: its storage key is the B-tree's key, a NULL expression value
+  included, so `key_fields` maps every key and both the column and the
+  expression are index columns the planner weighs. UNIQUE, NULLS NOT
+  DISTINCT, ON CONFLICT, rename, REINDEX CONCURRENTLY and DROP move with
+  the fields. An index made before this keeps the old one-field layout
+  and is not planned; no store is relaid when it opens.
+- A clause on a later key column alone is a whole-index path
+  (`btcostestimate` with the leading column unbounded), so it is priced
+  and weighed rather than declined.
+- Found on the way and fixed here (plan rule 1): an ORDER BY key the
+  WHERE sets equal to a constant is redundant when it is computed too
+  (`pathkey_is_redundant`, matched by expression); a Sort by keys both
+  ways is priced over the cheapest path; an ORDER BY of an indexed
+  expression reads the index's order; an index gives the ORDER BY's
+  order past leading columns an equality fixes (`build_index_pathkeys`),
+  each key column's direction read from its B-tree; a `NULLS NOT
+  DISTINCT` build duplicate prints its NULL as `null`.
+- RP-2056 in part: a join of a CTE Scan ordered `b desc, a` with an
+  analysed table is priced, and in PostgreSQL's order, with the Sort by
+  keys both ways priced; the item keeps the Sort above such a join.
+- Still open beside it: the index's pages (RP-1796) and a pass-through
+  expression's width (RP-1794), which move costs over these indexes.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

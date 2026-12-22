@@ -537,16 +537,36 @@ struct IndexRelation {
     /// index's name there, whose stored definition the copy builds from
     /// (`DefineIndex` recursing to each partition).
     origin: Option<(String, String)>,
+    /// An expression index's storage key fields, in key order: its
+    /// columns' own fields and the hidden fields of its other keys.
+    expression_key: Option<Vec<String>>,
 }
 
 impl IndexRelation {
     /// Its key's stored fields, in key order: each column's own, or for an
     /// index keyed on one expression alone, the hidden field holding the
-    /// expression's value (`expr_where`). `None` for an index whose keys
-    /// mix expressions, or several.
+    /// expression's value (`expr_where`). Keyed on several, one of them an
+    /// expression, each expression's own hidden field and each column's
+    /// own field (RP-1797); `None` where a column is held in a hidden field
+    /// too, or all the keys in one, as before RP-1797.
     fn key_fields(&self) -> Option<Vec<String>> {
         if self.keys.as_slice() == [0] {
             return Some(vec![PgHandler::expression_index_field(&self.name)]);
+        }
+        if self.keys.contains(&0) {
+            let stored = self.expression_key.as_ref()?;
+            if stored.len() != self.keys.len() {
+                return None;
+            }
+            return self
+                .keys
+                .iter()
+                .zip(stored)
+                .map(|(k, f)| match usize::try_from(*k).ok()?.checked_sub(1) {
+                    None => Some(f.clone()),
+                    Some(i) => (self.table.columns.get(i)?.field() == *f).then(|| f.clone()),
+                })
+                .collect();
         }
         self.keys
             .iter()
@@ -9898,11 +9918,20 @@ impl PgHandler {
                             _ => 0.0,
                         };
                         ix.correlation = Some(if ix.columns.len() > 1 { c * 0.75 } else { c });
+                        // Its later key columns' quals are its index quals
+                        // too (`btcostestimate`).
+                        ix.later = ix.columns[1..]
+                            .iter()
+                            .filter_map(|f| Some((f.clone(), index_sel(f)?)))
+                            .collect();
                         // An index holding every column read is scanned
                         // index-only, skipping the pages all-visible.
                         if allvisfrac > 0.0 {
                             let reads = shape.reads.as_ref()?;
-                            if reads.iter().all(|f| ix.columns.contains(f)) {
+                            if reads
+                                .iter()
+                                .all(|f| scan_estimate::index_returns(&ix.columns, f))
+                            {
                                 ix.visible = allvisfrac;
                             }
                         }
@@ -10353,30 +10382,37 @@ impl PgHandler {
         let measured = relstats
             .map(|doc| self.index_expression_statistics(def, doc))
             .unwrap_or_default();
-        let mut added = Vec::new();
+        let mut added: Vec<(secantus_pgcatalog::Column, Option<AnalyzedColumn>)> = Vec::new();
         for ix in self.index_expression_columns(def) {
-            let [col] = ix.columns.as_slice() else {
-                continue;
-            };
-            if !ix.single || ix.predicate.is_some() || def.column(&ix.field).is_some() {
+            if !(ix.single || ix.per_key) || ix.predicate.is_some() {
                 continue;
             }
-            // What evaluating it costs a qual on the heap; one whose cost
-            // is not modelled leaves its comparisons unpriced.
-            let ops = secantus_pgplan::expression_operators(&col.sql, def);
-            secantus_pgplan::costsize::note_computed_field(&ix.field, ops.map(f64::from));
-            if ops.is_none() {
-                continue;
+            // Each expression key held in a field of its own (RP-1797): an
+            // index keyed on several columns keys each expression so.
+            for col in &ix.columns {
+                let Some(field) = &col.field else {
+                    continue;
+                };
+                if def.column(field).is_some() || added.iter().any(|(c, _)| c.name == *field) {
+                    continue;
+                }
+                // What evaluating it costs a qual on the heap; one whose
+                // cost is not modelled leaves its comparisons unpriced.
+                let ops = secantus_pgplan::expression_operators(&col.sql, def);
+                secantus_pgplan::costsize::note_computed_field(field, ops.map(f64::from));
+                if ops.is_none() {
+                    continue;
+                }
+                let mut c = secantus_pgcatalog::Column::new(field, &col.pg_type, false);
+                if col.pg_type == "bpchar" {
+                    c.extra.insert(secantus_pgplan::TRIMMED_BPCHAR_KEY, true);
+                }
+                let stats = measured
+                    .iter()
+                    .find(|(oid, attnum, _, _)| *oid == ix.oid && i32::from(*attnum) == col.attnum)
+                    .and_then(|(_, _, _, entry)| Self::analyzed_column(entry));
+                added.push((c, stats));
             }
-            let mut c = secantus_pgcatalog::Column::new(&ix.field, &col.pg_type, false);
-            if col.pg_type == "bpchar" {
-                c.extra.insert(secantus_pgplan::TRIMMED_BPCHAR_KEY, true);
-            }
-            let stats = measured
-                .iter()
-                .find(|(oid, attnum, _, _)| *oid == ix.oid && i32::from(*attnum) == col.attnum)
-                .and_then(|(_, _, _, entry)| Self::analyzed_column(entry));
-            added.push((c, stats));
         }
         let mut analyzed = analyzed;
         for (c, stats) in added {
@@ -11209,18 +11245,33 @@ impl PgHandler {
                     continue;
                 };
                 // A column held only past an index's lead is that index's
-                // qual when the conjunction also bounds its leading column
-                // (`match_clause_to_indexcol` on a later key column); with
-                // no such bound the full-index path is not modelled.
+                // qual (`match_clause_to_indexcol` on a later key column):
+                // beside a bound on its leading column, among that column's
+                // scan; with none, a scan of its own reading the whole index,
+                // its leading column unbounded (RP-1797).
                 if trailing_only(f) {
-                    let bounded = indexes.iter().any(|ix| {
-                        ix.columns[1..].iter().any(|c| c == f)
-                            && items
-                                .iter()
-                                .any(|o| index_qual(o).is_some_and(|(g, _)| g == ix.field))
-                    });
-                    if !bounded {
-                        return None;
+                    for ix in indexes
+                        .iter()
+                        .filter(|ix| ix.columns[1..].iter().any(|c| c == f))
+                    {
+                        if items
+                            .iter()
+                            .any(|o| index_qual(o).is_some_and(|(g, _)| g == ix.field))
+                        {
+                            continue;
+                        }
+                        match out.iter_mut().find(|s| s.field == ix.field) {
+                            Some(s) => {
+                                s.quals.push((f.to_string(), q.clone()));
+                                s.clauses.push(pos);
+                            }
+                            None => out.push(IndexQuals {
+                                field: ix.field.clone(),
+                                quals: vec![(f.to_string(), q.clone())],
+                                selectivity: 1.0,
+                                clauses: vec![pos],
+                            }),
+                        }
                     }
                     continue;
                 }
@@ -11241,8 +11292,11 @@ impl PgHandler {
                 }
             }
             for s in &mut out {
-                s.selectivity =
-                    conjunction(items, &columns, &at, &key, &written, Some(at(&s.field)?))?;
+                // An unbounded leading column selects every index tuple.
+                s.selectivity = match at(&s.field) {
+                    Some(i) => conjunction(items, &columns, &at, &key, &written, Some(i))?,
+                    None => 1.0,
+                };
             }
             Some(out)
         };
@@ -16498,9 +16552,27 @@ impl PgHandler {
             .find(|ix| ix.name == name)
             .map(|ix| {
                 // Keyed on one expression: its hidden field, which a qual
-                // over the expression names.
+                // over the expression names; keyed on several, each
+                // expression's (RP-1797).
                 if ix.keys.as_slice() == [0] {
                     return vec![Self::expression_index_field(&ix.name)];
+                }
+                if ix.keys.contains(&0) {
+                    let Some(fields) = ix.key_fields() else {
+                        return Vec::new();
+                    };
+                    return ix
+                        .keys
+                        .iter()
+                        .zip(fields)
+                        .map(|(k, f)| {
+                            usize::try_from(*k)
+                                .ok()
+                                .and_then(|k| k.checked_sub(1))
+                                .and_then(|i| ix.table.columns.get(i))
+                                .map_or(f, |c| c.name.clone())
+                        })
+                        .collect();
                 }
                 ix.keys
                     .iter()
@@ -16688,6 +16760,7 @@ impl PgHandler {
                 exclusion: false,
                 ready: true,
                 origin: None,
+                expression_key: None,
             });
         }
         let mut names = std::collections::HashSet::new();
@@ -16747,6 +16820,11 @@ impl PgHandler {
                 exclusion: false,
                 ready: secantus_storage::index_ready(ix),
                 origin: None,
+                expression_key: Self::index_expressions(ix).and_then(|_| {
+                    ix.get_document("key")
+                        .ok()
+                        .map(|k| k.keys().cloned().collect())
+                }),
             });
         }
         for (i, u) in t.unique_constraints.iter().enumerate() {
@@ -16778,6 +16856,7 @@ impl PgHandler {
                 exclusion: u.exclusion,
                 ready: true,
                 origin: None,
+                expression_key: None,
             });
         }
         out
@@ -16849,6 +16928,7 @@ impl PgHandler {
                 exclusion: ix.exclusion,
                 ready: ix.ready,
                 origin: ix.origin.clone(),
+                expression_key: ix.expression_key.clone(),
             })
             .collect();
         while let Some(ix) = stack.pop() {
@@ -16866,6 +16946,7 @@ impl PgHandler {
                         exclusion: rel.exclusion,
                         ready: rel.ready,
                         origin: rel.origin.clone(),
+                        expression_key: rel.expression_key.clone(),
                     });
                 }
                 derived_ix.push(rel);
@@ -16930,6 +17011,8 @@ impl PgHandler {
                 .origin
                 .clone()
                 .or_else(|| Some((ix.table.name.clone(), ix.name.clone()))),
+            // A partition's rows keep its root's fields.
+            expression_key: None,
         }
     }
 
@@ -21605,6 +21688,106 @@ impl PgHandler {
     /// and the index's partial filter requires it, so the storage index is
     /// always empty: it exists for the catalog -- listing, naming, DROP --
     /// while the executor enforces its UNIQUE from `sqlExpressions`.
+    /// The hidden field holding key `attnum` (from 1) of an expression
+    /// index `name` keyed on several columns (RP-1797). One keyed on one
+    /// keeps `expression_index_field`'s: a digit after `__sqlexpr` keeps the
+    /// two apart, as the first `_` after it ends the number.
+    pub(crate) fn expression_key_field(name: &str, attnum: usize) -> String {
+        let escaped = if name.contains('.') {
+            name.replace('%', "%25").replace('.', "%2E")
+        } else {
+            name.to_string()
+        };
+        format!("__sqlexpr{attnum}_{escaped}")
+    }
+
+    /// Where each key of an expression index `name` over `exprs` is kept:
+    /// a column keyed by its own field (`None`), or the hidden field
+    /// holding the key's value -- an expression's, or a column's that a
+    /// storage index cannot key as written (`unique_needs_expression`).
+    /// An index keyed on one keeps its value in `expression_index_field`.
+    /// Its storage index is keyed on these in order, as a B-tree is on its
+    /// columns, so a scan reads a leading column of it (RP-1797).
+    pub(crate) fn expression_key_slots(
+        def: &TableDef,
+        name: &str,
+        exprs: &[String],
+    ) -> Vec<Option<String>> {
+        if exprs.len() == 1 {
+            return vec![Some(Self::expression_index_field(name))];
+        }
+        exprs
+            .iter()
+            .enumerate()
+            .map(|(i, sql)| match expr_index::bare_key_column(def, sql) {
+                Some(c) if !unique_needs_expression(def, &c.name) => None,
+                _ => Some(Self::expression_key_field(name, i + 1)),
+            })
+            .collect()
+    }
+
+    /// The storage key spec and partial filter of an expression index
+    /// `name` over `exprs`. Keyed on one, its hidden field, present only
+    /// on a row with a key: a NULL key is no field, which keeps NULLs
+    /// distinct. Keyed on several, its columns' and hidden fields in key
+    /// order (`DESC` where the key is), holding every row its predicate
+    /// admits -- a hidden field is present exactly there -- and, UNIQUE
+    /// with NULLs distinct, none whose key has a NULL, as a plain UNIQUE
+    /// index's storage predicate leaves out.
+    pub(crate) fn expression_index_storage(
+        def: &TableDef,
+        name: &str,
+        exprs: &[String],
+        descending: &[bool],
+        unique: bool,
+        nulls_not_distinct: bool,
+        predicate: bool,
+    ) -> PgWireResult<(Document, Option<Document>)> {
+        let slots = Self::expression_key_slots(def, name, exprs);
+        if let [Some(field)] = slots.as_slice() {
+            return Ok((
+                bson::doc! { field.clone(): 1_i32 },
+                Some(bson::doc! { field.clone(): { "$exists": true } }),
+            ));
+        }
+        let mut key = Document::new();
+        for (i, (slot, sql)) in slots.iter().zip(exprs).enumerate() {
+            let field = match slot {
+                Some(f) => f.clone(),
+                None => expr_index::bare_key_column(def, sql)
+                    .map(secantus_pgcatalog::Column::field)
+                    .ok_or_else(|| Self::err(&PlanError::UndefinedColumn(sql.clone())))?,
+            };
+            let order = if descending.get(i).copied().unwrap_or(false) {
+                -1_i32
+            } else {
+                1_i32
+            };
+            key.insert(field, order);
+        }
+        let mut clauses: Vec<Bson> = Vec::new();
+        if predicate {
+            if let Some(first) = slots.iter().flatten().next() {
+                clauses.push(Bson::Document(
+                    bson::doc! { first.clone(): { "$exists": true } },
+                ));
+            }
+        }
+        if unique && !nulls_not_distinct {
+            for f in key.keys() {
+                clauses.push(Bson::Document(
+                    bson::doc! { f.clone(): { "$ne": Bson::Null } },
+                ));
+            }
+        }
+        let partial = match clauses.len() {
+            0 => None,
+            1 => clauses.pop().and_then(|c| c.as_document().cloned()),
+            _ => Some(bson::doc! { "$and": clauses }),
+        };
+        Ok((key, partial))
+    }
+
     fn expression_index_field(name: &str) -> String {
         // The field is named in a storage key spec and a partial filter, both
         // of which read a dot as a path: an index named `t_dot.s_key` would
@@ -21622,12 +21805,23 @@ impl PgHandler {
         name: &str,
         ci: &secantus_pgplan::CreateIndex,
     ) -> PgWireResult<Vec<Response>> {
-        let field = Self::expression_index_field(name);
+        let descending: Vec<bool> = ci.columns.iter().map(|(_, d)| *d).collect();
+        let (key_spec, partial) = Self::expression_index_storage(
+            def,
+            name,
+            &ci.expressions,
+            &descending,
+            ci.unique,
+            ci.nulls_not_distinct,
+            ci.predicate_sql.is_some(),
+        )?;
         let mut options = bson::doc! {
-            "partialFilterExpression": { field.clone(): { "$exists": true } },
             "sqlExpressions": ci.expressions.clone(),
             "sqlKeys": ci.key_sql.clone(),
         };
+        if let Some(p) = partial {
+            options.insert("partialFilterExpression", p);
+        }
         if ci.opclasses.iter().any(|c| *c != 0) {
             options.insert("sqlOpclasses", ci.opclasses.clone());
         }
@@ -21654,8 +21848,7 @@ impl PgHandler {
         // Every row's key is computed before anything is written: one that
         // errors leaves no index behind (RP-1232), unless the build was
         // CONCURRENTLY's, which commits the index first (RP-1454).
-        let index = Self::expression_index_doc(name, &options);
-        let key_spec = bson::doc! { field.clone(): 1_i32 };
+        let index = Self::expression_index_doc(name, &key_spec, &options);
         if let Err(e) = self.check_expression_build(def, name, &index) {
             if ci.concurrent {
                 self.leave_unready_index(&def.name, name, &key_spec, &options)?;
@@ -21701,7 +21894,7 @@ impl PgHandler {
             .storage
             .drop_index(self.db(), table, name)
             .map_err(|e| Self::storage_err("could not drop the index", e))
-            .and_then(|_| self.clear_expr_field(table, &Self::expression_index_field(name)))
+            .and_then(|_| self.clear_expr_fields(table, name, key_spec))
             .and_then(|()| {
                 if unready {
                     self.leave_unready_index(table, name, key_spec, options)
@@ -21798,9 +21991,10 @@ impl PgHandler {
         Ok(())
     }
 
-    fn expression_index_doc(name: &str, options: &Document) -> Document {
+    fn expression_index_doc(name: &str, key: &Document, options: &Document) -> Document {
         let mut ix = options.clone();
         ix.insert("name", name);
+        ix.insert("key", key.clone());
         ix
     }
 
@@ -22108,7 +22302,12 @@ impl PgHandler {
                 }
                 None => as_written,
             };
-            shown.push(secantus_pgplan::value_text(&display));
+            // `BuildIndexValueDescription` prints a NULL as `null`, as a
+            // `NULLS NOT DISTINCT` duplicate shows it.
+            shown.push(match display {
+                Bson::Null => "null".to_string(),
+                ref d => secantus_pgplan::value_text(d),
+            });
             key.push(v);
         }
         Ok((!no_key).then(|| (key, shown.join(", "))))
@@ -24258,26 +24457,17 @@ impl PgHandler {
     }
 
     /// Drop the `pg_statistic` rows ANALYZE recorded for the expressions of
-    /// `table`'s index whose hidden field is `field`.
-    pub(crate) fn forget_expression_statistics(
-        &self,
-        table: &str,
-        field: &str,
-    ) -> PgWireResult<()> {
+    /// `table`'s index `name`.
+    pub(crate) fn forget_expression_statistics(&self, table: &str, name: &str) -> PgWireResult<()> {
         let Some(mut doc) = self.relstats(table) else {
             return Ok(());
         };
         let Ok(expressions) = doc.get_document_mut("expressions") else {
             return Ok(());
         };
-        let Some(name) = expressions
-            .keys()
-            .find(|n| Self::expression_index_field(n) == field)
-            .cloned()
-        else {
+        if expressions.remove(name).is_none() {
             return Ok(());
-        };
-        expressions.remove(&name);
+        }
         self.put_comment_doc(Self::RELSTATS_COLLECTION, table, Some(doc))
     }
 
@@ -33472,7 +33662,7 @@ impl PgHandler {
         // An expression target's index: its computed field, and the planned
         // indexes to compute it with.
         let expr_arbiter = match self.expression_arbiter(table, oc)? {
-            Some(name) => Some((Self::expression_index_field(&name), self.expr_indexes(def)?)),
+            Some(name) => Some((name, self.expr_indexes(def)?)),
             None => None,
         };
         for mut row in rows {
@@ -33531,11 +33721,15 @@ impl PgHandler {
                     let probe = match &expr_arbiter {
                         // An expression arbiter: the existing row holding the proposed
                         // row's computed key.
-                        Some((field, indexes)) => {
+                        Some((name, indexes)) => {
                             let mut filled = row.clone();
                             Self::fill_expr_fields(indexes, &mut filled)?;
-                            match filled.get(field) {
-                                Some(v) => bson::doc! { field.clone(): v.clone() },
+                            match indexes
+                                .iter()
+                                .find(|ix| ix.name == *name)
+                                .and_then(|ix| ix.probe(&filled))
+                            {
+                                Some(p) => p,
                                 None => return Err(self.write_error(table, def, err, Some(&row))),
                             }
                         }
@@ -33657,11 +33851,15 @@ impl PgHandler {
         expr_arbiter: &Option<(String, Vec<crate::expr_index::ExprIndex>)>,
     ) -> PgWireResult<Option<Document>> {
         let mut probes: Vec<Document> = Vec::new();
-        if let Some((field, indexes)) = expr_arbiter {
+        if let Some((name, indexes)) = expr_arbiter {
             let mut filled = row.clone();
             Self::fill_expr_fields(indexes, &mut filled)?;
-            if let Some(v) = filled.get(field) {
-                probes.push(bson::doc! { field.clone(): v.clone() });
+            if let Some(p) = indexes
+                .iter()
+                .find(|ix| ix.name == *name)
+                .and_then(|ix| ix.probe(&filled))
+            {
+                probes.push(p);
             }
         } else if let Some(target) = oc.target.as_ref() {
             if let Some(k) = Self::arbiter_key(def, Some(target), row, &Document::new()) {
@@ -33740,10 +33938,23 @@ impl PgHandler {
         // expressions (compared normalised); its arbiter is the index's
         // computed field.
         if let Some(name) = self.expression_arbiter(table, oc)? {
-            let field = Self::expression_index_field(&name);
-            return Ok(IndexArbiter::Filter(Some(
-                bson::doc! { field: { "$exists": true } },
-            )));
+            // Its storage predicate: the rows it holds.
+            let partial = self
+                .storage
+                .list_indexes(self.db(), table)
+                .map_err(|e| Self::storage_err("could not list the indexes", e))?
+                .into_iter()
+                .find(|ix| ix.get_str("name") == Ok(name.as_str()))
+                .and_then(|ix| {
+                    ix.get_document("partialFilterExpression")
+                        .or_else(|_| {
+                            ix.get_document("options")
+                                .and_then(|o| o.get_document("partialFilterExpression"))
+                        })
+                        .ok()
+                        .cloned()
+                });
+            return Ok(IndexArbiter::Filter(partial));
         }
         let mut want: Vec<String> = cols.iter().filter_map(|c| def.field_of(c)).collect();
         want.sort();
@@ -34017,24 +34228,28 @@ impl PgHandler {
                     .map(|c| secantus_pgplan::scalar::quote_identifier(c))
                     .collect();
                 let exprs: Vec<String> = uq.columns.iter().map(|c| quote_ident(c)).collect();
-                let field = Self::expression_index_field(&uq.name);
+                let (key, partial) = Self::expression_index_storage(
+                    def,
+                    &uq.name,
+                    &exprs,
+                    &[],
+                    true,
+                    uq.nulls_not_distinct,
+                    false,
+                )?;
                 let mut options = bson::doc! {
                     "unique": true,
-                    "partialFilterExpression": { field.clone(): { "$exists": true } },
                     "sqlExpressions": exprs,
                     "sqlKeys": quoted,
                 };
+                if let Some(p) = partial {
+                    options.insert("partialFilterExpression", p);
+                }
                 if uq.nulls_not_distinct {
                     options.insert("sqlNullsNotDistinct", true);
                 }
                 storage
-                    .create_index(
-                        db,
-                        &def.name,
-                        &uq.name,
-                        &bson::doc! { field: 1_i32 },
-                        &options,
-                    )
+                    .create_index(db, &def.name, &uq.name, &key, &options)
                     .map_err(|e| Self::storage_err("could not create the unique index", e))?;
                 return Ok(());
             }
@@ -34117,21 +34332,29 @@ impl PgHandler {
         row: Option<&Document>,
     ) -> PgWireResult<String> {
         let show = detail_value_text;
+        // An expression index's key, every column of it, as the row wrote
+        // it: the values `FormIndexDatum` computes.
+        if let (Some(f), Some(row)) = (
+            key_pattern
+                .keys()
+                .find(|f| expr_index::field_index(f).is_some()),
+            row,
+        ) {
+            // A partition's rows, and its indexes, are its root's.
+            let root = self.partition_root(def);
+            if let Some(values) = self.expr_key_as_written(&root, f, row)? {
+                let shown: Vec<String> = values.iter().map(|v| show(None, Some(v))).collect();
+                return Ok(shown.join(", "));
+            }
+        }
         let mut shown = Vec::with_capacity(key_pattern.len());
         for f in key_pattern.keys() {
             if expr_index::field_index(f).is_some() {
-                // A partition's rows, and its indexes, are its root's.
-                let root = self.partition_root(def);
-                let written = match row {
-                    Some(row) => self.expr_key_as_written(&root, f, row)?,
-                    None => None,
-                };
-                match (written, key_value.get(f)) {
-                    (Some(values), _) => shown.extend(values.iter().map(|v| show(None, Some(v)))),
-                    (None, Some(Bson::Document(d))) => {
+                match key_value.get(f) {
+                    Some(Bson::Document(d)) => {
                         shown.extend(d.values().map(|v| show(None, Some(v))));
                     }
-                    (None, v) => shown.push(show(None, v)),
+                    v => shown.push(show(None, v)),
                 }
                 continue;
             }
@@ -34246,8 +34469,9 @@ impl PgHandler {
     ) -> PgWireError {
         // An expression index's hidden field: its index name and key SQL,
         // with the computed value (`Key (lower(t))=(x) already exists.`).
-        if let [field] = key_pattern.keys().collect::<Vec<_>>().as_slice() {
-            if let Some((name, keys)) = expr_index::field_index(field) {
+        {
+            if let Some((name, keys)) = key_pattern.keys().find_map(|f| expr_index::field_index(f))
+            {
                 let shown = match self.shown_key(def, key_pattern, key_value, row) {
                     Ok(shown) => shown,
                     Err(e) => return e,
@@ -39055,8 +39279,7 @@ impl PgHandler {
                 // expression index: the existing rows take its field now, or
                 // they would not collide with a new duplicate until the next
                 // open.
-                let field = Self::expression_index_field(&uq.name);
-                if self.expr_indexes(def)?.iter().any(|ix| ix.field == field) {
+                if self.expr_indexes(def)?.iter().any(|ix| ix.name == uq.name) {
                     self.refresh_expr_fields(table, &Document::new())?;
                 }
                 Ok(())
@@ -41520,6 +41743,7 @@ impl PgHandler {
                 memo.borrow_mut().insert(table.to_string(), found.clone());
                 return found.clone();
             }
+            let def = self.lookup(table);
             let found: Vec<(String, String)> = self
                 .storage
                 .list_indexes(self.db(), table)
@@ -41533,13 +41757,34 @@ impl PgHandler {
                             .get_document("options")
                             .map_or(true, |o| o.get_str("sqlPredicate").is_err())
                 })
-                .filter_map(|ix| {
-                    let (exprs, _) = Self::index_expressions(ix)?;
-                    let [only] = exprs.as_slice() else {
-                        return None;
+                .flat_map(|ix| {
+                    let Some((exprs, _)) = Self::index_expressions(ix) else {
+                        return Vec::new();
                     };
-                    let name = ix.get_str("name").ok()?;
-                    Some((only.clone(), Self::expression_index_field(name)))
+                    if let [only] = exprs.as_slice() {
+                        return ix
+                            .get_str("name")
+                            .map(|name| vec![(only.clone(), Self::expression_index_field(name))])
+                            .unwrap_or_default();
+                    }
+                    // Keyed on several, each expression key held in a field
+                    // of its own (RP-1797) -- not an array, held wrapped.
+                    let Some(def) = def.as_ref() else {
+                        return Vec::new();
+                    };
+                    let Some(slots) = Self::stored_key_slots(def, ix) else {
+                        return Vec::new();
+                    };
+                    exprs
+                        .iter()
+                        .zip(slots)
+                        .filter_map(|(sql, slot)| {
+                            let field = slot?;
+                            let planned = secantus_pgplan::plan_check_expression(sql, def).ok()?;
+                            let ty = secantus_pgplan::column_expr_type(&planned);
+                            (!ty.is_empty() && !ty.ends_with("[]")).then(|| (sql.clone(), field))
+                        })
+                        .collect()
                 })
                 .collect();
             memo.borrow_mut().insert(table.to_string(), found.clone());
@@ -56020,8 +56265,9 @@ impl PgHandler {
                         // A residual of expression comparisons filters
                         // every path, the ordered ones too (RP-1551).
                         let exprs = scan_expr_residual(&options, sel.residual.is_some());
-                        if one_way
-                            && (sel.residual.is_none() || exprs.is_some())
+                        // Keys both ways are no order a B-tree gives: the
+                        // Sort is over the cheapest path alone.
+                        if (sel.residual.is_none() || exprs.is_some())
                             && sel.sub.is_none()
                             && sel.series.is_none()
                             && sel.join.is_none()
@@ -56044,16 +56290,17 @@ impl PgHandler {
                                         .map(|k| k.field.clone()),
                                 ),
                             );
-                            // A computed key no index returns in order: the
-                            // scan computes it (RP-966).
-                            let computed = sel.order.iter().any(|k| k.expr.is_some());
+                            // A computed key the scan computes (RP-966) is
+                            // an index's order where the index keys its
+                            // expression (RP-1797).
+                            let key_fields = if one_way {
+                                self.order_key_fields(&sel.table, &kept)
+                            } else {
+                                None
+                            };
                             let want = scan_estimate::PathWant {
                                 limit: None,
-                                order: if computed {
-                                    Vec::new()
-                                } else {
-                                    kept.iter().map(|k| k.field.clone()).collect()
-                                },
+                                order: key_fields.clone().unwrap_or_default(),
                                 floor: false,
                             };
                             if let (
@@ -56113,7 +56360,9 @@ impl PgHandler {
                                     scan_estimate::Estimate,
                                     scan_estimate::ScanIndex,
                                 )> = None;
-                                for (cost, path) in ordered.iter().filter(|_| !kept.is_empty()) {
+                                for (cost, path) in
+                                    ordered.iter().filter(|_| !kept.is_empty() && one_way)
+                                {
                                     let e = as_scan(*cost);
                                     let (s, t, _, _) = top(e);
                                     let cheaper = presorted.as_ref().is_none_or(|(w, _)| {
@@ -56134,8 +56383,22 @@ impl PgHandler {
                                     } else {
                                         tree.children.remove(0)
                                     };
+                                    let index_name = path.name.clone();
                                     explain::scan_path_node(&mut scan, Some(path), &sel.table);
-                                    if !kept[0].ascending {
+                                    // Backward where the index keeps the
+                                    // first key the other way.
+                                    let descending = self
+                                        .btree_shapes(&sel.table)
+                                        .iter()
+                                        .find(|s| s.name == index_name)
+                                        .and_then(|s| {
+                                            let first = key_fields.as_ref()?.first()?;
+                                            let at =
+                                                s.key_fields().iter().position(|f| f == first)?;
+                                            Some(s.descending(at))
+                                        })
+                                        .unwrap_or(false);
+                                    if kept[0].ascending == descending {
                                         scan.name = scan.name.replacen(
                                             " Scan using ",
                                             " Scan Backward using ",
@@ -57965,23 +58228,24 @@ impl PgHandler {
                         ));
                         return Err(PgWireError::UserError(Box::new(info)));
                     }
-                    // An expression index's computed field goes with it.
+                    // An expression index's computed fields go with it.
                     let expression = self
                         .storage
                         .list_indexes(self.db(), &def.name)
                         .unwrap_or_default()
-                        .iter()
-                        .any(|ix| {
+                        .into_iter()
+                        .find(|ix| {
                             ix.get_str("name") == Ok(name.as_str())
                                 && Self::index_expressions(ix).is_some()
-                        });
+                        })
+                        .map(|ix| ix.get_document("key").cloned().unwrap_or_default());
                     self.storage
                         .drop_index(self.db(), &def.name, name)
                         .map_err(|e| Self::storage_err("could not drop the index", e))?;
                     self.index_catalog_written();
                     self.catalog_steps(1);
-                    if expression {
-                        self.clear_expr_field(&def.name, &Self::expression_index_field(name))?;
+                    if let Some(key) = expression {
+                        self.clear_expr_fields(&def.name, name, &key)?;
                     }
                 }
                 Ok(vec![Response::Execution(Tag::new("DROP INDEX"))])

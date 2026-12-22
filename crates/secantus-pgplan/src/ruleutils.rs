@@ -6515,7 +6515,7 @@ pub fn explain_conjuncts_ranked(
             // index's key (`match_index_to_operand`).
             let column = column.or_else(|| {
                 let (rewritten, _) = crate::expr_where::rewrite(p, stored)?;
-                qual_column(&rewritten).filter(|f| f.starts_with("__sqlexpr_"))
+                qual_column(&rewritten).filter(|f| crate::expr_where::is_expression_field(f))
             });
             Some((text, column))
         })

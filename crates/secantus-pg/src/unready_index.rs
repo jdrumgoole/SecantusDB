@@ -171,7 +171,11 @@ impl crate::PgHandler {
         let expression = options.contains_key("sqlExpressions");
         // The checks the build makes before it writes anything.
         let checked = if expression {
-            self.check_expression_build(def, shown, &Self::expression_index_doc(&name, &options))
+            self.check_expression_build(
+                def,
+                shown,
+                &Self::expression_index_doc(&name, &key_spec, &options),
+            )
         } else if let Err(e) = self.check_expr_keys(def, ix) {
             // A plain-column partial index's predicate, for every row
             // (RP-1455).
@@ -248,15 +252,15 @@ impl crate::PgHandler {
     /// failed `REINDEX INDEX CONCURRENTLY` leaves beside the index. An
     /// expression index's copy keys its own field.
     fn unready_copy(&self, def: &TableDef, ix: &Document, to: &str) -> PgWireResult<()> {
-        let (_, mut key_spec, mut options) = Self::creation_parts(ix);
+        let (name, mut key_spec, mut options) = Self::creation_parts(ix);
         options.insert("sqlOid", self.mint_index_oid()?);
         if options.contains_key("sqlExpressions") {
-            let field = Self::expression_index_field(to);
-            key_spec = bson::doc! { field.clone(): 1_i32 };
-            options.insert(
-                "partialFilterExpression",
-                bson::doc! { field: { "$exists": true } },
-            );
+            let renamed = crate::expr_index::renamed_fields(&name, to, &key_spec);
+            key_spec = crate::expr_index::rename_fields_in(&key_spec, &renamed);
+            if let Ok(p) = options.get_document("partialFilterExpression") {
+                let p = crate::expr_index::rename_fields_in(p, &renamed);
+                options.insert("partialFilterExpression", p);
+            }
         }
         self.leave_unready_index(&def.name, to, &key_spec, &options)
     }

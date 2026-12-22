@@ -168,7 +168,7 @@ pub fn note_computed_field(field: &str, ops: Option<f64>) {
 /// The operators evaluating the expression stored field `field` holds
 /// costs a row ([`note_computed_field`]); 0 for any other field.
 pub fn computed_ops(field: &str) -> f64 {
-    if !field.starts_with("__sqlexpr_") {
+    if !crate::expr_where::is_expression_field(field) {
         return 0.0;
     }
     COMPUTED.with(|c| c.borrow().get(field).copied().unwrap_or(0.0))
@@ -388,7 +388,16 @@ fn index_cost_loops(
         })
         .map(|(_, q)| q)
         .collect();
-    if iq.is_empty() && !full && index.predicate.is_none() {
+    // An index with no qual on its leading column is a path where a later
+    // key column has one (`match_clause_to_index` matches any key column):
+    // it reads the whole index, its leading column unbounded.
+    let later_qual = !index.hash
+        && index
+            .columns
+            .iter()
+            .skip(1)
+            .any(|c| quals.iter().any(|(f, q)| f == c && q.indexable()));
+    if iq.is_empty() && !later_qual && !full && index.predicate.is_none() {
         return None;
     }
     // `btcostestimate`: the later key columns' quals are index quals too;
