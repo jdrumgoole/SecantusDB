@@ -577,6 +577,24 @@ fn a_non_integer_distinct_on_constant_is_42601() {
     plan("SELECT DISTINCT ON ('x'::text) name FROM t", &lookup).expect("an expression key");
 }
 
+/// A DISTINCT ON name looks among the output names first, and two outputs
+/// of that name holding different expressions are 42702 at the name
+/// (RP-1524).
+#[test]
+fn a_distinct_on_name_finds_an_output_column() {
+    plan("SELECT DISTINCT ON (y) name AS y FROM t", &lookup).expect("an output name");
+    plan(
+        "SELECT DISTINCT ON (q) name AS q, name AS q FROM t",
+        &lookup,
+    )
+    .expect("one expression under two names");
+    let err =
+        plan("SELECT DISTINCT ON (q) name AS q, id AS q FROM t", &lookup).expect_err("must refuse");
+    assert_eq!(err.sqlstate(), "42702", "{err}");
+    assert_eq!(err.to_string(), "DISTINCT ON \"q\" is ambiguous", "{err}");
+    assert_eq!(take_error_location(), Some(20));
+}
+
 /// A DISTINCT ON position outside the select list as `*` expands it is
 /// PostgreSQL's 42P10 at the constant, in item order with a non-integer
 /// constant's 42601 and after an ORDER BY error; one inside a star names

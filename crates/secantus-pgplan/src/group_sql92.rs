@@ -231,6 +231,125 @@ pub(crate) fn check_distinct_on(
     })
 }
 
+/// `s` with each DISTINCT ON item that is a bare name an output column
+/// carries written as that output's position (RP-1524).
+/// `findTargetlistEntrySQL92` looks a lone name up among the select
+/// list's names first, as for ORDER BY (an input column only when no
+/// output has it), and two outputs of that name holding different
+/// expressions are 42702 `DISTINCT ON "q" is ambiguous`. A position, not
+/// the output's expression, so the planning passes that follow cannot
+/// read the key as a name again (`distinct on (a) b as a, a as b`).
+/// `None` when no item names an output.
+pub(crate) fn distinct_on_output_names(
+    s: &SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Result<Option<SelectStmt>> {
+    let bare = |n: &Node| match n.node.as_ref() {
+        Some(N::ColumnRef(c)) if c.fields.len() == 1 => match c.fields[0].node.as_ref() {
+            Some(N::String(name)) => Some((name.sval.clone(), c.location)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if !s.distinct_clause.iter().any(|n| bare(n).is_some()) {
+        return Ok(None);
+    }
+    // Each output column's name and what it holds: a column by its name,
+    // any other expression by its parse tree without locations.
+    let written = |rt: &pg_query::protobuf::ResTarget| -> Option<(String, String)> {
+        let val = rt.val.as_deref()?;
+        let name = if rt.name.is_empty() {
+            nodetostring::target::figure_colname(val)
+        } else {
+            rt.name.clone()
+        };
+        let key = match val.node.as_ref() {
+            Some(N::ColumnRef(c)) => format!(
+                "column {:?}",
+                column_ref_name(c).map(|n| n.rsplit('.').next().unwrap_or_default().to_string())
+            ),
+            _ => crate::ruleutils::without_locations(&format!("{val:?}")),
+        };
+        Some((name, key))
+    };
+    let is_star = |t: &Node| {
+        matches!(t.node.as_ref(), Some(N::ResTarget(rt)) if matches!(
+            rt.val.as_deref().and_then(|v| v.node.as_ref()),
+            Some(N::ColumnRef(c)) if c.fields.last().is_some_and(|f| matches!(f.node, Some(N::AStar(_))))))
+    };
+    let mut outputs: Vec<(String, String)> = Vec::new();
+    if s.target_list.iter().any(is_star) {
+        let Some(expanded) = domain_scope::expanded_targets(s, lookup) else {
+            return Ok(None);
+        };
+        let mut plain = s.target_list.iter().filter(|t| !is_star(t));
+        for entry in expanded {
+            match entry {
+                Some((_, column)) => {
+                    outputs.push((column.clone(), format!("column {:?}", Some(column.clone()))))
+                }
+                None => {
+                    let Some(Some(N::ResTarget(rt))) = plain.next().map(|t| t.node.as_ref()) else {
+                        return Ok(None);
+                    };
+                    let Some(out) = written(rt) else {
+                        return Ok(None);
+                    };
+                    outputs.push(out);
+                }
+            }
+        }
+    } else {
+        for t in &s.target_list {
+            let Some(N::ResTarget(rt)) = t.node.as_ref() else {
+                return Ok(None);
+            };
+            let Some(out) = written(rt) else {
+                return Ok(None);
+            };
+            outputs.push(out);
+        }
+    }
+    let mut out = s.clone();
+    let mut changed = false;
+    for item in &mut out.distinct_clause {
+        let Some((name, location)) = bare(item) else {
+            continue;
+        };
+        let mut found: Option<(usize, &String)> = None;
+        for (i, (output, key)) in outputs.iter().enumerate() {
+            if *output != name {
+                continue;
+            }
+            match found {
+                None => found = Some((i, key)),
+                Some((_, first)) if first == key => {}
+                Some(_) => {
+                    set_error_location(location);
+                    return Err(Error::Sqlstate(
+                        "42702",
+                        format!("DISTINCT ON \"{name}\" is ambiguous"),
+                    ));
+                }
+            }
+        }
+        let Some((i, _)) = found else {
+            continue;
+        };
+        *item = Node {
+            node: Some(N::AConst(pg_query::protobuf::AConst {
+                isnull: false,
+                location,
+                val: Some(a_const::Val::Ival(pg_query::protobuf::Integer {
+                    ival: i32::try_from(i + 1).unwrap_or(i32::MAX),
+                })),
+            })),
+        };
+        changed = true;
+    }
+    Ok(changed.then_some(out))
+}
+
 /// `s` with each DISTINCT ON position that falls inside a `*` written as
 /// the column the star stands for there, qualified by its FROM item:
 /// `distinct on (2) * from t` sorts and compares by `t`'s second column

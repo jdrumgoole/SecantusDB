@@ -6393,21 +6393,6 @@ analysed tables.
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced]
       Backlog-ID: RP-1491
-- [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
-      15.20 looks a bare name in `DISTINCT ON` up among the output columns
-      first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select
-      distinct on (y) x as y from t` answers, and a name two different
-      outputs have is 42702 (`DISTINCT ON "q" is ambiguous`). Here
-      `plan_distinct` resolves it as an input column, so the first is 42703;
-      over a join, `joins::rewrite_query` keeps every output's name as
-      written, so `select distinct on (i) i, d from generate_series(1, 3) i,
-      generate_series(1, 2) d` is 42703 too (`distinct on (i.i)` answers).
-      Replacing the key by the output's expression is not enough:
-      `plan_select` plans its own rewrites again, and in `select distinct on
-      (a) b as a, a as b` the replaced key `b` names an output too (found
-      while working RP-1521).
-      Verify: tests/backlog/test_rp_function_join_order.py::test_distinct_on_names_an_output_column
-      Backlog-ID: RP-1524
 - [ ] **A join of a stored table with no clause runs in FROM order.** A
       table beside a function (`from t, generate_series(1, 3) i`) or another
       table (`from ta a, t b`) is nested in the order written; PostgreSQL's

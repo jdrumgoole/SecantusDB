@@ -33866,6 +33866,10 @@ fn plan_select(
     // DISTINCT ON position outside the select list is 42P10, and one
     // inside a `*` names the column the star stands for (RP-884).
     group_sql92::check_distinct_on(s, lookup, &|cut| plan_select(cut, lookup, params))?;
+    // A DISTINCT ON name an output column carries is that output (RP-1524).
+    if let Some(rewritten) = group_sql92::distinct_on_output_names(s, lookup)? {
+        return plan_select(&rewritten, lookup, params);
+    }
     if let Some(rewritten) = group_sql92::distinct_on_star_positions(s, lookup) {
         return plan_select(&rewritten, lookup, params);
     }
