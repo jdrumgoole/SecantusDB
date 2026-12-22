@@ -312,7 +312,7 @@ fn hash_numeric(v: &Bson, h: H) -> Result<u64> {
 /// The 32-bit hash PostgreSQL's hash opclass for `ty` gives `v` -- what a
 /// HashAggregate's table hashes a grouping key by (`hashagg`). `None` for a
 /// type this module does not hash.
-pub(crate) fn plain_hash(v: &Bson, ty: &str) -> Option<u32> {
+pub fn plain_hash(v: &Bson, ty: &str) -> Option<u32> {
     let base = ty.trim_start_matches("pg_catalog.");
     let hash = if let Some(element) = base.strip_suffix("[]") {
         hash_array(v, element, H::Plain)

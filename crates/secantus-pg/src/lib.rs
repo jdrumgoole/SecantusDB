@@ -24281,8 +24281,16 @@ impl PgHandler {
                         .flatten()
                         .filter_map(|(k, _)| statistic::array_key_elements(k))
                         .collect();
+                    // `element_hash`: the element type's own hash function,
+                    // which orders the elements' table.
+                    let element = statistic::element_column(c);
+                    let hash = |k: &[u8]| -> Option<u32> {
+                        let e = element.as_ref()?;
+                        let v = statistic::value_of(k, e)?;
+                        secantus_pgplan::hashfn::plain_hash(&v, &e.pg_type)
+                    };
                     if let Some((mcelem, tail, dechist)) =
-                        statistic::array_element_stats(&arrays, target)
+                        statistic::array_element_stats(&arrays, target, &hash)
                     {
                         let mcelem: Vec<Bson> = mcelem
                             .iter()

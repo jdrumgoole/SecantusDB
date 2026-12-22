@@ -6393,21 +6393,6 @@ analysed tables.
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced]
       Backlog-ID: RP-1491
-- [ ] **ANALYZE keeps other elements than PostgreSQL where they tie.**
-      `compute_array_stats` keeps at most ten times the statistics target
-      (1,000) most common elements. Where the cut falls among elements of
-      one frequency, PostgreSQL 15.20 keeps the ones its hash table's scan
-      (`dynahash`, its buckets and splits) and `pg_qsort` by frequency alone
-      leave first; `statistic::array_element_stats` breaks the tie by the
-      element's key, so it keeps the least. 3,000 rows of
-      `array[g % 50, g]`: PostgreSQL keeps 950 of the 2,951 elements of one
-      array each (56, 62, 63, ..., 3000, the same at each run; `1234` is
-      one), this server 50 to 999. So `most_common_elems` differs, and
-      `a && '{7,1234}'` is estimated at 60 rows for PostgreSQL's 61. The
-      fix is PostgreSQL's own order: each element type's hash function,
-      `dynahash`'s table and `pg_qsort` (found while working RP-1514).
-      Verify: tests/backlog/test_rp_1514.py::test_tied_elements_past_the_mcelem_cutoff_are_postgresqls
-      Backlog-ID: RP-1518
 - [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
       15.20 looks a bare name in `DISTINCT ON` up among the output columns
       first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select
