@@ -4839,6 +4839,8 @@ pub struct CreateView {
     /// The declared column list, empty when none was written.
     pub columns: Vec<String>,
     pub replace: bool,
+    /// `CREATE TEMP VIEW` (or a name in `pg_temp`): a temporary view.
+    pub temp: bool,
     /// Its reloptions in the order written: the `WITH (...)` list, then
     /// `check_option` for a `WITH [LOCAL | CASCADED] CHECK OPTION`.
     pub options: Vec<(String, Option<String>)>,
@@ -15695,9 +15697,9 @@ fn plan_create_view(v: &pg_query::protobuf::ViewStmt) -> Result<Statement> {
         .view
         .as_ref()
         .ok_or_else(|| Error::Parse("CREATE VIEW without a name".into()))?;
-    if relation.relpersistence == "t" {
-        return Err(Error::Unsupported("CREATE TEMP VIEW".into()));
-    }
+    // `CREATE TEMP VIEW`, or one named in `pg_temp`: made in the session's
+    // temporary schema (`schemas::qualify_target` keyed it there).
+    let temp = relation.relpersistence == "t";
     let query = v
         .query
         .as_deref()
@@ -15777,6 +15779,7 @@ fn plan_create_view(v: &pg_query::protobuf::ViewStmt) -> Result<Statement> {
         definition,
         columns,
         replace: v.replace,
+        temp,
         options,
         written_aliases: query
             .node

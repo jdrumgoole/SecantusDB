@@ -176,7 +176,7 @@ def test_like_matches_across_a_newline(conn: psycopg.Connection) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1710")
+@pytest.mark.backlog_fixed("RP-1710")
 def test_pg_views_lists_the_system_views(conn: psycopg.Connection) -> None:
     got = _answer(
         conn,
@@ -186,7 +186,7 @@ def test_pg_views_lists_the_system_views(conn: psycopg.Connection) -> None:
     assert got == [(140, 140)]
 
 
-@pytest.mark.backlog("RP-1711")
+@pytest.mark.backlog_fixed("RP-1711")
 def test_viewdef_of_a_series_to_a_smallint_column(conn: psycopg.Connection) -> None:
     conn.execute(
         "create or replace view v1711 as select c.relname, g.n"
@@ -202,7 +202,7 @@ def test_viewdef_of_a_series_to_a_smallint_column(conn: psycopg.Connection) -> N
     ]
 
 
-@pytest.mark.backlog("RP-1712")
+@pytest.mark.backlog_fixed("RP-1712")
 def test_a_lateral_pg_stat_get_replication_slot(conn: psycopg.Connection) -> None:
     got = _answer(
         conn,
@@ -210,3 +210,11 @@ def test_a_lateral_pg_stat_get_replication_slot(conn: psycopg.Connection) -> Non
         " lateral pg_stat_get_replication_slot(slot_name) s",
     )
     assert got == []
+
+
+@pytest.mark.backlog_fixed("RP-1712")
+def test_pg_stat_get_replication_slot_of_an_unknown_slot(conn: psycopg.Connection) -> None:
+    """PostgreSQL 15.20 answers a slot with no statistics with its name,
+    every counter zero and ``stats_reset`` NULL, one row."""
+    got = _answer(conn, "select * from pg_stat_get_replication_slot('x')")
+    assert got == [("x", 0, 0, 0, 0, 0, 0, 0, 0, None)]

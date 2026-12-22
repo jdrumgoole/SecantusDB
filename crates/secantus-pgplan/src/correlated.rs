@@ -2558,6 +2558,19 @@ pub(crate) fn executor_record_columns(
             ("object_args", "text[]"),
         ],
         "pg_get_object_address" => &[("classid", "oid"), ("objid", "oid"), ("objsubid", "int4")],
+        // A slot's logical-decoding counters (RP-1712).
+        "pg_stat_get_replication_slot" => &[
+            ("slot_name", "text"),
+            ("spill_txns", "int8"),
+            ("spill_count", "int8"),
+            ("spill_bytes", "int8"),
+            ("stream_txns", "int8"),
+            ("stream_count", "int8"),
+            ("stream_bytes", "int8"),
+            ("total_txns", "int8"),
+            ("total_bytes", "int8"),
+            ("stats_reset", "timestamptz"),
+        ],
         // A row per backend running the command (RP-100).
         "pg_stat_get_progress_info" => &[
             ("pid", "int4"),
@@ -2602,7 +2615,7 @@ fn pgstat_function_type(name: &str) -> &'static str {
         | "pg_stat_reset_single_table_counters"
         | "pg_stat_reset_single_function_counters" => "void",
         "pg_stat_get_db_numbackends" => "int4",
-        "pg_stat_get_progress_info" => "record",
+        "pg_stat_get_progress_info" | "pg_stat_get_replication_slot" => "record",
         "pg_stat_get_snapshot_timestamp"
         | "pg_stat_get_db_stat_reset_time"
         | "pg_stat_get_db_checksum_last_failure" => "timestamptz",
@@ -2684,6 +2697,7 @@ pub(crate) const PGSTAT_FUNCTIONS: &[&str] = &[
     "pg_stat_reset_single_table_counters",
     "pg_stat_reset_single_function_counters",
     "pg_stat_get_progress_info",
+    "pg_stat_get_replication_slot",
 ];
 
 pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[

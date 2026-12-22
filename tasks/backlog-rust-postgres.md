@@ -6781,17 +6781,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
 
-- [ ] **A view over a temporary table is made permanent.** `create temp
-      table tt(p int); create view v as select p from tt` makes a temporary
-      view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a
-      NOTICE; `relpersistence` is `t`), and in a named permanent schema is
-      42P16 `cannot create temporary relation in non-temporary schema`.
-      Here it is a permanent view (`p`) that outlives its table. The
-      analysis now records whether a query opened a temporary relation
-      (`Analyzer::uses_temp`), but `CREATE TEMP VIEW` itself is refused
-      (0A000), and needs building first.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_view_over_temp_table_is_temporary
-      Backlog-ID: RP-1649
 - [ ] **A join's ON, or a NATURAL join's column pair, is not analysed.**
       A statement PostgreSQL refuses returns rows here. `select e.b from e
       left join (select distinct a from k) s on s.nosuch = e.a` is 42703
@@ -6843,52 +6832,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       CTEs before it. Found while working RP-1106.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
-
-## Found while working RP-798 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
-C.UTF-8).
-
-- [ ] **`pg_views` lists no system view.** PostgreSQL 15.20 has a row for
-      each of the 140 views of `pg_catalog` and `information_schema`, its
-      definition `pg_get_viewdef`'s; here only the database's own views
-      (`catalog_rows`' `"pg_views"` arm reads `VIEW_COLLECTION` alone, and
-      names every schema `public`). `PgHandler::system_viewdef` now prints
-      the definitions.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_pg_views_lists_the_system_views
-      Backlog-ID: RP-1710
-- [ ] **`pg_get_viewdef` of a user view over `generate_series(1, <int2
-      column>)` is as written.** For `select c.relname, g.n from pg_class c,
-      generate_series(1, c.relnatts) g(n)` PostgreSQL 15.20 prints `LATERAL
-      generate_series(1, (c.relnatts)::integer) g(n)`, the implicit cast to
-      the overload chosen; `ruleutils` does not add it and refuses the
-      view. The system views are printed from their analysed query
-      (`nodetostring::deparse`, a port of `get_query_def`), which prints
-      it: a user view's query printed the same way would close this.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_viewdef_of_a_series_to_a_smallint_column
-      Backlog-ID: RP-1711
-- [ ] **`pg_stat_get_replication_slot` is not supported.** `select
-      s.slot_name, s.spill_txns from pg_replication_slots r, lateral
-      pg_stat_get_replication_slot(slot_name) s` is no rows on PostgreSQL
-      15.20; here 0A000, and a view over it is 42703 `column s.slot_name
-      does not exist`, as `s` has no columns.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_a_lateral_pg_stat_get_replication_slot
-      Backlog-ID: RP-1712
-
-## Found while working RP-1420 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
-tests are in `tests/backlog/test_rp_found_rp1420.py`.
-
-- [ ] **A dropped column's UNIQUE index stays in `pg_index`.** `create
-      table t (a int, c int unique); alter table t drop column c`: on
-      PostgreSQL 15.20 the constraint and its index go with the column
-      and `pg_index` has no row for the table. Here `pg_constraint` and
-      `pg_class` lose theirs and `pg_index` still lists `t_c_key`, so
-      `pg_depend` has the index depending on the table and a later DROP
-      TABLE reports `drop auto-cascades to index t_c_key`.
-      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_dropped_columns_index_leaves_pg_index
-      Backlog-ID: RP-1740
 
 ## Found while working RP-1435 (2026-12-01)
 

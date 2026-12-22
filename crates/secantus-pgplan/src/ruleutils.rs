@@ -4327,7 +4327,13 @@ impl Printer<'_> {
             }
             N::JoinExpr(j) => return self.collect_join(j, out),
             N::RangeFunction(rf) => {
-                let (_, name, columns) = self.function_item(rf)?;
+                // A function in FROM sees the items before it, as
+                // `transformRangeFunction` lets its arguments name them
+                // (and marks the entry LATERAL when they do).
+                self.scopes.push(out.clone());
+                let item = self.function_item(rf);
+                self.scopes.pop();
+                let (_, name, columns) = item?;
                 let refname = self.unique_refname(&name, out);
                 out.push(Rte {
                     refname,
@@ -4592,13 +4598,24 @@ impl Printer<'_> {
                 .collect::<Vec<_>>()
                 .as_slice(),
         ) {
-            ("generate_series", [a, b] | [a, b, _])
-                if a == b && matches!(*a, "int4" | "int8" | "numeric") =>
-            {
-                if args.len() == 3 && args[2] != args[0] {
-                    return None;
+            // Over integers of different widths the parser picks the
+            // overload every argument promotes to, and coerces the others
+            // to it (`generate_series(1, (c.relnatts)::integer)` for a
+            // `smallint` bound, PostgreSQL 15.20, RP-1711).
+            ("generate_series", [_, _] | [_, _, _]) => {
+                let rank = |t: &str| match t {
+                    "int2" | "int4" => Some(1),
+                    "int8" => Some(2),
+                    "numeric" => Some(3),
+                    _ => None,
+                };
+                let top = args.iter().map(|t| rank(t)).collect::<Option<Vec<u8>>>();
+                match top.and_then(|r| r.into_iter().max()) {
+                    Some(1) => "int4".to_string(),
+                    Some(2) => "int8".to_string(),
+                    Some(_) => "numeric".to_string(),
+                    None => return None,
                 }
-                a.to_string()
             }
             ("unnest", [a]) if is_array(a) => a.trim_end_matches("[]").to_string(),
             ("generate_subscripts", [a, "int4"]) if is_array(a) => "int4".to_string(),
@@ -8797,6 +8814,42 @@ mod tests {
         ] {
             assert_eq!(index_key_pretty(key, &def).as_deref(), Some(want), "{key}");
         }
+    }
+
+    /// `generate_series` with a `smallint` bound picks the integer
+    /// overload, and ruleutils shows the coercion, the FROM item marked
+    /// LATERAL as it names an earlier one (PostgreSQL 15.20, RP-1711).
+    #[test]
+    fn a_series_to_a_smallint_column_shows_its_coercion() {
+        let lookup = |n: &str| {
+            (n == "pg_class").then(|| {
+                TableDef::new(
+                    "pg_class",
+                    vec![
+                        Column::new("relname", "name", true),
+                        Column::new("relnatts", "int2", true),
+                    ],
+                )
+            })
+        };
+        let none_views = |_: &str| None;
+        let cat = Catalog {
+            lookup: &lookup,
+            view_sql: &none_views,
+            functions: &no_functions,
+        };
+        let got = viewdef(
+            "select c.relname, g.n from pg_class c, generate_series(1, c.relnatts) g(n)",
+            None,
+            &cat,
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some(
+                " SELECT c.relname,\n    g.n\n   FROM pg_class c,\n    \
+                 LATERAL generate_series(1, (c.relnatts)::integer) g(n);"
+            )
+        );
     }
 
     /// A partition key expression as `pg_get_partkeydef` prints it inside

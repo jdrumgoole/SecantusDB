@@ -948,10 +948,10 @@ def test_plpgsql_ddl_error_internal_query(dsn: str, ddl: str) -> None:
     assert got == (ddl, str(ddl.index("nosuch") + 1))
 
 
-@pytest.mark.backlog("RP-1649")
+@pytest.mark.backlog_fixed("RP-1649")
 def test_view_over_temp_table_is_temporary(dsn: str) -> None:
-    """`DefineView` makes it temporary when its query uses a temporary
-    relation."""
+    """`DefineView` made it temporary when its query used a temporary
+    relation; it was a permanent view that outlived its table."""
     with psycopg.connect(dsn) as c:
         for s in SETUP:
             c.execute(s)
@@ -961,3 +961,76 @@ def test_view_over_temp_table_is_temporary(dsn: str) -> None:
         ).fetchall()
         c.rollback()
     assert got == [("t",)]
+
+
+@pytest.mark.backlog_fixed("RP-1649")
+def test_temporary_views_as_postgres_makes_them(rust_pg: Any) -> None:
+    """`CREATE TEMP VIEW` (refused before, 0A000), a view in `pg_temp`, and
+    a view over a temporary table or view, each temporary, with the NOTICE
+    `DefineView` raises; 42P16 with no position for one a non-temporary
+    schema was written for; the CASCADE notices name them bare; and the
+    session's end drops them. Each answer is a private PostgreSQL 15.20
+    cluster's, measured 2026-12-22."""
+    dsn = _dsn(rust_pg) + " dbname=postgres"
+    out: list[Any] = []
+    notices: list[str] = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+        for s in (
+            "create schema ps1649",
+            "create temp table tt1649 (p int)",
+            "insert into tt1649 values (1)",
+            "create view v1 as select p from tt1649",
+            "create temp view v2 as select 1 as x",
+            "create view pg_temp.v3 as select 2 as y",
+            "create view v4 as select * from v2",
+            "create view ps1649.v5 as select p from tt1649",
+            "create view public.v6 as select p from tt1649",
+            "create temp view ps1649.v7 as select 1",
+            "select relname, relpersistence,"
+            " relnamespace::regnamespace::text like 'pg_temp%'"
+            " from pg_class where relname in ('v1','v2','v3','v4','v5','v6','v7')"
+            " order by 1",
+            "select * from v1",
+            "select * from v4",
+            "drop view v2",
+            "drop view v2 cascade",
+        ):
+            try:
+                cur = c.execute(s)
+                out.append(cur.fetchall() if cur.description else cur.statusmessage)
+            except psycopg.Error as e:
+                out.append((e.sqlstate, e.diag.message_primary, e.diag.statement_position))
+    with psycopg.connect(dsn, autocommit=True) as c:
+        out.append(
+            c.execute(
+                "select relname from pg_class where relname in ('v1','v2','v3','v4')"
+            ).fetchall()
+        )
+        c.execute("drop schema ps1649")
+    temp = "cannot create temporary relation in non-temporary schema"
+    assert out == [
+        "CREATE SCHEMA",
+        "CREATE TABLE",
+        "INSERT 0 1",
+        "CREATE VIEW",
+        "CREATE VIEW",
+        "CREATE VIEW",
+        "CREATE VIEW",
+        ("42P16", temp, None),
+        ("42P16", temp, None),
+        ("42P16", temp, None),
+        [("v1", "t", True), ("v2", "t", True), ("v3", "t", True), ("v4", "t", True)],
+        [(1,)],
+        [(1,)],
+        ("2BP01", "cannot drop view v2 because other objects depend on it", None),
+        "DROP VIEW",
+        [],
+    ]
+    assert notices == [
+        'view "v1" will be a temporary view',
+        'view "v4" will be a temporary view',
+        'view "v5" will be a temporary view',
+        'view "v6" will be a temporary view',
+        "drop cascades to view v4",
+    ]

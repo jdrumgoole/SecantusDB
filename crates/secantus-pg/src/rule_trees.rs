@@ -520,6 +520,52 @@ impl PgHandler {
             })
     }
 
+    /// `pg_views`' rows for the views `initdb` makes in `pg_catalog` and
+    /// `information_schema` (RP-1710), each owned by the bootstrap superuser
+    /// and defined as `pg_get_viewdef(oid)` prints it. A view whose stored
+    /// query cannot be printed is left out, as PostgreSQL would refuse the
+    /// whole scan rather than show a wrong definition.
+    pub(crate) fn system_view_rows(&self, f: &dyn Fn(&str) -> String) -> Vec<bson::Document> {
+        let Ok(queries) = self.system_view_queries() else {
+            return Vec::new();
+        };
+        let Ok(data) = self.system_rule_catalog() else {
+            return Vec::new();
+        };
+        let names = Catalog::new(data.clone());
+        let owner = self.bootstrap_superuser();
+        let printing = std::cell::OnceCell::new();
+        let style = secantus_pgplan::nodetostring::deparse::Style {
+            pretty: false,
+            wrap: 0,
+        };
+        let mut oids: Vec<u32> = queries.keys().copied().collect();
+        oids.sort_unstable();
+        oids.into_iter()
+            .filter_map(|oid| {
+                let rel = names.rel(oid)?;
+                let schema = names.namespace_name(rel.nsp)?;
+                let text = match self.system_viewdef(i64::from(oid), style, &printing) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        eprintln!(
+                            "secantusd-pg: pg_views has no row for system view {}: {e:?}",
+                            rel.name
+                        );
+                        return None;
+                    }
+                };
+                let mut d = bson::Document::new();
+                d.insert(f("schemaname"), schema);
+                d.insert(f("viewname"), rel.name.as_str());
+                d.insert(f("viewowner"), owner.as_str());
+                d.insert(f("definition"), text);
+                Some(d)
+            })
+            .collect()
+    }
+
     /// The session's temporary namespace, once it has one.
     fn rule_temp_namespace(&self, cat: &Catalog) -> Option<u32> {
         cat.namespace_oid(&self.temp_schema_name())
@@ -712,6 +758,39 @@ impl PgHandler {
             }
             _ => Ok(()),
         }
+    }
+
+    /// For the running `CREATE VIEW` of `relname`: whether its query opens
+    /// a temporary relation, and whether a schema was written for the view
+    /// (`DefineView`'s `isQueryUsingTempRelation`). `None` when the
+    /// statement's text or its analysis is out of reach.
+    pub(crate) fn statement_view_uses_temp(&self, relname: &str) -> Option<(bool, bool)> {
+        let (source, index) = self
+            .statement_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let parsed = pg_query::parse(&source).ok()?;
+        use pg_query::protobuf::node::Node as N;
+        let is_it = |i: usize| {
+            matches!(
+                parsed.protobuf.stmts.get(i).and_then(|r| r.stmt.as_ref()).and_then(|s| s.node.as_ref()),
+                Some(N::ViewStmt(v)) if v.view.as_ref().is_some_and(|r| r.relname == relname)
+            )
+        };
+        let index = if is_it(index) {
+            index
+        } else {
+            (0..parsed.protobuf.stmts.len()).find(|i| is_it(*i))?
+        };
+        let cat = Catalog::new(self.rule_catalog().ok()?);
+        let ctx = secantus_pgplan::nodetostring::AnalysisContext {
+            catalog: &cat,
+            search_path: self.rule_search_path(&cat),
+            temp_namespace: self.rule_temp_namespace(&cat),
+            allow_system_table_mods: self.allow_system_table_mods(),
+        };
+        secantus_pgplan::nodetostring::view_query_uses_temp(&ctx, &source, index).ok()
     }
 
     fn statement_rule_trees_inner(

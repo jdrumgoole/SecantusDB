@@ -55,13 +55,39 @@ def test_drop_column_cascade_drops_the_view_that_reads_it(conn: psycopg.Connecti
     assert conn.execute("select count(*) from dcc1739").fetchone() == (0,)
 
 
-@pytest.mark.backlog("RP-1740")
+@pytest.mark.backlog_fixed("RP-1740")
 def test_a_dropped_columns_index_leaves_pg_index(conn: psycopg.Connection) -> None:
     """On PostgreSQL 15.20 a UNIQUE constraint's index goes with the column
-    it is over. Here `pg_index` still lists it."""
+    it is over. `pg_index` still listed it."""
     conn.execute("create table di1420 (a int, c int unique)")
     conn.execute("alter table di1420 drop column c")
     rows = conn.execute(
         "select indexrelid::regclass::text from pg_index where indrelid = 'di1420'::regclass"
     ).fetchall()
     assert rows == []
+
+
+@pytest.mark.backlog_fixed("RP-1740")
+def test_every_index_over_a_dropped_column_goes(conn: psycopg.Connection) -> None:
+    """On PostgreSQL 15.20 every index that reads a dropped column goes
+    with it -- a composite UNIQUE, a plain key, an expression, a predicate
+    and an INCLUDE column -- and an index over the other columns stays."""
+    conn.execute("create table dx1740 (a int, c int, unique (a, c))")
+    conn.execute("create index dx1740_k on dx1740 (c)")
+    conn.execute("create index dx1740_e on dx1740 ((c + 1))")
+    conn.execute("create index dx1740_p on dx1740 (a) where c > 0")
+    conn.execute("create index dx1740_i on dx1740 (a) include (c)")
+    conn.execute("create index dx1740_a on dx1740 (a)")
+    conn.execute("alter table dx1740 drop column c")
+    rows = conn.execute(
+        "select indexrelid::regclass::text from pg_index where indrelid = 'dx1740'::regclass"
+    ).fetchall()
+    assert rows == [("dx1740_a",)]
+    # The column comes back with an index of its own, and no old one.
+    conn.execute("alter table dx1740 add column c int unique")
+    conn.execute("insert into dx1740 values (1, 1)")
+    rows = conn.execute(
+        "select indexrelid::regclass::text from pg_index"
+        " where indrelid = 'dx1740'::regclass order by 1"
+    ).fetchall()
+    assert rows == [("dx1740_a",), ("dx1740_c_key",)]
