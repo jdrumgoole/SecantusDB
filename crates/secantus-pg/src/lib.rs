@@ -23585,6 +23585,9 @@ impl PgHandler {
     /// the relations of a VACUUM or ANALYZE: the transaction so far is
     /// over, its xid complete, and the next starts at command 0.
     fn vacuum_next_transaction(&self) {
+        // A catalog row written in this transaction (a rewrite's new
+        // relfilenode, RP-1829) gives it, not the next, its xid.
+        xids::assign_catalog_writer();
         self.xact(|x, env| x.finish(env));
         xids::end(
             &self.storage,
