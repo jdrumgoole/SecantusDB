@@ -6773,17 +6773,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       Verify: tests/backlog/test_rp_nonnullable.py::test_explain_prints_a_collate
       Backlog-ID: RP-1971
 
-- [ ] **EXPLAIN plans a ROW cast the statement refuses.** With `create
-      type box2 as (w int)`, `explain (costs off) select count(*) from s
-      where (row(s.a, s.b)::box2).w > 0` is in PostgreSQL 15.20 42846
-      `cannot cast type record to box2` (two columns to a one-field type),
-      as the statement itself is here too; here EXPLAIN prints a plan, over
-      one table, an inner join and a LEFT join alike. Parse analysis
-      (`coerce_record_to_complex`) refuses it before any planning, so
-      EXPLAIN never gets as far.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_refuses_a_row_cast_of_the_wrong_width
-      Backlog-ID: RP-1972
-
 ## Found while working RP-1430 (2026-12-03)
 
 Measured on PostgreSQL 15.20 (port 5415) with the objects of

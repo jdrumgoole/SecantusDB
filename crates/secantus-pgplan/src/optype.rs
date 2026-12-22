@@ -2376,6 +2376,23 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             }
             if let (Some(arg), Some(tn)) = (tc.arg.as_deref(), tc.type_name.as_ref()) {
                 let target = type_name_of(tn);
+                // `coerce_record_to_complex` pairs a ROW's fields with the
+                // composite's columns when the statement is analysed, so a
+                // ROW of the wrong width is 42846 before any planning --
+                // under EXPLAIN too, and over an empty table (RP-1972).
+                if let (Some(N::RowExpr(row)), Some((_, fields))) =
+                    (arg.node.as_ref(), user_composite(&target))
+                {
+                    if row.args.len() != fields.len() {
+                        let few = row.args.len() < fields.len();
+                        set_error_location(tc.location);
+                        return Err(Error::CannotCoerce(format!(
+                            "cannot cast type record to {}\nDetail: Input has too {} columns.",
+                            crate::display_type(&target),
+                            if few { "few" } else { "many" }
+                        )));
+                    }
+                }
                 if let Some(e) = operand_type(arg, scope).and_then(|source| {
                     crate::char_cast_refused(&source, &target).map(|e| (source, e))
                 }) {
