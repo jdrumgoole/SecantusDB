@@ -6881,31 +6881,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
 
-## Found while working RP-1435 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
-tests are in `tests/backlog/test_rp_found_rp1435.py`.
-
-- [ ] **Two explicit collations conflict only as the operands of one
-      comparison.** `select 'a' collate "C" || 'b' collate "POSIX"` is
-      42P21 `collation mismatch between explicit collations "C" and
-      "POSIX"` on PostgreSQL 15.20, at the second COLLATE (position 31),
-      and so is `select ('a' collate "C" || 'x') < ('b' collate "POSIX")`
-      (40): `assign_collations_walker` carries an explicit collation up
-      through every operator and function, and two different ones
-      conflict wherever they meet. Here `enum_order`'s `coll_between`
-      reads only the direct operands of a comparison or an ordering, so
-      the first answers `ab` and the second `t`. The same expressions are
-      accepted where they are stored: a CHECK (`check ((a collate "C" ||
-      'x') < (b collate "POSIX"))`), a column DEFAULT (position at the
-      clause), a generated column, an index expression, a domain's CHECK
-      and a partition key (the last two with no position on PostgreSQL).
-      The fix derives each expression's collation and its strength
-      bottom-up as `parse_collate.c` does, and reports the conflict from
-      there.
-      Verify: tests/backlog/test_rp_found_rp1435.py::test_explicit_collations_conflict_below_an_operator, tests/backlog/test_rp_found_rp1435.py::test_a_stored_expressions_explicit_collations_conflict
-      Backlog-ID: RP-1755
-
 ## Found while working RP-1454 (2026-12-02)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap

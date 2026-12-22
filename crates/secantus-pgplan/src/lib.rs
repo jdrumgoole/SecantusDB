@@ -22,6 +22,7 @@ pub mod deferred;
 mod distinct_query;
 mod dml_pullup;
 mod domain_scope;
+mod explicit_collate;
 mod from_columns;
 mod from_fn_args;
 mod in_single;
@@ -7261,6 +7262,7 @@ fn plan_with_params_parsed(
     params: &[Bson],
 ) -> Result<Statement> {
     from_fn_args::check(&node)?;
+    explicit_collate::check(sql, &node)?;
     pullup::rewrite(&mut node);
     prune_outputs::rewrite(&mut node, lookup, params);
     event_triggers::rewrite_sources(sql, &mut node)?;
@@ -7336,6 +7338,7 @@ fn plan_with_subqueries_parsed(
     run: SubqueryRunner<'_>,
 ) -> Result<Statement> {
     from_fn_args::check(&node)?;
+    explicit_collate::check(sql, &node)?;
     // A cursor's query is a statement of its own: subqueries, views and
     // CTEs are resolved in it as in a bare SELECT.
     if let Some(N::DeclareCursorStmt(d)) = node.node.as_ref() {
