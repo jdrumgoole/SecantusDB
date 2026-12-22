@@ -186,7 +186,7 @@ def test_pg_views_lists_the_system_views(conn: psycopg.Connection) -> None:
     assert got == [(140, 140)]
 
 
-@pytest.mark.backlog("RP-1711")
+@pytest.mark.backlog_fixed("RP-1711")
 def test_viewdef_of_a_series_to_a_smallint_column(conn: psycopg.Connection) -> None:
     conn.execute(
         "create or replace view v1711 as select c.relname, g.n"

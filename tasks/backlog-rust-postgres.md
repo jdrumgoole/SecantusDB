@@ -6886,16 +6886,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
 C.UTF-8).
 
-- [ ] **`pg_get_viewdef` of a user view over `generate_series(1, <int2
-      column>)` is as written.** For `select c.relname, g.n from pg_class c,
-      generate_series(1, c.relnatts) g(n)` PostgreSQL 15.20 prints `LATERAL
-      generate_series(1, (c.relnatts)::integer) g(n)`, the implicit cast to
-      the overload chosen; `ruleutils` does not add it and refuses the
-      view. The system views are printed from their analysed query
-      (`nodetostring::deparse`, a port of `get_query_def`), which prints
-      it: a user view's query printed the same way would close this.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_viewdef_of_a_series_to_a_smallint_column
-      Backlog-ID: RP-1711
 - [ ] **`pg_stat_get_replication_slot` is not supported.** `select
       s.slot_name, s.spill_txns from pg_replication_slots r, lateral
       pg_stat_get_replication_slot(slot_name) s` is no rows on PostgreSQL
