@@ -2722,23 +2722,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join's on conjunct over one table precedes the where's in its filter]
       Backlog-ID: RP-2013
 
-- [ ] **A parameterized join's inner index scan never marks the dead
-      entries it meets.** After `update k set b = 'z' where a = 3`
-      (committed), `select k.b from e join k on e.a = k.a where e.a in
-      (3, 4)` is a Nested Loop over `Index Scan using k_pkey on k` with
-      `Index Cond: (a = e.a)`; on a private PostgreSQL 15.20 cluster that
-      scan marks the old version's entry (`kill_prior_tuple`,
-      `_bt_killitems`), and `explain (analyze, costs off, timing off,
-      summary off) select a from k where a = 3` after it prints `Heap
-      Fetches: 1`. This server prints 2: its executor joins without
-      reading any index, and only a class-constant join's scans mark
-      (`class_join_scanned`, join_analyze.rs, RP-1572). Marking needs the
-      loop's plan at execution -- which outer rows ran the inner scan,
-      each with its own parameter -- as `class_join_scanned` takes the
-      class-constant join's from the planner. Found while working RP-1572.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_a_parameterized_join_marks_the_dead_entries_it_meets
-      Backlog-ID: RP-2020
-
 - [ ] **A class-constant join's further equality beside a join filter
       stays a Hash Join on every equality.** With `e`, `k`, `e5`, `k5`
       analysed (`_ANALYSED`, `_CLASS_JOINS`), `explain select e5.b from e5

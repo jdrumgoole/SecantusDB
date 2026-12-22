@@ -32358,16 +32358,44 @@ def test_a_class_constant_join_marks_the_dead_entries_it_meets(name: str, rust_p
     assert fetches == expected
 
 
-@pytest.mark.backlog("RP-2020")
+@pytest.mark.backlog_fixed("RP-2020")
 def test_a_parameterized_join_marks_the_dead_entries_it_meets(rust_pg: Any) -> None:
     """A Nested Loop's inner Index Scan parameterized by the outer row
     (`Index Cond: (a = e.a)`) marks the dead entries it meets; PostgreSQL
     15.20 (a private cluster, autocommit) then fetches one heap tuple for
     the key, where this server's join read no index, marked nothing, and
-    the index-only scan after it fetches two."""
+    the index-only scan after it fetched two."""
     steps = _ANALYSED + [
         "update k set b = 'z' where a = 3",
         "select k.b from e join k on e.a = k.a where e.a in (3, 4)",
+        _ANALYZE + "select a from k where a = 3",
+    ]
+    got = run_autocommit(fresh_db(_dsn(rust_pg)), steps)
+    assert got[-1] == [
+        "Index Only Scan using k_pkey on k (actual rows=1 loops=1)",
+        "  Index Cond: (a = 3)",
+        "  Heap Fetches: 1",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-2020")
+@pytest.mark.parametrize(
+    "join",
+    [
+        "select count(*) from e join k on e.a = k.a where e.a in (3, 4)",
+        "select k.b from e left join k on e.a = k.a where e.a in (3, 4)",
+    ],
+    ids=["an index only inner under an aggregate", "a left join's inner"],
+)
+def test_a_parameterized_join_marks_dead_entries_in_each_form(rust_pg: Any, join: str) -> None:
+    """RP-2020's marking from an aggregate over the join (its inner an
+    Index Only Scan) and from a LEFT join, whose WHERE over the preserved
+    side filters its outer scan: PostgreSQL 15.20 (a private cluster,
+    2026-12-22) prints each plan as this server does and fetches one heap
+    tuple after it."""
+    steps = _ANALYSED + [
+        "update k set b = 'z' where a = 3",
+        join,
         _ANALYZE + "select a from k where a = 3",
     ]
     got = run_autocommit(fresh_db(_dsn(rust_pg)), steps)
