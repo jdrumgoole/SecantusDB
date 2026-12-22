@@ -1191,6 +1191,20 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
             {
                 return Some("text".into());
             }
+            // An untyped literal beside a typed non-array operand resolves
+            // to `textanycat` / `anytextcat` (`'x' || 1` is text): the
+            // literal takes `text`, the other side `anynonarray`.
+            let nonarray = |t: &Option<String>| {
+                t.as_deref()
+                    .is_some_and(|t| !t.is_empty() && t != "unknown" && !t.ends_with("[]"))
+            };
+            if op == "||"
+                && !user_ops::defines("||")
+                && ((untyped(e.lexpr.as_deref()) && nonarray(&r))
+                    || (untyped(e.rexpr.as_deref()) && nonarray(&l)))
+            {
+                return Some("text".into());
+            }
             if op == "||" {
                 return (stringy(&l) || stringy(&r)).then(|| "text".to_string());
             }

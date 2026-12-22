@@ -23686,7 +23686,18 @@ impl PgHandler {
         }
         self.put_comment_doc(Self::RELSTATS_COLLECTION, table, Some(doc))
     }
+}
 
+/// A built-in relation a database-wide VACUUM or ANALYZE takes
+/// (`PgHandler::vacuum_catalog_relations`).
+struct CatalogVacuumRel {
+    oid: i64,
+    toast: bool,
+    /// Has it rows, which ANALYZE writes statistics from?
+    rows: bool,
+}
+
+impl PgHandler {
     /// vacuum.c's `vacuum`: VACUUM and ANALYZE over `tables` (every table
     /// when none is named), each relation in turn.
     ///
@@ -23733,14 +23744,46 @@ impl PgHandler {
             relations.push((t, columns.clone()));
             relations.extend(partitions.into_iter().map(|p| (p, Vec::new())));
         }
+        // `get_all_vacuum_rels` takes PostgreSQL's own tables too, each a
+        // relation of the command in `pg_class`'s order, ahead of the
+        // database's (RP-1741). (VACUUM FULL's rewrite of a catalog is not
+        // modelled, so it leaves them alone.)
+        let catalogs = if tables.is_empty() && !full {
+            self.vacuum_catalog_relations()
+        } else {
+            Vec::new()
+        };
         let in_outer_xact =
             self.in_transaction.load(Relaxed) || self.statement_depth.load(Relaxed) > 1;
-        let own_xacts = vacuum || (!in_outer_xact && relations.len() > 1);
+        let own_xacts = vacuum || (!in_outer_xact && relations.len() + catalogs.len() > 1);
         let next_xact = || {
             if own_xacts {
                 self.vacuum_next_transaction();
             }
         };
+        let mut catalog_stats = Document::new();
+        for c in &catalogs {
+            if vacuum {
+                next_xact();
+                // `vac_update_relstats`, in place.
+                self.catalog_write();
+                if c.toast && process_toast {
+                    next_xact();
+                    self.catalog_write();
+                }
+            }
+            if analyze {
+                next_xact();
+                self.analyze_catalog_columns(&[c.oid], &mut catalog_stats)?;
+                // `update_attstats` writes the catalog's `pg_statistic`
+                // rows, under an xid, when it has rows.
+                if c.rows {
+                    xids::assign_current(&self.storage, self.backend_pid.load(Relaxed));
+                    self.catalog_steps(1);
+                }
+                xids::advance_command(&self.storage, self.backend_pid.load(Relaxed), 1);
+            }
+        }
         for (t, columns) in &relations {
             if vacuum {
                 next_xact();
@@ -23774,12 +23817,57 @@ impl PgHandler {
             }
         }
         next_xact();
-        // A database-wide ANALYZE (`get_all_vacuum_rels`) takes the
-        // catalogs too (RP-313).
-        if analyze && !full && tables.is_empty() {
-            self.analyze_catalogs()?;
+        // The catalogs' statistics (RP-313), each computed in its own
+        // transaction above, and their `pg_class` measures.
+        if analyze && !catalogs.is_empty() {
+            self.store_catalog_statistics(catalog_stats)?;
         }
         Ok(())
+    }
+
+    /// The built-in relations a database-wide VACUUM or ANALYZE takes
+    /// (`get_all_vacuum_rels`): every table, materialized view and
+    /// partitioned table of `pg_class` below `FirstNormalObjectId`, in
+    /// `pg_class`'s order, that the role may process (a superuser all of
+    /// them, the database's owner those not shared; `vacuum_is_relation_owner`).
+    fn vacuum_catalog_relations(&self) -> Vec<CatalogVacuumRel> {
+        let superuser = self.is_superuser(&self.current_role_name());
+        if !superuser && !self.current_role_owns_database() {
+            return Vec::new();
+        }
+        let Some(def) = Self::virtual_table("pg_class") else {
+            return Vec::new();
+        };
+        let f = |n: &str| def.field_of(n).unwrap_or_default();
+        let (oid_f, name_f, kind_f, shared_f, toast_f) = (
+            f("oid"),
+            f("relname"),
+            f("relkind"),
+            f("relisshared"),
+            f("reltoastrelid"),
+        );
+        self.virtual_rows("pg_class", &Document::new())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| {
+                let oid = row.get(&oid_f).and_then(bson_i64)?;
+                let kind = row.get_str(&kind_f).ok()?;
+                if oid >= 16384 || !matches!(kind, "r" | "m" | "p") {
+                    return None;
+                }
+                if !superuser && row.get_bool(&shared_f).unwrap_or(false) {
+                    return None;
+                }
+                let name = row.get_str(&name_f).ok()?;
+                let rows = Self::virtual_table(name).is_some()
+                    && self.table_docs(name).is_ok_and(|d| !d.is_empty());
+                Some(CatalogVacuumRel {
+                    oid,
+                    toast: row.get(&toast_f).and_then(bson_i64).is_some_and(|t| t != 0),
+                    rows,
+                })
+            })
+            .collect()
     }
 
     /// `CommitTransactionCommand(); StartTransactionCommand();` between
@@ -24193,8 +24281,16 @@ impl PgHandler {
                         .flatten()
                         .filter_map(|(k, _)| statistic::array_key_elements(k))
                         .collect();
+                    // `element_hash`: the element type's own hash function,
+                    // which orders the elements' table.
+                    let element = statistic::element_column(c);
+                    let hash = |k: &[u8]| -> Option<u32> {
+                        let e = element.as_ref()?;
+                        let v = statistic::value_of(k, e)?;
+                        secantus_pgplan::hashfn::plain_hash(&v, &e.pg_type)
+                    };
                     if let Some((mcelem, tail, dechist)) =
-                        statistic::array_element_stats(&arrays, target)
+                        statistic::array_element_stats(&arrays, target, &hash)
                     {
                         let mcelem: Vec<Bson> = mcelem
                             .iter()

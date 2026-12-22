@@ -345,6 +345,123 @@ pub(crate) fn array_datum_size(elem_type: &str, sizes: &[Option<usize>]) -> usiz
 /// with no common element), and DECHIST's numbers.
 pub(crate) type ArrayElementStats = (Vec<(Vec<u8>, f32)>, Vec<f32>, Vec<f32>);
 
+/// One tracked element: (key, (frequency, delta, last array), hash, live).
+type ElementEntry = (Vec<u8>, (i64, i64, usize), u32, bool);
+
+/// The element counts of `compute_array_stats`, kept as its dynahash
+/// table keeps them (`hash_create` with `num_mcelem` elements, the element
+/// type's hash function): buckets are split one at a time as entries
+/// outnumber them (`expand_table`), a new entry goes at the end of its
+/// bucket's chain, and a scan reads the buckets in order. Which tied
+/// elements ANALYZE keeps is that order (RP-1518). `hashed` is false once
+/// an element's hash is not modelled, and the order is then the keys'.
+struct ElementTable {
+    entries: Vec<ElementEntry>,
+    index: HashMap<Vec<u8>, usize>,
+    buckets: Vec<Vec<usize>>,
+    max_bucket: u32,
+    low_mask: u32,
+    high_mask: u32,
+    live: usize,
+    hashed: bool,
+}
+
+impl ElementTable {
+    fn new(nelem: usize) -> Self {
+        // `init_htab`: the next power of two at or above `nelem`.
+        let nbuckets = nelem.max(1).next_power_of_two() as u32;
+        ElementTable {
+            entries: Vec::new(),
+            index: HashMap::new(),
+            buckets: vec![Vec::new(); nbuckets as usize],
+            max_bucket: nbuckets - 1,
+            low_mask: nbuckets - 1,
+            high_mask: (nbuckets << 1) - 1,
+            live: 0,
+            hashed: true,
+        }
+    }
+
+    fn calc_bucket(&self, hash: u32) -> usize {
+        let mut bucket = hash & self.high_mask;
+        if bucket > self.max_bucket {
+            bucket &= self.low_mask;
+        }
+        bucket as usize
+    }
+
+    /// `expand_table`: split the bucket the new one pairs with, each
+    /// chain keeping its order.
+    fn expand(&mut self) {
+        let new_bucket = self.max_bucket + 1;
+        self.max_bucket = new_bucket;
+        if new_bucket > self.high_mask {
+            self.low_mask = self.high_mask;
+            self.high_mask = new_bucket | self.low_mask;
+        }
+        let old_bucket = (new_bucket & self.low_mask) as usize;
+        let chain = std::mem::take(&mut self.buckets[old_bucket]);
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for i in chain {
+            if self.calc_bucket(self.entries[i].2) == old_bucket {
+                old.push(i);
+            } else {
+                new.push(i);
+            }
+        }
+        self.buckets[old_bucket] = old;
+        self.buckets.push(new);
+    }
+
+    /// The entry for `key`, after the split `HASH_ENTER` makes first when
+    /// the entries outnumber the buckets.
+    fn enter(&mut self, key: &[u8]) -> Option<&mut (i64, i64, usize)> {
+        if self.live > self.max_bucket as usize {
+            self.expand();
+        }
+        let i = *self.index.get(key)?;
+        Some(&mut self.entries[i].1)
+    }
+
+    /// A new entry, at the end of its bucket's chain.
+    fn insert(&mut self, key: &[u8], item: (i64, i64, usize), hash: &dyn Fn(&[u8]) -> Option<u32>) {
+        let h = match hash(key) {
+            Some(h) => h,
+            None => {
+                self.hashed = false;
+                0
+            }
+        };
+        let i = self.entries.len();
+        self.entries.push((key.to_vec(), item, h, true));
+        self.index.insert(key.to_vec(), i);
+        let b = self.calc_bucket(h);
+        self.buckets[b].push(i);
+        self.live += 1;
+    }
+
+    /// `prune_element_hashtable`'s `HASH_REMOVE`s, which leave the other
+    /// entries where they were.
+    fn retain(&mut self, keep: impl Fn(&(i64, i64, usize)) -> bool) {
+        for chain in &mut self.buckets {
+            chain.retain(|&i| {
+                let e = &mut self.entries[i];
+                if keep(&e.1) {
+                    return true;
+                }
+                e.3 = false;
+                self.index.remove(&e.0);
+                self.live -= 1;
+                false
+            });
+        }
+    }
+
+    fn scan_order(&self) -> Vec<usize> {
+        self.buckets.iter().flatten().copied().collect()
+    }
+}
+
 /// `compute_array_stats`' element slots of an array column: the most
 /// common elements (`STATISTIC_KIND_MCELEM`, each element counted once
 /// per array, by Lossy Counting) with their frequencies followed by the
@@ -355,14 +472,15 @@ pub(crate) type ArrayElementStats = (Vec<(Vec<u8>, f32)>, Vec<f32>, Vec<f32>);
 pub(crate) fn array_element_stats(
     arrays: &[Vec<Option<Vec<u8>>>],
     target: usize,
+    hash: &dyn Fn(&[u8]) -> Option<u32>,
 ) -> Option<ArrayElementStats> {
     if arrays.is_empty() {
         return None;
     }
     let mut num_mcelem = target * 10;
     let bucket_width = (num_mcelem * 1000 / 7).max(1) as i64;
-    // element key -> (frequency, delta, last array)
-    let mut tracked: HashMap<Vec<u8>, (i64, i64, usize)> = HashMap::new();
+    // "Analyzed elements table": element -> (frequency, delta, last array)
+    let mut tracked = ElementTable::new(num_mcelem);
     let mut counts: HashMap<i64, i64> = HashMap::new();
     let (mut b_current, mut element_no, mut null_elem_cnt) = (1i64, 0i64, 0i64);
     for (array_no, elements) in arrays.iter().enumerate() {
@@ -373,7 +491,8 @@ pub(crate) fn array_element_stats(
                 null_present = true;
                 continue;
             };
-            match tracked.get_mut(k) {
+            // `hash_search(HASH_ENTER)`, which may split a bucket first.
+            match tracked.enter(k) {
                 Some(item) => {
                     if item.2 == array_no {
                         continue;
@@ -381,14 +500,12 @@ pub(crate) fn array_element_stats(
                     item.0 += 1;
                     item.2 = array_no;
                 }
-                None => {
-                    tracked.insert(k.clone(), (1, b_current - 1, array_no));
-                }
+                None => tracked.insert(k, (1, b_current - 1, array_no), hash),
             }
             element_no += 1;
             if element_no % bucket_width == 0 {
                 // prune_element_hashtable
-                tracked.retain(|_, item| item.0 + item.1 > b_current);
+                tracked.retain(|item| item.0 + item.1 > b_current);
                 b_current += 1;
             }
         }
@@ -399,15 +516,33 @@ pub(crate) fn array_element_stats(
     }
     let nonnull = arrays.len() as f64;
     let cutoff = 9 * element_no / bucket_width;
-    let mut items: Vec<(Vec<u8>, i64)> = tracked
-        .into_iter()
-        .filter(|(_, item)| item.0 > cutoff)
-        .map(|(k, item)| (k, item.0))
-        .collect();
+    // `hash_seq_search`'s order, which the sort by frequency alone keeps
+    // ties in as `qsort` leaves them.
+    let ordered = tracked.hashed.then(|| tracked.scan_order());
+    let mut items: Vec<(Vec<u8>, i64)> = match ordered {
+        Some(order) => order
+            .into_iter()
+            .map(|i| &tracked.entries[i])
+            .filter(|e| e.1 .0 > cutoff)
+            .map(|e| (e.0.clone(), e.1 .0))
+            .collect(),
+        None => tracked
+            .entries
+            .iter()
+            .filter(|e| e.3 && e.1 .0 > cutoff)
+            .map(|e| (e.0.clone(), e.1 .0))
+            .collect(),
+    };
     let mut minfreq = items.iter().map(|i| i.1).min().unwrap_or(element_no);
     let maxfreq = items.iter().map(|i| i.1).max().unwrap_or(0);
     if num_mcelem < items.len() {
-        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if tracked.hashed {
+            // `trackitem_compare_frequencies_desc`
+            secantus_pgplan::pg_qsort::pg_qsort(&mut items, &mut |a, b| b.1.cmp(&a.1));
+        } else {
+            // An element type whose hash is not modelled: ties by element.
+            items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
         items.truncate(num_mcelem);
         minfreq = items.last().map_or(minfreq, |i| i.1);
     } else {
@@ -662,7 +797,26 @@ impl PgHandler {
     /// statistics are modelled here, over the catalog's rows as they stand
     /// (all of them -- no catalog outgrows ANALYZE's sample), replaces
     /// `initdb`'s row for it. A column of another type keeps `initdb`'s.
-    pub(crate) fn analyze_catalogs(&self) -> PgWireResult<()> {
+    /// The statistics ANALYZE computed for its catalogs
+    /// (`columns`, from [`Self::analyze_catalog_columns`]) replace
+    /// `initdb`'s, and each catalog's `pg_class` measure is updated.
+    pub(crate) fn store_catalog_statistics(&self, columns: Document) -> PgWireResult<()> {
+        self.put_comment_doc(
+            Self::RELSTATS_COLLECTION,
+            CATALOG_STATISTICS,
+            Some(bson::doc! {"_id": CATALOG_STATISTICS, "catalogs": columns}),
+        )?;
+        self.update_catalog_relstats()
+    }
+
+    /// `do_analyze_rel` over the built-in catalogs `rels`: each column
+    /// whose `initdb` statistics row this server models goes into
+    /// `columns` under `"<relid>:<attnum>"`.
+    pub(crate) fn analyze_catalog_columns(
+        &self,
+        rels: &[i64],
+        columns: &mut Document,
+    ) -> PgWireResult<()> {
         let target = self
             .settings
             .lock()
@@ -707,14 +861,11 @@ impl PgHandler {
             std::sync::Arc::as_ptr(&self.storage) as usize,
             self.stats().db,
         );
-        let mut columns = Document::new();
-        let mut relids: Vec<i64> = builtin_rows()
+        let has_stats: std::collections::HashSet<i64> = builtin_rows()
             .iter()
             .filter_map(|r| int(Some(&r[0].1)))
             .collect();
-        relids.sort_unstable();
-        relids.dedup();
-        for rel in relids {
+        for &rel in rels.iter().filter(|r| has_stats.contains(r)) {
             let Some(name) = names.get(&rel) else {
                 continue;
             };
@@ -767,12 +918,7 @@ impl PgHandler {
                 }
             }
         }
-        self.put_comment_doc(
-            Self::RELSTATS_COLLECTION,
-            CATALOG_STATISTICS,
-            Some(bson::doc! {"_id": CATALOG_STATISTICS, "catalogs": columns}),
-        )?;
-        self.update_catalog_relstats()
+        Ok(())
     }
 
     /// `vac_update_relstats` of each built-in catalog a database-wide
@@ -1428,7 +1574,7 @@ mod array_tests {
             vec![],
             vec![Some(b"f".to_vec())],
         ];
-        let (mcelem, tail, hist) = array_element_stats(&arrays, 100).unwrap();
+        let (mcelem, tail, hist) = array_element_stats(&arrays, 100, &|_| None).unwrap();
         assert_eq!(
             mcelem,
             vec![

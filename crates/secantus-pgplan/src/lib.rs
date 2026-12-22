@@ -33866,6 +33866,10 @@ fn plan_select(
     // DISTINCT ON position outside the select list is 42P10, and one
     // inside a `*` names the column the star stands for (RP-884).
     group_sql92::check_distinct_on(s, lookup, &|cut| plan_select(cut, lookup, params))?;
+    // A DISTINCT ON name an output column carries is that output (RP-1524).
+    if let Some(rewritten) = group_sql92::distinct_on_output_names(s, lookup)? {
+        return plan_select(&rewritten, lookup, params);
+    }
     if let Some(rewritten) = group_sql92::distinct_on_star_positions(s, lookup) {
         return plan_select(&rewritten, lookup, params);
     }
@@ -38557,6 +38561,31 @@ pub(crate) fn limit_offset(
     params: &[Bson],
 ) -> Result<(Option<i64>, i64)> {
     let value = |n: &pg_query::protobuf::Node, what: &str| -> Result<Option<i64>> {
+        // `transformLimitClause`: `checkExprIsVarFree` refuses a column at
+        // the first one, then `coerce_to_specific_type` refuses a type with
+        // no implicit cast to bigint at the argument (RP-1840).
+        if let Some(c) = nonnullable::column_refs(n).first() {
+            set_error_location(c.location);
+            return Err(Error::Sqlstate(
+                "42P10",
+                format!("argument of {what} must not contain variables"),
+            ));
+        }
+        // A bare string literal is `unknown`, int8's input (`limit 'x'`
+        // is 22P02), not text; so is an untyped `$n`, which the clause
+        // types as bigint.
+        let literal = matches!(n.node.as_ref(), Some(N::AConst(_) | N::ParamRef(_)));
+        let ty = static_type(n, &Bson::Null);
+        if !literal && matches!(ty.as_str(), "text" | "varchar" | "bpchar" | "name") {
+            set_error_location(expr_location(n).unwrap_or(-1));
+            return Err(Error::Sqlstate(
+                "42804",
+                format!(
+                    "argument of {what} must be type bigint, not type {}",
+                    display_type(&ty)
+                ),
+            ));
+        }
         Ok(match const_value(n, params)? {
             Bson::Null => None,
             Bson::Int32(v) => Some(i64::from(v)),

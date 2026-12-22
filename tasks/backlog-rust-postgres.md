@@ -5183,21 +5183,6 @@ answers all pass on that cluster.
       Verify: tests/backlog/test_rp_found_rp1230.py::test_the_debug_messages_still_missing
       Backlog-ID: RP-1420
 
-- [ ] **A database-wide VACUUM or ANALYZE has no transaction for a
-      catalog.** On PostgreSQL 15.20 `get_all_vacuum_rels` lists every
-      table, materialized view and partitioned table in `pg_class`,
-      PostgreSQL's own included, and each is a relation of the command
-      with transactions of its own (`use_own_xacts`): in a database of 87
-      a bare `ANALYZE` traces 89 at DEBUG5, and a bare `VACUUM` one more
-      for each of the 45 with a toast table (134). Here a user's tables
-      have theirs (`PgHandler::vacuum`, RP-1421) and the catalogs are
-      analysed in the last one (`analyze_catalogs`), so the same commands
-      trace 18 and 23. The fix takes each catalog through `vacuum_rel` /
-      `analyze_rel` in `pg_class`'s order, under the xid and command ids
-      its statistics take.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_a_database_wide_analyze_traces_a_transaction_for_each_catalog
-      Backlog-ID: RP-1741
-
 ## Found while working RP-1437 (2026-12-02)
 
 Measured on PostgreSQL 15.20 (a private cluster, as each needs DDL). The
@@ -6099,29 +6084,6 @@ a bare expression. The gap tests are in
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
-## Found while working RP-1293 (2026-12-03)
-
-- [ ] **A LIMIT / OFFSET with a column reference or a text argument is
-      refused with the wrong error.** `select * from pt limit a+1` is 0A000
-      "ColumnRef is not supported yet" here; PostgreSQL 15.20 says 42P10
-      "argument of LIMIT must not contain variables" at 24
-      (`transformLimitClause` / `checkExprIsVarFree`). `offset 'x' || 'y'`
-      and `offset 'x'::text` are 22P02 with no position here, 42804
-      "argument of OFFSET must be type bigint, not type text" at 33 there
-      (`coerce_to_specific_type`).
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_a_limit_with_a_variable_or_a_text_argument_is_refused
-      Backlog-ID: RP-1840
-
-- [ ] **`integer = text` is not refused as an undefined operator in a row
-      comparison, an IN list or `= ANY(array)`.** PostgreSQL 15.20 has no
-      such operator: `select row(1,2) = row(1, 'x'||1)` is 42883 at 17,
-      `where a in (1, 'x' || 'y')` and `where a = any(array['x'||'y'])`
-      42883 at 26. Here the row comparison is 0A000 ("comparing int32 with
-      string using = is not supported yet"), the IN list casts the text to
-      integer (22P02), and `= ANY` compares and returns no row.
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
-      Backlog-ID: RP-1843
-
 ## Found while working RP-1104 (2026-11-27)
 
 - [ ] **A GROUP BY over a join with no constant fixing its key is an
@@ -6421,36 +6383,6 @@ analysed tables.
       its merge order and EXPLAIN ANALYZE's recount read `equi` too.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a left join coercing a side to float8 is a priced hash join], tests/backlog/test_rp_explain_costs.py::test_plan[an anti join coercing a side to float8 is priced]
       Backlog-ID: RP-1491
-- [ ] **ANALYZE keeps other elements than PostgreSQL where they tie.**
-      `compute_array_stats` keeps at most ten times the statistics target
-      (1,000) most common elements. Where the cut falls among elements of
-      one frequency, PostgreSQL 15.20 keeps the ones its hash table's scan
-      (`dynahash`, its buckets and splits) and `pg_qsort` by frequency alone
-      leave first; `statistic::array_element_stats` breaks the tie by the
-      element's key, so it keeps the least. 3,000 rows of
-      `array[g % 50, g]`: PostgreSQL keeps 950 of the 2,951 elements of one
-      array each (56, 62, 63, ..., 3000, the same at each run; `1234` is
-      one), this server 50 to 999. So `most_common_elems` differs, and
-      `a && '{7,1234}'` is estimated at 60 rows for PostgreSQL's 61. The
-      fix is PostgreSQL's own order: each element type's hash function,
-      `dynahash`'s table and `pg_qsort` (found while working RP-1514).
-      Verify: tests/backlog/test_rp_1514.py::test_tied_elements_past_the_mcelem_cutoff_are_postgresqls
-      Backlog-ID: RP-1518
-- [ ] **DISTINCT ON does not find an output column's name.** PostgreSQL
-      15.20 looks a bare name in `DISTINCT ON` up among the output columns
-      first (`findTargetlistEntrySQL92`), as it does for ORDER BY: `select
-      distinct on (y) x as y from t` answers, and a name two different
-      outputs have is 42702 (`DISTINCT ON "q" is ambiguous`). Here
-      `plan_distinct` resolves it as an input column, so the first is 42703;
-      over a join, `joins::rewrite_query` keeps every output's name as
-      written, so `select distinct on (i) i, d from generate_series(1, 3) i,
-      generate_series(1, 2) d` is 42703 too (`distinct on (i.i)` answers).
-      Replacing the key by the output's expression is not enough:
-      `plan_select` plans its own rewrites again, and in `select distinct on
-      (a) b as a, a as b` the replaced key `b` names an output too (found
-      while working RP-1521).
-      Verify: tests/backlog/test_rp_function_join_order.py::test_distinct_on_names_an_output_column
-      Backlog-ID: RP-1524
 - [ ] **A join of a stored table with no clause runs in FROM order.** A
       table beside a function (`from t, generate_series(1, 3) i`) or another
       table (`from ta a, t b`) is nested in the order written; PostgreSQL's
