@@ -4415,16 +4415,6 @@ a regression test.
       Measured on private 15.19 and 15.20 clusters.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a distinct of two columns above an initplan's scan is a hashaggregate], tests/backlog/test_rp_explain_costs.py::test_plan[a group by of a key the primary key determines above an initplan's scan], tests/backlog/test_rp_explain_costs.py::test_plan[an initplan with a from is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a sum of a function call above an initplan's scan is priced]
       Backlog-ID: RP-440
-- [ ] **A min over an index declared DESC is unpriced.** Over `create
-      index dd_x on dd (x desc)`, `min(x)` is left an unpriced Aggregate
-      (`index_leads_ascending` declines it), where PostgreSQL 15.20 reads
-      the index backwards for its InitPlan: the old planner's presorted
-      paths take every index as ascending (`IndexRelation` holds no
-      `indoption`). A plain ORDER BY over it is read `Backward` since the
-      planner port drew single-table EXPLAINs (PR 4), from the index's
-      `indoption`. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a min over a desc index reads it backward]
-      Backlog-ID: RP-1788
 - [ ] **A GROUP BY key projected twice is unpriced.** `explain select
       upper(b), upper(b), count(*) from e group by upper(b)` over an
       analysed table is a HashAggregate and Seq Scan at `cost=0.00..0.00

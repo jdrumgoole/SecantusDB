@@ -593,6 +593,18 @@ RP-1797.
 - Still open beside it: the index's pages (RP-1796) and a pass-through
   expression's width (RP-1794), which move costs over these indexes.
 
+**PR 18 (2026-12-22): a min or max over a DESC index.** Closes RP-1788.
+- The min/max InitPlan reads an index forwards where its first key runs
+  the way the aggregate wants (a `min` ascending, a `max` descending) and
+  backwards otherwise, the key's direction from its B-tree shape
+  (`indoption`), where it declined any index not ascending.
+- Its ordered path takes either NULLS ordering (`PathWant::any_nulls`):
+  `build_minmax_path` is tried with NULLS LAST and then NULLS FIRST, the
+  `IS NOT NULL` it adds leaving no NULL to place. A plain ORDER BY still
+  needs the index's NULLS ordering, which PR 17's direction check had
+  made the presorted paths require, so an index `(x nulls first)` no
+  longer served `min(x)`: restored here.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

@@ -244,6 +244,10 @@ pub(crate) struct PathWant {
     /// modelled at a correlation of 1, the least `cost_index` charges: a
     /// floor, which shows only that the scan loses (RP-440).
     pub floor: bool,
+    /// Either NULLS ordering serves: an `IS NOT NULL` leaves no NULL to
+    /// place, as `build_minmax_path` is tried with NULLS LAST and then
+    /// NULLS FIRST.
+    pub any_nulls: bool,
 }
 
 /// A user table's chosen scan and its presorted alternatives (RP-382).
@@ -7728,6 +7732,7 @@ impl PgHandler {
             limit: Some((count + sel.offset.max(0)) as f64),
             order: Vec::new(),
             floor: false,
+            any_nulls: false,
         };
         let (estimate, index, _) =
             self.upper_scan_beside(&sel.table, &sel.filter, exprs, &fields, &want)?;
@@ -8453,8 +8458,9 @@ impl PgHandler {
                             .find(|s| s.key_fields() == ix.columns.as_slice());
                         let one_way = shape.is_some_and(|s| {
                             let d = s.descending(at);
-                            (at..at + want.order.len())
-                                .all(|i| s.descending(i) == d && s.nulls_first(i) == d)
+                            (at..at + want.order.len()).all(|i| {
+                                s.descending(i) == d && (want.any_nulls || s.nulls_first(i) == d)
+                            })
                         });
                         if !one_way {
                             return None;
@@ -9717,6 +9723,7 @@ impl PgHandler {
                 Vec::new()
             },
             floor: false,
+            any_nulls: false,
         };
         let (Some(((mut scan, index, ordered), floor)), Some(keyed)) = (
             self.init_plan_scan_path(&sel.table, &sel.filter, param_quals, &fields, &vars, &want),
@@ -9885,6 +9892,7 @@ impl PgHandler {
                     limit: want.limit,
                     order: want.order.clone(),
                     floor: true,
+                    any_nulls: false,
                 };
                 (paths(&floor)?, true)
             }

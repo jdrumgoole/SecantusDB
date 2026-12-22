@@ -259,6 +259,8 @@ impl PgHandler {
                 limit: Some(1.0),
                 order: vec![f.clone()],
                 floor: false,
+                // The `IS NOT NULL` it adds leaves no NULL to place.
+                any_nulls: true,
             };
             let one = std::slice::from_ref(f);
             let (estimate, ordered) = if params.is_empty() {
@@ -279,15 +281,17 @@ impl PgHandler {
             let ((startup, total), path) = ordered
                 .iter()
                 .min_by(|a, b| fractional(a.0).total_cmp(&fractional(b.0)))?;
-            if !self.index_leads_ascending(table, &path.name) {
-                return None;
-            }
+            // The index read forwards where its first key runs the way
+            // the aggregate wants it, backwards otherwise
+            // (`build_minmax_path`'s pathkey against the index's).
+            let descending = self.index_lead_descending(table, &path.name)?;
+            let backward = (*func == AggFunc::Max) != descending;
             cost += fractional((*startup, *total));
             let mut node = scan.clone();
             node.details.clear();
             node.props.retain(|(k, _)| k != "Alias");
             explain::scan_path_node(&mut node, Some(path.clone()), table);
-            if *func == AggFunc::Max {
+            if backward {
                 node.name = node
                     .name
                     .replacen(" Scan using ", " Scan Backward using ", 1);
@@ -339,36 +343,36 @@ impl PgHandler {
         Some(MinMaxPlan::InitPlans(Box::new(result)))
     }
 
-    /// Whether `index` on `table` sorts its first key ascending by its
-    /// type's default operator class: the order the paths of
-    /// [`Self::upper_scan`] give, a `min` reading it forwards.
-    fn index_leads_ascending(&self, table: &str, index: &str) -> bool {
+    /// Whether `index` on `table` sorts its first key descending (`DESC`,
+    /// its `indoption`), by its type's default operator class; `None` for
+    /// an index of another class, whose order a `min` or `max` does not
+    /// read. Its NULLS ordering does not matter: the scan's `IS NOT NULL`
+    /// leaves no NULL to place.
+    fn index_lead_descending(&self, table: &str, index: &str) -> Option<bool> {
         // A primary key's is the storage's own `_id` index, ascending.
         if self
             .planner_index_relations()
             .iter()
             .any(|r| r.table.name == table && r.name == index && r.primary)
         {
-            return true;
+            return Some(false);
         }
-        let Ok(stored) = self.storage.list_indexes(self.db(), table) else {
-            return false;
-        };
-        let Some(d) = stored.into_iter().find(|d| d.get_str("name") == Ok(index)) else {
-            return false;
-        };
-        let ascending = d
-            .get_document("key")
-            .ok()
-            .and_then(|k| k.values().next().cloned())
-            .is_some_and(|v| {
-                v.as_f64().or_else(|| crate::bson_i64(&v).map(|n| n as f64)) > Some(0.0)
-            });
+        let stored = self.storage.list_indexes(self.db(), table).ok()?;
+        let d = stored
+            .into_iter()
+            .find(|d| d.get_str("name") == Ok(index))?;
         let default_class = d
             .get_array("sqlOpclasses")
             .ok()
             .and_then(|a| a.first())
             .is_none_or(|v| crate::bson_i64(v).unwrap_or(0) == 0);
-        ascending && default_class
+        if !default_class {
+            return None;
+        }
+        let shape = self
+            .btree_shapes(table)
+            .into_iter()
+            .find(|s| s.name == index)?;
+        Some(shape.descending(0))
     }
 }
