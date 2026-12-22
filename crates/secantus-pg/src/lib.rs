@@ -23867,6 +23867,18 @@ impl PgHandler {
         computed: bool,
         totalrows: f64,
     ) -> Document {
+        Self::stats_entry_of(c, values, target, &vec![computed; values.len()], totalrows)
+    }
+
+    /// [`Self::stats_entry`] with each value's own `computed`: an index
+    /// expression hands some values through from the heap (RP-1794).
+    pub(crate) fn stats_entry_of(
+        c: &secantus_pgcatalog::Column,
+        values: &[Option<&Bson>],
+        target: usize,
+        computed: &[bool],
+        totalrows: f64,
+    ) -> Document {
         use secantus_pgplan::hashagg;
         let typlen = secantus_pgplan::pgtypes::oid_of_name(&c.pg_type)
             .and_then(|oid| pg_type_facts::builtin(oid, "typlen"))
@@ -23879,7 +23891,8 @@ impl PgHandler {
         let sampled = values;
         let values: Option<Vec<hashagg::Sampled>> = values
             .iter()
-            .map(|v| Self::analyze_sample(c, *v, computed))
+            .zip(computed)
+            .map(|(v, computed)| Self::analyze_sample(c, *v, *computed))
             .collect();
         let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
         match values {

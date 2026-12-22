@@ -84,10 +84,11 @@ def test_a_pattern_over_an_indexed_expression_reads_its_statistics(dsn: str) -> 
     assert plan[0].endswith("(cost=0.00..41.00 rows=1111 width=4)"), plan
 
 
-@pytest.mark.backlog("RP-1794")
+@pytest.mark.backlog_fixed("RP-1794")
 def test_a_passed_through_index_expression_keeps_its_width(dsn: str) -> None:
     """`coalesce(t, '')` returns the column's own datum, whose 1-byte
-    header the statistics' width counts: 5 on 15.20, 8 here."""
+    header the statistics' width counts: 5 on 15.20; it was 8, every
+    value measured as computed."""
     [rows] = _answers(
         dsn,
         "create index {t}_c on {t}(coalesce(t, ''))",
@@ -99,6 +100,26 @@ def test_a_passed_through_index_expression_keeps_its_width(dsn: str) -> None:
     )
     # 15.20.
     assert rows == [("coalesce", 5)]
+
+
+@pytest.mark.backlog_fixed("RP-1794")
+@pytest.mark.parametrize(
+    ("key", "width"),
+    [("((t::varchar))", 5), ("(nullif(t, 'x'))", 5), ("(lower(t))", 8)],
+)
+def test_an_index_expression_width_follows_its_datum(dsn: str, key: str, width: int) -> None:
+    """A relabelling cast and NULLIF hand the heap's datum through (1-byte
+    header); `lower` makes a new value (4-byte header). 15.20."""
+    [rows] = _answers(
+        dsn,
+        "create index {t}_w on {t}" + key,
+        [
+            "select avg_width from pg_stats where tablename = "
+            "(select indexrelid::regclass::text from pg_index "
+            "where indrelid = '{t}'::regclass)"
+        ],
+    )
+    assert rows == [(width,)]
 
 
 @pytest.mark.backlog_fixed("RP-1795")

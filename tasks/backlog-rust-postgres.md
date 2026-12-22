@@ -4835,15 +4835,6 @@ field (`index_expression_fields`).
       statistics where an index keys it.
       Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_pattern_over_an_indexed_expression_reads_its_statistics
       Backlog-ID: RP-1793
-- [ ] **OPEN -- An index expression that returns a column's own datum is
-      measured with a 4-byte header.** With an index on `coalesce(t, '')`,
-      `pg_stats.avg_width` is 5 on 15.20 and 8 here: `coalesce` (like
-      `nullif`, `greatest`, a CASE branch, a binary-coercible cast)
-      returns the heap's datum with its 1-byte header, where a call such
-      as `lower` makes a new value. `analyze_index_expressions` takes
-      every value as computed.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_passed_through_index_expression_keeps_its_width
-      Backlog-ID: RP-1794
 - [ ] **OPEN -- An expression index's `relpages` is not its B-tree's.**
       Over 5,000 rows inserted after the indexes were made, `pg_class`
       holds 24 pages for an index on `lower(t)` and 16 for one on `(a *
