@@ -53,6 +53,7 @@ pub use cmpfn::network_cmp;
 mod colhint;
 mod default_expr;
 mod schema_refs;
+mod values_cap;
 mod values_refs;
 pub use colhint::{first_missing_column, missing_column_hint};
 pub mod colstats;
@@ -33824,6 +33825,9 @@ fn plan_select(
 ) -> Result<Statement> {
     // A cancellation point at every pass: each rewrite below re-enters here.
     cancel::check()?;
+    // A VALUES list under a LIMIT evaluates only the rows the LIMIT
+    // fetches (RP-1628).
+    let _values_cap = values_cap::enter(s, params);
     // An ORDER BY constant that is no integer is 42601, analysed before
     // GROUP BY (RP-871).
     group_sql92::check_order_by(s, &|cut| plan_select(cut, lookup, params))?;
@@ -38516,11 +38520,14 @@ fn boolean_test_value(t: &pg_query::protobuf::BooleanTest, params: &[Bson]) -> R
 /// empty result used to stand in for.
 /// `FETCH FIRST ... WITH TIES` (the grammar has already refused it without
 /// an ORDER BY, and with SKIP LOCKED).
-fn with_ties(s: &pg_query::protobuf::SelectStmt) -> bool {
+pub(crate) fn with_ties(s: &pg_query::protobuf::SelectStmt) -> bool {
     s.limit_option == pg_query::protobuf::LimitOption::WithTies as i32
 }
 
-fn limit_offset(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> Result<(Option<i64>, i64)> {
+pub(crate) fn limit_offset(
+    s: &pg_query::protobuf::SelectStmt,
+    params: &[Bson],
+) -> Result<(Option<i64>, i64)> {
     let value = |n: &pg_query::protobuf::Node, what: &str| -> Result<Option<i64>> {
         Ok(match const_value(n, params)? {
             Bson::Null => None,
@@ -39582,7 +39589,13 @@ fn plan_values_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
     let mut rows: Vec<Vec<Bson>> = Vec::with_capacity(s.values_lists.len());
     let mut types: Vec<String> = Vec::new();
     let mut width = 0usize;
-    for vl in &s.values_lists {
+    // The rows a LIMIT above fetches (RP-1628), and the first row past
+    // them whose domain coercion fails: the rows are cut there, as its
+    // CHECK never runs. Every row is still evaluated, as PostgreSQL folds
+    // every other constant at planning (`(1/0)` fails wherever it is).
+    let cap = values_cap::cap(s);
+    let mut cut: Option<usize> = None;
+    for (n, vl) in s.values_lists.iter().enumerate() {
         let items = match vl.node.as_ref() {
             Some(N::List(l)) => &l.items,
             _ => return Err(Error::Unsupported("this VALUES form".into())),
@@ -39601,7 +39614,14 @@ fn plan_values_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
         }
         let mut row = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            let value = const_value(item, params)?;
+            let value = match const_value(item, params) {
+                Ok(v) => v,
+                Err(e) if cap.is_some_and(|c| n >= c) && values_cap::deferred(&e) => {
+                    cut.get_or_insert(n);
+                    Bson::Null
+                }
+                Err(e) => return Err(e),
+            };
             // Fill in this column's type from the first row that offers a
             // non-null typed cell -- or a NULL under an explicit cast, which
             // is typed (`NULL::int4`, a Describe's placeholder `$1::int4`).
@@ -39614,6 +39634,9 @@ fn plan_values_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
             row.push(value);
         }
         rows.push(row);
+    }
+    if let Some(n) = cut {
+        rows.truncate(n);
     }
     // Each column's type is the rows' COMMON type (`select_common_type`):
     // an untyped literal takes it (`VALUES (1.5::float8), ('2.5')` is two

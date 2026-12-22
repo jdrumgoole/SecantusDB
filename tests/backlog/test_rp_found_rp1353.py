@@ -300,9 +300,29 @@ def test_coalesce_of_an_interval_and_a_time(conn: psycopg.Connection) -> None:
     )
 
 
-# A Values Scan evaluates a row as it is fetched; here every row is
-# evaluated first, so the second row's CHECK is 23514.
-@pytest.mark.backlog("RP-1628")
+# A Values Scan evaluates a row as it is fetched; every row was evaluated
+# first, so the second row's CHECK was 23514.
+@pytest.mark.backlog_fixed("RP-1628")
 def test_values_rows_past_a_limit_are_not_evaluated(conn: psycopg.Connection) -> None:
     got = _answer(conn, "(select y from (values (1::dpos1353), ((-1)::dpos1353)) v(y) limit 1)")
     assert got == ("1", "dpos1353")
+
+
+# The rows the LIMIT fetches still fail, as does a row no LIMIT cuts, and
+# a constant PostgreSQL folds at planning (`1/0`) fails wherever its row
+# is (PostgreSQL 15.20).
+@pytest.mark.backlog_fixed("RP-1628")
+def test_values_rows_a_limit_fetches_are_evaluated(conn: psycopg.Connection) -> None:
+    rows = "(values (1::dpos1353), ((-1)::dpos1353))"
+    cases: list[tuple[str, object]] = [
+        (f"select y from {rows} v(y) limit 1", [(1,)]),
+        (f"select y from {rows} v(y) limit 2", "23514"),
+        (f"select y from {rows} v(y)", "23514"),
+        ("select y from (values (1::dpos1353), ((-1)::dpos1353), (1/0)) v(y) limit 1", "22012"),
+    ]
+    for q, want in cases:
+        try:
+            got: object = conn.execute(q).fetchall()
+        except psycopg.Error as e:
+            got = e.sqlstate
+        assert got == want, q
