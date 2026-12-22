@@ -557,8 +557,8 @@ Closes RP-1793.
   expression with a constant pattern as a match of its hidden field, as
   it reads a comparison; `where_patterns` applies the same rewrite. So
   `patternsel` finds the statistics ANALYZE kept of the expression
-  (`examine_variable` matching an index expression), and the executor,
-  which computes the field, filters by it. Measured: rows as 15.20 for
+  (`examine_variable` matching an index expression), and a filter reads
+  the field, which every write stores (`expr_index`). Measured: rows as 15.20 for
   LIKE, NOT LIKE, ILIKE, `~`, `!~`, and beside a range served by the
   index; a pattern on the left (`'x1' ~ lower(t)`) is not rewritten.
 - Comparing against the shared reference needs its collation in mind: it

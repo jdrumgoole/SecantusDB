@@ -4688,8 +4688,9 @@ impl PgHandler {
     /// whose keys mix expressions or several, or one keyed on the same
     /// expression as a clause `expr_where` did not read as its hidden
     /// field (`lower(t) || 'x'`, an expression over it), or on an
-    /// expression whose text is not known. One keyed on another expression alone serves none,
-    /// and is an index like any other to the paths `exprs` filter.
+    /// expression whose text is not known. One keyed on another
+    /// expression alone serves none, and is an index like any other to
+    /// the paths `exprs` filter.
     fn expression_index_could_match(
         &self,
         table: &str,
