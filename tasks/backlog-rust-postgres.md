@@ -6591,18 +6591,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
 
-- [ ] **A join's ON, or a NATURAL join's column pair, is not analysed.**
-      A statement PostgreSQL refuses returns rows here. `select e.b from e
-      left join (select distinct a from k) s on s.nosuch = e.a` is 42703
-      `column s.nosuch does not exist` on a private PostgreSQL 15.20
-      cluster; `select e.b from e left join k on k.a` (`a` an int) is 42804
-      `argument of JOIN/ON must be type boolean, not type integer`; and
-      `select e.b from e natural left join (select 'x' as a) s` is 42804
-      `JOIN/USING types integer and text cannot be matched`. Here each runs
-      and returns every row of `e`, and EXPLAIN plans it. Found while
-      working RP-1106.
-      Verify: tests/backlog/test_rp_found_rp1106.py::test_a_joins_condition_is_analysed
-      Backlog-ID: RP-1687
 - [ ] **A LEFT JOIN ON TRUE to a one-row subquery read outside the select
       list is not removed.** RP-1106 substitutes such a subquery's columns
       where the select list alone reads them and the join is the whole
@@ -6767,17 +6755,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       for a `CollateClause`, as RP-1607 finds through `pg_get_viewdef`.
       Verify: tests/backlog/test_rp_nonnullable.py::test_explain_prints_a_collate
       Backlog-ID: RP-1971
-
-- [ ] **EXPLAIN plans a ROW cast the statement refuses.** With `create
-      type box2 as (w int)`, `explain (costs off) select count(*) from s
-      where (row(s.a, s.b)::box2).w > 0` is in PostgreSQL 15.20 42846
-      `cannot cast type record to box2` (two columns to a one-field type),
-      as the statement itself is here too; here EXPLAIN prints a plan, over
-      one table, an inner join and a LEFT join alike. Parse analysis
-      (`coerce_record_to_complex`) refuses it before any planning, so
-      EXPLAIN never gets as far.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_refuses_a_row_cast_of_the_wrong_width
-      Backlog-ID: RP-1972
 
 ## Found while working RP-1430 (2026-12-03)
 

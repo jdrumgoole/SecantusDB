@@ -697,13 +697,14 @@ def test_explain_prints_a_collate(query: str, conn: psycopg.Connection) -> None:
     assert "Filter: ((b)::text > 'v3'::text)" in [r.strip() for r in plan]
 
 
-@pytest.mark.backlog("RP-1972")
+@pytest.mark.backlog_fixed("RP-1972")
 @pytest.mark.parametrize(
     "join",
     ["s", "e join s on e.a = s.a", "e left join s on e.a = s.a"],
 )
 def test_explain_refuses_a_row_cast_of_the_wrong_width(join: str, conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20 refuses it in parse analysis, as the statement is."""
+    """PostgreSQL 15.20 refuses it in parse analysis, as the statement is;
+    EXPLAIN printed a plan before the planner checked the ROW's width."""
     answer = pg_answer(
         conn,
         f"explain (costs off) select count(*) from {join} where (row(s.a, s.b)::box2).w > 0",
