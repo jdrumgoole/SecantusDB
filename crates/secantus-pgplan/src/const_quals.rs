@@ -854,6 +854,173 @@ pub(crate) fn simplify_statement(
     })
 }
 
+/// The types whose `=` is strict and mergejoinable (in a btree opfamily),
+/// the only ones `process_equivalence` turns `x = x` into `x IS NOT NULL`
+/// for. `box`, `xid`, `json` and the other geometric types are not.
+const MERGEJOINABLE_EQ_TYPES: &[&str] = &[
+    "int2",
+    "int4",
+    "int8",
+    "float4",
+    "float8",
+    "numeric",
+    "text",
+    "varchar",
+    "bpchar",
+    "name",
+    "bool",
+    "char",
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "uuid",
+    "bytea",
+    "oid",
+    "inet",
+    "cidr",
+    "macaddr",
+    "macaddr8",
+    "money",
+    "bit",
+    "varbit",
+    "jsonb",
+    "tid",
+    "pg_lsn",
+];
+
+/// A column reference's fields, location aside.
+fn column_fields(n: &pg_query::protobuf::Node) -> Option<Vec<String>> {
+    let Some(N::ColumnRef(c)) = n.node.as_ref() else {
+        return None;
+    };
+    c.fields
+        .iter()
+        .map(|f| match f.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The type of a column a WHERE names, among the statement's tables: `None`
+/// when no table, or more than one, answers it.
+fn column_type(
+    fields: &[String],
+    rels: &[(String, String)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<String> {
+    let (qual, col) = match fields {
+        [c] => (None, c),
+        [t, c] => (Some(t), c),
+        _ => return None,
+    };
+    let mut found = None;
+    for (alias, rel) in rels {
+        if qual.is_some_and(|q| q != alias) {
+            continue;
+        }
+        if let Some(c) = lookup(rel).and_then(|t| t.column(col).map(|c| c.pg_type.clone())) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(c);
+        }
+    }
+    found
+}
+
+fn range_vars(n: &pg_query::protobuf::Node, out: &mut Vec<(String, String)>) {
+    match n.node.as_ref() {
+        Some(N::RangeVar(rv)) => out.push((
+            rv.alias
+                .as_ref()
+                .map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone()),
+            rv.relname.clone(),
+        )),
+        Some(N::JoinExpr(j)) => {
+            j.larg
+                .as_deref()
+                .into_iter()
+                .for_each(|l| range_vars(l, out));
+            j.rarg
+                .as_deref()
+                .into_iter()
+                .for_each(|r| range_vars(r, out));
+        }
+        _ => {}
+    }
+}
+
+/// `x = x` as `x IS NOT NULL`, when it is one of the WHERE's top-level
+/// conjuncts (RP-1632). PostgreSQL's `process_equivalence` finds a strict,
+/// mergejoinable equality of one expression with itself and replaces it
+/// with a null test, once for each time it is written.
+fn self_equality_null_test(
+    n: &pg_query::protobuf::Node,
+    rels: &[(String, String)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<pg_query::protobuf::Node> {
+    let Some(N::AExpr(e)) = n.node.as_ref() else {
+        return None;
+    };
+    if e.kind != AExprKind::AexprOp as i32 || e.name.len() != 1 {
+        return None;
+    }
+    if !matches!(e.name[0].node.as_ref(), Some(N::String(s)) if s.sval == "=") {
+        return None;
+    }
+    let l = e.lexpr.as_deref()?;
+    let fields = column_fields(l)?;
+    if column_fields(e.rexpr.as_deref()?)? != fields {
+        return None;
+    }
+    let ty = column_type(&fields, rels, lookup)?;
+    if !MERGEJOINABLE_EQ_TYPES.contains(&ty.as_str()) {
+        return None;
+    }
+    Some(pg_query::protobuf::Node {
+        node: Some(N::NullTest(Box::new(pg_query::protobuf::NullTest {
+            xpr: None,
+            arg: Some(Box::new(l.clone())),
+            nulltesttype: pg_query::protobuf::NullTestType::IsNotNull as i32,
+            argisrow: false,
+            location: e.location,
+        }))),
+    })
+}
+
+/// Rewrite a SELECT's WHERE conjuncts `x = x` to `x IS NOT NULL`
+/// ([`self_equality_null_test`]).
+pub(crate) fn self_equalities(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>) {
+    let N::SelectStmt(s) = query else {
+        return;
+    };
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 {
+        return;
+    }
+    let mut rels = Vec::new();
+    for f in &s.from_clause {
+        range_vars(f, &mut rels);
+    }
+    let Some(w) = s.where_clause.as_deref_mut() else {
+        return;
+    };
+    let rewrite = |n: &mut pg_query::protobuf::Node| {
+        if let Some(t) = self_equality_null_test(n, &rels, lookup) {
+            *n = t;
+        }
+    };
+    match w.node.as_mut() {
+        Some(N::BoolExpr(b)) if b.boolop == pg_query::protobuf::BoolExprType::AndExpr as i32 => {
+            b.args.iter_mut().for_each(rewrite);
+        }
+        _ => rewrite(w),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

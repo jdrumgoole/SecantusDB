@@ -15216,6 +15216,10 @@ fn plan_explain_statement_options(
     // The WHERE's constants are simplified before anything is planned
     // (`eval_const_expressions`, `canonicalize_qual`; RP-409).
     options.dummy_relation = const_quals::simplify_statement(&mut query, lookup)?;
+    // `x = x` is `x IS NOT NULL` (`process_equivalence`; RP-1632).
+    if !options.dummy_relation {
+        const_quals::self_equalities(&mut query, lookup);
+    }
     relabel::strip_relabels(&mut query, lookup)?;
     // A column's equalities to constants become one equivalence class: the
     // scan keeps the first constant, each other distinct one is a `false`
@@ -27297,6 +27301,30 @@ fn materialize_recursive_with(
         pg_query::protobuf::SelectStmt,
         Vec<pg_query::protobuf::Node>,
     )> = Vec::new();
+    // An item may read one written after it: they run in the order
+    // PostgreSQL analyses them, each after what it reads (RP-1646).
+    let order = {
+        let ctes: Vec<&pg_query::protobuf::CommonTableExpr> = with
+            .ctes
+            .iter()
+            .filter_map(|n| match n.node.as_ref() {
+                Some(N::CommonTableExpr(c)) => Some(&**c),
+                _ => None,
+            })
+            .collect();
+        if ctes.len() == with.ctes.len() {
+            nodetostring::with_recursive_order(&ctes)
+        } else {
+            None
+        }
+    };
+    if let Some(order) = order {
+        let mut items: Vec<Option<pg_query::protobuf::Node>> = std::mem::take(&mut with.ctes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        with.ctes = order.iter().filter_map(|&i| items[i].take()).collect();
+    }
     for cte in &mut with.ctes {
         let Some(N::CommonTableExpr(c)) = cte.node.as_mut() else {
             return Err(Error::Unsupported("this WITH item".into()));
@@ -57305,6 +57333,12 @@ fn scalar_filter(def: &TableDef, field: &str, mql_op: &str, value: Bson) -> Docu
 ///
 /// Anchored at both ends because SQL's `LIKE` matches the WHOLE string, unlike
 /// `~`, which matches anywhere.
+///
+/// `%` and `_` match any character, a newline included, as in PostgreSQL's
+/// `MatchText`: hence `(?s:...)`, scoped so the planner's and the storage
+/// layer's literal-prefix readers still stop at it. The end is `\z`, not
+/// `$`: a `$regex` filter is compiled as PCRE, whose `$` also matches before
+/// a final newline (RP-1709, as RP-1235 was for `~`).
 fn like_to_regex(pattern: &str, escape: Option<char>) -> Result<String> {
     let mut out = String::from("^");
     let mut chars = pattern.chars();
@@ -57324,12 +57358,12 @@ fn like_to_regex(pattern: &str, escape: Option<char>) -> Result<String> {
             continue;
         }
         match c {
-            '%' => out.push_str(".*"),
-            '_' => out.push('.'),
+            '%' => out.push_str("(?s:.*)"),
+            '_' => out.push_str("(?s:.)"),
             other => out.push_str(&regex_escape(other)),
         }
     }
-    out.push('$');
+    out.push_str("\\z");
     Ok(out)
 }
 
@@ -62239,6 +62273,22 @@ fn schema_elements(
 #[cfg(test)]
 mod like_any_tests {
     use super::*;
+
+    /// `%` and `_` match a newline and the pattern spans the whole text,
+    /// as PostgreSQL's `MatchText` has it, in the
+    /// `regex` crate (the `$regex` filter's PCRE: the RP-1709 gap test).
+    #[test]
+    fn like_regex_spans_newlines_to_the_end() {
+        let re = like_to_regex("a_b%", Some('\\')).unwrap();
+        assert_eq!(re, r"^a(?s:.)b(?s:.*)\z");
+        let one = |subject: &str, pattern: &str| {
+            let re = regex::Regex::new(&like_to_regex(pattern, Some('\\')).unwrap()).unwrap();
+            re.is_match(subject)
+        };
+        assert!(one("a\nb", "%b"));
+        assert!(one("a\nb", "a_b"));
+        assert!(!one("a b\n", "%b"));
+    }
 
     /// `x LIKE ANY (array)` compares each element with `~~` by name, which
     /// the ANY evaluator reaches through `eval_binary`.

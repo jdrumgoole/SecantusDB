@@ -156,7 +156,7 @@ def test_a_char_is_named_in_a_views_type_error(conn: psycopg.Connection) -> None
 
 # `MatchText`'s `%` and `_` match a newline as any other character, and a
 # pattern spans the whole text.
-@pytest.mark.backlog("RP-1709")
+@pytest.mark.backlog_fixed("RP-1709")
 def test_like_matches_across_a_newline(conn: psycopg.Connection) -> None:
     conn.execute("drop table if exists t1709")
     conn.execute("create table t1709 (id int primary key, t text)")

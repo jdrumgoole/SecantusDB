@@ -14056,12 +14056,21 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a column equal to itself is not null": (
-        "RP-1632",
+        "RP-1632:fixed",
         _ANALYSED,
         "explain (costs off) select 1 from e where a = a",
         [
             "Seq Scan on e",
             "  Filter: (a IS NOT NULL)",
+        ],
+    ),
+    "a column equal to itself twice is two null tests": (
+        "RP-1632:fixed",
+        _ANALYSED,
+        "explain (costs off) select 1 from e where b = b and b = b",
+        [
+            "Seq Scan on e",
+            "  Filter: ((b IS NOT NULL) AND (b IS NOT NULL))",
         ],
     ),
     "a left join on two hash clauses is priced": (
@@ -31830,6 +31839,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1638",
         "RP-1778",
         "RP-1777",
         "RP-1771",

@@ -5,7 +5,9 @@ temporary table was made (RP-1639); a rule action on an index, a composite
 type or a sequence's whole row was accepted (RP-1640); a rule action's
 assignment of the wrong type had no position (RP-1641); a forward reference
 to a WITH item had no DETAIL (RP-1642); and a recursive query's analysis
-error was raised in an aborted block (RP-1643). Open: RP-1644 to RP-1649.
+error was raised in an aborted block (RP-1643). Then RP-1644: a rule
+action's missing function, type or operator was accepted. Open: RP-1646
+and RP-1649.
 
 An answer is `(sqlstate, message, position, detail, hint)` for an error, or
 the last command tag. Each statement runs in a transaction that is rolled
@@ -743,11 +745,104 @@ OPEN_FUNC = {
 }
 
 
-@pytest.mark.backlog("RP-1644")
+@pytest.mark.backlog_fixed("RP-1644")
 @pytest.mark.parametrize("query", list(OPEN_FUNC))
 def test_rule_action_missing_function_type_operator(dsn: str, query: str) -> None:
-    """Each is refused at its name."""
+    """Each was accepted; it is refused at its name."""
     assert answer(dsn, query) == OPEN_FUNC[query]
+
+
+# With the user's own function, operator and schema in the catalog. A user
+# operator's `pg_operator.oprcode` was its function's name, so `::oid` on it
+# failed and the analysis read no catalog at all; and a user function's
+# `pronargdefaults` was 0, so a call leaving out a defaulted argument found
+# no function. Measured on PostgreSQL 15.20.
+USER_SETUP = (
+    *SETUP,
+    "create function f1644(x int) returns int language sql as 'select x + 1'",
+    (
+        "create function s1361.g1644(x text, y int default 3) returns text"
+        " language sql as 'select x'"
+    ),
+    "create function opf1644(int, text) returns bool language sql as 'select true'",
+    "create operator ### (leftarg = int, rightarg = text, function = opf1644)",
+)
+NO_FUNC = (
+    "No function matches the given name and argument types. You might need to"
+    " add explicit type casts."
+)
+USER_FUNC = {
+    (
+        "create rule r1644 as on insert to t1361 do also select f1644(new.x),"
+        " s1361.g1644(new.y), new.x ### new.y, s1361.g1644(y => 1, x => 'q')"
+    ): "CREATE RULE",
+    "create rule r1644 as on update to t1361 do instead select nosuch.f(1)": (
+        "3F000",
+        'schema "nosuch" does not exist',
+        "59",
+        None,
+        None,
+    ),
+    "create rule r1644 as on update to t1361 do instead select 1::s1361.nosuch[]": (
+        "42704",
+        'type "s1361.nosuch[]" does not exist',
+        "62",
+        None,
+        None,
+    ),
+    "create rule r1644 as on update to t1361 do instead select f1644('x'::text)": (
+        "42883",
+        "function f1644(text) does not exist",
+        "59",
+        None,
+        NO_FUNC,
+    ),
+    "create rule r1644 as on update to t1361 do instead select f1644(x => 1, y => 2)": (
+        "42883",
+        "function f1644(x => integer, y => integer) does not exist",
+        "59",
+        None,
+        NO_FUNC,
+    ),
+    "create rule r1644 as on update to t1361 do instead select ### 1": (
+        "42883",
+        "operator does not exist: ### integer",
+        "59",
+        None,
+        (
+            "No operator matches the given name and argument type. You might need to"
+            " add an explicit type cast."
+        ),
+    ),
+}
+
+
+@pytest.mark.backlog_fixed("RP-1644")
+@pytest.mark.parametrize("query", list(USER_FUNC))
+def test_rule_action_with_user_objects(dsn: str, query: str) -> None:
+    """The user's objects are found, and a missing one is refused."""
+    assert answer(dsn, query, USER_SETUP) == USER_FUNC[query]
+
+
+@pytest.mark.backlog_fixed("RP-1644")
+def test_user_operator_and_function_catalog_rows(dsn: str) -> None:
+    """`oprcode` is the function's regproc; `pronargdefaults` counts defaults."""
+    with psycopg.connect(dsn) as c:
+        try:
+            for s in USER_SETUP:
+                c.execute(s)
+            row = c.execute(
+                "select oprcode::oid = (select oid from pg_proc where proname = 'opf1644'),"
+                " oprcode::text from pg_operator where oprname = '###'"
+            ).fetchone()
+            assert row == (True, "opf1644")
+            nd = c.execute(
+                "select proname::text, pronargdefaults from pg_proc"
+                " where proname in ('f1644', 'g1644') order by 1"
+            ).fetchall()
+            assert nd == [("f1644", 0), ("g1644", 1)]
+        finally:
+            c.rollback()
 
 
 @pytest.mark.backlog_fixed("RP-1645")
@@ -756,9 +851,9 @@ def test_table_named_as_a_catalog(dsn: str) -> None:
     assert answer(dsn, "create table public.pg_class (zz int)", ()) == "CREATE TABLE"
 
 
-@pytest.mark.backlog("RP-1646")
+@pytest.mark.backlog_fixed("RP-1646")
 def test_with_recursive_forward_reference(dsn: str) -> None:
-    """`makeDependencyGraph` sorts the items by what they refer to."""
+    """The items ran in `makeDependencyGraph`'s order, each after what it read."""
     query = "with recursive a1 as (select * from a2), a2 as (select 1 as q) select q from a1"
     assert answer(dsn, query, ()) == "SELECT 1"
 

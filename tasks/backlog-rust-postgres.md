@@ -6742,14 +6742,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       No planner code reads `oprcanmerge`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on an xid hashes], tests/backlog/test_rp_explain_costs.py::test_plan[a join on a box is a nested loop]
       Backlog-ID: RP-1631
-- [ ] **`x = x` is not made `x IS NOT NULL`.** `explain (costs off) select
-      1 from e where a = a` prints `Filter: (a = a)`; PostgreSQL 15.20
-      prints `Filter: (a IS NOT NULL)`, as `process_equivalence` replaces
-      a strict `=` of one expression with itself, once for each time it
-      is written (`b = b and b = b` is `((b IS NOT NULL) AND (b IS NOT
-      NULL))`). Beside a join it leaves the plan unpriced.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a column equal to itself is not null]
-      Backlog-ID: RP-1632
 - [ ] **A LEFT join on two or more clauses ordered by its nullable
       side's join key is unpriced.** Since RP-1757 such a join is priced
       alone and under an ORDER BY of a column no clause names; ordered by a
@@ -6782,48 +6774,13 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
       pulled up here read one table (RP-411).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an exists over a join is pulled up]
       Backlog-ID: RP-1635
-- [ ] **An equality repeated with and without its table's name is two
-      clauses.** Over an analysed `g (x int, y text)`, `explain select g.y,
-      k.b from g join k on g.x = k.a and x = k.a` prints `Hash Cond: ((g.x
-      = k.a) AND (g.x = k.a))` and `rows=1`; PostgreSQL 15.20 prints `Hash
-      Join (cost=27.50..45.14 rows=1000 width=6)`, `Hash Cond: (g.x =
-      k.a)`. With one spelling in the ON and the other in the WHERE the
-      join is unpriced. `drop_redundant_equalities` compares the names as
-      written, where `process_equivalence` compares the resolved columns;
-      resolving a bare name there must respect a CTE's name and an
-      ambiguous one's 42702. The rows are right.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an on equality repeated by its bare name], tests/backlog/test_rp_explain_costs.py::test_plan[an on's bare equality repeated by the where]
-      Backlog-ID: RP-1638
 
 ## Found while working RP-1361 (2026-12-01)
 
 Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
-- [ ] **A rule action's missing function, type or operator is
-      accepted.** `create rule r as on insert to t do instead select
-      nosuchfn(1)` is 42883 `function nosuchfn(integer) does not exist` at
-      the call on PostgreSQL, with its HINT; `1::nosuchtype` is 42704 and
-      `1 === 2` is 42883, each at its name or operator. Here each answers
-      `CREATE RULE`. The analysis (`nodetostring`'s `func.rs`, `types.rs`,
-      `oper.rs`) still returns `unsupported` for a name it cannot find, so
-      the statement goes ahead; RP-1361 made a missing relation or column
-      refuse. `func_get_detail`'s errors need their DETAIL and HINT
-      (`ParseFuncOrColumn`, `op_error`), and the user rows of `pg_proc`,
-      `pg_type` and `pg_operator` need checking for completeness first (the
-      built-in `pg_proc` rows match but for
-      `binary_upgrade_set_next_attribute_versions`).
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_rule_action_missing_function_type_operator
-      Backlog-ID: RP-1644
 
-- [ ] **WITH RECURSIVE does not see a later item that is not recursive.** `with
-      recursive a1 as (select * from a2), a2 as (select 1 as q) select q
-      from a1` is one row on PostgreSQL, which sorts the items by what they
-      refer to (`makeDependencyGraph`); here it is 42P01 `relation "a2"
-      does not exist`. The analysis already sorts them
-      (`cte_walk::dependency_order`); the planner does not.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_with_recursive_forward_reference
-      Backlog-ID: RP-1646
 - [ ] **A view over a temporary table is made permanent.** `create temp
       table tt(p int); create view v as select p from tt` makes a temporary
       view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a
@@ -6892,24 +6849,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
 C.UTF-8).
 
-- [ ] **`LIKE` and `ILIKE` are wrong for a text holding a newline.** Over the
-      rows 1 `E'a\nb'`, 2 `'a b'` and 3 `E'a b\n'`, PostgreSQL 15.20 answers
-      `t like '%b'`, `t like 'a_b'` and `t ilike 'A%B'` with 1 and 2, and
-      `t not like '%b'` with 3; here 2 and 3, and 1. So a multi-line value
-      is missed and one ending in a newline wrongly found, in a WHERE and
-      in an expression (`select E'a\nb' like '%b%'` is false here), except
-      that `E'a\n' like 'a'` is right in an expression. `%` and `_`
-      match any character in PostgreSQL's `MatchText`, and the pattern
-      spans the whole text. `like_to_regex` writes them as `.*` and `.`,
-      which stop at a newline, and ends the pattern with `$`, which the
-      `$regex` filter reads as PCRE (RP-1235 was the same `$` for `~`, fixed
-      by spelling it `\z`, `regex_flavour::end_anchors`). The
-      lowered regex also reaches `ScanPattern` and the storage layer's
-      prefix scan, so a new spelling (`(?s)`, `\z`) has to keep those
-      reading its fixed prefix; `like_match::like_match` is already the port
-      of `MatchText` for the per-row path.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_like_matches_across_a_newline
-      Backlog-ID: RP-1709
 - [ ] **`pg_views` lists no system view.** PostgreSQL 15.20 has a row for
       each of the 140 views of `pg_catalog` and `information_schema`, its
       definition `pg_get_viewdef`'s; here only the database's own views

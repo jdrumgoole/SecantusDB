@@ -31317,6 +31317,13 @@ impl PgHandler {
                             },
                         );
                         row.insert(f("pronargs"), Bson::Int32(types.len() as i32));
+                        // How many input parameters have a default: they
+                        // are the last ones (`interpret_function_parameter_list`).
+                        let ndefaults = d
+                            .get_array("param_defaults")
+                            .map(|a| a.iter().filter(|v| !matches!(v, Bson::Null)).count())
+                            .unwrap_or(0);
+                        row.insert(f("pronargdefaults"), Bson::Int32(ndefaults as i32));
                         row.insert(
                             f("prorettype"),
                             Bson::Int64(type_oid(d.get_str("return_tag").unwrap_or("void"))),
