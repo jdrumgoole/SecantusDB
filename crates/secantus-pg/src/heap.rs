@@ -626,7 +626,6 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
         {
             0
         }
-        S::CreateView { .. } => 2,
         _ if counts_its_steps(stmt) => 0,
         _ => 1,
     }
@@ -649,6 +648,12 @@ pub(crate) fn counts_its_steps(stmt: &secantus_pgplan::Statement) -> bool {
             | S::DropMatView { .. }
             | S::DropSequence { .. }
             | S::DropIndex { .. }
+            | S::AlterTable { .. }
+            | S::CreateView(_)
+            | S::RefreshMatView {
+                concurrent: false,
+                ..
+            }
     )
 }
 

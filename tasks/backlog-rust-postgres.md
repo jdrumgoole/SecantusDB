@@ -5149,22 +5149,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1230.py`, whose expected
 answers all pass on that cluster.
 
-- [ ] **ALTER TABLE, REFRESH MATERIALIZED VIEW and CREATE OR REPLACE VIEW
-      count one command id, whatever they make.** The `cmin` of a row
-      written after a statement in its block is how many times the
-      statement moved the command counter. CREATE TABLE, CREATE TABLE AS,
-      materialized views, sequences, indexes, TRUNCATE, MERGE and the
-      DROPs replay their steps (`command_counter.rs`, RP-1419); the rest
-      of `ddl_command_ids` (heap.rs) still counts one. On PostgreSQL
-      15.20 against here: `alter table t add column b text` on a table
-      with no toast table 5 (1), `add column b int default 1` 3 (1), `add
-      primary key (a)` 3 (1), `alter column a type bigint` 6 (1), `refresh
-      materialized view` 6 (2), and a `create or replace view` that adds
-      a column 3 (2). The fix replays each one's steps in
-      `command_counter.rs`, as `ATRewriteCatalogs`' passes and
-      `refresh_by_heap_swap` make them.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_alter_and_refresh_take_the_command_ids_their_steps_do
-      Backlog-ID: RP-1734
 
 - [ ] **Some of the backend's own DEBUG messages are missing.** Sent: the
       transaction trace (DEBUG5), the Parse and Bind messages (DEBUG2),

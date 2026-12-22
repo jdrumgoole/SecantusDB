@@ -12378,6 +12378,34 @@ fn plan_added_column(
                     "ALTER TABLE ADD COLUMN ... CHECK".into(),
                 ))
             }
+            // `GENERATED ALWAYS AS (expr) STORED`, as CREATE TABLE keeps it:
+            // the rewrite computes it for the rows already there.
+            Ok(CT::ConstrGenerated) => {
+                if let Some(raw) = k.raw_expr.as_ref() {
+                    generated_system_column(raw, table)?;
+                    column.extra.insert("generated", deparse_expr(raw)?);
+                }
+            }
+            // `GENERATED ... AS IDENTITY`: a sequence-backed NOT NULL
+            // column, numbering the rows already there as a serial does.
+            Ok(CT::ConstrIdentity) => {
+                let o = plan_sequence_options(&k.options)?;
+                if o != SequenceOptions::default() {
+                    return Err(Error::Unsupported(
+                        "ALTER TABLE ADD COLUMN ... AS IDENTITY (sequence options)".into(),
+                    ));
+                }
+                column.identity = Some(
+                    if k.generated_when == "a" {
+                        "always"
+                    } else {
+                        "by_default"
+                    }
+                    .to_string(),
+                );
+                column.nullable = false;
+                column.sequence = Some(format!("{table}_{}_seq", cd.colname));
+            }
             _ => {}
         }
     }

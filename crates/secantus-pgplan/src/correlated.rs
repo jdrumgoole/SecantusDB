@@ -3355,6 +3355,13 @@ pub(crate) fn call_user_function(
     }
 }
 
+/// Is a DEFAULT, kept as SQL, volatile (`contain_volatile_functions`): an
+/// ADD COLUMN with one fills the rows by a rewrite, where any other is
+/// stored once as `attmissingval` (RP-1734).
+pub fn default_sql_is_volatile(sql: &str) -> bool {
+    crate::enum_order::parse_expr(&format!("SELECT {sql}")).is_some_and(|n| has_volatile_call(&n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

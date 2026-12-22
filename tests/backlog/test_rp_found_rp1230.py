@@ -574,10 +574,10 @@ def test_each_ddl_step_moves_the_command_counter(wire: Wire) -> None:
     assert got == {sql: str(n) for sql, n in _COMMAND_IDS_1419.items()}
 
 
-@pytest.mark.backlog("RP-1734")
+@pytest.mark.backlog_fixed("RP-1734")
 def test_alter_and_refresh_take_the_command_ids_their_steps_do(wire: Wire) -> None:
     """The `cmin` of a row written after each statement in its block, on
-    PostgreSQL 15.20. Here ALTER TABLE counts one whatever it makes, and
+    PostgreSQL 15.20. Here ALTER TABLE counted one whatever it made, and
     REFRESH MATERIALIZED VIEW and CREATE OR REPLACE VIEW two."""
     expected = {
         "alter table r1734 add column b text": "5",
@@ -598,6 +598,99 @@ def test_alter_and_refresh_take_the_command_ids_their_steps_do(wire: Wire) -> No
         got[sql] = wire.value("insert into t1230 values (1) returning cmin")
         wire.run("rollback")
     assert got == expected
+
+
+# ALTER TABLE's subcommands on a table made by the setup, each with the
+# `cmin` the next row in its block takes on PostgreSQL 15.19 (port 5415):
+# a fast default, a rewrite, the indexes and defaults an ALTER TYPE
+# rebuilds, a toast table made, and the changes that change nothing.
+_ALTER_1734 = [
+    ("a int", "add column b int", "1"),
+    ("a int", "add column b int, add column c int", "2"),
+    ("a int", "add column b text, add column c text", "6"),
+    ("a int", "add column b int default random()", "7"),
+    ("a int", "add column b int generated always as (a*2) stored", "7"),
+    ("a int", "add column b text, add column c int default random()", "20"),
+    ("a int", "add column b serial", "10"),
+    ("a int", "add column b int generated always as identity", "9"),
+    ("a int, t text", "add column c int default random()", "15"),
+    ("a int, b int", "alter column a type bigint, alter column b type bigint", "7"),
+    ("a int primary key", "alter column a type bigint", "12"),
+    ("a int, b int unique", "alter column a type bigint", "8"),
+    ("a int, t text", "alter column a type bigint", "14"),
+    ("a int, t text", "alter column t type varchar", "1"),
+    ("a int", "alter column a type text", "18"),
+    ("a int default 1", "alter column a type bigint", "8"),
+    ("a int check (a > 0)", "alter column a type bigint", "8"),
+    ("a int", "alter column a type int", "1"),
+    ("a int not null", "add primary key (a)", "2"),
+    ("a int, b int", "add primary key (a, b)", "4"),
+    ("a int", "add unique (a)", "2"),
+    ("a int", "alter column a drop default", "0"),
+    ("a int default 1", "alter column a drop default", "1"),
+    ("a int default 1", "alter column a set default 2", "2"),
+    ("a int not null", "alter column a set not null", "0"),
+    ("a int not null", "alter column a drop not null", "1"),
+    ("a int", "drop column if exists zz", "0"),
+    ("a int, b int", "drop column b, drop column a", "2"),
+]
+
+
+@pytest.mark.backlog_fixed("RP-1734")
+@pytest.mark.parametrize(("columns", "action", "cmin"), _ALTER_1734)
+def test_each_alter_table_subcommand_takes_its_steps(
+    wire: Wire, columns: str, action: str, cmin: str
+) -> None:
+    """ALTER TABLE counted one command id, whatever its subcommands made."""
+    wire.run("drop table if exists a1734", f"create table a1734 ({columns})")
+    assert wire.run("begin", f"alter table a1734 {action}") == []
+    got = wire.value("insert into t1230 values (1) returning cmin")
+    wire.run("rollback")
+    assert got == cmin
+
+
+@pytest.mark.backlog_fixed("RP-1734")
+def test_refresh_counts_its_toast_table_and_indexes(wire: Wire) -> None:
+    """REFRESH MATERIALIZED VIEW counted two, whatever the view held."""
+    wire.run(
+        "create materialized view mt1734 as select 1 as a, 'x'::text as t",
+        "create materialized view mi1734 as select 1 as a",
+        "create index on mi1734 (a)",
+    )
+    got = []
+    for name in ("mt1734", "mi1734"):
+        wire.run("begin", f"refresh materialized view {name}")
+        got.append(wire.value("insert into t1230 values (1) returning cmin"))
+        wire.run("rollback")
+    assert got == ["14", "8"]
+
+
+@pytest.mark.backlog_fixed("RP-1734")
+def test_add_column_keeps_generated_and_identity(wire: Wire) -> None:
+    """Found working RP-1734: ADD COLUMN dropped a column's GENERATED ...
+    STORED and AS IDENTITY, so both read NULL. PostgreSQL 15.19 computes the
+    one and numbers the other for the rows already there, and keeps both."""
+    wire.run(
+        "drop table if exists g1734",
+        "create table g1734 (a int)",
+        "insert into g1734 values (1)",
+    )
+    assert (
+        wire.run(
+            "alter table g1734 add column b int generated always as (a*2) stored,"
+            " add column c int generated always as identity",
+            "insert into g1734 (a) values (5)",
+        )
+        == []
+    )
+    assert wire.value("select string_agg(concat_ws(',', a, b, c), ';' order by a) from g1734") == (
+        "1,2,1;5,10,2"
+    )
+    assert wire.value(
+        "select string_agg(attname::text || attidentity::text"
+        " || attgenerated::text, ',' order by attnum)"
+        " from pg_attribute where attrelid = 'g1734'::regclass and attnum > 0"
+    ) == ("a,bs,ca")
 
 
 @pytest.mark.backlog_fixed("RP-1420")
