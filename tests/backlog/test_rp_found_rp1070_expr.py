@@ -72,10 +72,11 @@ def test_a_qualified_indexed_expression_reads_its_index(dsn: str) -> None:
     assert plan[1:] == ["  Index Cond: (lower(t) = 'x5'::text)"]
 
 
-@pytest.mark.backlog("RP-1793")
+@pytest.mark.backlog_fixed("RP-1793")
 def test_a_pattern_over_an_indexed_expression_reads_its_statistics(dsn: str) -> None:
     """`lower(t) like 'x1%'` is estimated from the statistics ANALYZE keeps
-    of the indexed `lower(t)`: 1,111 rows on 15.20, an unpriced scan here."""
+    of the indexed `lower(t)`: 1,111 rows on 15.20. It was an unpriced
+    scan, the pattern not read as the index expression's (RP-1793)."""
     plan = _plan(
         dsn,
         "create index {t}_l on {t}(lower(t))",

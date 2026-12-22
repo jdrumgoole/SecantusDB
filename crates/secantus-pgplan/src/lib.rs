@@ -59254,6 +59254,14 @@ fn where_patterns(where_clause: &pg_query::protobuf::Node, def: &TableDef) -> Ve
             _ => {}
         }
     }
+    // A pattern match of an indexed expression is one of its hidden field,
+    // which carries the statistics ANALYZE kept of the expression, as the
+    // filter reads it (`expr_where`, RP-1793).
+    let rewritten = expr_where::rewrite(where_clause, def);
+    let (where_clause, def) = match &rewritten {
+        Some((w, d)) => (w, d),
+        None => (where_clause, def),
+    };
     let mut out = Vec::new();
     walk(where_clause, def, &mut out);
     out
