@@ -520,6 +520,52 @@ impl PgHandler {
             })
     }
 
+    /// `pg_views`' rows for the views `initdb` makes in `pg_catalog` and
+    /// `information_schema` (RP-1710), each owned by the bootstrap superuser
+    /// and defined as `pg_get_viewdef(oid)` prints it. A view whose stored
+    /// query cannot be printed is left out, as PostgreSQL would refuse the
+    /// whole scan rather than show a wrong definition.
+    pub(crate) fn system_view_rows(&self, f: &dyn Fn(&str) -> String) -> Vec<bson::Document> {
+        let Ok(queries) = self.system_view_queries() else {
+            return Vec::new();
+        };
+        let Ok(data) = self.system_rule_catalog() else {
+            return Vec::new();
+        };
+        let names = Catalog::new(data.clone());
+        let owner = self.bootstrap_superuser();
+        let printing = std::cell::OnceCell::new();
+        let style = secantus_pgplan::nodetostring::deparse::Style {
+            pretty: false,
+            wrap: 0,
+        };
+        let mut oids: Vec<u32> = queries.keys().copied().collect();
+        oids.sort_unstable();
+        oids.into_iter()
+            .filter_map(|oid| {
+                let rel = names.rel(oid)?;
+                let schema = names.namespace_name(rel.nsp)?;
+                let text = match self.system_viewdef(i64::from(oid), style, &printing) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        eprintln!(
+                            "secantusd-pg: pg_views has no row for system view {}: {e:?}",
+                            rel.name
+                        );
+                        return None;
+                    }
+                };
+                let mut d = bson::Document::new();
+                d.insert(f("schemaname"), schema);
+                d.insert(f("viewname"), rel.name.as_str());
+                d.insert(f("viewowner"), owner.as_str());
+                d.insert(f("definition"), text);
+                Some(d)
+            })
+            .collect()
+    }
+
     /// The session's temporary namespace, once it has one.
     fn rule_temp_namespace(&self, cat: &Catalog) -> Option<u32> {
         cat.namespace_oid(&self.temp_schema_name())

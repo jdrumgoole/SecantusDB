@@ -31506,6 +31506,7 @@ impl PgHandler {
                         d.insert(f("definition"), text);
                         Some(d)
                     })
+                    .chain(self.system_view_rows(&f))
                     .collect()
             }
             "pg_matviews" => {

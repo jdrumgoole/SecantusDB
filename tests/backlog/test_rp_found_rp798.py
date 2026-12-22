@@ -176,7 +176,7 @@ def test_like_matches_across_a_newline(conn: psycopg.Connection) -> None:
     }
 
 
-@pytest.mark.backlog("RP-1710")
+@pytest.mark.backlog_fixed("RP-1710")
 def test_pg_views_lists_the_system_views(conn: psycopg.Connection) -> None:
     got = _answer(
         conn,

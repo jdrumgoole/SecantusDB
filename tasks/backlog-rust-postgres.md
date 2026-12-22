@@ -6897,14 +6897,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
 C.UTF-8).
 
-- [ ] **`pg_views` lists no system view.** PostgreSQL 15.20 has a row for
-      each of the 140 views of `pg_catalog` and `information_schema`, its
-      definition `pg_get_viewdef`'s; here only the database's own views
-      (`catalog_rows`' `"pg_views"` arm reads `VIEW_COLLECTION` alone, and
-      names every schema `public`). `PgHandler::system_viewdef` now prints
-      the definitions.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_pg_views_lists_the_system_views
-      Backlog-ID: RP-1710
 - [ ] **`pg_get_viewdef` of a user view over `generate_series(1, <int2
       column>)` is as written.** For `select c.relname, g.n from pg_class c,
       generate_series(1, c.relnatts) g(n)` PostgreSQL 15.20 prints `LATERAL
