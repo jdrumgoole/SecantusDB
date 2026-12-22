@@ -1,7 +1,7 @@
 """RP-1353's mixed arrays, and the tests of the divergences found while
 working it (a view column over an array of a domain had no `pg_attribute`
-row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623, RP-1625, RP-1626 and RP-1627; open:
-RP-1624 and RP-1628.
+row). Fixed with it: RP-1620, RP-1621 and RP-1622, then RP-1623 to
+RP-1627; open: RP-1628.
 
 The expected answers were measured on 2026-12-01 on a private, freshly
 initdb'd PostgreSQL 15.20 cluster, over `_SETUP`.
@@ -211,8 +211,8 @@ def test_view_columns_of_domain_elements_and_inner_views(conn: psycopg.Connectio
     ]
 
 
-# PostgreSQL keeps the first side's type; here both are 42804.
-@pytest.mark.backlog("RP-1624")
+# PostgreSQL keeps the first side's type; here both were 42804.
+@pytest.mark.backlog_fixed("RP-1624")
 def test_union_of_a_domain_array_and_its_base_array(conn: psycopg.Connection) -> None:
     got = [
         _view(conn, "select ad as x from u1353 union all select a from u1353"),
@@ -228,6 +228,26 @@ def test_union_of_a_domain_array_and_its_base_array(conn: psycopg.Connection) ->
             "SELECT u1353.a AS x FROM u1353 UNION ALL SELECT u1353.ad AS x FROM u1353;",
         ),
     ]
+
+
+# A side converted to an array of a domain has each element checked
+# against the domain's CHECK (PostgreSQL 15.20: 23514), and the first
+# side's type stands, so `int[] UNION dpos[]` returns the rows unchecked.
+@pytest.mark.backlog_fixed("RP-1624")
+def test_union_into_a_domain_array_checks_its_elements(conn: psycopg.Connection) -> None:
+    conn.execute("create table w1624 (ap dpos1353[], a int[])")
+    try:
+        conn.execute("insert into w1624 values (array[1]::dpos1353[], array[2, -1])")
+        got = conn.execute(
+            "select x::text from (select a x from w1624 union all select ap from w1624) s"
+        ).fetchall()
+        assert got == [("{2,-1}",), ("{1}",)]
+        with pytest.raises(psycopg.errors.CheckViolation, match="dpos1353_check"):
+            conn.execute(
+                "select x::text from (select ap x from w1624 union all select a from w1624) s"
+            ).fetchall()
+    finally:
+        conn.execute("drop table w1624")
 
 
 # `anycompatiblearray` reduced the domain to its base; it was `dint1353[]`.

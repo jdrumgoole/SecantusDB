@@ -4912,16 +4912,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1353.py`.
 
-- [ ] **A set operation of a domain's array and its base's array is
-      refused.** `select ad from u union all select a from u` is `dint[]`
-      on PostgreSQL 15.20, and `integer[]` with the sides swapped
-      (`select_common_type` keeps the first of two types that coerce each
-      way); here both are 42804 `UNION types dint[] and integer[] cannot
-      be matched`. `unify_set_op_type` judges an array by its element's
-      oid, not its element's base. The rows need `coerce_array_to`, or an
-      element the domain's CHECK refuses is returned.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_union_of_a_domain_array_and_its_base_array
-      Backlog-ID: RP-1624
 - [ ] **A `VALUES` list is evaluated whole, past a LIMIT.**
       `select x from (values (1::dpos), ((-1)::dpos)) v(x) limit 1` is `1`
       on PostgreSQL 15.20, whose Values Scan evaluates each row as it is
