@@ -6094,18 +6094,6 @@ a bare expression. The gap tests are in
       Verify: none -- an intermittent start stall under load, not reproduced; tests/test_rust_pgserver_slice.py::_Server's start deadline is the check
       Backlog-ID: RP-1136
 
-## Found while working RP-1293 (2026-12-03)
-
-- [ ] **`integer = text` is not refused as an undefined operator in a row
-      comparison, an IN list or `= ANY(array)`.** PostgreSQL 15.20 has no
-      such operator: `select row(1,2) = row(1, 'x'||1)` is 42883 at 17,
-      `where a in (1, 'x' || 'y')` and `where a = any(array['x'||'y'])`
-      42883 at 26. Here the row comparison is 0A000 ("comparing int32 with
-      string using = is not supported yet"), the IN list casts the text to
-      integer (22P02), and `= ANY` compares and returns no row.
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_integer_equals_text_is_an_undefined_operator
-      Backlog-ID: RP-1843
-
 ## Found while working RP-1104 (2026-11-27)
 
 - [ ] **A GROUP BY over a join with no constant fixing its key is an
