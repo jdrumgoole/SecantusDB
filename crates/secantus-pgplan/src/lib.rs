@@ -45943,6 +45943,21 @@ pub fn render_time_from_micros(micros: i64) -> String {
     }
 }
 
+/// Microseconds since 2000-01-01 as a `timestamp` (`zoned`: a
+/// `timestamptz`) prints in the session's `DateStyle` and zone
+/// (`timestamp_out` / `timestamptz_out`), the infinities as their words.
+pub fn session_timestamp_text(micros: i64, zoned: bool) -> String {
+    let ds = session_datestyle();
+    match micros {
+        i64::MAX => "infinity".to_string(),
+        i64::MIN => "-infinity".to_string(),
+        _ if zoned => {
+            render_timestamptz_styled(micros + 946_684_800 * 1_000_000, &session_timezone(), &ds)
+        }
+        _ => render_timestamp_styled(&render_timestamp_from_pg_micros(micros), &ds),
+    }
+}
+
 /// Microseconds since 2000-01-01 as PostgreSQL's `timestamp` text.
 pub fn render_timestamp_from_pg_micros(micros: i64) -> String {
     match micros {

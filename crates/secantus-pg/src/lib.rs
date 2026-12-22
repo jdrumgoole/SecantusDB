@@ -23872,6 +23872,7 @@ impl PgHandler {
                 _ => None,
             })
             .unwrap_or(-1);
+        let sampled = values;
         let values: Option<Vec<hashagg::Sampled>> = values
             .iter()
             .map(|v| Self::analyze_sample(c, *v, computed))
@@ -23937,6 +23938,33 @@ impl PgHandler {
                 entry.insert("histogram", hist);
                 if let Some(c) = slots.correlation {
                     entry.insert("correlation", f64::from(c));
+                }
+                // A numeric's key is its value whatever its scale (`1.50 =
+                // 1.5`), so the text of the datum each slot value is kept
+                // as: the first sampled with that key (`compare_scalars`
+                // breaks ties by sample position).
+                if matches!(
+                    c.pg_type.trim_start_matches("pg_catalog."),
+                    "numeric" | "decimal"
+                ) {
+                    let wanted: std::collections::HashSet<&[u8]> = slots
+                        .mcv
+                        .iter()
+                        .map(|(k, _)| k.as_slice())
+                        .chain(slots.histogram.iter().map(Vec::as_slice))
+                        .collect();
+                    let mut shown: Vec<Bson> = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for (v, s) in sampled.iter().zip(values.iter()) {
+                        if let (Some(v), Some((k, _))) = (v, s) {
+                            if wanted.contains(k.as_slice()) && seen.insert(k.clone()) {
+                                if let Some(t) = secantus_pgplan::numeric::numeric_operand_text(v) {
+                                    shown.push(Bson::Array(vec![bin(k), Bson::String(t)]));
+                                }
+                            }
+                        }
+                    }
+                    entry.insert("shown", shown);
                 }
                 // `compute_array_stats`' element slots, over the arrays the
                 // scalar stats compared.

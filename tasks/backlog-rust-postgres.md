@@ -6979,26 +6979,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side keyed by a partial index its where implies]
       Backlog-ID: RP-1950
 
-## Found while working RP-1416 (2026-12-03)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8. The gap
-test is in `tests/backlog/test_rp_found_rp1416.py`.
-
-- [ ] **`pg_stats` has no row for a timestamp or numeric column.** After
-      `analyze m` over `m (c numeric, d timestamp, f float8)` of 1,000 rows
-      (ten values each), PostgreSQL's `pg_stats` has a row per column:
-      `c` with `avg_width` 4, `n_distinct` 10 and `most_common_vals`
-      `{0,...,9}`, `d` with 8, 10 and the ten instants. Here only `f` has
-      one. ANALYZE records both columns' statistics, which the planner
-      reads (RP-1416), but `statistic::operators` names no `=` / `<` for
-      `numeric` (1752 / 1754), `timestamp` (2060 / 2062) or `timestamptz`
-      (1320 / 1322), so `statistic_row` shows none; showing them needs
-      `value_of` to render a key back: a timestamp's in the session's
-      DateStyle and TimeZone, a numeric's with the scale of the value
-      ANALYZE kept, which its key (`numeric_sort_key`) does not hold.
-      Verify: tests/backlog/test_rp_found_rp1416.py::test_pg_stats_has_a_row_for_timestamp_and_numeric_columns
-      Backlog-ID: RP-1969
-
 ## Found while working RP-1429 (2026-12-03)
 
 - [ ] **A user function's call in an EXPLAIN qual prints `(...)`, or not
