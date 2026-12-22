@@ -6897,24 +6897,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
 C.UTF-8).
 
-- [ ] **`LIKE` and `ILIKE` are wrong for a text holding a newline.** Over the
-      rows 1 `E'a\nb'`, 2 `'a b'` and 3 `E'a b\n'`, PostgreSQL 15.20 answers
-      `t like '%b'`, `t like 'a_b'` and `t ilike 'A%B'` with 1 and 2, and
-      `t not like '%b'` with 3; here 2 and 3, and 1. So a multi-line value
-      is missed and one ending in a newline wrongly found, in a WHERE and
-      in an expression (`select E'a\nb' like '%b%'` is false here), except
-      that `E'a\n' like 'a'` is right in an expression. `%` and `_`
-      match any character in PostgreSQL's `MatchText`, and the pattern
-      spans the whole text. `like_to_regex` writes them as `.*` and `.`,
-      which stop at a newline, and ends the pattern with `$`, which the
-      `$regex` filter reads as PCRE (RP-1235 was the same `$` for `~`, fixed
-      by spelling it `\z`, `regex_flavour::end_anchors`). The
-      lowered regex also reaches `ScanPattern` and the storage layer's
-      prefix scan, so a new spelling (`(?s)`, `\z`) has to keep those
-      reading its fixed prefix; `like_match::like_match` is already the port
-      of `MatchText` for the per-row path.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_like_matches_across_a_newline
-      Backlog-ID: RP-1709
 - [ ] **`pg_views` lists no system view.** PostgreSQL 15.20 has a row for
       each of the 140 views of `pg_catalog` and `information_schema`, its
       definition `pg_get_viewdef`'s; here only the database's own views

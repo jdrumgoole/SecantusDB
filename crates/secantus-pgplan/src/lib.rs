@@ -57333,6 +57333,12 @@ fn scalar_filter(def: &TableDef, field: &str, mql_op: &str, value: Bson) -> Docu
 ///
 /// Anchored at both ends because SQL's `LIKE` matches the WHOLE string, unlike
 /// `~`, which matches anywhere.
+///
+/// `%` and `_` match any character, a newline included, as in PostgreSQL's
+/// `MatchText`: hence `(?s:...)`, scoped so the planner's and the storage
+/// layer's literal-prefix readers still stop at it. The end is `\z`, not
+/// `$`: a `$regex` filter is compiled as PCRE, whose `$` also matches before
+/// a final newline (RP-1709, as RP-1235 was for `~`).
 fn like_to_regex(pattern: &str, escape: Option<char>) -> Result<String> {
     let mut out = String::from("^");
     let mut chars = pattern.chars();
@@ -57352,12 +57358,12 @@ fn like_to_regex(pattern: &str, escape: Option<char>) -> Result<String> {
             continue;
         }
         match c {
-            '%' => out.push_str(".*"),
-            '_' => out.push('.'),
+            '%' => out.push_str("(?s:.*)"),
+            '_' => out.push_str("(?s:.)"),
             other => out.push_str(&regex_escape(other)),
         }
     }
-    out.push('$');
+    out.push_str("\\z");
     Ok(out)
 }
 
@@ -62117,6 +62123,22 @@ fn schema_elements(
 #[cfg(test)]
 mod like_any_tests {
     use super::*;
+
+    /// `%` and `_` match a newline and the pattern spans the whole text,
+    /// as PostgreSQL's `MatchText` has it, in the
+    /// `regex` crate (the `$regex` filter's PCRE: the RP-1709 gap test).
+    #[test]
+    fn like_regex_spans_newlines_to_the_end() {
+        let re = like_to_regex("a_b%", Some('\\')).unwrap();
+        assert_eq!(re, r"^a(?s:.)b(?s:.*)\z");
+        let one = |subject: &str, pattern: &str| {
+            let re = regex::Regex::new(&like_to_regex(pattern, Some('\\')).unwrap()).unwrap();
+            re.is_match(subject)
+        };
+        assert!(one("a\nb", "%b"));
+        assert!(one("a\nb", "a_b"));
+        assert!(!one("a b\n", "%b"));
+    }
 
     /// `x LIKE ANY (array)` compares each element with `~~` by name, which
     /// the ANY evaluator reaches through `eval_binary`.
