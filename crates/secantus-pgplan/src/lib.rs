@@ -9661,23 +9661,154 @@ fn check_routine_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()>
             }
         }
     }
-    if f.is_procedure {
-        return Ok(());
-    }
-    if let Some(tn) = f.return_type.as_ref() {
-        if let Some(t) = routine_type_missing(tn)? {
-            return Err(Error::UndefinedObject(format!(
-                "type \"{t}\" does not exist"
-            )));
+    if !f.is_procedure {
+        if let Some(tn) = f.return_type.as_ref() {
+            if let Some(t) = routine_type_missing(tn)? {
+                return Err(Error::UndefinedObject(format!(
+                    "type \"{t}\" does not exist"
+                )));
+            }
+            if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
+                return Err(Error::Sqlstate(
+                    "42P13",
+                    format!("SQL function cannot return shell type {t}"),
+                ));
+            }
         }
-        if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
-            return Err(Error::Sqlstate(
-                "42P13",
-                format!("SQL function cannot return shell type {t}"),
-            ));
+    }
+    if routine_language(f).as_deref() == Some("plpgsql") {
+        plpgsql_validate_types(f)?;
+    }
+    Ok(())
+}
+
+/// `plpgsql_validator`'s type checks (RP-1860), run on the made function:
+/// first its result (`prorettype`: the declared one, else a single OUT
+/// column's; several are `record`), which may be a pseudo-type only when
+/// it is `trigger`, `event_trigger`, `record`, `void` or polymorphic; then
+/// every argument of any mode (`get_func_arg_info`), which may be one only
+/// when polymorphic or `record`. A shell is a pseudo-type (`typtype` `p`)
+/// to both. 0A000 names the type as `format_type_be` does.
+fn plpgsql_validate_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()> {
+    let params: Vec<&pg_query::protobuf::FunctionParameter> = f
+        .parameters
+        .iter()
+        .filter_map(|p| match p.node.as_ref()? {
+            N::FunctionParameter(fp) => Some(&**fp),
+            _ => None,
+        })
+        .collect();
+    use pg_query::protobuf::FunctionParameterMode as M;
+    let outs: Vec<_> = params
+        .iter()
+        .filter(|fp| {
+            matches!(
+                M::try_from(fp.mode),
+                Ok(M::FuncParamOut | M::FuncParamInout | M::FuncParamTable)
+            )
+        })
+        .collect();
+    let result = if f.is_procedure {
+        None
+    } else if let Some(tn) = f.return_type.as_ref() {
+        Some(tn)
+    } else if outs.len() == 1 {
+        outs[0].arg_type.as_ref()
+    } else {
+        None
+    };
+    if let Some(tn) = result {
+        if let Some((name, pseudo)) = routine_pseudo_type(tn) {
+            let allowed = matches!(
+                pseudo,
+                Some("trigger" | "event_trigger" | "record" | "void")
+            ) || pseudo.is_some_and(is_polymorphic_pseudo);
+            if !allowed {
+                return Err(Error::Sqlstate(
+                    "0A000",
+                    format!("PL/pgSQL functions cannot return type {name}"),
+                ));
+            }
+        }
+    }
+    for fp in params {
+        if let Some((name, pseudo)) = fp.arg_type.as_ref().and_then(routine_pseudo_type) {
+            if !(pseudo == Some("record") || pseudo.is_some_and(is_polymorphic_pseudo)) {
+                return Err(Error::Sqlstate(
+                    "0A000",
+                    format!("PL/pgSQL functions cannot accept type {name}"),
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// `IsPolymorphicType`.
+fn is_polymorphic_pseudo(t: &str) -> bool {
+    matches!(
+        t,
+        "anyelement"
+            | "anyarray"
+            | "anynonarray"
+            | "anyenum"
+            | "anyrange"
+            | "anymultirange"
+            | "anycompatible"
+            | "anycompatiblearray"
+            | "anycompatiblenonarray"
+            | "anycompatiblerange"
+            | "anycompatiblemultirange"
+    )
+}
+
+/// A routine's type when it is a pseudo-type (`typtype` `p`): its name as
+/// `format_type_be` prints it, and the built-in's bare name (`None` for a
+/// shell type, which is one too).
+fn routine_pseudo_type(
+    tn: &pg_query::protobuf::TypeName,
+) -> Option<(String, Option<&'static str>)> {
+    if tn.pct_type {
+        return None;
+    }
+    let parts = type_name_parts(tn);
+    let array = !tn.array_bounds.is_empty();
+    let bare = match parts.as_slice() {
+        [b] => b.as_str(),
+        [s, b] if s == "pg_catalog" => b.as_str(),
+        _ => "",
+    };
+    let printed = if array {
+        format!("{bare}[]")
+    } else {
+        bare.to_string()
+    };
+    if !bare.is_empty() {
+        let quoted = format!("\"{printed}\"");
+        if let Some((_, name)) = pgtypes::PSEUDO_TYPES
+            .iter()
+            .find(|(_, n)| *n == printed || *n == quoted)
+        {
+            let base = name.trim_matches('"');
+            return Some((name.to_string(), (!array).then_some(base)));
+        }
+    }
+    if array || !is_shell_type_ref(&parts) {
+        return None;
+    }
+    let name = match parts.as_slice() {
+        [b] => b.clone(),
+        [s, b] => {
+            let k = pgtypes::user_type_key(b);
+            if schemas::type_schema_of(&k).as_deref() == Some(s.as_str()) {
+                b.clone()
+            } else {
+                format!("{s}.{b}")
+            }
+        }
+        _ => return None,
+    };
+    Some((name, None))
 }
 
 /// One parameter's type, as `interpret_function_parameter_list` checks

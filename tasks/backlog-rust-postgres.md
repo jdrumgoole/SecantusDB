@@ -6909,21 +6909,6 @@ Measured against PostgreSQL 15.20 (port 5415).
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1220.py`.
 
-- [ ] **A PL/pgSQL function takes or returns a pseudo-type.** `create
-      function f(cstring) returns int language plpgsql as 'begin return
-      1; end'` makes the function, as does `returns cstring`, and a shell
-      type (whose `typtype` is `p`) passes the same way; on PostgreSQL
-      15.20 each is 0A000 `PL/pgSQL functions cannot accept type cstring`
-      / `cannot return type cstring` (`plpgsql_validator`: a pseudo-type
-      argument only when polymorphic, a pseudo-type result only for
-      `trigger`, `event_trigger`, `record`, `void` or a polymorphic one).
-      A shell is first a NOTICE 42809
-      `argument type s.c is only a shell` (`return type ...` for the
-      result) from `interpret_function_parameter_list` /
-      `compute_return_type`, which the planner has no way to send.
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_plpgsql_function_refuses_a_pseudo_type
-      Backlog-ID: RP-1860
-
 ## Found while working RP-1358 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed

@@ -527,9 +527,9 @@ def test_a_shells_array_is_no_routine_type(dsn: str) -> None:
     assert got[3] == ("42704", 'type "s1220.c[]" does not exist', None, None)
 
 
-@pytest.mark.backlog("RP-1860")
+@pytest.mark.backlog_fixed("RP-1860")
 def test_plpgsql_function_refuses_a_pseudo_type(dsn: str) -> None:
-    """A PL/pgSQL function takes or returns no pseudo-type but a
+    """A PL/pgSQL function took or returned no pseudo-type but a
     polymorphic one (and `void`, `record` or a trigger as its result)."""
     got = answers(
         dsn,
@@ -546,6 +546,39 @@ def test_plpgsql_function_refuses_a_pseudo_type(dsn: str) -> None:
     assert got[0] == ("0A000", "PL/pgSQL functions cannot accept type cstring", None, None)
     assert got[1] == ("0A000", "PL/pgSQL functions cannot return type cstring", None, None)
     assert got[3] == ("0A000", "PL/pgSQL functions cannot accept type s1220.c", None, None)
+
+
+@pytest.mark.backlog_fixed("RP-1860")
+def test_plpgsql_pseudo_type_matrix(dsn: str) -> None:
+    """`plpgsql_validator` checked the result first, then every argument of
+    any mode, and let `record` and polymorphic arguments through (PostgreSQL
+    15.20's answers)."""
+    body = " language plpgsql as 'begin return null; end'"
+    got = answers(
+        dsn,
+        [
+            'create function s1220.m1(x "any") returns int' + body,
+            "create function s1220.m2(out x cstring)" + body,
+            "create function s1220.m3(out x void)" + body,
+            "create function s1220.m4(x int, out y int, out z cstring)" + body,
+            "create function s1220.m5() returns table(a cstring)" + body,
+            "create function s1220.m6(x record[]) returns int" + body,
+            "create function s1220.m7(x record) returns int" + body,
+            "create function s1220.m8(x anyelement) returns int" + body,
+            "create function s1220.m9() returns trigger" + body,
+            "create procedure s1220.m10(x cstring) language plpgsql as 'begin end'",
+        ],
+    )
+    assert got[:6] == [
+        ("0A000", 'PL/pgSQL functions cannot accept type "any"', None, None),
+        ("0A000", "PL/pgSQL functions cannot return type cstring", None, None),
+        ("0A000", "PL/pgSQL functions cannot accept type void", None, None),
+        ("0A000", "PL/pgSQL functions cannot accept type cstring", None, None),
+        ("0A000", "PL/pgSQL functions cannot return type cstring", None, None),
+        ("0A000", "PL/pgSQL functions cannot accept type record[]", None, None),
+    ]
+    assert got[6:9] == ["CREATE FUNCTION"] * 3
+    assert got[9] == ("0A000", "PL/pgSQL functions cannot accept type cstring", None, None)
 
 
 @pytest.mark.backlog_fixed("RP-1379")
