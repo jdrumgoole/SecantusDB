@@ -1494,7 +1494,9 @@ impl<'a> Printer<'a> {
             // (PostgreSQL 12+): a name meeting text, or varchar-as-text,
             // stays a name.
             let keep = |t: &str| t == "text" || t == "name";
-            let text_side = |t: &str| matches!(t, "text" | "varchar");
+            // A `char(n)` meets a name through them too, cast to `text`
+            // (`(c)::text >= 'x'::name`, RP-1586).
+            let text_side = |t: &str| matches!(t, "text" | "varchar" | "bpchar");
             // `varchar` meets `char(n)` through `bpchareq`, the varchar
             // side relabelled to `bpchar` (PostgreSQL 15.19, RP-738).
             if l == "varchar" && r == "bpchar" {
@@ -6855,7 +6857,9 @@ fn qual_cost_and_class(
     let classify = |n: &Node, text: &str| -> Option<(f64, Option<Vec<String>>)> {
         // A coercion of the column that is a function call (not varchar's
         // relabelling to text) costs an operator more.
-        if text.starts_with("((") && !text.contains(")::text ") {
+        if text.starts_with("((")
+            && (!text.contains(")::text ") || column_coercions(text, types) > 0)
+        {
             return priced(n, text);
         }
         (|| match n.node.as_ref()? {
@@ -6936,15 +6940,17 @@ fn column_coercions(text: &str, types: &dyn Fn(&str) -> Option<String>) -> usize
         }
         let rest = &text[i + 3..];
         if rest.starts_with("text") && !b.get(i + 7).is_some_and(|c| c.is_ascii_alphanumeric()) {
-            let ty = types(inner.trim_matches('"'));
-            if ty.is_some_and(|t| {
-                !matches!(
-                    base_type(&t).as_str(),
-                    "text" | "varchar" | "character varying" | "bpchar" | "character" | "name"
-                )
-            }) {
-                count += 2;
-            }
+            // `varchar`'s is a relabelling, free; `bpchar`'s and `name`'s
+            // a call (`rtrim1`, `text(name)`), `procost` 1 (RP-1586);
+            // any other type's its output and `text`'s input.
+            count += match types(inner.trim_matches('"'))
+                .map(|t| base_type(&t))
+                .as_deref()
+            {
+                Some("text" | "varchar" | "character varying") | None => 0,
+                Some("bpchar" | "character" | "name") => 1,
+                Some(_) => 2,
+            };
             continue;
         }
         count += 1;

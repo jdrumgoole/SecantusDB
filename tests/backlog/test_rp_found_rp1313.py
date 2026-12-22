@@ -70,7 +70,7 @@ def test_a_bound_parameter_is_read_as_written(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1586")
+@pytest.mark.backlog_fixed("RP-1586")
 def test_a_text_constant_has_no_statistics(dsn: str) -> None:
     """Against `text` the column is cast, an expression with no statistics."""
     plan = _explain(dsn, {"a": _CHAR}, "select b from {a} where c >= 'x19  '::text")
