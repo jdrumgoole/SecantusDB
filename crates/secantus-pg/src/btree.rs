@@ -404,7 +404,7 @@ impl PgHandler {
         let column_type = |field: &str| -> Option<crate::heap::Laid> {
             def.columns
                 .iter()
-                .find(|c| c.field() == field)
+                .find(|c| c.field() == field || (c.pk && c.key_field() == field))
                 .map(|c| crate::heap::Laid::of(&c.pg_type, c.typmod))
         };
         let (mut fields, mut desc, mut nulls_first) = (Vec::new(), Vec::new(), Vec::new());
@@ -414,8 +414,10 @@ impl PgHandler {
         let mut exprs: Option<Vec<secantus_pgplan::ColumnExpr>> = None;
         let mut unique = ix.unique;
         if ix.primary {
+            // A written-`bpchar` key is keyed trimmed in its key field
+            // (RP-693), which a WHERE comparing it reads (RP-1588).
             for c in secantus_pgplan::ordered_pk_columns(def) {
-                fields.push(c.field());
+                fields.push(c.key_field());
                 desc.push(false);
                 nulls_first.push(false);
             }

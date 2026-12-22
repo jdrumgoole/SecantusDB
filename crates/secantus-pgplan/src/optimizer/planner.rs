@@ -196,11 +196,7 @@ pub fn plan_select(
     // Each expression clause filters the rows a path fetches: no index
     // holds an expression this plans (`get_relation_info` declines one),
     // so `cost_qual_eval` charges its operators per row as a qpqual.
-    quals.extend(
-        exprs
-            .iter()
-            .map(|q| (String::new(), Qual::Filter(q.cost_operators()))),
-    );
+    quals.extend(exprs.iter().flat_map(|q| q.cost_quals(pattern)));
 
     let mut info = PlannerInfo {
         rels: vec![None, None],

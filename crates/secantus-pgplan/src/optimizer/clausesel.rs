@@ -1006,7 +1006,7 @@ pub fn expr_clause_selectivity(
     use crate::ExprClause;
     Some(match clause {
         ExprClause::Fixed(s) => *s,
-        ExprClause::Lowered(filter) => lowered(filter)?,
+        ExprClause::Lowered(filter) | ExprClause::Column(filter) => lowered(filter)?,
         ExprClause::Group { quals, negated } => {
             let s = expr_selectivity(quals, tuples, lowered)?;
             if *negated {

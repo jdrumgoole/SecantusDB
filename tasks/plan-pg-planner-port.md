@@ -644,6 +644,23 @@ RP-1797.
 - Left to RP-1937: an operator over constants (`-1.25::numeric(4,1)`,
   `'x'::char(3)::text || 'y'`).
 
+**PR 21 (2026-12-22): a `bpchar` clause run per row is its column's.**
+Closes RP-1588.
+- A clause over a `bpchar` column whose cells keep their blanks runs per
+  row here, and a pattern match of a `char(n)` must see the padded
+  value; on PostgreSQL each is a column's clause, estimated from its
+  statistics. `ExprClause::Column` lowers it for the estimate only, as
+  the column read trimmed (or as its string, for a pattern), and costs
+  it as the filter's own clauses (`ExprQual::cost_quals`), an IN list by
+  its elements, hashed past eight.
+- Found and fixed: a comparison over an indexed such column, or an
+  unsized `bpchar` PRIMARY KEY, reads the key held trimmed in a field of
+  its own (`expr_where`), which had no statistics and no index: the
+  estimate's table now carries each such field with the column's
+  statistics, an index reports it as its key (`key_fields`, the PK's
+  B-tree shape and `cost_indexes`), so `k = 'k5'` is the PK's Index Scan
+  and `d >= 'x19'` a Seq Scan chosen over the index, as on 15.20.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

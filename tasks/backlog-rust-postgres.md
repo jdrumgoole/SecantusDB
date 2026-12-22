@@ -6486,13 +6486,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 
 
 
-- [ ] **A comparison of an unsized `bpchar` column is unpriced.** `d >= 'x19'`
-      (`d bpchar`) prints `(cost=0.00..0.00 rows=0 width=0)`; 15.20 says
-      `(cost=0.00..36.00 rows=981 width=4)`. The cell keeps its blanks, so
-      the WHERE runs per row (`references_blank_keeping_bpchar`) and the
-      estimate has no filter to read.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_range_on_an_unsized_bpchar_is_priced
-      Backlog-ID: RP-1588
 
 - [ ] **Two `char(n)` bounds alike but for their blanks are estimated alike.** `(c >= 'x19  ' and b < 1000) or (c >= 'x19' and b > 1500)` is
       `(cost=0.00..46.00 rows=613)` here and `(cost=0.00..51.00 rows=676)`
