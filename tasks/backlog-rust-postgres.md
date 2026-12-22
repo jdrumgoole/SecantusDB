@@ -4903,13 +4903,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1353.py`.
 
-- [ ] **A `VALUES` list is evaluated whole, past a LIMIT.**
-      `select x from (values (1::dpos), ((-1)::dpos)) v(x) limit 1` is `1`
-      on PostgreSQL 15.20, whose Values Scan evaluates each row as it is
-      fetched; here every row is evaluated first, so it is the second
-      row's 23514.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_values_rows_past_a_limit_are_not_evaluated
-      Backlog-ID: RP-1628
 
 ## Found while working RP-1363 (2026-12-01)
 
