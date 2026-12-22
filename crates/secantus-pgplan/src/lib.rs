@@ -49862,8 +49862,12 @@ fn fts_operator(e: &AExpr, op: &str, lhs: &Bson, rhs: &Bson) -> Option<Result<Bs
         } else {
             fts::to_tsvector(fts::default_config(), &fts::text_of(doc))?
         };
-        let q = if qt == "tsquery" {
+        // An untyped literal is tsquery INPUT (its NOTICE is the
+        // statement's); a tsquery operand is a value, read silently.
+        let q = if qt == "tsquery" && qu {
             fts::parse_query(&fts::text_of(query))?
+        } else if qt == "tsquery" {
+            fts::query_arg(query)?
         } else {
             fts::plainto_tsquery(fts::default_config(), &fts::text_of(query))?
         };

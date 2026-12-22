@@ -466,7 +466,7 @@ def notices_of(dsn: str, statement: str) -> list[str]:
         return seen
 
 
-@pytest.mark.backlog("RP-1783")
+@pytest.mark.backlog_fixed("RP-1783")
 @pytest.mark.parametrize(
     "statement",
     [
@@ -477,5 +477,33 @@ def notices_of(dsn: str, statement: str) -> list[str]:
 )
 def test_planning_a_cast_to_tsquery_sends_no_notice(rp1783_dsn: str, statement: str) -> None:
     """Nothing is executed, so no tsquery is parsed: 15.20 sends no
-    NOTICE. Here the planner parses an empty one, four times."""
+    NOTICE. The planner parsed an empty one, four times."""
     assert notices_of(rp1783_dsn, statement) == []
+
+
+def notices_fetched(dsn: str, statement: str) -> list[str]:
+    """The NOTICEs `statement` sends when its rows are fetched."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        seen: list[str] = []
+        c.add_notice_handler(lambda d: seen.append(d.message_primary or ""))
+        c.execute(statement).fetchall()
+        return seen
+
+
+@pytest.mark.backlog_fixed("RP-1783")
+def test_an_empty_tsquery_value_sends_one_notice_per_cast(rp1783_dsn: str) -> None:
+    """A tsquery VALUE read again (a function's argument, an operand of
+    `@@` or `=`) raises nothing: only the cast that made it does, once per
+    row, as PostgreSQL 15.20 does. Each of these sent two before RP-1783."""
+    with psycopg.connect(rp1783_dsn, autocommit=True) as c:
+        c.execute("drop table if exists w2")
+        c.execute("create table w2 (a int, c text)")
+        c.execute("insert into w2 values (1, ''), (2, 'x')")
+    for statement in [
+        "select numnode(c::tsquery) from w2",
+        "select * from w2 where numnode(c::tsquery) = 1",
+        "select to_tsvector('a') @@ c::tsquery from w2",
+        "select c::tsquery = 'a'::tsquery from w2",
+    ]:
+        seen = notices_fetched(rp1783_dsn, statement)
+        assert seen == ['text-search query doesn\'t contain lexemes: ""'], statement

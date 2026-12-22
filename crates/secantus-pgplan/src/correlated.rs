@@ -2885,9 +2885,15 @@ pub(crate) fn without_calls<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f` with sequence draws and correlated subqueries switched off.
+/// The text-search NOTICEs it raises are dropped too: a probe evaluation
+/// (an argument typed over a sample row, where a text column reads `''`)
+/// is not the statement's, and PostgreSQL plans `numnode(c::tsquery)`
+/// without parsing any tsquery (RP-1783).
 pub(crate) fn without_side_effects<R>(f: impl FnOnce() -> R) -> R {
     let previous = SUPPRESSED.with(|s| s.replace(true));
+    let notices = crate::fts::notices_len();
     let out = f();
+    crate::fts::truncate_notices(notices);
     SUPPRESSED.with(|s| s.set(previous));
     out
 }

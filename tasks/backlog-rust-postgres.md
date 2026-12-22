@@ -4304,16 +4304,6 @@ a regression test.
       RP-423. Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a tsquery constant prints as its output]
       Backlog-ID: RP-1781
-- [ ] **Planning a cast to tsquery sends the empty-query NOTICE.**
-      EXPLAIN or PREPARE of `select * from w where numnode(c::tsquery) =
-      1`, and EXPLAIN of `select numnode(c::tsquery) from w`, send four
-      `text-search query doesn't contain lexemes: ""` NOTICEs, though
-      nothing runs; PostgreSQL 15.20 sends none. Something in planning
-      evaluates the cast over an empty value (`fts::parse_query`'s
-      notice) without discarding its NOTICEs (`fts::truncate_notices`).
-      Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_found_rp423.py::test_planning_a_cast_to_tsquery_sends_no_notice
-      Backlog-ID: RP-1783
 - [ ] **A semi join cheaper unique-ified keeps the semi join's shape.**
       Since RP-411's first slice (2026-11-16) a WHERE that is one
       uncorrelated `col IN (select col from t)` / `= any`, or one `EXISTS`
