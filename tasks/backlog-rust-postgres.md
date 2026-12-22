@@ -6957,21 +6957,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating its nullable side's restriction filters once], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating a filtered subquery's where filters once]
       Backlog-ID: RP-1865
 
-## Found while working RP-1397 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster.
-
-- [ ] **An unknown function over a user range's constructor is reported
-      as the constructor.** With `r` a user range, `select nosuch(r(1,
-      3))` is 42883 `function r(integer, integer) does not exist` at
-      position 18 here; PostgreSQL 15.20 says `function nosuch(r) does
-      not exist` at 8, as both do for `nosuch(int4range(1, 3))` (a
-      misspelt multirange constructor over `r(1, 3)` is the same). The
-      inner call is refused before the outer one is looked up; which of
-      the dozen 42883 sites in `secantus-pgplan` does it is not traced.
-      Verify: tests/backlog/test_rp_found_rp1397.py::test_unknown_function_over_a_user_range_constructor
-      Backlog-ID: RP-1932
-
 ## Found while working RP-1412 (2026-12-03)
 
 - [ ] **A clause a partial index's predicate implies through an operator

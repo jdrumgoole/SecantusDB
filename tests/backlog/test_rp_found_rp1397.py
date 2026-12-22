@@ -16,9 +16,9 @@ import pytest
 from tests.backlog.test_rp_found_rp1222 import check
 
 
-@pytest.mark.backlog("RP-1932")
+@pytest.mark.backlog_fixed("RP-1932")
 def test_unknown_function_over_a_user_range_constructor(rust_pg: Any) -> None:
-    """An unknown function over a user range's constructor is the unknown one."""
+    """An unknown function over a user range's constructor was reported as the unknown one."""
     check(
         rust_pg,
         [

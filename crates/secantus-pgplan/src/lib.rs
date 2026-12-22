@@ -6614,7 +6614,11 @@ fn missing_argument_call(f: &pg_query::protobuf::FuncCall) -> Option<RefusedCall
         })
         .filter(|g| g.funcname.len() == 1)
         .filter_map(|g| match g.funcname[0].node.as_ref() {
-            Some(N::String(s)) if unknown(&s.sval) => Some((g, s.sval.clone())),
+            // A user range's or multirange's constructor is a function of
+            // its schema under the type's name (RP-1932).
+            Some(N::String(s)) if unknown(&s.sval) && range_constructor_type(g).is_none() => {
+                Some((g, s.sval.clone()))
+            }
             _ => None,
         })
         .min_by_key(|(g, _)| g.location)
