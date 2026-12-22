@@ -7034,18 +7034,6 @@ Measured on PostgreSQL 15.20 (port 5415) with the objects of
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_user_function_called_with_named_arguments
       Backlog-ID: RP-1974
 
-- [ ] **A SQL function recursing more than 200 deep is 54001.** `create
-      function urec(int) returns int language sql as 'select case when $1
-      > 0 then urec($1 - 1) else 0 end'`: `select urec(2000)` is 0 in
-      PostgreSQL 15.20, whose `max_stack_depth` of 2MB refuses
-      `urec(10000)` but not `urec(2000)`; here `with_call_depth` refuses
-      past 200 nested user-function calls on every build, with the CONTEXT
-      `SQL function "urec" during inlining` where PostgreSQL's frames are `SQL function "urec"
-      statement 1`. PostgreSQL's limit is the bytes of stack its frames
-      take (`check_stack_depth`), which no fixed count models.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_sql_function_recursing_two_thousand_deep
-      Backlog-ID: RP-1975
-
 ## Found while working RP-1163 (2026-12-04)
 
 - [ ] **A Sort prints a key an inner join's ON equates with an earlier

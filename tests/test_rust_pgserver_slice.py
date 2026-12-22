@@ -16577,6 +16577,74 @@ def test_recursive_functions_and_the_depth_limit(home: Path) -> None:
         assert _fetch(conn, "SELECT 1") == [(1,)]
 
 
+def test_a_recursive_sql_function_is_inlined_every_other_level(home: Path) -> None:
+    """PostgreSQL 15.20's `inline_function` refuses a function the same
+    planning pass is inlining, so a recursive SQL function's levels run as
+    themselves every other level, each with its `statement 1` frame; the
+    54001 is raised inlining a level, inside its caller's startup."""
+    with _Server(home) as server, server.connect() as conn:
+        conn.execute(
+            "CREATE FUNCTION udiv(int) RETURNS int LANGUAGE sql AS "
+            "'SELECT CASE WHEN $1 > 0 THEN udiv($1 - 1) ELSE 1 / $1 END'"
+        )
+        with pytest.raises(psycopg.Error) as ei:
+            conn.execute("SELECT udiv(3)")
+        assert ei.value.sqlstate == "22012"
+        assert ei.value.diag.context == ('SQL function "udiv" statement 1\n' * 2).rstrip()
+        conn.execute(
+            "CREATE FUNCTION urec(int) RETURNS int LANGUAGE sql AS "
+            "'SELECT CASE WHEN $1 > 0 THEN urec($1 - 1) ELSE 0 END'"
+        )
+        conn.execute("SET max_stack_depth = '100kB'")
+        with pytest.raises(psycopg.Error) as ei:
+            conn.execute("SELECT urec(20000)")
+        assert ei.value.sqlstate == "54001"
+        assert ei.value.diag.context.split("\n") == [
+            'SQL function "urec" during inlining',
+            'SQL function "urec" during startup',
+            *['SQL function "urec" statement 1'] * 180,
+        ]
+
+
+@pytest.mark.parametrize(
+    ("setting", "body", "deepest"),
+    [
+        ("1MB", "sql", 3838),
+        ("2MB", "sql", 7694),
+        ("1MB", "plpgsql", 413),
+        ("2MB", "plpgsql", 827),
+    ],
+)
+def test_recursion_stops_where_max_stack_depth_does(
+    home: Path, setting: str, body: str, deepest: int
+) -> None:
+    """The deepest recursion PostgreSQL 15.20 runs at each `max_stack_depth`,
+    by language; one level more is 54001 with its HINT. A fixed 200-call
+    limit refused all of these (RP-1975)."""
+    if body == "sql":
+        ddl = (
+            "CREATE FUNCTION rec(int) RETURNS int LANGUAGE sql AS "
+            "'SELECT CASE WHEN $1 > 0 THEN rec($1 - 1) ELSE 0 END'"
+        )
+    else:
+        ddl = (
+            "CREATE FUNCTION rec(n int) RETURNS int AS $$ BEGIN IF n > 0 THEN "
+            "RETURN rec(n - 1); END IF; RETURN 0; END $$ LANGUAGE plpgsql"
+        )
+    with _Server(home) as server, server.connect() as conn:
+        conn.execute(ddl)
+        conn.execute(f"SET max_stack_depth = '{setting}'")
+        assert _fetch(conn, f"SELECT rec({deepest})") == [(0,)]
+        with pytest.raises(psycopg.Error) as ei:
+            conn.execute(f"SELECT rec({deepest + 1})")
+        assert ei.value.sqlstate == "54001"
+        kb = int(setting[:-2]) * 1024
+        assert ei.value.diag.message_hint == (
+            f'Increase the configuration parameter "max_stack_depth" (currently {kb}kB), '
+            "after ensuring the platform's stack depth limit is adequate."
+        )
+
+
 def test_drop_extension_cascade_drops_dependent_columns(home: Path) -> None:
     """RESTRICT refuses (2BP01); CASCADE drops the columns of the
     extension's types and leaves the rest of the table."""

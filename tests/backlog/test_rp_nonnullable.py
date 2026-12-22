@@ -366,9 +366,10 @@ def test_a_user_function_called_with_named_arguments(conn: psycopg.Connection) -
     assert pg_answer(conn, "select unamed(x => 3)") == ("ok", [(6,)])
 
 
-@pytest.mark.backlog("RP-1975")
+@pytest.mark.backlog_fixed("RP-1975")
 def test_a_sql_function_recursing_two_thousand_deep(conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20, at its default `max_stack_depth` of 2MB, runs it."""
+    """PostgreSQL 15.20, at its default `max_stack_depth` of 2MB, runs it;
+    a fixed 200-call limit refused it here."""
     assert pg_answer(conn, "select urec(2000)") == ("ok", [(0,)])
 
 

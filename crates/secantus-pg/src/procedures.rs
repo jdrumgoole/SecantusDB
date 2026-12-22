@@ -296,25 +296,29 @@ impl PgHandler {
                     .iter()
                     .map(|i| names.get(*i).cloned().unwrap_or_default())
                     .collect();
-                let outcome = self.with_call_depth(|| {
-                    plpgsql_fn::run(
-                        &plpgsql_create_sql(doc),
-                        plpgsql_fn::Invocation {
-                            args: &bound,
-                            arg_types: &types,
-                            trigger: None,
-                            returns_set: false,
-                            out_params: &out_names,
-                            procedure: true,
-                            nonatomic: true,
-                            catalog_row: self.catalog_row(doc),
-                            return_type: None,
-                            compile_key: crate::call_compile_key(&types, Some("default")),
-                        },
-                        &host,
-                    )
-                    .map_err(crate::wire_pl_error)
-                })?;
+                let outcome = self.with_call_depth(
+                    crate::PLPGSQL_CALL_STACK_BYTES,
+                    || crate::RefusedIn::Other,
+                    || {
+                        plpgsql_fn::run(
+                            &plpgsql_create_sql(doc),
+                            plpgsql_fn::Invocation {
+                                args: &bound,
+                                arg_types: &types,
+                                trigger: None,
+                                returns_set: false,
+                                out_params: &out_names,
+                                procedure: true,
+                                nonatomic: true,
+                                catalog_row: self.catalog_row(doc),
+                                return_type: None,
+                                compile_key: crate::call_compile_key(&types, Some("default")),
+                            },
+                            &host,
+                        )
+                        .map_err(crate::wire_pl_error)
+                    },
+                )?;
                 match outcome {
                     plpgsql_fn::Outcome::Value(v) => v,
                     _ => Bson::Null,

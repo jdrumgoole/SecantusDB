@@ -474,25 +474,29 @@ impl PgHandler {
                 args: Vec::new(),
                 row_type: Vec::new(),
             };
-            self.with_call_depth(|| {
-                plpgsql_fn::run(
-                    &crate::plpgsql_create_sql(&doc),
-                    plpgsql_fn::Invocation {
-                        args: &[],
-                        arg_types: &[],
-                        trigger: Some(data),
-                        returns_set: false,
-                        out_params: &[],
-                        procedure: false,
-                        nonatomic: false,
-                        catalog_row: self.catalog_row(&doc),
-                        return_type: None,
-                        compile_key: crate::call_compile_key(&[], None),
-                    },
-                    &PlHost { h: self },
-                )
-                .map_err(crate::wire_pl_error)
-            })?;
+            self.with_call_depth(
+                crate::PLPGSQL_CALL_STACK_BYTES,
+                || crate::RefusedIn::Other,
+                || {
+                    plpgsql_fn::run(
+                        &crate::plpgsql_create_sql(&doc),
+                        plpgsql_fn::Invocation {
+                            args: &[],
+                            arg_types: &[],
+                            trigger: Some(data),
+                            returns_set: false,
+                            out_params: &[],
+                            procedure: false,
+                            nonatomic: false,
+                            catalog_row: self.catalog_row(&doc),
+                            return_type: None,
+                            compile_key: crate::call_compile_key(&[], None),
+                        },
+                        &PlHost { h: self },
+                    )
+                    .map_err(crate::wire_pl_error)
+                },
+            )?;
         }
         Ok(())
     }

@@ -507,25 +507,29 @@ impl PgHandler {
         // `compute_function_hashkey` keys a trigger's compile by its oid.
         let data_key = format!("{}.{}", data.table, data.name);
         let outcome = self.with_transition_tables(trg, || {
-            self.with_call_depth(|| {
-                plpgsql_fn::run(
-                    &source,
-                    plpgsql_fn::Invocation {
-                        args: &[],
-                        arg_types: &[],
-                        trigger: Some(data),
-                        returns_set: false,
-                        out_params: &[],
-                        procedure: false,
-                        nonatomic: false,
-                        catalog_row: self.catalog_row(&doc),
-                        return_type: None,
-                        compile_key: crate::trigger_compile_key(&data_key),
-                    },
-                    &PlHost { h: self },
-                )
-                .map_err(crate::wire_pl_error)
-            })
+            self.with_call_depth(
+                crate::PLPGSQL_CALL_STACK_BYTES,
+                || crate::RefusedIn::Other,
+                || {
+                    plpgsql_fn::run(
+                        &source,
+                        plpgsql_fn::Invocation {
+                            args: &[],
+                            arg_types: &[],
+                            trigger: Some(data),
+                            returns_set: false,
+                            out_params: &[],
+                            procedure: false,
+                            nonatomic: false,
+                            catalog_row: self.catalog_row(&doc),
+                            return_type: None,
+                            compile_key: crate::trigger_compile_key(&data_key),
+                        },
+                        &PlHost { h: self },
+                    )
+                    .map_err(crate::wire_pl_error)
+                },
+            )
         })?;
         let row = match outcome {
             plpgsql_fn::Outcome::Record(r) => r,

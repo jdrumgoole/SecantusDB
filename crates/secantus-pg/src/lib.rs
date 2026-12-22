@@ -1897,9 +1897,29 @@ thread_local! {
 }
 
 thread_local! {
-    /// How deep the user-function calls on this thread are nested, for
-    /// PostgreSQL's `stack depth limit exceeded` on runaway recursion.
-    static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The PostgreSQL stack the user-function calls nested on this thread
+    /// would take, for its `stack depth limit exceeded` on runaway
+    /// recursion: the sum of each level's `*_CALL_STACK_BYTES`.
+    static CALL_STACK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The PostgreSQL stack a call is charged against `max_stack_depth`, by
+/// language: `(each level, once more for the outermost call)`. Fitted to
+/// PostgreSQL 15.20 (RP-1975), where a recursive SQL function ran 3,838
+/// levels at 1MB, 7,694 at 2MB and 15,404 at 4MB, and a recursive PL/pgSQL
+/// one 413, 827 and 1,657; these reproduce all six boundaries exactly.
+pub(crate) const SQL_CALL_STACK_BYTES: (usize, usize) = (272, 4100);
+pub(crate) const PLPGSQL_CALL_STACK_BYTES: (usize, usize) = (2529, 612);
+
+/// Where a call `with_call_depth` refuses would be refused in PostgreSQL.
+pub(crate) enum RefusedIn {
+    /// While the planner inlines it: the CONTEXT frame to give.
+    Inlining(String),
+    /// A SQL function run as itself; when its body calls it again, the
+    /// CONTEXT of a refusal while that call is inlined.
+    SqlRun { calls_self: Option<String> },
+    /// Anything else: no frame of its own.
+    Other,
 }
 
 /// The CREATE text PL/pgSQL's parser needs, rebuilt from a stored function
@@ -2862,6 +2882,31 @@ impl FunctionBody {
 impl Drop for FunctionBody {
     fn drop(&mut self) {
         FUNCTION_BODY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+thread_local! {
+    /// The SQL function bodies running on this thread, outermost first, and
+    /// whether each was inlined into its caller's plan.
+    static INLINE_CHAIN: std::cell::RefCell<Vec<(String, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks a SQL function body on `INLINE_CHAIN` for its duration.
+struct InlineChain;
+
+impl InlineChain {
+    fn enter(key: String, inlined: bool) -> Self {
+        INLINE_CHAIN.with(|c| c.borrow_mut().push((key, inlined)));
+        InlineChain
+    }
+}
+
+impl Drop for InlineChain {
+    fn drop(&mut self) {
+        INLINE_CHAIN.with(|c| {
+            c.borrow_mut().pop();
+        });
     }
 }
 
@@ -19348,34 +19393,69 @@ impl PgHandler {
         Ok(vec![Response::Execution(Tag::new("DROP AGGREGATE"))])
     }
 
-    /// Run `f` one call level deeper, refusing past PostgreSQL's stack
-    /// depth rather than overflowing ours.
-    fn with_call_depth<T>(&self, f: impl FnOnce() -> PgWireResult<T>) -> PgWireResult<T> {
-        let depth = CALL_DEPTH.with(|d| {
-            let v = d.get() + 1;
+    /// Run `f` one call level deeper, charged its language's PostgreSQL stack,
+    /// refusing past `max_stack_depth` rather than overflowing ours.
+    pub(crate) fn with_call_depth<T>(
+        &self,
+        (per_level, outermost): (usize, usize),
+        refused_in: impl FnOnce() -> RefusedIn,
+        f: impl FnOnce() -> PgWireResult<T>,
+    ) -> PgWireResult<T> {
+        let (bytes, used) = CALL_STACK_BYTES.with(|d| {
+            let bytes = per_level + if d.get() == 0 { outermost } else { 0 };
+            let v = d.get() + bytes;
             d.set(v);
-            v
+            (bytes, v)
         });
-        struct Unwind;
+        struct Unwind(usize);
         impl Drop for Unwind {
             fn drop(&mut self) {
-                CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                CALL_STACK_BYTES.with(|d| d.set(d.get().saturating_sub(self.0)));
             }
         }
-        let _unwind = Unwind;
-        if depth > 200 {
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+        let _unwind = Unwind(bytes);
+        // PostgreSQL's `check_stack_depth` refuses when the stack in use
+        // passes `max_stack_depth`. Our frames are not its frames, so each
+        // level is charged what one costs there.
+        let max_kb = self.kb_setting("max_stack_depth", 2048);
+        let limit = max_kb * 1024;
+        // PostgreSQL refuses a recursive SQL function while it inlines a
+        // level, never on a level it runs between two: a run-time level
+        // within one level of the limit goes on, unless its own body calls
+        // the function again, which planning that body inlines -- even in
+        // a CASE branch that never runs -- and which passes the limit.
+        let refused = (used + per_level > limit)
+            .then(refused_in)
+            .and_then(|r| match r {
+                RefusedIn::SqlRun {
+                    calls_self: Some(context),
+                } if used <= limit + per_level => Some(RefusedIn::Inlining(context)),
+                RefusedIn::SqlRun { .. } if used <= limit + per_level => None,
+                r => (used > limit).then_some(r),
+            });
+        if let Some(refused) = refused {
+            let mut info = ErrorInfo::new(
                 "ERROR".into(),
                 "54001".into(),
                 "stack depth limit exceeded".into(),
-            ))));
+            );
+            info.hint = Some(format!(
+                "Increase the configuration parameter \"max_stack_depth\" (currently {max_kb}kB), \
+                 after ensuring the platform's stack depth limit is adequate."
+            ));
+            info.where_context = match refused {
+                RefusedIn::Inlining(context) => Some(context),
+                RefusedIn::SqlRun { .. } | RefusedIn::Other => None,
+            };
+            return Err(PgWireError::UserError(Box::new(info)));
         }
-        // Keep at least 1 MiB free for this level, moving onto a fresh 16 MiB
-        // segment when less is left, so the depth guard above -- not a stack
+        // Keep at least 4 MiB free for this level, moving onto a fresh 64 MiB
+        // segment when less is left (a debug build's level takes ~600 KB,
+        // and 1 MiB overflowed at ~440 levels), so the depth guard above -- not a stack
         // overflow that aborts every connection -- is what stops recursion.
         // A body's statements may read its own earlier writes: they never
         // share the calling statement's semi-join indexes.
-        stacker::maybe_grow(1024 * 1024, 16 * 1024 * 1024, || {
+        stacker::maybe_grow(4 * 1024 * 1024, 64 * 1024 * 1024, || {
             secantus_pgplan::with_fresh_subquery_cache(f)
         })
     }
@@ -19414,7 +19494,45 @@ impl PgHandler {
         // not see (RP-473); a stable or immutable one writes nothing.
         let _viewed = (doc.get_str("volatility").unwrap_or("volatile") == "volatile")
             .then(|| statement_views::ViewedCall::enter(self));
-        let out = self.with_call_depth(|| self.run_user_function(&doc, u, args));
+        let out = self.with_call_depth(
+            if doc.get_str("language") == Ok("plpgsql") {
+                PLPGSQL_CALL_STACK_BYTES
+            } else {
+                SQL_CALL_STACK_BYTES
+            },
+            // A SQL function PostgreSQL inlines is refused while the
+            // planner inlines it, inside its caller's startup.
+            || {
+                let sql = doc.get_str("language") == Ok("sql") && doc.get_str("call_sql").is_err();
+                let body = doc.get_str("body").unwrap_or_default();
+                match pg_query::split_with_parser(body) {
+                    Ok(statements) if sql => {
+                        if Self::sql_call_inlined(&doc, u, &statements) {
+                            RefusedIn::Inlining(format!(
+                                "SQL function \"{}\" during inlining",
+                                u.name
+                            ))
+                        } else {
+                            let calls_self = pg_query::parse(body).ok().is_some_and(|p| {
+                                p.functions().iter().any(|f| {
+                                    f.rsplit('.').next().is_some_and(|f| f.eq_ignore_ascii_case(&u.name))
+                                })
+                            });
+                            RefusedIn::SqlRun {
+                                calls_self: calls_self.then(|| {
+                                    format!(
+                                        "SQL function \"{0}\" during inlining\nSQL function \"{0}\" during startup",
+                                        u.name
+                                    )
+                                }),
+                            }
+                        }
+                    }
+                    _ => RefusedIn::Other,
+                }
+            },
+            || self.run_user_function(&doc, u, args),
+        );
         let total = started.elapsed().as_micros() as i64;
         let inner = NESTED.with(|n| {
             let mut n = n.borrow_mut();
@@ -19704,21 +19822,10 @@ impl PgHandler {
         // the call was folded while planning; one it runs has `statement N`.
         // A `LANGUAGE internal` wrapper is a C function: no frame.
         let internal = doc.get_str("call_sql").is_ok();
-        let inlined = Self::sql_function_inlined(doc, u, &statements);
-        let folded = match secantus_pgplan::correlated::current_call_args() {
-            secantus_pgplan::correlated::CallArgs::Constant => true,
-            secantus_pgplan::correlated::CallArgs::WithParams => {
-                FUNCTION_BODY_DEPTH.with(|d| d.get()) == 0
-            }
-            secantus_pgplan::correlated::CallArgs::Runtime => false,
-        };
-        // An IMMUTABLE function over constants is not inlined: the planner
-        // runs it as itself first (`evaluate_function`, tried before
-        // `inline_function`), so its error has the `statement N` frame.
-        let inlined = inlined
-            && !(folded
-                && !u.returns_set
-                && doc.get_str("volatility").unwrap_or("volatile") == "immutable");
+        let inlined = Self::sql_call_inlined(doc, u, &statements);
+        let folded = Self::sql_call_folded();
+        let key = doc.get_str("_id").unwrap_or_default().to_string();
+        let _chain = InlineChain::enter(key, inlined);
         let _body = FunctionBody::enter();
         for (i, stmt) in statements.iter().enumerate() {
             let sql = sql_fn_params::bind_parameter_names(stmt, fname, names, &u.arg_types, look);
@@ -19751,6 +19858,14 @@ impl PgHandler {
                             .is_none_or(|c| c.ends_with("during inlining"))
                 });
                 info.where_context = match (e.context, &frame) {
+                    // A body that inlines a call plans it at startup, so
+                    // an error raised inlining it is the body's startup.
+                    (Some(inner), Some(f)) if !inlined && inner.ends_with("during inlining") => {
+                        Some(format!(
+                            "{inner}\nSQL function \"{}\" during startup",
+                            u.name
+                        ))
+                    }
                     (Some(inner), Some(f)) => Some(format!("{inner}\n{f}")),
                     (Some(inner), None) => Some(inner.into()),
                     (None, f) => f.clone(),
@@ -19818,6 +19933,42 @@ impl PgHandler {
     /// WHERE, grouping, ordering, limit, set operation or subquery, and a STRICT
     /// one's expression must use every parameter and nothing non-strict; a
     /// set-returning function must not be VOLATILE.
+    /// Whether the call's arguments are folded while planning: constants,
+    /// or the client's bound parameters outside any function body.
+    fn sql_call_folded() -> bool {
+        match secantus_pgplan::correlated::current_call_args() {
+            secantus_pgplan::correlated::CallArgs::Constant => true,
+            secantus_pgplan::correlated::CallArgs::WithParams => {
+                FUNCTION_BODY_DEPTH.with(|d| d.get()) == 0
+            }
+            secantus_pgplan::correlated::CallArgs::Runtime => false,
+        }
+    }
+
+    /// Whether PostgreSQL's planner inlines this call of a SQL function.
+    fn sql_call_inlined(doc: &Document, u: &secantus_pgplan::UserFn, statements: &[&str]) -> bool {
+        // An IMMUTABLE function over constants is not inlined: the planner
+        // runs it as itself first (`evaluate_function`, tried before
+        // `inline_function`), so its error has the `statement N` frame.
+        let inlined = Self::sql_function_inlined(doc, u, statements)
+            && !(Self::sql_call_folded()
+                && !u.returns_set
+                && doc.get_str("volatility").unwrap_or("volatile") == "immutable");
+        // `inline_function` refuses a function the same planning pass is
+        // already inlining (`active_fns`): a recursive call inside an
+        // inlined body runs as itself, and its own body's planning inlines
+        // the next level again (RP-1975).
+        let key = doc.get_str("_id").unwrap_or_default();
+        inlined
+            && !INLINE_CHAIN.with(|c| {
+                c.borrow()
+                    .iter()
+                    .rev()
+                    .take_while(|(_, inl)| *inl)
+                    .any(|(k, _)| k == key)
+            })
+    }
+
     fn sql_function_inlined(
         doc: &Document,
         u: &secantus_pgplan::UserFn,
