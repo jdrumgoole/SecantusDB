@@ -2722,23 +2722,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an inner join's on conjunct over one table precedes the where's in its filter]
       Backlog-ID: RP-2013
 
-- [ ] **A parameterized join's inner index scan never marks the dead
-      entries it meets.** After `update k set b = 'z' where a = 3`
-      (committed), `select k.b from e join k on e.a = k.a where e.a in
-      (3, 4)` is a Nested Loop over `Index Scan using k_pkey on k` with
-      `Index Cond: (a = e.a)`; on a private PostgreSQL 15.20 cluster that
-      scan marks the old version's entry (`kill_prior_tuple`,
-      `_bt_killitems`), and `explain (analyze, costs off, timing off,
-      summary off) select a from k where a = 3` after it prints `Heap
-      Fetches: 1`. This server prints 2: its executor joins without
-      reading any index, and only a class-constant join's scans mark
-      (`class_join_scanned`, join_analyze.rs, RP-1572). Marking needs the
-      loop's plan at execution -- which outer rows ran the inner scan,
-      each with its own parameter -- as `class_join_scanned` takes the
-      class-constant join's from the planner. Found while working RP-1572.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_a_parameterized_join_marks_the_dead_entries_it_meets
-      Backlog-ID: RP-2020
-
 - [ ] **A class-constant join's further equality beside a join filter
       stays a Hash Join on every equality.** With `e`, `k`, `e5`, `k5`
       analysed (`_ANALYSED`, `_CLASS_JOINS`), `explain select e5.b from e5
@@ -4288,16 +4271,6 @@ a regression test.
       RP-423. Measured on a private 15.20 cluster.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a tsquery constant prints as its output]
       Backlog-ID: RP-1781
-- [ ] **Planning a cast to tsquery sends the empty-query NOTICE.**
-      EXPLAIN or PREPARE of `select * from w where numnode(c::tsquery) =
-      1`, and EXPLAIN of `select numnode(c::tsquery) from w`, send four
-      `text-search query doesn't contain lexemes: ""` NOTICEs, though
-      nothing runs; PostgreSQL 15.20 sends none. Something in planning
-      evaluates the cast over an empty value (`fts::parse_query`'s
-      notice) without discarding its NOTICEs (`fts::truncate_notices`).
-      Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_found_rp423.py::test_planning_a_cast_to_tsquery_sends_no_notice
-      Backlog-ID: RP-1783
 - [ ] **A semi join cheaper unique-ified keeps the semi join's shape.**
       Since RP-411's first slice (2026-11-16) a WHERE that is one
       uncorrelated `col IN (select col from t)` / `= any`, or one `EXISTS`
@@ -4788,24 +4761,6 @@ each index expression's statistics (`analyze_index_expressions`), and a
 comparison of an expression an index keys alone is priced as its hidden
 field (`index_expression_fields`).
 
-- [ ] **OPEN -- An index expression that returns a column's own datum is
-      measured with a 4-byte header.** With an index on `coalesce(t, '')`,
-      `pg_stats.avg_width` is 5 on 15.20 and 8 here: `coalesce` (like
-      `nullif`, `greatest`, a CASE branch, a binary-coercible cast)
-      returns the heap's datum with its 1-byte header, where a call such
-      as `lower` makes a new value. `analyze_index_expressions` takes
-      every value as computed.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_passed_through_index_expression_keeps_its_width
-      Backlog-ID: RP-1794
-- [ ] **OPEN -- An expression index's `relpages` is not its B-tree's.**
-      Over 5,000 rows inserted after the indexes were made, `pg_class`
-      holds 24 pages for an index on `lower(t)` and 16 for one on `(a *
-      2)` on 15.20, and 15 for each here: the B-tree model
-      (`btree_shape`) finds no type for the hidden field it keys, and the
-      size it records is not the model's. Plans over these indexes match
-      at these sizes; a scan reading many of their pages would not.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_expression_index_has_its_pages
-      Backlog-ID: RP-1796
 
 ## Found while working RP-665 (2026-11-10)
 
@@ -4876,23 +4831,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
 and `u (k int, dd dint, ad dint[], a int[], ...)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1353.py`.
 
-- [ ] **A set operation of a domain's array and its base's array is
-      refused.** `select ad from u union all select a from u` is `dint[]`
-      on PostgreSQL 15.20, and `integer[]` with the sides swapped
-      (`select_common_type` keeps the first of two types that coerce each
-      way); here both are 42804 `UNION types dint[] and integer[] cannot
-      be matched`. `unify_set_op_type` judges an array by its element's
-      oid, not its element's base. The rows need `coerce_array_to`, or an
-      element the domain's CHECK refuses is returned.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_union_of_a_domain_array_and_its_base_array
-      Backlog-ID: RP-1624
-- [ ] **A `VALUES` list is evaluated whole, past a LIMIT.**
-      `select x from (values (1::dpos), ((-1)::dpos)) v(x) limit 1` is `1`
-      on PostgreSQL 15.20, whose Values Scan evaluates each row as it is
-      fetched; here every row is evaluated first, so it is the second
-      row's 23514.
-      Verify: tests/backlog/test_rp_found_rp1353.py::test_values_rows_past_a_limit_are_not_evaluated
-      Backlog-ID: RP-1628
 
 ## Found while working RP-1363 (2026-12-01)
 
@@ -5201,22 +5139,6 @@ Measured on a private, freshly initdb'd PostgreSQL 15.19 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1230.py`, whose expected
 answers all pass on that cluster.
 
-- [ ] **ALTER TABLE, REFRESH MATERIALIZED VIEW and CREATE OR REPLACE VIEW
-      count one command id, whatever they make.** The `cmin` of a row
-      written after a statement in its block is how many times the
-      statement moved the command counter. CREATE TABLE, CREATE TABLE AS,
-      materialized views, sequences, indexes, TRUNCATE, MERGE and the
-      DROPs replay their steps (`command_counter.rs`, RP-1419); the rest
-      of `ddl_command_ids` (heap.rs) still counts one. On PostgreSQL
-      15.20 against here: `alter table t add column b text` on a table
-      with no toast table 5 (1), `add column b int default 1` 3 (1), `add
-      primary key (a)` 3 (1), `alter column a type bigint` 6 (1), `refresh
-      materialized view` 6 (2), and a `create or replace view` that adds
-      a column 3 (2). The fix replays each one's steps in
-      `command_counter.rs`, as `ATRewriteCatalogs`' passes and
-      `refresh_by_heap_swap` make them.
-      Verify: tests/backlog/test_rp_found_rp1230.py::test_alter_and_refresh_take_the_command_ids_their_steps_do
-      Backlog-ID: RP-1734
 
 - [ ] **Some of the backend's own DEBUG messages are missing.** Sent: the
       transaction trace (DEBUG5), the Parse and Bind messages (DEBUG2),

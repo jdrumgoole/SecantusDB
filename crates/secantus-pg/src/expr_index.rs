@@ -715,7 +715,8 @@ impl PgHandler {
     /// `rows` of a table estimated at `totalrows` (`compute_index_stats`):
     /// per index, the rows its predicate admits, and over them each
     /// expression's values as [`Self::stats_entry`] measures a column's,
-    /// computed ones (a 4-byte varlena header). Kept by index name, each
+    /// computed ones (a 4-byte varlena header) unless the expression hands
+    /// a column's own datum through. Kept by index name, each
     /// with the index's oid, so a later index of the name reads none.
     pub(crate) fn analyze_index_expressions(
         &self,
@@ -753,8 +754,13 @@ impl PgHandler {
                         .collect::<Result<Vec<Bson>, _>>()
                         .map_err(|e| Self::err(&e))?;
                     let refs: Vec<Option<&Bson>> = values.iter().map(Some).collect();
+                    let computed: Vec<bool> = admitted
+                        .iter()
+                        .zip(&values)
+                        .map(|(r, v)| !passes_column_datum(&col.expr, r, v))
+                        .collect();
                     let c = secantus_pgcatalog::Column::new(&col.attname, &col.pg_type, false);
-                    let entry = Self::stats_entry(&c, &refs, target, true, indexrows);
+                    let entry = Self::stats_entry_of(&c, &refs, target, &computed, indexrows);
                     columns.insert(col.attnum.to_string(), entry);
                 }
             }
@@ -787,4 +793,34 @@ impl PgHandler {
         }
         Ok(())
     }
+}
+
+/// Whether `value`, an index expression's over `row`, is a column's own
+/// datum the expression handed through: COALESCE, NULLIF, GREATEST /
+/// LEAST, CASE and a binary-coercible cast return an argument's datum itself, so a value read from
+/// the heap keeps its 1-byte varlena header (15.20: `avg_width` 5 for
+/// `coalesce(t, '')` over `'x'||i`), where a call such as `lower` makes a
+/// new 4-byte-header value, as does a constant branch.
+fn passes_column_datum(expr: &secantus_pgplan::ColumnExpr, row: &Document, value: &Bson) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    use pg_query::protobuf::AExprKind;
+    let secantus_pgplan::ColumnExpr::Row { expr, fields, .. } = expr else {
+        return false;
+    };
+    let through = match expr.node.as_ref() {
+        // A binary-coercible cast (`t::varchar`) relabels the datum; a
+        // value equal to the column's is that datum.
+        Some(
+            N::CoalesceExpr(_)
+            | N::MinMaxExpr(_)
+            | N::CaseExpr(_)
+            | N::TypeCast(_)
+            | N::CollateClause(_),
+        ) => true,
+        Some(N::AExpr(e)) => AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNullif),
+        _ => false,
+    };
+    through
+        && matches!(value, Bson::String(_) | Bson::Binary(_))
+        && fields.iter().any(|(_, f, _)| row.get(f) == Some(value))
 }

@@ -2462,11 +2462,25 @@ impl PgHandler {
         table: &str,
         alias: &str,
     ) -> Option<(Vec<Document>, usize)> {
-        let docs = self.table_docs(table).ok()?;
-        let read = docs.len();
         if scan.details.is_empty() {
+            let docs = self.table_docs(table).ok()?;
+            let read = docs.len();
             return Some((docs, read));
         }
+        self.leaf_scan_rows(sel, table, alias)
+    }
+
+    /// The rows the filtered scan of `alias` (of `table`) in the join of
+    /// `sel` returns: its own predicates and the WHERE's pushed to it,
+    /// with the rows it read. `None` where no predicate of it is found.
+    fn leaf_scan_rows(
+        &self,
+        sel: &secantus_pgplan::Select,
+        table: &str,
+        alias: &str,
+    ) -> Option<(Vec<Document>, usize)> {
+        let docs = self.table_docs(table).ok()?;
+        let read = docs.len();
         let filter = match self.class_scan_filter(sel, alias) {
             Some(filter) => filter,
             None if sel.join.is_some() => return self.narrow_scan_rows(sel, docs, alias),
@@ -3248,7 +3262,7 @@ impl PgHandler {
                 self.join_select_implied_estimate(sel),
                 self.class_join_scans(sel),
             ) else {
-                return Ok(());
+                return self.param_join_scanned(sel);
             };
             let (plan, indexes) = (plan.0, plan.5);
             let (ia, ib) = (marking(indexes[0].as_ref()), marking(indexes[1].as_ref()));
@@ -3273,7 +3287,7 @@ impl PgHandler {
             let (Some(class), Some([a, b])) =
                 (self.class_join(sel, false), self.class_join_scans(sel))
             else {
-                return Ok(());
+                return self.param_join_scanned(sel);
             };
             let crate::scan_estimate::ClassPath::Nest(plan) = &class.path else {
                 return Ok(());
@@ -3313,6 +3327,126 @@ impl PgHandler {
             }
         }
         Ok(())
+    }
+
+    /// After a two-table join of `sel` ran as a Nested Loop whose inner
+    /// side is an Index Scan or Index Only Scan parameterized by the outer
+    /// row (`Index Cond: (a = e.a)`, RP-354's plan, the path
+    /// [`Self::hash_join_estimate`] picks): the dead entries each run of
+    /// the inner scan met, marked as PostgreSQL's executor marks them
+    /// (`kill_prior_tuple`, `_bt_killitems`, RP-2020). The inner scan runs
+    /// once per outer row with that row's key as its parameter; a NULL
+    /// key makes its qual unsatisfiable (`_bt_preprocess_keys`), so it
+    /// reads no index. A bitmap inner (`amgetbitmap`) marks nothing, and
+    /// a join of another shape is left alone.
+    fn param_join_scanned(&self, sel: &secantus_pgplan::Select) -> PgWireResult<()> {
+        let Some((_, _, _, pick, indexes)) = self.hash_join_estimate(sel) else {
+            return Ok(());
+        };
+        let crate::scan_estimate::JoinPick::NestParam {
+            b_outer,
+            bitmap: None,
+            ..
+        } = pick
+        else {
+            return Ok(());
+        };
+        if crate::scan_estimate::has_expr_join_key(sel) {
+            return Ok(());
+        }
+        let Some(index) = indexes[1].as_ref().filter(|ix| ix.or_arms.is_empty()) else {
+            return Ok(());
+        };
+        let Some((l, r)) = crate::explain::join_key_texts(sel) else {
+            return Ok(());
+        };
+        let (outer, inner) = if b_outer { (r, l) } else { (l, r) };
+        let (Some((outer_alias, outer_col)), Some((inner_alias, inner_col))) =
+            (outer.split_once('.'), inner.split_once('.'))
+        else {
+            return Ok(());
+        };
+        let (Some(outer_table), Some(inner_table)) = (
+            join_alias_table(sel, outer_alias),
+            join_alias_table(sel, inner_alias),
+        ) else {
+            return Ok(());
+        };
+        if !self.has_heap(&inner_table)
+            || !self
+                .with_heap_read(&inner_table, |h| h.has_dead_entries())
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let (Some(outer_def), Some(inner_def)) = (
+            self.defined_table(&outer_table),
+            self.defined_table(&inner_table),
+        ) else {
+            return Ok(());
+        };
+        let (Some(outer_field), Some(inner_field)) =
+            (outer_def.field_of(outer_col), inner_def.field_of(inner_col))
+        else {
+            return Ok(());
+        };
+        let Some(shape) = self
+            .btree_shapes(&inner_table)
+            .into_iter()
+            .find(|s| s.name == index.name)
+        else {
+            return Ok(());
+        };
+        // The outer rows: the outer scan's, as EXPLAIN ANALYZE counts
+        // them. Where they are not known, nothing is marked.
+        let outer_rows = match self.leaf_scan_rows(sel, &outer_table, outer_alias) {
+            Some((rows, _)) => Some(rows),
+            None => self.preserved_leaf_rows(sel, &outer_table, outer_alias),
+        };
+        let Some(outer_rows) = outer_rows else {
+            return Ok(());
+        };
+        let mut seen: Vec<Bson> = Vec::new();
+        for d in outer_rows {
+            let Some(v) = d.get(&outer_field).filter(|v| !matches!(v, Bson::Null)) else {
+                continue;
+            };
+            // Marking is idempotent: a key met once is marked.
+            if seen.contains(v) {
+                continue;
+            }
+            seen.push(v.clone());
+            let mut filter = Document::new();
+            filter.insert(inner_field.clone(), v.clone());
+            self.btree_key_scanned(&inner_table, &shape, &filter, &[])?;
+        }
+        Ok(())
+    }
+
+    /// The rows a LEFT join's preserved side's scan of `alias` returns,
+    /// the WHERE's conjuncts over it pushed down
+    /// ([`Self::join_leaf_scan_filter_with`]). `None` where no predicate
+    /// of it is found.
+    fn preserved_leaf_rows(
+        &self,
+        sel: &secantus_pgplan::Select,
+        table: &str,
+        alias: &str,
+    ) -> Option<Vec<Document>> {
+        let filter = self.join_leaf_scan_filter_with(sel, alias, true)?;
+        if filter.is_empty() {
+            return None;
+        }
+        let empty = secantus_core::vars::Vars::new();
+        let in_sets = secantus_core::query::InSets::prepare(&filter);
+        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+        let mut kept = Vec::new();
+        for d in self.table_docs(table).ok()? {
+            if secantus_core::query::matches(&d, &filter, &empty, None).ok()? {
+                kept.push(d);
+            }
+        }
+        Some(kept)
     }
 
     /// One run of a class-constant join's scan `n`.
@@ -3446,6 +3580,40 @@ impl PgHandler {
             bitmap,
         })
     }
+}
+
+/// The table a two-table join of `sel` reads under `alias`: a narrow
+/// join's side, or a joined-rows leaf whose columns carry the alias.
+fn join_alias_table(sel: &secantus_pgplan::Select, alias: &str) -> Option<String> {
+    use secantus_pgplan::joins::{JoinNode, SEP};
+    if let Some(j) = &sel.join {
+        if j.left_sub.is_some() || j.right_sub.is_some() {
+            return None;
+        }
+        return [&j.left, &j.right]
+            .into_iter()
+            .find(|(_, a)| a == alias)
+            .map(|(t, _)| t.clone());
+    }
+    let secantus_pgplan::Statement::JoinRows(rows) = sel.sub.as_ref()?.plan.as_ref() else {
+        return None;
+    };
+    let JoinNode::Join { left, right, .. } = &rows.tree else {
+        return None;
+    };
+    let prefix = format!("{alias}{SEP}");
+    [left.as_ref(), right.as_ref()].into_iter().find_map(|n| {
+        let JoinNode::Leaf { plan, columns, .. } = n else {
+            return None;
+        };
+        let secantus_pgplan::Statement::Select(leaf) = plan.as_ref() else {
+            return None;
+        };
+        columns
+            .iter()
+            .any(|(k, _)| k.starts_with(&prefix))
+            .then(|| leaf.table.clone())
+    })
 }
 
 /// The tables a join's leaves scan, in the join's order: each leaf that

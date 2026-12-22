@@ -24067,6 +24067,18 @@ impl PgHandler {
         computed: bool,
         totalrows: f64,
     ) -> Document {
+        Self::stats_entry_of(c, values, target, &vec![computed; values.len()], totalrows)
+    }
+
+    /// [`Self::stats_entry`] with each value's own `computed`: an index
+    /// expression hands some values through from the heap (RP-1794).
+    pub(crate) fn stats_entry_of(
+        c: &secantus_pgcatalog::Column,
+        values: &[Option<&Bson>],
+        target: usize,
+        computed: &[bool],
+        totalrows: f64,
+    ) -> Document {
         use secantus_pgplan::hashagg;
         let typlen = secantus_pgplan::pgtypes::oid_of_name(&c.pg_type)
             .and_then(|oid| pg_type_facts::builtin(oid, "typlen"))
@@ -24079,7 +24091,8 @@ impl PgHandler {
         let sampled = values;
         let values: Option<Vec<hashagg::Sampled>> = values
             .iter()
-            .map(|v| Self::analyze_sample(c, *v, computed))
+            .zip(computed)
+            .map(|(v, computed)| Self::analyze_sample(c, *v, *computed))
             .collect();
         let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
         match values {
@@ -39730,6 +39743,21 @@ impl PgHandler {
                         Ok(())
                     });
                 }
+                // A stored generated column is computed for every row
+                // already there, by a rewrite (`ATRewriteTable`).
+                if column.extra.get_str("generated").is_ok() {
+                    let mut with = def.clone();
+                    if with.column(&column.name).is_none() {
+                        with.columns.push(column.clone());
+                    }
+                    return self.rewrite_rows_heap(table, def, |d| {
+                        let mut one = [std::mem::take(d)];
+                        self.apply_generated(&with, &mut one)?;
+                        let [row] = one;
+                        *d = row;
+                        Ok(())
+                    });
+                }
                 // `ATExecAddColumn`: a column of a domain takes its DEFAULT,
                 // or NULL, coerced into the domain for every row already
                 // there, so a NOT NULL or CHECK the value fails refuses the
@@ -49233,6 +49261,18 @@ impl PgHandler {
         if *right == Type::UNKNOWN {
             return Ok(left.clone());
         }
+        // An array of a domain is of the array category, and its elements
+        // coerce to and from the domain's base implicitly (RP-1624): judge
+        // it by its base's array. Of two that coerce each way,
+        // `select_common_type` keeps the first.
+        let (nl, nr) = (
+            domain_array_base(left).unwrap_or_else(|| left.clone()),
+            domain_array_base(right).unwrap_or_else(|| right.clone()),
+        );
+        if nl == nr {
+            return Ok(left.clone());
+        }
+        let (left, right) = (&nl, &nr);
         let mismatch = || {
             PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
@@ -49270,6 +49310,17 @@ impl PgHandler {
         Ok(left.clone())
     }
 
+    /// The domain chain of an array of a domain's element, or `None`.
+    fn domain_array_chain(ty: &Type) -> Option<Vec<secantus_pgplan::domains::Domain>> {
+        let postgres_types::Kind::Array(inner) = ty.kind() else {
+            return None;
+        };
+        if !matches!(inner.kind(), postgres_types::Kind::Domain(_)) {
+            return None;
+        }
+        secantus_pgplan::domains::base_type_and_typmod(inner.name()).map(|(_, _, c)| c)
+    }
+
     /// 42846 when a set operation's side has no implicit cast to the type the
     /// two sides unify to (`numeric UNION oid`: both numeric-category, but
     /// oid does not cast to numeric). An array is judged by its element.
@@ -49278,6 +49329,9 @@ impl PgHandler {
             postgres_types::Kind::Array(e) => Some(e.clone()),
             _ => None,
         };
+        // An array of a domain casts as its base's array (RP-1624).
+        let from = &domain_array_base(from).unwrap_or_else(|| from.clone());
+        let to = &domain_array_base(to).unwrap_or_else(|| to.clone());
         let (f, t) = match (element(from), element(to)) {
             (Some(a), Some(b)) => (a, b),
             _ => (from.clone(), to.clone()),
@@ -49779,6 +49833,22 @@ impl PgHandler {
         if !convert.is_empty() {
             let tz = self.session_timezone();
             for (i, on_left, from, to) in &convert {
+                // A side converted to an array of a domain keeps its
+                // elements, each checked against the domain's constraints
+                // (`coerce_array_to`'s `CoerceToDomain` per element,
+                // RP-1624).
+                if let Some(chain) = Self::domain_array_chain(to) {
+                    let rows = if *on_left { &left } else { &right };
+                    for row in rows {
+                        if let Some(Some(Bson::Array(items))) = row.get(*i) {
+                            for item in items.iter().filter(|v| !matches!(v, Bson::Null)) {
+                                secantus_pgplan::domains::check_chain(&chain, item)
+                                    .map_err(|e| Self::err(&e))?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some(target) = Self::planner_type_name(to) else {
                     continue;
                 };
@@ -51276,6 +51346,13 @@ impl PgHandler {
             heap::command_ids(&stmt)
         };
         let counts_its_steps = heap::counts_its_steps(&stmt);
+        // What a statement whose steps depend on what it changes was
+        // like before it ran (RP-1734).
+        let steps_before = if counts_its_steps {
+            self.steps_before(&stmt).map(|b| (b, stmt.clone()))
+        } else {
+            None
+        };
         let closes = Self::row_write(&stmt);
         let explains = matches!(stmt, Statement::Explain { .. });
         // The heap a row write reads and leaves (RP-069, RP-193): the pages
@@ -51321,6 +51398,9 @@ impl PgHandler {
         if out.is_ok() {
             // What ends a statement that counted its own steps increments
             // the counter once more, if a step used the last id (RP-1419).
+            if let Some((before, stmt)) = steps_before {
+                self.steps_after(&stmt, before);
+            }
             if counts_its_steps {
                 self.cci();
             }

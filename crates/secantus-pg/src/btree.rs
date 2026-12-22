@@ -76,6 +76,11 @@ pub(crate) struct IndexShape {
     /// One no storage filter expresses (`a % 2 = 0`), evaluated per row
     /// (RP-236).
     computed: Option<secantus_pgplan::ColumnExpr>,
+    /// An expression index's key expressions, one per key column: each
+    /// row's key is computed from them, as `FormIndexDatum` does (RP-1796).
+    /// The hidden field that stores them is written only after a row is
+    /// stamped, so it cannot be read for the key.
+    exprs: Option<Vec<secantus_pgplan::ColumnExpr>>,
 }
 
 impl Shape for IndexShape {
@@ -175,7 +180,10 @@ impl IndexShape {
     /// A partial index's predicate as a storage filter, when it is no more
     /// than that (no computed part, and every field typed).
     pub(crate) fn plain_predicate(&self) -> Option<&Document> {
-        if self.computed.is_some() || !self.types.iter().all(Option::is_some) {
+        if self.computed.is_some()
+            || self.exprs.is_some()
+            || !self.types.iter().all(Option::is_some)
+        {
             return None;
         }
         self.predicate.as_ref()
@@ -225,6 +233,7 @@ impl IndexShape {
     pub(crate) fn is_plain(&self) -> bool {
         self.predicate.is_none()
             && self.computed.is_none()
+            && self.exprs.is_none()
             && self.types.iter().all(Option::is_some)
     }
 
@@ -242,6 +251,16 @@ impl IndexShape {
             ) {
                 return None;
             }
+        }
+        if let Some(exprs) = &self.exprs {
+            // A key whose expression errors was refused when the row was
+            // written; NULL keeps the model total.
+            let mut key: Vec<Bson> = exprs
+                .iter()
+                .map(|e| secantus_pgplan::apply_row_expr(e, doc).unwrap_or(Bson::Null))
+                .collect();
+            key.extend(self.include_fields().iter().map(|f| field_value(doc, f)));
+            return Some(key);
         }
         Some(self.fields.iter().map(|f| field_value(doc, f)).collect())
     }
@@ -392,6 +411,7 @@ impl PgHandler {
         let mut include: Vec<String> = Vec::new();
         let mut predicate = None;
         let mut computed = None;
+        let mut exprs: Option<Vec<secantus_pgplan::ColumnExpr>> = None;
         let mut unique = ix.unique;
         if ix.primary {
             for c in secantus_pgplan::ordered_pk_columns(def) {
@@ -445,6 +465,63 @@ impl PgHandler {
             {
                 return None;
             }
+            // An expression index: its key columns are its expressions
+            // (`sqlExpressions`, every key, a plain column's too), each
+            // computed per row; its predicate is the SQL one, evaluated per
+            // row, not the storage filter on the hidden field (RP-1796).
+            if let Some((sqls, _)) = Self::index_expressions(&stored) {
+                let planned = sqls
+                    .iter()
+                    .map(|e| secantus_pgplan::plan_check_expression(e, def).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                let key = stored.get_document("key").ok()?;
+                let (hidden, dir) = key.iter().next()?;
+                let d = matches!(dir, Bson::Int32(n) if *n < 0)
+                    || matches!(dir, Bson::Int64(n) if *n < 0);
+                // Each key labelled with the field that stores it, a plain
+                // column's own (RP-1797), which an ORDER BY's keys are
+                // matched against; one field for all where the key document
+                // holds fewer (a column named twice).
+                let stored_fields: Vec<String> = key.keys().cloned().collect();
+                let label = |i: usize| {
+                    if stored_fields.len() == planned.len() {
+                        stored_fields[i].clone()
+                    } else {
+                        hidden.clone()
+                    }
+                };
+                let key_sql: Vec<String> = opt("sqlKeys")
+                    .and_then(|b| b.as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_ascii_uppercase))
+                    .collect();
+                for i in 0..planned.len() {
+                    let sql = key_sql.get(i).map(String::as_str).unwrap_or("");
+                    let di = sql.ends_with(" DESC")
+                        || sql.contains(" DESC ")
+                        || (planned.len() == 1 && d);
+                    let nf = if sql.contains(" NULLS FIRST") {
+                        true
+                    } else if sql.contains(" NULLS LAST") {
+                        false
+                    } else {
+                        di
+                    };
+                    fields.push(label(i));
+                    desc.push(di);
+                    nulls_first.push(nf);
+                }
+                if let Some(Bson::Array(inc)) = opt("include") {
+                    for c in inc.iter().filter_map(Bson::as_str) {
+                        include.push(def.field_of(c).unwrap_or_else(|| c.to_string()));
+                    }
+                }
+                if let Some(Bson::String(sql)) = opt("sqlPredicate") {
+                    computed = Some(secantus_pgplan::plan_check_expression(&sql, def).ok()?);
+                }
+                exprs = Some(planned);
+            }
             let key = stored.get_document("key").ok()?;
             let key_sql: Vec<String> = opt("sqlKeys")
                 .and_then(|b| b.as_array().cloned())
@@ -452,7 +529,7 @@ impl PgHandler {
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
-            for (i, (f, dir)) in key.iter().enumerate() {
+            for (i, (f, dir)) in key.iter().enumerate().filter(|_| exprs.is_none()) {
                 let sql = key_sql.get(i).map(|s| s.to_ascii_uppercase());
                 // An index on one expression keeps its field ascending in
                 // storage; its key as written says `DESC`.
@@ -470,7 +547,7 @@ impl PgHandler {
                 desc.push(d);
                 nulls_first.push(nf);
             }
-            if let Some(Bson::Array(inc)) = opt("include") {
+            if let (None, Some(Bson::Array(inc))) = (&exprs, opt("include")) {
                 for c in inc.iter().filter_map(Bson::as_str) {
                     include.push(def.field_of(c).unwrap_or_else(|| c.to_string()));
                 }
@@ -482,7 +559,7 @@ impl PgHandler {
             {
                 computed = secantus_pgplan::plan_check_expression(&sql, def).ok();
             }
-            if opt("sqlPredicate").is_some() {
+            if opt("sqlPredicate").is_some() && exprs.is_none() {
                 if let Some(Bson::Document(p)) = opt("partialFilterExpression") {
                     let pred = if opt("sqlNullsDistinct").is_some() {
                         p.get_array("$and")
@@ -499,8 +576,19 @@ impl PgHandler {
             }
         }
         let nkey = fields.len();
-        let mut types: Vec<Option<crate::heap::Laid>> =
-            fields.iter().map(|f| column_type(f)).collect();
+        let mut types: Vec<Option<crate::heap::Laid>> = match &exprs {
+            // Each expression's tuple attribute is its result type's.
+            Some(es) => es
+                .iter()
+                .map(|e| {
+                    Some(crate::heap::Laid::of(
+                        secantus_pgplan::column_expr_type(e),
+                        -1,
+                    ))
+                })
+                .collect(),
+            None => fields.iter().map(|f| column_type(f)).collect(),
+        };
         let dedup = include.is_empty()
             && types
                 .iter()
@@ -530,6 +618,7 @@ impl PgHandler {
             dedup,
             predicate,
             computed,
+            exprs,
         })
     }
 

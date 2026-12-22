@@ -2449,6 +2449,21 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         alias: &str,
     ) -> Option<Document> {
+        self.join_leaf_scan_filter_with(sel, alias, false)
+    }
+
+    /// [`Self::join_leaf_scan_filter`]; with `preserved`, also the scan of
+    /// a LEFT join's preserved side, which the WHERE conjuncts reading only
+    /// it filter below the join (`distribute_qual_to_rels`: a qual over
+    /// the outer side of an outer join is not delayed): its rows are the
+    /// same whether they filter above or below, as that side is never
+    /// NULL-extended (RP-2020).
+    pub(crate) fn join_leaf_scan_filter_with(
+        &self,
+        sel: &secantus_pgplan::Select,
+        alias: &str,
+        preserved: bool,
+    ) -> Option<Document> {
         use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
         use secantus_pgplan::Statement;
         // A residual is a filter of no scan only where it is one operator
@@ -2479,11 +2494,16 @@ impl PgHandler {
         else {
             return None;
         };
-        // A LEFT join's WHERE runs above it (`reduce_outer_joins`).
-        if *kind != JoinKind::Inner && !sel.filter.is_empty() && !anti {
+        let prefix = format!("{alias}{SEP}");
+        // A LEFT join's WHERE runs above it (`reduce_outer_joins`), but for
+        // its preserved side's scan where `preserved` asks.
+        let on_preserved = preserved
+            && *kind == JoinKind::Left
+            && matches!(left.as_ref(), JoinNode::Leaf { columns, .. }
+                if columns.iter().any(|(k, _)| k.starts_with(&prefix)));
+        if *kind != JoinKind::Inner && !sel.filter.is_empty() && !anti && !on_preserved {
             return None;
         }
-        let prefix = format!("{alias}{SEP}");
         let (leaf, columns) = [left.as_ref(), right.as_ref()].into_iter().find_map(|n| {
             let JoinNode::Leaf { plan, columns, .. } = n else {
                 return None;
