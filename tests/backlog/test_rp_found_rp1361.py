@@ -851,9 +851,9 @@ def test_table_named_as_a_catalog(dsn: str) -> None:
     assert answer(dsn, "create table public.pg_class (zz int)", ()) == "CREATE TABLE"
 
 
-@pytest.mark.backlog("RP-1646")
+@pytest.mark.backlog_fixed("RP-1646")
 def test_with_recursive_forward_reference(dsn: str) -> None:
-    """`makeDependencyGraph` sorts the items by what they refer to."""
+    """The items ran in `makeDependencyGraph`'s order, each after what it read."""
     query = "with recursive a1 as (select * from a2), a2 as (select 1 as q) select q from a1"
     assert answer(dsn, query, ()) == "SELECT 1"
 

@@ -6829,14 +6829,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
 
-- [ ] **WITH RECURSIVE does not see a later item that is not recursive.** `with
-      recursive a1 as (select * from a2), a2 as (select 1 as q) select q
-      from a1` is one row on PostgreSQL, which sorts the items by what they
-      refer to (`makeDependencyGraph`); here it is 42P01 `relation "a2"
-      does not exist`. The analysis already sorts them
-      (`cte_walk::dependency_order`); the planner does not.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_with_recursive_forward_reference
-      Backlog-ID: RP-1646
 - [ ] **A view over a temporary table is made permanent.** `create temp
       table tt(p int); create view v as select p from tt` makes a temporary
       view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a

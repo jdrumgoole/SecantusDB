@@ -27301,6 +27301,30 @@ fn materialize_recursive_with(
         pg_query::protobuf::SelectStmt,
         Vec<pg_query::protobuf::Node>,
     )> = Vec::new();
+    // An item may read one written after it: they run in the order
+    // PostgreSQL analyses them, each after what it reads (RP-1646).
+    let order = {
+        let ctes: Vec<&pg_query::protobuf::CommonTableExpr> = with
+            .ctes
+            .iter()
+            .filter_map(|n| match n.node.as_ref() {
+                Some(N::CommonTableExpr(c)) => Some(&**c),
+                _ => None,
+            })
+            .collect();
+        if ctes.len() == with.ctes.len() {
+            nodetostring::with_recursive_order(&ctes)
+        } else {
+            None
+        }
+    };
+    if let Some(order) = order {
+        let mut items: Vec<Option<pg_query::protobuf::Node>> = std::mem::take(&mut with.ctes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        with.ctes = order.iter().filter_map(|&i| items[i].take()).collect();
+    }
     for cte in &mut with.ctes {
         let Some(N::CommonTableExpr(c)) = cte.node.as_mut() else {
             return Err(Error::Unsupported("this WITH item".into()));
