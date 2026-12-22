@@ -22,6 +22,7 @@ pub mod deferred;
 mod distinct_query;
 mod dml_pullup;
 mod domain_scope;
+mod explicit_collate;
 mod from_columns;
 mod from_fn_args;
 mod in_single;
@@ -2752,6 +2753,15 @@ pub enum AlterTableAction {
     /// `ADD [CONSTRAINT n] UNIQUE (...)`: checked against the rows already
     /// there, then enforced by a unique index.
     AddUnique(UniqueConstraint),
+    /// `ADD [CONSTRAINT n] UNIQUE USING INDEX ix`: unique index `ix` becomes
+    /// the constraint's index, renamed to `n` (the server resolves the
+    /// columns into `uq` and refuses an index that cannot back one).
+    /// `location` is the constraint's, where those refusals point.
+    AddUniqueUsingIndex {
+        uq: UniqueConstraint,
+        index: String,
+        location: i32,
+    },
     /// `ADD [CONSTRAINT n] PRIMARY KEY (...)`: the columns become NOT NULL
     /// and the key -- every stored row re-keyed by them, as a CREATE TABLE
     /// key would have stored it.
@@ -2762,6 +2772,8 @@ pub enum AlterTableAction {
         /// become the key (the server resolves them), and which the key's
         /// own index then replaces.
         using_index: Option<String>,
+        /// The constraint's location, where a USING INDEX refusal points.
+        location: i32,
         /// The INCLUDE columns of that index, which the key's index keeps
         /// (`indkey` lists them after the key columns).
         include: Vec<String>,
@@ -5064,6 +5076,9 @@ fn refuse_named_args_to_unnamed_builtins(node: &N) -> Result<()> {
         let Some(name) = func_name(f) else {
             continue;
         };
+        if named_args::user_call_unmatched(f, &name) {
+            return Err(no_such_call(f, &name));
+        }
         if f.funcname.len() > 1 && !func_schema_is_pg_catalog(f) {
             continue;
         }
@@ -6604,7 +6619,11 @@ fn missing_argument_call(f: &pg_query::protobuf::FuncCall) -> Option<RefusedCall
         })
         .filter(|g| g.funcname.len() == 1)
         .filter_map(|g| match g.funcname[0].node.as_ref() {
-            Some(N::String(s)) if unknown(&s.sval) => Some((g, s.sval.clone())),
+            // A user range's or multirange's constructor is a function of
+            // its schema under the type's name (RP-1932).
+            Some(N::String(s)) if unknown(&s.sval) && range_constructor_type(g).is_none() => {
+                Some((g, s.sval.clone()))
+            }
             _ => None,
         })
         .min_by_key(|(g, _)| g.location)
@@ -7263,6 +7282,7 @@ fn plan_with_params_parsed(
     params: &[Bson],
 ) -> Result<Statement> {
     from_fn_args::check(&node)?;
+    explicit_collate::check(sql, &node)?;
     pullup::rewrite(&mut node);
     prune_outputs::rewrite(&mut node, lookup, params);
     event_triggers::rewrite_sources(sql, &mut node)?;
@@ -7338,6 +7358,7 @@ fn plan_with_subqueries_parsed(
     run: SubqueryRunner<'_>,
 ) -> Result<Statement> {
     from_fn_args::check(&node)?;
+    explicit_collate::check(sql, &node)?;
     // A cursor's query is a statement of its own: subqueries, views and
     // CTEs are resolved in it as in a bare SELECT.
     if let Some(N::DeclareCursorStmt(d)) = node.node.as_ref() {
@@ -9645,23 +9666,154 @@ fn check_routine_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()>
             }
         }
     }
-    if f.is_procedure {
-        return Ok(());
-    }
-    if let Some(tn) = f.return_type.as_ref() {
-        if let Some(t) = routine_type_missing(tn)? {
-            return Err(Error::UndefinedObject(format!(
-                "type \"{t}\" does not exist"
-            )));
+    if !f.is_procedure {
+        if let Some(tn) = f.return_type.as_ref() {
+            if let Some(t) = routine_type_missing(tn)? {
+                return Err(Error::UndefinedObject(format!(
+                    "type \"{t}\" does not exist"
+                )));
+            }
+            if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
+                return Err(Error::Sqlstate(
+                    "42P13",
+                    format!("SQL function cannot return shell type {t}"),
+                ));
+            }
         }
-        if let Some(t) = sql.then(|| routine_shell(tn)).flatten() {
-            return Err(Error::Sqlstate(
-                "42P13",
-                format!("SQL function cannot return shell type {t}"),
-            ));
+    }
+    if routine_language(f).as_deref() == Some("plpgsql") {
+        plpgsql_validate_types(f)?;
+    }
+    Ok(())
+}
+
+/// `plpgsql_validator`'s type checks (RP-1860), run on the made function:
+/// first its result (`prorettype`: the declared one, else a single OUT
+/// column's; several are `record`), which may be a pseudo-type only when
+/// it is `trigger`, `event_trigger`, `record`, `void` or polymorphic; then
+/// every argument of any mode (`get_func_arg_info`), which may be one only
+/// when polymorphic or `record`. A shell is a pseudo-type (`typtype` `p`)
+/// to both. 0A000 names the type as `format_type_be` does.
+fn plpgsql_validate_types(f: &pg_query::protobuf::CreateFunctionStmt) -> Result<()> {
+    let params: Vec<&pg_query::protobuf::FunctionParameter> = f
+        .parameters
+        .iter()
+        .filter_map(|p| match p.node.as_ref()? {
+            N::FunctionParameter(fp) => Some(&**fp),
+            _ => None,
+        })
+        .collect();
+    use pg_query::protobuf::FunctionParameterMode as M;
+    let outs: Vec<_> = params
+        .iter()
+        .filter(|fp| {
+            matches!(
+                M::try_from(fp.mode),
+                Ok(M::FuncParamOut | M::FuncParamInout | M::FuncParamTable)
+            )
+        })
+        .collect();
+    let result = if f.is_procedure {
+        None
+    } else if let Some(tn) = f.return_type.as_ref() {
+        Some(tn)
+    } else if outs.len() == 1 {
+        outs[0].arg_type.as_ref()
+    } else {
+        None
+    };
+    if let Some(tn) = result {
+        if let Some((name, pseudo)) = routine_pseudo_type(tn) {
+            let allowed = matches!(
+                pseudo,
+                Some("trigger" | "event_trigger" | "record" | "void")
+            ) || pseudo.is_some_and(is_polymorphic_pseudo);
+            if !allowed {
+                return Err(Error::Sqlstate(
+                    "0A000",
+                    format!("PL/pgSQL functions cannot return type {name}"),
+                ));
+            }
+        }
+    }
+    for fp in params {
+        if let Some((name, pseudo)) = fp.arg_type.as_ref().and_then(routine_pseudo_type) {
+            if !(pseudo == Some("record") || pseudo.is_some_and(is_polymorphic_pseudo)) {
+                return Err(Error::Sqlstate(
+                    "0A000",
+                    format!("PL/pgSQL functions cannot accept type {name}"),
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// `IsPolymorphicType`.
+fn is_polymorphic_pseudo(t: &str) -> bool {
+    matches!(
+        t,
+        "anyelement"
+            | "anyarray"
+            | "anynonarray"
+            | "anyenum"
+            | "anyrange"
+            | "anymultirange"
+            | "anycompatible"
+            | "anycompatiblearray"
+            | "anycompatiblenonarray"
+            | "anycompatiblerange"
+            | "anycompatiblemultirange"
+    )
+}
+
+/// A routine's type when it is a pseudo-type (`typtype` `p`): its name as
+/// `format_type_be` prints it, and the built-in's bare name (`None` for a
+/// shell type, which is one too).
+fn routine_pseudo_type(
+    tn: &pg_query::protobuf::TypeName,
+) -> Option<(String, Option<&'static str>)> {
+    if tn.pct_type {
+        return None;
+    }
+    let parts = type_name_parts(tn);
+    let array = !tn.array_bounds.is_empty();
+    let bare = match parts.as_slice() {
+        [b] => b.as_str(),
+        [s, b] if s == "pg_catalog" => b.as_str(),
+        _ => "",
+    };
+    let printed = if array {
+        format!("{bare}[]")
+    } else {
+        bare.to_string()
+    };
+    if !bare.is_empty() {
+        let quoted = format!("\"{printed}\"");
+        if let Some((_, name)) = pgtypes::PSEUDO_TYPES
+            .iter()
+            .find(|(_, n)| *n == printed || *n == quoted)
+        {
+            let base = name.trim_matches('"');
+            return Some((name.to_string(), (!array).then_some(base)));
+        }
+    }
+    if array || !is_shell_type_ref(&parts) {
+        return None;
+    }
+    let name = match parts.as_slice() {
+        [b] => b.clone(),
+        [s, b] => {
+            let k = pgtypes::user_type_key(b);
+            if schemas::type_schema_of(&k).as_deref() == Some(s.as_str()) {
+                b.clone()
+            } else {
+                format!("{s}.{b}")
+            }
+        }
+        _ => return None,
+    };
+    Some((name, None))
 }
 
 /// One parameter's type, as `interpret_function_parameter_list` checks
@@ -11604,16 +11756,27 @@ fn plan_alter_action(
                 Ok(CT::ConstrCheck) => {}
                 Ok(CT::ConstrUnique) => {
                     let cols = string_list(&k.keys);
-                    let name = if k.conname.is_empty() {
-                        format!("{}_{}_key", schemas::split_key(table).1, cols.join("_"))
-                    } else {
+                    // `UNIQUE USING INDEX ix` with no CONSTRAINT name names
+                    // the constraint after the index, as PostgreSQL does.
+                    let name = if !k.conname.is_empty() {
                         k.conname.clone()
+                    } else if !k.indexname.is_empty() {
+                        k.indexname.clone()
+                    } else {
+                        format!("{}_{}_key", schemas::split_key(table).1, cols.join("_"))
                     };
                     let mut uq = UniqueConstraint::new(&name, cols);
                     uq.deferrable = k.deferrable;
                     uq.initially_deferred = k.initdeferred;
                     uq.nulls_not_distinct = k.nulls_not_distinct;
                     uq.reloptions = index_reloptions("btree", &k.options)?;
+                    if !k.indexname.is_empty() {
+                        return Ok(AlterTableAction::AddUniqueUsingIndex {
+                            uq,
+                            index: k.indexname.clone(),
+                            location: k.location,
+                        });
+                    }
                     return Ok(AlterTableAction::AddUnique(uq));
                 }
                 Ok(CT::ConstrPrimary) => {
@@ -11630,6 +11793,7 @@ fn plan_alter_action(
                         },
                         columns: string_list(&k.keys),
                         using_index,
+                        location: k.location,
                         include: string_list(&k.including),
                         reloptions: index_reloptions("btree", &k.options)?,
                         deferrable: k.deferrable,
@@ -12960,7 +13124,9 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             def.check_constraints.push(check.clone());
             def.check_constraints.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        AlterTableAction::AddUnique(uq) => def.unique_constraints.push(uq.clone()),
+        AlterTableAction::AddUnique(uq) | AlterTableAction::AddUniqueUsingIndex { uq, .. } => {
+            def.unique_constraints.push(uq.clone())
+        }
         AlterTableAction::AddPrimaryKey {
             columns,
             name,
@@ -13767,6 +13933,7 @@ fn plan_create_index(
         let Some(N::IndexElem(e)) = p.node.as_ref() else {
             return Err(Error::Unsupported("this index key".into()));
         };
+        let e = &index_elem_as_written(e);
         let desc = SortByDir::try_from(e.ordering) == Ok(SortByDir::SortbyDesc);
         if !ordered
             && (SortByDir::try_from(e.ordering) != Ok(SortByDir::SortbyDefault)
@@ -14094,10 +14261,17 @@ pub(crate) fn object_comment(oid: i64, subid: i32) -> Result<Option<String>> {
 }
 
 thread_local! {
-    /// `(index oid, pg_get_indexdef text)`, published with the catalog and
-    /// derived at the first lookup when deferred (RP-2124).
-    static INDEX_DEFS: deferred::Slot<Vec<(i64, String)>> = deferred::Slot::default();
+    /// `(index oid, pg_get_indexdef text, its pretty text)`, published with
+    /// the catalog and derived at the first lookup when deferred (RP-2124).
+    static INDEX_DEFS: deferred::Slot<Vec<IndexDefText>> = deferred::Slot::default();
 }
+
+/// `(index oid, pg_get_indexdef(oid) text, pg_get_indexdef(oid, 0, true)
+/// text)`: the pretty form prints each expression key as
+/// `pg_get_indexdef_columns(index, true)` does (RP-1767).
+pub type IndexDefText = (i64, String, String);
+
+thread_local! {}
 
 /// `(statistics object oid, pg_get_statisticsobjdef text, its column and
 /// expression list, its expressions)`.
@@ -14264,14 +14438,39 @@ pub fn set_trigger_defs(defs: Vec<(i64, String)>) {
     TRIGGER_DEFS.with(|d| *d.borrow_mut() = defs);
 }
 
+/// An index key as PostgreSQL defines it: `transformIndexStmt` takes a
+/// key expression's top-level COLLATE as the key's collation, and
+/// `ComputeIndexAttrs` treats a key that is then a bare column -- `(b)`,
+/// `(b COLLATE "C")` -- as that column, so it keeps its operator class and
+/// prints as `b COLLATE "C" text_pattern_ops`.
+fn index_elem_as_written(e: &pg_query::protobuf::IndexElem) -> pg_query::protobuf::IndexElem {
+    let mut e = e.clone();
+    if let Some(N::CollateClause(c)) = e.expr.as_deref().and_then(|x| x.node.as_ref()) {
+        if e.collation.is_empty() {
+            let c = c.clone();
+            e.collation = c.collname;
+            e.expr = c.arg;
+        }
+    }
+    if let Some(N::ColumnRef(c)) = e.expr.as_deref().and_then(|x| x.node.as_ref()) {
+        if let [f] = c.fields.as_slice() {
+            if let Some(N::String(name)) = f.node.as_ref() {
+                e.name = name.sval.clone();
+                e.expr = None;
+            }
+        }
+    }
+    e
+}
+
 /// Install the index definitions `pg_get_indexdef` answers from.
-pub fn set_index_defs(defs: Vec<(i64, String)>) {
+pub fn set_index_defs(defs: Vec<IndexDefText>) {
     INDEX_DEFS.with(|d| d.set(defs));
 }
 
 /// The index definitions `build` lists, at the first lookup (see
 /// [`deferred`]).
-pub fn defer_index_defs(build: impl FnOnce() -> Vec<(i64, String)> + 'static) {
+pub fn defer_index_defs(build: impl FnOnce() -> Vec<IndexDefText> + 'static) {
     INDEX_DEFS.with(|d| d.defer(build));
 }
 
@@ -38471,13 +38670,54 @@ fn array_operand_mismatch(e: &AExpr, def: Option<&TableDef>) -> Option<Error> {
     ) {
         return None;
     }
-    let ty = |n: &pg_query::protobuf::Node| -> String {
-        if let (Some(N::ColumnRef(c)), Some(def)) = (n.node.as_ref(), def) {
-            if let Some(col) = column_ref_name(c).and_then(|name| def.column(&name).cloned()) {
-                return col.pg_type;
+    let column_type = |n: &pg_query::protobuf::Node| -> Option<String> {
+        match (n.node.as_ref(), def) {
+            (Some(N::ColumnRef(c)), Some(def)) => {
+                column_ref_name(c).and_then(|name| def.column(&name).map(|col| col.pg_type.clone()))
+            }
+            _ => None,
+        }
+    };
+    let ty = |n: &pg_query::protobuf::Node| -> Option<String> {
+        if let Some(t) = column_type(n) {
+            return Some(t);
+        }
+        // `ARRAY[x]` over a column: typed without the row, the column read
+        // as `text`, and `array[x] = array[1]` over an `int` column was a
+        // false 42883 `text[] = integer[]` (RP-1801). Its elements are typed
+        // by the table here; untyped literals and NULLs take the others'
+        // type, and a mix of types is left to evaluation.
+        if let (Some(N::AArrayExpr(a)), Some(_)) = (n.node.as_ref(), def) {
+            if a.elements
+                .iter()
+                .any(|el| matches!(el.node, Some(N::ColumnRef(_))))
+            {
+                let mut common: Option<String> = None;
+                for el in &a.elements {
+                    if matches!(el.node.as_ref(), Some(N::AConst(c))
+                        if c.isnull || matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))))
+                    {
+                        continue;
+                    }
+                    let t = match column_type(el) {
+                        Some(t) => t,
+                        None => static_type(el, &Bson::Null),
+                    };
+                    match &common {
+                        None => common = Some(t),
+                        Some(c) if *c == t => {}
+                        Some(_) => return None,
+                    }
+                }
+                let t = common?;
+                return Some(if t.ends_with("[]") {
+                    t
+                } else {
+                    format!("{t}[]")
+                });
             }
         }
-        static_type(n, &Bson::Null)
+        Some(static_type(n, &Bson::Null))
     };
     let norm = |t: &str| -> String {
         let base = t.strip_suffix("[]").unwrap_or(t);
@@ -38494,7 +38734,7 @@ fn array_operand_mismatch(e: &AExpr, def: Option<&TableDef>) -> Option<Error> {
         };
         format!("{base}[]")
     };
-    let (l, r) = (ty(e.lexpr.as_deref()?), ty(e.rexpr.as_deref()?));
+    let (l, r) = (ty(e.lexpr.as_deref()?)?, ty(e.rexpr.as_deref()?)?);
     if !l.ends_with("[]")
         || !r.ends_with("[]")
         || unknown_operand(e.lexpr.as_deref())
@@ -45705,6 +45945,21 @@ pub fn render_time_from_micros(micros: i64) -> String {
         format!("{h:02}:{m:02}:{sec:02}.{:06}", us)
             .trim_end_matches('0')
             .to_string()
+    }
+}
+
+/// Microseconds since 2000-01-01 as a `timestamp` (`zoned`: a
+/// `timestamptz`) prints in the session's `DateStyle` and zone
+/// (`timestamp_out` / `timestamptz_out`), the infinities as their words.
+pub fn session_timestamp_text(micros: i64, zoned: bool) -> String {
+    let ds = session_datestyle();
+    match micros {
+        i64::MAX => "infinity".to_string(),
+        i64::MIN => "-infinity".to_string(),
+        _ if zoned => {
+            render_timestamptz_styled(micros + 946_684_800 * 1_000_000, &session_timezone(), &ds)
+        }
+        _ => render_timestamp_styled(&render_timestamp_from_pg_micros(micros), &ds),
     }
 }
 
@@ -54849,8 +55104,10 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 f.args.get(2).map(|a| const_value(a, params)).transpose()?,
                 Some(Bson::Boolean(true))
             );
-            let Some(def) = deferred::read(&INDEX_DEFS, |d| {
-                d.iter().find(|(o, _)| *o == oid).map(|(_, t)| t.clone())
+            let Some((def, pretty_def)) = deferred::read(&INDEX_DEFS, |d| {
+                d.iter()
+                    .find(|(o, _, _)| *o == oid)
+                    .map(|(_, t, p)| (t.clone(), p.clone()))
             }) else {
                 return Ok(Bson::Null);
             };
@@ -54869,7 +55126,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 return Ok(Bson::String(key));
             }
             return Ok(Bson::String(if pretty {
-                def.replacen(" ON public.", " ON ", 1)
+                pretty_def.replacen(" ON public.", " ON ", 1)
             } else {
                 def
             }));

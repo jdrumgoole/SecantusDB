@@ -56,6 +56,8 @@ _SETUP = [
     "create function uvolbody(int) returns int language sql immutable as"
     " 'select $1 + (random() * 0)::int'",
     "create function unamed(x int) returns int language sql as 'select x * 2'",
+    "create function undef(a int, b int default 10, c int default 100) returns int"
+    " language sql as 'select a + b * 2 + c * 3'",
     "create function utwice(int) returns int language sql as 'select $1 + $1'",
     "create function udef(int, int default 3) returns int language sql as 'select $1 + $2'",
     "create function uouter(int) returns int language sql as 'select usql($1) + 1'",
@@ -359,11 +361,35 @@ def test_an_inlined_function_reduces_the_join(cond: str, conn: psycopg.Connectio
     assert _join_and_count(conn, cond) == INLINED[cond]
 
 
-@pytest.mark.backlog("RP-1974")
+@pytest.mark.backlog_fixed("RP-1974")
 def test_a_user_function_called_with_named_arguments(conn: psycopg.Connection) -> None:
-    """PostgreSQL 15.20 binds `x => s.a` to the parameter named `x`."""
+    """PostgreSQL 15.20 binds `x => s.a` to the parameter named `x`; here
+    it was 0A000 `NamedArgExpr is not supported yet`."""
     assert _join_and_count(conn, "unamed(x => s.a) > 5") == ("inner", 299)
     assert pg_answer(conn, "select unamed(x => 3)") == ("ok", [(6,)])
+
+
+@pytest.mark.backlog_fixed("RP-1974")
+@pytest.mark.parametrize(
+    ("call", "answer"),
+    [
+        ("undef(1, c => 5)", ("ok", [(36,)])),
+        ("undef(c => 5, a => 1)", ("ok", [(36,)])),
+        ("undef(a => 1, b => 2, c => 3)", ("ok", [(14,)])),
+        (
+            "undef(1, a => 2)",
+            ("err", "42883", "function undef(integer, a => integer) does not exist"),
+        ),
+        ("undef(z => 1)", ("err", "42883", "function undef(z => integer) does not exist")),
+        ("undef(b => 1)", ("err", "42883", "function undef(b => integer) does not exist")),
+    ],
+)
+def test_named_arguments_to_a_user_function_with_defaults(
+    call: str, answer: tuple, conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20's answers: named arguments placed by name, the rest
+    defaulted, and a call no parameter list takes by name is 42883."""
+    assert pg_answer(conn, f"select {call}") == answer
 
 
 @pytest.mark.backlog("RP-1975")

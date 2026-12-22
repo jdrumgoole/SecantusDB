@@ -181,13 +181,13 @@ def test_relation_filenode(pg: Any) -> None:
         pg.execute("drop table fp_t")
 
 
-@pytest.mark.backlog("RP-1829")
+@pytest.mark.backlog_fixed("RP-1829")
 def test_a_rewrite_moves_the_relfilenode(pg: Any) -> None:
     """PostgreSQL 15.20 gives a relation a new filenode when it rewrites it
     (`RelationSetNewRelfilenode`): after `TRUNCATE` a table's
     `relfilenode`, and `pg_relation_filenode`, is no longer its oid, and
-    after `REINDEX` its index's is not either. This server computes
-    `relfilenode` from the oid, so it never moves."""
+    after `REINDEX` its index's is not either. This server computed
+    `relfilenode` from the oid, so it never moved."""
     pg.execute("create table rf_t (id int primary key)")
     try:
         pg.execute("truncate rf_t")
@@ -199,6 +199,132 @@ def test_a_rewrite_moves_the_relfilenode(pg: Any) -> None:
         ) == ("ok", [("rf_t", False, False), ("rf_t_pkey", False, False)])
     finally:
         pg.execute("drop table rf_t")
+
+
+def _moved(pg: Any, rels: tuple[str, ...]) -> list[tuple[str, bool]]:
+    """Each relation's name and whether `pg_relation_filenode` has left its
+    oid (the TOAST table and its index named by their table's oid)."""
+    names = ", ".join(f"'{r}'" for r in rels)
+    rows = pg.execute(
+        "select case when c.relnamespace = 99"
+        " then regexp_replace(c.relname, '[0-9]+', 'N') else c.relname::text end,"
+        " pg_relation_filenode(c.oid) <> c.oid"
+        " from pg_class c left join pg_class o on c.relnamespace = 99"
+        " and c.relname in ('pg_toast_' || o.oid, 'pg_toast_' || o.oid || '_index')"
+        f" where c.relname in ({names}) or o.relname in ({names}) order by 1"
+    ).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+@pytest.mark.backlog_fixed("RP-1829")
+def test_each_rewrite_moves_the_files_it_rewrites(pg: Any) -> None:
+    """What PostgreSQL 15.20 moves, statement by statement: VACUUM FULL,
+    CLUSTER and TRUNCATE the table, its TOAST table and every index of
+    either; a rewriting ALTER TABLE the table and its kept indexes; REINDEX
+    TABLE only the indexes, the TOAST one included; a rolled-back TRUNCATE
+    nothing; a TRUNCATE of a table made in the same transaction nothing
+    (`heap_truncate_one_rel`); an ALTER that adds a column without a
+    rewrite nothing; a RESTART the sequence."""
+    rels = ("rw_t", "rw_t_pkey", "rw_t_v")
+
+    def fresh() -> None:
+        pg.execute("drop table if exists rw_t")
+        pg.execute("create table rw_t (id int primary key, v int, t text)")
+        pg.execute("create index rw_t_v on rw_t (v)")
+
+    moved_all = [
+        ("pg_toast_N", True),
+        ("pg_toast_N_index", True),
+        ("rw_t", True),
+        ("rw_t_pkey", True),
+        ("rw_t_v", True),
+    ]
+    try:
+        for statement in (
+            "vacuum full rw_t",
+            "cluster rw_t using rw_t_pkey",
+            "truncate rw_t",
+        ):
+            fresh()
+            pg.execute(statement)
+            assert _moved(pg, rels) == moved_all, statement
+        # The rewriting ALTER's table and untouched index. (PostgreSQL also
+        # gives the table a new TOAST relation and recreates `rw_t_v`, each
+        # under a new oid whose filenode is that oid.)
+        fresh()
+        pg.execute("alter table rw_t alter v type bigint")
+        assert [m for m in _moved(pg, rels) if m[0] in ("rw_t", "rw_t_pkey")] == [
+            ("rw_t", True),
+            ("rw_t_pkey", True),
+        ]
+        fresh()
+        pg.execute("reindex table rw_t")
+        assert _moved(pg, rels) == [
+            ("pg_toast_N", False),
+            ("pg_toast_N_index", True),
+            ("rw_t", False),
+            ("rw_t_pkey", True),
+            ("rw_t_v", True),
+        ]
+        fresh()
+        pg.execute("alter table rw_t add column w int")
+        with pg.transaction(force_rollback=True):
+            pg.execute("truncate rw_t")
+        assert not any(m for _, m in _moved(pg, rels))
+        pg.execute("drop table rw_t")
+        with pg.transaction():
+            pg.execute("create table rw_t (id int primary key, v int, t text)")
+            pg.execute("truncate rw_t")
+        assert not any(m for _, m in _moved(pg, rels))
+        pg.execute("drop sequence if exists rw_s")
+        pg.execute("create sequence rw_s")
+        pg.execute("alter sequence rw_s restart")
+        assert pg_answer(pg, "select pg_relation_filenode('rw_s') <> 'rw_s'::regclass::oid") == (
+            "ok",
+            [(True,)],
+        )
+    finally:
+        pg.execute("drop table if exists rw_t")
+        pg.execute("drop sequence if exists rw_s")
+
+
+@pytest.mark.backlog_fixed("RP-1829")
+def test_a_catalog_rewrite_moves_its_map_entry(tmp_path: Path) -> None:
+    """PostgreSQL 15.20: VACUUM FULL of a mapped catalog moves its entry in
+    the relation map, so `pg_relation_filenode('pg_class')` leaves 1259
+    while `pg_class.relfilenode` stays 0; of an unmapped one it moves
+    `relfilenode` itself; the catalog's indexes and TOAST table go with it,
+    and REINDEX INDEX moves a catalog index alone. A shared catalog's move
+    is the cluster's, seen from every database: so this test has a server
+    of its own, or the module's next reader of `pg_class`'s filenode
+    (`test_relation_filenode`) sees the move."""
+    from tests.test_rust_pgserver_slice import _Server
+
+    with _Server(tmp_path) as server, server.connect() as pg:
+        _catalog_rewrite_moves_its_map_entry(pg)
+
+
+def _catalog_rewrite_moves_its_map_entry(pg: Any) -> None:
+    pg.execute("vacuum full pg_class")
+    pg.execute("vacuum full pg_namespace")
+    pg.execute("reindex index pg_proc_oid_index")
+    assert pg_answer(
+        pg,
+        "select relname::text, relfilenode = 0, pg_relation_filenode(oid) <> oid"
+        " from pg_class where relname in ('pg_class', 'pg_class_oid_index',"
+        " 'pg_namespace', 'pg_namespace_oid_index', 'pg_toast_2615',"
+        " 'pg_proc_oid_index') order by 1",
+    ) == (
+        "ok",
+        [
+            ("pg_class", True, True),
+            ("pg_class_oid_index", True, True),
+            ("pg_namespace", False, True),
+            ("pg_namespace_oid_index", False, True),
+            ("pg_proc_oid_index", True, True),
+            ("pg_toast_2615", False, True),
+        ],
+    )
 
 
 @pytest.mark.backlog_fixed("RP-1135")

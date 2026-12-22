@@ -6806,62 +6806,11 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
 
-## Found while working RP-1435 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
-tests are in `tests/backlog/test_rp_found_rp1435.py`.
-
-- [ ] **Two explicit collations conflict only as the operands of one
-      comparison.** `select 'a' collate "C" || 'b' collate "POSIX"` is
-      42P21 `collation mismatch between explicit collations "C" and
-      "POSIX"` on PostgreSQL 15.20, at the second COLLATE (position 31),
-      and so is `select ('a' collate "C" || 'x') < ('b' collate "POSIX")`
-      (40): `assign_collations_walker` carries an explicit collation up
-      through every operator and function, and two different ones
-      conflict wherever they meet. Here `enum_order`'s `coll_between`
-      reads only the direct operands of a comparison or an ordering, so
-      the first answers `ab` and the second `t`. The same expressions are
-      accepted where they are stored: a CHECK (`check ((a collate "C" ||
-      'x') < (b collate "POSIX"))`), a column DEFAULT (position at the
-      clause), a generated column, an index expression, a domain's CHECK
-      and a partition key (the last two with no position on PostgreSQL).
-      The fix derives each expression's collation and its strength
-      bottom-up as `parse_collate.c` does, and reports the conflict from
-      there.
-      Verify: tests/backlog/test_rp_found_rp1435.py::test_explicit_collations_conflict_below_an_operator, tests/backlog/test_rp_found_rp1435.py::test_a_stored_expressions_explicit_collations_conflict
-      Backlog-ID: RP-1755
-
 ## Found while working RP-1454 (2026-12-02)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1454.py`.
 
-- [ ] **ADD CONSTRAINT UNIQUE USING INDEX ignores the index it names.**
-      On PostgreSQL 15.20 `alter table x add constraint k unique using
-      index i` makes `i` the constraint's index, renamed to `k` with the
-      NOTICE `ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index
-      "i" to "k"`, and refuses an index that is not unique (42809 `"i" is
-      not a unique index`, DETAIL `Cannot create a primary key or unique
-      constraint using such an index.`) or not valid (55000 `index "i" is
-      not valid`), both at the constraint (position 23 in the test). Here
-      the planner reads `ConstrUnique` without its `indexname`: the
-      constraint is built over no columns, so over a unique index it is
-      23505 `could not create unique index "k"`, `Key ()=() is
-      duplicated.`, and over a plain one it answers ALTER TABLE. ADD
-      PRIMARY KEY USING INDEX, which does take the index, raises the same
-      two refusals with no position and the 42809 with no DETAIL.
-      Verify: tests/backlog/test_rp_found_rp1454.py::test_add_unique_using_index_takes_the_index_over
-      Backlog-ID: RP-1766
-
-- [ ] **`pg_get_indexdef(oid, 0, true)` keeps an operator key's extra
-      parentheses.** psql's `\d` lists an index by the pretty form, which
-      on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
-      plain form prints `(((10 / (a - 1))))`. Here both print the plain
-      form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
-      key (`lower(b)`) prints the same in both. A unique violation's
-      DETAIL prints the pretty form since RP-1560.
-      Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
-      Backlog-ID: RP-1767
 
 ## Found while working RP-411 (2026-12-02)
 
@@ -6874,61 +6823,16 @@ gap tests' `_COERCED` tables.
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8. The gap
 tests are in `tests/backlog/test_rp_found_rp1312.py`.
 
-- [ ] **A WHERE comparing an `ARRAY[...]` of one column is refused.**
-      `select x from t where array[x] = array[1]` over `t (x int, b int)`
-      is 42883 `operator does not exist: text[] = integer[]`, and so are
-      `array[1, 2] @> array[x]`, `array[b] <@ array[1, 2]`, and the same
-      WHERE in an UPDATE or a DELETE; 15.20 compares two `integer[]`s.
-      The same comparison is accepted ANDed with another (`1 = 1 and
-      ...`), in the select list, over `array[x, 1]` or `array[x]::int[]`:
-      some path that types a lone WHERE comparison reads a one-column
-      `ARRAY[...]` as `text[]`. Not diagnosed.
-      Verify: tests/backlog/test_rp_found_rp1312.py::test_a_where_of_an_array_of_one_column
-      Backlog-ID: RP-1801
 
 ## Found while working RP-1077 (2026-12-03)
 
 Measured against PostgreSQL 15.20 (port 5415).
 
-- [ ] **A relation's `relfilenode` never moves.** PostgreSQL gives a
-      relation a new filenode whenever it rewrites its storage: `TRUNCATE`,
-      `VACUUM FULL`, `CLUSTER`, `REINDEX`, and an `ALTER TABLE ... ALTER
-      COLUMN ... TYPE` that rewrites the table each leave `pg_class.relfilenode`
-      different from the relation's oid (`RelationSetNewRelfilenode`), and
-      `VACUUM FULL pg_class` moves a mapped catalog's entry in the relation
-      mapper (`pg_relation_filenode('pg_class')` 1259 becomes a new oid).
-      Here `relfilenode` is computed from the oid on every read
-      (`catalog_fill.rs`, `"relfilenode"`), so after each of those statements
-      it still equals the oid, and `pg_relation_filenode` (RP-1077, which
-      reads it) answers the oid too. The faithful model is a persisted
-      `relfilenode` per relation that each rewrite assigns from the oid
-      counter (`GetNewRelFileNode`) and a relation map for the mapped
-      catalogs, which is where `tasks/plan-rp1075-catalog-relations.md`
-      section 2.4 puts "the relfilenode's place"; whether a rewrite here
-      also moves the relation to a new WiredTiger ident (as PostgreSQL's
-      file moves) is part of that design.
-      Verify: tests/backlog/test_rp_storage_model.py::test_a_rewrite_moves_the_relfilenode
-      Backlog-ID: RP-1829
 
 ## Found while working RP-1378 (2026-12-03)
 
 Measured on a private PostgreSQL 15.20 cluster. The gap tests are in
 `tests/backlog/test_rp_found_rp1220.py`.
-
-- [ ] **A PL/pgSQL function takes or returns a pseudo-type.** `create
-      function f(cstring) returns int language plpgsql as 'begin return
-      1; end'` makes the function, as does `returns cstring`, and a shell
-      type (whose `typtype` is `p`) passes the same way; on PostgreSQL
-      15.20 each is 0A000 `PL/pgSQL functions cannot accept type cstring`
-      / `cannot return type cstring` (`plpgsql_validator`: a pseudo-type
-      argument only when polymorphic, a pseudo-type result only for
-      `trigger`, `event_trigger`, `record`, `void` or a polymorphic one).
-      A shell is first a NOTICE 42809
-      `argument type s.c is only a shell` (`return type ...` for the
-      result) from `interpret_function_parameter_list` /
-      `compute_return_type`, which the planner has no way to send.
-      Verify: tests/backlog/test_rp_found_rp1220.py::test_plpgsql_function_refuses_a_pseudo_type
-      Backlog-ID: RP-1860
 
 ## Found while working RP-1358 (2026-12-03)
 
@@ -6962,21 +6866,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       `rows=990`.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating its nullable side's restriction filters once], tests/backlog/test_rp_explain_costs.py::test_plan[a left join's on repeating a filtered subquery's where filters once]
       Backlog-ID: RP-1865
-
-## Found while working RP-1397 (2026-12-03)
-
-Measured on a private PostgreSQL 15.20 cluster.
-
-- [ ] **An unknown function over a user range's constructor is reported
-      as the constructor.** With `r` a user range, `select nosuch(r(1,
-      3))` is 42883 `function r(integer, integer) does not exist` at
-      position 18 here; PostgreSQL 15.20 says `function nosuch(r) does
-      not exist` at 8, as both do for `nosuch(int4range(1, 3))` (a
-      misspelt multirange constructor over `r(1, 3)` is the same). The
-      inner call is refused before the outer one is looked up; which of
-      the dozen 42883 sites in `secantus-pgplan` does it is not traced.
-      Verify: tests/backlog/test_rp_found_rp1397.py::test_unknown_function_over_a_user_range_constructor
-      Backlog-ID: RP-1932
 
 ## Found while working RP-1412 (2026-12-03)
 
@@ -7014,26 +6903,6 @@ Measured on a private PostgreSQL 15.20 cluster.
       relation) and reads that index.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side keyed by a partial index its where implies]
       Backlog-ID: RP-1950
-
-## Found while working RP-1416 (2026-12-03)
-
-Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8. The gap
-test is in `tests/backlog/test_rp_found_rp1416.py`.
-
-- [ ] **`pg_stats` has no row for a timestamp or numeric column.** After
-      `analyze m` over `m (c numeric, d timestamp, f float8)` of 1,000 rows
-      (ten values each), PostgreSQL's `pg_stats` has a row per column:
-      `c` with `avg_width` 4, `n_distinct` 10 and `most_common_vals`
-      `{0,...,9}`, `d` with 8, 10 and the ten instants. Here only `f` has
-      one. ANALYZE records both columns' statistics, which the planner
-      reads (RP-1416), but `statistic::operators` names no `=` / `<` for
-      `numeric` (1752 / 1754), `timestamp` (2060 / 2062) or `timestamptz`
-      (1320 / 1322), so `statistic_row` shows none; showing them needs
-      `value_of` to render a key back: a timestamp's in the session's
-      DateStyle and TimeZone, a numeric's with the scale of the value
-      ANALYZE kept, which its key (`numeric_sort_key`) does not hold.
-      Verify: tests/backlog/test_rp_found_rp1416.py::test_pg_stats_has_a_row_for_timestamp_and_numeric_columns
-      Backlog-ID: RP-1969
 
 ## Found while working RP-1429 (2026-12-03)
 
@@ -7077,18 +6946,6 @@ test is in `tests/backlog/test_rp_found_rp1416.py`.
 
 Measured on PostgreSQL 15.20 (port 5415) with the objects of
 `tests/backlog/test_rp_nonnullable.py`'s `_SETUP`.
-
-- [ ] **A user function called with named arguments is 0A000.** With
-      `create function unamed(x int) returns int language sql as 'select x
-      * 2'`, `select unamed(x => 3)` is 6 in PostgreSQL 15.20 and
-      `NamedArgExpr is not supported yet` here, in a select list or a
-      WHERE alike. A built-in's named arguments are served
-      (`make_interval(days => ...)`); a user function's are not bound to
-      its parameter names. The non-NULL walk (`nonnullable.rs`) does not
-      inline such a call either, and should once it is served: PostgreSQL
-      makes `unamed(x => s.a) > 5` an inner join.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_user_function_called_with_named_arguments
-      Backlog-ID: RP-1974
 
 - [ ] **A SQL function recursing more than 200 deep is 54001.** `create
       function urec(int) returns int language sql as 'select case when $1

@@ -79,6 +79,10 @@ pub(crate) fn operators(pg_type: &str) -> Option<(i64, i64, i64)> {
         "bpchar" | "character" => (1054, 1058, DEFAULT_COLLATION),
         "name" => (93, 660, C_COLLATION),
         secantus_pgplan::QUOTED_CHAR => (92, 631, 0),
+        // `numeric_ops`, `timestamp_ops`, `timestamptz_ops`.
+        "numeric" | "decimal" => (1752, 1754, 0),
+        "timestamp" | "timestamp without time zone" => (2060, 2062, 0),
+        "timestamptz" | "timestamp with time zone" => (1320, 1322, 0),
         _ => return None,
     })
 }
@@ -464,6 +468,21 @@ pub(crate) fn value_of(key: &[u8], c: &secantus_pgcatalog::Column) -> Option<Bso
         }
         "float4" | "float8" => Bson::Double(secantus_pgplan::colstats::float_of_key(key)?),
         "bool" => Bson::Boolean(*key.first()? != 0),
+        // `analyze_sample`'s microseconds since 2000, the infinities at
+        // the ends, as the type prints in the session's `DateStyle` and
+        // zone.
+        "timestamp" | "timestamp without time zone" => {
+            Bson::String(secantus_pgplan::session_timestamp_text(
+                secantus_pgplan::colstats::int_of_key(key)?,
+                false,
+            ))
+        }
+        "timestamptz" | "timestamp with time zone" => {
+            Bson::String(secantus_pgplan::session_timestamp_text(
+                secantus_pgplan::colstats::int_of_key(key)?,
+                true,
+            ))
+        }
         "aclitem" => Bson::String(String::from_utf8(key.to_vec()).ok()?),
         // `int2vector`: its numbers, from `analyze_sample`'s `array_key`,
         // in `int2vectorout`'s text (space-separated, which the slot's
@@ -937,6 +956,31 @@ impl PgHandler {
                 .map_or(coll, |(_, oid)| oid)
         } else {
             coll
+        };
+        // A numeric's slot value is the datum ANALYZE kept, at its own
+        // scale, which its key does not hold (`stats_entry`'s `shown`).
+        let shown: Vec<(Vec<u8>, String)> = entry
+            .get_array("shown")
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        let p = p.as_array()?;
+                        match (p.first()?, p.get(1)?) {
+                            (Bson::Binary(k), Bson::String(t)) => {
+                                Some((k.bytes.clone(), t.clone()))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let value_of = |k: &[u8], c: &secantus_pgcatalog::Column| {
+            shown
+                .iter()
+                .find(|(s, _)| s.as_slice() == k)
+                .map(|(_, t)| Bson::String(t.clone()))
+                .or_else(|| value_of(k, c))
         };
         let mut d = Document::new();
         d.insert(f("starelid"), Bson::Int64(rel));

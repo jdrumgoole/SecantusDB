@@ -644,7 +644,7 @@ impl PgHandler {
                     .any(|u| u.name == ix.name && u.deferrable)
                 && !defs
                     .iter()
-                    .any(|(o, d)| *o == ix.oid && d.contains(" WHERE "))
+                    .any(|(o, d, _)| *o == ix.oid && d.contains(" WHERE "))
                 && ix.keys.iter().all(|&k| {
                     k > 0
                         && t.columns
@@ -7431,7 +7431,7 @@ impl PgHandler {
             }
         };
         let mut out = Vec::new();
-        let mut defs: Option<Vec<(i64, String)>> = None;
+        let mut defs: Option<Vec<secantus_pgplan::IndexDefText>> = None;
         for shape in shapes {
             let pred = flat_conditions_of(shape.plain_predicate()?)?;
             let pred_fields: Vec<String> = pred.iter().map(|(f, _)| f.clone()).collect();
@@ -7532,7 +7532,7 @@ impl PgHandler {
             let def = defs
                 .get_or_insert_with(|| self.index_defs())
                 .iter()
-                .find(|(oid, _)| *oid == shape.oid)?
+                .find(|(oid, _, _)| *oid == shape.oid)?
                 .1
                 .clone();
             let (_, text) = def.split_once(" WHERE ")?;

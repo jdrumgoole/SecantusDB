@@ -2903,6 +2903,9 @@ pub struct UserFn {
     /// The schema it lives in (`public` unless created in another).
     pub schema: String,
     pub arg_types: Vec<String>,
+    /// Each input parameter's name (`proargnames`), `""` where it has none;
+    /// empty when none is known. A call's named arguments bind to these.
+    pub arg_names: Vec<String>,
     /// The return type; for a set-returning function, of one row's column.
     pub return_type: String,
     pub returns_set: bool,
@@ -3358,6 +3361,7 @@ mod tests {
             volatile: true,
             schema: "public".into(),
             arg_types: vec!["text[]".into()],
+            arg_names: Vec::new(),
             return_type: "int4".into(),
             returns_set: false,
             columns: Vec::new(),
