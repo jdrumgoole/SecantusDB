@@ -6828,21 +6828,6 @@ gap tests' analysed `e` and `k` (1000 rows, `k.a` the primary key) and an
 Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
-- [ ] **A rule action's missing function, type or operator is
-      accepted.** `create rule r as on insert to t do instead select
-      nosuchfn(1)` is 42883 `function nosuchfn(integer) does not exist` at
-      the call on PostgreSQL, with its HINT; `1::nosuchtype` is 42704 and
-      `1 === 2` is 42883, each at its name or operator. Here each answers
-      `CREATE RULE`. The analysis (`nodetostring`'s `func.rs`, `types.rs`,
-      `oper.rs`) still returns `unsupported` for a name it cannot find, so
-      the statement goes ahead; RP-1361 made a missing relation or column
-      refuse. `func_get_detail`'s errors need their DETAIL and HINT
-      (`ParseFuncOrColumn`, `op_error`), and the user rows of `pg_proc`,
-      `pg_type` and `pg_operator` need checking for completeness first (the
-      built-in `pg_proc` rows match but for
-      `binary_upgrade_set_next_attribute_versions`).
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_rule_action_missing_function_type_operator
-      Backlog-ID: RP-1644
 
 - [ ] **WITH RECURSIVE does not see a later item that is not recursive.** `with
       recursive a1 as (select * from a2), a2 as (select 1 as q) select q

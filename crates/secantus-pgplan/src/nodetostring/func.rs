@@ -58,7 +58,7 @@ impl<'a> Analyzer<'a> {
         let nsp = match schema {
             Some(s) => match self.namespace_oid(s) {
                 Some(o) => Some(o),
-                None => return unsupported(format!("schema \"{s}\" does not exist")),
+                None => return pg_error("3F000", format!("schema \"{s}\" does not exist")),
             },
             None => None,
         };
@@ -526,6 +526,30 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// `func_signature_string`: the name, then each argument's type, the
+    /// last `argnames.len()` of them as `name => type`.
+    pub fn func_signature_string(
+        &self,
+        funcname: &[String],
+        argnames: &[String],
+        actual: &[Oid],
+    ) -> String {
+        let first_named = actual.len() - argnames.len();
+        let args: Vec<String> = actual
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let ty = self.cat.format_type_be(*t);
+                if i >= first_named {
+                    format!("{} => {ty}", argnames[i - first_named])
+                } else {
+                    ty
+                }
+            })
+            .collect();
+        format!("{}({})", funcname.join("."), args.join(", "))
+    }
+
     /// `ParseFuncOrColumn`. `fn_` is None for column syntax, where no
     /// function is an answer of None.
     pub fn parse_func_or_column(
@@ -584,7 +608,12 @@ impl<'a> Analyzer<'a> {
                 return Ok(Some(r));
             }
         }
-        let d = self.func_get_detail(funcname, &fargs, &argnames, &actual, !func_variadic, true)?;
+        let d = self
+            .func_get_detail(funcname, &fargs, &argnames, &actual, !func_variadic, true)
+            .map_err(|e| match e.location {
+                Some(_) => e,
+                None => e.at(location),
+            })?;
         let mut aggkind = '\0';
         match d.code {
             FuncDetail::Procedure => return unsupported("a procedure in an expression"),
@@ -664,7 +693,17 @@ impl<'a> Analyzer<'a> {
                 if is_column {
                     return Ok(None);
                 }
-                return unsupported(format!("function {} is not unique", funcname.join(".")));
+                return Err(AnalysisError::pg(
+                    "42725",
+                    format!(
+                        "function {} is not unique",
+                        self.func_signature_string(funcname, &argnames, &actual)
+                    ),
+                )
+                .with_hint(
+                    "Could not choose a best candidate function. You might need to add explicit type casts.",
+                )
+                .at(location));
             }
             FuncDetail::NotFound => {
                 if is_column {
@@ -677,7 +716,20 @@ impl<'a> Analyzer<'a> {
                         return Ok(Some(r));
                     }
                 }
-                return unsupported(format!("function {} does not exist", funcname.join(".")));
+                let hint = if !agg_order.is_empty() && !agg_within_group {
+                    "No aggregate function matches the given name and argument types. Perhaps you misplaced ORDER BY; ORDER BY must appear after all regular arguments of the aggregate."
+                } else {
+                    "No function matches the given name and argument types. You might need to add explicit type casts."
+                };
+                return Err(AnalysisError::pg(
+                    "42883",
+                    format!(
+                        "function {} does not exist",
+                        self.func_signature_string(funcname, &argnames, &actual)
+                    ),
+                )
+                .with_hint(hint)
+                .at(location));
             }
         }
         if d.code == FuncDetail::Coercion {
