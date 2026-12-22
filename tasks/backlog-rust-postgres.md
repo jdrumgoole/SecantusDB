@@ -6475,13 +6475,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 2,000 analysed rows `('x'||i, i)`. The gap tests are in
 `tests/backlog/test_rp_found_rp1313.py`, each checked to pass on 15.20.
 
-- [ ] **A `char(n)` column compared with `text` is estimated from its statistics.** `c >= 'x19  '::text`
-      (`c char(5)`) is `(cost=0.00..36.00 rows=981)` here; 15.20 says
-      `(cost=0.00..41.00 rows=667)`. The comparison casts the column
-      (`(c)::text`, `rtrim1`): an expression with no statistics, whose
-      call `cost_qual_eval` charges. Only the estimate differs.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_a_text_constant_has_no_statistics
-      Backlog-ID: RP-1586
 
 - [ ] **EXPLAIN prints a `char(n)` column's cast constant unfolded.** `c >=
       'x19'::char(5)` prints `'x19'::character(5)` and `c >= 'x19

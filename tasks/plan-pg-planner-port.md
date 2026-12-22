@@ -605,6 +605,28 @@ RP-1797.
   made the presorted paths require, so an index `(x nulls first)` no
   longer served `min(x)`: restored here.
 
+**PR 19 (2026-12-22): a `char(n)` column met with `text`.** Closes RP-1586.
+- PostgreSQL's parser casts a `bpchar` operand meeting `text` or `name`
+  to `text` (`rtrim1`): the comparison is an expression of the column.
+  The lowering leaves it to the residual (no `bpchar` index serves it),
+  `comparison_sides` casts the column side, so it is estimated with no
+  statistics and its cast's call is charged, and the Filter's cost order
+  charges `bpchar`'s and `name`'s cast to `text` a call. The WHERE's
+  conjuncts take a plain BETWEEN apart as `transformAExprBetween` does,
+  so one `text` bound leaves the other the column's. A `name` meets the
+  column through `text`'s cross-type operators.
+- Found and fixed: `op ANY/ALL (array)` and an IN list over an expression
+  were unpriced. `ExprClause::ScalarArray` is `scalararraysel` of each
+  element's default selectivity, with half an operator an element in the
+  cost and in the Filter's order (a hashed list declined); a `char(n)`
+  column against a `text` array is the `(c)::text` expression.
+- Found and fixed: one relation's equality of two columns under two
+  collations printed bare; `canonicalize_ec_expression` relabels the
+  default-collation member to its own type (`(t)::text = n`, `(b)::
+  character(3) = bc`), as a join's already was.
+- Left to RP-1587: the folding of a cast constant (`('x19'::character
+  varying)::bpchar`, an IN list's `ARRAY[('x1'::text)::bpchar, ...]`).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

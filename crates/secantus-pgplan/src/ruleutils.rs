@@ -1494,7 +1494,9 @@ impl<'a> Printer<'a> {
             // (PostgreSQL 12+): a name meeting text, or varchar-as-text,
             // stays a name.
             let keep = |t: &str| t == "text" || t == "name";
-            let text_side = |t: &str| matches!(t, "text" | "varchar");
+            // A `char(n)` meets a name through them too, cast to `text`
+            // (`(c)::text >= 'x'::name`, RP-1586).
+            let text_side = |t: &str| matches!(t, "text" | "varchar" | "bpchar");
             // `varchar` meets `char(n)` through `bpchareq`, the varchar
             // side relabelled to `bpchar` (PostgreSQL 15.19, RP-738).
             if l == "varchar" && r == "bpchar" {
@@ -6507,7 +6509,7 @@ pub fn explain_conjuncts_ranked(
         .iter()
         .map(|p| {
             let p: &Node = p;
-            let text = expr_node_planned(p, def)?;
+            let text = rel_ec_relabelled(p, def, expr_node_planned(p, def)?);
             // A column compared through a call's coercion is no index key.
             let column = qual_column(p).filter(|_| column_coercions(&text, &def_types(def)) == 0);
             // An indexed expression compared with a constant: the hidden
@@ -6855,7 +6857,9 @@ fn qual_cost_and_class(
     let classify = |n: &Node, text: &str| -> Option<(f64, Option<Vec<String>>)> {
         // A coercion of the column that is a function call (not varchar's
         // relabelling to text) costs an operator more.
-        if text.starts_with("((") && !text.contains(")::text ") {
+        if text.starts_with("((")
+            && (!text.contains(")::text ") || column_coercions(text, types) > 0)
+        {
             return priced(n, text);
         }
         (|| match n.node.as_ref()? {
@@ -6936,20 +6940,102 @@ fn column_coercions(text: &str, types: &dyn Fn(&str) -> Option<String>) -> usize
         }
         let rest = &text[i + 3..];
         if rest.starts_with("text") && !b.get(i + 7).is_some_and(|c| c.is_ascii_alphanumeric()) {
-            let ty = types(inner.trim_matches('"'));
-            if ty.is_some_and(|t| {
-                !matches!(
-                    base_type(&t).as_str(),
-                    "text" | "varchar" | "character varying" | "bpchar" | "character" | "name"
-                )
-            }) {
-                count += 2;
-            }
+            // `varchar`'s is a relabelling, free; `bpchar`'s and `name`'s
+            // a call (`rtrim1`, `text(name)`), `procost` 1 (RP-1586);
+            // any other type's its output and `text`'s input.
+            count += match types(inner.trim_matches('"'))
+                .map(|t| base_type(&t))
+                .as_deref()
+            {
+                Some("text" | "varchar" | "character varying") | None => 0,
+                Some("bpchar" | "character" | "name") => 1,
+                Some(_) => 2,
+            };
             continue;
         }
         count += 1;
     }
     count
+}
+
+/// One relation's equality of two of its columns as its equivalence class
+/// leaves it (`canonicalize_ec_expression`), as [`ec_relabelled`] does a
+/// join's: the member whose collation is the default, the other's not, is
+/// relabelled to its own type under the class's collation (`(t)::text =
+/// n` over a text `t` and a name `n`, whose collation is `"C"`; `(b)::
+/// character(3) = bc` over two `char(3)`, one `collate "C"`), measured on
+/// PostgreSQL 15.20. A `varchar` member already prints its cast to text;
+/// two collations neither of them the default conflict.
+fn rel_ec_relabelled(part: &Node, def: &TableDef, text: String) -> String {
+    let Some(N::AExpr(a)) = part.node.as_ref() else {
+        return text;
+    };
+    let equality = a.kind == AExprKind::AexprOp as i32
+        && matches!(a.name.as_slice(),
+            [one] if matches!(one.node.as_ref(), Some(N::String(op)) if op.sval == "="));
+    if !equality {
+        return text;
+    }
+    let member = |n: Option<&Node>| -> Option<(&'static str, String, String)> {
+        let Some(N::ColumnRef(c)) = n?.node.as_ref() else {
+            return None;
+        };
+        let column = def.column(&names(&c.fields).pop()?)?;
+        if column.extra.get_str("domain_type").is_ok() {
+            return None;
+        }
+        let (kind, shown, collation) = match base_type(&column.pg_type).as_str() {
+            "text" => ("text", "text".to_string(), "default"),
+            "bpchar" | "character" => (
+                "bpchar",
+                if column.typmod > 4 {
+                    format!("character({})", column.typmod - 4)
+                } else {
+                    "bpchar".to_string()
+                },
+                "default",
+            ),
+            "name" => ("name", "name".to_string(), "C"),
+            _ => return None,
+        };
+        let collation = crate::collation::column_collation(column).map_or_else(
+            || collation.to_string(),
+            |c| c.trim_matches('"').to_string(),
+        );
+        Some((kind, shown, collation))
+    };
+    let (Some((lk, lt, lc)), Some((rk, rt, rc))) =
+        (member(a.lexpr.as_deref()), member(a.rexpr.as_deref()))
+    else {
+        return text;
+    };
+    let one_class = lk == rk || matches!((lk, rk), ("text", "name") | ("name", "text"));
+    let left = match (lc.as_str(), rc.as_str()) {
+        _ if lc == rc || !one_class => return text,
+        ("default", _) => true,
+        (_, "default") => false,
+        _ => return text,
+    };
+    let (node, shown) = if left {
+        (a.lexpr.as_deref(), lt)
+    } else {
+        (a.rexpr.as_deref(), rt)
+    };
+    let Some(operand) = node.and_then(|n| expr_node_planned(n, def)) else {
+        return text;
+    };
+    let relabelled = format!("({operand})::{shown}");
+    if left {
+        match text.strip_prefix(&format!("({operand} = ")) {
+            Some(rest) => format!("({relabelled} = {rest}"),
+            None => text,
+        }
+    } else {
+        match text.strip_suffix(&format!(" = {operand})")) {
+            Some(rest) => format!("{rest} = {relabelled})"),
+            None => text,
+        }
+    }
 }
 
 /// An inner join's equality as its equivalence class leaves it

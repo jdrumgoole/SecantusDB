@@ -58039,6 +58039,16 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
             )));
         }
     }
+    // A `char(n)` column met with `text` is the parser's `(c)::text`, an
+    // expression of the column: evaluated per row, as PostgreSQL filters
+    // it, with no statistics of its own and its cast's call charged
+    // (`examine_variable`, `cost_qual_eval`), and no `bpchar` index serves
+    // it (RP-1586).
+    if bpchar_compared_as_text(def, &field, e.rexpr.as_deref(), &value) {
+        return Err(Error::Unsupported(
+            "a char(n) column compared as text".into(),
+        ));
+    }
     // Comparison against a `char(n)` column IGNORES TRAILING BLANKS: a
     // `char(4)` holding `ab` equals both `'ab'` and `'ab  '` (PostgreSQL
     // 14.24). The stored value is unpadded -- padding happens on output --
@@ -58142,11 +58152,11 @@ fn lower_where_nonvolatile(
 /// and the rest as one expression -- `None` unless both parts are non-empty
 /// and every conjunct either lowers or is merely `Unsupported` (a real error
 /// is left to the whole-WHERE path, which reports it as before).
-fn split_lowerable_conjuncts(
-    w: &pg_query::protobuf::Node,
-    def: &TableDef,
-    params: &[Bson],
-) -> Option<(Document, pg_query::protobuf::Node)> {
+/// A WHERE's top-level conjuncts, each AND flattened, and each plain
+/// BETWEEN as the parser makes it, `x >= a AND x <= b`
+/// (`transformAExprBetween`), each operator resolved on its own: a bound
+/// of another type is a clause of its own (RP-1586).
+fn where_conjuncts(w: &pg_query::protobuf::Node) -> Vec<pg_query::protobuf::Node> {
     let mut conjuncts = Vec::new();
     let mut stack = vec![w.clone()];
     while let Some(n) = stack.pop() {
@@ -58156,9 +58166,24 @@ fn split_lowerable_conjuncts(
             {
                 stack.extend(b.args.iter().rev().cloned());
             }
+            Some(N::AExpr(e)) if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprBetween) => {
+                match between_tree(e) {
+                    Some(tree) => stack.push(tree),
+                    None => conjuncts.push(n),
+                }
+            }
             _ => conjuncts.push(n),
         }
     }
+    conjuncts
+}
+
+fn split_lowerable_conjuncts(
+    w: &pg_query::protobuf::Node,
+    def: &TableDef,
+    params: &[Bson],
+) -> Option<(Document, pg_query::protobuf::Node)> {
+    let conjuncts = where_conjuncts(w);
     if conjuncts.len() < 2 {
         return None;
     }
@@ -58432,6 +58457,16 @@ fn lower_scalar_array(
     // of a `char(n)` column already has none; a `varchar` one compared as
     // `bpchar` would need its own trimmed, which a filter cannot do.
     let rexpr = e.rexpr.as_deref();
+    // A `char(n)` column against a `text` or `name` array is the parser's
+    // `(c)::text`, an expression of the column evaluated per row (RP-1586).
+    if is_bpchar_type(elem_type)
+        && !unknown_operand(rexpr)
+        && rexpr.is_some_and(|r| matches!(static_type(r, &rhs).as_str(), "text[]" | "name[]"))
+    {
+        return Err(Error::Unsupported(
+            "a char(n) column against a text array".into(),
+        ));
+    }
     let (trim_col, trim_elems) = any_array_bpchar_trims(
         elem_type,
         false,
@@ -58866,15 +58901,28 @@ fn bpchar_operand(
     if field_type(def, field) != Some("bpchar") {
         return value;
     }
-    let text_compare = text_wins
-        && node.is_some_and(|n| {
-            !unknown_operand(Some(n)) && matches!(static_type(n, &value).as_str(), "text" | "name")
-        });
-    if text_compare {
+    if text_wins && bpchar_compared_as_text(def, field, node, &value) {
         value
     } else {
         Bson::String(text.trim_end_matches(' ').to_string())
     }
+}
+
+/// Whether `field`, a `char(n)` column, meets the constant `value` (the
+/// node `node`) as `text`: a `text` or `name` operand, not an untyped
+/// literal, makes the parser cast the column (`rtrim1`, its blanks dropped)
+/// and resolve `text`'s operator, as `(c)::text >= 'x'::text`.
+fn bpchar_compared_as_text(
+    def: &TableDef,
+    field: &str,
+    node: Option<&pg_query::protobuf::Node>,
+    value: &Bson,
+) -> bool {
+    matches!(value, Bson::String(_))
+        && field_type(def, field) == Some("bpchar")
+        && node.is_some_and(|n| {
+            !unknown_operand(Some(n)) && matches!(static_type(n, value).as_str(), "text" | "name")
+        })
 }
 
 /// A `char(n)` column's range bound: the filter holds it as `key`, its
@@ -58989,6 +59037,16 @@ fn lower_between(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document>
     // BETWEEN is `x >= lo AND x <= hi`, each operator resolved on its own:
     // a `char(n)` column's bound is compared as `bpchar` (blanks dropped)
     // unless it is `text` (RP-691).
+    // A bound of `text` makes its comparison an expression of the column
+    // (RP-1586): the split of the WHERE's conjuncts takes BETWEEN apart, as
+    // the parser does, to lower the other bound.
+    for n in bounds {
+        if bpchar_compared_as_text(def, &field, Some(n), &const_value(n, params)?) {
+            return Err(Error::Unsupported(
+                "a char(n) column compared as text".into(),
+            ));
+        }
+    }
     let bound = |n: &pg_query::protobuf::Node| -> Result<Bson> {
         let v = bpchar_operand(def, &field, Some(n), const_value(n, params)?, true);
         coerce_to_column(def, &field, v)
@@ -59722,9 +59780,29 @@ pub enum ExprClause {
     /// An OR, each arm the product of its quals, combined `s1 + s2 - s1 *
     /// s2` (`clauselist_selectivity_or`).
     Or(Vec<Vec<ExprQual>>),
+    /// `expr op ANY (array)` (or ALL, or an IN list of constants) over an
+    /// expression with no statistics: `scalararraysel` of `elements`
+    /// default selectivities of `op`, and `cost_qual_eval`'s half an
+    /// operator for each element (`estimate_array_length`) beside the
+    /// expression's.
+    ScalarArray {
+        op: colstats::Op,
+        any: bool,
+        elements: usize,
+    },
 }
 
 impl ExprQual {
+    /// The operators `cost_qual_eval` charges a row for it: an array's
+    /// elements half an operator each.
+    pub fn cost_operators(&self) -> f64 {
+        let elements = match &self.clause {
+            Some(ExprClause::ScalarArray { elements, .. }) => *elements as f64 * 0.5,
+            _ => 0.0,
+        };
+        f64::from(self.operators) + elements
+    }
+
     /// Whether this qual, or a clause within it, compares or tests the
     /// expression printed `text` (an expression index's key).
     pub fn mentions(&self, text: &str) -> bool {
@@ -59760,18 +59838,8 @@ fn explain_scan_expr_quals(
 ) -> Option<Vec<ExprQual>> {
     let (table, where_clause) = explain_scan_where(query)?;
     let def = lookup(&table)?;
-    let mut parts = Vec::new();
-    let mut stack = vec![where_clause];
-    while let Some(n) = stack.pop() {
-        match n.node.as_ref() {
-            Some(N::BoolExpr(b))
-                if BoolExprType::try_from(b.boolop) == Ok(BoolExprType::AndExpr) =>
-            {
-                stack.extend(b.args.iter().rev());
-            }
-            _ => parts.push(n),
-        }
-    }
+    let owned = where_conjuncts(where_clause);
+    let parts: Vec<&pg_query::protobuf::Node> = owned.iter().collect();
     let mut out = Vec::new();
     for (i, p) in parts.iter().enumerate() {
         match lower_where_nonvolatile(p, &def, &[]) {
@@ -60357,7 +60425,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             let Some(N::String(name)) = tn.names.last()?.node.as_ref() else {
                 return None;
             };
-            let target = pgtypes::oid_of_name(&name.sval)?;
+            pgtypes::oid_of_name(&name.sval)?;
             let ty = builtin_type_name(&name.sval)?;
             let arg = tc.arg.as_deref()?;
             let arg = expr_side(arg, def)?;
@@ -60380,25 +60448,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 };
                 return typed.then_some(side);
             }
-            // Over the same type, or a binary-coercible one, the cast is a
-            // RelabelType (or nothing) and costs nothing; a bare column
-            // under it stays a statistics-backed clause, which the
-            // callers leave alone as they do the column (RP-912).
-            let cast = pg_casts::coercion_cost(pgtypes::oid_of_name(&arg.ty)?, target)?;
-            let target_name = match ty.as_str() {
-                "int2" => "smallint",
-                "int4" => "integer",
-                "int8" => "bigint",
-                "varchar" => "character varying",
-                t => t,
-            };
-            ExprSide {
-                text: format!("({})::{target_name}", arg.text),
-                operators: arg.operators + cast as u32,
-                ty,
-                fields: arg.fields,
-                var: arg.var && cast == 0,
-            }
+            cast_side(arg, &ty)?
         }
         // COALESCE (RP-1432): `cost_qual_eval` charges its arguments'
         // operators and nothing of its own, and it is an expression with
@@ -60597,6 +60647,107 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     })
 }
 
+/// `x op ANY (array)`, `x op ALL (array)` or `x [NOT] IN (list)` of
+/// constants, `x` an expression with no statistics, as the
+/// ScalarArrayOpExpr `make_scalar_array_op` (or `transformAExprIn`) makes
+/// it: a [`ExprClause::ScalarArray`]; a one-member IN list is the plain
+/// comparison (RP-793). A `char(n)` column against a `text` or `name`
+/// array is the parser's `(c)::text` (RP-1586). `None` where `x` is a
+/// column with statistics, the list is not of constants, or it is hashed
+/// (nine elements or more, `convert_saop_to_hashed_saop`), which is not
+/// modelled.
+fn scalar_array_qual(e: &AExpr, def: &TableDef) -> Option<ExprQual> {
+    use colstats::Op;
+    let kind = AExprKind::try_from(e.kind).ok()?;
+    let name = operator_name(e).ok()?;
+    let op = match name {
+        "=" => Op::Eq,
+        "<>" => Op::Ne,
+        "<" => Op::Lt,
+        "<=" => Op::Le,
+        ">" => Op::Gt,
+        ">=" => Op::Ge,
+        _ => return None,
+    };
+    let lhs = expr_side(e.lexpr.as_deref()?, def)?;
+    let rexpr = e.rexpr.as_deref()?;
+    // The elements, and their type (`unknown` for untyped literals).
+    let (elements, elem_ty, any) = if kind == AExprKind::AexprIn {
+        let Some(N::List(l)) = rexpr.node.as_ref() else {
+            return None;
+        };
+        let mut ty = "unknown".to_string();
+        for item in &l.items {
+            let side = expr_side(item, def)?;
+            if !side.fields.is_empty() {
+                return None;
+            }
+            if ty == "unknown" {
+                ty = side.ty;
+            }
+        }
+        (l.items.len(), ty, op == Op::Eq)
+    } else {
+        let value = const_value(rexpr, &[]).ok()?;
+        let Bson::Array(items) = arrays::strip(&value) else {
+            return None;
+        };
+        let ty = if unknown_operand(Some(rexpr)) {
+            "unknown".to_string()
+        } else {
+            static_type(rexpr, &value).strip_suffix("[]")?.to_string()
+        };
+        (items.len(), ty, kind == AExprKind::AexprOpAny)
+    };
+    if kind == AExprKind::AexprIn && !matches!(op, Op::Eq | Op::Ne) {
+        return None;
+    }
+    let lhs = match (lhs.ty.as_str(), elem_ty.as_str()) {
+        ("bpchar", "text" | "name") if !lhs.fields.is_empty() => cast_side(lhs, "text")?,
+        _ => lhs,
+    };
+    // A bare column is a statistics-backed clause, not this one.
+    if lhs.var || lhs.fields.is_empty() || elements == 0 || elements >= 9 {
+        return None;
+    }
+    let elem_ty = match elem_ty.as_str() {
+        "unknown" => lhs.ty.clone(),
+        "name" if lhs.ty == "text" => "text".to_string(),
+        t => t.to_string(),
+    };
+    let estimator = match op {
+        Op::Eq => "eqsel",
+        Op::Ne => "neqsel",
+        Op::Lt => "scalarltsel",
+        Op::Le => "scalarlesel",
+        Op::Gt => "scalargtsel",
+        Op::Ge => "scalargesel",
+    };
+    if funcsig::binary_operator_estimator(name, &lhs.ty, &elem_ty) != Some(estimator) {
+        return None;
+    }
+    if kind == AExprKind::AexprIn && elements == 1 {
+        return Some(ExprQual {
+            expr: lhs.text,
+            op,
+            operators: lhs.operators + 1,
+            fields: lhs.fields,
+            pattern: None,
+            no_constant: false,
+            clause: None,
+        });
+    }
+    Some(ExprQual {
+        expr: lhs.text,
+        op,
+        operators: lhs.operators,
+        fields: lhs.fields,
+        pattern: None,
+        no_constant: false,
+        clause: Some(ExprClause::ScalarArray { op, any, elements }),
+    })
+}
+
 /// `DEFAULT_UNK_SEL`: `nulltestsel` of an expression with no statistics,
 /// IS NULL, and `booltestsel`'s IS UNKNOWN of a clause.
 const DEFAULT_UNK_SEL: f64 = 0.005;
@@ -60619,6 +60770,14 @@ fn expr_quals(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<Vec<ExprQu
         clause: Some(clause),
     };
     Some(match n.node.as_ref()? {
+        N::AExpr(e)
+            if matches!(
+                AExprKind::try_from(e.kind),
+                Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll | AExprKind::AexprIn)
+            ) =>
+        {
+            vec![scalar_array_qual(e, def)?]
+        }
         N::AExpr(e) if between_tree(e).is_some() => {
             let tree = between_tree(e)?;
             let mut parts = Vec::new();
@@ -60887,6 +61046,29 @@ fn clause_reads(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Ve
 /// string), numeric with a float or numeric side, each side coerced to
 /// the operator's input, or of one other type ([`same_type_sides`]).
 /// `None` for any other operator or types.
+/// `arg`, an expression reading the relation, cast to `ty`. Over the same
+/// type, or a binary-coercible one, the cast is a RelabelType (or nothing)
+/// and costs nothing; a bare column under it stays a statistics-backed
+/// clause, which the callers leave alone as they do the column (RP-912).
+/// Any other cast is its function's call.
+fn cast_side(arg: ExprSide, ty: &str) -> Option<ExprSide> {
+    let cast = pg_casts::coercion_cost(pgtypes::oid_of_name(&arg.ty)?, pgtypes::oid_of_name(ty)?)?;
+    let target_name = match ty {
+        "int2" => "smallint",
+        "int4" => "integer",
+        "int8" => "bigint",
+        "varchar" => "character varying",
+        t => t,
+    };
+    Some(ExprSide {
+        text: format!("({})::{target_name}", arg.text),
+        operators: arg.operators + cast as u32,
+        ty: ty.to_string(),
+        fields: arg.fields,
+        var: arg.var && cast == 0,
+    })
+}
+
 fn comparison_sides(
     e: &pg_query::protobuf::AExpr,
     def: &TableDef,
@@ -60908,6 +61090,20 @@ fn comparison_sides(
         |n: &pg_query::protobuf::Node| volatile_call_side(n, def).or_else(|| expr_side(n, def));
     let l = side(e.lexpr.as_deref()?)?;
     let r = side(e.rexpr.as_deref()?)?;
+    // A `char(n)` side met with `text` or `name`: the parser casts it to
+    // `text` (`rtrim1`), an expression with no statistics whose call
+    // `cost_qual_eval` charges, as though written `(c)::text` (RP-1586),
+    // and `name` meets it through `text`'s cross-type operators (`text >=
+    // name`), estimated as `text`'s.
+    let as_text = |s: ExprSide| ExprSide {
+        ty: "text".to_string(),
+        ..s
+    };
+    let (l, r) = match (l.ty.as_str(), r.ty.as_str()) {
+        ("bpchar", "text" | "name") if !l.fields.is_empty() => (cast_side(l, "text")?, as_text(r)),
+        ("text" | "name", "bpchar") if !r.fields.is_empty() => (as_text(l), cast_side(r, "text")?),
+        _ => (l, r),
+    };
     // A float or numeric side and an integer or inexact other: the
     // comparison `oper_select_candidate` resolves, each side coerced to
     // its input (`(a + '1'::double precision) > '5'::double precision`).

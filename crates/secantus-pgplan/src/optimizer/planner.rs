@@ -199,7 +199,7 @@ pub fn plan_select(
     quals.extend(
         exprs
             .iter()
-            .map(|q| (String::new(), Qual::Filter(f64::from(q.operators)))),
+            .map(|q| (String::new(), Qual::Filter(q.cost_operators()))),
     );
 
     let mut info = PlannerInfo {

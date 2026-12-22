@@ -1023,6 +1023,24 @@ pub fn expr_clause_selectivity(
             }
             s1
         }
+        // Each element's operator over an expression with no statistics
+        // (`var_eq_const` guessing `DEFAULT_NUM_DISTINCT`), combined.
+        ExprClause::ScalarArray { op, any, elements } => {
+            let expr = colstats::Column {
+                stats: None,
+                unique: false,
+                boolean: false,
+                numeric: false,
+                scalar: None,
+                ordered: false,
+                string: false,
+                c_collation: false,
+                actual: None,
+                pad: 0,
+                tuples,
+            };
+            scalararraysel(&vec![expr.non_const_sel(*op); *elements], *op, *any)
+        }
     })
 }
 

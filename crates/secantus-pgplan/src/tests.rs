@@ -7539,16 +7539,28 @@ fn a_char_n_column_strips_a_constant_only_for_a_bpchar_comparison() {
         }],
     );
     let lookup = |name: &str| (name == "t").then(|| def.clone());
-    let filter = |sql: &str| match plan(sql, &lookup).expect("should plan") {
-        Statement::Select(s) => format!("{:?}", s.filter),
+    let planned = |sql: &str| match plan(sql, &lookup).expect("should plan") {
+        Statement::Select(s) => (format!("{:?}", s.filter), s.residual.is_some()),
         other => panic!("wrong statement for {sql}: {other:?}"),
     };
+    let filter = |sql: &str| planned(sql).0;
+    // Against `text` or `name` the column is the parser's `(f)::text`, an
+    // expression evaluated per row as PostgreSQL filters it (RP-1586):
+    // the filter holds no stripped constant, and the residual compares.
     for sql in [
         "SELECT k FROM t WHERE f = 'xy  '::text",
         "SELECT k FROM t WHERE f = 'xy  '::name",
         "SELECT k FROM t WHERE f < 'xy  '::text",
         "SELECT k FROM t WHERE f BETWEEN 'xy  '::text AND 'xz'::text",
-        // One member is a plain `=`, `text`'s (RP-793).
+    ] {
+        let (got, residual) = planned(sql);
+        assert!(
+            residual && !got.contains("\"xy\""),
+            "per row for {sql}: {got}"
+        );
+    }
+    // One member is a plain `=`, `text`'s (RP-793), kept with its blanks.
+    for sql in [
         "SELECT k FROM t WHERE f IN ('xy  '::text)",
         "SELECT k FROM t WHERE f NOT IN ('xy  '::text)",
     ] {

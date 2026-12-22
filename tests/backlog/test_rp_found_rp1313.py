@@ -70,13 +70,122 @@ def test_a_bound_parameter_is_read_as_written(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1586")
+@pytest.mark.backlog_fixed("RP-1586")
 def test_a_text_constant_has_no_statistics(dsn: str) -> None:
     """Against `text` the column is cast, an expression with no statistics."""
     plan = _explain(dsn, {"a": _CHAR}, "select b from {a} where c >= 'x19  '::text")
     assert plan == [
         "Seq Scan on a  (cost=0.00..41.00 rows=667 width=4)",
         "  Filter: ((c)::text >= 'x19  '::text)",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1586")
+@pytest.mark.parametrize(
+    ("where", "plan"),
+    [
+        (
+            "c = 'x19'::text",
+            ["(cost=0.00..41.00 rows=10 width=4)", "((c)::text = 'x19'::text)"],
+        ),
+        (
+            "'x19'::text <= c",
+            ["(cost=0.00..41.00 rows=667 width=4)", "('x19'::text <= (c)::text)"],
+        ),
+        (
+            "c >= 'x19'::name",
+            ["(cost=0.00..41.00 rows=667 width=4)", "((c)::text >= 'x19'::name)"],
+        ),
+        (
+            "c >= 'x19  '::text and b < 1000",
+            [
+                "(cost=0.00..46.00 rows=333 width=4)",
+                "((b < 1000) AND ((c)::text >= 'x19  '::text))",
+            ],
+        ),
+        (
+            "c between 'x15'::text and 'x19  '",
+            [
+                "(cost=0.00..46.00 rows=340 width=4)",
+                "((c <= 'x19  '::bpchar) AND ((c)::text >= 'x15'::text))",
+            ],
+        ),
+        (
+            "c = any(array['x19'::text, 'x2'])",
+            ["(cost=0.00..41.00 rows=20 width=4)", "((c)::text = ANY ('{x19,x2}'::text[]))"],
+        ),
+    ],
+)
+def test_a_char_column_met_with_text_is_an_expression(
+    dsn: str, where: str, plan: list[str]
+) -> None:
+    """PostgreSQL 15.20 casts a `char(n)` operand meeting `text` or `name`
+    to `text` (`rtrim1`): an expression of the column, with no statistics,
+    its call charged, sorted after a cheaper qual, and a BETWEEN's other
+    bound still the column's. Each was estimated from the column's
+    statistics, or unpriced."""
+    got = _explain(dsn, {"a": _CHAR}, f"select b from {{a}} where {where}")
+    assert got == [f"Seq Scan on a  {plan[0]}", f"  Filter: {plan[1]}"]
+
+
+@pytest.mark.backlog_fixed("RP-1586")
+@pytest.mark.parametrize(
+    ("where", "plan"),
+    [
+        (
+            "lower(c) = any(array['x19', 'x2'])",
+            ["(cost=0.00..46.00 rows=20 width=4)", "(lower((c)::text) = ANY ('{x19,x2}'::text[]))"],
+        ),
+        (
+            "lower(c) <> all(array['x19', 'x2'])",
+            [
+                "(cost=0.00..46.00 rows=1980 width=4)",
+                "(lower((c)::text) <> ALL ('{x19,x2}'::text[]))",
+            ],
+        ),
+        (
+            "c::text in ('x19', 'x2')",
+            ["(cost=0.00..41.00 rows=20 width=4)", "((c)::text = ANY ('{x19,x2}'::text[]))"],
+        ),
+        (
+            "b::text = any(array['5', '6']) and b < 1000",
+            [
+                "(cost=0.00..51.00 rows=10 width=4)",
+                "((b < 1000) AND ((b)::text = ANY ('{5,6}'::text[])))",
+            ],
+        ),
+    ],
+)
+def test_an_array_comparison_of_an_expression_is_priced(
+    dsn: str, where: str, plan: list[str]
+) -> None:
+    """Found working RP-1586: `scalararraysel` over an expression with no
+    statistics, each element its operator's default, and half an operator
+    an element (`cost_qual_eval`); these were unpriced."""
+    got = _explain(dsn, {"a": _CHAR}, f"select b from {{a}} where {where}")
+    assert got == [f"Seq Scan on a  {plan[0]}", f"  Filter: {plan[1]}"]
+
+
+@pytest.mark.backlog_fixed("RP-1586")
+def test_a_columns_equality_under_two_collations_is_relabelled(dsn: str) -> None:
+    """Found working RP-1586: one relation's equality of two columns is an
+    equivalence class, and `canonicalize_ec_expression` relabels the member
+    of the default collation to the class's (a `name` is `"C"`), as a
+    join's already was (RP-1502). PostgreSQL 15.20."""
+    table = [
+        'create table {t} (t text, tc text collate "C", n name, b char(3), bc char(3) collate "C")'
+    ]
+    filters = [
+        _explain(dsn, {"a": table}, f"select * from {{a}} where {w}")[1]
+        for w in ("t = n", "n = t", "t = tc", "b = bc", "t = n and t = 'x'", "t < n")
+    ]
+    assert filters == [
+        "  Filter: ((t)::text = n)",
+        "  Filter: (n = (t)::text)",
+        "  Filter: ((t)::text = tc)",
+        "  Filter: ((b)::character(3) = bc)",
+        "  Filter: (((t)::text = n) AND (t = 'x'::text))",
+        "  Filter: (t < n)",
     ]
 
 
