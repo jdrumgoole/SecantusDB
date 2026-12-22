@@ -1488,6 +1488,12 @@ impl PgHandler {
         } else {
             Vec::new()
         };
+        // Each rewritten relation's filenode (RP-1829).
+        let filenodes: HashMap<i64, i64> = if name == "pg_class" {
+            self.relfilenodes()
+        } else {
+            HashMap::new()
+        };
         let matviews: Vec<(String, bool)> = if name == "pg_class" {
             self.matviews()
                 .unwrap_or_default()
@@ -1520,6 +1526,19 @@ impl PgHandler {
                     continue;
                 };
                 if row.contains_key(&f) {
+                    // A catalog's own row (`catalog_meta`) carries initdb's
+                    // filenode; a rewrite since moved it. A mapped
+                    // catalog's 0 stays: its move is in the relation map.
+                    if (name, *column) == ("pg_class", "relfilenode")
+                        && row
+                            .get(&f)
+                            .and_then(crate::bson_i64)
+                            .is_some_and(|n| n != 0)
+                    {
+                        if let Some(n) = filenodes.get(&int(get(row, "oid"))) {
+                            row.insert(f.clone(), Bson::Int64(*n));
+                        }
+                    }
                     continue;
                 }
                 let value: Bson = match (name, *column) {
@@ -1537,7 +1556,7 @@ impl PgHandler {
                             }),
                             "relfilenode" => Bson::Int64(match kind.as_str() {
                                 "v" | "p" | "I" | "c" | "f" => 0,
-                                _ => oid,
+                                _ => filenodes.get(&oid).copied().unwrap_or(oid),
                             }),
                             "relchecks" => {
                                 Bson::Int32(table.map_or(0, |t| t.check_constraints.len() as i32))

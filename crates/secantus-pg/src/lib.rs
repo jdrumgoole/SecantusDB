@@ -20951,6 +20951,8 @@ impl PgHandler {
             ));
         }
         let keys = self.cluster_keys(table, index)?;
+        // `cluster_rel` -> `finish_heap_swap`.
+        self.new_heap_relfilenodes(table)?;
         let mut docs = self.table_docs(table)?;
         let expressions = self
             .storage
@@ -24339,7 +24341,7 @@ impl PgHandler {
         }
         // `pg_class` shows what is recorded of a table's size (RP-196): a
         // listing cached before is stale now.
-        if collection == Self::RELSTATS_COLLECTION {
+        if collection == Self::RELSTATS_COLLECTION || collection == Self::RELFILENODE_COLLECTION {
             bump_catalog_version();
         }
         Ok(())
@@ -27055,9 +27057,8 @@ impl PgHandler {
     /// open block (RP-1135's rule for the file functions), so the answer is
     /// the `relfilenode` that catalog shows. The relation mapper's map is
     /// initdb's, each mapped catalog's own oid (`RelationMapOidToFilenode`).
-    /// PostgreSQL moves a relation's filenode, and a mapped catalog's map
-    /// entry, whenever it rewrites the relation; here neither moves yet
-    /// (RP-1829), so this answers the filenode the relation was created with.
+    /// A rewrite moves a relation's filenode ([`Self::new_relfilenode`]),
+    /// and `pg_class` shows the moved one, so this answers it too.
     fn relation_filenode(&self, args: &[Bson]) -> PgWireResult<Bson> {
         let Some(oid) = self.regclass_arg_oid(args.first().cloned().unwrap_or(Bson::Null))? else {
             return Ok(Bson::Null);
@@ -27076,7 +27077,9 @@ impl PgHandler {
         let filenode = row.get(1).and_then(bson_i64).unwrap_or(0);
         let result = match kind.as_str() {
             "r" | "i" | "S" | "t" | "m" if filenode != 0 => filenode,
-            "r" | "i" | "S" | "t" | "m" => oid,
+            // A mapped catalog: its relation-map entry, initdb's (its own
+            // oid) until a rewrite moves it.
+            "r" | "i" | "S" | "t" | "m" => self.relfilenodes().get(&oid).copied().unwrap_or(oid),
             _ => 0,
         };
         Ok(if result == 0 {
@@ -27084,6 +27087,212 @@ impl PgHandler {
         } else {
             Bson::Int64(result)
         })
+    }
+
+    /// Where each rewritten relation's `relfilenode` is kept: a document per
+    /// relation oid, `{_id: "<oid>", filenode}`. A relation with none has
+    /// the filenode it was created with, its oid (`heap_create`).
+    pub(crate) const RELFILENODE_COLLECTION: &'static str = "__sql_relfilenode__";
+
+    /// `RelationSetNewRelfilenode`: give relation `oid` a new filenode,
+    /// drawn from the oid counter as `GetNewRelFileNode` draws it. Written
+    /// in the open transaction, so a rollback puts the old one back, as
+    /// PostgreSQL's `pg_class` update is undone.
+    pub(crate) fn new_relfilenode(&self, oid: i64) -> PgWireResult<()> {
+        self.new_relfilenode_of(oid, false)
+    }
+
+    /// [`Self::new_relfilenode`] for a relation that may be a shared
+    /// catalog (or its index), whose filenode, as its relation-map entry
+    /// (`global/pg_filenode.map`), every database sees: kept with the
+    /// store's oid counter rather than in the database.
+    pub(crate) fn new_relfilenode_of(&self, oid: i64, shared: bool) -> PgWireResult<()> {
+        if oid <= 0 {
+            return Ok(());
+        }
+        let filenode = self.mint_global_oids(1)?;
+        let id = oid.to_string();
+        let doc = bson::doc! {"_id": id.as_str(), "filenode": filenode};
+        if !shared {
+            return self.put_comment_doc(Self::RELFILENODE_COLLECTION, &id, Some(doc));
+        }
+        let (ns, coll) = (
+            Self::OID_COUNTER_NAMESPACE,
+            Self::SHARED_RELFILENODE_COLLECTION,
+        );
+        let err = |e| Self::storage_err("could not record the relation's filenode", e);
+        self.storage
+            .outside_user_transaction(|| -> secantus_storage::Result<()> {
+                if !self.storage.collection_exists(ns, coll)? {
+                    self.storage.create_collection(ns, coll)?;
+                }
+                Ok(())
+            })
+            .map_err(err)?;
+        self.storage
+            .delete_matching(
+                ns,
+                coll,
+                &bson::doc! {"_id": id.as_str()},
+                0,
+                &secantus_core::vars::Vars::new(),
+                None,
+            )
+            .map_err(err)?;
+        let bytes = encode_doc(&doc)
+            .map_err(|e| Self::storage_err("could not encode the relation's filenode", e))?;
+        self.storage
+            .insert(ns, coll, vec![bytes], true)
+            .map_err(err)?;
+        bump_catalog_version();
+        Ok(())
+    }
+
+    /// Where a shared catalog's moved filenode is kept, in
+    /// [`Self::OID_COUNTER_NAMESPACE`].
+    const SHARED_RELFILENODE_COLLECTION: &'static str = "relfilenode";
+
+    /// Each rewritten relation's filenode, by oid: this database's, and the
+    /// shared catalogs'.
+    pub(crate) fn relfilenodes(&self) -> HashMap<i64, i64> {
+        let read = |ns: &str, coll: &str| {
+            self.storage
+                .find_matching(ns, coll, &Document::new())
+                .unwrap_or_default()
+        };
+        read(self.db(), Self::RELFILENODE_COLLECTION)
+            .into_iter()
+            .chain(read(
+                Self::OID_COUNTER_NAMESPACE,
+                Self::SHARED_RELFILENODE_COLLECTION,
+            ))
+            .filter_map(|b| decode_doc(&b).ok())
+            .filter_map(|d| {
+                let oid = d.get_str("_id").ok()?.parse::<i64>().ok()?;
+                Some((oid, d.get("filenode").and_then(bson_i64)?))
+            })
+            .collect()
+    }
+
+    /// The oid of the system catalog of `kind` (`r` a table, `i` an index)
+    /// named `name`, bare or `pg_catalog.`-qualified, which an unqualified
+    /// name finds first (`pg_catalog` leads every search path).
+    fn system_relation(&self, name: &str, kind: &str) -> PgWireResult<Option<i64>> {
+        let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
+        if bare.contains(['.', '\'', '\\']) {
+            return Ok(None);
+        }
+        Ok(self
+            .run_sql_rows(
+                &format!(
+                    "select oid::int8 from pg_catalog.pg_class \
+                     where relnamespace = 11 and relkind = '{kind}' and relname = '{bare}'"
+                ),
+                &[],
+            )?
+            .first()
+            .and_then(|r| r.first())
+            .and_then(bson_i64))
+    }
+
+    /// A system catalog rewritten (VACUUM FULL, `heap`) or reindexed: new
+    /// filenodes for it, its TOAST table and their indexes, which for a
+    /// mapped catalog are relation-map entries (`RelationMapUpdateMap`).
+    /// False when `name` is no catalog.
+    fn catalog_relfilenodes(&self, name: &str, heap: bool) -> PgWireResult<bool> {
+        let Some(oid) = self.system_relation(name, "r")? else {
+            return Ok(false);
+        };
+        self.rewrite_relfilenodes(oid, heap)?;
+        Ok(true)
+    }
+
+    /// A catalog index rebuilt on its own (REINDEX INDEX).
+    fn new_catalog_index_relfilenode(&self, oid: i64) -> PgWireResult<()> {
+        let shared = self
+            .run_sql_rows(
+                &format!("select relisshared from pg_catalog.pg_class where oid = {oid}"),
+                &[],
+            )?
+            .first()
+            .and_then(|r| r.first())
+            .is_some_and(|v| matches!(v, Bson::Boolean(true)));
+        self.new_relfilenode_of(oid, shared)
+    }
+
+    /// REINDEX SYSTEM, and REINDEX DATABASE's catalog half: every system
+    /// catalog's indexes (`ReindexMultipleTables`).
+    fn reindex_system_relfilenodes(&self) -> PgWireResult<()> {
+        let oids = self.run_sql_rows(
+            "select oid::int8 from pg_catalog.pg_class \
+             where relnamespace = 11 and relkind = 'r' order by 1",
+            &[],
+        )?;
+        for oid in oids.iter().filter_map(|r| r.first().and_then(bson_i64)) {
+            self.rewrite_relfilenodes(oid, false)?;
+        }
+        Ok(())
+    }
+
+    /// `reindex_relation`: each index of `table`, and of its TOAST table,
+    /// rebuilt into a new filenode (`reindex_index` ->
+    /// `RelationSetNewRelfilenode`).
+    pub(crate) fn new_index_relfilenodes(&self, table: &str) -> PgWireResult<()> {
+        match self.relation_oid(table) {
+            Some(oid) => self.rewrite_relfilenodes(oid, false),
+            None => Ok(()),
+        }
+    }
+
+    /// A table rewritten into a new heap (TRUNCATE, VACUUM FULL, CLUSTER,
+    /// a rewriting ALTER TABLE, REFRESH MATERIALIZED VIEW): the table and
+    /// its TOAST table take new filenodes, and each index of either is
+    /// rebuilt into a new one. A partitioned table has no storage of its
+    /// own.
+    pub(crate) fn new_heap_relfilenodes(&self, table: &str) -> PgWireResult<()> {
+        if self
+            .lookup(table)
+            .is_some_and(|def| partition::is_partitioned(&def))
+        {
+            return Ok(());
+        }
+        match self.relation_oid(table) {
+            Some(oid) => self.rewrite_relfilenodes(oid, true),
+            None => Ok(()),
+        }
+    }
+
+    /// New filenodes for relation `oid` (with `heap`) and its TOAST table,
+    /// and for each index of either, read from `pg_class` and `pg_index`
+    /// as a client reads them, so a catalog's TOAST table and indexes move
+    /// as a user table's do.
+    fn rewrite_relfilenodes(&self, oid: i64, heap: bool) -> PgWireResult<()> {
+        let rows = self.run_sql_rows(
+            &format!(
+                "select reltoastrelid::int8, relisshared from pg_catalog.pg_class where oid = {oid}"
+            ),
+            &[],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let toast = row.first().and_then(bson_i64).unwrap_or(0);
+        let shared = matches!(row.get(1), Some(Bson::Boolean(true)));
+        if heap {
+            self.new_relfilenode_of(oid, shared)?;
+            self.new_relfilenode_of(toast, shared)?;
+        }
+        let indexes = self.run_sql_rows(
+            &format!(
+                "select indexrelid::int8 from pg_catalog.pg_index \
+                 where indrelid in ({oid}, {toast}) order by 1"
+            ),
+            &[],
+        )?;
+        for ix in indexes.iter().filter_map(|r| r.first().and_then(bson_i64)) {
+            self.new_relfilenode_of(ix, shared)?;
+        }
+        Ok(())
     }
 
     /// `pg_relation_filepath`: the WiredTiger file a relation's rows are
@@ -39490,6 +39699,9 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
+        // `cluster_rel` -> `finish_heap_swap`: new files for the table and
+        // its indexes.
+        self.new_heap_relfilenodes(table)?;
         let mut docs = self.table_docs(table)?;
         if docs.is_empty() {
             return self.reset_heap(table);
@@ -39513,6 +39725,15 @@ impl PgHandler {
         def: &TableDef,
         mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
+        // `ATRewriteTable` -> `finish_heap_swap`: new files for the table
+        // (each partition, of a partitioned one) and its indexes, rows or no
+        // rows.
+        self.new_heap_relfilenodes(table)?;
+        if crate::partition::is_partitioned(def) {
+            for p in self.partitions_of(table)? {
+                self.new_heap_relfilenodes(&p.name)?;
+            }
+        }
         let mut docs = self.table_docs(table)?;
         if docs.is_empty() {
             return Ok(());
@@ -41131,11 +41352,12 @@ impl PgHandler {
     /// The sequence `doc` takes a new relfilenode: every session's cached
     /// values of it are gone.
     fn new_sequence_filenode(&self, doc: &Document) -> PgWireResult<()> {
-        sequences::new_filenode(
-            Arc::as_ptr(&self.storage) as usize,
-            self.db(),
-            &Self::sequence_relation_of(doc)?,
-        );
+        let relation = Self::sequence_relation_of(doc)?;
+        sequences::new_filenode(Arc::as_ptr(&self.storage) as usize, self.db(), &relation);
+        // `pg_class.relfilenode` moves with it (`RelationSetNewRelfilenode`).
+        if let Some(oid) = doc.get("oid").and_then(bson_i64) {
+            self.new_relfilenode(oid)?;
+        }
         Ok(())
     }
 
@@ -58820,6 +59042,14 @@ impl PgHandler {
                     self.check_concurrent_refresh(&name, with_data)?;
                 }
                 self.refresh_matview(&name, with_data)?;
+                // `refresh_by_heap_swap` gives the view and its indexes new
+                // files; CONCURRENTLY merges into the ones it has.
+                if !concurrent {
+                    if let Some(oid) = self.relation_oid(&name) {
+                        self.new_relfilenode(oid)?;
+                    }
+                    self.new_index_relfilenodes(&name)?;
+                }
                 Ok(vec![Response::Execution(Tag::new(
                     "REFRESH MATERIALIZED VIEW",
                 ))])
@@ -59444,7 +59674,17 @@ impl PgHandler {
                 // anything runs; a column list is `analyze_rel`'s to check.
                 let named_any = !tables.is_empty();
                 let mut kept = Vec::with_capacity(tables.len());
+                // The system catalogs VACUUM FULL rewrites or REINDEX
+                // rebuilds the indexes of, whose files move once every
+                // check has passed (RP-1829).
+                let mut catalogs: Vec<String> = Vec::new();
+                let mut catalog_indexes: Vec<i64> = Vec::new();
                 for (table, columns) in tables {
+                    if (full || command == "REINDEX")
+                        && self.system_relation(&table, "r")?.is_some()
+                    {
+                        catalogs.push(table.clone());
+                    }
                     if self.lookup(&table).is_none() {
                         // A relation of another kind: REINDEX refuses it
                         // (`RangeVarCallbackForReindexTable`... `reindex_relation`),
@@ -59497,6 +59737,12 @@ impl PgHandler {
                         .iter()
                         .any(|ix| names_index(ix, index))
                     {
+                        // A system catalog's index: rebuilt into a new
+                        // file (`reindex_index`).
+                        if let Some(oid) = self.system_relation(index, "i")? {
+                            catalog_indexes.push(oid);
+                            continue;
+                        }
                         return Err(Self::relation_missing(index));
                     }
                 }
@@ -59540,6 +59786,17 @@ impl PgHandler {
                         ));
                     }
                 }
+                for table in &catalogs {
+                    self.catalog_relfilenodes(table, full)?;
+                }
+                for oid in catalog_indexes {
+                    self.new_catalog_index_relfilenode(oid)?;
+                }
+                // REINDEX SYSTEM, and REINDEX DATABASE, which takes the
+                // catalogs with the user tables (`ReindexMultipleTables`).
+                if matches!(command.as_str(), "REINDEX SYSTEM" | "REINDEX DATABASE") {
+                    self.reindex_system_relfilenodes()?;
+                }
                 // An index a failed CONCURRENTLY build left is built and
                 // made ready, or passed over by CONCURRENTLY (RP-1454).
                 if command.starts_with("REINDEX") {
@@ -59569,6 +59826,7 @@ impl PgHandler {
                         .collect();
                     for t in &named {
                         self.btree_reindex(t)?;
+                        self.new_index_relfilenodes(t)?;
                     }
                 }
                 if command == "REINDEX" || command == "REINDEX DATABASE" {
@@ -59579,6 +59837,7 @@ impl PgHandler {
                     };
                     for t in &named {
                         self.btree_reindex(t)?;
+                        self.new_index_relfilenodes(t)?;
                         // REINDEX DATABASE also rebuilds the catalogs'
                         // indexes, which this server does not keep.
                         if command == "REINDEX" {
@@ -59601,6 +59860,14 @@ impl PgHandler {
                             .find(|ix| names_index(ix, index))
                             .map(|ix| (ix.table.name.clone(), ix.name));
                         if let Some((t, name)) = owner {
+                            if let Some(oid) = self
+                                .index_relations()
+                                .into_iter()
+                                .find(|ix| names_index(ix, index))
+                                .map(|ix| ix.oid)
+                            {
+                                self.new_relfilenode(oid)?;
+                            }
                             self.btree_reindex_one(&t, &name)?;
                             self.debug_index_rebuilt(&t, &name);
                         }
@@ -61075,6 +61342,12 @@ impl PgHandler {
                     };
                     if !partition::is_partitioned(&def) {
                         self.truncate_steps(&def, *in_place);
+                        // `ExecuteTruncateGuts`: a table this subtransaction
+                        // made or truncated is emptied in its own file;
+                        // any other takes new ones.
+                        if !*in_place {
+                            self.new_heap_relfilenodes(table)?;
+                        }
                         continue;
                     }
                     // A partitioned table has no storage: its partitions
@@ -61084,7 +61357,11 @@ impl PgHandler {
                             continue;
                         }
                         if let Some(leaf_def) = self.lookup(&leaf) {
-                            self.truncate_steps(&leaf_def, self.fresh_in_block(&leaf));
+                            let in_place = self.fresh_in_block(&leaf);
+                            self.truncate_steps(&leaf_def, in_place);
+                            if !in_place {
+                                self.new_heap_relfilenodes(&leaf)?;
+                            }
                         }
                     }
                 }
