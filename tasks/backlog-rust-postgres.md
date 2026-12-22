@@ -6829,17 +6829,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 `tests/backlog/test_rp_found_rp1361.py`.
 
 
-- [ ] **A view over a temporary table is made permanent.** `create temp
-      table tt(p int); create view v as select p from tt` makes a temporary
-      view on PostgreSQL (`DefineView`, `isQueryUsingTempRelation`, with a
-      NOTICE; `relpersistence` is `t`), and in a named permanent schema is
-      42P16 `cannot create temporary relation in non-temporary schema`.
-      Here it is a permanent view (`p`) that outlives its table. The
-      analysis now records whether a query opened a temporary relation
-      (`Analyzer::uses_temp`), but `CREATE TEMP VIEW` itself is refused
-      (0A000), and needs building first.
-      Verify: tests/backlog/test_rp_found_rp1361.py::test_view_over_temp_table_is_temporary
-      Backlog-ID: RP-1649
 - [ ] **A join's ON, or a NATURAL join's column pair, is not analysed.**
       A statement PostgreSQL refuses returns rows here. `select e.b from e
       left join (select distinct a from k) s on s.nosuch = e.a` is 42703

@@ -760,6 +760,39 @@ impl PgHandler {
         }
     }
 
+    /// For the running `CREATE VIEW` of `relname`: whether its query opens
+    /// a temporary relation, and whether a schema was written for the view
+    /// (`DefineView`'s `isQueryUsingTempRelation`). `None` when the
+    /// statement's text or its analysis is out of reach.
+    pub(crate) fn statement_view_uses_temp(&self, relname: &str) -> Option<(bool, bool)> {
+        let (source, index) = self
+            .statement_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let parsed = pg_query::parse(&source).ok()?;
+        use pg_query::protobuf::node::Node as N;
+        let is_it = |i: usize| {
+            matches!(
+                parsed.protobuf.stmts.get(i).and_then(|r| r.stmt.as_ref()).and_then(|s| s.node.as_ref()),
+                Some(N::ViewStmt(v)) if v.view.as_ref().is_some_and(|r| r.relname == relname)
+            )
+        };
+        let index = if is_it(index) {
+            index
+        } else {
+            (0..parsed.protobuf.stmts.len()).find(|i| is_it(*i))?
+        };
+        let cat = Catalog::new(self.rule_catalog().ok()?);
+        let ctx = secantus_pgplan::nodetostring::AnalysisContext {
+            catalog: &cat,
+            search_path: self.rule_search_path(&cat),
+            temp_namespace: self.rule_temp_namespace(&cat),
+            allow_system_table_mods: self.allow_system_table_mods(),
+        };
+        secantus_pgplan::nodetostring::view_query_uses_temp(&ctx, &source, index).ok()
+    }
+
     fn statement_rule_trees_inner(
         &self,
         kind: char,

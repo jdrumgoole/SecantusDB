@@ -1470,6 +1470,34 @@ pub fn analyze_create_view(
     analyze_view_query(ctx, source, stmt_index, view_relid).map(select_rule_trees)
 }
 
+/// Whether a `CREATE VIEW`'s query opens a temporary relation
+/// (`isQueryUsingTempRelation`, which `DefineView` asks before it makes a
+/// view temporary), and whether the statement wrote a schema for the view.
+pub fn view_query_uses_temp(
+    ctx: &AnalysisContext<'_>,
+    source: &str,
+    stmt_index: usize,
+) -> R<(bool, bool)> {
+    let parsed = parse_source(source)?;
+    let raw = parsed
+        .stmts
+        .get(stmt_index)
+        .ok_or_else(|| AnalysisError::new("no such statement".into()))?;
+    let Some(N::ViewStmt(v)) = raw.stmt.as_ref().and_then(|s| s.node.as_ref()) else {
+        return unsupported("not a CREATE VIEW");
+    };
+    let query = v
+        .query
+        .as_deref()
+        .ok_or_else(|| AnalysisError::new("a view without a query".into()))?;
+    let mut a = Analyzer::new(ctx);
+    a.levels.push(ParseState::new());
+    a.transform_stmt(query)?;
+    a.levels.pop();
+    let schema_written = v.view.as_ref().is_some_and(|r| !r.schemaname.is_empty());
+    Ok((a.uses_temp, schema_written))
+}
+
 /// The query of a `CREATE VIEW` as `StoreViewQuery` stores it, with the OLD
 /// and NEW entries.
 pub fn analyze_view_query(

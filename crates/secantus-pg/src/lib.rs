@@ -19976,7 +19976,10 @@ impl PgHandler {
             let mut info = ErrorInfo::new(
                 "ERROR".into(),
                 "2BP01".into(), // dependent_objects_still_exist
-                format!("cannot drop {kind} {name} because other objects depend on it"),
+                format!(
+                    "cannot drop {kind} {} because other objects depend on it",
+                    self.own_temp_bare(name)
+                ),
             );
             let lines: Vec<String> = objects
                 .iter()
@@ -22857,12 +22860,40 @@ impl PgHandler {
     /// over a missing table or column fails here as PostgreSQL's does, and
     /// its output columns are what OR REPLACE is checked against.
     fn create_view(&self, cv: secantus_pgplan::CreateView) -> PgWireResult<Vec<Response>> {
-        let name = cv.name.clone();
+        let mut name = cv.name.clone();
         // Parse analysis comes first: what it refuses is refused before the
         // view's name or its query's columns are looked at (RP-282).
-        {
-            let bare = name.rsplit('.').next().unwrap_or(&name);
-            self.statement_rule_refusal('v', bare, "_RETURN", 0)?;
+        let bare = name.rsplit('.').next().unwrap_or(&name).to_string();
+        self.statement_rule_refusal('v', &bare, "_RETURN", 0)?;
+        // `DefineView`: a view whose query opens a temporary relation is
+        // temporary itself, with a NOTICE; in a schema the statement named
+        // it cannot be (`RangeVarAdjustRelationPersistence`'s 42P16).
+        let mut temp = cv.temp;
+        if !temp {
+            if let Some((true, schema_written)) = self.statement_view_uses_temp(&bare) {
+                self.notice(
+                    "00000",
+                    format!("view \"{bare}\" will be a temporary view"),
+                    None,
+                );
+                if schema_written {
+                    return Err(Self::user_error(
+                        "42P16",
+                        "cannot create temporary relation in non-temporary schema".to_string(),
+                    ));
+                }
+                temp = true;
+            }
+        }
+        if temp {
+            let own = self.temp_schema_name();
+            if secantus_pgplan::schemas::split_key(&name).0 != own {
+                name = secantus_pgplan::schemas::relation_key(&own, &bare);
+            }
+            if !self.temp_namespace_made() {
+                self.make_temp_namespace();
+                self.temp_namespace_steps();
+            }
         }
         let existing = self
             .views()?
@@ -30095,7 +30126,16 @@ impl PgHandler {
                                 .and_then(|v| v.get_str("owner").ok()),
                         )),
                     );
-                    d.insert(f("relpersistence"), "p");
+                    // A temporary view lives in its session's `pg_temp_N`.
+                    let persistence = if secantus_pgplan::schemas::split_key(&name)
+                        .0
+                        .starts_with("pg_temp_")
+                    {
+                        "t"
+                    } else {
+                        "p"
+                    };
+                    d.insert(f("relpersistence"), persistence);
                     d.insert(f("relrowsecurity"), false);
                     d.insert(f("relforcerowsecurity"), false);
                     d.insert(f("relispartition"), false);
@@ -35001,6 +35041,17 @@ impl PgHandler {
         }
     }
 
+    /// A relation key as a message names it when it is in this session's
+    /// temp schema: bare, as that schema is searched first and so every
+    /// relation in it is visible (`RelationIsVisible`).
+    fn own_temp_bare(&self, key: &str) -> String {
+        let own = self.temp_schema_name();
+        match key.split_once('.') {
+            Some((s, bare)) if s == own => bare.to_string(),
+            _ => key.to_string(),
+        }
+    }
+
     /// The DETAIL pairs `(object, what it depends on)` for `readers`, as
     /// `findDependentObjects` reaches them: each reader, then what names its
     /// row type (that type is part of the reader, made with it, so what
@@ -35015,8 +35066,8 @@ impl PgHandler {
         let mut out = Vec::new();
         for d in readers {
             out.push((
-                d.desc(str::to_string),
-                format!("{} {}", d.on_kind, d.on_key),
+                d.desc(|k| self.own_temp_bare(k)),
+                format!("{} {}", d.on_kind, self.own_temp_bare(&d.on_key)),
             ));
             out.extend(row_type.absorb(self.row_type_dependents(&d.key)?));
         }
@@ -36628,7 +36679,12 @@ impl PgHandler {
             .filter(|d| d.temp && d.name.starts_with(&prefix))
             .map(|d| d.name)
             .collect();
-        if !stale.is_empty() {
+        let stale_views = self
+            .views()
+            .unwrap_or_default()
+            .iter()
+            .any(|(n, _)| n.starts_with(&prefix));
+        if !stale.is_empty() || stale_views {
             *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = stale;
             self.drop_own_temp_tables().map_err(|e| match e {
                 PgWireError::UserError(info) => PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -50785,6 +50841,26 @@ impl PgHandler {
             .into_iter()
             .filter(|t| self.lookup(t).is_some_and(|d| d.temp))
             .collect();
+        // Its temporary views too, which need not read a temp table (`CREATE
+        // TEMP VIEW v AS SELECT 1`): `RemoveTempRelations` empties the
+        // whole namespace.
+        let prefix = format!("{}.", self.temp_schema_name());
+        let views: Vec<String> = self
+            .views()?
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.starts_with(&prefix))
+            .collect();
+        if !views.is_empty() {
+            self.execute(
+                Statement::DropView {
+                    names: views,
+                    if_exists: true,
+                    cascade: true,
+                },
+                0,
+            )?;
+        }
         if existing.is_empty() {
             return Ok(());
         }
