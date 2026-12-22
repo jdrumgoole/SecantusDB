@@ -54861,6 +54861,7 @@ impl PgHandler {
                                     Vec::new()
                                 },
                                 floor: false,
+                                any_nulls: false,
                             };
                             // The scan's path, and each index scan already
                             // in the order wanted, the select list computed
@@ -56302,6 +56303,7 @@ impl PgHandler {
                                 limit: None,
                                 order: key_fields.clone().unwrap_or_default(),
                                 floor: false,
+                                any_nulls: false,
                             };
                             if let (
                                 Some((target_cost, target_width, _)),
@@ -56947,6 +56949,7 @@ impl PgHandler {
                                             Vec::new()
                                         },
                                         floor: true,
+                                        any_nulls: false,
                                     };
                                     self.upper_scan(&agg.table, &agg.filter, &fields, &want)
                                 };

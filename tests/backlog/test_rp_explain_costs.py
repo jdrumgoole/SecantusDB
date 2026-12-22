@@ -28023,7 +28023,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a min over a desc index reads it backward": (
-        "RP-1788",
+        "RP-1788:fixed",
         _ANALYSED
         + [
             "create table dd (x int)",
@@ -28032,6 +28032,83 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "analyze dd",
         ],
         "explain select min(x) from dd",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan Backward using dd_x on dd"
+            "  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (x IS NOT NULL)",
+        ],
+    ),
+    # A max reads a DESC index forwards, and either reads an index whatever
+    # its NULLS ordering (`build_minmax_path` tried NULLS LAST, then NULLS
+    # FIRST), measured on 15.20 (RP-1788).
+    "a max over a desc index reads it forward": (
+        "RP-1788:fixed",
+        _ANALYSED
+        + [
+            "create table dd (x int)",
+            "insert into dd select g from generate_series(1, 1000) g",
+            "create index dd_x on dd (x desc)",
+            "analyze dd",
+        ],
+        "explain select max(x) from dd",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan using dd_x on dd  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (x IS NOT NULL)",
+        ],
+    ),
+    "a min over a desc nulls last index reads it backward": (
+        "RP-1788:fixed",
+        _ANALYSED
+        + [
+            "create table dd (x int)",
+            "insert into dd select g from generate_series(1, 1000) g",
+            "create index dd_x on dd (x desc nulls last)",
+            "analyze dd",
+        ],
+        "explain select min(x) from dd",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan Backward using dd_x on dd"
+            "  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (x IS NOT NULL)",
+        ],
+    ),
+    "a min over a nulls first index reads it forward": (
+        "RP-1788:fixed",
+        _ANALYSED
+        + [
+            "create table dd (x int)",
+            "insert into dd select g from generate_series(1, 1000) g",
+            "create index dd_x on dd (x nulls first)",
+            "analyze dd",
+        ],
+        "explain select min(x) from dd",
+        [
+            "Result  (cost=0.32..0.33 rows=1 width=4)",
+            "  InitPlan 1 (returns $0)",
+            "    ->  Limit  (cost=0.28..0.32 rows=1 width=4)",
+            "          ->  Index Only Scan using dd_x on dd  (cost=0.28..45.77 rows=1000 width=4)",
+            "                Index Cond: (x IS NOT NULL)",
+        ],
+    ),
+    "a max over a nulls first index reads it backward": (
+        "RP-1788:fixed",
+        _ANALYSED
+        + [
+            "create table dd (x int)",
+            "insert into dd select g from generate_series(1, 1000) g",
+            "create index dd_x on dd (x nulls first)",
+            "analyze dd",
+        ],
+        "explain select max(x) from dd",
         [
             "Result  (cost=0.32..0.33 rows=1 width=4)",
             "  InitPlan 1 (returns $0)",
