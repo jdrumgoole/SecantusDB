@@ -116,6 +116,25 @@ impl ScramClient {
         password: &str,
         server_first: &[u8],
     ) -> Result<(Vec<u8>, ServerSignature), ScramError> {
+        self.client_final_keeping(Secret::Password(password), server_first)
+            .map(|(message, signature, _)| (message, signature))
+    }
+
+    /// [`ScramClient::client_final`], from the password or from the
+    /// [`SaltedKeys`] an earlier conversation derived from it, and giving
+    /// back the keys this one used: what a client keeps to authenticate a
+    /// second connection as the same user without asking for the password
+    /// again, as a driver does for the connections of its pool.
+    ///
+    /// Kept keys answer only a challenge with the salt and the iteration
+    /// count they were derived for. A server whose record of the user has
+    /// changed since (a new password is a new salt) asks for others, and
+    /// that is refused here: the password is needed again.
+    pub fn client_final_keeping(
+        &self,
+        secret: Secret<'_>,
+        server_first: &[u8],
+    ) -> Result<(Vec<u8>, ServerSignature, SaltedKeys), ScramError> {
         let server_first = std::str::from_utf8(server_first)
             .map_err(|_| err("the server's SCRAM challenge is not UTF-8"))?;
         let nonce = attribute(server_first, 'r')
@@ -136,10 +155,21 @@ impl ScramClient {
             .filter(|i| (1..=MAX_ITERATIONS).contains(i))
             .ok_or_else(|| err("the server's SCRAM challenge has no usable iteration count"))?;
 
-        let salted = Zeroizing::new(
-            secantus_auth::salted_password(password, &salt, iterations)
-                .map_err(|_| err("the password is not one SCRAM allows (SASLprep)"))?,
-        );
+        let salted = match secret {
+            Secret::Password(password) => Zeroizing::new(
+                secantus_auth::salted_password(password, &salt, iterations)
+                    .map_err(|_| err("the password is not one SCRAM allows (SASLprep)"))?,
+            ),
+            Secret::Keys(keys) => {
+                if keys.salt != salt || keys.iterations != iterations {
+                    return Err(err(
+                        "the server's record of the user has changed since the login: \
+                         the password is needed again",
+                    ));
+                }
+                keys.salted.clone()
+            }
+        };
         let client_key = Zeroizing::new(hmac(salted.as_ref(), b"Client Key"));
         let stored_key: [u8; 32] = Sha256::digest(client_key.as_ref()).into();
         let server_key = Zeroizing::new(hmac(salted.as_ref(), b"Server Key"));
@@ -156,7 +186,41 @@ impl ScramClient {
         Ok((
             format!("{without_proof},p={}", B64.encode(proof.as_ref())).into_bytes(),
             ServerSignature(server_signature),
+            SaltedKeys {
+                salt,
+                iterations,
+                salted,
+            },
         ))
+    }
+}
+
+/// What a conversation proves the password with.
+#[derive(Clone, Copy)]
+pub enum Secret<'a> {
+    /// The password itself.
+    Password(&'a str),
+    /// What an earlier conversation derived from it.
+    Keys(&'a SaltedKeys),
+}
+
+/// The password as SCRAM uses it, salted and stretched (RFC 5802's
+/// `SaltedPassword`), with the salt and the iteration count it is for.
+///
+/// It is not the password and the password cannot be had from it, but with
+/// it a client can authenticate as the user for as long as the server's
+/// record of the user keeps that salt: it is a credential, held in memory
+/// only, wiped when dropped, and never printed (`Debug` shows no key).
+#[derive(Clone)]
+pub struct SaltedKeys {
+    salt: Vec<u8>,
+    iterations: u32,
+    salted: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for SaltedKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaltedKeys(..)")
     }
 }
 
@@ -227,6 +291,31 @@ mod tests {
         for not_one in ["", "v=", "v=!!!", "x=abc", "e=other-error"] {
             assert!(signature.verify(not_one.as_bytes()).is_err(), "{not_one}");
         }
+    }
+
+    #[test]
+    fn kept_keys_answer_the_same_salt_and_no_other() {
+        let client = ScramClient::with_nonce(USER, CLIENT_NONCE);
+        let (_, _, keys) = client
+            .client_final_keeping(Secret::Password(PASSWORD), SERVER_FIRST.as_bytes())
+            .unwrap();
+        // The same proof as the password's, and the same signature expected.
+        let (client_final, signature, _) = client
+            .client_final_keeping(Secret::Keys(&keys), SERVER_FIRST.as_bytes())
+            .unwrap();
+        assert_eq!(String::from_utf8(client_final).unwrap(), CLIENT_FINAL);
+        assert_eq!(signature.verify(SERVER_FINAL.as_bytes()), Ok(()));
+        // Another salt, or another count: the user's record has changed.
+        for challenge in [
+            "r=rOprNGfwEbeRWgbNEkqO%hv,s=QSXCR+Q6sek8bf92,i=4096",
+            "r=rOprNGfwEbeRWgbNEkqO%hv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4097",
+        ] {
+            let refused = client
+                .client_final_keeping(Secret::Keys(&keys), challenge.as_bytes())
+                .unwrap_err();
+            assert!(refused.0.contains("password is needed again"), "{refused}");
+        }
+        assert_eq!(format!("{keys:?}"), "SaltedKeys(..)");
     }
 
     #[test]

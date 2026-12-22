@@ -31,3 +31,7 @@ def mongodb() -> None:
 
 def postgres() -> None:
     _exec("secantusd-pg")
+
+
+def mongodb_admin() -> None:
+    _exec("secantus-mdb-admin")

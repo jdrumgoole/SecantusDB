@@ -95,7 +95,7 @@ impl PgHandler {
         let routed = if barrier {
             Err(optimizer::NotRouted::Source)
         } else {
-            optimizer::routes(select, true, analyze)
+            optimizer::routes_with(select, true, analyze, options.scan_expr_quals.is_some())
         };
         let new = match routed {
             Err(why) => bson::doc! { "not_routed": format!("{why:?}") },
@@ -105,6 +105,7 @@ impl PgHandler {
                     one_time_false: options.one_time_false,
                     dummy_relation: options.dummy_relation,
                     in_lengths: &options.scan_in_lengths,
+                    expr_quals: options.scan_expr_quals.as_deref(),
                 },
                 &ServerCatalog::new(self),
                 // The pattern behind each lowered `$regex`, from this

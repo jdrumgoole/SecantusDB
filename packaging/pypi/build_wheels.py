@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import re
@@ -158,8 +159,12 @@ def read_archive(path: Path, binary_name: str, legacy_name: str | None = None) -
                 assert extracted is not None
                 binary = extracted.read()
     if binary is None:
-        raise ValueError(f"{path.name} holds no {binary_name}")
+        raise MissingBinary(f"{path.name} holds no {binary_name}")
     return binary
+
+
+class MissingBinary(ValueError):
+    """A verified archive does not hold the binary asked for."""
 
 
 def _record_line(arcname: str, data: bytes) -> str:
@@ -217,6 +222,14 @@ def build_wheels(
         legacy_name=f"secantusd-rs{suffix}",
     )
     binaries = {f"secantusd-mdb{suffix}": mdb}
+    # The MongoDB server's admin console, a program of its own, ships in the
+    # server's archive from the first release that builds it. An earlier
+    # archive holds none, and its wheel carries none.
+    with contextlib.suppress(MissingBinary):
+        binaries[f"secantus-mdb-admin{suffix}"] = read_archive(
+            assets / f"secantusdb-{mongodb_version}-{target}.tar.gz",
+            f"secantus-mdb-admin{suffix}",
+        )
     # Required on Linux and macOS. No secantusd-pg release has a Windows
     # archive yet, so a Windows wheel carries one only once a release does.
     pg_archive = assets / f"secantusd-pg-{postgres_version}-{target}.tar.gz"
@@ -275,8 +288,12 @@ def _build_wheel(
         f"Tag: {tag}\n"
     )
     files.append((f"{dist_info}/WHEEL", wheel_file.encode(), False))
-    # A console script for each server the wheel carries.
-    scripts = {"secantusd-mdb": "mongodb", "secantusd-pg": "postgres"}
+    # A console script for each program the wheel carries.
+    scripts = {
+        "secantusd-mdb": "mongodb",
+        "secantusd-pg": "postgres",
+        "secantus-mdb-admin": "mongodb_admin",
+    }
     entry_points = "[console_scripts]\n" + "".join(
         f"{name} = secantusdb._cli:{scripts[name]}\n"
         for name in scripts

@@ -51,7 +51,6 @@ fn undrawn(options: &ExplainOptions) -> Option<&'static str> {
         (o.analyze, "ANALYZE"),
         (DEPTH.with(|d| d.get()) > 1, "an EXPLAIN inside another"),
         (o.scan_array_quals.is_some(), "an array qual"),
-        (o.scan_expr_quals.is_some(), "an expression qual"),
         (o.scan_array_cmp_filter.is_some(), "an array comparison"),
         (!o.bpchar_bounds.is_empty(), "a bpchar bound"),
         (!o.subquery_quals.is_empty(), "a subquery qual"),
@@ -215,7 +214,10 @@ impl PgHandler {
         let Statement::Select(select) = inner else {
             return Ok(None);
         };
-        if optimizer::routes(select, true, options.analyze).is_err() || undrawn(options).is_some() {
+        let exprs_cover = options.scan_expr_quals.is_some();
+        if optimizer::routes_with(select, true, options.analyze, exprs_cover).is_err()
+            || undrawn(options).is_some()
+        {
             return Ok(None);
         }
         let planned = match planner::plan_select(
@@ -224,6 +226,7 @@ impl PgHandler {
                 one_time_false: options.one_time_false,
                 dummy_relation: options.dummy_relation,
                 in_lengths: &options.scan_in_lengths,
+                expr_quals: options.scan_expr_quals.as_deref(),
             },
             &ServerCatalog::new(self),
             &|field: &str, regex: &str, insensitive: bool, negated: bool| {
@@ -252,7 +255,17 @@ impl PgHandler {
         // and no pattern: where that plan reads it another way, the old
         // planner draws this EXPLAIN, and EXPLAIN and the rows returned
         // cannot be two answers (RP-1120).
-        if self.plan_for_executor(select).as_ref().and_then(scan_of) != scan_of(&planned) {
+        let executed = if select.residual.is_some() {
+            // The executor plans no residual (`routes_for_executor`): it
+            // reads the table as the old planner picks from the lowered
+            // filter alone.
+            self.executor_scan(&select.table, &select.filter)
+                .as_ref()
+                .and_then(priced_scan_of)
+        } else {
+            self.plan_for_executor(select).as_ref().and_then(scan_of)
+        };
+        if executed != scan_of(&planned) {
             return Ok(None);
         }
         // Each ORDER BY key as the analysis printed it.
@@ -467,6 +480,22 @@ impl PgHandler {
             ScanOf::Index { backward: true, .. } => None,
             ScanOf::Bitmap(name) => btree(&name).map(PricedScan::Bitmap),
         }
+    }
+}
+
+/// How the old executor's `scan` reads its relation, as [`scan_of`] names a
+/// plan's; `None` for a scan no port plan draws (a hash index, an access
+/// method's).
+fn priced_scan_of(scan: &crate::serializable::PricedScan) -> Option<ScanOf> {
+    use crate::serializable::{PricedScan, ScanIndex};
+    match scan {
+        PricedScan::Seq => Some(ScanOf::Seq),
+        PricedScan::Index(ScanIndex::Btree(shape)) => Some(ScanOf::Index {
+            name: shape.name.clone(),
+            backward: false,
+        }),
+        PricedScan::Bitmap(ScanIndex::Btree(shape)) => Some(ScanOf::Bitmap(shape.name.clone())),
+        _ => None,
     }
 }
 

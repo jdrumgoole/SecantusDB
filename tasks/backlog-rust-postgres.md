@@ -3286,26 +3286,17 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_verbose_with_a_cte_prints_its_outputs
       Backlog-ID: RP-2055
 
-- [ ] **A join of a CTE Scan and an analysed table is unpriced, and runs
-      in its written order.** `explain with c as materialized (select a,
-      b from k order by b desc, a) select x.a, e.b from e join c x on e.a
-      = x.a` (`e` and `k` analysed, 1,000 rows each) prints zeros on every
-      node, the CTE's own plan too, and the `Seq Scan on e` outer; PostgreSQL
-      (a private 15.20 cluster) prints `Hash Join  (cost=94.83..128.58
-      rows=1000 width=7)` with the `CTE Scan on c x` outer and `e` hashed,
-      and returns the rows in the CTE's order (9, 19, 29, ...), where this
-      server returns `e`'s (1, 2, 3, ...). `cte_join_estimate` and
-      `cte_join_select_estimate` price a table's side with `hash_side`,
-      which declines an analysed table, so neither EXPLAIN nor the executor
-      (`cte_general_join_method`, `cte_narrow_join_method`, RP-1738) has a
-      pick. Found while working RP-1738. The same under an ORDER BY of the
-      table's column: `with c as materialized (select * from k order by b)
-      select * from k, c where k.a = c.a order by k.b` hashes the CTE Scan
-      and prints zeros; PostgreSQL's is `Sort  (cost=167.29..169.79
-      rows=1000 width=43)` over `Hash Join  (cost=27.50..50.14 rows=1000
-      width=43)` on `(c.a = k.a)`, `CTE Scan on c` outer and `k` hashed
-      (seen while working RP-1737).
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_returns_the_plans_rows
+- [ ] **A Sort over a join of a CTE Scan and an analysed table is
+      unpriced.** `with c as materialized (select * from k order by b)
+      select * from k, c where k.a = c.a order by k.b` (`k` analysed,
+      1,000 rows) hashes the CTE Scan and prints zeros; PostgreSQL (a
+      private 15.20 cluster) prints `Sort  (cost=167.29..169.79 rows=1000
+      width=43)` over `Hash Join  (cost=27.50..50.14 rows=1000 width=43)`
+      on `(c.a = k.a)`, `CTE Scan on c` outer and `k` hashed. Seen while
+      working RP-1737. The same join with no Sort above it (a CTE ordered
+      `b desc, a`) is priced and runs in PostgreSQL's order since PR 17 of
+      the planner port, which priced a Sort by keys both ways.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_join_of_a_cte_scan_and_an_analysed_table_is_priced
       Backlog-ID: RP-2056
 
 - [ ] **A join with a filtered CTE Scan for a side is unpriced, and drawn
@@ -4271,30 +4262,6 @@ a regression test.
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[a left join over a nested pair restricted on its other table]
       Backlog-ID: RP-978
-- [ ] **EXPLAIN prints no estimate for a scan filtered by a comparison or
-      arithmetic over a type other than an integer or a string.** Calls
-      and casts of any built-in type are priced since 2026-12-02
-      (`expr_side` in `secantus-pgplan/src/lib.rs` types its nodes, and a
-      call costs its resolved overload's `procost`). Since 2026-12-02
-      (RP-411) arithmetic with a float4, float8 or numeric operand, and a
-      comparison of such an expression with an integer constant, are
-      priced (`inexact_arithmetic`, `coerce_side`: the operator
-      `funcsig::operator_inputs` resolves, an integer constant folded to
-      the input type's): `(a + 1)::numeric > 5` is `cost=0.00..23.50
-      rows=333`. Still zeros: a decimal literal, which `expr_side` does
-      not read (`(a * 1.5) > 3`, PostgreSQL 15.20's `Seq Scan on w
-      (cost=0.00..23.50 rows=333 width=10)` over `(((a)::numeric * 1.5) >
-      '3'::numeric)`; read it as `numeric`, and a float8 one as its
-      `float8out` text), and a comparison of any other type with a
-      constant (`c::tsquery = 'a'::tsquery` is `cost=0.00..23.50 rows=5`;
-      `expr_qual` compares only integers, strings, floats and numerics,
-      where it needs `unknown_operand_type` and the operator's
-      restriction estimator, `eqsel` / `scalarltsel` here).
-      (The regex estimates this item was first about are done, for every
-      regex PostgreSQL compiles: since RP-1305's space budget the NFA port
-      has no size caps of its own.) Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[estimate of numeric arithmetic compared with a constant]
-      Backlog-ID: RP-423
 - [ ] **EXPLAIN prints a tsquery constant as written, not as its
       type's output.** `explain select * from w where
       numnode(ts_rewrite(c::tsquery, 'a'::tsquery, 'b'::tsquery)) = 1`
@@ -4804,35 +4771,6 @@ each index expression's statistics (`analyze_index_expressions`), and a
 comparison of an expression an index keys alone is priced as its hidden
 field (`index_expression_fields`).
 
-- [ ] **OPEN -- A comparison of an indexed expression written through an
-      alias does not read the index.** With `x_l` on `lower(t)`, `select *
-      from x x where lower(x.t) = 'x5'` is `Index Scan using x_l on x x`
-      (`cost=0.28..8.29`, `Index Cond: (lower(t) = 'x5'::text)`) on 15.20,
-      and here an unpriced Seq Scan filtering every row; a join's `where
-      lower(f1.t) = 'x5'` is the same (15.20: the Index Scan under a Hash
-      Join, `cost=8.31..63.57`). `expr_where::rewrite` compares the
-      deparsed operand with the index's expression, and `lower(x.t)` is
-      not `lower(t)`. The rows are right; the scan reads the whole table.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_qualified_indexed_expression_reads_its_index
-      Backlog-ID: RP-1792
-- [ ] **OPEN -- A comparison of an indexed expression the index cannot
-      serve is not estimated from the expression's statistics.** `lower(t)
-      like 'x1%'` (in C.UTF-8 no B-tree serves LIKE) is a Seq Scan at
-      `rows=1111` on 15.20, `examine_variable` finding the index's
-      `pg_statistic` row for `lower(t)`; here it is unpriced, since
-      `expression_index_could_match` declines an `ExprQual` over an
-      indexed expression. The fix gives `ExprQual` the expression's stored
-      statistics where an index keys it.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_pattern_over_an_indexed_expression_reads_its_statistics
-      Backlog-ID: RP-1793
-- [ ] **OPEN -- An index keying a column and an expression serves
-      neither.** Over an index on `(a, lower(t))`, `a = 5` is an Index Only
-      Scan (`cost=0.28..8.29`) on 15.20 and a Seq Scan here, and `lower(t)
-      = 'x50'` a Seq Scan at `cost=0.00..41.00` there and unpriced here.
-      `key_fields` maps only an index keyed on one expression alone to its
-      hidden field, which holds a document of every key for this one.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_index_keying_a_column_and_an_expression_serves_both
-      Backlog-ID: RP-1797
 
 ## Found while working RP-665 (2026-11-10)
 
@@ -5869,19 +5807,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join whose where fixes its numeric key], tests/backlog/test_rp_explain_costs.py::test_plan[a join whose where bounds its float8 key], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered past a float8 nan]
       Backlog-ID: RP-1416
 
-- [ ] **A scan filtered by a comparison over a cast column is unpriced.**
-      `explain select a from e where a = 5.0` (`e (a int, b text)`
-      analysed, 1000 rows) prints `Seq Scan on e (cost=0.00..0.00 rows=0
-      width=0)` over its `Filter: ((a)::numeric = 5.0)`; a private
-      PostgreSQL 15.20 cluster prints `cost=0.00..20.00 rows=5 width=4` (no
-      statistics on the cast expression: `eqsel`'s default 0.005), and a
-      Sort over it (`order by b`) is unpriced too where PostgreSQL's is
-      `cost=20.06..20.07 rows=5 width=7`. The cast keeps the column out of
-      the constant's equivalence class (`constant_in_class`), so an ORDER
-      BY of the column keeps its Sort: only the estimate is missing. Found
-      while working RP-1348.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a comparison over a cast column]
-      Backlog-ID: RP-1769
 
 ## Found while working RP-1027 (2026-11-26)
 
@@ -7367,25 +7292,6 @@ differs.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash right join with a where counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash left join with a where and an on constant counts its scans], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a nested loop into a filtered index scan counts it], tests/backlog/test_rp_explain_costs.py::test_plan[analyze of a hash join over an expression filter counts its scans]
       Backlog-ID: RP-2109
 
-
-## Found while working RP-1778 (2026-12-06)
-
-- [ ] **A Seq Scan whose Filter calls a volatile function is unpriced,
-      and its Filter prints the volatile qual last.** `explain select *
-      from e where random() < 2` (`e` analysed, 1,000 rows) prints `Seq
-      Scan on e  (cost=0.00..0.00 rows=0 width=0)`; a private PostgreSQL
-      15.20 cluster prints `(cost=0.00..20.00 rows=333 width=7)`: the
-      call's comparison is `DEFAULT_INEQ_SEL` (`scalarineqsel` over no
-      Var), its cost the call's and the operator's `procost`. Beside an
-      equality (`where a % 3 = 0 and random() < 2`) 15.20 prints
-      `((random() < '2'::double precision) AND ((a % 3) = 0))`: the
-      equality joins an EquivalenceClass with its constant and is
-      regenerated after the other quals (`generate_base_implied_equalities`),
-      the order this server already prints beside a stable call (`abs(a) <
-      2`), but a volatile qual is written after the document filter.
-      Found while working RP-1778.
-      Verify: tests/backlog/test_rp_found_rp1778.py::test_a_volatile_filter_is_priced
-      Backlog-ID: RP-2113
 
 ## Found while working RP-390 (2026-12-06)
 

@@ -36,35 +36,78 @@ pub(crate) fn field_index(field: &str) -> Option<(String, Vec<String>)> {
     FIELDS.with(|f| f.borrow().get(field).cloned())
 }
 
-/// Whether an index key `sql` (planned as `expr`) is a `bpchar`: a bare
-/// `bpchar` column, or an expression of that type. Such a key compares by
-/// `bpcharcmp`, its trailing blanks ignored (RP-693).
-pub(crate) fn is_bpchar_key(def: &TableDef, sql: &str, expr: &secantus_pgplan::ColumnExpr) -> bool {
+/// The hidden fields expression index `from`, keyed by `key`, keeps,
+/// each with the field index `to` keeps in its place: what a rename moves.
+pub(crate) fn renamed_fields(from: &str, to: &str, key: &Document) -> Vec<(String, String)> {
+    std::iter::once((
+        PgHandler::expression_index_field(from),
+        PgHandler::expression_index_field(to),
+    ))
+    .chain((1..=key.len()).map(|k| {
+        (
+            PgHandler::expression_key_field(from, k),
+            PgHandler::expression_key_field(to, k),
+        )
+    }))
+    .filter(|(old, _)| key.contains_key(old))
+    .collect()
+}
+
+/// `doc` (a key spec or a storage predicate) with each field `renamed`
+/// moves, at any depth.
+pub(crate) fn rename_fields_in(doc: &Document, renamed: &[(String, String)]) -> Document {
+    fn value(v: &Bson, renamed: &[(String, String)]) -> Bson {
+        match v {
+            Bson::Document(d) => Bson::Document(rename_fields_in(d, renamed)),
+            Bson::Array(a) => Bson::Array(a.iter().map(|v| value(v, renamed)).collect()),
+            v => v.clone(),
+        }
+    }
+    doc.iter()
+        .map(|(k, v)| {
+            let k = renamed
+                .iter()
+                .find(|(old, _)| old == k)
+                .map_or_else(|| k.clone(), |(_, new)| new.clone());
+            (k, value(v, renamed))
+        })
+        .collect()
+}
+
+/// The column an index key `sql` names alone, quoted or not; `None` for
+/// an expression.
+pub(crate) fn bare_key_column<'d>(
+    def: &'d TableDef,
+    sql: &str,
+) -> Option<&'d secantus_pgcatalog::Column> {
     let bare = sql
         .strip_prefix('"')
         .and_then(|r| r.strip_suffix('"'))
         .map_or_else(|| sql.to_string(), |r| r.replace("\"\"", "\""));
-    def.column(&bare).map_or_else(
+    def.column(&bare)
+}
+
+/// Whether an index key `sql` (planned as `expr`) is a `bpchar`: a bare
+/// `bpchar` column, or an expression of that type. Such a key compares by
+/// `bpcharcmp`, its trailing blanks ignored (RP-693).
+pub(crate) fn is_bpchar_key(def: &TableDef, sql: &str, expr: &secantus_pgplan::ColumnExpr) -> bool {
+    bare_key_column(def, sql).map_or_else(
         || secantus_pgplan::column_expr_type(expr) == "bpchar",
         |c| c.pg_type == "bpchar",
     )
 }
 
-/// One expression index, its expressions planned once -- or a partial
-/// index over plain columns whose predicate is kept as SQL
-/// (`check_only`): it has no field, and a write evaluates its predicate
-/// only for the error it may raise, as `ExecInsertIndexTuples` evaluates
-/// every partial index's predicate for every row it inserts (RP-1455).
 /// An index keying expressions, as ANALYZE measures it
 /// ([`PgHandler::index_expression_columns`]).
 pub(crate) struct IndexExpressions {
     pub name: String,
     pub oid: i64,
-    /// Its hidden field (`__sqlexpr_<name>`).
-    pub field: String,
     /// Keyed on one expression alone: the field holds its value, which a
     /// WHERE over the expression reads (`expr_where`).
     pub single: bool,
+    /// Keyed on several columns in the layout that keeps each key in a
+    /// field of its own (RP-1797).
+    pub per_key: bool,
     pub predicate: Option<secantus_pgplan::ColumnExpr>,
     pub columns: Vec<IndexExpression>,
 }
@@ -77,11 +120,31 @@ pub(crate) struct IndexExpression {
     pub pg_type: String,
     /// Its SQL, as the index keeps it.
     pub sql: String,
+    /// The hidden field holding its value, which a WHERE over the
+    /// expression reads (`expr_where`); `None` where none does: the index
+    /// keeps several keys in one field, or the value is an array, held
+    /// wrapped (`ExprIndex::value`).
+    pub field: Option<String>,
     expr: secantus_pgplan::ColumnExpr,
 }
 
+/// One expression index, its expressions planned once -- or a partial
+/// index over plain columns whose predicate is kept as SQL
+/// (`check_only`): it has no field, and a write evaluates its predicate
+/// only for the error it may raise, as `ExecInsertIndexTuples` evaluates
+/// every partial index's predicate for every row it inserts (RP-1455).
 pub(crate) struct ExprIndex {
+    pub name: String,
+    /// An index keyed on one expression (or one column keyed as one): the
+    /// field holding its value. Keyed on several: empty, each key in
+    /// `slots`.
     pub field: String,
+    /// Keyed on several columns: per key, the hidden field holding its
+    /// value, or `None` for a column keyed by its own field (RP-1797).
+    /// Empty for one keyed on one.
+    slots: Vec<Option<String>>,
+    /// Its storage index's key fields, in key order.
+    key_fields: Vec<String>,
     /// A plain-column partial index's predicate, evaluated for its errors.
     check_only: bool,
     exprs: Vec<secantus_pgplan::ColumnExpr>,
@@ -95,9 +158,40 @@ pub(crate) struct ExprIndex {
 }
 
 impl ExprIndex {
-    /// The value this row's index field takes; `None` for no field, and
-    /// always for a `check_only` index, once its predicate computes.
-    fn value(&self, row: &Document) -> PgWireResult<Option<Bson>> {
+    /// The hidden fields this index keeps on a row.
+    pub(crate) fn stored_fields(&self) -> Vec<&String> {
+        if self.slots.is_empty() {
+            return if self.check_only {
+                Vec::new()
+            } else {
+                vec![&self.field]
+            };
+        }
+        self.slots.iter().flatten().collect()
+    }
+
+    /// The stored row an ON CONFLICT arbiter looks for: the one holding
+    /// `filled`'s key, `filled` being the proposed row with its fields
+    /// computed (`fill_expr_fields`). `None` where it has no key.
+    pub(crate) fn probe(&self, filled: &Document) -> Option<Document> {
+        if self.key_fields.is_empty() {
+            return None;
+        }
+        self.key_fields
+            .iter()
+            .map(|f| filled.get(f).map(|v| (f.clone(), v.clone())))
+            .collect()
+    }
+
+    /// Whether `field` is one this index keeps.
+    pub(crate) fn keeps(&self, field: &str) -> bool {
+        self.stored_fields().iter().any(|f| f.as_str() == field)
+    }
+
+    /// The row's key values, as the index compares them; `None` where the
+    /// index's predicate does not admit the row, and always for a
+    /// `check_only` index, once its predicate computes.
+    fn key_values(&self, row: &Document) -> PgWireResult<Option<Vec<Bson>>> {
         if let Some(p) = &self.predicate {
             if secantus_pgplan::apply_row_expr(p, row).map_err(|e| PgHandler::err(&e))?
                 != Bson::Boolean(true)
@@ -110,18 +204,54 @@ impl ExprIndex {
         }
         // Every expression is computed, as `FormIndexDatum` does: one after a
         // NULL may still error (RP-1458).
-        let mut no_key = false;
         let mut values = Vec::with_capacity(self.exprs.len());
         for (e, bpchar) in self.exprs.iter().zip(&self.bpchar) {
             let v = secantus_pgplan::apply_row_expr(e, row).map_err(|e| PgHandler::err(&e))?;
-            let v = match v {
+            values.push(match v {
                 Bson::String(s) if *bpchar => Bson::String(s.trim_end_matches(' ').to_string()),
                 v => v,
-            };
-            no_key |= v == Bson::Null && !self.nulls_not_distinct;
-            values.push(v);
+            });
         }
-        if no_key {
+        Ok(Some(values))
+    }
+
+    /// The hidden fields this row takes, each with its value (`None`: the
+    /// row keeps none of them). Keyed on several columns, every hidden key
+    /// is kept, a NULL one as NULL: the index holds every row its predicate
+    /// admits, as a B-tree does, and a UNIQUE one leaves out a row with a
+    /// NULL key by its storage predicate (`expression_index_storage`).
+    fn row_fields(&self, row: &Document) -> PgWireResult<Option<Vec<(String, Bson)>>> {
+        if self.slots.is_empty() {
+            return Ok(self.value(row)?.map(|v| vec![(self.field.clone(), v)]));
+        }
+        let Some(values) = self.key_values(row)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.slots
+                .iter()
+                .zip(values)
+                .filter_map(|(slot, v)| {
+                    let v = match v {
+                        // An array is wrapped, as a key of one is: a storage
+                        // index over an array field is multikey (RP-1556).
+                        Bson::Array(a) => Bson::Document(bson::doc! { "0": a }),
+                        v => v,
+                    };
+                    slot.clone().map(|f| (f, v))
+                })
+                .collect(),
+        ))
+    }
+
+    /// The value an index keyed on one column takes on this row; `None`
+    /// for no field, and always for a `check_only` index, once its
+    /// predicate computes.
+    fn value(&self, row: &Document) -> PgWireResult<Option<Bson>> {
+        let Some(mut values) = self.key_values(row)? else {
+            return Ok(None);
+        };
+        if !self.nulls_not_distinct && values.contains(&Bson::Null) {
             return Ok(None);
         }
         Ok(Some(match values.len() {
@@ -163,7 +293,7 @@ impl PgHandler {
     ) -> PgWireResult<Option<Vec<Bson>>> {
         self.expr_indexes(def)?
             .iter()
-            .find(|ix| ix.field == field)
+            .find(|ix| ix.keeps(field))
             .map(|ix| {
                 ix.exprs
                     .iter()
@@ -211,7 +341,10 @@ impl PgHandler {
             return sql_predicate
                 .map(|p| {
                     Ok(ExprIndex {
+                        name: ix.get_str("name").unwrap_or_default().to_string(),
                         field: String::new(),
+                        slots: Vec::new(),
+                        key_fields: Vec::new(),
                         check_only: true,
                         exprs: Vec::new(),
                         bpchar: Vec::new(),
@@ -222,11 +355,19 @@ impl PgHandler {
                 .transpose();
         };
         let name = ix.get_str("name").unwrap_or_default().to_string();
+        // Every hidden field it may key, by either layout, names it.
         FIELDS.with(|f| {
-            f.borrow_mut().insert(
+            let mut f = f.borrow_mut();
+            f.insert(
                 Self::expression_index_field(&name),
                 (name.clone(), keys.clone()),
-            )
+            );
+            for k in 1..=exprs.len() {
+                f.insert(
+                    Self::expression_key_field(&name, k),
+                    (name.clone(), keys.clone()),
+                );
+            }
         });
         let planned = exprs
             .iter()
@@ -238,14 +379,50 @@ impl PgHandler {
             .map(|(sql, e)| is_bpchar_key(def, sql, e))
             .collect();
         let predicate = sql_predicate.map(plan_predicate).transpose()?;
+        let field = Self::expression_index_field(&name);
+        let slots = match Self::stored_key_slots(def, ix) {
+            Some(slots) if exprs.len() > 1 => slots,
+            _ => Vec::new(),
+        };
+        let key_fields = if slots.is_empty() {
+            vec![field.clone()]
+        } else {
+            ix.get_document("key")
+                .map(|k| k.keys().cloned().collect())
+                .unwrap_or_default()
+        };
         Ok(Some(ExprIndex {
-            field: Self::expression_index_field(&name),
+            name: name.clone(),
+            field: if slots.is_empty() {
+                field
+            } else {
+                String::new()
+            },
+            slots,
+            key_fields,
             check_only: false,
             exprs: planned,
             bpchar,
             predicate,
             nulls_not_distinct: crate::nulls_not_distinct(ix),
         }))
+    }
+
+    /// Where the stored expression index `ix` keeps each key
+    /// ([`Self::expression_key_slots`]): `None` for one keyed on several
+    /// columns but made keyed on one field holding them all, as before
+    /// RP-1797, which keeps that layout -- a scan reads no key of it.
+    pub(crate) fn stored_key_slots(def: &TableDef, ix: &Document) -> Option<Vec<Option<String>>> {
+        let (exprs, _) = Self::index_expressions(ix)?;
+        let name = ix.get_str("name").ok()?;
+        let field = Self::expression_index_field(name);
+        let one_field = ix
+            .get_document("key")
+            .is_ok_and(|k| k.len() == 1 && k.contains_key(&field));
+        if exprs.len() > 1 && one_field {
+            return None;
+        }
+        Some(Self::expression_key_slots(def, name, &exprs))
     }
 
     /// Compute the key of every row of `def` for the index `ix` describes,
@@ -266,19 +443,23 @@ impl PgHandler {
         Ok(())
     }
 
-    /// Set (or clear) every expression index's field on `row`.
+    /// Set (or clear) every expression index's fields on `row`.
     pub(crate) fn fill_expr_fields(indexes: &[ExprIndex], row: &mut Document) -> PgWireResult<()> {
         for ix in indexes {
             if ix.check_only {
                 ix.value(row)?;
                 continue;
             }
-            match ix.value(row)? {
-                Some(v) => {
-                    row.insert(ix.field.clone(), v);
+            match ix.row_fields(row)? {
+                Some(fields) => {
+                    for (f, v) in fields {
+                        row.insert(f, v);
+                    }
                 }
                 None => {
-                    row.remove(&ix.field);
+                    for f in ix.stored_fields() {
+                        row.remove(f);
+                    }
                 }
             }
         }
@@ -397,12 +578,12 @@ impl PgHandler {
             Self::fill_expr_fields(&indexes, &mut new)?;
             let mut set = Document::new();
             let mut unset = Vec::new();
-            for ix in indexes.iter().filter(|ix| !ix.check_only) {
-                match (old.get(&ix.field), new.get(&ix.field)) {
+            for field in indexes.iter().flat_map(ExprIndex::stored_fields) {
+                match (old.get(field), new.get(field)) {
                     (a, Some(b)) if a != Some(b) => {
-                        set.insert(ix.field.clone(), b.clone());
+                        set.insert(field.clone(), b.clone());
                     }
-                    (Some(_), None) => unset.push(ix.field.clone()),
+                    (Some(_), None) => unset.push(field.clone()),
                     _ => {}
                 }
             }
@@ -487,6 +668,7 @@ impl PgHandler {
                 None => None,
             };
             let names = secantus_pgplan::index_column_names(&exprs);
+            let slots = Self::stored_key_slots(def, doc);
             let mut columns = Vec::new();
             for (i, (sql, key)) in exprs.iter().zip(&ix.keys).enumerate() {
                 if *key != 0 {
@@ -499,11 +681,16 @@ impl PgHandler {
                 if ty.is_empty() {
                     continue;
                 }
+                let field = slots
+                    .as_ref()
+                    .and_then(|s| s.get(i).cloned().flatten())
+                    .filter(|_| !ty.ends_with("[]"));
                 columns.push(IndexExpression {
                     attnum: i as i32 + 1,
                     attname: names[i].clone(),
                     pg_type: ty,
                     sql: sql.clone(),
+                    field,
                     expr,
                 });
             }
@@ -513,10 +700,10 @@ impl PgHandler {
             out.push(IndexExpressions {
                 name: ix.name.clone(),
                 oid: ix.oid,
-                field: Self::expression_index_field(&ix.name),
                 // An array key is held wrapped (`ExprIndex::value`), so a
                 // WHERE cannot read it as the expression's value.
                 single: exprs.len() == 1 && !columns.iter().any(|c| c.pg_type.ends_with("[]")),
+                per_key: exprs.len() > 1 && slots.is_some(),
                 predicate,
                 columns,
             });
@@ -585,18 +772,26 @@ impl PgHandler {
         Ok(out)
     }
 
-    /// Remove a dropped expression index's field from every row, and the
-    /// statistics ANALYZE kept of its expressions (`RemoveStatistics`).
-    pub(crate) fn clear_expr_field(&self, table: &str, field: &str) -> PgWireResult<()> {
-        self.forget_expression_statistics(table, field)?;
-        self.update_rows_raw(
-            table,
-            &bson::doc! { field: { "$exists": true } },
-            &Document::new(),
-            &[field.to_string()],
-            None,
-        )
-        .map(|_| ())
+    /// Remove a dropped expression index's fields (it was keyed by
+    /// `key`) from every row, and the statistics ANALYZE kept of its
+    /// expressions (`RemoveStatistics`).
+    pub(crate) fn clear_expr_fields(
+        &self,
+        table: &str,
+        name: &str,
+        key: &Document,
+    ) -> PgWireResult<()> {
+        self.forget_expression_statistics(table, name)?;
+        for (field, _) in renamed_fields(name, name, key) {
+            self.update_rows_raw(
+                table,
+                &bson::doc! { field.clone(): { "$exists": true } },
+                &Document::new(),
+                &[field],
+                None,
+            )?;
+        }
+        Ok(())
     }
 }
 

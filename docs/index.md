@@ -38,7 +38,7 @@ Three ways (see [Installation](installation.md)):
 - **PyPI** — `pip install SecantusDB` puts both prebuilt binaries on
   `PATH` and adds the `secantusdb` Python launcher (Linux x86_64, macOS
   arm64).
-- **crates.io** — `cargo install secantus-mdb --version 0.5.3-beta.199` and
+- **crates.io** — `cargo install secantus-mdb --version 0.5.3-beta.200` and
   `cargo install secantus-pg --version 0.1.0-beta.21` build each server from
   source; each crate is also a Rust library (`secantus_mdb::Server`,
   `secantus_pg::PgServer`).
@@ -178,8 +178,9 @@ Project:
   [test coverage](coverage.md).
 - [MongoDB server releases](releases.md) — how a release is built, the
   version scheme and the platforms.
-- [Admin console](admin.md) — the web console built into `secantusd-mdb`:
-  `--admin-port`, or `MongoServer(admin=True)` from Python.
+- [Admin console](admin.md) — `secantus-mdb-admin`, the web console for a
+  running `secantusd-mdb`: a program of its own, started with the server's
+  address.
 
 ## License
 

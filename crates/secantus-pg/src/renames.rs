@@ -294,29 +294,22 @@ impl PgHandler {
             // An expression index keeps its computed key in a hidden field
             // named after the index: that field moves with the name.
             if stored.contains_key("sqlExpressions") {
-                let (old_field, new_field) = (
-                    Self::expression_index_field(bare),
-                    Self::expression_index_field(to),
-                );
+                let renamed = crate::expr_index::renamed_fields(bare, to, &key);
                 self.rewrite_rows(&table, |d| {
-                    if let Some(v) = d.remove(&old_field) {
-                        d.insert(new_field.clone(), v);
+                    for (old, new) in &renamed {
+                        if let Some(v) = d.remove(old) {
+                            d.insert(new.clone(), v);
+                        }
                     }
                     Ok(())
                 })?;
-                key_spec = Document::new();
-                for (k, v) in key.iter() {
-                    let k = if *k == old_field {
-                        new_field.clone()
-                    } else {
-                        k.clone()
-                    };
-                    key_spec.insert(k, v.clone());
+                key_spec = crate::expr_index::rename_fields_in(&key, &renamed);
+                if let Ok(p) = stored.get_document("partialFilterExpression") {
+                    options.insert(
+                        "partialFilterExpression",
+                        crate::expr_index::rename_fields_in(p, &renamed),
+                    );
                 }
-                options.insert(
-                    "partialFilterExpression",
-                    bson::doc! { new_field.clone(): { "$exists": true } },
-                );
             }
             self.storage
                 .create_index(self.db(), &table, to, &key_spec, &options)

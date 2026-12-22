@@ -1,93 +1,131 @@
 # Admin console
 
-`secantusd-mdb` serves its own admin console: a set of web pages for
-browsing and administering the server it runs in. It is part of the server
-binary, so it is wherever the server is: the release binaries, the
-`secantus-mdb` crate, and the `SecantusDB` package on PyPI. Nothing else is
-installed, and the pages load nothing from the network: the scripts, the
-stylesheet and the charts are compiled into the binary.
+`secantus-mdb-admin` is the admin console for the MongoDB server: a set of
+web pages for browsing and administering a running `secantusd-mdb`. It is
+a program of its own. It connects to the server as a driver does, over the
+MongoDB wire protocol, and serves its pages on a port of its own; the
+server has no console inside it and no option for one.
 
-The console is **off by default**. It administers only the server that
-serves it; there is no "connect to another server" page. The PostgreSQL
-server, `secantusd-pg`, has no console yet.
+It ships beside the server: in the release archives, in the `SecantusDB`
+package on PyPI (as the `secantus-mdb-admin` command), and on crates.io
+as the `secantus-admin` crate. It needs nothing of the server's but its
+address, so it can run on the server's machine or on another. The pages
+load nothing from the network: the scripts, the stylesheet and the charts
+are compiled into the binary.
 
-## Turn it on
+One console administers one server: the one it was started for. There is
+no "connect to another server" page. The PostgreSQL server,
+`secantusd-pg`, has no console yet.
 
-### From the command line
+## Start it
+
+Start the server, then the console, giving it the server's address:
 
 ```bash
-secantusd-mdb --port 27018 --storage-path ./data --admin-port 0
+secantusd-mdb --port 27018 --storage-path ./data
+secantus-mdb-admin mongodb://127.0.0.1:27018
 ```
 
-`--admin-port 0` takes a free port; any other number is that port. After
-its usual `listening on` line the server prints the address that opens the
-console:
+The console prints the address that opens it:
 
 ```text
-secantusd-mdb listening on 127.0.0.1:27018
 admin console on http://127.0.0.1:53212/?t=TOKEN
 ```
 
-Open that address in a browser. The `listening on` line is unchanged and
-still comes first, so anything that parses it keeps working.
+Open that address in a browser. Ctrl-C (or `SIGTERM`) stops the console;
+the server is not affected.
 
-| Flag | TOML key | Default | Meaning |
-|---|---|---|---|
-| `--admin-port PORT` | `[admin] port` | off | Serve the console on this port. `0` takes a free one. |
-| `--admin-bind ADDR` | `[admin] bind` | `127.0.0.1` | The address the console binds. No effect without a port. |
-
-A port the console cannot have is a failure to start: the server exits
-with `failed to start the admin console on ADDR:PORT: ...` rather than
-run without the console it was asked for.
-
-### From the configuration file
-
-```toml
-# secantusd.toml
-[admin]
-port = 8765          # 0: a free port; leave the key out for no console
-bind = "127.0.0.1"   # the default
+```text
+secantus-mdb-admin [OPTIONS] [URI]
 ```
 
-A flag overrides the file. [Configuration](configuration.md#admin-console)
-has the whole file and how the server finds it.
+| Argument or option | Default | Meaning |
+|---|---|---|
+| `URI` | `mongodb://127.0.0.1:27017` | The server to administer: `mongodb://host[:port]`, or a bare `host[:port]`. |
+| `--port PORT` | `0` | The port the console listens on. `0` takes a free one. |
+| `--bind ADDR` | `127.0.0.1` | The address the console listens on. |
+| `--state-dir DIR` | your own data directory | Where the query page's history is kept. See [Query](#query-query). |
+| `--no-history` | | Keep no query history. |
+| `--log-level LEVEL` | `WARNING` | `DEBUG`, `INFO`, `WARNING` or `ERROR`, to standard error. |
+| `--help`, `--version` | | Print the usage, or the version. |
+
+The server must be running when the console starts: a console that cannot
+reach it exits with `no connection to the server at HOST:PORT: ...`. A port
+the console cannot have is a failure to start too
+(`failed to start the admin console on ADDR:PORT: ...`). Either way the
+exit status is 1; a mistyped option exits with 2.
+
+If the server stops while the console runs, the console goes on running.
+Its pages show that the server cannot be reached, `/healthz` reports
+`"mongo_ok": false`, and the pages answer again once a server is back at
+that address. What the console read at its start (the server's version,
+whether it asks for a login) is not read again: restart the console after
+changing the server's `--auth` setting or upgrading it.
+
+### The connection string
+
+The console connects to exactly one server, directly.
+
+| Part | Meaning |
+|---|---|
+| `host[:port]` | The server. The port defaults to 27017. An IPv6 address goes in brackets: `mongodb://[::1]:27018`. |
+| `tls=true` | Connect with TLS, to a server started with [TLS](configuration.md). |
+| `tlsCAFile=PATH` | The certificate authority that signed the server's certificate, as PEM. Needed with `tls=true` unless `tlsAllowInvalidCertificates=true`. |
+| `tlsCertificateKeyFile=PATH` | The console's own certificate and key, as PEM in one file, for a server that asks its clients for one. |
+| `tlsAllowInvalidCertificates=true` | Accept any certificate. The connection is encrypted and the server is not identified. |
+| `tlsAllowInvalidHostnames=true` | Accept a certificate issued for another host name. |
+| `tlsInsecure=true` | Both of the two above. |
+| `directConnection=true` | Accepted, and what the console does anyway. |
+
+Anything else is refused by name rather than ignored:
+
+- **A user name or password.** On a server with access control you log in
+  on the console's page (below). A password on a command line is visible
+  in the machine's process list.
+- **A list of hosts, `mongodb+srv://`, `replicaSet=`.** The console does
+  not discover a topology.
+- **Any other option**, and a Unix socket path.
+
+```bash
+secantus-mdb-admin "mongodb://db.internal:27018/?tls=true&tlsCAFile=/etc/secantus/ca.pem"
+```
 
 ### From Python
 
-The `SecantusDB` package's launcher starts the console with the server:
+The `SecantusDB` package installs the console as the command
+`secantus-mdb-admin`, and `secantusdb.binary_path("secantus-mdb-admin")`
+gives the path of the binary. `MongoServer` does not start a console; start
+one beside it:
 
 ```python
-from secantusdb import MongoServer
+import subprocess
 
-with MongoServer(admin=True) as server:
-    print(server.admin_url)       # http://127.0.0.1:53212/?t=TOKEN
-    input("Enter stops the server ")
+from secantusdb import MongoServer, binary_path
+
+with MongoServer() as server:
+    console = subprocess.Popen(
+        [str(binary_path("secantus-mdb-admin")), server.uri],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        print(console.stdout.readline())   # admin console on http://127.0.0.1:53212/?t=TOKEN
+        input("Enter stops the console and the server ")
+    finally:
+        console.terminate()
+        console.wait()
 ```
 
-| Argument | Default | Meaning |
-|---|---|---|
-| `admin` | `False` | `True` serves the console on a free loopback port. |
-| `admin_port` | `None` | Serve the console on this port (`0`: a free one). Giving a port turns the console on by itself. |
-
-| Attribute | Value |
-|---|---|
-| `admin_url` | The address that opens the console, token included. `None` when no console is served. |
-| `admin_address` | The console's `(host, port)`, or `None`. |
-| `admin_token` | The token alone, or `None`. |
-
-It works for the in-process server (the default) and for the child process
-(`MongoServer(embedded=False, admin=True)`). The launcher always binds the
-console to `127.0.0.1`; to bind another address, run the binary with
-`--admin-bind`. The token is never in `repr(server)`, and the launcher
-keeps the child process's `admin console on` line in `server.output` with
-the token replaced by `<token>`. If the console cannot start, `start()`
-raises `ServerStartError`. `PostgresServer` takes neither argument.
+This works with the in-process server (the default) and with the child
+process (`MongoServer(embedded=False)`): either way the console is a
+client of it on its port.
 
 ## The token
 
-Every page needs the console's token. The server makes it from the
-operating system's random source at each start, so a restart ends every
-address that carried the old one. It is accepted three ways:
+Every page needs the console's token. The console makes it from the
+operating system's random source at each start, so restarting the console
+ends every address that carried the old one. Restarting the server does
+not change it. It is accepted three ways:
 
 | Where | Form |
 |---|---|
@@ -110,7 +148,7 @@ curl http://127.0.0.1:53212/healthz
 
 **Treat the token as a password.** On a server without `--auth`, whoever
 has it can do through the console what any client of that server can do,
-which is everything. It is in the server's standard output, in the address
+which is everything. It is in the console's standard output, in the address
 bar, and in the browser's history for the one address that carried it.
 
 ## Logging in, on a server started with `--auth`
@@ -125,9 +163,14 @@ session runs **as that user**, through the server's own access control.
   not allow shows the server's refusal, with status `403`. The databases
   page lists what `listDatabases` answers that user.
 - A leaked token alone gives nobody data: it reaches the login form.
-- The console keeps no password.
+- The console keeps no password. For as long as a session lasts it holds,
+  in memory only, the salted key SCRAM derives from the password: it opens
+  a second connection as the same user when a page needs one (a live feed,
+  a long command), and reconnects after the server restarts, as a driver's
+  connection pool does. If the user's password has changed since, that
+  key no longer works and the session's pages say so: log out and in.
 - A session ends when you log out, after 30 minutes without use, or when
-  the server stops. At most 64 are held; the one used longest ago makes
+  the console stops. At most 64 are held; the one used longest ago makes
   room for a new login.
 - After three failed logins from one address the next is made to wait,
   from one second up to thirty.
@@ -269,9 +312,17 @@ Runs a `find` (limit 50, at most 200), an `aggregate` (limit 200, at most
 nothing is filtered, and a refusal is shown with the server's whole reply.
 The page leaves no cursor of its own open.
 
-The last 50 submissions the server accepted are kept for each user in the
-server's own store, in `local.secantus.adminQueryHistory` (the page lists
-20). A user sees only their own. Credentials are not kept: a value under a
+The last 50 submissions the server accepted are kept for each user (the
+page lists 20). A user sees only their own. The history is the console's,
+not the server's: it is kept in files on the console's machine, under
+`--state-dir`, in a folder for each server address with one file for each
+user. Nothing of it is written to the server, so a user who may only read
+has a history too, and it does not follow you to another machine. The
+default directory is `%LOCALAPPDATA%\SecantusDB\admin` on Windows,
+`~/Library/Application Support/SecantusDB/admin` on macOS, and
+`$XDG_STATE_HOME/SecantusDB/admin` (or `~/.local/state/SecantusDB/admin`)
+elsewhere; on Unix the files are readable by their owner only.
+`--no-history` keeps none. Credentials are not kept: a value under a
 key named like one (`pwd`, `password`, `secret`, `token`, `apiKey` and the
 like, at any depth), the payload of a `saslStart`, `saslContinue` or
 `authenticate`, and the console's own token are stored as `"<redacted>"`.
@@ -390,13 +441,14 @@ the server said, and a way back.
 ## What it deliberately does not do
 
 - **No TLS.** The console is plain HTTP. On `127.0.0.1` that stays on the
-  machine. Bound anywhere else with `--admin-bind`, the token and
-  everything the console shows cross the network unencrypted; the server
+  machine. Bound anywhere else with `--bind`, the token and
+  everything the console shows cross the network unencrypted; the console
   warns once at startup. To reach a console on another machine, forward
   the port over SSH (`ssh -L 8765:127.0.0.1:8765 host`) or put a TLS
   proxy in front of it.
-- **No other server.** The console administers the server it runs in.
-  There are no saved connections and no target switching.
+- **No other server.** The console administers the server it was started
+  for. There are no saved connections and no target switching; start a
+  second console for a second server.
 - **No map tiles.** The Geo page is a plot. Nothing on any page is
   fetched from another origin.
 - **No restore into the running server.** An archive is extracted into a
@@ -428,10 +480,10 @@ Stated plainly, so that you can decide where to turn the console on:
    everything the server can do, the command box and `dropDatabase`
    included. Run the console on loopback, on a machine whose users you
    trust.
-2. **The token is printed** on the server's standard output and is in the
+2. **The token is printed** on the console's standard output and is in the
    address that opens the console. Anyone who can read that output, the
    process's supervisor log, or the browser's history has it until the
-   server restarts. The cookie and the header keep it out of every later
+   console restarts. The cookie and the header keep it out of every later
    address.
 3. **Plain HTTP.** See above: never bind it to a network you do not
    control without a tunnel or a TLS proxy.
@@ -439,7 +491,8 @@ Stated plainly, so that you can decide where to turn the console on:
    `root` can drop databases from a browser tab. The write gate stops
    another site from using that tab; it does not stop the person at the
    keyboard.
-5. **Paths on the Backup page are the server process's.** A user who may
+5. **Paths on the Backup page are the server process's**, on the
+   server's machine, wherever the console runs. A user who may
    run `secantusAdmin.backupArchive` can make the server write a file
    wherever the server's operating-system account can. That is the
    command's privilege, which the console does not widen and cannot
@@ -465,26 +518,21 @@ does on your behalf.
 ```python
 import urllib.request
 
-from secantusdb import MongoServer
-
-with MongoServer(admin=True) as server:
-    host, port = server.admin_address
-    request = urllib.request.Request(
-        f"http://{host}:{port}/healthz",
-        headers={"X-Admin-Token": server.admin_token},
-    )
-    print(urllib.request.urlopen(request).read())
+# The address the console printed: http://127.0.0.1:53212/?t=TOKEN
+base, token = "http://127.0.0.1:53212", "TOKEN"
+request = urllib.request.Request(f"{base}/db", headers={"X-Admin-Token": token})
+print(urllib.request.urlopen(request).read())
 ```
 
 ## Regenerating the screenshots
 
-`scripts/admin_screenshots.py` starts a `secantusd-mdb` with
-`--admin-port 0` on a temporary store, seeds it with a fictional shop
-dataset, drives every page in headless Chromium and writes
+`scripts/admin_screenshots.py` starts a `secantusd-mdb` on a temporary
+store and a `secantus-mdb-admin` pointed at it, seeds the server with a
+fictional shop dataset, drives every page in headless Chromium and writes
 `docs/screenshots/admin-*.png`. It rewrites the machine's paths, its host
 name and the console's token out of each page before the picture is
-taken. It needs a built `secantusd-mdb` (`./inv rust-binary-build`, or
-`SECANTUSDB_BIN`):
+taken. It needs both binaries built (`./inv rust-binary-build` and
+`./inv rust-admin-build`, or `SECANTUSDB_BIN` and `SECANTUS_ADMIN_BIN`):
 
 ```bash
 uv sync --extra screenshots

@@ -478,6 +478,18 @@ impl PgHandler {
                 let (hidden, dir) = key.iter().next()?;
                 let d = matches!(dir, Bson::Int32(n) if *n < 0)
                     || matches!(dir, Bson::Int64(n) if *n < 0);
+                // Each key labelled with the field that stores it, a plain
+                // column's own (RP-1797), which an ORDER BY's keys are
+                // matched against; one field for all where the key document
+                // holds fewer (a column named twice).
+                let stored_fields: Vec<String> = key.keys().cloned().collect();
+                let label = |i: usize| {
+                    if stored_fields.len() == planned.len() {
+                        stored_fields[i].clone()
+                    } else {
+                        hidden.clone()
+                    }
+                };
                 let key_sql: Vec<String> = opt("sqlKeys")
                     .and_then(|b| b.as_array().cloned())
                     .unwrap_or_default()
@@ -496,7 +508,7 @@ impl PgHandler {
                     } else {
                         di
                     };
-                    fields.push(hidden.clone());
+                    fields.push(label(i));
                     desc.push(di);
                     nulls_first.push(nf);
                 }
@@ -518,9 +530,14 @@ impl PgHandler {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
             for (i, (f, dir)) in key.iter().enumerate().filter(|_| exprs.is_none()) {
-                let d = matches!(dir, Bson::Int32(n) if *n < 0)
-                    || matches!(dir, Bson::Int64(n) if *n < 0);
                 let sql = key_sql.get(i).map(|s| s.to_ascii_uppercase());
+                // An index on one expression keeps its field ascending in
+                // storage; its key as written says `DESC`.
+                let d = matches!(dir, Bson::Int32(n) if *n < 0)
+                    || matches!(dir, Bson::Int64(n) if *n < 0)
+                    || sql
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(" DESC") || s.contains(" DESC NULLS "));
                 let nf = match sql.as_deref() {
                     Some(s) if s.contains(" NULLS FIRST") => true,
                     Some(s) if s.contains(" NULLS LAST") => false,

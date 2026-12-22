@@ -18,7 +18,8 @@ const CASTS: &str = include_str!("pg_implicit_casts.tsv");
 const CATEGORIES: &str = include_str!("pg_type_category.tsv");
 /// PostgreSQL 15.19's binary operators (`pg_operator`, `oprkind = 'b'`,
 /// oids below 16384): name, left type, right type, result type, arrays
-/// spelled `elem[]`.
+/// spelled `elem[]`, and the restriction estimator (`oprrest`, `-` for
+/// none; read from 15.20).
 const OPERATORS: &str = include_str!("pg_binary_operators.tsv");
 
 struct Sig {
@@ -1305,6 +1306,20 @@ pub fn binary_operator_result(op: &str, l: &str, r: &str) -> Option<String> {
         (it.next()? == op && it.next()? == l && it.next()? == r)
             .then(|| it.next().map(planner_type))
             .flatten()
+    })
+}
+
+/// The restriction estimator (`oprrest`: `eqsel`, `scalarltsel`, ...) of
+/// the built-in binary operator `op` over exactly `l` and `r`, as
+/// `clause_selectivity` finds it (`restriction_selectivity`); `None` for
+/// an operator with none or one not built in.
+pub fn binary_operator_estimator(op: &str, l: &str, r: &str) -> Option<&'static str> {
+    OPERATORS.lines().find_map(|line| {
+        let mut it = line.split('\t');
+        if it.next()? != op || it.next()? != l || it.next()? != r {
+            return None;
+        }
+        it.nth(1).filter(|e| *e != "-")
     })
 }
 

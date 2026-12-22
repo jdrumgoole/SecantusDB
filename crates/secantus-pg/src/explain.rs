@@ -5019,7 +5019,7 @@ fn index_key_left(text: &str, column: &str) -> String {
     };
     // An expression's key (an expression index's hidden field): the
     // constant written first, commuted onto the expression's right.
-    if column.starts_with("__sqlexpr_") {
+    if secantus_pgplan::is_expression_field(column) {
         if let Some(c) = commute_literal_first(text) {
             return c;
         }

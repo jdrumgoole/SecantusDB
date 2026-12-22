@@ -16,10 +16,11 @@
 #                        same `rust` CI job; the WT adapter lands separately.
 #   * secantus-auth    — pure-Rust SCRAM-SHA-256 mechanism (R5). No PyO3 / native
 #                        deps; same `rust` CI job.
-#   * secantus-admin   — the admin console the servers serve on a second port
+#   * secantus-admin   — the admin console and its binary, secantus-mdb-admin
 #                        (tasks/plan-rust-admin-ui.md): HTTP, token gate,
-#                        templates. Reaches a server only through its `Backend`
-#                        trait; no PyO3 / native deps, same `rust` CI job.
+#                        templates. A client of the MongoDB server over the
+#                        wire protocol, no part of it; no PyO3 / WiredTiger,
+#                        same `rust` CI job.
 #   * secantus-pgcatalog — the SQL catalog documents for the PostgreSQL server
 #                        (P1 of tasks/rust-pgserver-plan.md). Pure Rust, no WT:
 #                        the on-disk catalog format is a compatibility contract

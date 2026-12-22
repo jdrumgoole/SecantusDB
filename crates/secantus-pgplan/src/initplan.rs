@@ -45,7 +45,7 @@ pub enum Coercion {
 /// operators a B-tree takes (`integer_ops`, `float_ops`, `datetime_ops`);
 /// of two numeric types PostgreSQL compares in the one that is preferred
 /// or that the other casts to implicitly.
-fn coercion(column: &str, param: &str) -> Coercion {
+pub(crate) fn coercion(column: &str, param: &str) -> Coercion {
     const FAMILIES: [&[i64]; 4] = [
         &[21, 23, 20],
         &[700, 701],

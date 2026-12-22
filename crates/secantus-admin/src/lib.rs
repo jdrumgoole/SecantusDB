@@ -1,15 +1,18 @@
-//! `secantus-admin`: the admin console a SecantusDB server serves on a second
-//! port (`tasks/plan-rust-admin-ui.md`).
+//! `secantus-admin`: the admin console for a SecantusDB MongoDB server, and
+//! the program that runs it, `secantus-mdb-admin` (`src/main.rs`;
+//! `tasks/plan-rust-admin-ui.md`).
 //!
-//! A port of the Python console (`src/secantus/admin/`), page for page, with
-//! one change of shape: that one was a separate web application talking to
-//! any server as a driver does, and this one is part of the server it
-//! administers. It has no storage access of its own. Every page reaches the
-//! server through the [`Backend`] trait and the [`Connection`]s it opens
-//! (run a command document against a database, get the reply document),
-//! which `secantus-server` implements over its command dispatch. The
-//! console has no privileges of its own: a connection may do what the
-//! server's access control allows whoever logged in on it.
+//! A port of the Python console (`src/secantus/admin/`), page for page. The
+//! console is a program of its own and a client of the server it
+//! administers, as a driver is: no part of the server, and with no storage
+//! access. (It was first built into `secantusd-mdb`, served on a second
+//! port; it was made a separate binary on 2026-12-21, Joe's decision.) Every
+//! page reaches the server through the [`Backend`] trait and the
+//! [`Connection`]s it opens (run a command document against a database, get
+//! the reply document), which [`wire`] implements over the MongoDB wire
+//! protocol on TCP, with TLS when the server asks for it. The console has
+//! no privileges of its own: a connection may do what the server's access
+//! control allows whoever logged in on it.
 //!
 //! The layers, outermost first:
 //!
@@ -62,8 +65,9 @@
 //! and no request to anywhere but the console.
 //!
 //! One thing is kept that is not a command of whoever logged in: the query
-//! page's [`history`], which the server writes to its own store through
-//! [`Backend::history_record`], with the credentials blanked first.
+//! page's [`history`], which the console keeps in files of its own
+//! ([`filehistory`], through [`Backend::history_record`]), with the
+//! credentials blanked first. Nothing of it is written to the server.
 
 mod app;
 mod assets;
@@ -71,6 +75,7 @@ mod backend;
 mod client;
 mod extjson;
 pub mod feeds;
+pub mod filehistory;
 mod format;
 pub mod gate;
 pub mod history;
@@ -80,10 +85,13 @@ pub mod pagination;
 mod render;
 pub mod scram;
 pub mod session;
+pub mod wire;
 
 pub use app::App;
 pub use app::MOST_STREAMS;
-pub use backend::{Backend, BackendError, Connection, HistoryEntry, ServerInfo, APP_NAME};
+pub use backend::{
+    Backend, BackendError, Connection, Credential, HistoryEntry, ServerInfo, APP_NAME, UNANSWERED,
+};
 pub use http::{AdminOptions, AdminServer, Answer, Event, Feed, Request, Response, Step};
 
 /// The crate's version: the Rust MongoDB server's lockstep line.

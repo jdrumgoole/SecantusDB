@@ -8,8 +8,8 @@ checkout, it is not in the PyPI package or in any release binary, and CI
 does not test it. Parts of this page describe the deprecated Python
 servers.
 
-Its future is undecided. The [admin console](admin.md) was rebuilt into
-`secantusd-mdb` in 2026-12; a decision about the Ops Board was put off
+Its future is undecided. The [admin console](admin.md) was rebuilt in
+Rust in 2026-12, as `secantus-mdb-admin`; a decision about the Ops Board was put off
 until after that. Until it is made, this page stays as a description of
 the tool as it is in the repository, and nothing here is a commitment
 that it will be kept, ported or packaged.

@@ -15,7 +15,7 @@ in and out with no I/O.
 | `secantus-wire` | MongoDB wire framing: message header, `OP_MSG` (2013) and legacy `OP_QUERY` / `OP_REPLY` for the handshake. |
 | `secantus-server` | The TCP accept loop and connection handling over `secantus-wire` and `secantus-commands`, with TLS (rustls), command-line and config parsing, and the service installer. |
 | `secantus-commands` | Command dispatch: the dispatch table, the error contract (`{ok: 0, errmsg, code, codeName}`, `CommandNotFound` for an unknown command), cursors, and the command handlers, including the planner and `explain`. |
-| `secantus-admin` | The admin console the server serves on a second port (`--admin-port`): its HTTP listener, token gate, page templates and static files. It reaches the server only by running commands through it, never the storage. |
+| `secantus-admin` | The admin console, `secantus-mdb-admin`: a program of its own with its HTTP listener, token gate, page templates and static files. It is a client of the server over the wire protocol, as a driver is, and no part of the server; it links no storage. |
 | `secantus-auth` | SCRAM-SHA-256 (and SCRAM-SHA-1) mechanics, X509 name matching and role resolution. |
 | `secantus-core` | The pure operator engines: query matcher, update operators, projection, the aggregation pipeline and expression evaluator, sort keys, geo and collation. No I/O, no WiredTiger. |
 | `secantus-icu` | The ICU collator `mongod` links (ICU 57.1), so collation compares as `mongod` does. |

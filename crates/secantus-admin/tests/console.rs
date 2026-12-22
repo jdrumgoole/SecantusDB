@@ -4,7 +4,8 @@
 //! The fake answers the handful of commands the pages run from documents it
 //! holds in memory. It is a test double of the `Backend` seam only: the
 //! pages over a real server are `tests/test_rust_admin_console.py`, which
-//! starts `secantusd-mdb --admin-port 0`.
+//! starts `secantus-mdb-admin` pointed at a `secantusd-mdb`, and
+//! `secantus-server`'s `tests/admin.rs`.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -1487,6 +1488,11 @@ impl Backend for Fake {
         })
     }
 
+    fn is_own_connection(&self, connection_id: i64) -> bool {
+        // `conn9` of the operations page's rows.
+        connection_id == 9
+    }
+
     fn server_info(&self) -> ServerInfo {
         ServerInfo {
             version: "9.9.9-test".to_string(),
@@ -2033,6 +2039,10 @@ fn a_page_whose_next_id_no_token_can_carry_says_so_and_still_shows_its_rows() {
         fn connect(&self) -> Arc<dyn Connection> {
             Arc::new(DoublesConnection)
         }
+        fn is_own_connection(&self, _connection_id: i64) -> bool {
+            false
+        }
+
         fn server_info(&self) -> ServerInfo {
             self.0.server_info()
         }
@@ -2418,6 +2428,10 @@ fn a_reply_of_the_wrong_shape_is_an_error_not_an_empty_page() {
         fn connect(&self) -> Arc<dyn Connection> {
             Arc::new(Shapeless)
         }
+        fn is_own_connection(&self, _connection_id: i64) -> bool {
+            false
+        }
+
         fn server_info(&self) -> ServerInfo {
             Fake::default().server_info()
         }
@@ -5849,8 +5863,9 @@ fn run_command_shows_the_reply_whatever_it_says() {
     let shutdown = run("admin", "{\"shutdown\": 1}");
     assert_eq!(shutdown.status, 200);
     assert!(shutdown.body_text().contains(
-        "<div class=\"notice\">The server accepted the shutdown: it is stopping, and this \
-         console with it.</div>"
+        "<div class=\"notice\">The server accepted the shutdown: it is stopping. This \
+         console goes on running, and its pages answer again once a server is back at that \
+         address.</div>"
     ));
 
     // No reply at all is the error page, not a blank result.
@@ -9560,6 +9575,51 @@ fn sample_run(fake: &Fake) -> Document {
 }
 
 /// A page of a fake, where a test's `app` is already a value.
+/// A server that accepts a `shutdown` closes the connection in place of
+/// replying, as mongod does. The query page reads that as the command
+/// working: an ordinary page with a notice and no reply. The same silence
+/// after any other command, or any other failure of a `shutdown`, is the
+/// error page.
+#[test]
+fn a_shutdown_answered_by_a_closed_connection_is_a_notice_and_not_an_error() {
+    const CLOSED: &str = "the server closed the connection without a reply: eof";
+    assert!(CLOSED.starts_with(secantus_admin::UNANSWERED));
+    let shutdown = [("db", "admin"), ("command", r#"{"shutdown": 1}"#)];
+
+    let fake = Fake::with(&[]);
+    fake.fault("shutdown", Fault::Unreachable(CLOSED));
+    let response = app(&fake).handle(&form("/query/runCommand", &shutdown));
+    assert_eq!(response.status, 200);
+    let html = response.body_text();
+    assert_chrome(&html);
+    assert!(html.contains(
+        "The server closed the connection without a reply, as it does when it accepts a \
+         shutdown: it is stopping."
+    ));
+    assert!(!html.contains("id=\"query-results\""));
+
+    // Lost some other way: not a shutdown's answer.
+    let fake = Fake::with(&[]);
+    fake.fault(
+        "shutdown",
+        Fault::Unreachable("the connection to the server was lost: reset"),
+    );
+    assert_eq!(
+        app(&fake)
+            .handle(&form("/query/runCommand", &shutdown))
+            .status,
+        500
+    );
+    // And silence after another command is a fault.
+    let fake = Fake::with(&[]);
+    fake.fault("ping", Fault::Unreachable(CLOSED));
+    let ping = [("db", "admin"), ("command", r#"{"ping": 1}"#)];
+    assert_eq!(
+        app(&fake).handle(&form("/query/runCommand", &ping)).status,
+        500
+    );
+}
+
 fn page_of(fake: &Arc<Fake>, url: &str) -> Response {
     app(fake).handle(&authed(url))
 }

@@ -1,4 +1,4 @@
-"""The admin console of `secantusd-mdb`, driven in a real browser.
+"""The admin console (`secantus-mdb-admin`) for `secantusd-mdb`, driven in a real browser.
 
 `tests/test_rust_admin_console.py` asks for the console's pages over HTTP with
 the standard library. That cannot see what only a browser does: the headers
@@ -8,13 +8,15 @@ refused with 403 in Chromium (a page served `Referrer-Policy: no-referrer`
 submits with `Origin: null`) while that file passed in full, the login under
 `--auth` included.
 
-So this file starts the real binary and clicks through the console in headless
+So this file starts the real server and the real console (a second program,
+pointed at it) and clicks through the console in headless
 Chromium (Playwright): each form and modal is used as an operator would use
 it, the result is read back with pymongo, and a script error or a dialog on
 any page fails the test.
 
-Skipped unless the binary is built (`./inv rust-binary-build`), or
-`SECANTUSDB_BIN` names one, and unless Playwright and its Chromium are
+Skipped unless both binaries are built (`./inv rust-binary-build`,
+`./inv rust-admin-build`), or `SECANTUSDB_BIN` and `SECANTUS_ADMIN_BIN` name
+them, and unless Playwright and its Chromium are
 installed (`uv sync --extra screenshots`, `uv run playwright install
 chromium`). CI sets `SECANTUS_REQUIRE_BROWSER=1`, which turns a missing
 Playwright or browser from a skip into a failure: a lane that is meant to
@@ -34,10 +36,12 @@ from typing import Any
 import pytest
 
 from tests.test_rust_admin_console import (
+    _ADMIN_BIN,
     _BIN,
     Server,
     Waiting,
     _create_users,
+    _history,
     can_log_in,
     server,
 )
@@ -54,14 +58,18 @@ except ImportError:  # pragma: no cover - depends on the environment
         raise
     sync_playwright = None
 
-if _REQUIRED and _BIN is None:
-    # The lane that must drive a browser must have the server to drive.
-    raise RuntimeError("SECANTUS_REQUIRE_BROWSER=1 and no secantusd-mdb binary is built")
+if _REQUIRED and (_BIN is None or _ADMIN_BIN is None):
+    # The lane that must drive a browser must have the console to drive,
+    # and the server it administers.
+    raise RuntimeError(
+        "SECANTUS_REQUIRE_BROWSER=1 and secantusd-mdb and secantus-mdb-admin are not both built"
+    )
 
 pytestmark = [
     pytest.mark.skipif(
-        _BIN is None,
-        reason="secantusd-mdb not built (./inv rust-binary-build, or set SECANTUSDB_BIN)",
+        _BIN is None or _ADMIN_BIN is None,
+        reason="secantusd-mdb and secantus-mdb-admin are not both built "
+        "(./inv rust-binary-build, ./inv rust-admin-build)",
     ),
     pytest.mark.skipif(
         sync_playwright is None,
@@ -137,7 +145,7 @@ def tab(chromium: Any) -> Iterator[Tab]:
 def console(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
     """A server with a console and `shop.orders`: five numbered documents and
     one whose `_id` holds quotes."""
-    with server(tmp_path_factory.mktemp("admin-browser"), "--admin-port", "0") as srv:
+    with server(tmp_path_factory.mktemp("admin-browser"), console=True) as srv:
         orders = srv.client["shop"]["orders"]
         orders.insert_many([{"_id": i, "item": f"widget {i}", "qty": i * 2} for i in range(5)])
         orders.insert_one({"_id": QUOTED_ID, "note": "quotes in the id"})
@@ -148,9 +156,7 @@ def console(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
 def secured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Server]:
     """A server started with `--auth`, with a console and the users `root`
     and `reader`."""
-    with server(
-        tmp_path_factory.mktemp("admin-browser-auth"), "--auth", "--admin-port", "0"
-    ) as srv:
+    with server(tmp_path_factory.mktemp("admin-browser-auth"), "--auth", console=True) as srv:
         _create_users(srv)
         yield srv
 
@@ -618,13 +624,13 @@ def test_the_history_restores_a_query_and_keeps_no_password(tab: Tab, console: S
     assert console.client.admin.command("usersInfo", "made-in-a-browser")["users"] != []
 
     # The reply's page still shows the operator what they typed. The history
-    # does not, on that page, on the page loaded again, or in the store.
+    # does not, on that page, on the page loaded again, or in its files.
     assert "hunter2-secret" not in page.locator(".history-list").inner_html()
     page.goto(f"{console.base}/query")
     assert "hunter2-secret" not in page.content()
     listed = page.locator(".history-list").text_content()
     assert "made-in-a-browser" in listed and "<redacted>" in listed, listed
-    kept = [e["payload"] for e in console.client["local"]["secantus.adminQueryHistory"].find()]
+    kept = [e["payload"] for e in _history(console)]
     assert any("made-in-a-browser" in payload for payload in kept), kept
     assert not any("hunter2-secret" in payload for payload in kept), kept
 
@@ -710,7 +716,7 @@ def test_under_auth_a_readers_index_and_query_are_refused_in_place(
                 "_id_",
                 "for the reader test",
             ]
-            kept = list(root["local"]["secantus.adminQueryHistory"].find({"owner": "reader@admin"}))
+            kept = [e for e in _history(secured) if e["owner"] == "reader@admin"]
             assert [entry["kind"] for entry in kept] == ["find"], kept
         finally:
             root["shop"]["orders"].drop_index("for the reader test")
@@ -1318,7 +1324,7 @@ def test_a_user_is_created_changed_and_dropped(tab: Tab, console: Server) -> Non
     assert page.locator("#users-table").get_by_text("No users on this database.").count() == 1
     assert page.url == f"{console.base}/users?db=browserusers"
     not_pwned(tab)
-    kept = [str(entry) for entry in client["local"]["secantus.adminQueryHistory"].find()]
+    kept = [str(entry) for entry in _history(console)]
     assert not [entry for entry in kept if first in entry or second in entry]
 
 

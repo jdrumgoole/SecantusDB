@@ -70,6 +70,12 @@ pub enum WhereClause {
     /// (`match_rowcompare_to_indexcol` is not modelled: the planner
     /// declines a column an index holds).
     RowCompare(String, crate::colstats::Op, Bson, usize, bool),
+    /// A column compared with a constant of a type PostgreSQL casts the
+    /// column to (`(a)::numeric = 5.0`: [`crate::Coercion::Column`]), the
+    /// type named: a comparison of an expression, which no statistics and
+    /// no plain index are of, costing the cast and the operator. Made from
+    /// a comparison by [`coerced_columns`].
+    Coerced(String, crate::colstats::Op, String),
 }
 
 /// The conjunction with each comparison of a boolean column with `true`
@@ -87,6 +93,48 @@ pub fn bool_vars(clauses: Vec<WhereClause>, is_bool: &dyn Fn(&str) -> bool) -> V
             WhereClause::Or(arms) => {
                 WhereClause::Or(arms.into_iter().map(|a| bool_vars(a, is_bool)).collect())
             }
+            c => c,
+        })
+        .collect()
+}
+
+/// The conjunction with each comparison whose column is cast to its
+/// constant's type a [`WhereClause::Coerced`]: `oper_select_candidate`
+/// resolves `int4 = numeric` to `numeric_eq`, so the parser wraps the
+/// column's Var in its cast (`(a)::numeric = 5.0`), and `examine_variable`
+/// finds no statistics for that expression. The constant's type is its
+/// lowered value's (a decimal literal a `Decimal128`, a float8 a
+/// `Double`); `type_of` gives a column's.
+pub fn coerced_columns(
+    clauses: Vec<WhereClause>,
+    type_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<WhereClause> {
+    clauses
+        .into_iter()
+        .map(|c| match c {
+            WhereClause::Cmp(f, op, v) => {
+                let constant = match v {
+                    Bson::Decimal128(_) => Some("numeric"),
+                    Bson::Double(_) => Some("float8"),
+                    _ => None,
+                };
+                match (constant, type_of(&f)) {
+                    (Some(to), Some(column))
+                        if crate::initplan::coercion(
+                            column.trim_start_matches("pg_catalog."),
+                            to,
+                        ) == crate::Coercion::Column =>
+                    {
+                        WhereClause::Coerced(f, op, to.to_string())
+                    }
+                    _ => WhereClause::Cmp(f, op, v),
+                }
+            }
+            WhereClause::Or(arms) => WhereClause::Or(
+                arms.into_iter()
+                    .map(|a| coerced_columns(a, type_of))
+                    .collect(),
+            ),
             c => c,
         })
         .collect()
@@ -382,6 +430,7 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
             match c {
                 WhereClause::Cmp(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Param(_, _, coercion) => param_operators(*coercion),
+                WhereClause::Coerced(..) => param_operators(crate::Coercion::Column),
                 WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
                 WhereClause::In(f, v) | WhereClause::NotIn(f, v) => {
                     Some(v.len() as f64 * 0.5 + computed(f))
@@ -691,6 +740,27 @@ pub fn conjunction(
     written: &WrittenBound,
     only: Option<usize>,
 ) -> Option<f64> {
+    // Each cast column an expression of its own, with no statistics: two
+    // bounds on one pair as a range (`addRangeClause` matches the
+    // expression), none with its column's.
+    let mut casts: Vec<(usize, &str)> = Vec::new();
+    for item in items {
+        if let WhereClause::Coerced(f, _, to) = item {
+            let i = at(f)?;
+            if !casts.contains(&(i, to.as_str())) {
+                casts.push((i, to.as_str()));
+            }
+        }
+    }
+    let exprs: Vec<colstats::Column> = casts
+        .iter()
+        .map(|&(i, _)| colstats::Column {
+            stats: None,
+            unique: false,
+            boolean: false,
+            ..columns[i].clone()
+        })
+        .collect();
     let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
     let mut others: Vec<f64> = Vec::new();
     for item in items {
@@ -718,6 +788,11 @@ pub fn conjunction(
                     ..columns[at(f)?].clone()
                 };
                 others.push(expr.non_const_sel(*op));
+            }
+            WhereClause::Coerced(f, op, to) => {
+                let i = at(f)?;
+                let j = casts.iter().position(|&(k, t)| k == i && t == to)?;
+                cmps.push((&exprs[j], *op, exprs[j].non_const_sel(*op)));
             }
             WhereClause::Param(_, _, Coercion::Unknown) => return None,
             WhereClause::Param(f, op, _) => {
@@ -860,6 +935,10 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                 WhereClause::Param(_, _, k) if *k != Coercion::None => {
                     (String::new(), Qual::Filter(param_operators(*k)?))
                 }
+                WhereClause::Coerced(..) => (
+                    String::new(),
+                    Qual::Filter(param_operators(Coercion::Column)?),
+                ),
                 WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
                 WhereClause::ScalarArray(f, .., n) if index_qual(c).is_none() => {
                     (f.clone(), Qual::Filter(*n as f64 * 0.5))
@@ -891,6 +970,127 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
             })
         })
         .collect::<Option<_>>()
+}
+
+/// `clauselist_selectivity` over comparisons of expressions with
+/// constants, none with statistics (`examine_variable`): each expression a
+/// column of `tuples` rows with no `pg_statistic` row, so two bounds on one
+/// expression pair as a range does.
+pub fn expr_selectivity(
+    quals: &[crate::ExprQual],
+    tuples: f64,
+    lowered: &dyn Fn(&Document) -> Option<f64>,
+) -> Option<f64> {
+    let (clauses, comparisons): (Vec<_>, Vec<_>) =
+        quals.iter().cloned().partition(|q| q.clause.is_some());
+    let mut sel = match comparisons.is_empty() {
+        true => 1.0,
+        false => comparison_selectivity(&comparisons, tuples)?,
+    };
+    for q in &clauses {
+        sel *= expr_clause_selectivity(q.clause.as_ref()?, tuples, lowered)?;
+    }
+    Some(sel)
+}
+
+/// `clause_selectivity` of an [`crate::ExprClause`] (RP-1432):
+/// a null test's or a boolean test's default, a lowered filter's estimate
+/// from the table's statistics (`lowered`), a boolean test's clause or its
+/// complement (`booltestsel` with no statistics), or an OR's arms combined
+/// `s1 + s2 - s1 * s2` (`clauselist_selectivity_or`).
+pub fn expr_clause_selectivity(
+    clause: &crate::ExprClause,
+    tuples: f64,
+    lowered: &dyn Fn(&Document) -> Option<f64>,
+) -> Option<f64> {
+    use crate::ExprClause;
+    Some(match clause {
+        ExprClause::Fixed(s) => *s,
+        ExprClause::Lowered(filter) => lowered(filter)?,
+        ExprClause::Group { quals, negated } => {
+            let s = expr_selectivity(quals, tuples, lowered)?;
+            if *negated {
+                1.0 - s
+            } else {
+                s
+            }
+        }
+        ExprClause::Or(arms) => {
+            let mut s1 = 0.0;
+            for arm in arms {
+                let s2 = expr_selectivity(arm, tuples, lowered)?;
+                s1 = s1 + s2 - s1 * s2;
+            }
+            s1
+        }
+    })
+}
+
+/// `clauselist_selectivity` over comparisons of expressions with
+/// constants (see [`expr_selectivity`]).
+fn comparison_selectivity(quals: &[crate::ExprQual], tuples: f64) -> Option<f64> {
+    use crate::colstats::Column;
+    // A restriction with no constant side is `eqsel`'s `colstats::DEFAULT_EQ_SEL`
+    // (RP-1117), `neqsel`'s complement of it or `scalarineqsel`'s
+    // `DEFAULT_INEQ_SEL` (RP-1390), a clause of its own.
+    // So is a comparison of an expression that reads no column (a
+    // volatile call, RP-2113): `examine_variable` finds no relation, so
+    // `get_variable_numdistinct` guesses `DEFAULT_NUM_DISTINCT` (`eqsel`
+    // is `DEFAULT_EQ_SEL`), and `clauselist_selectivity` pairs no range
+    // over it, a clause of no base relation.
+    let (fixed, quals): (Vec<_>, Vec<_>) = quals
+        .iter()
+        .partition(|q| q.no_constant || q.fields.is_empty());
+    let mut exprs: Vec<&str> = Vec::new();
+    for q in &quals {
+        if !exprs.contains(&q.expr.as_str()) {
+            exprs.push(&q.expr);
+        }
+    }
+    let columns: Vec<Column> = exprs
+        .iter()
+        .map(|_| Column {
+            stats: None,
+            unique: false,
+            boolean: false,
+            numeric: false,
+            scalar: None,
+            ordered: false,
+            string: false,
+            c_collation: false,
+            actual: None,
+            pad: 0,
+            tuples,
+        })
+        .collect();
+    // A pattern match is `patternsel` over an expression with no
+    // statistics (RP-423).
+    let mut others: Vec<f64> = fixed
+        .iter()
+        .map(|q| match q.op {
+            crate::colstats::Op::Eq => colstats::DEFAULT_EQ_SEL,
+            crate::colstats::Op::Ne => 1.0 - colstats::DEFAULT_EQ_SEL,
+            _ => crate::colstats::DEFAULT_INEQ_SEL,
+        })
+        .collect();
+    for q in &quals {
+        if let Some((pattern, insensitive, negated, regex)) = &q.pattern {
+            let column = Column {
+                string: true,
+                ..columns[0].clone()
+            };
+            others.push(column.pattern_sel(pattern, *insensitive, *negated, *regex)?);
+        }
+    }
+    let clauses: Vec<(&Column, crate::colstats::Op, Vec<u8>)> = quals
+        .iter()
+        .filter(|q| q.pattern.is_none())
+        .map(|q| {
+            let i = exprs.iter().position(|e| *e == q.expr)?;
+            Some((&columns[i], q.op, Vec::new()))
+        })
+        .collect::<Option<_>>()?;
+    crate::colstats::clauselist_with(&clauses, &others)
 }
 
 #[cfg(test)]

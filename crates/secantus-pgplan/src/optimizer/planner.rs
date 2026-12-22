@@ -12,7 +12,7 @@
 //! The costs are `costsize`'s, the functions the old planner prices with,
 //! so both answer the same where they choose the same path.
 
-use bson::Bson;
+use bson::{Bson, Document};
 
 use super::clausesel::{self, PatternOf, WhereClause};
 use super::pathnodes::{
@@ -64,6 +64,10 @@ pub struct Analysed<'a> {
     /// NULL elements included: the lowered filter drops the NULLs, which
     /// select nothing, but `estimate_array_length` counts them in the cost.
     pub in_lengths: &'a [(String, usize)],
+    /// The WHERE's conjuncts that run per row as its residual, each an
+    /// expression `clause_selectivity` reads with no statistics of its own
+    /// (`ExplainOptions::scan_expr_quals`); `None` where it has none.
+    pub expr_quals: Option<&'a [crate::ExprQual]>,
 }
 
 /// Plan `select`, which [`super::routes`] took, over the catalog's picture
@@ -95,6 +99,8 @@ pub fn plan_select(
     let clauses = clausesel::bool_vars(clauses, &|f| {
         column(f).is_some_and(|c| c.pg_type.trim_start_matches("pg_catalog.") == "bool")
     });
+    // The parser's cast of a column to its constant's type.
+    let clauses = clausesel::coerced_columns(clauses, &|f| column(f).map(|c| c.pg_type.clone()));
     let mut fields: Vec<String> = Vec::new();
     fields_of(&clauses, &mut fields);
     // A boolean column an index holds is an index clause of its own
@@ -150,8 +156,28 @@ pub fn plan_select(
     };
 
     // `set_baserel_size_estimates`.
-    let selectivity =
+    let mut selectivity =
         selectivity_of(&clauses, None).ok_or_else(|| unmodelled("the WHERE's selectivity"))?;
+    // The residual's expression clauses: `clauselist_selectivity` finds no
+    // statistics for an expression (`examine_variable`), so each takes its
+    // estimator's default, two bounds on one expression pairing as a range;
+    // none pairs with a column's clause, so the two lists multiply.
+    let exprs = analysed.expr_quals.unwrap_or_default();
+    if !exprs.is_empty() {
+        let lowered = |d: &Document| {
+            let items = clausesel::coerced_columns(clausesel::where_clauses(d, pattern)?, &|f| {
+                column(f).map(|c| c.pg_type.clone())
+            });
+            let mut inner = Vec::new();
+            fields_of(&items, &mut inner);
+            if inner.iter().any(|f| at(f).is_none()) {
+                return None;
+            }
+            selectivity_of(&items, None)
+        };
+        selectivity *= clausesel::expr_selectivity(exprs, rel_info.tuples, &lowered)
+            .ok_or_else(|| unmodelled("an expression clause's selectivity"))?;
+    }
     // A `false` clause's selectivity is 0.
     let rows =
         costsize::clamp_row_est(rel_info.tuples * if one_time_false { 0.0 } else { selectivity });
@@ -167,6 +193,14 @@ pub fn plan_select(
             }
         }
     }
+    // Each expression clause filters the rows a path fetches: no index
+    // holds an expression this plans (`get_relation_info` declines one),
+    // so `cost_qual_eval` charges its operators per row as a qpqual.
+    quals.extend(
+        exprs
+            .iter()
+            .map(|q| (String::new(), Qual::Filter(f64::from(q.operators)))),
+    );
 
     let mut info = PlannerInfo {
         rels: vec![None, None],
@@ -247,6 +281,7 @@ pub fn plan_select(
     let mut read: Vec<String> = select.columns.iter().map(|(_, f)| f.clone()).collect();
     read.extend(select.order.iter().map(|k| k.field.clone()));
     read.extend(fields.iter().cloned());
+    read.extend(exprs.iter().flat_map(|q| q.fields.iter().cloned()));
 
     // Each full index as the cost functions take it.
     let index_sel = |f: &str| -> Option<f64> {
@@ -661,7 +696,8 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::BoolVar(f, _)
             | WhereClause::BoolTest(f, _)
             | WhereClause::Distinct(f, ..)
-            | WhereClause::RowCompare(f, ..) => {
+            | WhereClause::RowCompare(f, ..)
+            | WhereClause::Coerced(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }
@@ -1343,6 +1379,123 @@ mod tests {
             &Never::new(),
         );
         assert!(lines(&with)[0].contains("cost=0.00..27.46 "), "{with:?}");
+    }
+
+    fn expr(text: &str, op: Op, operators: u32) -> crate::ExprQual {
+        crate::ExprQual {
+            expr: text.into(),
+            op,
+            operators,
+            fields: vec!["a".into()],
+            pattern: None,
+            no_constant: false,
+            clause: None,
+        }
+    }
+
+    #[test]
+    fn an_expression_clause_takes_its_estimators_default() {
+        // `(a)::numeric = 5.0`: no statistics for the cast (`eqsel`'s
+        // 0.005), its two operators charged per row: 22.70 + 1270 x 0.005.
+        let mut s = select(&["a"], doc! {}, &[]);
+        s.residual = Some(crate::ColumnExpr::Const {
+            value: Bson::Boolean(true),
+            result_type: "boolean".into(),
+        });
+        let exprs = [expr("(a)::numeric", Op::Eq, 2)];
+        let p = plan(
+            &s,
+            Analysed {
+                expr_quals: Some(&exprs),
+                ..Analysed::default()
+            },
+            &Never::new(),
+        );
+        assert!(lines(&p)[0].contains("cost=0.00..29.05 rows=6 "), "{p:?}");
+        // Two bounds on one expression are a range
+        // (`DEFAULT_RANGE_INEQ_SEL`), beside a column's own clause.
+        let mut s = select(&["a"], doc! { "b": "x" }, &[]);
+        s.residual = Some(crate::ColumnExpr::Const {
+            value: Bson::Boolean(true),
+            result_type: "boolean".into(),
+        });
+        let exprs = [
+            expr("(a)::numeric", Op::Gt, 2),
+            expr("(a)::numeric", Op::Lt, 2),
+        ];
+        let p = plan(
+            &s,
+            Analysed {
+                expr_quals: Some(&exprs),
+                ..Analysed::default()
+            },
+            &Never::new(),
+        );
+        // 1270 x 0.005 (`b = 'x'`) x 0.005: one row.
+        assert!(lines(&p)[0].contains("rows=1 "), "{p:?}");
+    }
+
+    #[test]
+    fn a_column_cast_to_its_constants_type_is_an_expression() {
+        // `a = 5.0` (RP-1769) lowers to the column's comparison with a
+        // decimal, but PostgreSQL compares `(a)::numeric = 5.0`: no
+        // statistics, the cast and `numeric_eq` per row (22.70 + 1270 x
+        // 0.005), no index on `a` taking it, and no equivalence class
+        // fixing `a`, so an ORDER BY of it keeps its Sort.
+        let five = || Bson::Decimal128("5.0".parse().expect("literal"));
+        let mut catalog = Never::new();
+        catalog.indexes.push(IndexOptInfo {
+            name: "e_a".into(),
+            kind: IndexKind::Btree,
+            columns: vec![IndexColumn {
+                field: "a".into(),
+                descending: false,
+                nulls_first: false,
+            }],
+            include: vec![],
+            unique: false,
+            pages: 5.0,
+            tuples: 1270.0,
+            tree_height: 1,
+            predicate: None,
+        });
+        let p = plan(
+            &select(&["a"], doc! { "a": five() }, &[]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(
+            lines(&p)[0].starts_with("Seq Scan on e  (cost=0.00..29.05 rows=6 "),
+            "{p:?}"
+        );
+        let p = plan(
+            &select(&["a"], doc! { "a": five() }, &["a"]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(lines(&p)[0].starts_with("Sort  "), "{p:?}");
+        // Two bounds on the cast pair as a range (`DEFAULT_RANGE_INEQ_SEL`);
+        // a float8 constant casts the integer column too.
+        let range = doc! { "$and": [
+            { "a": { "$gt": Bson::Decimal128("1.5".parse().expect("literal")) } },
+            { "a": { "$lt": Bson::Decimal128("3.5".parse().expect("literal")) } },
+        ] };
+        let p = plan(&select(&["a"], range, &[]), Analysed::default(), &catalog);
+        assert!(lines(&p)[0].contains("rows=6 "), "{p:?}");
+        let p = plan(
+            &select(&["a"], doc! { "a": 5.0 }, &[]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(lines(&p)[0].contains("cost=0.00..29.05 rows=6 "), "{p:?}");
+        // An integer constant is the column's own clause, which the index
+        // takes.
+        let p = plan(
+            &select(&["a"], doc! { "a": 5 }, &[]),
+            Analysed::default(),
+            &catalog,
+        );
+        assert!(!lines(&p)[0].starts_with("Seq Scan"), "{p:?}");
     }
 
     #[test]

@@ -195,7 +195,7 @@ impl Pages {
     }
 
     /// What every page's chrome reads: its title, the sidebar entry to
-    /// mark, the server the console runs in, who is logged in, and the
+    /// mark, the server the console administers, who is logged in, and the
     /// token its forms carry (see `Gate::allows_write`).
     fn context(&self, visit: &Visit, title: &str, active: &str) -> serde_json::Map<String, Value> {
         let info = self.backend.server_info();
@@ -314,8 +314,8 @@ impl Pages {
         }
     }
 
-    /// `GET /healthz`: the console is up, and whether the server it runs in
-    /// answers a `ping`. Open (no token, no login): it says nothing else.
+    /// `GET /healthz`: the console is up, and whether the server it
+    /// administers answers a `ping`. Open (no token, no login): it says nothing else.
     /// `conn` is the console's own unauthenticated connection, and `ping`
     /// is a command the server answers to anyone.
     pub fn healthz(&self, conn: &dyn Connection) -> Response {
@@ -652,7 +652,7 @@ impl Pages {
         )
     }
 
-    /// `GET /server`: what the server this console runs in is.
+    /// `GET /server`: what the server this console administers is.
     fn server(&self, visit: &Visit) -> Result<Response, PageError> {
         let info = self.backend.server_info();
         let mut status = 200;

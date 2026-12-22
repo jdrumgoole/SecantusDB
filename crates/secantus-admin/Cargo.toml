@@ -1,16 +1,17 @@
 [package]
 name = "secantus-admin"
-version = "0.5.3-beta.199"
+version = "0.5.3-beta.200"
 edition = "2021"
-description = "The admin console the SecantusDB Rust servers serve on a second port: HTTP server, token gate, page templates and static files."
+description = "secantus-mdb-admin: the admin console for a SecantusDB MongoDB server, a program of its own that connects to the server as a driver does."
 license = "GPL-2.0-only"
 repository = "https://github.com/jdrumgoole/SecantusDB"
 
-# Pure Rust, no PyO3 / native deps and no storage: it builds in the WT-less
-# `rust` CI job. The console reaches the server it runs in only through the
-# `Backend` trait, which `secantus-server` implements over command dispatch
-# (tasks/plan-rust-admin-ui.md). Synchronous on purpose: its own listener, a
-# thread for each connection, so no async runtime enters the server.
+# No PyO3, no WiredTiger and no storage: it builds in the WT-less `rust` CI
+# job. The console reaches the server it administers only through the
+# `Backend` trait, which `src/wire.rs` implements over the MongoDB wire
+# protocol: the console is a client of the server, as a driver is, and no
+# part of it. Synchronous on purpose: its own listener, a thread for each
+# connection, no async runtime.
 rust-version = "1.98"
 readme = "README.md"
 keywords = ["mongodb", "database", "admin", "console"]
@@ -19,6 +20,11 @@ categories = ["database-implementations", "web-programming::http-server"]
 [lib]
 name = "secantus_admin"
 crate-type = ["rlib"]
+
+# The console: `secantus-mdb-admin [mongodb://host:port]`.
+[[bin]]
+name = "secantus-mdb-admin"
+path = "src/main.rs"
 
 [dependencies]
 bson = { workspace = true }
@@ -37,8 +43,19 @@ base64 = "0.22"
 log = "0.4"
 # The login under `--auth`: the client half of SCRAM-SHA-256 (`src/scram.rs`)
 # over the primitive the server's half derives its keys with.
-secantus-auth = { version = "=0.5.3-beta.199", path = "../secantus-auth" }
+secantus-auth = { version = "=0.5.3-beta.200", path = "../secantus-auth" }
 hmac = "0.12"
 sha2 = "0.10"
 # A password, and the keys derived from it, are wiped when done with.
 zeroize = "1"
+# A reply is decoded, and a command encoded, by the servers' own literal
+# BSON codec (`bsondoc`): a sub-document that looks like extended JSON stays
+# the document it is, and a string that is not UTF-8 keeps its bytes.
+secantus-core = { version = "=0.5.3-beta.200", path = "../secantus-core" }
+# TLS to a server that speaks it: the same library and crypto backend the
+# server's own listener uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+# The binary's own: a stop request (Ctrl-C, SIGTERM) and where `log` goes.
+ctrlc = { version = "3", features = ["termination"] }
+env_logger = "0.11"

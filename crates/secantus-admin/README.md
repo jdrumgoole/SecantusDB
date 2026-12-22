@@ -1,11 +1,23 @@
 # secantus-admin
 
-The admin console the SecantusDB servers serve on a second port: its HTTP server, token gate, page templates and static files.
+`secantus-mdb-admin`: the admin console for a
+[SecantusDB](https://github.com/jdrumgoole/SecantusDB) MongoDB server
+(`secantusd-mdb`). A program of its own: it connects to a running server
+over the MongoDB wire protocol, as a driver does, and serves web pages for
+browsing and administering it.
 
-**Internal to [SecantusDB](https://github.com/jdrumgoole/SecantusDB).** This crate is an
-implementation detail of the SecantusDB Rust servers, published so they can be
-built from crates.io. It carries **no semver promise**: any release may change
-its API. Depend on `secantus-mdb` instead.
+```bash
+cargo install secantus-admin --version 0.5.3-beta.200   # a pre-release: cargo needs the version
+secantus-mdb-admin mongodb://127.0.0.1:27017
+# admin console on http://127.0.0.1:53212/?t=TOKEN
+```
+
+Its options, pages and security notes:
+https://secantusdb.com/docs/admin.html
+
+The library half of the crate (the HTTP server, token gate, page templates
+and static files behind the binary) carries **no semver promise**: any
+release may change its API.
 
 ## Third-party files
 

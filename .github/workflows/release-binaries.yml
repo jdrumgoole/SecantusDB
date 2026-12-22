@@ -633,6 +633,47 @@ jobs:
           py=python3; command -v "$py" >/dev/null 2>&1 || py=python
           "$py" .github/scripts/check_binary_deps.py "${{ matrix.os }}" "$EXT"
 
+      - name: Build the admin console (secantus-mdb-admin)
+        # The console is a program of its own: a client of the server over
+        # its wire protocol, with no WiredTiger and no store. It ships in the
+        # same archive as the server it administers, from the same commit.
+        # A plain release build: nothing in it is hot enough to profile.
+        # `crates/Cargo.toml` is the clean workspace it is a member of.
+        shell: bash
+        env:
+          MATRIX_RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          set -euo pipefail
+          target=${{ matrix.target }}
+          exe=""
+          [ "${{ matrix.os }}" = "windows" ] && exe=".exe"
+          RUSTFLAGS="$MATRIX_RUSTFLAGS" \
+            cargo build --release --locked --target "$target" \
+            --manifest-path crates/Cargo.toml -p secantus-admin --bin secantus-mdb-admin
+          admin="crates/target/$target/release/secantus-mdb-admin$exe"
+          strip "$admin" || true
+          "$admin" --version
+          echo "ADMIN=$admin" >> "$GITHUB_ENV"
+
+      - name: Smoke the admin console against the release binary
+        # The two artifacts about to ship, together: the console started as
+        # its own process, pointed at the server, its pages asked for.
+        shell: bash
+        env:
+          SECANTUSDB_BIN: ${{ env.BIN }}
+          SECANTUS_ADMIN_BIN: ${{ env.ADMIN }}
+        run: >-
+          uv run --no-project --with pymongo --with pytest --with pytest-timeout
+          python -m pytest tests/test_rust_admin_console.py
+          -k "says_where_it_is or server_page_describes or refuses_what_it_does_not_do"
+          -o addopts= -p no:cacheprovider -q
+
+      - name: Check the admin console's dynamic dependencies
+        shell: bash
+        run: |
+          py=python3; command -v "$py" >/dev/null 2>&1 || py=python
+          "$py" .github/scripts/check_binary_deps.py "${{ matrix.os }}" "$ADMIN"
+
       - name: Package the archive + checksum
         shell: bash
         run: |
@@ -644,6 +685,8 @@ jobs:
           exe=""
           [ "${{ matrix.os }}" = "windows" ] && exe=".exe"
           cp "$BIN" "$stem/secantusd-mdb$exe"
+          # Its admin console, beside it.
+          cp "$ADMIN" "$stem/secantus-mdb-admin$exe"
           cp LICENSE README.md "$stem/"
           # ICU 57.1 is linked in (crates/secantus-icu); its licence asks
           # for its notice to travel with the binary.

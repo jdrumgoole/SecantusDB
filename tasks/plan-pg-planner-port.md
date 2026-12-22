@@ -478,6 +478,121 @@ right before and after.
   - A row with an expression or a column on both sides is still a
     residual.
 
+**PR 12 (2026-12-21): a residual of expression clauses.**
+- A WHERE whose residual is only comparisons of expressions with
+  constants (`ExplainOptions::scan_expr_quals`, the analysis'
+  `clause_selectivity` reading of each conjunct) now routes to the port
+  for EXPLAIN (`optimizer::routes_with`). Each is a clause with no
+  statistics of its own (`examine_variable`): `eqsel`'s, `scalarineqsel`'s
+  or `patternsel`'s default, two bounds on one expression a range, a null
+  or boolean test's own estimate; `cost_qual_eval` charges its operators
+  per row as a qpqual, since no index the port plans holds an expression.
+- `expr_selectivity` and its two helpers moved from `scan_estimate.rs` to
+  `optimizer::clausesel`, which both planners now call.
+- The executor plans no residual (it has no analysis), so it keeps the old
+  planner's scan; EXPLAIN keeps the port's plan only where its scan is
+  the one `executor_scan` reads (RP-1120's rule).
+- Measured: `planner_port_baseline.py --full` unchanged (400 same and
+  right, 27 same and wrong, 10 fixes, 0 regressions); the node-line run
+  leaves 25 `not routed Residual`, the residuals the analysis does not
+  read.
+- **Findings, for a later PR:** the analysis reads no decimal literal
+  (`(a)::numeric = 5.0`, RP-1769; `(a * 1.5) > 3`, RP-423), no
+  comparison of a type it does not compare (`c::tsquery = 'a'`, RP-423),
+  and no volatile call over no column (`random() < 2`, RP-2113): those
+  residuals stay with the old planner, unpriced.
+
+**PR 13 (2026-12-21): a column cast to its constant's type, and the
+analysis' constants and other types.** Closes RP-1769 and RP-423.
+- `a = 5.0` lowers to `{a: Decimal128}`, the column's own comparison, but
+  the parser wraps the Var in a cast (`(a)::numeric = 5.0`), so
+  `examine_variable` finds no statistics. `clausesel::coerced_columns`
+  makes each such comparison a `WhereClause::Coerced` by
+  `initplan::coercion`'s rule (`Coercion::Column`): estimated as an
+  expression with no statistics, two bounds on one cast paired as a
+  range, the cast and operator charged per row, no index qual, and no
+  pathkey fixed by it.
+- The expression analysis reads a decimal literal as `make_const` types
+  it (`numeric`; `int8` when `scanint8` reads it), folds a number cast to
+  a float or numeric into that type's constant (`float8out`'s plain
+  notation only), and compares two sides of one other type
+  (`same_type_sides`) when the operator's `oprrest` is the estimator
+  `clause_selectivity`'s defaults model: `pg_binary_operators.tsv` carries
+  `oprrest` now, read from 15.20.
+- Left: a float output in exponent notation, and estimators other than
+  `eqsel`, `neqsel` and `scalar*sel` (`areasel`, `matchingsel`, ...),
+  which decline.
+
+**PR 14 (2026-12-21): a volatile call in a Filter.** Closes RP-2113.
+- A comparison whose side is a call of a VOLATILE built-in over
+  constants (`random() < 2`) is an expression clause the analysis reads
+  (`volatile_call_side`): no constant side, the call's `procost` charged
+  per row, and estimated with `examine_variable`'s no-relation defaults
+  (`DEFAULT_INEQ_SEL`, `DEFAULT_EQ_SEL`, no range pairing). The port now
+  routes such a residual.
+- Filter order prices the call too (`joins::filter_qual_cost`), and a
+  clause with a volatile call joins no equivalence class
+  (`check_mergejoinable`), so `a % 3 = 0` is regenerated after it.
+- Left: a volatile call inside an expression (`a + random() < 2`) still
+  declines.
+**PR 15 (2026-12-21): an indexed expression written through an
+alias.** Closes RP-1792.
+- `expr_where::rewrite` matched a comparison's operand with an index's
+  expression by deparsed text, so `lower(x.t)` was not `lower(t)`
+  (`match_index_to_operand` compares the expression, not its spelling).
+  A reference to one of the table's columns now has its qualifier taken
+  off first, as the filter already reads such a column.
+- `explain_conjuncts_ranked` takes the stored relation's name beside a
+  def in scope under its alias (RP-967), so an aliased scan's indexes are
+  found and the clause prints as its `Index Cond`.
+- **Finding, for the join slice:** a join over a scan of an expression
+  index is unpriced whether or not its expression is qualified (`from x,
+  z where lower(t) = 'x5' and x.a = z.c` is all zeros, 15.20
+  `cost=8.31..44.82`): the join's leaf is read through the index now, but
+  the join cost model prices no expression-index leaf.
+
+**PR 16 (2026-12-22): a pattern match of an indexed expression.**
+Closes RP-1793.
+- `expr_where::rewrite` reads a LIKE, ILIKE or regex match of an indexed
+  expression with a constant pattern as a match of its hidden field, as
+  it reads a comparison; `where_patterns` applies the same rewrite. So
+  `patternsel` finds the statistics ANALYZE kept of the expression
+  (`examine_variable` matching an index expression), and a filter reads
+  the field, which every write stores (`expr_index`). Measured: rows as 15.20 for
+  LIKE, NOT LIKE, ILIKE, `~`, `!~`, and beside a range served by the
+  index; a pattern on the left (`'x1' ~ lower(t)`) is not rewritten.
+- Comparing against the shared reference needs its collation in mind: it
+  is `en_US.UTF-8`, so `lower(t) < 'x15'` there is 558 rows to the
+  `C.UTF-8` gap tests' 559, and under `COLLATE "C"` a B-tree serves a
+  LIKE prefix, which under `C.UTF-8` it does not.
+
+**PR 17 (2026-12-22): an index keying columns and expressions.** Closes
+RP-1797.
+- An index keying several columns keeps each expression key in a hidden
+  field of its own (`__sqlexpr<k>_<index>`), and a bare column in its own
+  field: its storage key is the B-tree's key, a NULL expression value
+  included, so `key_fields` maps every key and both the column and the
+  expression are index columns the planner weighs. UNIQUE, NULLS NOT
+  DISTINCT, ON CONFLICT, rename, REINDEX CONCURRENTLY and DROP move with
+  the fields. An index made before this keeps the old one-field layout
+  and is not planned; no store is relaid when it opens.
+- A clause on a later key column alone is a whole-index path
+  (`btcostestimate` with the leading column unbounded), so it is priced
+  and weighed rather than declined.
+- Found on the way and fixed here (plan rule 1): an ORDER BY key the
+  WHERE sets equal to a constant is redundant when it is computed too
+  (`pathkey_is_redundant`, matched by expression); a Sort by keys both
+  ways is priced over the cheapest path; an ORDER BY of an indexed
+  expression reads the index's order; an index gives the ORDER BY's
+  order past leading columns an equality fixes (`build_index_pathkeys`),
+  each key column's direction read from its B-tree; a `NULLS NOT
+  DISTINCT` build duplicate prints its NULL as `null`.
+- RP-2056 in part: a join of a CTE Scan ordered `b desc, a` with an
+  analysed table is priced, and in PostgreSQL's order, with the Sort by
+  keys both ways priced; the item keeps the Sort above such a join.
+- Still open beside it: the index's pages (RP-1796) and a pass-through
+  expression's width (RP-1794), which move costs over these indexes.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
