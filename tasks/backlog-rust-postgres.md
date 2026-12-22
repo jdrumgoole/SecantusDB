@@ -4807,16 +4807,6 @@ each index expression's statistics (`analyze_index_expressions`), and a
 comparison of an expression an index keys alone is priced as its hidden
 field (`index_expression_fields`).
 
-- [ ] **OPEN -- A comparison of an indexed expression the index cannot
-      serve is not estimated from the expression's statistics.** `lower(t)
-      like 'x1%'` (in C.UTF-8 no B-tree serves LIKE) is a Seq Scan at
-      `rows=1111` on 15.20, `examine_variable` finding the index's
-      `pg_statistic` row for `lower(t)`; here it is unpriced, since
-      `expression_index_could_match` declines an `ExprQual` over an
-      indexed expression. The fix gives `ExprQual` the expression's stored
-      statistics where an index keys it.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_pattern_over_an_indexed_expression_reads_its_statistics
-      Backlog-ID: RP-1793
 - [ ] **OPEN -- An index expression that returns a column's own datum is
       measured with a 4-byte header.** With an index on `coalesce(t, '')`,
       `pg_stats.avg_width` is 5 on 15.20 and 8 here: `coalesce` (like

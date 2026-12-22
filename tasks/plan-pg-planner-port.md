@@ -551,6 +551,21 @@ alias.** Closes RP-1792.
   `cost=8.31..44.82`): the join's leaf is read through the index now, but
   the join cost model prices no expression-index leaf.
 
+**PR 16 (2026-12-22): a pattern match of an indexed expression.**
+Closes RP-1793.
+- `expr_where::rewrite` reads a LIKE, ILIKE or regex match of an indexed
+  expression with a constant pattern as a match of its hidden field, as
+  it reads a comparison; `where_patterns` applies the same rewrite. So
+  `patternsel` finds the statistics ANALYZE kept of the expression
+  (`examine_variable` matching an index expression), and the executor,
+  which computes the field, filters by it. Measured: rows as 15.20 for
+  LIKE, NOT LIKE, ILIKE, `~`, `!~`, and beside a range served by the
+  index; a pattern on the left (`'x1' ~ lower(t)`) is not rewritten.
+- Comparing against the shared reference needs its collation in mind: it
+  is `en_US.UTF-8`, so `lower(t) < 'x15'` there is 558 rows to the
+  `C.UTF-8` gap tests' 559, and under `COLLATE "C"` a B-tree serves a
+  LIKE prefix, which under `C.UTF-8` it does not.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

@@ -127,14 +127,27 @@ pub(crate) fn rewrite(
             return;
         };
         let kind = AExprKind::try_from(e.kind);
-        let comparison = match kind {
-            Ok(AExprKind::AexprOp) => matches!(
+        let ordering = kind == Ok(AExprKind::AexprOp)
+            && matches!(
                 operator_name(e),
                 Ok("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
-            ),
-            Ok(AExprKind::AexprIn | AExprKind::AexprBetween | AExprKind::AexprNotBetween) => true,
+            );
+        // A pattern match of the expression with a constant pattern: as a
+        // comparison, `examine_variable` finds the index expression's
+        // statistics for it, and `patternsel` reads them (RP-1793).
+        let pattern = match kind {
+            Ok(AExprKind::AexprLike | AExprKind::AexprIlike) => true,
+            Ok(AExprKind::AexprOp) => {
+                matches!(operator_name(e), Ok("~" | "~*" | "!~" | "!~*"))
+            }
             _ => false,
         };
+        let comparison = ordering
+            || pattern
+            || matches!(
+                kind,
+                Ok(AExprKind::AexprIn | AExprKind::AexprBetween | AExprKind::AexprNotBetween)
+            );
         if !comparison {
             return;
         }
@@ -144,7 +157,7 @@ pub(crate) fn rewrite(
         if let (Some(f), true) = (field_of(l), is_constant(r)) {
             e.lexpr = Some(Box::new(column(&f)));
             used.push(f);
-        } else if kind == Ok(AExprKind::AexprOp) {
+        } else if ordering {
             if let (true, Some(f)) = (is_constant(l), field_of(r)) {
                 e.rexpr = Some(Box::new(column(&f)));
                 used.push(f);
@@ -228,6 +241,18 @@ mod tests {
                 assert!(format!("{w:?}").contains("__sqlexpr_l"), "{sql}");
             }
             assert!(rewrite(&where_of("lower(y.u) = 'x5'"), &def).is_none());
+            // A pattern match of the expression reads it too (RP-1793); a
+            // pattern on the left is no match of it.
+            for sql in [
+                "lower(t) like 'x1%'",
+                "lower(y.t) not ilike 'x1%'",
+                "lower(t) ~ '^x1'",
+                "lower(t) !~* '^x1'",
+            ] {
+                let (w, _) = rewrite(&where_of(sql), &def).expect(sql);
+                assert!(format!("{w:?}").contains("__sqlexpr_l"), "{sql}");
+            }
+            assert!(rewrite(&where_of("'x1' ~ lower(t)"), &def).is_none());
         });
     }
 }
