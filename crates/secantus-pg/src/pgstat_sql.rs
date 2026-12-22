@@ -606,6 +606,48 @@ impl PgHandler {
                         .collect(),
                 ));
             }
+            // A slot's counters (RP-1712): `pgstat_fetch_replslot` finds no
+            // entry for a slot this server never decoded through, and
+            // PostgreSQL 15 then answers the name with every counter zero
+            // and `stats_reset` NULL.
+            "pg_stat_get_replication_slot" => {
+                let slot = match args.first() {
+                    Some(Bson::String(n)) => n.clone(),
+                    _ => return Ok(Bson::Null),
+                };
+                let names = [
+                    "slot_name",
+                    "spill_txns",
+                    "spill_count",
+                    "spill_bytes",
+                    "stream_txns",
+                    "stream_count",
+                    "stream_bytes",
+                    "total_txns",
+                    "total_bytes",
+                    "stats_reset",
+                ];
+                let types = ["text"]
+                    .into_iter()
+                    .chain(std::iter::repeat_n("int8", 8))
+                    .chain(["timestamptz"]);
+                let mut fields = vec![Bson::String(slot)];
+                fields.extend(std::iter::repeat_n(Bson::Int64(0), 8));
+                fields.push(Bson::Null);
+                let strings =
+                    |v: Vec<String>| Bson::Array(v.into_iter().map(Bson::String).collect());
+                let mut d = bson::Document::new();
+                d.insert(secantus_pgplan::RECORD_KEY, Bson::Array(fields));
+                d.insert(
+                    secantus_pgplan::RECORD_TYPES_KEY,
+                    strings(types.map(str::to_string).collect()),
+                );
+                d.insert(
+                    secantus_pgplan::RECORD_NAMES_KEY,
+                    strings(names.map(str::to_string).to_vec()),
+                );
+                return Ok(Bson::Document(d));
+            }
             "pg_stat_reset" => {
                 s.reset_database();
                 return Ok(VOID);

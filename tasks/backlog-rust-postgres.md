@@ -6881,19 +6881,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
 
-## Found while working RP-798 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster (locale
-C.UTF-8).
-
-- [ ] **`pg_stat_get_replication_slot` is not supported.** `select
-      s.slot_name, s.spill_txns from pg_replication_slots r, lateral
-      pg_stat_get_replication_slot(slot_name) s` is no rows on PostgreSQL
-      15.20; here 0A000, and a view over it is 42703 `column s.slot_name
-      does not exist`, as `s` has no columns.
-      Verify: tests/backlog/test_rp_found_rp798.py::test_a_lateral_pg_stat_get_replication_slot
-      Backlog-ID: RP-1712
-
 ## Found while working RP-1420 (2026-12-01)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
