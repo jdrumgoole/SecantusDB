@@ -58373,6 +58373,16 @@ fn lower_scalar_array(
     // of a `char(n)` column already has none; a `varchar` one compared as
     // `bpchar` would need its own trimmed, which a filter cannot do.
     let rexpr = e.rexpr.as_deref();
+    // A `char(n)` column against a `text` or `name` array is the parser's
+    // `(c)::text`, an expression of the column evaluated per row (RP-1586).
+    if is_bpchar_type(elem_type)
+        && !unknown_operand(rexpr)
+        && rexpr.is_some_and(|r| matches!(static_type(r, &rhs).as_str(), "text[]" | "name[]"))
+    {
+        return Err(Error::Unsupported(
+            "a char(n) column against a text array".into(),
+        ));
+    }
     let (trim_col, trim_elems) = any_array_bpchar_trims(
         elem_type,
         false,
@@ -59686,9 +59696,29 @@ pub enum ExprClause {
     /// An OR, each arm the product of its quals, combined `s1 + s2 - s1 *
     /// s2` (`clauselist_selectivity_or`).
     Or(Vec<Vec<ExprQual>>),
+    /// `expr op ANY (array)` (or ALL, or an IN list of constants) over an
+    /// expression with no statistics: `scalararraysel` of `elements`
+    /// default selectivities of `op`, and `cost_qual_eval`'s half an
+    /// operator for each element (`estimate_array_length`) beside the
+    /// expression's.
+    ScalarArray {
+        op: colstats::Op,
+        any: bool,
+        elements: usize,
+    },
 }
 
 impl ExprQual {
+    /// The operators `cost_qual_eval` charges a row for it: an array's
+    /// elements half an operator each.
+    pub fn cost_operators(&self) -> f64 {
+        let elements = match &self.clause {
+            Some(ExprClause::ScalarArray { elements, .. }) => *elements as f64 * 0.5,
+            _ => 0.0,
+        };
+        f64::from(self.operators) + elements
+    }
+
     /// Whether this qual, or a clause within it, compares or tests the
     /// expression printed `text` (an expression index's key).
     pub fn mentions(&self, text: &str) -> bool {
@@ -60533,6 +60563,107 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     })
 }
 
+/// `x op ANY (array)`, `x op ALL (array)` or `x [NOT] IN (list)` of
+/// constants, `x` an expression with no statistics, as the
+/// ScalarArrayOpExpr `make_scalar_array_op` (or `transformAExprIn`) makes
+/// it: a [`ExprClause::ScalarArray`]; a one-member IN list is the plain
+/// comparison (RP-793). A `char(n)` column against a `text` or `name`
+/// array is the parser's `(c)::text` (RP-1586). `None` where `x` is a
+/// column with statistics, the list is not of constants, or it is hashed
+/// (nine elements or more, `convert_saop_to_hashed_saop`), which is not
+/// modelled.
+fn scalar_array_qual(e: &AExpr, def: &TableDef) -> Option<ExprQual> {
+    use colstats::Op;
+    let kind = AExprKind::try_from(e.kind).ok()?;
+    let name = operator_name(e).ok()?;
+    let op = match name {
+        "=" => Op::Eq,
+        "<>" => Op::Ne,
+        "<" => Op::Lt,
+        "<=" => Op::Le,
+        ">" => Op::Gt,
+        ">=" => Op::Ge,
+        _ => return None,
+    };
+    let lhs = expr_side(e.lexpr.as_deref()?, def)?;
+    let rexpr = e.rexpr.as_deref()?;
+    // The elements, and their type (`unknown` for untyped literals).
+    let (elements, elem_ty, any) = if kind == AExprKind::AexprIn {
+        let Some(N::List(l)) = rexpr.node.as_ref() else {
+            return None;
+        };
+        let mut ty = "unknown".to_string();
+        for item in &l.items {
+            let side = expr_side(item, def)?;
+            if !side.fields.is_empty() {
+                return None;
+            }
+            if ty == "unknown" {
+                ty = side.ty;
+            }
+        }
+        (l.items.len(), ty, op == Op::Eq)
+    } else {
+        let value = const_value(rexpr, &[]).ok()?;
+        let Bson::Array(items) = arrays::strip(&value) else {
+            return None;
+        };
+        let ty = if unknown_operand(Some(rexpr)) {
+            "unknown".to_string()
+        } else {
+            static_type(rexpr, &value).strip_suffix("[]")?.to_string()
+        };
+        (items.len(), ty, kind == AExprKind::AexprOpAny)
+    };
+    if kind == AExprKind::AexprIn && !matches!(op, Op::Eq | Op::Ne) {
+        return None;
+    }
+    let lhs = match (lhs.ty.as_str(), elem_ty.as_str()) {
+        ("bpchar", "text" | "name") if !lhs.fields.is_empty() => cast_side(lhs, "text")?,
+        _ => lhs,
+    };
+    // A bare column is a statistics-backed clause, not this one.
+    if lhs.var || lhs.fields.is_empty() || elements == 0 || elements >= 9 {
+        return None;
+    }
+    let elem_ty = match elem_ty.as_str() {
+        "unknown" => lhs.ty.clone(),
+        "name" if lhs.ty == "text" => "text".to_string(),
+        t => t.to_string(),
+    };
+    let estimator = match op {
+        Op::Eq => "eqsel",
+        Op::Ne => "neqsel",
+        Op::Lt => "scalarltsel",
+        Op::Le => "scalarlesel",
+        Op::Gt => "scalargtsel",
+        Op::Ge => "scalargesel",
+    };
+    if funcsig::binary_operator_estimator(name, &lhs.ty, &elem_ty) != Some(estimator) {
+        return None;
+    }
+    if kind == AExprKind::AexprIn && elements == 1 {
+        return Some(ExprQual {
+            expr: lhs.text,
+            op,
+            operators: lhs.operators + 1,
+            fields: lhs.fields,
+            pattern: None,
+            no_constant: false,
+            clause: None,
+        });
+    }
+    Some(ExprQual {
+        expr: lhs.text,
+        op,
+        operators: lhs.operators,
+        fields: lhs.fields,
+        pattern: None,
+        no_constant: false,
+        clause: Some(ExprClause::ScalarArray { op, any, elements }),
+    })
+}
+
 /// `DEFAULT_UNK_SEL`: `nulltestsel` of an expression with no statistics,
 /// IS NULL, and `booltestsel`'s IS UNKNOWN of a clause.
 const DEFAULT_UNK_SEL: f64 = 0.005;
@@ -60555,6 +60686,14 @@ fn expr_quals(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<Vec<ExprQu
         clause: Some(clause),
     };
     Some(match n.node.as_ref()? {
+        N::AExpr(e)
+            if matches!(
+                AExprKind::try_from(e.kind),
+                Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll | AExprKind::AexprIn)
+            ) =>
+        {
+            vec![scalar_array_qual(e, def)?]
+        }
         N::AExpr(e) if between_tree(e).is_some() => {
             let tree = between_tree(e)?;
             let mut parts = Vec::new();

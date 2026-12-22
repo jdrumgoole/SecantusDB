@@ -4524,6 +4524,11 @@ pub(crate) fn qual_operators(n: &pg_query::protobuf::Node) -> f64 {
                 Some(items) => halves += items as f64 * 0.5,
                 None => {}
             }
+            match array_of_constants(e) {
+                Some((items, true)) if items >= HASHED_SAOP => halves += 2.0,
+                Some((items, _)) => halves += items as f64 * 0.5,
+                None => {}
+            }
         }
         Ok(())
     });
@@ -4541,10 +4546,45 @@ fn qual_startup_operators(n: &pg_query::protobuf::Node) -> f64 {
             if let Some(items) = in_list_of_constants(e).filter(|i| *i >= HASHED_SAOP) {
                 ops += items as f64;
             }
+            if let Some((items, true)) = array_of_constants(e).filter(|(i, _)| *i >= HASHED_SAOP) {
+                ops += items as f64;
+            }
         }
         Ok(())
     });
     ops
+}
+
+/// `e`'s elements when it is `x op ANY (array)` or `x op ALL (array)` over
+/// an array constant (`ARRAY[...]` of literals, or an array literal), and
+/// whether it may be hashed (`= ANY`, `<> ALL`) from [`HASHED_SAOP`]
+/// elements (`convert_saop_to_hashed_saop`).
+fn array_of_constants(e: &pg_query::protobuf::AExpr) -> Option<(usize, bool)> {
+    use pg_query::protobuf::AExprKind;
+    let any = match AExprKind::try_from(e.kind).ok()? {
+        AExprKind::AexprOpAny => true,
+        AExprKind::AexprOpAll => false,
+        _ => return None,
+    };
+    let rexpr = e.rexpr.as_deref()?;
+    let literal = |x: &pg_query::protobuf::Node| match x.node.as_ref() {
+        Some(N::AConst(_)) => true,
+        Some(N::TypeCast(t)) => matches!(
+            t.arg.as_deref().and_then(|a| a.node.as_ref()),
+            Some(N::AConst(_))
+        ),
+        _ => false,
+    };
+    let items = match rexpr.node.as_ref()? {
+        N::AArrayExpr(a) if a.elements.iter().all(literal) => a.elements.len(),
+        _ if literal(rexpr) => match crate::const_value(rexpr, &[]).ok()? {
+            bson::Bson::Array(items) => items.len(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let op = crate::operator_name(e).ok()?;
+    Some((items, (any && op == "=") || (!any && op == "<>")))
 }
 
 /// `e`'s elements when it is `x IN (...)` or `x NOT IN (...)` over
@@ -4597,7 +4637,9 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
             Some(N::AConst(_))
         ),
         Some(N::BoolExpr(b)) => b.args.iter().all(priced_by_operator_count),
-        Some(N::AExpr(e)) if in_list_of_constants(e).is_some() => {
+        Some(N::AExpr(e))
+            if in_list_of_constants(e).is_some() || array_of_constants(e).is_some() =>
+        {
             e.lexpr.as_deref().is_some_and(priced_by_operator_count)
         }
         // An ordering of rows, its columns and constants.

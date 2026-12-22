@@ -7290,10 +7290,8 @@ impl PgHandler {
         // already counts their selectivity.
         if let Some(k) = key_index.as_mut() {
             for q in exprs {
-                k.quals.push((
-                    String::new(),
-                    costsize::Qual::Filter(f64::from(q.operators)),
-                ));
+                k.quals
+                    .push((String::new(), costsize::Qual::Filter(q.cost_operators())));
             }
         }
         // The name a merge reading `key_index` presorted prints (RP-401).
@@ -13054,10 +13052,7 @@ pub(crate) fn explain_bpchar_bound(
 /// An expression comparison as a scan's cost model sees it: on no column
 /// an index holds, so a filter of each row the scan fetches.
 fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
-    (
-        String::new(),
-        costsize::Qual::Filter(f64::from(q.operators)),
-    )
+    (String::new(), costsize::Qual::Filter(q.cost_operators()))
 }
 
 /// An `IN` list's cost counts every element, NULLs included
