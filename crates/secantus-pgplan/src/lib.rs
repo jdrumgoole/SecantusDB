@@ -2751,6 +2751,15 @@ pub enum AlterTableAction {
     /// `ADD [CONSTRAINT n] UNIQUE (...)`: checked against the rows already
     /// there, then enforced by a unique index.
     AddUnique(UniqueConstraint),
+    /// `ADD [CONSTRAINT n] UNIQUE USING INDEX ix`: unique index `ix` becomes
+    /// the constraint's index, renamed to `n` (the server resolves the
+    /// columns into `uq` and refuses an index that cannot back one).
+    /// `location` is the constraint's, where those refusals point.
+    AddUniqueUsingIndex {
+        uq: UniqueConstraint,
+        index: String,
+        location: i32,
+    },
     /// `ADD [CONSTRAINT n] PRIMARY KEY (...)`: the columns become NOT NULL
     /// and the key -- every stored row re-keyed by them, as a CREATE TABLE
     /// key would have stored it.
@@ -2761,6 +2770,8 @@ pub enum AlterTableAction {
         /// become the key (the server resolves them), and which the key's
         /// own index then replaces.
         using_index: Option<String>,
+        /// The constraint's location, where a USING INDEX refusal points.
+        location: i32,
         /// The INCLUDE columns of that index, which the key's index keeps
         /// (`indkey` lists them after the key columns).
         include: Vec<String>,
@@ -11605,16 +11616,27 @@ fn plan_alter_action(
                 Ok(CT::ConstrCheck) => {}
                 Ok(CT::ConstrUnique) => {
                     let cols = string_list(&k.keys);
-                    let name = if k.conname.is_empty() {
-                        format!("{}_{}_key", schemas::split_key(table).1, cols.join("_"))
-                    } else {
+                    // `UNIQUE USING INDEX ix` with no CONSTRAINT name names
+                    // the constraint after the index, as PostgreSQL does.
+                    let name = if !k.conname.is_empty() {
                         k.conname.clone()
+                    } else if !k.indexname.is_empty() {
+                        k.indexname.clone()
+                    } else {
+                        format!("{}_{}_key", schemas::split_key(table).1, cols.join("_"))
                     };
                     let mut uq = UniqueConstraint::new(&name, cols);
                     uq.deferrable = k.deferrable;
                     uq.initially_deferred = k.initdeferred;
                     uq.nulls_not_distinct = k.nulls_not_distinct;
                     uq.reloptions = index_reloptions("btree", &k.options)?;
+                    if !k.indexname.is_empty() {
+                        return Ok(AlterTableAction::AddUniqueUsingIndex {
+                            uq,
+                            index: k.indexname.clone(),
+                            location: k.location,
+                        });
+                    }
                     return Ok(AlterTableAction::AddUnique(uq));
                 }
                 Ok(CT::ConstrPrimary) => {
@@ -11631,6 +11653,7 @@ fn plan_alter_action(
                         },
                         columns: string_list(&k.keys),
                         using_index,
+                        location: k.location,
                         include: string_list(&k.including),
                         reloptions: index_reloptions("btree", &k.options)?,
                         deferrable: k.deferrable,
@@ -12961,7 +12984,9 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             def.check_constraints.push(check.clone());
             def.check_constraints.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        AlterTableAction::AddUnique(uq) => def.unique_constraints.push(uq.clone()),
+        AlterTableAction::AddUnique(uq) | AlterTableAction::AddUniqueUsingIndex { uq, .. } => {
+            def.unique_constraints.push(uq.clone())
+        }
         AlterTableAction::AddPrimaryKey {
             columns,
             name,

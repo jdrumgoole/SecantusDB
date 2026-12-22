@@ -38632,6 +38632,7 @@ impl PgHandler {
                 columns,
                 name,
                 using_index,
+                location,
                 ..
             } => {
                 if def.columns.iter().any(|c| c.pk)
@@ -38643,7 +38644,8 @@ impl PgHandler {
                     ));
                 }
                 if let Some(ix) = using_index {
-                    let (columns, include) = self.unique_index_columns(table, def, ix)?;
+                    let (columns, include) =
+                        self.unique_index_columns(table, def, ix, *location)?;
                     // The key takes the index over, its storage parameters
                     // with it.
                     let reloptions = self
@@ -38661,6 +38663,7 @@ impl PgHandler {
                         name: name.clone(),
                         columns,
                         using_index: Some(ix.clone()),
+                        location: *location,
                         include,
                         reloptions,
                         deferrable: false,
@@ -38673,6 +38676,45 @@ impl PgHandler {
                     }
                 }
                 return Ok(Some(action.clone()));
+            }
+            A::AddUniqueUsingIndex {
+                uq,
+                index,
+                location,
+            } => {
+                let (columns, _include) =
+                    self.unique_index_columns(table, def, index, *location)?;
+                let schema = secantus_pgplan::schemas::split_key(&def.name).0;
+                if uq.name != *index && self.relation_exists_in(&schema, &uq.name)? {
+                    return Err(Self::user_error(
+                        "42P07",
+                        format!("relation \"{}\" already exists", uq.name),
+                    ));
+                }
+                let stored = self
+                    .storage
+                    .list_indexes(self.db(), table)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|d| d.get_str("name") == Ok(index.as_str()));
+                let mut uq = uq.clone();
+                uq.columns = columns;
+                // The index keeps what it was built with.
+                uq.nulls_not_distinct = stored.as_ref().is_some_and(nulls_not_distinct);
+                uq.reloptions = stored
+                    .as_ref()
+                    .and_then(|d| d.get_array("sqlReloptions").ok())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(Some(A::AddUniqueUsingIndex {
+                    uq,
+                    index: index.clone(),
+                    location: *location,
+                }));
             }
             A::AddForeignKey { fk, named } => {
                 for c in &fk.columns {
@@ -39060,6 +39102,27 @@ impl PgHandler {
                 }
                 Ok(())
             }
+            A::AddUniqueUsingIndex { uq, index, .. } => {
+                if uq.name == *index {
+                    return Ok(());
+                }
+                self.notice(
+                    "00000",
+                    format!(
+                        "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{index}\" to \"{}\"",
+                        uq.name
+                    ),
+                    None,
+                );
+                // The constraint's own index, under its name, replaces the
+                // one it was made from: the rename `index_constraint_create`
+                // does.
+                Self::create_unique_index(&self.storage, self.db(), def, uq)?;
+                self.storage
+                    .drop_index(self.db(), table, index)
+                    .map_err(|e| Self::storage_err("could not drop the index", e))?;
+                Ok(())
+            }
             A::AddPrimaryKey {
                 name,
                 columns,
@@ -39067,6 +39130,15 @@ impl PgHandler {
                 deferrable,
                 ..
             } => {
+                if let Some(ix) = using_index.as_ref().filter(|ix| *ix != name) {
+                    self.notice(
+                        "00000",
+                        format!(
+                            "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{ix}\" to \"{name}\""
+                        ),
+                        None,
+                    );
+                }
                 self.add_primary_key(table, def, before, name, columns, *deferrable)?;
                 // The key's own index replaces the one it was made from.
                 if let Some(ix) = using_index {
@@ -39527,9 +39599,25 @@ impl PgHandler {
     /// exactly as a CREATE TABLE key stores it -- and every index over a
     /// moved column is rebuilt over its new field.
     /// The key columns of unique index `ix` on `table`, for `ADD PRIMARY
-    /// KEY USING INDEX`: 42704 when there is no such index, 42809 when it
-    /// is not a plain unique index over columns.
+    /// KEY | UNIQUE USING INDEX`: 42704 when there is no such index, 42809
+    /// when it is not a plain unique index over columns. Each refusal
+    /// points at the constraint (`location`), as `transformIndexConstraint`
+    /// reports it.
     fn unique_index_columns(
+        &self,
+        table: &str,
+        def: &TableDef,
+        ix: &str,
+        location: i32,
+    ) -> PgWireResult<(Vec<String>, Vec<String>)> {
+        let at = |e: PgWireError| {
+            secantus_pgplan::set_error_location(location);
+            e
+        };
+        self.unique_index_columns_inner(table, def, ix).map_err(at)
+    }
+
+    fn unique_index_columns_inner(
         &self,
         table: &str,
         def: &TableDef,
@@ -39557,10 +39645,15 @@ impl PgHandler {
             .or_else(|| stored.get_bool("unique").ok())
             .unwrap_or(false);
         if !unique {
-            return Err(Self::user_error(
-                "42809",
+            let mut info = ErrorInfo::new(
+                "ERROR".into(),
+                "42809".into(),
                 format!("\"{ix}\" is not a unique index"),
-            ));
+            );
+            info.detail = Some(
+                "Cannot create a primary key or unique constraint using such an index.".into(),
+            );
+            return Err(PgWireError::UserError(Box::new(info)));
         }
         if Self::index_expressions(&stored).is_some() {
             return Err(Self::user_error(
@@ -53470,9 +53563,10 @@ impl PgHandler {
                                 A::SetDefault { .. } => "ALTER COLUMN ... SET DEFAULT",
                                 A::SetNotNull { .. } => "ALTER COLUMN ... SET NOT NULL",
                                 A::AlterType { .. } => "ALTER COLUMN ... SET DATA TYPE",
-                                A::AddCheck(_) | A::AddUnique(_) | A::AddPrimaryKey { .. } => {
-                                    "ADD CONSTRAINT"
-                                }
+                                A::AddCheck(_)
+                                | A::AddUnique(_)
+                                | A::AddUniqueUsingIndex { .. }
+                                | A::AddPrimaryKey { .. } => "ADD CONSTRAINT",
                                 _ => "ALTER TABLE",
                             };
                             return Err(Self::user_error(

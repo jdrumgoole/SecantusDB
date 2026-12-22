@@ -6886,23 +6886,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1454.py`.
 
-- [ ] **ADD CONSTRAINT UNIQUE USING INDEX ignores the index it names.**
-      On PostgreSQL 15.20 `alter table x add constraint k unique using
-      index i` makes `i` the constraint's index, renamed to `k` with the
-      NOTICE `ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index
-      "i" to "k"`, and refuses an index that is not unique (42809 `"i" is
-      not a unique index`, DETAIL `Cannot create a primary key or unique
-      constraint using such an index.`) or not valid (55000 `index "i" is
-      not valid`), both at the constraint (position 23 in the test). Here
-      the planner reads `ConstrUnique` without its `indexname`: the
-      constraint is built over no columns, so over a unique index it is
-      23505 `could not create unique index "k"`, `Key ()=() is
-      duplicated.`, and over a plain one it answers ALTER TABLE. ADD
-      PRIMARY KEY USING INDEX, which does take the index, raises the same
-      two refusals with no position and the 42809 with no DETAIL.
-      Verify: tests/backlog/test_rp_found_rp1454.py::test_add_unique_using_index_takes_the_index_over
-      Backlog-ID: RP-1766
-
 - [ ] **`pg_get_indexdef(oid, 0, true)` keeps an operator key's extra
       parentheses.** psql's `\d` lists an index by the pretty form, which
       on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the

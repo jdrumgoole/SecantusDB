@@ -57,15 +57,15 @@ def _script(dsn: str, statements: list[str]) -> list[object]:
     return out
 
 
-@pytest.mark.backlog("RP-1766")
+@pytest.mark.backlog_fixed("RP-1766")
 def test_add_unique_using_index_takes_the_index_over(dsn: str) -> None:
     """`ADD CONSTRAINT k UNIQUE USING INDEX i` makes `i` the constraint's
     index, renamed to `k` with a NOTICE, and refuses an index that is not
     unique or not valid at the constraint, with a DETAIL for the first, on
-    PostgreSQL 15.20. Here the index is ignored: the constraint is built
-    over no columns, so a unique index answers 23505 `Key ()=() is
-    duplicated` and a plain one answers ALTER TABLE; ADD PRIMARY KEY USING
-    INDEX's refusals have no position and no DETAIL."""
+    PostgreSQL 15.20. The index used to be ignored: the constraint was
+    built over no columns, so a unique index answered 23505 `Key ()=() is
+    duplicated` and a plain one answered ALTER TABLE; ADD PRIMARY KEY
+    USING INDEX's refusals had no position and no DETAIL."""
     not_unique = (
         "error",
         "42809",
