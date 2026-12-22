@@ -3303,26 +3303,17 @@ a regression test.
       Verify: tests/backlog/test_rp_cte_scan.py::test_verbose_with_a_cte_prints_its_outputs
       Backlog-ID: RP-2055
 
-- [ ] **A join of a CTE Scan and an analysed table is unpriced, and runs
-      in its written order.** `explain with c as materialized (select a,
-      b from k order by b desc, a) select x.a, e.b from e join c x on e.a
-      = x.a` (`e` and `k` analysed, 1,000 rows each) prints zeros on every
-      node, the CTE's own plan too, and the `Seq Scan on e` outer; PostgreSQL
-      (a private 15.20 cluster) prints `Hash Join  (cost=94.83..128.58
-      rows=1000 width=7)` with the `CTE Scan on c x` outer and `e` hashed,
-      and returns the rows in the CTE's order (9, 19, 29, ...), where this
-      server returns `e`'s (1, 2, 3, ...). `cte_join_estimate` and
-      `cte_join_select_estimate` price a table's side with `hash_side`,
-      which declines an analysed table, so neither EXPLAIN nor the executor
-      (`cte_general_join_method`, `cte_narrow_join_method`, RP-1738) has a
-      pick. Found while working RP-1738. The same under an ORDER BY of the
-      table's column: `with c as materialized (select * from k order by b)
-      select * from k, c where k.a = c.a order by k.b` hashes the CTE Scan
-      and prints zeros; PostgreSQL's is `Sort  (cost=167.29..169.79
-      rows=1000 width=43)` over `Hash Join  (cost=27.50..50.14 rows=1000
-      width=43)` on `(c.a = k.a)`, `CTE Scan on c` outer and `k` hashed
-      (seen while working RP-1737).
-      Verify: tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced, tests/backlog/test_rp_cte_scan.py::test_a_join_of_a_cte_scan_and_an_analysed_table_returns_the_plans_rows
+- [ ] **A Sort over a join of a CTE Scan and an analysed table is
+      unpriced.** `with c as materialized (select * from k order by b)
+      select * from k, c where k.a = c.a order by k.b` (`k` analysed,
+      1,000 rows) hashes the CTE Scan and prints zeros; PostgreSQL (a
+      private 15.20 cluster) prints `Sort  (cost=167.29..169.79 rows=1000
+      width=43)` over `Hash Join  (cost=27.50..50.14 rows=1000 width=43)`
+      on `(c.a = k.a)`, `CTE Scan on c` outer and `k` hashed. Seen while
+      working RP-1737. The same join with no Sort above it (a CTE ordered
+      `b desc, a`) is priced and runs in PostgreSQL's order since PR 17 of
+      the planner port, which priced a Sort by keys both ways.
+      Verify: tests/backlog/test_rp_cte_scan.py::test_a_sort_over_a_join_of_a_cte_scan_and_an_analysed_table_is_priced
       Backlog-ID: RP-2056
 
 - [ ] **A join with a filtered CTE Scan for a side is unpriced, and drawn

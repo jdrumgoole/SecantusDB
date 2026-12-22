@@ -587,6 +587,9 @@ RP-1797.
   order past leading columns an equality fixes (`build_index_pathkeys`),
   each key column's direction read from its B-tree; a `NULLS NOT
   DISTINCT` build duplicate prints its NULL as `null`.
+- RP-2056 in part: a join of a CTE Scan ordered `b desc, a` with an
+  analysed table is priced, and in PostgreSQL's order, with the Sort by
+  keys both ways priced; the item keeps the Sort above such a join.
 - Still open beside it: the index's pages (RP-1796) and a pass-through
   expression's width (RP-1794), which move costs over these indexes.
 
