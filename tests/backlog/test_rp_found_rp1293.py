@@ -74,7 +74,7 @@ def test_an_assignment_of_a_mistyped_expression_is_refused(
     assert _answer(dsn, query) == ("error", "42804", position)
 
 
-@pytest.mark.backlog("RP-1840")
+@pytest.mark.backlog_fixed("RP-1840")
 @pytest.mark.parametrize(
     ("query", "sqlstate", "position"),
     [
@@ -89,7 +89,7 @@ def test_a_limit_with_a_variable_or_a_text_argument_is_refused(
     """PostgreSQL refuses a LIMIT that references a column as 42P10
     ("argument of LIMIT must not contain variables") and an OFFSET of type
     text as 42804 ("argument of OFFSET must be type bigint, not type
-    text"), each at the argument (`transformLimitClause`). Here they are
+    text"), each at the argument (`transformLimitClause`). They were
     0A000 "ColumnRef is not supported yet" and 22P02 with no position."""
     assert _answer(dsn, query) == ("error", sqlstate, position)
 

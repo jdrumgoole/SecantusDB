@@ -6096,17 +6096,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1293 (2026-12-03)
 
-- [ ] **A LIMIT / OFFSET with a column reference or a text argument is
-      refused with the wrong error.** `select * from pt limit a+1` is 0A000
-      "ColumnRef is not supported yet" here; PostgreSQL 15.20 says 42P10
-      "argument of LIMIT must not contain variables" at 24
-      (`transformLimitClause` / `checkExprIsVarFree`). `offset 'x' || 'y'`
-      and `offset 'x'::text` are 22P02 with no position here, 42804
-      "argument of OFFSET must be type bigint, not type text" at 33 there
-      (`coerce_to_specific_type`).
-      Verify: tests/backlog/test_rp_found_rp1293.py::test_a_limit_with_a_variable_or_a_text_argument_is_refused
-      Backlog-ID: RP-1840
-
 - [ ] **`integer = text` is not refused as an undefined operator in a row
       comparison, an IN list or `= ANY(array)`.** PostgreSQL 15.20 has no
       such operator: `select row(1,2) = row(1, 'x'||1)` is 42883 at 17,
