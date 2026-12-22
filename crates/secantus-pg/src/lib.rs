@@ -39148,10 +39148,25 @@ impl PgHandler {
                 })
             }
             A::DropColumn { name, cascade, .. } => {
+                // The indexes over the column go with it, a UNIQUE
+                // constraint's through the constraint, so `pg_index` keeps
+                // no row for them (`findDependentObjects`, RP-1740).
+                let indexes = self.column_dependent_indexes(table, before, name)?;
                 if *cascade {
                     self.drop_column_dependents(table, before, name)?;
                 }
                 self.move_column_grants(table, name, None)?;
+                let stored = self
+                    .storage
+                    .list_indexes(self.db(), table)
+                    .map_err(|e| Self::storage_err("could not read the indexes", e))?;
+                for ix in &indexes {
+                    if stored.iter().any(|d| d.get_str("name") == Ok(ix.as_str())) {
+                        self.storage
+                            .drop_index(self.db(), table, ix)
+                            .map_err(|e| Self::storage_err("could not drop the index", e))?;
+                    }
+                }
                 // The field goes with the column, so re-adding the name later
                 // starts empty rather than finding the old values.
                 let field = secantus_pgcatalog::field_for(name, false);

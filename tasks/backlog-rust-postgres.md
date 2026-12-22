@@ -6881,21 +6881,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a cte named as the table it reads is inlined]
       Backlog-ID: RP-1690
 
-## Found while working RP-1420 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
-tests are in `tests/backlog/test_rp_found_rp1420.py`.
-
-- [ ] **A dropped column's UNIQUE index stays in `pg_index`.** `create
-      table t (a int, c int unique); alter table t drop column c`: on
-      PostgreSQL 15.20 the constraint and its index go with the column
-      and `pg_index` has no row for the table. Here `pg_constraint` and
-      `pg_class` lose theirs and `pg_index` still lists `t_c_key`, so
-      `pg_depend` has the index depending on the table and a later DROP
-      TABLE reports `drop auto-cascades to index t_c_key`.
-      Verify: tests/backlog/test_rp_found_rp1420.py::test_a_dropped_columns_index_leaves_pg_index
-      Backlog-ID: RP-1740
-
 ## Found while working RP-1435 (2026-12-01)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap

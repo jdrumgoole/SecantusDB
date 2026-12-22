@@ -477,6 +477,42 @@ impl PgHandler {
         Ok(())
     }
 
+    /// The names of the indexes of `table` that go when column `name` of
+    /// it (as `def` still describes it) is dropped: every index that
+    /// depends on the column, directly (a key, an INCLUDE column, an
+    /// expression or predicate over it) or through a constraint over it,
+    /// as `findDependentObjects` reaches them (RP-1740).
+    pub(crate) fn column_dependent_indexes(
+        &self,
+        table: &str,
+        def: &secantus_pgcatalog::TableDef,
+        name: &str,
+    ) -> PgWireResult<Vec<String>> {
+        let Some(at) = def.columns.iter().position(|c| c.name == name) else {
+            return Ok(Vec::new());
+        };
+        let originals = self.column_addresses(table, i64::from(def.attnum(at)));
+        let mut out = Vec::new();
+        for ((class, oid, _), _) in drop_targets(&originals, &self.depend_rows()) {
+            if class != 1259 {
+                continue;
+            }
+            let rows = self.run_sql_rows(
+                &format!(
+                    "select relname::text from pg_catalog.pg_class \
+                     where oid = {oid} and relkind in ('i', 'I')"
+                ),
+                &[],
+            )?;
+            if let Some(Bson::String(ix)) = rows.first().and_then(|r| r.first()) {
+                if !out.contains(ix) {
+                    out.push(ix.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The `pg_class` address of each relation in `keys`.
     pub(crate) fn relation_addresses(&self, keys: &[String]) -> Vec<Address> {
         self.named_addresses((1259, "pg_class", "relname", "relnamespace"), keys)
