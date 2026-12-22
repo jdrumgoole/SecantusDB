@@ -21276,13 +21276,14 @@ impl PgHandler {
         Ok(())
     }
 
-    /// Every index's `(oid, pg_get_indexdef text)`: `pg_indexes.indexdef`,
-    /// keyed by the index oid `pg_index` / `pg_class` carry.
-    fn index_defs(&self) -> Vec<(i64, String)> {
+    /// Every index's `(oid, pg_get_indexdef text, its pretty text)`:
+    /// `pg_indexes.indexdef`, keyed by the index oid `pg_index` /
+    /// `pg_class` carry.
+    fn index_defs(&self) -> Vec<secantus_pgplan::IndexDefText> {
         let system = || {
             catalog_meta::system_indexes()
                 .iter()
-                .map(|ix| (ix.oid, ix.def.clone()))
+                .map(|ix| (ix.oid, ix.def.clone(), ix.def.clone()))
         };
         // With no index of a user's, `pg_indexes` (one index-list read per
         // table) has nothing to add to the system's (RP-715).
@@ -21313,7 +21314,7 @@ impl PgHandler {
             .filter_map(|ix| {
                 by_name
                     .get(ix.name.as_str())
-                    .map(|d| (ix.oid, d.to_string()))
+                    .map(|d| (ix.oid, d.to_string(), pretty_index_def(d, &ix.table)))
             })
             .chain(system())
             .collect()
@@ -37287,6 +37288,81 @@ impl SimpleQueryHandler for PgHandler {
             out => out,
         }
     }
+}
+
+/// `pg_get_indexdef(index, 0, true)`'s text from the plain one: each
+/// expression key printed as `pg_get_indexdef_columns(index, true)` prints
+/// it, in one pair of parentheses unless it looks like a function call --
+/// `((10 / (a - 1)))`, not `(((10 / (a - 1))))` (RP-1767). A key the pretty
+/// printer does not reproduce keeps its plain text.
+fn pretty_index_def(plain: &str, table: &TableDef) -> String {
+    let Some(at) = plain.find(" USING ") else {
+        return plain.to_string();
+    };
+    let (head, mut tail) = (plain[..at].to_string(), plain[at..].to_string());
+    let mut from = 0;
+    for key in secantus_pgplan::index_def_keys(plain) {
+        // The expression is the key's leading parenthesised group; what
+        // follows it (COLLATE, an operator class, DESC, NULLS) stays.
+        let Some(end) = paren_group_end(&key) else {
+            continue;
+        };
+        let Some(expr) = secantus_pgplan::ruleutils::index_key_pretty(&key[..end], table) else {
+            continue;
+        };
+        let pretty = format!("{expr}{}", &key[end..]);
+        if let Some(pos) = tail[from..].find(key.as_str()) {
+            let start = from + pos;
+            tail.replace_range(start..start + key.len(), &pretty);
+            from = start + pretty.len();
+        }
+    }
+    // The predicate, pretty as `pg_get_expr(indpred, indrelid, true)`:
+    // `WHERE a > 1`, not the plain form's `WHERE (a > 1)`.
+    if let Some(keys_end) = tail
+        .find('(')
+        .and_then(|open| paren_group_end(&tail[open..]).map(|e| open + e))
+    {
+        if let Some(at) = tail[keys_end..].find(" WHERE ").map(|w| keys_end + w) {
+            let predicate = &tail[at + " WHERE ".len()..];
+            if let Some(pretty) =
+                secantus_pgplan::ruleutils::statistics_expr_def_pretty(predicate, table)
+            {
+                let bare = match paren_group_end(&pretty) {
+                    Some(end) if end == pretty.len() => pretty[1..end - 1].to_string(),
+                    _ => pretty,
+                };
+                tail.replace_range(at + " WHERE ".len().., &bare);
+            }
+        }
+    }
+    head + &tail
+}
+
+/// The byte just past the parenthesised group `text` opens with, quoted
+/// identifiers and string literals skipped; `None` when it opens with none.
+fn paren_group_end(text: &str) -> Option<usize> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// An index's keys as an error's `Key (...)` lists them. The key SQL is

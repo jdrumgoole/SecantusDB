@@ -1440,7 +1440,10 @@ impl PgHandler {
             self.index_relations()
                 .into_iter()
                 .map(|ix| {
-                    let text = defs.iter().find(|(o, _)| *o == ix.oid).map(|(_, t)| t);
+                    let text = defs
+                        .iter()
+                        .find(|(o, _, _)| *o == ix.oid)
+                        .map(|(_, t, _)| t);
                     let exprs: Vec<String> = text
                         .map(|t| secantus_pgplan::index_def_keys(t))
                         .unwrap_or_default()

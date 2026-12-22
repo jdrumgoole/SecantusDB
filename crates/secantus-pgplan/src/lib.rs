@@ -13793,6 +13793,7 @@ fn plan_create_index(
         let Some(N::IndexElem(e)) = p.node.as_ref() else {
             return Err(Error::Unsupported("this index key".into()));
         };
+        let e = &index_elem_as_written(e);
         let desc = SortByDir::try_from(e.ordering) == Ok(SortByDir::SortbyDesc);
         if !ordered
             && (SortByDir::try_from(e.ordering) != Ok(SortByDir::SortbyDefault)
@@ -14120,10 +14121,17 @@ pub(crate) fn object_comment(oid: i64, subid: i32) -> Result<Option<String>> {
 }
 
 thread_local! {
-    /// `(index oid, pg_get_indexdef text)`, published with the catalog and
-    /// derived at the first lookup when deferred (RP-2124).
-    static INDEX_DEFS: deferred::Slot<Vec<(i64, String)>> = deferred::Slot::default();
+    /// `(index oid, pg_get_indexdef text, its pretty text)`, published with
+    /// the catalog and derived at the first lookup when deferred (RP-2124).
+    static INDEX_DEFS: deferred::Slot<Vec<IndexDefText>> = deferred::Slot::default();
 }
+
+/// `(index oid, pg_get_indexdef(oid) text, pg_get_indexdef(oid, 0, true)
+/// text)`: the pretty form prints each expression key as
+/// `pg_get_indexdef_columns(index, true)` does (RP-1767).
+pub type IndexDefText = (i64, String, String);
+
+thread_local! {}
 
 /// `(statistics object oid, pg_get_statisticsobjdef text, its column and
 /// expression list, its expressions)`.
@@ -14290,14 +14298,39 @@ pub fn set_trigger_defs(defs: Vec<(i64, String)>) {
     TRIGGER_DEFS.with(|d| *d.borrow_mut() = defs);
 }
 
+/// An index key as PostgreSQL defines it: `transformIndexStmt` takes a
+/// key expression's top-level COLLATE as the key's collation, and
+/// `ComputeIndexAttrs` treats a key that is then a bare column -- `(b)`,
+/// `(b COLLATE "C")` -- as that column, so it keeps its operator class and
+/// prints as `b COLLATE "C" text_pattern_ops`.
+fn index_elem_as_written(e: &pg_query::protobuf::IndexElem) -> pg_query::protobuf::IndexElem {
+    let mut e = e.clone();
+    if let Some(N::CollateClause(c)) = e.expr.as_deref().and_then(|x| x.node.as_ref()) {
+        if e.collation.is_empty() {
+            let c = c.clone();
+            e.collation = c.collname;
+            e.expr = c.arg;
+        }
+    }
+    if let Some(N::ColumnRef(c)) = e.expr.as_deref().and_then(|x| x.node.as_ref()) {
+        if let [f] = c.fields.as_slice() {
+            if let Some(N::String(name)) = f.node.as_ref() {
+                e.name = name.sval.clone();
+                e.expr = None;
+            }
+        }
+    }
+    e
+}
+
 /// Install the index definitions `pg_get_indexdef` answers from.
-pub fn set_index_defs(defs: Vec<(i64, String)>) {
+pub fn set_index_defs(defs: Vec<IndexDefText>) {
     INDEX_DEFS.with(|d| d.set(defs));
 }
 
 /// The index definitions `build` lists, at the first lookup (see
 /// [`deferred`]).
-pub fn defer_index_defs(build: impl FnOnce() -> Vec<(i64, String)> + 'static) {
+pub fn defer_index_defs(build: impl FnOnce() -> Vec<IndexDefText> + 'static) {
     INDEX_DEFS.with(|d| d.defer(build));
 }
 
@@ -54916,8 +54949,10 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 f.args.get(2).map(|a| const_value(a, params)).transpose()?,
                 Some(Bson::Boolean(true))
             );
-            let Some(def) = deferred::read(&INDEX_DEFS, |d| {
-                d.iter().find(|(o, _)| *o == oid).map(|(_, t)| t.clone())
+            let Some((def, pretty_def)) = deferred::read(&INDEX_DEFS, |d| {
+                d.iter()
+                    .find(|(o, _, _)| *o == oid)
+                    .map(|(_, t, p)| (t.clone(), p.clone()))
             }) else {
                 return Ok(Bson::Null);
             };
@@ -54936,7 +54971,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 return Ok(Bson::String(key));
             }
             return Ok(Bson::String(if pretty {
-                def.replacen(" ON public.", " ON ", 1)
+                pretty_def.replacen(" ON public.", " ON ", 1)
             } else {
                 def
             }));

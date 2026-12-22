@@ -6886,15 +6886,6 @@ Measured on PostgreSQL 15.20 (a private cluster). The gap tests are in
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster. The gap
 tests are in `tests/backlog/test_rp_found_rp1454.py`.
 
-- [ ] **`pg_get_indexdef(oid, 0, true)` keeps an operator key's extra
-      parentheses.** psql's `\d` lists an index by the pretty form, which
-      on PostgreSQL 15.20 prints `((10 / (a - 1)))` for the key that the
-      plain form prints `(((10 / (a - 1))))`. Here both print the plain
-      form's, so `\d` shows `"dz" btree (((10 / (a - 1))))`. A function
-      key (`lower(b)`) prints the same in both. A unique violation's
-      DETAIL prints the pretty form since RP-1560.
-      Verify: tests/backlog/test_rp_found_rp1454.py::test_pretty_indexdef_prints_an_operator_key_once_parenthesised
-      Backlog-ID: RP-1767
 
 ## Found while working RP-411 (2026-12-02)
 

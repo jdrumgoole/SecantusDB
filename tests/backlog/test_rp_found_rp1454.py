@@ -121,12 +121,12 @@ def test_add_unique_using_index_takes_the_index_over(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1767")
+@pytest.mark.backlog_fixed("RP-1767")
 def test_pretty_indexdef_prints_an_operator_key_once_parenthesised(dsn: str) -> None:
     """`pg_get_indexdef(oid, 0, true)` -- the form psql's `\\d` lists an
     index in -- prints an operator key in one pair of parentheses beside
     the key list's own, on PostgreSQL 15.20; the plain form keeps two.
-    Here the pretty form keeps the plain form's."""
+    Here the pretty form kept the plain form's."""
     assert _script(
         dsn,
         [
@@ -143,6 +143,47 @@ def test_pretty_indexdef_prints_an_operator_key_once_parenthesised(dsn: str) -> 
             (
                 "CREATE INDEX p1454z ON public.p1454 USING btree (((10 / (a - 1))))",
                 "CREATE INDEX p1454z ON p1454 USING btree ((10 / (a - 1)))",
+            )
+        ],
+        "DROP TABLE",
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1767")
+def test_indexdef_prints_ordered_collated_and_partial_keys(dsn: str) -> None:
+    """Both `pg_get_indexdef` forms over an ordered expression key, a
+    parenthesised COLLATE key with an operator class (a column key, as
+    `transformIndexStmt` makes it), a cast key and a partial index's WHERE,
+    as PostgreSQL 15.20 prints them."""
+    assert _script(
+        dsn,
+        [
+            "create table q1767 (a int, b text, c char(3))",
+            "create index q1767i on q1767 ((a + 1) desc nulls last, lower(b),"
+            ' (b collate "C") text_pattern_ops, ((c)::text))',
+            "create index q1767w on q1767 ((a * 2)) where a > 1",
+            "select pg_get_indexdef('q1767i'::regclass),"
+            " pg_get_indexdef('q1767i'::regclass, 0, true)",
+            "select pg_get_indexdef('q1767w'::regclass),"
+            " pg_get_indexdef('q1767w'::regclass, 0, true)",
+            "drop table q1767",
+        ],
+    ) == [
+        "CREATE TABLE",
+        "CREATE INDEX",
+        "CREATE INDEX",
+        [
+            (
+                "CREATE INDEX q1767i ON public.q1767 USING btree (((a + 1)) DESC NULLS LAST,"
+                ' lower(b), b COLLATE "C" text_pattern_ops, ((c)::text))',
+                "CREATE INDEX q1767i ON q1767 USING btree ((a + 1) DESC NULLS LAST,"
+                ' lower(b), b COLLATE "C" text_pattern_ops, (c::text))',
+            )
+        ],
+        [
+            (
+                "CREATE INDEX q1767w ON public.q1767 USING btree (((a * 2))) WHERE (a > 1)",
+                "CREATE INDEX q1767w ON q1767 USING btree ((a * 2)) WHERE a > 1",
             )
         ],
         "DROP TABLE",
