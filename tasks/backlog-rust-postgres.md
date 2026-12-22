@@ -6907,17 +6907,6 @@ gap tests' `_COERCED` tables.
 Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8. The gap
 tests are in `tests/backlog/test_rp_found_rp1312.py`.
 
-- [ ] **A WHERE comparing an `ARRAY[...]` of one column is refused.**
-      `select x from t where array[x] = array[1]` over `t (x int, b int)`
-      is 42883 `operator does not exist: text[] = integer[]`, and so are
-      `array[1, 2] @> array[x]`, `array[b] <@ array[1, 2]`, and the same
-      WHERE in an UPDATE or a DELETE; 15.20 compares two `integer[]`s.
-      The same comparison is accepted ANDed with another (`1 = 1 and
-      ...`), in the select list, over `array[x, 1]` or `array[x]::int[]`:
-      some path that types a lone WHERE comparison reads a one-column
-      `ARRAY[...]` as `text[]`. Not diagnosed.
-      Verify: tests/backlog/test_rp_found_rp1312.py::test_a_where_of_an_array_of_one_column
-      Backlog-ID: RP-1801
 
 ## Found while working RP-1077 (2026-12-03)
 

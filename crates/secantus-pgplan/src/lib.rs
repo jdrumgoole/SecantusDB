@@ -38497,13 +38497,54 @@ fn array_operand_mismatch(e: &AExpr, def: Option<&TableDef>) -> Option<Error> {
     ) {
         return None;
     }
-    let ty = |n: &pg_query::protobuf::Node| -> String {
-        if let (Some(N::ColumnRef(c)), Some(def)) = (n.node.as_ref(), def) {
-            if let Some(col) = column_ref_name(c).and_then(|name| def.column(&name).cloned()) {
-                return col.pg_type;
+    let column_type = |n: &pg_query::protobuf::Node| -> Option<String> {
+        match (n.node.as_ref(), def) {
+            (Some(N::ColumnRef(c)), Some(def)) => {
+                column_ref_name(c).and_then(|name| def.column(&name).map(|col| col.pg_type.clone()))
+            }
+            _ => None,
+        }
+    };
+    let ty = |n: &pg_query::protobuf::Node| -> Option<String> {
+        if let Some(t) = column_type(n) {
+            return Some(t);
+        }
+        // `ARRAY[x]` over a column: typed without the row, the column read
+        // as `text`, and `array[x] = array[1]` over an `int` column was a
+        // false 42883 `text[] = integer[]` (RP-1801). Its elements are typed
+        // by the table here; untyped literals and NULLs take the others'
+        // type, and a mix of types is left to evaluation.
+        if let (Some(N::AArrayExpr(a)), Some(_)) = (n.node.as_ref(), def) {
+            if a.elements
+                .iter()
+                .any(|el| matches!(el.node, Some(N::ColumnRef(_))))
+            {
+                let mut common: Option<String> = None;
+                for el in &a.elements {
+                    if matches!(el.node.as_ref(), Some(N::AConst(c))
+                        if c.isnull || matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))))
+                    {
+                        continue;
+                    }
+                    let t = match column_type(el) {
+                        Some(t) => t,
+                        None => static_type(el, &Bson::Null),
+                    };
+                    match &common {
+                        None => common = Some(t),
+                        Some(c) if *c == t => {}
+                        Some(_) => return None,
+                    }
+                }
+                let t = common?;
+                return Some(if t.ends_with("[]") {
+                    t
+                } else {
+                    format!("{t}[]")
+                });
             }
         }
-        static_type(n, &Bson::Null)
+        Some(static_type(n, &Bson::Null))
     };
     let norm = |t: &str| -> String {
         let base = t.strip_suffix("[]").unwrap_or(t);
@@ -38520,7 +38561,7 @@ fn array_operand_mismatch(e: &AExpr, def: Option<&TableDef>) -> Option<Error> {
         };
         format!("{base}[]")
     };
-    let (l, r) = (ty(e.lexpr.as_deref()?), ty(e.rexpr.as_deref()?));
+    let (l, r) = (ty(e.lexpr.as_deref()?)?, ty(e.rexpr.as_deref()?)?);
     if !l.ends_with("[]")
         || !r.ends_with("[]")
         || unknown_operand(e.lexpr.as_deref())
