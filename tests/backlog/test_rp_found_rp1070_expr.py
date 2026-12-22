@@ -137,11 +137,12 @@ def test_a_coalesce_index_condition_is_priced(dsn: str) -> None:
     assert plan[1:] == ["  Index Cond: (COALESCE(t, ''::text) = 'x5'::text)"]
 
 
-@pytest.mark.backlog("RP-1796")
+@pytest.mark.backlog_fixed("RP-1796")
 def test_an_expression_index_has_its_pages(dsn: str) -> None:
     """Over 5,000 rows inserted after the indexes were made, `pg_class`
     holds 24 pages for an index on `lower(t)` and 16 for one on `(a * 2)`
-    on 15.20 (their B-trees' page splits); 15 each here."""
+    on 15.20 (their B-trees' page splits); here both held 15, every key
+    modelled as NULL."""
     [rows] = _answers(
         dsn,
         "create index {t}_l on {t}(lower(t)); create index {t}_e on {t}((a * 2))",

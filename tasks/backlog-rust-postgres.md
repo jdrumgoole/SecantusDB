@@ -4825,15 +4825,6 @@ field (`index_expression_fields`).
       statistics where an index keys it.
       Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_a_pattern_over_an_indexed_expression_reads_its_statistics
       Backlog-ID: RP-1793
-- [ ] **OPEN -- An expression index's `relpages` is not its B-tree's.**
-      Over 5,000 rows inserted after the indexes were made, `pg_class`
-      holds 24 pages for an index on `lower(t)` and 16 for one on `(a *
-      2)` on 15.20, and 15 for each here: the B-tree model
-      (`btree_shape`) finds no type for the hidden field it keys, and the
-      size it records is not the model's. Plans over these indexes match
-      at these sizes; a scan reading many of their pages would not.
-      Verify: tests/backlog/test_rp_found_rp1070_expr.py::test_an_expression_index_has_its_pages
-      Backlog-ID: RP-1796
 - [ ] **OPEN -- An index keying a column and an expression serves
       neither.** Over an index on `(a, lower(t))`, `a = 5` is an Index Only
       Scan (`cost=0.28..8.29`) on 15.20 and a Seq Scan here, and `lower(t)
