@@ -1577,29 +1577,38 @@ one beside it.
 
 ## Found by a CI run (2026-12-08)
 
-- [ ] **On Windows, ordering under a libc collation is refused (0A000)
-      where PostgreSQL orders by `_wcscoll_l`.** The build failure this
-      item was filed for is fixed: a libc collation opens with
-      `_create_locale(LC_ALL, ...)` as `pg_locale.c` does on WIN32 (a name
-      the host lacks is still `22023 could not create locale`), and a store
-      made on Windows imports none, as PostgreSQL 15 imports none there.
-      What remains: a store made on Linux or macOS keeps its imported
-      collations, the Windows CRT opens their UTF-8 names (`en_US.utf8`),
-      and PostgreSQL then compares with `_wcscoll_l` --
-      `CompareStringEx(name, SORT_STRINGSORT)` -- tie-broken by the bytes.
-      No Windows sort key matches that comparator: `LCMapStringEx` under
-      the same flags disagrees on 73 BMP characters (a trailing `-` / `'`
-      ranks below a case difference in the comparison, above it in the key;
-      control characters, other dashes, some Arabic, Tibetan and kana
-      marks), and `_wcsxfrm_l` drops `SORT_STRINGSORT` altogether
-      (measured 2026-12-11, Windows 11). This server orders text by byte
-      keys (`__coll_key`), so the real mechanism is a comparator path for
-      these collations, not a key.
-      **Decided (Joe, 2026-12-11):** refuse by name now (no stand-in key),
-      and build the comparator later. The gap test runs on Windows only;
-      CI's verify on Linux reports it ELSEWHERE.
+- [ ] **On Windows, some ordering uses of a libc collation are still
+      refused (0A000) where PostgreSQL compares with `_wcscoll_l`.** A store
+      made on Linux or macOS keeps its imported collations, the Windows CRT
+      opens their UTF-8 names (`en_US.utf8`), and PostgreSQL compares under
+      them with `_wcscoll_l` -- `CompareStringEx(name, SORT_STRINGSORT)` --
+      tie-broken by the bytes (`varstr_cmp`'s WIN32 branch). No Windows
+      sort key matches that comparator (`LCMapStringEx` disagrees on 73 BMP
+      characters, `_wcsxfrm_l` drops `SORT_STRINGSORT`; measured
+      2026-12-11), so these collations are compared, not keyed (Joe,
+      2026-12-11: refuse by name, then build the comparator).
+      Compared since 2026-12-23: a sort key (`__coll_cmp`, the text tagged
+      with its collation, which `compare_rows` hands to
+      `collation::compare`) in a plain, DISTINCT ON, aggregate or window
+      ORDER BY; the ordering operators and BETWEEN, over texts and arrays
+      (`__coll_compare`); `min` / `max` and `GREATEST` / `LEAST`
+      (`__coll_extreme`).
+      **What remains refused by name**, each a place that orders by
+      `__coll_key` strings and has no comparator yet: the ORDER BY of a
+      grouped query (its key is a hidden group key, ordered by
+      `compare_values` in the group sort, and evaluated by the group-key
+      evaluators, none of which sets `with_comparator_sort`); an ordered-set
+      aggregate's `WITHIN GROUP (ORDER BY ...)`; `IN` over arrays
+      (`__coll_keys`); a range partition's bounds (`partitions.rs`,
+      `collation::keyed`); and whatever else reaches `libc_key` (an index
+      is not read in the collation's order on any platform today, so none
+      was seen to). A place taught the comparator must compare tagged keys
+      with `collation::compared_text`: one that does not would order them
+      by their bytes, silently, which is why `__coll_cmp` refuses outside
+      `sort_key_value`. The gap test runs on Windows only; CI's verify on
+      Linux reports it ELSEWHERE.
       Backlog-ID: RP-2116
-      Verify: tests/backlog/test_rp_2116_windows_libc_collation.py::test_a_moved_libc_collation_orders_as_wcscoll_l_on_windows
+      Verify: tests/backlog/test_rp_2116_windows_libc_collation.py::test_every_ordering_use_of_a_moved_libc_collation_compares_on_windows
 
 ## Found by a CI run (2026-12-03)
 

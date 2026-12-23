@@ -51292,6 +51292,12 @@ impl PgHandler {
         let out = xids::writing_catalogs(&self.storage, pid, || {
             self.execute_statement_here(stmt, max_rows)
         });
+        // An error a sort's comparator met in this statement (RP-2116):
+        // `compare_rows` answers an `Ordering`, so it is raised here.
+        let out = match COMPARE_ERROR.with(|e| e.borrow_mut().take()) {
+            Some(e) if out.is_ok() => Err(Self::err(&e)),
+            _ => out,
+        };
         // `heap_update` and `heap_delete` take the xid before they wait for
         // the row's holder, which this conflict leads to; a row lock's wait
         // comes before its xid (`heap_lock_tuple`). A unique, exclusion or
@@ -67485,17 +67491,8 @@ fn materialise_order_exprs(docs: &mut [Document], order: &[OrderKey]) -> Result<
         let Some(expr) = key.expr.as_ref() else {
             continue;
         };
-        // A key compared by a libc collation's comparator is its text
-        // (RP-2116).
-        let compared = secantus_pgplan::collation::comparator_order(expr).is_some();
         for d in docs.iter_mut() {
-            let v = if compared {
-                secantus_pgplan::collation::with_comparator_sort(|| {
-                    secantus_pgplan::sort_key_value(expr, d)
-                })?
-            } else {
-                secantus_pgplan::sort_key_value(expr, d)?
-            };
+            let v = secantus_pgplan::sort_key_value(expr, d)?;
             d.insert(key.field.clone(), v);
         }
     }
@@ -67577,10 +67574,6 @@ fn sort_rows(docs: &mut [Document], order: &[OrderKey]) {
 fn compare_rows(a: &Document, b: &Document, order: &[OrderKey]) -> Ordering {
     for key in order {
         let (l, r) = (a.get(&key.field), b.get(&key.field));
-        let comparator = key
-            .expr
-            .as_ref()
-            .and_then(secantus_pgplan::collation::comparator_order);
         let l_null = matches!(l, None | Some(Bson::Null));
         let r_null = matches!(r, None | Some(Bson::Null));
         let ord = match (l_null, r_null) {
@@ -67596,9 +67589,17 @@ fn compare_rows(a: &Document, b: &Document, order: &[OrderKey]) -> Ordering {
             (false, false) => {
                 let (l, r) = (l.unwrap(), r.unwrap());
                 let mut cmp = match (key.jsonb, l, r) {
-                    // A libc collation on Windows compares (RP-2116).
-                    (_, Bson::String(a), Bson::String(b)) if comparator.is_some() => {
-                        compare_texts(comparator.as_deref().unwrap_or_default(), a, b)
+                    // A libc collation on Windows compares (RP-2116): the
+                    // key is its text, tagged with the collation.
+                    (_, Bson::Document(_), Bson::Document(_))
+                        if secantus_pgplan::collation::compared_text(l).is_some()
+                            && secantus_pgplan::collation::compared_text(r).is_some() =>
+                    {
+                        let (c, a) =
+                            secantus_pgplan::collation::compared_text(l).unwrap_or_default();
+                        let (_, b) =
+                            secantus_pgplan::collation::compared_text(r).unwrap_or_default();
+                        compare_texts(c, a, b)
                     }
                     // jsonb is stored as its text, which orders differently.
                     (true, Bson::String(a), Bson::String(b)) => {

@@ -259,6 +259,8 @@ const SCALAR_NAMES: &[&str] = &[
     "__coll_hash",
     "__coll_hash_extended",
     "__coll_cmp",
+    "__coll_compare",
+    "__coll_extreme",
     "__regex_quote",
     "__coll_value",
     "transaction_timestamp",
@@ -944,7 +946,19 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         }
         "__coll_cmp" => {
             need(2)?;
-            crate::collation::comparator_key(&s(0), &s(1)).map(Bson::String)
+            crate::collation::comparator_key(&s(0), &s(1))
+        }
+        "__coll_compare" => {
+            need(3)?;
+            let ord = crate::collation::compare_values(&s(0), &arg(1), &arg(2))?;
+            Ok(Bson::Int32(ord as i32))
+        }
+        "__coll_extreme" => {
+            need(3)?;
+            let Bson::Array(items) = arg(2) else {
+                return Err(Error::Internal("__coll_extreme arguments".into()));
+            };
+            crate::collation::extreme(&s(0), s(1) == "max", &items)
         }
         "__coll_keyv" => {
             need(2)?;
@@ -3034,7 +3048,7 @@ pub fn static_result_type(name: &str) -> &'static str {
     if name == "__net_diff" || name == "__coll_hash_extended" {
         return "int8";
     }
-    if name == "__coll_hash" {
+    if name == "__coll_hash" || name == "__coll_compare" {
         return "int4";
     }
     if let Some(t) = crate::correlated::executor_function_type(name) {
