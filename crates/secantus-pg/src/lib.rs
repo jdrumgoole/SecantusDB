@@ -51292,6 +51292,12 @@ impl PgHandler {
         let out = xids::writing_catalogs(&self.storage, pid, || {
             self.execute_statement_here(stmt, max_rows)
         });
+        // An error a sort's comparator met in this statement (RP-2116):
+        // `compare_rows` answers an `Ordering`, so it is raised here.
+        let out = match COMPARE_ERROR.with(|e| e.borrow_mut().take()) {
+            Some(e) if out.is_ok() => Err(Self::err(&e)),
+            _ => out,
+        };
         // `heap_update` and `heap_delete` take the xid before they wait for
         // the row's holder, which this conflict leads to; a row lock's wait
         // comes before its xid (`heap_lock_tuple`). A unique, exclusion or
@@ -67493,6 +67499,34 @@ fn materialise_order_exprs(docs: &mut [Document], order: &[OrderKey]) -> Result<
     Ok(())
 }
 
+thread_local! {
+    /// The first error a sort's comparator met (RP-2116): `compare_rows`
+    /// answers an `Ordering`, so the sort carries it out by
+    /// [`take_compare_error`] once it ends, as PostgreSQL's `varstr_cmp`
+    /// raises it mid-sort.
+    static COMPARE_ERROR: std::cell::RefCell<Option<secantus_pgplan::Error>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The error a sort's comparator met, taken.
+pub(crate) fn take_compare_error() -> Result<(), String> {
+    match COMPARE_ERROR.with(|e| e.borrow_mut().take()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Two texts under a collation compared by its comparator (RP-2116); an
+/// error is kept for [`take_compare_error`] and the bytes decide meanwhile.
+fn compare_texts(collation: &str, a: &str, b: &str) -> Ordering {
+    secantus_pgplan::collation::compare(collation, a, b).unwrap_or_else(|e| {
+        COMPARE_ERROR.with(|slot| {
+            slot.borrow_mut().get_or_insert(e);
+        });
+        a.as_bytes().cmp(b.as_bytes())
+    })
+}
+
 /// The bound a select's LIMIT passes down to the Sort beneath it
 /// (`ExecSetTupleBound`: OFFSET + LIMIT), when it reaches one: a Unique (any
 /// DISTINCT) or a LockRows in between passes none.
@@ -67555,6 +67589,18 @@ fn compare_rows(a: &Document, b: &Document, order: &[OrderKey]) -> Ordering {
             (false, false) => {
                 let (l, r) = (l.unwrap(), r.unwrap());
                 let mut cmp = match (key.jsonb, l, r) {
+                    // A libc collation on Windows compares (RP-2116): the
+                    // key is its text, tagged with the collation.
+                    (_, Bson::Document(_), Bson::Document(_))
+                        if secantus_pgplan::collation::compared_text(l).is_some()
+                            && secantus_pgplan::collation::compared_text(r).is_some() =>
+                    {
+                        let (c, a) =
+                            secantus_pgplan::collation::compared_text(l).unwrap_or_default();
+                        let (_, b) =
+                            secantus_pgplan::collation::compared_text(r).unwrap_or_default();
+                        compare_texts(c, a, b)
+                    }
                     // jsonb is stored as its text, which orders differently.
                     (true, Bson::String(a), Bson::String(b)) => {
                         secantus_pgplan::json::jsonb_compare(a, b)

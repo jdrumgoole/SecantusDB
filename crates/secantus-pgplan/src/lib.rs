@@ -24301,8 +24301,17 @@ fn walk_window_def(
 /// values' `bcTruelen` lengths only, so `'a    '` sorts before `E'a\t   '`
 /// (RP-679); compared with its blanks the tab came first. The key is never
 /// shown to the client, so nothing needs the padding back.
+///
+/// A key compared by a collation's comparator (`__coll_cmp`, RP-2116) is its
+/// text: every caller orders these values by the executor's `compare_rows`,
+/// which reads the same key expression and compares by
+/// [`collation::compare`].
 pub fn sort_key_value(expr: &ColumnExpr, row: &Document) -> Result<Bson> {
-    let v = apply_row_expr(expr, row)?;
+    let v = if collation::comparator_order(expr).is_some() {
+        collation::with_comparator_sort(|| apply_row_expr(expr, row))?
+    } else {
+        apply_row_expr(expr, row)?
+    };
     Ok(if is_bpchar_type(column_expr_type(expr)) {
         trim_bpchar(v)
     } else {

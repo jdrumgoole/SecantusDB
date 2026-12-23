@@ -399,6 +399,11 @@ mod sys {
         (!loc.is_null()).then_some(loc)
     }
 
+    /// `strcoll_l`'s order, as `strxfrm_l`'s keys give it.
+    pub(super) fn compare(loc: &Locale, a: &str, b: &str) -> Result<std::cmp::Ordering> {
+        Ok(key(loc, a)?.cmp(&key(loc, b)?))
+    }
+
     pub(super) fn free(loc: &Locale) {
         // SAFETY: opened by `newlocale`; the handle frees it once. glibc's
         // `freelocale` returns nothing; Darwin's returns an `int` (-1 only for
@@ -473,6 +478,35 @@ mod sys {
         unsafe { _free_locale(*loc) }
     }
 
+    /// `_NLSCMPERROR`: `_wcscoll_l` could not compare.
+    const NLSCMPERROR: c_int = 2_147_483_647;
+
+    extern "C" {
+        fn _wcscoll_l(a: *const u16, b: *const u16, loc: Locale) -> c_int;
+    }
+
+    /// `varstr_cmp`'s WIN32 branch: both strings mapped from UTF-8 to
+    /// UTF-16 (`MultiByteToWideChar`, which valid UTF-8 maps one to one) and
+    /// compared by `wcscoll_l`, `could not compare Unicode strings` where it
+    /// answers `_NLSCMPERROR`. The caller breaks a tie by the bytes.
+    pub(super) fn compare(loc: &Locale, a: &str, b: &str) -> Result<std::cmp::Ordering> {
+        let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
+        let (a, b) = (wide(a), wide(b));
+        // SAFETY: both are NUL-terminated UTF-16 buffers that outlive the
+        // call; `loc` is a live `_create_locale` handle.
+        let r = unsafe { _wcscoll_l(a.as_ptr(), b.as_ptr(), *loc) };
+        if r == NLSCMPERROR {
+            return Err(Error::Sqlstate(
+                "XX000",
+                format!(
+                    "could not compare Unicode strings: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        Ok(r.cmp(&0))
+    }
+
     pub(super) fn key(_: &Locale, _: &str) -> Result<Vec<u8>> {
         Err(Error::FeatureNotSupported(
             "ordering under a libc collation is not supported on Windows: PostgreSQL compares \
@@ -523,6 +557,191 @@ fn libc_locale(locale: &str) -> Result<std::rc::Rc<LocaleHandle>> {
 fn libc_key(locale: &str, text: &str) -> Result<Vec<u8>> {
     let h = libc_locale(locale)?;
     sys::key(&h.0, text)
+}
+
+/// Whether ordering under `collation` compares two values, not their sort
+/// keys: a libc collation on Windows, which `varstr_cmp` compares with
+/// `_wcscoll_l`, an order no Windows sort key reproduces (RP-2116). An
+/// ORDER BY under it is keyed by [`COMPARATOR_KEY`], which the sort
+/// compares by [`compare`]; any other ordering use is still refused.
+pub fn orders_by_comparator(collation: &str) -> bool {
+    cfg!(windows) && matches!(resolve(collation), Ok(Resolved::Libc { .. }))
+}
+
+/// `__coll_cmp(collation, text)`: an ORDER BY key under a collation that
+/// orders by a comparator ([`orders_by_comparator`]).
+pub const COMPARATOR_KEY: &str = "__coll_cmp";
+
+/// `__coll_compare(collation, l, r)`: [`compare`] as -1, 0 or 1, for an
+/// ordering operator under such a collation (`l < r` is `... < 0`).
+pub const COMPARE_FN: &str = "__coll_compare";
+
+/// `__coll_extreme(collation, 'min' | 'max', values)`: the least or
+/// greatest of an array's non-null texts by [`compare`], for `min`, `max`,
+/// `LEAST` and `GREATEST` under such a collation.
+pub const EXTREME_FN: &str = "__coll_extreme";
+
+/// The least (or `greatest`) of `values`' non-null texts under `collation`,
+/// NULL when there is none: `text_smaller` / `text_larger` folded over
+/// them, which keep the first of two that compare equal.
+pub fn extreme(collation: &str, greatest: bool, values: &[Bson]) -> Result<Bson> {
+    let mut best: Option<&str> = None;
+    for v in values {
+        let Bson::String(t) = v else { continue };
+        best = Some(match best {
+            None => t,
+            Some(b) => {
+                let ord = compare(collation, t, b)?;
+                let wins = if greatest { ord.is_gt() } else { ord.is_lt() };
+                if wins {
+                    t
+                } else {
+                    b
+                }
+            }
+        });
+    }
+    Ok(best.map_or(Bson::Null, |t| Bson::String(t.to_string())))
+}
+
+thread_local! {
+    /// An ORDER BY that compares by [`compare`] is evaluating its keys.
+    static COMPARATOR_SORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as the ORDER BY that compares `__coll_cmp` keys by [`compare`]:
+/// only there is the key its text.
+pub fn with_comparator_sort<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMPARATOR_SORT.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(COMPARATOR_SORT.with(|c| c.replace(true)));
+    f()
+}
+
+/// The value of `__coll_cmp(collation, text)`: the text tagged with its
+/// collation (`{COMPARED: collation, "t": text}`), which the sort's
+/// comparator reads back with [`compared_text`] and compares by
+/// [`compare`]; its locale is opened as `varstr_cmp` opens it (`could not
+/// create locale` first). The tag travels with the value, so a sort that
+/// copies or spills its keys still compares them this way. Anywhere but a
+/// sort key the order is refused by name: nothing there compares by the
+/// comparator (RP-2116).
+pub fn comparator_key(collation: &str, text: &str) -> Result<Bson> {
+    if !COMPARATOR_SORT.with(std::cell::Cell::get) {
+        return Err(Error::FeatureNotSupported(
+            "ordering under a libc collation is not supported on Windows here: PostgreSQL \
+             compares with _wcscoll_l, which no Windows sort key reproduces (RP-2116)"
+                .into(),
+        ));
+    }
+    if let Resolved::Libc { locale } = resolve(collation)? {
+        libc_locale(&locale)?;
+    }
+    Ok(Bson::Document(
+        bson::doc! { COMPARED: collation, "t": text },
+    ))
+}
+
+/// The field naming the collation in a [`comparator_key`] value.
+const COMPARED: &str = "\u{1}coll_cmp";
+
+/// A [`comparator_key`] value's collation and text.
+pub fn compared_text(value: &Bson) -> Option<(&str, &str)> {
+    let Bson::Document(d) = value else {
+        return None;
+    };
+    match (d.len(), d.get(COMPARED), d.get("t")) {
+        (2, Some(Bson::String(c)), Some(Bson::String(t))) => Some((c, t)),
+        _ => None,
+    }
+}
+
+/// `varstr_cmp` of two texts under `collation`: equal bytes are equal;
+/// otherwise a libc collation's own comparison (`_wcscoll_l` on Windows,
+/// `strcoll_l` elsewhere), a tie then broken by the bytes ("we follow
+/// Perl's lead and sort 'equal' strings according to strcmp"). Any other
+/// collation compares by its sort keys.
+pub fn compare(collation: &str, a: &str, b: &str) -> Result<std::cmp::Ordering> {
+    if a == b {
+        return Ok(std::cmp::Ordering::Equal);
+    }
+    let by_locale = match resolve(collation)? {
+        Resolved::Libc { locale } => {
+            let h = libc_locale(&locale)?;
+            sys::compare(&h.0, a, b)?
+        }
+        _ => sort_key(collation, a)?.cmp(&sort_key(collation, b)?),
+    };
+    Ok(by_locale.then_with(|| a.as_bytes().cmp(b.as_bytes())))
+}
+
+/// `__coll_compare` of two values: two texts by [`compare`]; two arrays as
+/// `array_cmp` compares them under the collation -- element by element (a
+/// NULL element after every value, two NULLs equal), then the fewer
+/// elements first, then the fewer dimensions.
+pub fn compare_values(collation: &str, a: &Bson, b: &Bson) -> Result<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    fn flat<'a>(v: &'a Bson, out: &mut Vec<&'a Bson>, depth: usize, dims: &mut usize) {
+        match v {
+            Bson::Array(items) => {
+                *dims = (*dims).max(depth + 1);
+                for i in items {
+                    flat(i, out, depth + 1, dims);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    match (a, b) {
+        (Bson::Array(_), Bson::Array(_)) => {
+            let (mut fa, mut fb, mut da, mut db) = (Vec::new(), Vec::new(), 0, 0);
+            flat(a, &mut fa, 0, &mut da);
+            flat(b, &mut fb, 0, &mut db);
+            for (x, y) in fa.iter().zip(&fb) {
+                let ord = match (x, y) {
+                    (Bson::Null, Bson::Null) => Ordering::Equal,
+                    (Bson::Null, _) => Ordering::Greater,
+                    (_, Bson::Null) => Ordering::Less,
+                    (x, y) => compare_values(collation, x, y)?,
+                };
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(fa.len().cmp(&fb.len()).then(da.cmp(&db)))
+        }
+        (Bson::String(x), Bson::String(y)) => compare(collation, x, y),
+        _ => Err(Error::Internal("__coll_compare arguments".into())),
+    }
+}
+
+/// The collation an ORDER BY key compares under by [`compare`], where the
+/// key is `__coll_cmp('<collation>', ...)`.
+pub fn comparator_order(expr: &crate::ColumnExpr) -> Option<&str> {
+    let crate::ColumnExpr::Row { expr, .. } = expr else {
+        return None;
+    };
+    let Some(N::FuncCall(f)) = expr.node.as_ref() else {
+        return None;
+    };
+    let name = f.funcname.last().and_then(|n| match n.node.as_ref() {
+        Some(N::String(s)) => Some(s.sval.as_str()),
+        _ => None,
+    })?;
+    if name != COMPARATOR_KEY {
+        return None;
+    }
+    match f.args.first().and_then(|a| a.node.as_ref()) {
+        Some(N::AConst(c)) => match c.val.as_ref() {
+            Some(pg_query::protobuf::a_const::Val::Sval(s)) => Some(s.sval.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// PostgreSQL 15.19's ICU collations, as `pg_collation` lists them there:
@@ -1435,8 +1654,9 @@ mod tests {
     }
 
     /// Windows: a libc collation the host has opens, as in PostgreSQL,
-    /// but ordering under it is refused by name until RP-2116 brings the
-    /// `_wcscoll_l` comparison itself.
+    /// but no sort KEY is made under it: it orders by the `_wcscoll_l`
+    /// comparison (RP-2116), and a use that still asks for a key is refused
+    /// by name.
     #[cfg(windows)]
     #[test]
     fn windows_refuses_ordering_under_a_libc_collation() {
@@ -1446,6 +1666,67 @@ mod tests {
             matches!(&err, Error::FeatureNotSupported(m) if m.contains("RP-2116")),
             "{err:?}"
         );
+    }
+
+    /// `varstr_cmp`'s WIN32 branch under `en_US.utf8`: PostgreSQL 14.24 and
+    /// 15.20 for Windows order these words so (RP-2116's gap test).
+    #[cfg(windows)]
+    #[test]
+    fn windows_compares_a_libc_collation_by_wcscoll_l() {
+        let loc = libc_locale("en_US.utf8").unwrap();
+        let mut words = vec![
+            "co-op", "coop", "ab-", "aB", "Ab", "ab", "a-b", "a b", "it's", "its", "cote", "côte",
+            "ab--", "-ab",
+        ];
+        words.sort_by(|a, b| {
+            sys::compare(&loc.0, a, b)
+                .unwrap()
+                .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+        });
+        assert_eq!(
+            words,
+            [
+                "-ab", "a-b", "a b", "ab", "ab-", "ab--", "aB", "Ab", "co-op", "coop", "cote",
+                "côte", "it's", "its"
+            ]
+        );
+    }
+
+    /// A comparator key is its text tagged with the collation, and only a
+    /// sort key's evaluation makes one: anywhere else it is refused by name.
+    #[test]
+    fn a_comparator_key_is_made_only_for_a_sort() {
+        let err = comparator_key("C", "ab").unwrap_err();
+        assert!(
+            matches!(&err, Error::FeatureNotSupported(m) if m.contains("RP-2116")),
+            "{err:?}"
+        );
+        let key = with_comparator_sort(|| comparator_key("C", "ab")).unwrap();
+        assert_eq!(compared_text(&key), Some(("C", "ab")));
+        assert_eq!(compared_text(&Bson::String("ab".into())), None);
+        // The flag does not outlive the sort key.
+        assert!(comparator_key("C", "ab").is_err());
+    }
+
+    /// `array_cmp`'s order, and `text_larger` / `text_smaller` folded.
+    #[test]
+    fn values_compare_as_array_cmp_and_extremes_skip_nulls() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let t = |s: &str| Bson::String(s.into());
+        let arr = |v: Vec<Bson>| Bson::Array(v);
+        let cmp = |a: &Bson, b: &Bson| compare_values("C", a, b).unwrap();
+        assert_eq!(cmp(&t("a"), &t("b")), Less);
+        assert_eq!(cmp(&arr(vec![t("a")]), &arr(vec![t("a"), t("b")])), Less);
+        assert_eq!(cmp(&arr(vec![t("b")]), &arr(vec![t("a"), t("b")])), Greater);
+        assert_eq!(
+            cmp(&arr(vec![t("a"), Bson::Null]), &arr(vec![t("a"), t("z")])),
+            Greater
+        );
+        assert_eq!(cmp(&arr(vec![Bson::Null]), &arr(vec![Bson::Null])), Equal);
+        let values = [Bson::Null, t("b"), t("a"), Bson::Null, t("c")];
+        assert_eq!(extreme("C", false, &values).unwrap(), t("a"));
+        assert_eq!(extreme("C", true, &values).unwrap(), t("c"));
+        assert_eq!(extreme("C", true, &[Bson::Null]).unwrap(), Bson::Null);
     }
 
     /// A locale the host does not have is PostgreSQL's

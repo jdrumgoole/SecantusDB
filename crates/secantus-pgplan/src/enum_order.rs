@@ -1276,6 +1276,104 @@ impl Rewriter<'_> {
         Self::coll_call("__coll_keyv", node, collation)
     }
 
+    /// The value a `__coll_key(collation, value)` call keys.
+    fn keyed_value(key: &pg_query::protobuf::Node) -> pg_query::protobuf::Node {
+        match key.node.as_ref() {
+            Some(N::FuncCall(f)) if f.args.len() == 2 => f.args[1].clone(),
+            _ => key.clone(),
+        }
+    }
+
+    /// `__coll_compare('collation', l, r)` over two `__coll_key` sides: the
+    /// collation's comparator on the values they key (RP-2116).
+    fn coll_compare(
+        l: &pg_query::protobuf::Node,
+        r: &pg_query::protobuf::Node,
+        collation: &str,
+    ) -> pg_query::protobuf::Node {
+        let mut call = Self::coll_call(
+            crate::collation::COMPARE_FN,
+            &Self::keyed_value(l),
+            collation,
+        );
+        if let Some(N::FuncCall(f)) = call.node.as_mut() {
+            f.args.push(Self::keyed_value(r));
+        }
+        call
+    }
+
+    /// `__coll_extreme('collation', which, values)`: the least or greatest
+    /// of an array's non-null texts by the collation's comparator, where a
+    /// key cannot stand for a value (RP-2116).
+    fn coll_extreme(
+        which: &str,
+        values: pg_query::protobuf::Node,
+        collation: &str,
+    ) -> pg_query::protobuf::Node {
+        let sconst = |v: &str| pg_query::protobuf::Node {
+            node: Some(N::AConst(pg_query::protobuf::AConst {
+                isnull: false,
+                location: -1,
+                val: Some(a_const::Val::Sval(pg_query::protobuf::String {
+                    sval: v.to_string(),
+                })),
+            })),
+        };
+        pg_query::protobuf::Node {
+            node: Some(N::FuncCall(Box::new(pg_query::protobuf::FuncCall {
+                funcname: vec![pg_query::protobuf::Node {
+                    node: Some(N::String(pg_query::protobuf::String {
+                        sval: crate::collation::EXTREME_FN.into(),
+                    })),
+                }],
+                args: vec![sconst(collation), sconst(which), values],
+                funcformat: pg_query::protobuf::CoercionForm::CoerceExplicitCall as i32,
+                location: -1,
+                ..Default::default()
+            }))),
+        }
+    }
+
+    /// `min(arg)` / `max(arg)` under a collation that orders by its
+    /// comparator: the extreme of `array_agg(arg)`, over the same window
+    /// when there is one (RP-2116).
+    fn coll_extreme_agg(
+        &mut self,
+        f: &pg_query::protobuf::FuncCall,
+        which: &str,
+        arg: &pg_query::protobuf::Node,
+        collation: &str,
+    ) -> Result<pg_query::protobuf::Node> {
+        let bare = match arg.node.as_ref() {
+            Some(N::CollateClause(cc)) => cc.arg.as_deref().unwrap_or(arg),
+            _ => arg,
+        };
+        let mut agg = f.clone();
+        agg.funcname = vec![pg_query::protobuf::Node {
+            node: Some(N::String(pg_query::protobuf::String {
+                sval: "array_agg".into(),
+            })),
+        }];
+        agg.args = vec![Self::cast_to(bare, "text")];
+        if let Some(w) = agg.over.as_deref_mut() {
+            self.window(w)?;
+        }
+        let values = pg_query::protobuf::Node {
+            node: Some(N::FuncCall(Box::new(agg))),
+        };
+        Ok(Self::coll_extreme(which, values, collation))
+    }
+
+    fn int_const(v: i32) -> pg_query::protobuf::Node {
+        pg_query::protobuf::Node {
+            node: Some(N::AConst(pg_query::protobuf::AConst {
+                isnull: false,
+                location: -1,
+                val: Some(a_const::Val::Ival(pg_query::protobuf::Integer { ival: v })),
+            })),
+        }
+    }
+
     fn coll_call(
         function: &str,
         node: &pg_query::protobuf::Node,
@@ -1681,7 +1779,15 @@ impl Rewriter<'_> {
                     // over no rows too (RP-820).
                     return Err(crate::collation::indeterminate());
                 } else if let Some((collation, _)) = self.coll_of(key) {
-                    sb.node = Some(Box::new(Self::coll_key(key, &collation)));
+                    // A libc collation on Windows is compared, not keyed
+                    // (RP-2116).
+                    sb.node = Some(Box::new(
+                        if crate::collation::orders_by_comparator(&collation) {
+                            Self::coll_call(crate::collation::COMPARATOR_KEY, key, &collation)
+                        } else {
+                            Self::coll_key(key, &collation)
+                        },
+                    ));
                     self.changed = true;
                 } else if let Some(key) = sb.node.as_deref_mut() {
                     self.expr(key)?;
@@ -1823,7 +1929,33 @@ impl Rewriter<'_> {
                             self.changed = true;
                             return Ok(());
                         }
-                        let (nl, nr) = if self.array_of(l) || self.array_of(r) {
+                        let arrays = self.array_of(l) || self.array_of(r);
+                        // A libc collation on Windows is compared, not
+                        // keyed: `l < r` is `__coll_compare(l, r) < 0`
+                        // (RP-2116). Equality of two texts is the bytes',
+                        // above; of two arrays it is `array_eq`'s, here.
+                        if crate::collation::orders_by_comparator(&collation) {
+                            let call = if arrays {
+                                Self::coll_compare(
+                                    &self.coll_array_side(l, &collation),
+                                    &self.coll_array_side(r, &collation),
+                                    &collation,
+                                )
+                            } else {
+                                Self::coll_compare(
+                                    &self.coll_side_against(l, r, &collation),
+                                    &self.coll_side_against(r, l, &collation),
+                                    &collation,
+                                )
+                            };
+                            if let Some(N::AExpr(e)) = node.node.as_mut() {
+                                e.lexpr = Some(Box::new(call));
+                                e.rexpr = Some(Box::new(Self::int_const(0)));
+                            }
+                            self.changed = true;
+                            return Ok(());
+                        }
+                        let (nl, nr) = if arrays {
                             (
                                 self.coll_array_side(l, &collation),
                                 self.coll_array_side(r, &collation),
@@ -2527,6 +2659,13 @@ impl Rewriter<'_> {
                     return Ok(());
                 }
                 if let Some((collation, _)) = self.coll_of(arg) {
+                    if crate::collation::orders_by_comparator(&collation) {
+                        let which = name.as_deref().unwrap_or_default().to_string();
+                        let (f, arg) = ((**f).clone(), arg.clone());
+                        *node = self.coll_extreme_agg(&f, &which, &arg, &collation)?;
+                        self.changed = true;
+                        return Ok(());
+                    }
                     let call = windowed(self, Self::coll_keyv(arg, &collation))?;
                     *node = Self::typed_value(Self::coll_value(call), &collation);
                     self.changed = true;
@@ -2542,6 +2681,13 @@ impl Rewriter<'_> {
             if matches!(name.as_deref(), Some("min" | "max")) && f.over.is_none() {
                 if let [arg] = f.args.as_slice() {
                     if let Some((collation, _)) = self.coll_of(arg) {
+                        if crate::collation::orders_by_comparator(&collation) {
+                            let which = name.as_deref().unwrap_or_default().to_string();
+                            let (f, arg) = ((**f).clone(), arg.clone());
+                            *node = self.coll_extreme_agg(&f, &which, &arg, &collation)?;
+                            self.changed = true;
+                            return Ok(());
+                        }
                         let mut agg = (**f).clone();
                         agg.args = vec![Self::coll_keyv(arg, &collation)];
                         let call = pg_query::protobuf::Node {
@@ -2593,6 +2739,33 @@ impl Rewriter<'_> {
         if let Some(N::MinMaxExpr(m)) = node.node.as_ref() {
             let args: Vec<&pg_query::protobuf::Node> = m.args.iter().collect();
             if let Some(collation) = self.coll_between(&args)? {
+                if crate::collation::orders_by_comparator(&collation) {
+                    // GREATEST / LEAST by the comparator (RP-2116).
+                    let which = if m.op == pg_query::protobuf::MinMaxOp::IsGreatest as i32 {
+                        "max"
+                    } else {
+                        "min"
+                    };
+                    let elements = m
+                        .args
+                        .iter()
+                        .map(|a| match a.node.as_ref() {
+                            Some(N::CollateClause(cc)) => {
+                                Self::cast_to(cc.arg.as_deref().unwrap_or(a), "text")
+                            }
+                            _ => Self::cast_to(a, "text"),
+                        })
+                        .collect();
+                    let values = pg_query::protobuf::Node {
+                        node: Some(N::AArrayExpr(pg_query::protobuf::AArrayExpr {
+                            elements,
+                            location: -1,
+                        })),
+                    };
+                    *node = Self::coll_extreme(which, values, &collation);
+                    self.changed = true;
+                    return Ok(());
+                }
                 let mut mm = (**m).clone();
                 mm.args = m
                     .args
