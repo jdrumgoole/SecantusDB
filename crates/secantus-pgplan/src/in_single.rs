@@ -203,12 +203,38 @@ fn row_comparison(e: &AExpr, left: &RowExpr, right: &RowExpr) -> Option<Node> {
     if left.args.len() != right.args.len() || left.args.is_empty() {
         return None;
     }
+    // A pair of rows nested in the rows is one comparison of records
+    // (`record_eq`), `make_row_comparison_op` not recursing: its right row
+    // is marked by a cast to `record`, the type it has, so that it is not
+    // expanded again (RP-1961).
+    let record = |r: &Node| Node {
+        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+            arg: Some(Box::new(r.clone())),
+            type_name: Some(pg_query::protobuf::TypeName {
+                names: vec![Node {
+                    node: Some(N::String(pg_query::protobuf::String {
+                        sval: "record".into(),
+                    })),
+                }],
+                typemod: -1,
+                location: -1,
+                ..Default::default()
+            }),
+            location: -1,
+        }))),
+    };
     let column = |l: &Node, r: &Node| Node {
         node: Some(N::AExpr(Box::new(AExpr {
             kind: AExprKind::AexprOp as i32,
             name: e.name.clone(),
             lexpr: Some(Box::new(l.clone())),
-            rexpr: Some(Box::new(r.clone())),
+            rexpr: Some(Box::new(
+                if row_of(Some(l)).is_some() && row_of(Some(r)).is_some() {
+                    record(r)
+                } else {
+                    r.clone()
+                },
+            )),
             location: e.location,
         }))),
     };

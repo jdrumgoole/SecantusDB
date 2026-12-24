@@ -38,6 +38,8 @@ fn family(ty: &str) -> Option<&'static str> {
         "bpchar" => "bpchar",
         "bool" => "bool",
         "date" | "timestamp" | "timestamptz" => "datetime",
+        // `record_ops`: a row compared by `record_eq` (RP-1961).
+        "record" => "record",
         _ => return None,
     })
 }
@@ -73,6 +75,7 @@ fn side_type(n: &PNode, def: &TableDef) -> Option<String> {
             base(&col.pg_type)
         }
         N::TypeCast(tc) => base(&crate::type_name_of(tc.type_name.as_ref()?)),
+        N::RowExpr(_) => "record".into(),
         N::AConst(c) => match c.val.as_ref()? {
             _ if c.isnull => return None,
             a_const::Val::Ival(_) => "int4".into(),
@@ -178,6 +181,28 @@ fn expr_key(n: &PNode) -> String {
 /// A constant side of type `ty` (an untyped literal resolved to it), with
 /// the node that prints it as that type's Const.
 fn constant(n: &PNode, ty: &str) -> Option<Member> {
+    // A row of constants is the record Const `eval_const_expressions`
+    // folds it to (RP-1961), one member per value.
+    if ty == "record" {
+        let row = match n.node.as_ref()? {
+            N::RowExpr(_) => true,
+            N::TypeCast(tc) => matches!(
+                tc.arg.as_deref().and_then(|a| a.node.as_ref()),
+                Some(N::RowExpr(_))
+            ),
+            _ => false,
+        };
+        if !row || reads_row(n) || opaque(n) {
+            return None;
+        }
+        let value = crate::const_value(n, &[]).ok()?;
+        crate::record_fields(&value)?;
+        return Some(Member {
+            key: format!("const record {value:?}"),
+            node: n.clone(),
+            value: Some(value),
+        });
+    }
     let folded = |n: &PNode| -> bool {
         let mut leaf = n;
         while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
@@ -239,6 +264,17 @@ fn constant(n: &PNode, ty: &str) -> Option<Member> {
 
 /// Do two constants of one family compare equal under its `=`?
 fn equal_constants(a: &Bson, b: &Bson, family: &str) -> Option<bool> {
+    // Two records compare by `record_eq`, which checks each field pair it
+    // reaches; one it cannot compare is left unmodelled.
+    if family == "record" {
+        let (fa, fb) = (crate::record_fields(a)?, crate::record_fields(b)?);
+        let (ta, tb) = (crate::record_field_types(a), crate::record_field_types(b));
+        let types = ta.as_deref().zip(tb.as_deref());
+        return match crate::record_compare("=", fa, fb, true, types).ok()? {
+            Bson::Boolean(x) => Some(x),
+            _ => None,
+        };
+    }
     Some(match (a, b) {
         (Bson::String(x), Bson::String(y)) if family == "bpchar" => {
             x.trim_end_matches(' ') == y.trim_end_matches(' ')
@@ -365,6 +401,66 @@ fn build_classes(parts: &[PNode], def: &TableDef) -> Option<(Vec<Class>, Vec<boo
 pub(crate) fn conjuncts_modelled(parts: &[&PNode], def: &TableDef) -> bool {
     let owned: Vec<PNode> = parts.iter().map(|p| (*p).clone()).collect();
     build_classes(&owned, def).is_some()
+}
+
+/// A single-relation SELECT's classes of rows holding two record
+/// constants, as planning folds them: `generate_base_implied_equalities_const`
+/// runs `record_eq` over the constants, which checks each field pair it
+/// reaches, so two `unknown` fields are 42883 `could not identify an
+/// equality operator for type unknown` however many rows the scan would
+/// meet; and two unequal ones gate the plan, `One-Time Filter: false`,
+/// no row compared (RP-1961). `Ok(true)` for such a gate.
+pub(crate) fn record_class_gate(
+    query: &N,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> crate::Result<bool> {
+    let N::SelectStmt(s) = query else {
+        return Ok(false);
+    };
+    let ([item], Some(where_clause)) = (s.from_clause.as_slice(), s.where_clause.as_deref()) else {
+        return Ok(false);
+    };
+    let Some(N::RangeVar(rv)) = item.node.as_ref() else {
+        return Ok(false);
+    };
+    let Some(def) = lookup(&rv.relname) else {
+        return Ok(false);
+    };
+    fn flatten(n: &PNode, out: &mut Vec<PNode>) {
+        match n.node.as_ref() {
+            Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => {
+                for a in &b.args {
+                    flatten(a, out);
+                }
+            }
+            _ => out.push(n.clone()),
+        }
+    }
+    let mut parts = Vec::new();
+    flatten(where_clause, &mut parts);
+    let Some((classes, _)) = build_classes(&parts, &def) else {
+        return Ok(false);
+    };
+    let mut gated = false;
+    for c in classes.iter().filter(|c| c.family == "record") {
+        let mut constants = c.members.iter().filter_map(|m| m.value.as_ref());
+        let Some(first) = constants.next() else {
+            continue;
+        };
+        for v in constants {
+            let (Some(fa), Some(fb)) = (crate::record_fields(v), crate::record_fields(first))
+            else {
+                continue;
+            };
+            let (ta, tb) = (
+                crate::record_field_types(v),
+                crate::record_field_types(first),
+            );
+            let equal = crate::record_compare("=", fa, fb, true, ta.as_deref().zip(tb.as_deref()))?;
+            gated |= equal == Bson::Boolean(false);
+        }
+    }
+    Ok(gated)
 }
 
 /// The clauses `generate_base_implied_equalities` leaves a single-relation

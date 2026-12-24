@@ -822,6 +822,23 @@ leaves.** Closes RP-1971, and with it RP-1820, RP-1986 and RP-1807.
   Output lists), a range or LIKE over an ICU column (RP-1806), and a
   join's Sort under a LIMIT, or by two keys (unpriced).
 
+**PR 30 (2026-12-24): a row compared within a row is one `record_eq`.**
+Closes RP-1961.
+- `make_row_comparison_op` resolves each pair with `make_op`, so a pair
+  of two rows is one `record_eq` / `record_cmp`, never expanded again. A
+  row of constants is the record Const `eval_const_expressions` folds it
+  to, printed through `record_out`'s quoting; a row reading the relation
+  prints as `ROW(...)`. `cost_qual_eval_walker` charges a
+  RowCompareExpr an operator a pair and a RowExpr nothing, and
+  `order_qual_clauses` sorts by that.
+- Found by its probes and fixed with it: executed, the inner pair
+  compared column by column, so it raised none of `record_eq`'s field
+  checks (42804 for two types, 42883 for `unknown`) and took two NULL
+  fields as unknown rather than equal. And a class of `record_ops` was
+  not modelled: two record constants in one equivalence class are
+  compared while planning, a `false` gate when unequal and `record_eq`'s
+  error when a field pair cannot be compared.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
