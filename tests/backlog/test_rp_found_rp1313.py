@@ -8,6 +8,8 @@ cluster in C.UTF-8 (2026-12-01), over 2,000 analysed rows.
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import uuid
 from collections.abc import Iterator
 
@@ -432,17 +434,184 @@ def test_a_materialized_ctes_scan_prints_its_filter(dsn: str) -> None:
     assert plan[3:] == ["          Filter: (b >= 1900)"]
 
 
-@pytest.mark.backlog("RP-1593")
-def test_explain_prints_a_bound_parameters_filter(dsn: str) -> None:
+def _explain_bound(dsn: str, setup: list[str], query: str, params: object) -> list[str]:
+    """`query`'s EXPLAIN sent with `params` bound (psycopg's extended
+    protocol), over a table `{t}` made by `setup` and analysed; the table
+    is shown as `a`."""
     t = f"bp_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as c:
-        c.execute(f"create table {t} (c char(5), b int)")
         try:
-            q = f"explain (costs off) select b from {t} where c >= %s"
-            plan = [r[0] for r in c.execute(q, ("x19  ",)).fetchall()]
+            for stmt in setup:
+                c.execute(stmt.format(t=t))
+            c.execute(f"analyze {t}")
+            lines = [r[0] for r in c.execute(query.format(t=t), params).fetchall()]
         finally:
-            c.execute(f"drop table {t}")
-    assert plan == [f"Seq Scan on {t}", "  Filter: (c >= 'x19  '::bpchar)"]
+            c.execute(f"drop table if exists {t}")
+    return [line.replace(t, "a") for line in lines]
+
+
+_BOUND = [
+    "create table {t} (c char(5), b int, t text, n numeric, d date)",
+    "insert into {t} select 'x'||i, i, 't'||i, i, date '2020-01-01' + i"
+    " from generate_series(1, 2000) i",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1593")
+@pytest.mark.parametrize(
+    ("query", "params", "plan"),
+    [
+        (
+            "(costs off) select b from {t} where c >= %s",
+            ("x19  ",),
+            ["Seq Scan on a", "  Filter: (c >= 'x19  '::bpchar)"],
+        ),
+        (
+            "(costs off) select b from {t} where b = %s",
+            (5,),
+            ["Seq Scan on a", "  Filter: (b = '5'::smallint)"],
+        ),
+        (
+            "(costs off) select b from {t} where t = %s and b > %s",
+            ("t5", 3),
+            ["Seq Scan on a", "  Filter: ((b > '3'::smallint) AND (t = 't5'::text))"],
+        ),
+        (
+            "(costs off) select b from {t} where n < %s",
+            (3,),
+            ["Seq Scan on a", "  Filter: (n < '3'::numeric)"],
+        ),
+        (
+            "(costs off) select b from {t} where b in (%s, %s)",
+            (3, 4),
+            ["Seq Scan on a", "  Filter: (b = ANY ('{3,4}'::integer[]))"],
+        ),
+        (
+            "(costs off) select b from {t} where t like %s",
+            ("t1%",),
+            ["Seq Scan on a", "  Filter: (t ~~ 't1%'::text)"],
+        ),
+        (
+            "(costs off) select b from {t} where d > %s",
+            ("2020-03-01",),
+            ["Seq Scan on a", "  Filter: (d > '2020-03-01'::date)"],
+        ),
+        (
+            "select b from {t} where c >= %s",
+            ("x19  ",),
+            [
+                "Seq Scan on a  (cost=0.00..40.00 rows=982 width=4)",
+                "  Filter: (c >= 'x19  '::bpchar)",
+            ],
+        ),
+        (
+            "select b from {t} where b < %s",
+            (30,),
+            ["Seq Scan on a  (cost=0.00..40.00 rows=29 width=4)", "  Filter: (b < '30'::smallint)"],
+        ),
+        (
+            "(costs off) select %s::int + b from {t} where b = 1",
+            (7,),
+            ["Seq Scan on a", "  Filter: (b = 1)"],
+        ),
+        (
+            "(costs off) select b from {t} where t = %s",
+            ("it's",),
+            ["Seq Scan on a", "  Filter: (t = 'it''s'::text)"],
+        ),
+        (
+            "(costs off) select b from {t} where t = %s or b is null",
+            (None,),
+            ["Seq Scan on a", "  Filter: (b IS NULL)"],
+        ),
+        (
+            "(costs off, verbose) select b, %s::text from {t} where b = %s",
+            ("q", 3),
+            ["Seq Scan on public.a", "  Output: b, 'q'::text", "  Filter: (a.b = '3'::smallint)"],
+        ),
+        (
+            "(analyze, costs off, timing off, summary off)"
+            " select b from {t} where b < %s and t > %s",
+            (50, "t3"),
+            [
+                "Seq Scan on a (actual rows=26 loops=1)",
+                "  Filter: ((b < '50'::smallint) AND (t > 't3'::text))",
+                "  Rows Removed by Filter: 1974",
+            ],
+        ),
+    ],
+)
+def test_explain_prints_a_bound_parameters_filter(
+    dsn: str, query: str, params: object, plan: list[str]
+) -> None:
+    """The unnamed statement's plan is a custom plan: each bound value is a
+    Const in its Param's place (`eval_const_expressions` with
+    `boundParams`), printed as a literal of its type, untyped where the
+    client sent none. PostgreSQL 15.20, a private C.UTF-8 cluster."""
+    assert _explain_bound(dsn, _BOUND, f"explain {query}", params) == plan
+
+
+_BOUND_TYPES = [
+    "create table {t} (b int, f float8, ok bool, ts timestamptz, by bytea, n numeric)",
+    "insert into {t} select i, i/3.0, i%2=0,"
+    " timestamptz '2020-01-01 00:00+00' + i * interval '1 hour',"
+    " ('\\x0' || (i%10))::bytea, i from generate_series(1, 200) i",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1593")
+@pytest.mark.parametrize(
+    ("where", "params", "filter_"),
+    [
+        ("ok = %s", (True,), "ok"),
+        ("f > %s", (12.5,), "(f > '12.5'::double precision)"),
+        ("n >= %s", (decimal.Decimal("10.50"),), "(n >= 10.50)"),
+        (
+            "ts < %s",
+            (datetime.datetime(2020, 1, 2, tzinfo=datetime.timezone.utc),),
+            "(ts < '2020-01-02 00:00:00+00'::timestamp with time zone)",
+        ),
+        ("by = %s", (b"\x05",), "(by = '\\x05'::bytea)"),
+        ("b = any(%s)", ([3, 4],), "(b = ANY ('{3,4}'::smallint[]))"),
+    ],
+)
+def test_a_bound_value_of_each_type_prints_as_its_constant(
+    dsn: str, where: str, params: object, filter_: str
+) -> None:
+    """Found working RP-1593: each type's value prints through its output
+    function, under its own type's label. PostgreSQL 15.20, with the
+    session's TimeZone UTC."""
+    plan = _explain_bound(
+        dsn,
+        ["set timezone = 'UTC'", *_BOUND_TYPES],
+        f"explain (costs off) select b from {{t}} where {where}",
+        params,
+    )
+    assert plan == ["Seq Scan on a", f"  Filter: {filter_}"]
+
+
+_INTS = ["create table {t} (b int, s int2)"]
+
+
+@pytest.mark.backlog_fixed("RP-1593")
+@pytest.mark.parametrize(
+    ("where", "folded"),
+    [
+        ("b in ('3'::smallint, '4'::smallint)", "(b = ANY ('{3,4}'::integer[]))"),
+        ("b in (3::smallint, 4::smallint)", "(b = ANY ('{3,4}'::integer[]))"),
+        ("b in (('3'::int2), ('4'::int2))", "(b = ANY ('{3,4}'::integer[]))"),
+        ("s in (3, 4)", "(s = ANY ('{3,4}'::integer[]))"),
+        ("b in ('3'::int8, 4)", "(b = ANY ('{3,4}'::bigint[]))"),
+        ("b in (3, '4'::smallint, 5)", "(b = ANY ('{3,4,5}'::integer[]))"),
+        ("b = any(array['3'::smallint, '4'::smallint])", "(b = ANY ('{3,4}'::smallint[]))"),
+    ],
+)
+def test_an_in_list_of_cast_integers_is_one_array(dsn: str, where: str, folded: str) -> None:
+    """Found working RP-1593: an IN list's member cast to another integer
+    type is folded to its constant and coerced to the list's type, as
+    `eval_const_expressions` folds the ArrayExpr. PostgreSQL 15.20."""
+    got = _explain(dsn, {"a": _INTS}, f"(costs off) select b from {{a}} where {where}")
+    assert got == ["Seq Scan on a", f"  Filter: {folded}"]
 
 
 @pytest.mark.backlog("RP-1594")

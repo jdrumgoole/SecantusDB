@@ -6638,8 +6638,12 @@ pub fn explain_conjuncts_ranked(
                 .map(|(p, (text, _))| qual_cost(p, text, &types))
                 .collect();
             let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
-            let (restrict, order) =
-                qual_permutations(&parts, &texts, &types).unwrap_or_else(|| {
+            // Clauses the equivalence classes derived share their members
+            // by construction (`crate::equivclass`).
+            let parts_ref: Vec<&Node> = parts.iter().map(|p| &**p).collect();
+            let derived = crate::equivclass::conjuncts_modelled(&parts_ref, def);
+            let (restrict, order) = qual_permutations_of(&parts, &texts, &types, derived)
+                .unwrap_or_else(|| {
                     let written: Vec<usize> = (0..printed.len()).collect();
                     (written.clone(), written)
                 });
@@ -6817,6 +6821,18 @@ fn qual_permutations(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
+    qual_permutations_of(parts, texts, types, false)
+}
+
+/// [`qual_permutations`]; with `derived`, the clauses are the ones
+/// `generate_base_implied_equalities` left (`crate::equivclass`), whose
+/// classes share members by construction rather than merging unmodelled.
+fn qual_permutations_of(
+    parts: &[std::borrow::Cow<'_, Node>],
+    texts: &[&str],
+    types: &dyn Fn(&str) -> Option<String>,
+    derived: bool,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut keyed = Vec::with_capacity(texts.len());
     // Each class member's key, and whether it is a member of an equality
     // with no constant, whose keys hold no location: a class sharing a
@@ -6832,7 +6848,7 @@ fn qual_permutations(
                         || ((no_constant || *other) && without_locations(k) == without_locations(m))
                 })
             };
-            if c.iter().any(shared) {
+            if !derived && c.iter().any(shared) {
                 return None;
             }
             classes.extend(c.iter().map(|m| (m.clone(), no_constant)));
@@ -8179,14 +8195,16 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
             let tn = tc.type_name.as_ref()?;
             let member = base_type(&crate::type_name_of(tn));
             if member != elem || crate::declared_typmod_public(tn) >= 0 {
-                // A member cast to another string type is folded to its
-                // constant, then coerced to the array's element type:
-                // `c in ('x19'::varchar, 'x2'::varchar)` over a `char(5)`
-                // is `'{x19,x2}'::bpchar[]` (PostgreSQL 15.20).
+                // A member cast to another string or integer type is
+                // folded to its constant, then coerced to the array's
+                // element type: `c in ('x19'::varchar, 'x2'::varchar)` over
+                // a `char(5)` is `'{x19,x2}'::bpchar[]`, and `b in
+                // ('3'::smallint, 4)` over an integer `'{3,4}'::integer[]`
+                // (PostgreSQL 15.20).
                 if length.is_some() {
                     return None;
                 }
-                let folded = folded_string_cast(item, &member)?;
+                let folded = folded_cast_member(item, &member)?;
                 out.extend(coerce_folded(vec![folded], &member, elem)?);
                 continue;
             }
@@ -8244,20 +8262,16 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
     Some(out)
 }
 
-/// Folded array members of type `from` coerced to `to`, an operator's input
-/// type, as the coercion's constant folds them: the same text for an
-/// integer read as a numeric, a `varchar` relabelled to `text`, and a
-/// `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for a coercion not
-/// reproduced here.
-/// A chain of casts to string types over a non-null string literal, as
-/// the constant of type `ty` it folds to (`eval_const_expressions`), each
-/// cast's modifier applied; `None` for any other shape.
-fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
-    const STRINGS: &[&str] = &["bpchar", "varchar", "text"];
+/// A chain of casts to string or integer types over a non-null string or
+/// integer literal, as the constant of type `ty` it folds to
+/// (`eval_const_expressions`), each cast's modifier applied: `'3'::int2`
+/// is `3`. `None` for any other shape.
+fn folded_cast_member(n: &Node, ty: &str) -> Option<Option<String>> {
+    const FOLDED: &[&str] = &["bpchar", "varchar", "text", "int2", "int4", "int8"];
     let mut leaf = n;
     while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
         let tn = tc.type_name.as_ref()?;
-        if !STRINGS.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+        if !FOLDED.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
             return None;
         }
         leaf = tc.arg.as_deref()?;
@@ -8265,20 +8279,28 @@ fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
     let Some(N::AConst(c)) = leaf.node.as_ref() else {
         return None;
     };
-    if c.isnull || !STRINGS.contains(&ty) || !matches!(c.val, Some(Val::Sval(_))) {
+    if c.isnull || !FOLDED.contains(&ty) || !matches!(c.val, Some(Val::Sval(_) | Val::Ival(_))) {
         return None;
     }
     match crate::const_value(n, &[]).ok()? {
-        bson::Bson::String(s) => Some(Some(s)),
+        bson::Bson::String(s) if matches!(ty, "bpchar" | "varchar" | "text") => Some(Some(s)),
+        bson::Bson::Int32(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
+        bson::Bson::Int64(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
         _ => None,
     }
 }
 
+/// Folded array members of type `from` coerced to `to`, an operator's input
+/// type, as the coercion's constant folds them: the same text for an
+/// integer read as a wider integer or a numeric, a `varchar` relabelled to
+/// `text`, and a `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for
+/// a coercion not reproduced here.
 fn coerce_folded(values: Vec<Option<String>>, from: &str, to: &str) -> Option<Vec<Option<String>>> {
     let convert = |v: &str| -> Option<String> {
         Some(match (from, to) {
             _ if from == to => v.to_string(),
             ("int2" | "int4" | "int8", "numeric" | "int8")
+            | ("int2", "int4")
             | ("varchar", "text")
             | ("varchar" | "text", "bpchar") => v.to_string(),
             // `rtrim1`: a `char(n)` read as a string loses its blanks.
@@ -9825,14 +9847,32 @@ mod inlined_concat {
         );
     }
 
-    /// Two classes sharing a member merge (`process_equivalence`), whose
-    /// clauses are not modelled: kept as written.
+    /// Two classes sharing a member merge (`process_equivalence`), and
+    /// the class's constant fixes each other member
+    /// (`generate_base_implied_equalities_const`, `crate::equivclass`):
+    /// `((a * 2) = 5) AND ((a + 1) = 5)`, as PostgreSQL 15.20 filters.
     #[test]
-    fn classes_sharing_a_member_keep_their_order() {
+    fn classes_sharing_a_member_are_one_class() {
+        let def = TableDef::new(
+            "e",
+            vec![
+                Column::new("a", "int4", false),
+                Column::new("b", "text", false),
+            ],
+        );
+        let p = pg_query::parse("select * from e where a * 2 = a + 1 and a + 1 = 5").unwrap();
+        let mut query = p.protobuf.stmts[0].stmt.clone().unwrap().node.unwrap();
+        let lookup = |_: &str| Some(def.clone());
         assert_eq!(
-            conjuncts("a * 2 = a + 1 and a + 1 = 5"),
+            crate::equivclass::reduce_const_classes(&mut query, &lookup),
+            Some(0)
+        );
+        let N::SelectStmt(s) = &query else { panic!() };
+        assert_eq!(
+            explain_conjuncts(s.where_clause.as_deref().unwrap(), &def)
+                .map(|got| got.into_iter().map(|(t, _)| t).collect::<Vec<_>>()),
             Some(vec![
-                "((a * 2) = (a + 1))".to_string(),
+                "((a * 2) = 5)".to_string(),
                 "((a + 1) = 5)".to_string(),
             ])
         );
@@ -11297,7 +11337,7 @@ pub fn explain_verbose_join(
                 .flatten()
                 .filter(|c| {
                     column_equals_constant(c)
-                        .and_then(&resolve)
+                        .and_then(resolve)
                         .is_some_and(|k| on_equalities.iter().any(|(x, y)| *x == k || *y == k))
                 });
             let part: &Node = commuted.as_ref().unwrap_or(part);
@@ -11318,7 +11358,7 @@ pub fn explain_verbose_join(
             let keyed = commuted_constant_equality(part);
             let keyed: &Node = keyed.as_ref().unwrap_or(part);
             if carries(i) {
-                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(&resolve) {
+                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(resolve) {
                     let text = print(keyed, i, true)?;
                     // The key bare, or a varchar's cast to text.
                     let forms = [("", ""), ("(", ")::text")];
@@ -12070,12 +12110,12 @@ pub fn explain_verbose_chain(
             // rebuilt with the key on the left (RP-1137).
             let commuted = commuted_constant_equality(part).filter(|c| {
                 column_equals_constant(c)
-                    .and_then(&resolve)
+                    .and_then(resolve)
                     .is_some_and(|k| ecs.iter().any(|e| e.len() > 1 && e.contains(&k)))
             });
             let part: &Node = commuted.as_ref().unwrap_or(part);
             let plain = print(part, i, true)?;
-            if let Some(key) = column_equals_constant(part).and_then(&resolve) {
+            if let Some(key) = column_equals_constant(part).and_then(resolve) {
                 if let (Some(ec), Some(rest)) = (
                     ecs.iter().position(|e| e.contains(&key)),
                     plain.strip_prefix(&format!("({} = ", q(&key.1))),

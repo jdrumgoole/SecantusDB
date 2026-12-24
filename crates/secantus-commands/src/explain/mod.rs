@@ -4934,7 +4934,7 @@ fn sbe_front(
                     | "$limit",
                 ) => true,
                 Some("$project" | "$unset") => front_keeps || shape::is_exclusion_stage(st),
-                Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
+                Some("$match") => st.get_document("$match").is_ok_and(reads_joined),
                 // An `$unwind` of a path no join wrote stays a classic
                 // stage behind the `$cursor`; one of a joined array is
                 // absorbed into the `$lookup` (RM-827).
