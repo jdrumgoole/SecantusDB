@@ -76,6 +76,14 @@ pub enum WhereClause {
     /// no plain index are of, costing the cast and the operator. Made from
     /// a comparison by [`coerced_columns`].
     Coerced(String, crate::colstats::Op, String),
+    /// `col IN (...)` (`true`) or `col NOT IN (...)` of this many
+    /// constants whose common type PostgreSQL casts the column to
+    /// (`transformAExprIn`, `select_common_type`: `a in (3.0, 3.5)` over
+    /// an integer `a` is `(a)::numeric = ANY ('{3.0,3.5}'::numeric[])`),
+    /// the type named: a ScalarArrayOpExpr over an expression with no
+    /// statistics, costing the cast and half an operator an element. Made
+    /// from an IN list by [`coerced_columns`] (RP-1937).
+    CoercedIn(String, usize, bool, String),
 }
 
 /// The conjunction with each comparison of a boolean column with `true`
@@ -130,6 +138,8 @@ pub fn coerced_columns(
                     _ => WhereClause::Cmp(f, op, v),
                 }
             }
+            WhereClause::In(f, v) => coerced_list(f, v, true, type_of),
+            WhereClause::NotIn(f, v) => coerced_list(f, v, false, type_of),
             WhereClause::Or(arms) => WhereClause::Or(
                 arms.into_iter()
                     .map(|a| coerced_columns(a, type_of))
@@ -138,6 +148,37 @@ pub fn coerced_columns(
             c => c,
         })
         .collect()
+}
+
+/// `col IN (...)` (`any`) or `NOT IN` as [`coerced_columns`] leaves it: a
+/// [`WhereClause::CoercedIn`] where a numeric or float8 member makes the
+/// list's common type one PostgreSQL casts the column to.
+fn coerced_list(
+    f: String,
+    v: Vec<Bson>,
+    any: bool,
+    type_of: &dyn Fn(&str) -> Option<String>,
+) -> WhereClause {
+    // `select_common_type`: a float8 member wins over numeric.
+    let to = if v.iter().any(|x| matches!(x, Bson::Double(_))) {
+        Some("float8")
+    } else if v.iter().any(|x| matches!(x, Bson::Decimal128(_))) {
+        Some("numeric")
+    } else {
+        None
+    };
+    if let (Some(to), Some(column)) = (to, type_of(&f)) {
+        if crate::initplan::coercion(column.trim_start_matches("pg_catalog."), to)
+            == crate::Coercion::Column
+        {
+            return WhereClause::CoercedIn(f, v.len(), any, to.to_string());
+        }
+    }
+    if any {
+        WhereClause::In(f, v)
+    } else {
+        WhereClause::NotIn(f, v)
+    }
 }
 
 /// The conjunction a lowered WHERE holds (`lower_where`): `$and` arrays
@@ -454,6 +495,8 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
                 WhereClause::Cmp(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Param(_, _, coercion) => param_operators(*coercion),
                 WhereClause::Coerced(..) => param_operators(crate::Coercion::Column),
+                WhereClause::CoercedIn(_, n, ..) if *n >= crate::costsize::HASHED_SAOP => None,
+                WhereClause::CoercedIn(_, n, ..) => Some(1.0 + *n as f64 * 0.5),
                 WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
                 WhereClause::In(f, v) | WhereClause::NotIn(f, v) => {
                     Some(v.len() as f64 * 0.5 + computed(f))
@@ -823,6 +866,18 @@ pub fn conjunction(
                 let j = casts.iter().position(|&(k, t)| k == i && t == to)?;
                 cmps.push((&exprs[j], *op, exprs[j].non_const_sel(*op)));
             }
+            // `scalararraysel` of each element's operator over the cast
+            // column, an expression with no statistics.
+            WhereClause::CoercedIn(f, n, any, _) => {
+                let expr = colstats::Column {
+                    stats: None,
+                    unique: false,
+                    boolean: false,
+                    ..columns[at(f)?].clone()
+                };
+                let op = if *any { Op::Eq } else { Op::Ne };
+                others.push(scalararraysel(&vec![expr.non_const_sel(op); *n], op, *any));
+            }
             WhereClause::Param(_, _, Coercion::Unknown) => return None,
             WhereClause::Param(f, op, _) => {
                 let i = at(f)?;
@@ -968,6 +1023,10 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                     String::new(),
                     Qual::Filter(param_operators(Coercion::Column)?),
                 ),
+                WhereClause::CoercedIn(_, n, ..) if *n < crate::costsize::HASHED_SAOP => {
+                    (String::new(), Qual::Filter(1.0 + *n as f64 * 0.5))
+                }
+                WhereClause::CoercedIn(_, n, ..) => (String::new(), Qual::Hashed(1.0, *n)),
                 WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
                 WhereClause::ScalarArray(f, .., n) if index_qual(c).is_none() => {
                     (f.clone(), Qual::Filter(*n as f64 * 0.5))

@@ -610,6 +610,34 @@ fn immutable_call_of_constants(f: &pg_query::protobuf::FuncCall) -> bool {
         })
 }
 
+/// The Const an operator tree over constants folds to
+/// ([`crate::int_fold::folded_const_op`]), as a literal cast to its
+/// result type (`'v1'::text`, `'3.0'::numeric`); a boolean as
+/// [`const_node`]. `None` where the tree does not fold or its type is not
+/// resolved.
+fn folded_operator_const(n: &pg_query::protobuf::Node) -> Option<pg_query::protobuf::Node> {
+    let v = crate::int_fold::folded_const_op(n)?;
+    let t = crate::ruleutils::constant_expr_type(n)?;
+    if let Bson::Boolean(b) = v {
+        return Some(const_node(if b {
+            ConstQual::True
+        } else {
+            ConstQual::False
+        }));
+    }
+    let text = match &v {
+        Bson::String(s) => s.clone(),
+        v => crate::typeout::iso_output_text(v, &t),
+    };
+    Some(pg_query::protobuf::Node {
+        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+            arg: Some(Box::new(text_const(text))),
+            type_name: Some(crate::type_name_node(&t)),
+            location: -1,
+        }))),
+    })
+}
+
 fn int_const(v: i32) -> pg_query::protobuf::Node {
     pg_query::protobuf::Node {
         node: Some(N::AConst(pg_query::protobuf::AConst {
@@ -641,6 +669,20 @@ pub(crate) fn fold_calls(n: &mut pg_query::protobuf::Node) -> Result<bool> {
     use pg_query::protobuf::a_const::Val;
     let mut changed = false;
     walk_expr(n, &mut |x| {
+        // `simplify_function` of an operator: an immutable operator of the
+        // folded types over constants is run, and its result is the
+        // constant (`1.5 * 2` is `3.0`, `'v' || '1'` is `'v1'::text`,
+        // RP-1937). Integer arithmetic keeps its own fold (`int_fold`,
+        // RP-1391).
+        if matches!(x.node.as_ref(), Some(N::AExpr(_)))
+            && crate::int_fold::folded_int_op(x).is_none()
+        {
+            if let Some(folded) = folded_operator_const(x) {
+                *x = folded;
+                changed = true;
+                return Ok(());
+            }
+        }
         match x.node.as_mut() {
             Some(N::CoalesceExpr(c)) => {
                 let mut kept = Vec::new();

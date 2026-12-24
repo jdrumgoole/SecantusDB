@@ -23378,6 +23378,271 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: (b = 'v1'::text)",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (C.UTF-8), working
+    # RP-1937: `eval_const_expressions` folds an operator over constants,
+    # and what its probes found beside it.
+    "a concatenation of an integer constant is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where 1 || 'x' = b",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: ('1x'::text = b)",
+        ],
+    ),
+    "a concatenation of a boolean constant is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where true || 'x' = b",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: ('truex'::text = b)",
+        ],
+    ),
+    "a numeric division of constants is folded at its scale": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 1.5 / 3",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < 0.50000000000000000000)",
+        ],
+    ),
+    "a float8 product of constants is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::float8 < 2.5::float8 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::double precision < '5'::double precision)",
+        ],
+    ),
+    "a negative numeric constant folded is quoted": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < -1.5 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < '-3.0'::numeric)",
+        ],
+    ),
+    "a power of constants is a float8 constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a = 2 ^ 3",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((a)::double precision = '8'::double precision)",
+        ],
+    ),
+    "a chain of concatenations is one constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b = 'v' || 1 || 'x'",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (b = 'v1x'::text)",
+        ],
+    ),
+    "a comparison of constants folds to true and goes": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where (a > 1) = (2 < 3)",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=999 width=7)",
+            "  Filter: (a > 1)",
+        ],
+    ),
+    "a constant subtree beside a column is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 1.5 * 2 + a",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < (3.0 + (a)::numeric))",
+        ],
+    ),
+    "a numeric constant folded beside a column cast with a modifier": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::numeric(10,2) < 1.25 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=333 width=7)",
+            "  Filter: ((a)::numeric(10,2) < 2.50)",
+        ],
+    ),
+    "a concatenation of a numeric constant keeps its scale": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b < 'v' || 2.50",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=300 width=7)",
+            "  Filter: (b < 'v2.50'::text)",
+        ],
+    ),
+    "a char constant concatenated loses its blanks": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b = 'x'::char(3) || 'y'",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (b = 'xy'::text)",
+        ],
+    ),
+    "a folded member of an in list is one array constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (1.5 * 2, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=10 width=7)",
+            "  Filter: ((a)::numeric = ANY ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "a float4 product with an integer is a float8 constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::float4 < 1.5::float4 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::real < '3'::double precision)",
+        ],
+    ),
+    "a numeric remainder of constants is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 7.0 % 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < 1.0)",
+        ],
+    ),
+    "an integer column in a list of numerics is cast": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (3.0, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=10 width=7)",
+            "  Filter: ((a)::numeric = ANY ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "an integer column not in a list of numerics is cast": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a not in (3.0, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=990 width=7)",
+            "  Filter: ((a)::numeric <> ALL ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "an integer column in a list with a float8 is cast to float8": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (3.0, 3.5::float8)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=10 width=7)",
+            "  Filter: ((a)::double precision = ANY ('{3,3.5}'::double precision[]))",
+        ],
+    ),
+    "a cast integer in list beside a text equality": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (3, 3.5) and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "  Filter: ((b = 'v1'::text) AND ((a)::numeric = ANY ('{3,3.5}'::numeric[])))",
+        ],
+    ),
+    "a cast integer in list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (1.5 * 2, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=45 width=7)",
+            "  Filter: ((a)::numeric = ANY ('{3.0,4.5,5.5,6.5,7.5,8.5,9.5,10.5,11.5}'::numeric[]))",
+        ],
+    ),
+    "a cast integer not in list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a not in (3.0, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=955 width=7)",
+            "  Filter: ((a)::numeric <> ALL"
+            " ('{3.0,4.5,5.5,6.5,7.5,8.5,9.5,10.5,11.5}'::numeric[]))",
+        ],
+    ),
+    "a column cast with a modifier costs its length coercion": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::numeric(10,2) < 2.50",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=333 width=7)",
+            "  Filter: ((a)::numeric(10,2) < 2.50)",
+        ],
+    ),
+    "a column cast with a modifier in a list": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::numeric(10,2) in (3.0, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=10 width=7)",
+            "  Filter: ((a)::numeric(10,2) = ANY ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "a column cast to a varchar with a modifier": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::varchar(3) = '12'",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=5 width=7)",
+            "  Filter: (((a)::character varying(3))::text = '12'::text)",
+        ],
+    ),
+    "a text column cast to a char with a modifier": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b::char(3) = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((b)::character(3) = 'v1'::bpchar)",
+        ],
+    ),
+    "an expression in a list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a + 0 in (1,2,3,4,5,6,7,8,9)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=45 width=7)",
+            "  Filter: ((a + 0) = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[]))",
+        ],
+    ),
+    "an expression not in a list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a + 0 not in (1,2,3,4,5,6,7,8,9)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=955 width=7)",
+            "  Filter: ((a + 0) <> ALL ('{1,2,3,4,5,6,7,8,9}'::integer[]))",
+        ],
+    ),
+    "a cast column in a list of nine strings is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::text in ('1','2','3','4','5','6','7','8','9')",
+        [
+            "Seq Scan on e  (cost=0.02..25.02 rows=45 width=7)",
+            "  Filter: ((a)::text = ANY ('{1,2,3,4,5,6,7,8,9}'::text[]))",
+        ],
+    ),
+    "an expression in a list of nine beside an equality": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a + 0 in (1,2,3,4,5,6,7,8,9) and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.02..25.02 rows=5 width=7)",
+            "  Filter: ((b = 'v1'::text) AND ((a + 0) = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[])))",
+        ],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1241): the comparison is numeric's, `(k.a)::numeric`, which no index
     # on `k.a` serves.
@@ -32008,6 +32273,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1937",
         "RP-1934",
         "RP-1638",
         "RP-1778",

@@ -1572,6 +1572,12 @@ impl<'a> Printer<'a> {
                 self.buf.push_str(&text);
                 return Some(());
             }
+            // So is any other operator of the folded types over constants
+            // (`1.5 * 2` is `3.0`, `'v' || '1'` is `'v1'::text`, RP-1937).
+            if let Some(text) = self.folded_op_text(n, want) {
+                self.buf.push_str(&text);
+                return Some(());
+            }
         }
         if !want.is_empty() {
             // A domain coerced to its base is a RelabelType that prints.
@@ -1899,6 +1905,48 @@ impl<'a> Printer<'a> {
             text
         } else {
             format!("'{text}'::{}", display_type(t))
+        })
+    }
+
+    /// The constant an operator tree over constants folds to
+    /// ([`crate::int_fold::folded_const_op`]), coerced to `want` (its own
+    /// type when empty), as `get_const_expr` prints a Const of that type:
+    /// an `integer` bare unless negative, a `numeric` bare where it reads
+    /// as a float and is not negative, a `boolean` as `true` / `false`,
+    /// anything else quoted and labelled (`'v1'::text`, `'3'::double
+    /// precision`).
+    fn folded_op_text(&mut self, n: &Node, want: &str) -> Option<String> {
+        let v = crate::int_fold::folded_const_op(n)?;
+        let own = self.typ(n)?;
+        let t = if want.is_empty() {
+            own.clone()
+        } else {
+            want.to_string()
+        };
+        let v = if t == own {
+            v
+        } else {
+            crate::cast_value(v, &t).ok()?
+        };
+        if matches!(v, bson::Bson::Null) {
+            return None;
+        }
+        let text = match &v {
+            bson::Bson::String(s) => s.clone(),
+            v => crate::typeout::iso_output_text(v, &t),
+        };
+        let bare = match t.as_str() {
+            "int4" => !text.starts_with('-'),
+            "numeric" => {
+                text.starts_with(|c: char| c.is_ascii_digit()) && text.contains(['.', 'e', 'E'])
+            }
+            "bool" => return Some(text),
+            _ => false,
+        };
+        Some(if bare {
+            text
+        } else {
+            format!("{}::{}", simple_quote_literal(&text), display_type(&t))
         })
     }
 
@@ -6774,7 +6822,10 @@ fn folded_constant(n: &Node) -> bool {
     match n.node.as_ref() {
         Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
         Some(N::AArrayExpr(a)) => a.elements.iter().all(folded_constant),
-        Some(N::AExpr(_)) => crate::int_fold::folded_int_op(n).is_some(),
+        Some(N::AExpr(_)) => {
+            crate::int_fold::folded_int_op(n).is_some()
+                || crate::int_fold::folded_const_op(n).is_some()
+        }
         _ => false,
     }
 }
@@ -8222,6 +8273,9 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
             ("int4" | "int8" | "numeric", Val::Ival(v)) => v.ival.to_string(),
             ("int8", Val::Fval(f)) => f.fval.parse::<i64>().ok()?.to_string(),
             ("numeric", Val::Fval(f)) => numeric_text(&f.fval)?,
+            // A constant `eval_const_expressions` folded, `'3.0'::numeric`
+            // (`a in (1.5 * 2, 3.5)`, RP-1937).
+            ("numeric", Val::Sval(v)) => numeric_text(v.sval.trim())?,
             ("float8", Val::Ival(v)) => float8_text(v.ival.into()),
             ("float8", Val::Fval(f)) => float8_value(&f.fval)?,
             // A string read by the integer types' input functions, which
@@ -8501,6 +8555,21 @@ fn expr_node_printed_with(
     p.scopes.push(vec![def_rte(def)]);
     p.expr(n)?;
     Some(p.buf)
+}
+
+/// The analysed type of `n`, an expression over constants only (no
+/// relation in scope): the type of the Const `eval_const_expressions`
+/// folds it to.
+pub(crate) fn constant_expr_type(n: &Node) -> Option<String> {
+    let none_lookup = |_: &str| None;
+    let none_views = |_: &str| None;
+    let cat = Catalog {
+        lookup: &none_lookup,
+        view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
+    };
+    let mut p = Printer::new(&cat, 0);
+    p.typ(n)
 }
 
 /// The one range table entry of a relation `def` describes.

@@ -59961,6 +59961,14 @@ impl ExprQual {
                 return quals.into_iter().map(|(_, q)| (String::new(), q)).collect();
             }
         }
+        if let Some(ExprClause::ScalarArray { elements, .. }) = &self.clause {
+            if *elements >= costsize::HASHED_SAOP {
+                return vec![(
+                    String::new(),
+                    costsize::Qual::Hashed(f64::from(self.operators), *elements),
+                )];
+            }
+        }
         vec![(String::new(), costsize::Qual::Filter(self.cost_operators()))]
     }
 
@@ -59968,6 +59976,14 @@ impl ExprQual {
     /// elements half an operator each.
     pub fn cost_operators(&self) -> f64 {
         let elements = match &self.clause {
+            // Hashed (`MIN_ARRAY_SIZE_FOR_HASHED_SAOP`): a hash and a
+            // comparison a row, the table built at startup
+            // ([`Self::cost_quals`]).
+            Some(ExprClause::ScalarArray { elements, .. })
+                if *elements >= costsize::HASHED_SAOP =>
+            {
+                2.0
+            }
             Some(ExprClause::ScalarArray { elements, .. }) => *elements as f64 * 0.5,
             _ => 0.0,
         };
@@ -60591,7 +60607,7 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
         // CoerceViaIO), over its argument's own operators.
         N::TypeCast(tc) => {
             let tn = tc.type_name.as_ref()?;
-            if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
+            if !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
                 return None;
             }
             let Some(N::String(name)) = tn.names.last()?.node.as_ref() else {
@@ -60599,8 +60615,57 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             };
             pgtypes::oid_of_name(&name.sval)?;
             let ty = builtin_type_name(&name.sval)?;
-            let arg = tc.arg.as_deref()?;
-            let arg = expr_side(arg, def)?;
+            let arg_node = tc.arg.as_deref()?;
+            let arg = expr_side(arg_node, def)?;
+            // A modifier is applied by the type's length coercion function
+            // (`coerce_type_typmod`: `numeric(numeric, int4)`,
+            // `bpchar(bpchar, int4, bool)`, ...), one more call of
+            // `procost` 1 over the cast's, and none where the argument
+            // already has the type and modifier (`exprTypmod`):
+            // `(a)::numeric(10,2) < 2.50` over an integer `a` is three
+            // operators a row on PostgreSQL 15.20 (RP-1937). A constant's
+            // is folded with its cast, not modelled here.
+            if !tn.typmods.is_empty() {
+                const LENGTH_COERCED: &[&str] = &[
+                    "numeric",
+                    "bpchar",
+                    "varchar",
+                    "bit",
+                    "varbit",
+                    "time",
+                    "timetz",
+                    "timestamp",
+                    "timestamptz",
+                    "interval",
+                ];
+                if arg.fields.is_empty() || !LENGTH_COERCED.contains(&ty.as_str()) {
+                    return None;
+                }
+                let typmod = declared_typmod_public(tn);
+                if typmod < 0 {
+                    return None;
+                }
+                let kept = arg.var
+                    && arg.ty == ty
+                    && match arg_node.node.as_ref() {
+                        Some(N::ColumnRef(c)) => match c.fields.last()?.node.as_ref() {
+                            Some(N::String(n)) => def.column(&n.sval)?.typmod == typmod,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                let inner = arg.text.clone();
+                let mut side = cast_side(arg, &ty)?;
+                side.text = format!(
+                    "({inner})::{}",
+                    crate::scalar::format_type_text_public(&ty, Some(typmod))
+                );
+                if !kept {
+                    side.operators += 1;
+                    side.var = false;
+                }
+                return Some(side);
+            }
             // A cast of a constant is folded (`eval_const_expressions`):
             // an integer or string one to its own family, or a string
             // literal to any other type, which is that type's constant
@@ -60876,10 +60941,23 @@ fn scalar_array_qual(e: &AExpr, def: &TableDef) -> Option<ExprQual> {
     }
     let lhs = match (lhs.ty.as_str(), elem_ty.as_str()) {
         ("bpchar", "text" | "name") if !lhs.fields.is_empty() => cast_side(lhs, "text")?,
+        // `transformAExprIn` coerces the left side and the items to their
+        // common type (`select_common_type`): an integer column in a list
+        // of numerics is `(a)::numeric`, an expression with no statistics
+        // (`a in (3.0, 3.5)`, PostgreSQL 15.20, RP-1937).
+        (l, t)
+            if kind == AExprKind::AexprIn
+                && l != t
+                && t != "unknown"
+                && !lhs.fields.is_empty()
+                && crate::ruleutils::meet_types(l, t).as_deref() == Some(t) =>
+        {
+            cast_side(lhs, &elem_ty)?
+        }
         _ => lhs,
     };
     // A bare column is a statistics-backed clause, not this one.
-    if lhs.var || lhs.fields.is_empty() || elements == 0 || elements >= 9 {
+    if lhs.var || lhs.fields.is_empty() || elements == 0 {
         return None;
     }
     let elem_ty = match elem_ty.as_str() {

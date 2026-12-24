@@ -705,6 +705,24 @@ Closes RP-1934, which RP-1593's probes reached (`b = $1 and b = $1`).
   by construction: `qual_permutations` orders them by cost and the
   estimate prices them (`merges_class` declines only unmodelled ones).
 
+**PR 24 (2026-12-24): an operator over constants is one Const.** Closes
+RP-1937.
+- `const_quals::fold_calls` (this server's `eval_const_expressions`)
+  runs an immutable operator of the integer, numeric, float, string and
+  boolean types over constants, as `simplify_function` does, and puts its
+  result in its place as a Const of the operator's type
+  (`int_fold::folded_const_op`, `ruleutils::constant_expr_type`): `1.5 *
+  2` is `3.0`, `'v' || '1'` `'v1'::text`, `1 || 'x'` `'1x'::text`; a
+  comparison of constants folds to its boolean. The deparser prints the
+  same fold where a tree is not simplified first.
+- Found by its probes and fixed with it: an integer column IN a list of
+  numerics is `(a)::numeric = ANY (...)`, an expression with no
+  statistics (`WhereClause::CoercedIn`, `transformAExprIn`'s common
+  type); a cast with a type modifier costs its length coercion function
+  (`coerce_type_typmod`); an IN list of nine or more over an expression
+  is a hashed ScalarArrayOpExpr (`costsize::Qual::Hashed`); a folded
+  numeric member of an IN list is one array constant.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
