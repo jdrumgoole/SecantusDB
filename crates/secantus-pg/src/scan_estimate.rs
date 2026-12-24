@@ -187,7 +187,9 @@ pub(crate) type UpperScan = (Estimate, Option<ScanIndex>, Vec<((f64, f64), ScanI
 #[derive(Clone, Copy)]
 enum MergedQuals<'a> {
     Inits(&'a [secantus_pgplan::InitPlan]),
-    Exprs(&'a [secantus_pgplan::ExprQual]),
+    /// The expressions' comparisons, beside the WHERE lowered with its
+    /// array comparisons as filters where it has any (RP-733).
+    Exprs(&'a [secantus_pgplan::ExprQual], Option<&'a Document>),
 }
 
 /// A partial B-tree whose predicate a scan's WHERE implies
@@ -4800,6 +4802,9 @@ impl PgHandler {
         table: &str,
         exprs: &[secantus_pgplan::ExprQual],
     ) -> bool {
+        if self.jsonb_index_could_match(table, exprs) {
+            return true;
+        }
         let relations = self.planner_index_relations();
         let mut keyed = relations
             .iter()
@@ -4822,6 +4827,34 @@ impl PgHandler {
             .any(|c| match secantus_pgplan::expression_text(&c.sql, &def) {
                 Some(text) => exprs.iter().any(|q| q.mentions(&text)),
                 None => true,
+            })
+    }
+
+    /// Whether an index of `table` holds a `jsonb` column one of `exprs`
+    /// compares as a column's clause (`ExprClause::Column`, which a `jsonb`
+    /// comparison with a constant is): a B-tree's `jsonb_ops` or a GIN's
+    /// could take it (`match_clause_to_indexcol`), which is not modelled.
+    fn jsonb_index_could_match(&self, table: &str, exprs: &[secantus_pgplan::ExprQual]) -> bool {
+        let compared: Vec<&String> = exprs
+            .iter()
+            .filter(|q| matches!(q.clause, Some(secantus_pgplan::ExprClause::Column(_))))
+            .flat_map(|q| &q.fields)
+            .collect();
+        if compared.is_empty() {
+            return false;
+        }
+        self.planner_index_relations()
+            .iter()
+            .filter(|r| r.table.name == table)
+            .any(|r| {
+                r.keys
+                    .iter()
+                    .filter_map(|k| usize::try_from(*k).ok()?.checked_sub(1))
+                    .filter_map(|i| r.table.columns.get(i))
+                    .any(|c| {
+                        c.pg_type.trim_start_matches("pg_catalog.") == "jsonb"
+                            && compared.contains(&&c.field())
+                    })
             })
     }
 
@@ -9458,6 +9491,9 @@ impl PgHandler {
             read.extend(q.fields.iter().cloned());
         }
         read.extend(single_removed_reads(table, &self.lookup(table)?));
+        if self.jsonb_index_could_match(table, exprs) {
+            return None;
+        }
         let partial = std::cell::OnceCell::new();
         for r in relations.iter().filter(|r| r.table.name == table) {
             // An index keyed on one expression alone, with no predicate,
@@ -9527,9 +9563,10 @@ impl PgHandler {
         agg: &secantus_pgplan::Aggregate,
         tree: &mut explain::PlanNode,
         exprs: &[secantus_pgplan::ExprQual],
+        array_filter: Option<&Document>,
     ) {
         if !exprs.is_empty() {
-            self.merged_plain_agg(agg, tree, MergedQuals::Exprs(exprs), 0.0);
+            self.merged_plain_agg(agg, tree, MergedQuals::Exprs(exprs, array_filter), 0.0);
         }
     }
 
@@ -9584,7 +9621,7 @@ impl PgHandler {
                 }
                 // The scan the executor reads by, which the path kept
                 // replaces.
-                MergedQuals::Exprs(_) => {
+                MergedQuals::Exprs(..) => {
                     explain::is_relation_scan(&tree.children[0].children[0].name)
                 }
             };
@@ -9629,10 +9666,15 @@ impl PgHandler {
                 )
                 .map(|(path, _)| path),
             // The subquery filters by the expressions as its residual.
-            MergedQuals::Exprs(exprs) if sel.residual.is_some() => {
-                self.upper_scan_beside(&sel.table, &sel.filter, exprs, &reads, &PathWant::default())
-            }
-            MergedQuals::Exprs(_) => None,
+            MergedQuals::Exprs(exprs, array_filter) if sel.residual.is_some() => self
+                .upper_scan_beside(
+                    &sel.table,
+                    array_filter.unwrap_or(&sel.filter),
+                    exprs,
+                    &reads,
+                    &PathWant::default(),
+                ),
+            MergedQuals::Exprs(..) => None,
         };
         let Some((scan, index, _)) = path else {
             return;

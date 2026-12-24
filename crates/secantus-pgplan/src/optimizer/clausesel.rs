@@ -84,6 +84,14 @@ pub enum WhereClause {
     /// statistics, costing the cast and half an operator an element. Made
     /// from an IN list by [`coerced_columns`] (RP-1937).
     CoercedIn(String, usize, bool, String),
+    /// `col op constant` of a `jsonb` column and an operator whose
+    /// restriction estimator is `matchingsel` (`@>`, `<@`, `?`, `?|`,
+    /// `?&`, `@?`, `@@`), the operator named: the operator run over the
+    /// column's most common values and histogram
+    /// (`generic_restriction_selectivity`), costing the operator. Made from
+    /// a document the planner marked (`crate::MATCHING_MARK`) to be
+    /// estimated only; no index takes it here.
+    Matching(String, String, Bson),
 }
 
 /// The conjunction with each comparison of a boolean column with `true`
@@ -289,6 +297,58 @@ fn boolean_test(doc: &Document) -> Option<WhereClause> {
     }
     let (field, _) = inner.iter().next()?;
     Some(WhereClause::BoolTest(field.clone(), kind))
+}
+
+/// A `jsonb` column's clause the planner marked for `matchingsel`
+/// (`crate::MATCHING_MARK`): its column, its operator and its constant.
+fn matching(doc: &Document) -> Option<WhereClause> {
+    let op = doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::MATCHING_MARK)?
+        .strip_prefix(' ')?;
+    if doc.len() != 2 {
+        return None;
+    }
+    let (field, value) = doc.iter().find(|(k, _)| *k != "$comment")?;
+    Some(WhereClause::Matching(
+        field.clone(),
+        op.to_string(),
+        value.clone(),
+    ))
+}
+
+/// Does `op` hold of the `jsonb` value whose statistics key is `key`
+/// and `constant`, as `generic_restriction_selectivity` runs the
+/// operator's function over a slot's value: `None` where the key is not
+/// a `jsonb`'s or the operator raises; a NULL result does not hold.
+pub fn matching_holds(op: &str, key: &[u8], constant: &Bson) -> Option<bool> {
+    let value = Bson::String(crate::json::jsonb_of_sort_key(key)?);
+    let result = match op {
+        // `jsonb_path_exists_opr` and `jsonb_path_match_opr`: the path
+        // function, silent.
+        "@?" | "@@" => {
+            let name = if op == "@?" {
+                "jsonb_path_exists"
+            } else {
+                "jsonb_path_match"
+            };
+            crate::jsonpath_call(
+                name,
+                &[
+                    value,
+                    constant.clone(),
+                    Bson::String("{}".into()),
+                    Bson::Boolean(true),
+                ],
+            )
+        }
+        _ => crate::json_operator(op, "jsonb", &value, constant),
+    };
+    match result.ok()? {
+        Bson::Boolean(b) => Some(b),
+        _ => Some(false),
+    }
 }
 
 /// A `char(n)` range bound the lowering marked with its datum as written
@@ -508,6 +568,8 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
                 WhereClause::BoolVar(..) | WhereClause::BoolTest(..) => Some(0.0),
                 WhereClause::Distinct(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::RowCompare(f, _, _, n, _) => Some(*n as f64 + computed(f)),
+                // `jsonb_contains` and its kin, `procost` 1.
+                WhereClause::Matching(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
             }
         })
@@ -573,7 +635,8 @@ pub fn lowered_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<Whe
                     .or_else(|| bpchar_bound(doc, pattern))
                     .or_else(|| distinct(doc, pattern))
                     .or_else(|| row_compare(doc, pattern))
-                    .or_else(|| scalar_array(doc, pattern))?,
+                    .or_else(|| scalar_array(doc, pattern))
+                    .or_else(|| matching(doc))?,
             );
             return Some(());
         }
@@ -953,6 +1016,12 @@ pub fn conjunction(
                 sels.extend(std::iter::repeat_n(0.0, nulls));
                 others.push(scalararraysel(&sels, *op, *any));
             }
+            WhereClause::Matching(f, op, constant) => {
+                others.push(columns[at(f)?].matching_sel(
+                    &|k| matching_holds(op, k, constant),
+                    colstats::DEFAULT_MATCHING_SEL,
+                )?);
+            }
             WhereClause::Pattern(f, pattern, insensitive, negated, is_regex) => {
                 others.push(columns[at(f)?].pattern_sel(
                     pattern,
@@ -1032,6 +1101,11 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                     (f.clone(), Qual::Filter(*n as f64 * 0.5))
                 }
                 WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
+                // No index takes it here: a filter of its one operator.
+                WhereClause::Matching(f, ..) => (
+                    f.clone(),
+                    Qual::Filter(1.0 + crate::costsize::computed_ops(f)),
+                ),
                 WhereClause::BoolVar(f, _) | WhereClause::BoolTest(f, _) => {
                     (f.clone(), Qual::Filter(0.0))
                 }
@@ -1075,6 +1149,23 @@ pub fn expr_selectivity(
         true => 1.0,
         false => comparison_selectivity(&comparisons, tuples)?,
     };
+    // The columns' clauses are one `clauselist_selectivity`, which pairs
+    // two bounds on one column as a range (`j >= x AND j < y`).
+    let (columns, clauses): (Vec<_>, Vec<_>) = clauses
+        .into_iter()
+        .partition(|q| matches!(q.clause, Some(crate::ExprClause::Column(_))));
+    let docs: Vec<Bson> = columns
+        .iter()
+        .filter_map(|q| match &q.clause {
+            Some(crate::ExprClause::Column(d)) => Some(Bson::Document(d.clone())),
+            _ => None,
+        })
+        .collect();
+    match docs.as_slice() {
+        [] => {}
+        [Bson::Document(one)] => sel *= lowered(one)?,
+        _ => sel *= lowered(&bson::doc! { "$and": docs })?,
+    }
     for q in &clauses {
         sel *= expr_clause_selectivity(q.clause.as_ref()?, tuples, lowered)?;
     }

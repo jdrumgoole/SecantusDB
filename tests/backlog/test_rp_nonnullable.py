@@ -1,7 +1,7 @@
 """Which WHERE conjuncts make an outer join an inner one
 (`find_nonnullable_rels`; RP-1243, RP-1414, RP-1433), and the gaps found
 while porting it (RP-1428..RP-1431, and RP-1427 and RP-1434, fixed here;
-RP-1429, RP-1430 and RP-1973 fixed later; RP-1970..RP-1972 found with
+RP-1429, RP-1430, RP-1970 and RP-1973 fixed later; RP-1970..RP-1972 found with
 RP-1429, RP-1974 and RP-1975 with RP-1430; RP-1431, the sublinks
 `pull_up_sublinks` makes semijoins of, fixed later still, and
 RP-1976..RP-1980 found with it).
@@ -660,7 +660,7 @@ def test_a_windows_sort_key_over_a_join(query: str, key: str, conn: psycopg.Conn
     assert f"Sort Key: {key}" in [r.strip() for r in plan]
 
 
-@pytest.mark.backlog("RP-1970")
+@pytest.mark.backlog_fixed("RP-1970")
 @pytest.mark.parametrize(
     "query, filt",
     [
@@ -669,6 +669,15 @@ def test_a_windows_sort_key_over_a_join(query: str, key: str, conn: psycopg.Conn
         (
             "select count(*) from e left join s on e.a = s.a where uloose(s.b) > 0",
             "(uloose(s.b) > 0)",
+        ),
+        ("select count(*) from s where (tobox(s.b)).w > 0", "((tobox(b)).w > 0)"),
+        (
+            "select count(*) from e join s on e.a = s.a where (tobox(s.b)).w > 0",
+            "((tobox(b)).w > 0)",
+        ),
+        (
+            "select count(*) from e left join s on e.a = s.a where (tobox(s.b)).w > 0",
+            "((tobox(s.b)).w > 0)",
         ),
     ],
 )
@@ -679,6 +688,237 @@ def test_explain_prints_a_user_functions_call(
     plan = _plan(conn, query)
     assert isinstance(plan, list), plan
     assert f"Filter: {filt}" in [r.strip() for r in plan]
+
+
+@pytest.mark.backlog_fixed("RP-1970")
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        (
+            "select count(*) from s where uloose(s.b) > 0",
+            [
+                "Aggregate  (cost=82.00..82.01 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..81.75 rows=100 width=0)",
+                "        Filter: (uloose(b) > 0)",
+            ],
+        ),
+        (
+            "select count(*) from e join s on e.a = s.a where uloose(s.b) > 0",
+            [
+                "Aggregate  (cost=106.00..106.01 rows=1 width=8)",
+                "  ->  Hash Join  (cost=83.00..105.75 rows=100 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=81.75..81.75 rows=100 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..81.75 rows=100 width=4)",
+                "                    Filter: (uloose(b) > 0)",
+            ],
+        ),
+        (
+            "select count(*) from e left join s on e.a = s.a where uloose(s.b) > 0",
+            [
+                "Aggregate  (cost=111.08..111.09 rows=1 width=8)",
+                "  ->  Hash Left Join  (cost=9.75..110.25 rows=333 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        Filter: (uloose(s.b) > 0)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=6.00..6.00 rows=300 width=7)",
+                "              ->  Seq Scan on s  (cost=0.00..6.00 rows=300 width=7)",
+            ],
+        ),
+        (
+            "select count(*) from s where (tobox(s.b)).w > 0",
+            [
+                "Aggregate  (cost=82.00..82.01 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..81.75 rows=100 width=0)",
+                "        Filter: ((tobox(b)).w > 0)",
+            ],
+        ),
+        (
+            "select count(*) from e join s on e.a = s.a where (tobox(s.b)).w > 0",
+            [
+                "Aggregate  (cost=106.00..106.01 rows=1 width=8)",
+                "  ->  Hash Join  (cost=83.00..105.75 rows=100 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=81.75..81.75 rows=100 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..81.75 rows=100 width=4)",
+                "                    Filter: ((tobox(b)).w > 0)",
+            ],
+        ),
+        (
+            "select count(*) from e left join s on e.a = s.a where (tobox(s.b)).w > 0",
+            [
+                "Aggregate  (cost=111.08..111.09 rows=1 width=8)",
+                "  ->  Hash Left Join  (cost=9.75..110.25 rows=333 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        Filter: ((tobox(s.b)).w > 0)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=6.00..6.00 rows=300 width=7)",
+                "              ->  Seq Scan on s  (cost=0.00..6.00 rows=300 width=7)",
+            ],
+        ),
+        (
+            "select * from s where usql(a) > 10",
+            [
+                "Seq Scan on s  (cost=0.00..7.50 rows=100 width=52)",
+                "  Filter: ((a * 2) > 10)",
+            ],
+        ),
+        (
+            "select * from s where ucoal(a) > 10",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=100 width=52)",
+                "  Filter: (COALESCE(a, 0) > 10)",
+            ],
+        ),
+        (
+            "select * from s where utwice(uloose(b)) > 0",
+            [
+                "Seq Scan on s  (cost=0.00..156.75 rows=100 width=52)",
+                "  Filter: (utwice(uloose(b)) > 0)",
+            ],
+        ),
+        (
+            "select count(*) from s where uloose(s.b) > 0 and s.a > 100",
+            [
+                "Aggregate  (cost=82.71..82.72 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..82.50 rows=83 width=0)",
+                "        Filter: ((a > 100) AND (uloose(b) > 0))",
+            ],
+        ),
+        (
+            "select count(*) from e join s on e.a = s.a where uloose(s.b) > 0 and s.a > 100",
+            [
+                "Aggregate  (cost=106.32..106.33 rows=1 width=8)",
+                "  ->  Hash Join  (cost=83.54..106.12 rows=83 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=82.50..82.50 rows=83 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..82.50 rows=83 width=4)",
+                "                    Filter: ((a > 100) AND (uloose(b) > 0))",
+            ],
+        ),
+        (
+            "select count(*) from s where (tobox(s.b)).w > 0 and s.a > 100",
+            [
+                "Aggregate  (cost=82.71..82.72 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..82.50 rows=83 width=0)",
+                "        Filter: ((a > 100) AND ((tobox(b)).w > 0))",
+            ],
+        ),
+        (
+            "select count(*) from e join s on e.a = s.a where (tobox(s.b)).w > 0 and s.a > 100",
+            [
+                "Aggregate  (cost=106.32..106.33 rows=1 width=8)",
+                "  ->  Hash Join  (cost=83.54..106.12 rows=83 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=82.50..82.50 rows=83 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..82.50 rows=83 width=4)",
+                "                    Filter: ((a > 100) AND ((tobox(b)).w > 0))",
+            ],
+        ),
+        (
+            "select count(*) from s where length(s.b) > 1 and s.a > 100",
+            [
+                "Aggregate  (cost=8.46..8.47 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..8.25 rows=83 width=0)",
+                "        Filter: ((a > 100) AND (length(b) > 1))",
+            ],
+        ),
+        (
+            "select count(*) from s where s.a + 1 > 5 and s.a > 100",
+            [
+                "Aggregate  (cost=8.46..8.47 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..8.25 rows=83 width=0)",
+                "        Filter: ((a > 100) AND ((a + 1) > 5))",
+            ],
+        ),
+        (
+            "select count(*) from s where s.ar = '{x3}' and s.a + 1 > 5",
+            [
+                "Aggregate  (cost=8.25..8.26 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..8.25 rows=1 width=0)",
+                "        Filter: ((ar = '{x3}'::text[]) AND ((a + 1) > 5))",
+            ],
+        ),
+        (
+            "select count(*) from s where s.j ->> 'k' = 'z'",
+            [
+                "Aggregate  (cost=7.50..7.51 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..7.50 rows=2 width=0)",
+                "        Filter: ((j ->> 'k'::text) = 'z'::text)",
+            ],
+        ),
+        (
+            "select count(*) from s where s.j @> '{\"k\": \"z\"}' or s.j ? 'q'",
+            [
+                "Aggregate  (cost=8.12..8.13 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..7.50 rows=250 width=0)",
+                "        Filter: ((j @> '{\"k\": \"z\"}'::jsonb) OR (j ? 'q'::text))",
+            ],
+        ),
+        (
+            "select count(*) from e join s on e.a = s.a where s.j ->> 'k' = 'z' and s.a > 100",
+            [
+                "Aggregate  (cost=30.03..30.04 rows=1 width=8)",
+                "  ->  Hash Join  (cost=8.26..30.02 rows=1 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=8.25..8.25 rows=1 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..8.25 rows=1 width=4)",
+                "                    Filter: ((a > 100) AND ((j ->> 'k'::text) = 'z'::text))",
+            ],
+        ),
+    ],
+)
+def test_explain_prices_a_user_functions_call(
+    query: str, expected: list[str], conn: psycopg.Connection
+) -> None:
+    """`cost_qual_eval` charges a user function's call its `procost`, a
+    field of its composite result nothing more, and `order_qual_clauses`
+    runs it after a cheaper qual; a `LANGUAGE sql` body `inline_function`
+    can inline replaces the call first. A field selection's conjunct is
+    pushed to its relation's scan; a `jsonb` field operator costs its
+    function's; a mixed WHERE's expressions are priced beside its column
+    comparisons and an array column's. Each plan is a private PostgreSQL
+    15.20 cluster's (2026-12-24)."""
+    answer = pg_answer(conn, f"explain {query}")
+    assert answer[0] == "ok", answer
+    assert [r[0] for r in answer[1]] == expected
+
+
+@pytest.mark.backlog_fixed("RP-1970")
+@pytest.mark.parametrize(
+    "query, count",
+    [
+        ("select count(*) from s where uloose(s.b) > 0", 300),
+        ("select count(*) from e join s on e.a = s.a where uloose(s.b) > 0", 300),
+        ("select count(*) from e left join s on e.a = s.a where uloose(s.b) > 0", 1000),
+        ("select count(*) from s where (tobox(s.b)).w > 0", 300),
+        ("select count(*) from e join s on e.a = s.a where (tobox(s.b)).w > 0", 300),
+        ("select count(*) from e left join s on e.a = s.a where (tobox(s.b)).w > 0", 1000),
+        ("select count(*) from s where uloose(s.b) > 0 and s.a > 100", 250),
+        ("select count(*) from e join s on e.a = s.a where uloose(s.b) > 0 and s.a > 100", 250),
+        ("select count(*) from s where (tobox(s.b)).w > 0 and s.a > 100", 250),
+        ("select count(*) from e join s on e.a = s.a where (tobox(s.b)).w > 0 and s.a > 100", 250),
+        ("select count(*) from s where length(s.b) > 1 and s.a > 100", 200),
+        ("select count(*) from s where s.a + 1 > 5 and s.a > 100", 250),
+        ("select count(*) from s where s.ar = '{x3}' and s.a + 1 > 5", 1),
+        ("select count(*) from s where s.j ->> 'k' = 'z'", 250),
+        ("select count(*) from s where s.j @> '{\"k\": \"z\"}' or s.j ? 'q'", 250),
+        ("select count(*) from e join s on e.a = s.a where s.j ->> 'k' = 'z' and s.a > 100", 208),
+    ],
+)
+def test_a_pushed_user_call_keeps_its_rows(
+    query: str, count: int, conn: psycopg.Connection
+) -> None:
+    """The counts a private PostgreSQL 15.20 cluster gives: a field
+    selection's conjunct now runs in its relation's scan."""
+    answer = pg_answer(conn, query)
+    assert answer[0] == "ok", answer
+    assert answer[1][0][0] == count
 
 
 @pytest.mark.backlog("RP-1971")

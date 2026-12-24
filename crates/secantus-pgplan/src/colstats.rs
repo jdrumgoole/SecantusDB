@@ -15,6 +15,10 @@ use crate::hashagg::{ColumnStats, Sampled};
 /// `DEFAULT_INEQ_SEL`, the selectivity of a range with no statistics.
 pub const DEFAULT_INEQ_SEL: f64 = 0.333_333_333_333_333_3;
 
+/// `DEFAULT_MATCHING_SEL` (`selfuncs.h`): `matchingsel`'s estimate where
+/// statistics do not settle it.
+pub const DEFAULT_MATCHING_SEL: f64 = 0.010;
+
 /// `selfuncs.h`'s `DEFAULT_NUM_DISTINCT`: the distinct values
 /// `get_variable_numdistinct` assumes for an operand with no statistics
 /// and no relation size to bound it.
@@ -421,6 +425,13 @@ pub enum BoolTest {
     IsNotUnknown,
 }
 
+/// The [`KeyScalar`] of a type whose keys order as it compares but which
+/// `convert_to_scalar` does not convert (`jsonb`): a constant falls in the
+/// middle of its histogram bin.
+pub fn unconverted_key(_: &[u8]) -> Option<f64> {
+    None
+}
+
 /// A statistic key read as the number `convert_to_scalar` places in a
 /// histogram bin.
 pub type KeyScalar = fn(&[u8]) -> Option<f64>;
@@ -606,6 +617,51 @@ impl Column<'_> {
         Some(selec.clamp(0.0, 1.0))
     }
 
+    /// `generic_restriction_selectivity` of an operator over this column
+    /// and a constant, `holds` running it on a slot's value: the most
+    /// common values it holds for, then the share of the histogram's
+    /// inner values it holds for (`histogram_selectivity`, at least ten
+    /// values, one skipped at each end) standing for the rest of the
+    /// non-NULL rows -- blended with `default` under a hundred values,
+    /// `default` alone with no histogram, and kept within 0.0001 and
+    /// 0.9999. `default` alone with no statistics. `None` where `holds`
+    /// cannot run.
+    pub fn matching_sel(&self, holds: &dyn Fn(&[u8]) -> Option<bool>, default: f64) -> Option<f64> {
+        let Some((stats, slots)) = self.stats else {
+            return Some(default);
+        };
+        let (mut mcv_selec, mut mcv_sum) = (0.0, 0.0);
+        for (v, f) in &slots.mcv {
+            if holds(v)? {
+                mcv_selec += f64::from(*f);
+            }
+            mcv_sum += f64::from(*f);
+        }
+        let hist_size = slots.histogram.len();
+        let mut selec = if hist_size >= 10 {
+            let inner = &slots.histogram[1..hist_size - 1];
+            let mut matched = 0usize;
+            for v in inner {
+                if holds(v)? {
+                    matched += 1;
+                }
+            }
+            let selec = matched as f64 / inner.len() as f64;
+            if hist_size < 100 {
+                let weight = hist_size as f64 / 100.0;
+                selec * weight + default * (1.0 - weight)
+            } else {
+                selec
+            }
+        } else {
+            default
+        };
+        selec = selec.clamp(0.0001, 0.9999);
+        selec *= 1.0 - f64::from(stats.null_frac) - mcv_sum;
+        selec += mcv_selec;
+        Some(selec.clamp(0.0, 1.0))
+    }
+
     fn histogram_selectivity(
         &self,
         slots: &Slots,
@@ -666,7 +722,12 @@ impl Column<'_> {
                     int_of_key(&hv[i])? as f64,
                 )
             } else if let Some(scalar) = self.scalar {
-                (scalar(key)?, scalar(&hv[i - 1])?, scalar(&hv[i])?)
+                match (scalar(key), scalar(&hv[i - 1]), scalar(&hv[i])) {
+                    (Some(v), Some(lo), Some(hi)) => (v, lo, hi),
+                    // `convert_to_scalar` cannot place the constant (a
+                    // `jsonb`'s, `unconverted_key`): `binfrac = 0.5`.
+                    _ => (0.5, 0.0, 1.0),
+                }
             } else if self.ordered && self.string {
                 // `convert_string_datum`: a bytewise collation's
                 // `strxfrm` is the string itself, a bound's padded to a

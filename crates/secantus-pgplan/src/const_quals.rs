@@ -667,7 +667,7 @@ fn non_null_literal(n: &pg_query::protobuf::Node) -> bool {
 /// its boolean. True when anything changed.
 pub(crate) fn fold_calls(n: &mut pg_query::protobuf::Node) -> Result<bool> {
     use pg_query::protobuf::a_const::Val;
-    let mut changed = false;
+    let mut changed = inline_sql_calls(n, &mut Vec::new())?;
     walk_expr(n, &mut |x| {
         // `simplify_function` of an operator: an immutable operator of the
         // folded types over constants is run, and its result is the
@@ -799,6 +799,85 @@ pub(crate) fn fold_calls(n: &mut pg_query::protobuf::Node) -> Result<bool> {
         Ok(())
     })?;
     Ok(changed)
+}
+
+/// `inline_function` throughout `n`: each call of a `LANGUAGE sql`
+/// function whose body is one expression is that body over the call's
+/// arguments (`nonnullable::inline_call`), its own calls inlined in turn
+/// with the function among `active`, so a recursive one is inlined once.
+/// The arguments are inlined first, as `simplify_function` simplifies them
+/// before it inlines. True when anything was inlined.
+fn inline_sql_calls(n: &mut pg_query::protobuf::Node, active: &mut Vec<String>) -> Result<bool> {
+    // Each inlined call is first a placeholder, replaced once the walk is
+    // done: the walk would otherwise descend into the body it put there
+    // and inline a call `active` had kept.
+    const MARK: &str = "\0inlined";
+    let mut bodies: Vec<pg_query::protobuf::Node> = Vec::new();
+    walk_expr(n, &mut |x| {
+        let Some(N::FuncCall(f)) = x.node.as_ref() else {
+            return Ok(());
+        };
+        let plain = f.over.is_none()
+            && f.agg_filter.is_none()
+            && f.agg_order.is_empty()
+            && !f.agg_star
+            && !f.agg_distinct;
+        let Some(name) = crate::func_name(f).filter(|_| plain) else {
+            return Ok(());
+        };
+        if crate::correlated::user_function_for(&name, &f.args)
+            .is_none_or(|u| u.inline_body.is_none())
+        {
+            return Ok(());
+        }
+        let mut call = f.clone();
+        for a in &mut call.args {
+            inline_sql_calls(a, active)?;
+        }
+        // One not inlined has its arguments inlined as the walk reaches them.
+        let Some((key, mut body)) = crate::nonnullable::inline_call(&name, &call, active) else {
+            return Ok(());
+        };
+        active.push(key);
+        let inner = inline_sql_calls(&mut body, active);
+        active.pop();
+        inner?;
+        *x = pg_query::protobuf::Node {
+            node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![pg_query::protobuf::Node {
+                    node: Some(N::String(pg_query::protobuf::String {
+                        sval: format!("{MARK}{}", bodies.len()),
+                    })),
+                }],
+                location: -1,
+            })),
+        };
+        bodies.push(body);
+        Ok(())
+    })?;
+    if bodies.is_empty() {
+        return Ok(false);
+    }
+    walk_expr(n, &mut |x| {
+        let Some(N::ColumnRef(c)) = x.node.as_ref() else {
+            return Ok(());
+        };
+        let index = match c.fields.as_slice() {
+            [f] => match f.node.as_ref() {
+                Some(N::String(s)) => s
+                    .sval
+                    .strip_prefix(MARK)
+                    .and_then(|i| i.parse::<usize>().ok()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(body) = index.and_then(|i| bodies.get(i)) {
+            *x = body.clone();
+        }
+        Ok(())
+    })?;
+    Ok(true)
 }
 
 /// Fold [`fold_calls`] into every JOIN's ON condition under `n`.

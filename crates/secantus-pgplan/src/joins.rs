@@ -4747,6 +4747,15 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
         }
         // A BETWEEN's bounds.
         Some(N::List(l)) => l.items.iter().all(priced_by_operator_count),
+        // A field of a composite (a FieldSelect, costing nothing of its
+        // own): its argument (RP-1970).
+        Some(N::AIndirection(ind)) => {
+            ind.arg.as_deref().is_some_and(priced_by_operator_count)
+                && ind
+                    .indirection
+                    .iter()
+                    .all(|i| matches!(i.node.as_ref(), Some(N::String(_))))
+        }
         // A CASE: its tests, results and ELSE (RP-1946); a CaseExpr
         // costs nothing of its own.
         Some(N::CaseExpr(c)) => {
@@ -4804,8 +4813,24 @@ fn call_procost(f: &pg_query::protobuf::FuncCall, volatile: bool) -> Option<f64>
         return None;
     }
     let name = crate::func_name(f)?;
+    // A user function's call costs its `procost` (RP-1970), unless it
+    // returns a set or OUT columns, or `inline_function` replaces it by
+    // its body first.
+    if let Some(u) = crate::correlated::user_function_for(&name, &f.args) {
+        let inlined =
+            u.inline_body.is_some() && crate::nonnullable::inline_call(&u.name, f, &[]).is_some();
+        if u.returns_set
+            || !u.columns.is_empty()
+            || u.variadic
+            || inlined
+            || (!volatile && u.volatile)
+            || u.cost.fract() != 0.0
+        {
+            return None;
+        }
+        return Some(u.cost);
+    }
     if !crate::funcsig::is_builtin_function_name(&name)
-        || crate::correlated::user_function_for(&name, &f.args).is_some()
         || (!volatile && crate::correlated::volatile_builtin(&name, f.args.len()))
     {
         return None;
@@ -7341,6 +7366,20 @@ fn alias_of(
             Some(N::BoolExpr(b)) => b.args.iter().all(&mut rec),
             Some(N::NullTest(t)) => t.arg.as_deref().is_some_and(&mut rec),
             Some(N::BooleanTest(t)) => t.arg.as_deref().is_some_and(&mut rec),
+            // A field of a composite (`(tobox(s.b)).w`, a FieldSelect) or
+            // an array's subscript reads what its argument and its bounds
+            // read (RP-1970).
+            Some(N::AIndirection(ind)) => {
+                ind.arg.as_deref().is_some_and(&mut rec)
+                    && ind.indirection.iter().all(|i| match i.node.as_ref() {
+                        Some(N::String(_)) => true,
+                        Some(N::AIndices(x)) => {
+                            x.lidx.as_deref().is_none_or(&mut rec)
+                                && x.uidx.as_deref().is_none_or(&mut rec)
+                        }
+                        _ => false,
+                    })
+            }
             // COALESCE is immutable, as its arguments here are (RP-1432).
             Some(N::CoalesceExpr(c)) => c.args.iter().all(&mut rec),
             // So is a CASE, its tests, results and ELSE (RP-1946).

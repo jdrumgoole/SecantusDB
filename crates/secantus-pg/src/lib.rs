@@ -10576,6 +10576,7 @@ impl PgHandler {
         match pg_type.trim_start_matches("pg_catalog.") {
             "float4" | "float8" => Some(secantus_pgplan::colstats::float_of_key),
             "numeric" | "decimal" => Some(secantus_pgplan::numeric::numeric_of_sort_key),
+            "jsonb" => Some(secantus_pgplan::colstats::unconverted_key),
             _ => None,
         }
     }
@@ -10596,9 +10597,9 @@ impl PgHandler {
         let ordered = match elem.unwrap_or(base) {
             "name" | "char" | "\"char\"" => true,
             "int2" | "int4" | "int8" | "oid" => elem.is_some(),
-            // Their keys order as `float8_cmp_internal` and `cmp_numerics`
-            // do (`key_scalar`).
-            "float4" | "float8" | "numeric" | "decimal" => elem.is_none(),
+            // Their keys order as `float8_cmp_internal`, `cmp_numerics` and
+            // `jsonb_cmp` do (`key_scalar`).
+            "float4" | "float8" | "numeric" | "decimal" | "jsonb" => elem.is_none(),
             // A `bpchar`'s keys are trimmed, as `bpcharcmp` compares.
             "text" | "varchar" | "character varying" | "bpchar" | "character" => match c
                 .extra
@@ -11214,7 +11215,8 @@ impl PgHandler {
                     | WhereClause::Distinct(f, ..)
                     | WhereClause::RowCompare(f, ..)
                     | WhereClause::Coerced(f, ..)
-                    | WhereClause::CoercedIn(f, ..) => {
+                    | WhereClause::CoercedIn(f, ..)
+                    | WhereClause::Matching(f, ..) => {
                         if !out.contains(&f.as_str()) {
                             out.push(f);
                         }
@@ -11496,6 +11498,8 @@ impl PgHandler {
             // An `oid` sorts as the unsigned number it is.
             ("oid", Bson::Int32(n)) => Some(secantus_pgplan::colstats::int_key(i64::from(*n))),
             ("oid", Bson::Int64(n)) => Some(secantus_pgplan::colstats::int_key(*n)),
+            // `jsonb_cmp`'s order, as ANALYZE keys it (`analyze_sample`).
+            ("jsonb", Bson::String(t)) => secantus_pgplan::json::jsonb_sort_key(t),
             // `name` compares in the C collation, `"char"` as an unsigned
             // byte: both as their bytes (the catalogs' statistics, RP-314).
             (
@@ -11775,6 +11779,7 @@ impl PgHandler {
                             | "bytea"
                             | "numeric"
                             | "decimal"
+                            | "jsonb"
                     );
                 sized.then(|| ColumnLayout {
                     typlen,
@@ -11798,6 +11803,11 @@ impl PgHandler {
             for c in &def.columns {
                 let v = match d.get(c.field()) {
                     None | Some(Bson::Null) => None,
+                    Some(Bson::String(s))
+                        if c.pg_type.trim_start_matches("pg_catalog.") == "jsonb" =>
+                    {
+                        Some(heap::jsonb_datum_len(s)? - 4)
+                    }
                     Some(Bson::String(s)) => {
                         let padded = matches!(
                             c.pg_type.trim_start_matches("pg_catalog."),
@@ -24331,13 +24341,12 @@ impl PgHandler {
                     entry.insert("correlation", f64::from(c));
                 }
                 // A numeric's key is its value whatever its scale (`1.50 =
-                // 1.5`), so the text of the datum each slot value is kept
-                // as: the first sampled with that key (`compare_scalars`
-                // breaks ties by sample position).
-                if matches!(
-                    c.pg_type.trim_start_matches("pg_catalog."),
-                    "numeric" | "decimal"
-                ) {
+                // 1.5`), and so is a jsonb's (`'1.50'::jsonb = '1.5'`), so
+                // the text of the datum each slot value is kept as: the
+                // first sampled with that key (`compare_scalars` breaks ties
+                // by sample position).
+                let base = c.pg_type.trim_start_matches("pg_catalog.");
+                if matches!(base, "numeric" | "decimal" | "jsonb") {
                     let wanted: std::collections::HashSet<&[u8]> = slots
                         .mcv
                         .iter()
@@ -24349,7 +24358,14 @@ impl PgHandler {
                     for (v, s) in sampled.iter().zip(values.iter()) {
                         if let (Some(v), Some((k, _))) = (v, s) {
                             if wanted.contains(k.as_slice()) && seen.insert(k.clone()) {
-                                if let Some(t) = secantus_pgplan::numeric::numeric_operand_text(v) {
+                                let text = match (base, v) {
+                                    // `jsonb_out` of the datum.
+                                    ("jsonb", Bson::String(t)) => secantus_pgplan::json::parse(t)
+                                        .ok()
+                                        .map(|j| secantus_pgplan::json::render_jsonb(&j)),
+                                    _ => secantus_pgplan::numeric::numeric_operand_text(v),
+                                };
+                                if let Some(t) = text {
                                     shown.push(Bson::Array(vec![bin(k), Bson::String(t)]));
                                 }
                             }
@@ -24633,6 +24649,18 @@ impl PgHandler {
             }
             ("text" | "varchar" | "character varying", Bson::String(s)) => {
                 varlena(s.as_bytes(), s.len())
+            }
+            // `jsonb_cmp`'s order (`json::jsonb_sort_key`), and the datum
+            // `convertToJsonb` builds.
+            ("jsonb", Bson::String(s)) => {
+                let key = secantus_pgplan::json::jsonb_sort_key(s)?;
+                let len = heap::jsonb_datum_len(s)? - 4;
+                let size = if len < 127 && !computed {
+                    len + 1
+                } else {
+                    len + 4
+                };
+                (len + 4 <= 1024).then_some(Some((key, size)))
             }
             // `nameeq` compares the C string, and `name` is fixed-width
             // (`NAMEDATALEN`); `chareq` compares the one unsigned byte.
@@ -55828,10 +55856,15 @@ impl PgHandler {
                 // the Aggregate is straight over the scan PostgreSQL keeps
                 // (RP-1551, RP-1570).
                 if options.init_plans.is_empty() {
-                    if let (Statement::Aggregate(agg), Some(exprs)) =
-                        (inner.as_ref(), scan_expr_residual(&options, true))
-                    {
-                        self.expr_qual_plain_agg(agg, &mut tree, exprs);
+                    // An array column's comparison beside them runs per
+                    // row too, estimated as the filter it would be (RP-733).
+                    let exprs = options
+                        .scan_expr_quals
+                        .as_deref()
+                        .filter(|_| options.scan_array_quals.is_none());
+                    if let (Statement::Aggregate(agg), Some(exprs)) = (inner.as_ref(), exprs) {
+                        let array_filter = options.scan_array_cmp_filter.as_ref().map(|(f, _)| f);
+                        self.expr_qual_plain_agg(agg, &mut tree, exprs, array_filter);
                     }
                 }
                 // A join a WHERE constant's class fixes, under a bare Limit
