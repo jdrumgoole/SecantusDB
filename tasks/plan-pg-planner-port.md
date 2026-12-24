@@ -687,6 +687,24 @@ constant.** Closes RP-1593.
   (`b in ('3'::smallint, 4)`) folds into the array constant,
   `'{3,4}'::integer[]` (`folded_cast_member`).
 
+**PR 23, second commit (2026-12-24): one relation's equivalence classes.**
+Closes RP-1934, which RP-1593's probes reached (`b = $1 and b = $1`).
+- `equivclass.rs` ports `process_equivalence` and
+  `generate_base_implied_equalities` for a single-relation SELECT's
+  conjuncts, replacing RP-350's integer-and-text `reduce_const_classes`:
+  members are any expression of the row or a folded constant, keyed as
+  `equal()` keys them (a constant by its type and value, a `varchar`
+  constant as the `text` Const its coercion makes); classes merge on a
+  shared member; a class with a constant equates each other member with
+  its first, a constant member folding to nothing or to a `false` gate;
+  one without equates each member with the one before it. The integer,
+  float, numeric, text, `bpchar`, boolean and date/time families are
+  modelled, each clause's sides in one family without a coercion; any
+  other shape leaves the WHERE as written.
+- Where the classes are modelled, the clauses they leave share members
+  by construction: `qual_permutations` orders them by cost and the
+  estimate prices them (`merges_class` declines only unmodelled ones).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

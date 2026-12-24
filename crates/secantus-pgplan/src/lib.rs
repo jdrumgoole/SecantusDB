@@ -82,6 +82,7 @@ mod returning_star;
 pub mod schemas;
 mod srf_tlist;
 pub use srf_tlist::{is_project_set_alias, ONE_ROW_ALIAS};
+mod equivclass;
 pub mod subscriptions;
 pub mod systypes;
 pub mod tid;
@@ -15525,7 +15526,7 @@ fn plan_explain_statement_options(
         options.dummy_relation = true;
     }
     if !options.analyze && !options.dummy_relation {
-        if let Some(n) = reduce_const_classes(&mut query, lookup) {
+        if let Some(n) = equivclass::reduce_const_classes(&mut query, lookup) {
             options.one_time_false = n;
         }
         options.nullable_gate = reduce_left_join_on_classes(&mut query, lookup);
@@ -60020,6 +60021,7 @@ fn explain_scan_expr_quals(
                         && qual.no_constant
                         && qual.op == colstats::Op::Eq
                         && merges_class(&parts, i)
+                        && !equivclass::conjuncts_modelled(&parts, &def)
                     {
                         return None;
                     }
@@ -61458,157 +61460,6 @@ fn explain_scan_where(query: &N) -> Option<(String, &pg_query::protobuf::Node)> 
     })
 }
 
-/// `generate_base_implied_equalities_const` over a single-relation
-/// SELECT's top-level AND conjuncts (RP-350). Each `column = constant` (or
-/// `constant = column`) on an integer or text column joins that column's
-/// equivalence class; the class keeps its first distinct constant as the
-/// scan's `column = constant`, and each other distinct constant yields
-/// `other = first`, which `eval_const_expressions` folds to `false`, a
-/// pseudoconstant gating the plan. A repeated constant is the same member
-/// and adds nothing (`a = 1 and 1 = a` is one clause).
-///
-/// Rewrites the WHERE to the clauses the scan keeps and returns how many
-/// `false` gates there are; `None` (the WHERE untouched) when no class has a
-/// second member, or a shape is met whose class or constant is not modelled
-/// here (a NULL, a constant that is not its column's type, a reversed first
-/// member, which would print differently).
-fn reduce_const_classes(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Option<usize> {
-    use pg_query::protobuf::Node as PNode;
-    let N::SelectStmt(s) = query else {
-        return None;
-    };
-    let [item] = s.from_clause.as_slice() else {
-        return None;
-    };
-    let Some(N::RangeVar(rv)) = item.node.as_ref() else {
-        return None;
-    };
-    let def = lookup(&rv.relname)?;
-    let where_clause = s.where_clause.as_deref()?;
-    fn flatten(n: &PNode, out: &mut Vec<PNode>) {
-        match n.node.as_ref() {
-            Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => {
-                for a in &b.args {
-                    flatten(a, out);
-                }
-            }
-            _ => out.push(n.clone()),
-        }
-    }
-    let mut parts = Vec::new();
-    flatten(where_clause, &mut parts);
-    let column_of = |n: Option<&PNode>| match n.and_then(|n| n.node.as_ref()) {
-        Some(N::ColumnRef(c)) => match c.fields.last().and_then(|f| f.node.as_ref()) {
-            Some(N::String(name)) => Some(name.sval.clone()),
-            _ => None,
-        },
-        _ => None,
-    };
-    // A constant's value as the column's type would hold it: an integer,
-    // or a string; `Err` for a NULL or an integer column's unparsable text.
-    #[derive(PartialEq)]
-    enum Value {
-        Int(i64),
-        Text(String),
-    }
-    let constant = |n: Option<&PNode>, ty: &str| -> Option<std::result::Result<Value, ()>> {
-        let Some(N::AConst(c)) = n.and_then(|n| n.node.as_ref()) else {
-            return None;
-        };
-        if c.isnull {
-            return Some(Err(()));
-        }
-        let integer = matches!(ty, "int2" | "int4" | "int8");
-        let text = matches!(ty, "text");
-        Some(match c.val.as_ref() {
-            Some(a_const::Val::Ival(v)) if integer => Ok(Value::Int(i64::from(v.ival))),
-            Some(a_const::Val::Sval(v)) if integer => {
-                v.sval.trim().parse::<i64>().map(Value::Int).map_err(|_| ())
-            }
-            Some(a_const::Val::Sval(v)) if text => Ok(Value::Text(v.sval.clone())),
-            // Another type's constant (`a = 1.0` is numeric's operator, in
-            // no integer class), or a column type not modelled here: an
-            // ordinary clause.
-            _ => return None,
-        })
-    };
-    // (column, its members' values in order of appearance).
-    let mut classes: Vec<(String, Vec<Value>)> = Vec::new();
-    let mut keep = Vec::with_capacity(parts.len());
-    let mut gates = 0usize;
-    for p in &parts {
-        let member = match p.node.as_ref() {
-            Some(N::AExpr(e))
-                if e.kind == AExprKind::AexprOp as i32 && operator_name(e).ok() == Some("=") =>
-            {
-                let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
-                match (column_of(l), column_of(r)) {
-                    (Some(col), None) => Some((col, r, false)),
-                    (None, Some(col)) => Some((col, l, true)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some((col, other, reversed)) = member else {
-            keep.push(true);
-            continue;
-        };
-        let ty = def
-            .columns
-            .iter()
-            .find(|c| c.name == col)
-            .map(|c| c.pg_type.trim_start_matches("pg_catalog.").to_string())?;
-        let value = match constant(other, &ty) {
-            // Not a constant, or not a class modelled here: an ordinary
-            // clause.
-            None => {
-                keep.push(true);
-                continue;
-            }
-            Some(Err(())) => return None,
-            Some(Ok(v)) => v,
-        };
-        match classes.iter_mut().find(|(c, _)| *c == col) {
-            None => {
-                if reversed {
-                    return None;
-                }
-                classes.push((col, vec![value]));
-                keep.push(true);
-            }
-            Some((_, members)) => {
-                if !members.contains(&value) {
-                    members.push(value);
-                    gates += 1;
-                }
-                keep.push(false);
-            }
-        }
-    }
-    if keep.iter().all(|k| *k) {
-        return None;
-    }
-    let kept: Vec<PNode> = parts
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(p, k)| k.then_some(p))
-        .collect();
-    let new_where = match <[PNode; 1]>::try_from(kept) {
-        Ok([one]) => one,
-        Err(args) => PNode {
-            node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
-                xpr: None,
-                boolop: BoolExprType::AndExpr as i32,
-                args,
-                location: -1,
-            }))),
-        },
-    };
-    s.where_clause = Some(Box::new(new_where));
-    Some(gates)
-}
-
 /// A LEFT join whose ON equates a column of the nullable side to two or
 /// more distinct constants (RP-400). The ON's conjuncts over that side
 /// alone are its restrictions; `generate_base_implied_equalities_const`
@@ -61618,7 +61469,7 @@ fn reduce_const_classes(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>
 /// The outer join itself stays: its preserved rows come out unmatched.
 /// Drops the redundant conjuncts from the ON and returns (the nullable
 /// side's name, the number of `false`s). Integer and text constants only,
-/// as [`reduce_const_classes`] models them.
+/// as [`equivclass::reduce_const_classes`] models them.
 ///
 /// The nullable side may be a tree of plain inner joins of tables
 /// (RP-1596): `e left join (k join k k2 on k.a = 3 and k.a = 4) on e.a =
@@ -61927,7 +61778,7 @@ fn reduce_left_join_on_classes(
 /// `restriction_is_constant_false` makes the join rel that first evaluates
 /// it dummy. Either way a dummy member of an inner join makes the join
 /// dummy: the plan is a bare `Result` with `One-Time Filter: false`. Only
-/// the integer and text constants `reduce_const_classes` models; a NULL,
+/// the integer and text constants `equivclass::reduce_const_classes` models; a NULL,
 /// another type's constant, or an equality whose sides are cast to a
 /// common type (a different class member) is left to the plain plan.
 ///
@@ -62789,7 +62640,7 @@ mod rp350_const_classes {
             .and_then(|n| n.node.clone())
             .unwrap();
         let lookup = |_: &str| Some(def.clone());
-        let gates = reduce_const_classes(&mut query, &lookup);
+        let gates = equivclass::reduce_const_classes(&mut query, &lookup);
         let quals = explain_scan_quals(&query, &lookup)
             .unwrap_or_default()
             .into_iter()

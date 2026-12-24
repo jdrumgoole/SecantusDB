@@ -6638,8 +6638,12 @@ pub fn explain_conjuncts_ranked(
                 .map(|(p, (text, _))| qual_cost(p, text, &types))
                 .collect();
             let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
-            let (restrict, order) =
-                qual_permutations(&parts, &texts, &types).unwrap_or_else(|| {
+            // Clauses the equivalence classes derived share their members
+            // by construction (`crate::equivclass`).
+            let parts_ref: Vec<&Node> = parts.iter().map(|p| &**p).collect();
+            let derived = crate::equivclass::conjuncts_modelled(&parts_ref, def);
+            let (restrict, order) = qual_permutations_of(&parts, &texts, &types, derived)
+                .unwrap_or_else(|| {
                     let written: Vec<usize> = (0..printed.len()).collect();
                     (written.clone(), written)
                 });
@@ -6817,6 +6821,18 @@ fn qual_permutations(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
+    qual_permutations_of(parts, texts, types, false)
+}
+
+/// [`qual_permutations`]; with `derived`, the clauses are the ones
+/// `generate_base_implied_equalities` left (`crate::equivclass`), whose
+/// classes share members by construction rather than merging unmodelled.
+fn qual_permutations_of(
+    parts: &[std::borrow::Cow<'_, Node>],
+    texts: &[&str],
+    types: &dyn Fn(&str) -> Option<String>,
+    derived: bool,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut keyed = Vec::with_capacity(texts.len());
     // Each class member's key, and whether it is a member of an equality
     // with no constant, whose keys hold no location: a class sharing a
@@ -6832,7 +6848,7 @@ fn qual_permutations(
                         || ((no_constant || *other) && without_locations(k) == without_locations(m))
                 })
             };
-            if c.iter().any(shared) {
+            if !derived && c.iter().any(shared) {
                 return None;
             }
             classes.extend(c.iter().map(|m| (m.clone(), no_constant)));
@@ -9831,14 +9847,32 @@ mod inlined_concat {
         );
     }
 
-    /// Two classes sharing a member merge (`process_equivalence`), whose
-    /// clauses are not modelled: kept as written.
+    /// Two classes sharing a member merge (`process_equivalence`), and
+    /// the class's constant fixes each other member
+    /// (`generate_base_implied_equalities_const`, `crate::equivclass`):
+    /// `((a * 2) = 5) AND ((a + 1) = 5)`, as PostgreSQL 15.20 filters.
     #[test]
-    fn classes_sharing_a_member_keep_their_order() {
+    fn classes_sharing_a_member_are_one_class() {
+        let def = TableDef::new(
+            "e",
+            vec![
+                Column::new("a", "int4", false),
+                Column::new("b", "text", false),
+            ],
+        );
+        let p = pg_query::parse("select * from e where a * 2 = a + 1 and a + 1 = 5").unwrap();
+        let mut query = p.protobuf.stmts[0].stmt.clone().unwrap().node.unwrap();
+        let lookup = |_: &str| Some(def.clone());
         assert_eq!(
-            conjuncts("a * 2 = a + 1 and a + 1 = 5"),
+            crate::equivclass::reduce_const_classes(&mut query, &lookup),
+            Some(0)
+        );
+        let N::SelectStmt(s) = &query else { panic!() };
+        assert_eq!(
+            explain_conjuncts(s.where_clause.as_deref().unwrap(), &def)
+                .map(|got| got.into_iter().map(|(t, _)| t).collect::<Vec<_>>()),
             Some(vec![
-                "((a * 2) = (a + 1))".to_string(),
+                "((a * 2) = 5)".to_string(),
                 "((a + 1) = 5)".to_string(),
             ])
         );

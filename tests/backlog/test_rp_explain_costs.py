@@ -430,6 +430,14 @@ _KEYED_ORDER = _ANALYSED + [
     "analyze k3",
 ]
 
+# A third analysed table of two integer columns, one `smallint`, and text
+# (RP-1934's classes).
+_CLASSES = _ANALYSED + [
+    "create table s (b int, s int2, t text)",
+    "insert into s select g, (g % 100)::int2, 't' || g from generate_series(1, 1000) g",
+    "analyze s",
+]
+
 _ANALYSED_THIRTY = _ANALYSED + [
     "create table s (a int, c text)",
     "insert into s select g, repeat('x', g % 50) from generate_series(1, 30) g",
@@ -23176,6 +23184,90 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: ((b = upper(b)) AND (((a)::text || 'x'::text) = b))",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (C.UTF-8), working
+    # RP-1934: `generate_base_implied_equalities` over one relation.
+    "two constants of one class are a false gate over its first": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from e where a + 1 = 5 and a + 1 = 3",
+        [
+            "Result  (cost=0.00..20.00 rows=1 width=7)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a + 1) = 5)",
+        ],
+    ),
+    "each member of a class is equated to its constant": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from e where a * 2 = a + 1 and a + 1 = 5",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=1 width=7)",
+            "  Filter: (((a * 2) = 5) AND ((a + 1) = 5))",
+        ],
+    ),
+    "a repeated cross-type constant is one member": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = '5'::smallint and b = '5'::smallint",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (b = '5'::smallint)"],
+    ),
+    "a class keeps its first constant of two types": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = '5'::smallint and b = 5",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (b = '5'::smallint)"],
+    ),
+    "a class keeps its first constant of two types, the other way": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = 5 and b = '5'::smallint",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (b = 5)"],
+    ),
+    "a column equal to a column fixed by a constant is fixed too": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = s and b = 5",
+        ["Seq Scan on s  (cost=0.00..21.00 rows=1 width=10)", "  Filter: ((b = 5) AND (s = 5))"],
+    ),
+    "a class's clauses follow the relation's other restrictions": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = s and s = 7 and t = 't7'",
+        [
+            "Seq Scan on s  (cost=0.00..23.50 rows=1 width=10)",
+            "  Filter: ((b = 7) AND (s = 7) AND (t = 't7'::text))",
+        ],
+    ),
+    "a varchar constant is the text constant it is coerced to": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where t = 'x'::varchar and t = 'x'",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (t = 'x'::text)"],
+    ),
+    "two columns fixed to different constants gate the scan": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = s and b = 5 and s = 6",
+        [
+            "Result  (cost=0.00..21.00 rows=1 width=10)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on s  (cost=0.00..21.00 rows=1 width=10)",
+            "        Filter: ((b = 5) AND (s = 5))",
+        ],
+    ),
+    "a key equal to an integer and a bigint constant is one index qual": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from k where a = 5 and a = 5::int8",
+        ["Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)", "  Index Cond: (a = 5)"],
+    ),
+    "a constant written first joins a class as its member": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where 5 = b and b = s",
+        ["Seq Scan on s  (cost=0.00..21.00 rows=1 width=10)", "  Filter: ((b = 5) AND (s = 5))"],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1390): the `=` coerces the integer key to numeric.
     "a join on an integer key equal to a numeric cast is a merge join": (
@@ -31916,6 +32008,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1934",
         "RP-1638",
         "RP-1778",
         "RP-1777",

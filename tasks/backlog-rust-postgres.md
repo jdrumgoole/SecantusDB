@@ -5576,23 +5576,6 @@ a bare expression. The gap tests are in
       untyped, every operator one `cpu_operator_cost`, and declines a cast.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating an integer is charged its cast], tests/backlog/test_rp_explain_costs.py::test_plan[a select list adding a numeric to an integer is charged its coercion], tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating a cast integer is priced]
       Backlog-ID: RP-1933
-- [ ] **An equality of two expressions of one row that shares a member
-      with another equality is not merged into one equivalence class.**
-      `explain select * from e where a || 'x' = b and b = 'v1'` is in
-      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
-      `Seq Scan on e (cost=0.00..27.50 rows=1 width=7)`, `Filter: ((b =
-      'v1'::text) AND (((a)::text || 'x'::text) = 'v1'::text))`:
-      `process_equivalence` merges the two classes and
-      `generate_base_implied_equalities` derives a clause of each member
-      with the constant. `a || 'x' = b and upper(b) = b` is `Filter: ((b =
-      upper(b)) AND (((a)::text || 'x'::text) = b))` (cost 30.00). Here
-      each prints its WHERE as written, unpriced (RP-1390 prices such an
-      equality only alone in its class, `merges_class`). The same
-      merge over constants is wrong already: `a + 1 = 5 and a + 1 = 3` is
-      a `Result` with `One-Time Filter: false` there, and `a * 2 = a + 1
-      and a + 1 = 5` filters by `((a * 2) = 5) AND ((a + 1) = 5)`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression equal to a column fixed by a constant is merged into its class], tests/backlog/test_rp_explain_costs.py::test_plan[two expression equalities sharing a column are one class]
-      Backlog-ID: RP-1934
 - [ ] **A join on a bare key the comparison coerces is unpriced.** `explain
       select * from e join e e2 on e.a = e2.a::numeric` is in PostgreSQL
       15.20 (a private cluster, the gap tests' analysed `e`) `Merge Join
