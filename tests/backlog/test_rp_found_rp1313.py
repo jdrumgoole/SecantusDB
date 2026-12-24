@@ -257,7 +257,7 @@ def test_a_view_prints_a_numeric_constant_bare_under_its_cast(dsn: str) -> None:
     )
 
 
-@pytest.mark.backlog("RP-1588")
+@pytest.mark.backlog_fixed("RP-1588")
 def test_a_range_on_an_unsized_bpchar_is_priced(dsn: str) -> None:
     plan = _explain(dsn, {"a": _UNSIZED}, "select b from {a} where d >= 'x19'")
     assert plan == [
@@ -266,10 +266,130 @@ def test_a_range_on_an_unsized_bpchar_is_priced(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1589")
+_KEPT = [
+    "create table {t} (d bpchar, b int, k bpchar primary key)",
+    "insert into {t} select 'x'||i, i, 'k'||i from generate_series(1, 2000) i",
+]
+_KEPT_INDEXED = [*_KEPT, "create index on {t} (d)"]
+_SIZED_KEY = [
+    "create table {t} (k char(6) primary key, b int)",
+    "insert into {t} select 'k'||i, i from generate_series(1, 2000) i",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1588")
+@pytest.mark.parametrize(
+    ("table", "where", "plan"),
+    [
+        ("kept", "d = 'x19  '", ["Seq Scan on a  (cost=0.00..38.00 rows=1 width=4)"]),
+        (
+            "kept",
+            "d < 'x5' and b < 1000",
+            ["Seq Scan on a  (cost=0.00..43.00 rows=729 width=4)"],
+        ),
+        (
+            "kept",
+            "d in ('x19', 'x2')",
+            [
+                "Seq Scan on a  (cost=0.00..38.00 rows=2 width=4)",
+                "  Filter: (d = ANY ('{x19,x2}'::bpchar[]))",
+            ],
+        ),
+        (
+            "kept",
+            "d like 'x1%'",
+            [
+                "Seq Scan on a  (cost=0.00..38.00 rows=1111 width=4)",
+                "  Filter: (d ~~ 'x1%'::text)",
+            ],
+        ),
+        (
+            "kept",
+            "k >= 'k19'",
+            [
+                "Seq Scan on a  (cost=0.00..38.00 rows=981 width=4)",
+                "  Filter: (k >= 'k19'::bpchar)",
+            ],
+        ),
+        (
+            "kept",
+            "k = 'k5  '",
+            [
+                "Index Scan using a_pkey on a  (cost=0.28..8.29 rows=1 width=4)",
+                "  Index Cond: (k = 'k5  '::bpchar)",
+            ],
+        ),
+        (
+            "indexed",
+            "d >= 'x19'",
+            [
+                "Seq Scan on a  (cost=0.00..38.00 rows=981 width=4)",
+                "  Filter: (d >= 'x19'::bpchar)",
+            ],
+        ),
+        (
+            "indexed",
+            "d = 'x19'",
+            [
+                "Index Scan using a_d_idx on a  (cost=0.28..8.29 rows=1 width=4)",
+                "  Index Cond: (d = 'x19'::bpchar)",
+            ],
+        ),
+        (
+            "indexed",
+            "k >= 'k19' and b < 5",
+            ["Seq Scan on a  (cost=0.00..43.00 rows=2 width=4)"],
+        ),
+        (
+            "sized key",
+            "k >= 'k19'",
+            ["Seq Scan on a  (cost=0.00..36.00 rows=985 width=4)"],
+        ),
+        (
+            "char",
+            "c like 'x19'",
+            [
+                "Seq Scan on a  (cost=0.00..36.00 rows=1 width=4)",
+                "  Filter: (c ~~ 'x19'::text)",
+            ],
+        ),
+        (
+            "char",
+            "c not like 'x1%'",
+            ["Seq Scan on a  (cost=0.00..36.00 rows=889 width=4)"],
+        ),
+        (
+            "char",
+            "c ~ '^x1'",
+            ["Seq Scan on a  (cost=0.00..36.00 rows=1111 width=4)"],
+        ),
+    ],
+)
+def test_a_bpchar_clause_run_per_row_is_estimated_from_its_column(
+    dsn: str, table: str, where: str, plan: list[str]
+) -> None:
+    """Found working RP-1588: a clause over a `bpchar` column runs per row
+    here where its cells keep their blanks, or a pattern match must see a
+    `char(n)` padded, or reads a key held trimmed in a field of its own;
+    on PostgreSQL each is a column's clause, estimated from the column's
+    statistics, an IN list costed by its elements and an index scan
+    considered. Each was unpriced. A private PostgreSQL 15.20 cluster in
+    C.UTF-8."""
+    setup = {
+        "kept": _KEPT,
+        "indexed": _KEPT_INDEXED,
+        "sized key": _SIZED_KEY,
+        "char": _CHAR,
+    }[table]
+    got = _explain(dsn, {"a": setup}, f"select b from {{a}} where {where}")
+    assert got[: len(plan)] == plan
+
+
+@pytest.mark.backlog_fixed("RP-1589")
 def test_two_bounds_alike_but_for_their_blanks(dsn: str) -> None:
     """Each is estimated as written, and they are not one clause that
-    `process_duplicate_ors` could take out of the OR."""
+    `process_duplicate_ors` could take out of the OR: each bound's datum as
+    written rides beside its lowered comparison (RP-1589)."""
     plan = _explain(
         dsn,
         {"a": _CHAR},

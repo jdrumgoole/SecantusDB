@@ -644,6 +644,36 @@ RP-1797.
 - Left to RP-1937: an operator over constants (`-1.25::numeric(4,1)`,
   `'x'::char(3)::text || 'y'`).
 
+**PR 21 (2026-12-22): a `bpchar` clause run per row is its column's.**
+Closes RP-1588.
+- A clause over a `bpchar` column whose cells keep their blanks runs per
+  row here, and a pattern match of a `char(n)` must see the padded
+  value; on PostgreSQL each is a column's clause, estimated from its
+  statistics. `ExprClause::Column` lowers it for the estimate only, as
+  the column read trimmed (or as its string, for a pattern), and costs
+  it as the filter's own clauses (`ExprQual::cost_quals`), an IN list by
+  its elements, hashed past eight.
+- Found and fixed: a comparison over an indexed such column, or an
+  unsized `bpchar` PRIMARY KEY, reads the key held trimmed in a field of
+  its own (`expr_where`), which had no statistics and no index: the
+  estimate's table now carries each such field with the column's
+  statistics, an index reports it as its key (`key_fields`, the PK's
+  B-tree shape and `cost_indexes`), so `k = 'k5'` is the PK's Index Scan
+  and `d >= 'x19'` a Seq Scan chosen over the index, as on 15.20.
+
+**PR 22 (2026-12-24): two `char(n)` bounds alike but for their blanks
+are two clauses.** Closes RP-1589.
+- A `char(n)` range bound's key drops its blanks, so `c >= 'x19  '` and
+  `c >= 'x19'` lowered alike, and `process_duplicate_ors` took them out
+  of an OR as one clause where PostgreSQL's `equal()` compares the
+  datums. The lowering now puts the datum as written beside its
+  comparison (`BPCHAR_BOUND_MARK`, a `$comment` storage ignores), and
+  the estimator reads it back as the clause's own: its statistics key
+  trimmed, its datum padded. The side channel keyed by (table, field,
+  op, key), which could not tell the two apart, is now only a fallback.
+- The mark is put outside EXPLAIN too; a GROUP BY under a text range
+  is still declined by the row-order item, so no order moves yet.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
