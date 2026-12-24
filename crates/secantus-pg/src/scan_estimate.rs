@@ -817,7 +817,7 @@ impl PgHandler {
         let Statement::Select(leaf) = plan.as_ref() else {
             return None;
         };
-        if sel.residual.is_some()
+        if (sel.residual.is_some() && Self::left_null_exprs(sel).is_none())
             || !j.where_filters.is_empty()
             || leaf.residual.is_some()
             || Self::left_anti_key(sel).is_some()
@@ -861,7 +861,41 @@ impl PgHandler {
                 _ => return None,
             }
         }
-        (!keys.is_empty()).then_some(keys)
+        (!keys.is_empty() || sel.residual.is_some()).then_some(keys)
+    }
+
+    /// The expression comparisons a LEFT join's WHERE tests its nullable
+    /// side by that are not strict in it (`CASE WHEN k.b IS NULL ...`,
+    /// `COALESCE(k.b, 'x') = 'v1'`), so `reduce_outer_joins` leaves the
+    /// join outer: quals delayed to the join beside
+    /// [`Self::left_null_filter`]'s null tests, its Filter, each a
+    /// `pushed_down` qual (RP-1946). `None` where the WHERE holds no such
+    /// comparison, or one over another table or not modelled.
+    fn left_null_exprs(sel: &secantus_pgplan::Select) -> Option<Vec<secantus_pgplan::ExprQual>> {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        use secantus_pgplan::Statement;
+        sel.residual.as_ref()?;
+        let Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
+            return None;
+        };
+        let JoinNode::Join {
+            kind: JoinKind::Left,
+            right,
+            ..
+        } = &j.tree
+        else {
+            return None;
+        };
+        let alias = leaf_alias(right)?;
+        if !join_exprs_modelled() || !join_exprs_only_of(alias) {
+            return None;
+        }
+        EXPLAIN_JOIN_EXPRS.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|(a, _)| a == alias)
+                .and_then(|(_, q)| q.clone())
+        })
     }
 
     /// Whether a LEFT join's WHERE restricts its preserved side alone
@@ -1013,6 +1047,7 @@ impl PgHandler {
                     FilterKind::Inequality
                         | FilterKind::NotEqual(..)
                         | FilterKind::NotEqualCast(..)
+                        | FilterKind::ExprConst { .. }
                 ) || f.aliases.len() < 2)
         }) {
             return None;
@@ -1246,6 +1281,9 @@ impl PgHandler {
                     neqjoinsel(&stats(l)?, &stats(r)?)?
                 }
                 FilterKind::NotEqualCast(l, r) => neqjoinsel_cast(self, &key_columns, l, r)?,
+                FilterKind::ExprConst { negate } => {
+                    secantus_pgplan::joins::expr_const_selectivity(*negate)
+                }
                 _ => return None,
             };
             sel_factor *= s;
@@ -1808,6 +1846,9 @@ impl PgHandler {
                 FilterKind::Inequality => 1.0 / 3.0,
                 FilterKind::NotEqual(l, r) => neqjoinsel(&stats(l)?, &stats(r)?)?,
                 FilterKind::NotEqualCast(l, r) => neqjoinsel_cast(self, &key_columns, l, r)?,
+                FilterKind::ExprConst { negate } => {
+                    secantus_pgplan::joins::expr_const_selectivity(*negate)
+                }
                 _ => return None,
             };
             let mut set = 0u32;
@@ -3544,6 +3585,7 @@ impl PgHandler {
                     secantus_pgplan::joins::FilterKind::Inequality
                         | secantus_pgplan::joins::FilterKind::NotEqual(..)
                         | secantus_pgplan::joins::FilterKind::NotEqualCast(..)
+                        | secantus_pgplan::joins::FilterKind::ExprConst { .. }
                 ) || (matches!(f.kind, secantus_pgplan::joins::FilterKind::Or(_))
                     && !f.or_arms.is_empty()))
         };
@@ -3708,6 +3750,7 @@ impl PgHandler {
                     secantus_pgplan::joins::FilterKind::Inequality
                         | secantus_pgplan::joins::FilterKind::NotEqual(..)
                         | secantus_pgplan::joins::FilterKind::NotEqualCast(..)
+                        | secantus_pgplan::joins::FilterKind::ExprConst { .. }
                 ) || priced_kind(f)
             })
             .collect();
@@ -3751,8 +3794,10 @@ impl PgHandler {
         // above the join too; where those are the expression comparisons
         // the scans are priced with, that residual is theirs (RP-423).
         // An anti join's residual is that, [`Self::left_anti_key`] proved
-        // (RP-1134).
-        let pushed_exprs = !comma_clause && (anti || (j.where_modelled && join_exprs_modelled()));
+        // (RP-1134); a LEFT join's Filter's, the comparisons
+        // [`Self::left_null_exprs`] found over its nullable side (RP-1946).
+        let pushed_exprs = !comma_clause
+            && (anti || null_filter.is_some() || (j.where_modelled && join_exprs_modelled()));
         // A comma join's residual holds its key equalities and, beside
         // them, those same expression comparisons (`e.a = w.a and
         // length(e.b) > 2`).
@@ -4113,6 +4158,10 @@ impl PgHandler {
                     let key_columns = [column(&l.key)?, column(&r.key)?];
                     neqjoinsel_cast(self, &key_columns, l, r)?
                 }
+                // An expression of both sides against a constant (RP-1946).
+                secantus_pgplan::joins::FilterKind::ExprConst { negate } => {
+                    secantus_pgplan::joins::expr_const_selectivity(*negate)
+                }
                 // An OR whose arms each restrict one table or join the
                 // two: `clauselist_selectivity_or`, each arm's
                 // `clause_selectivity`, a restriction's from its table's
@@ -4167,9 +4216,34 @@ impl PgHandler {
             let s = side(&right, k)?;
             pushed_selectivity *= self.null_test_sel(&s.table, &s.field);
         }
+        // Its expression comparisons of the nullable side, after them
+        // (RP-1946): their restriction selectivity, from that table's
+        // statistics, and their operators on every pair.
+        let null_exprs = match null_filter {
+            Some(_) if sel.residual.is_some() => Self::left_null_exprs(sel)?,
+            _ => Vec::new(),
+        };
+        // A column only they read is not modelled, as for the null tests.
+        for field in null_exprs.iter().flat_map(|q| &q.fields) {
+            let key = right.columns.iter().find(|(_, out)| {
+                right
+                    .leaf
+                    .columns
+                    .iter()
+                    .any(|(o, f)| o == out && f == field)
+            });
+            if !key.is_some_and(|(k, _)| JoinRows::carries(project, k)) {
+                return None;
+            }
+        }
+        if !null_exprs.is_empty() {
+            pushed_selectivity *=
+                self.restriction_expr_selectivity(&right.leaf.table, &null_exprs)?;
+        }
         let filter = JoinFilterCost {
-            count: filters.len() + null_filter.as_ref().map_or(0, Vec::len),
-            ops: filters.iter().map(|f| f.ops).sum(),
+            count: filters.len() + null_filter.as_ref().map_or(0, Vec::len) + null_exprs.len(),
+            ops: filters.iter().map(|f| f.ops).sum::<f64>()
+                + null_exprs.iter().map(|q| q.operators as f64).sum::<f64>(),
             selectivity,
             pushed_selectivity,
             anti_selectivity,
@@ -4435,7 +4509,10 @@ impl PgHandler {
         let same_pair = |(l, r): &(String, String), (x, y): &(String, String)| {
             (l, r) == (x, y) || (l, r) == (y, x)
         };
-        let equality = |f: &secantus_pgplan::joins::JoinFilter| is_equality_operator(&f.expr);
+        let equality = |f: &secantus_pgplan::joins::JoinFilter| {
+            is_equality_operator(&f.expr)
+                && !matches!(f.kind, secantus_pgplan::joins::FilterKind::ExprConst { .. })
+        };
         if j.where_span_aliases.len() != j.where_filters.len()
             || j.where_spans_equality != j.where_filters.iter().any(equality)
             || !comma
@@ -14658,6 +14735,29 @@ fn param_selectivity(
                     _ => return None,
                 };
                 ne_operand(h, key_columns, &own)?.not_equal_non_const()
+            }
+            // Moved into the inner's scan, a restriction of it
+            // (`varRelid`): `examine_variable` takes the expression for the
+            // inner relation's, with no statistics, `get_variable_numdistinct`
+            // its tuples where fewer than `DEFAULT_NUM_DISTINCT`, else that
+            // default; `var_eq_const` one over that (RP-1946).
+            FilterKind::ExprConst { negate } => {
+                let count = h
+                    .storage
+                    .count_matching(h.db(), &leaf.table, &Document::new(), None)
+                    .ok()?;
+                let tuples = h.planner_table(&leaf.table, count)?.tuples;
+                let nd = if tuples > 0.0 && tuples < secantus_pgplan::colstats::DEFAULT_NUM_DISTINCT
+                {
+                    costsize::clamp_row_est(tuples)
+                } else {
+                    secantus_pgplan::colstats::DEFAULT_NUM_DISTINCT
+                };
+                if *negate {
+                    1.0 - 1.0 / nd
+                } else {
+                    1.0 / nd
+                }
             }
             _ => return None,
         };

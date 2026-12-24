@@ -1327,10 +1327,16 @@ fn finish_join_source(
             out
         })
         .collect();
+    // An `=` with an operand reading no table is no join clause: its
+    // equivalence class has a constant, whose member over both tables
+    // `generate_base_implied_equalities_const` makes a join filter
+    // (`e.a + k.a = 10`, RP-1946).
     let where_spans_equality = spanning.iter().any(|c| {
         matches!(c.node.as_ref(), Some(N::AExpr(e))
             if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32
-                && operator_name(e) == Ok("="))
+                && operator_name(e) == Ok("=")
+                && e.lexpr.as_deref().is_some_and(reads_column)
+                && e.rexpr.as_deref().is_some_and(reads_column))
     });
     let def = TableDef::new(
         "",
@@ -4007,6 +4013,12 @@ pub enum FilterKind {
     /// the share of the values outside it). The constant as written, where
     /// it folds to a value with no parameter (RP-1671).
     EqualsConst(String, Option<Bson>),
+    /// An expression over two or more tables `=` (`negate`: `<>`) a
+    /// constant that is not NULL, a join clause (`treat_as_join_clause`):
+    /// `eqjoinsel` (`neqjoinsel` one minus it) between two operands
+    /// `examine_variable` finds no statistics for, each
+    /// `DEFAULT_NUM_DISTINCT` distinct values, `1 / 200` (RP-1946).
+    ExprConst { negate: bool },
     /// An OR of the above: `s1 + s2 - s1 * s2`, arm by arm
     /// (`clauselist_selectivity_or`).
     Or(Vec<FilterKind>),
@@ -4151,16 +4163,31 @@ fn operand_coercions(
         }
         N::CoalesceExpr(c) => to_common(&c.args.iter().collect::<Vec<_>>()),
         N::MinMaxExpr(m) => to_common(&m.args.iter().collect::<Vec<_>>()),
-        // A searched CASE: its conditions' own coercions, and its results
-        // made its result type. A `CASE x WHEN` is not priced here.
-        N::CaseExpr(c) if c.arg.is_none() => {
+        // A CASE: its conditions' own coercions, and its results made its
+        // result type. `CASE x WHEN v` compares x with each v by `=`
+        // (`make_op`), which coerces nothing where v is untyped or of x's
+        // type (RP-1946); any other pair is not modelled.
+        N::CaseExpr(c) => {
             let mut results = Vec::new();
             let mut total = 0;
+            let arg = match c.arg.as_deref() {
+                Some(a) => {
+                    total += operand_coercions(a, scope, params)?;
+                    Some(operand_type(a, scope, params)?)
+                }
+                None => None,
+            };
             for w in &c.args {
                 let Some(N::CaseWhen(w)) = w.node.as_ref() else {
                     return None;
                 };
-                total += operand_coercions(w.expr.as_deref()?, scope, params)?;
+                let cond = w.expr.as_deref()?;
+                total += operand_coercions(cond, scope, params)?;
+                if let Some(t) = arg {
+                    if !untyped(cond) && operand_type(cond, scope, params)? != t {
+                        return None;
+                    }
+                }
                 results.push(w.result.as_deref()?);
             }
             results.extend(c.defresult.as_deref());
@@ -4331,7 +4358,64 @@ fn filter_kind_and_ops(
             };
             (kind, ops + (casts + own + below) as f64)
         }
-        None => (filter_kind(c), ops + (casts + coerced(c)) as f64),
+        None => {
+            let kind = match filter_kind(c) {
+                FilterKind::Other => expr_const_kind(c, scope, params).unwrap_or(FilterKind::Other),
+                kind => kind,
+            };
+            (kind, ops + (casts + coerced(c)) as f64)
+        }
+    }
+}
+
+/// `c` as [`FilterKind::ExprConst`]: an `=` or `<>` between an expression
+/// reading two or more tables and an operand reading none that folds to a
+/// value other than NULL. `None` for anything else, and where the
+/// expression is a boolean, whose `= true` `eval_const_expressions`
+/// simplifies away (`simplify_boolean_equality`).
+fn expr_const_kind(
+    c: &pg_query::protobuf::Node,
+    scope: &Scope,
+    params: &[Bson],
+) -> Option<FilterKind> {
+    let Some(N::AExpr(e)) = c.node.as_ref() else {
+        return None;
+    };
+    if e.kind != pg_query::protobuf::AExprKind::AexprOp as i32 {
+        return None;
+    }
+    let negate = match operator_name(e).ok()? {
+        "=" => false,
+        "<>" | "!=" => true,
+        _ => return None,
+    };
+    let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+    let (expr, constant) = match (reads_column(l), reads_column(r)) {
+        (true, false) => (l, r),
+        (false, true) => (r, l),
+        _ => return None,
+    };
+    if key_aliases(expr).len() < 2 {
+        return None;
+    }
+    if matches!(crate::const_value(constant, &[]).ok()?, Bson::Null) {
+        return None;
+    }
+    if operand_type(expr, scope, params)? == crate::pgtypes::oid_of_name("bool")? {
+        return None;
+    }
+    Some(FilterKind::ExprConst { negate })
+}
+
+/// [`FilterKind::ExprConst`]'s selectivity: `eqjoinsel_inner` with no
+/// statistics on either side, `1 / max(nd1, nd2)`, both
+/// `DEFAULT_NUM_DISTINCT`; `neqjoinsel` one minus that.
+pub fn expr_const_selectivity(negate: bool) -> f64 {
+    let s = 1.0 / crate::colstats::DEFAULT_NUM_DISTINCT;
+    if negate {
+        1.0 - s
+    } else {
+        s
     }
 }
 
@@ -4663,6 +4747,19 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
         }
         // A BETWEEN's bounds.
         Some(N::List(l)) => l.items.iter().all(priced_by_operator_count),
+        // A CASE: its tests, results and ELSE (RP-1946); a CaseExpr
+        // costs nothing of its own.
+        Some(N::CaseExpr(c)) => {
+            c.arg.as_deref().is_none_or(priced_by_operator_count)
+                && c.defresult.as_deref().is_none_or(priced_by_operator_count)
+                && c.args.iter().all(|w| match w.node.as_ref() {
+                    Some(N::CaseWhen(cw)) => {
+                        cw.expr.as_deref().is_some_and(priced_by_operator_count)
+                            && cw.result.as_deref().is_some_and(priced_by_operator_count)
+                    }
+                    _ => false,
+                })
+        }
         _ => false,
     }
 }
@@ -4726,8 +4823,12 @@ pub(crate) fn filter_qual_cost(n: &pg_query::protobuf::Node) -> Option<f64> {
     let mut procost = 0.0;
     let mut node = n.clone();
     let _ = walk_expr(&mut node, &mut |x| {
-        if let Some(N::FuncCall(f)) = x.node.as_ref() {
-            procost += call_procost(f, true).unwrap_or(0.0);
+        match x.node.as_ref() {
+            Some(N::FuncCall(f)) => procost += call_procost(f, true).unwrap_or(0.0),
+            // `CASE x WHEN v`: each WHEN an `=` of x and v, which the
+            // parse tree does not hold as an operator (RP-1946).
+            Some(N::CaseExpr(c)) if c.arg.is_some() => procost += c.args.len() as f64,
+            _ => {}
         }
         Ok(())
     });
@@ -7242,6 +7343,18 @@ fn alias_of(
             Some(N::BooleanTest(t)) => t.arg.as_deref().is_some_and(&mut rec),
             // COALESCE is immutable, as its arguments here are (RP-1432).
             Some(N::CoalesceExpr(c)) => c.args.iter().all(&mut rec),
+            // So is a CASE, its tests, results and ELSE (RP-1946).
+            Some(N::CaseExpr(c)) => {
+                c.arg.as_deref().is_none_or(&mut rec)
+                    && c.defresult.as_deref().is_none_or(&mut rec)
+                    && c.args.iter().all(|w| match w.node.as_ref() {
+                        Some(N::CaseWhen(cw)) => {
+                            cw.expr.as_deref().is_some_and(&mut rec)
+                                && cw.result.as_deref().is_some_and(&mut rec)
+                        }
+                        _ => false,
+                    })
+            }
             Some(N::List(l)) => l.items.iter().all(&mut rec),
             Some(N::AArrayExpr(a)) => a.elements.iter().all(&mut rec),
             // An IMMUTABLE built-in: the pushed copy and the one left in the

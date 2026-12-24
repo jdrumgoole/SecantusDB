@@ -261,6 +261,10 @@ struct Printer<'a> {
     col_names_visible: bool,
     /// PRETTYFLAG_PAREN: parentheses only where precedence needs them.
     pretty: bool,
+    /// `PRETTYFLAG_INDENT`: each clause keyword on a line of its own,
+    /// indented. Set for `pg_get_viewdef` and `pg_get_expr` (pretty or
+    /// not); EXPLAIN deparses with no flags at all (RP-1946).
+    pretty_indent: bool,
     /// `pg_get_expr` over one relation: columns print bare.
     unqualified: bool,
     /// A scan's own relation, whose columns its quals print bare while
@@ -628,6 +632,7 @@ impl<'a> Printer<'a> {
             depth: 0,
             col_names_visible: true,
             pretty: false,
+            pretty_indent: true,
             unqualified: false,
             bare_rel: None,
             merged: Vec::new(),
@@ -684,6 +689,13 @@ impl<'a> Printer<'a> {
 
     /// ruleutils' `appendContextKeyword` under PRETTYFLAG_INDENT.
     fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+        // `appendContextKeyword` without `PRETTYFLAG_INDENT` (EXPLAIN's
+        // `deparse_expression`, `prettyFlags` 0): the keyword as written,
+        // on the line (RP-1946).
+        if !self.pretty_indent {
+            self.buf.push_str(s);
+            return;
+        }
         self.indent += before;
         self.remove_trailing_spaces();
         self.buf.push('\n');
@@ -3958,6 +3970,9 @@ impl<'a> Printer<'a> {
             let Some(N::CaseWhen(cw)) = w.node.as_ref() else {
                 return None;
             };
+            if !self.pretty_indent {
+                self.buf.push(' ');
+            }
             self.keyword("WHEN ", 0, 0, 0);
             let cond = cw.expr.as_deref()?;
             match &arg_type {
@@ -3971,12 +3986,18 @@ impl<'a> Printer<'a> {
             self.buf.push_str(" THEN ");
             self.expr_as(cw.result.as_deref()?, &common)?;
         }
+        if !self.pretty_indent {
+            self.buf.push(' ');
+        }
         self.keyword("ELSE ", 0, 0, 0);
         match c.defresult.as_deref() {
             Some(d) => self.expr_as(d, &common)?,
             None => self
                 .buf
                 .push_str(&format!("NULL::{}", display_type(&common))),
+        }
+        if !self.pretty_indent {
+            self.buf.push(' ');
         }
         self.keyword("END", -PRETTYINDENT_VAR, 0, 0);
         Some(())
@@ -7289,6 +7310,7 @@ pub fn join_conditions_split(
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    p.pretty_indent = false;
     // The statement's CTEs, which a join side's `CTE Scan` reads by
     // their columns (RP-1158).
     p.push_statement_ctes(s)?;
@@ -7449,6 +7471,7 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    p.pretty_indent = false;
     // The statement's CTEs, as [`join_conditions_split`] reads them: a
     // comma join's WHERE over a `CTE Scan` (RP-1330).
     p.push_statement_ctes(s)?;
@@ -7603,6 +7626,7 @@ pub fn join_or_arms(
     let mut p = Printer::new(cat, 0);
     p.legacy_joins = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     if p.push_statement_ctes(s).is_none() {
         return out;
     }
@@ -8066,6 +8090,7 @@ pub fn comma_join_relabelled(
     let mut p = Printer::new(cat, 0);
     p.legacy_joins = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
@@ -8491,6 +8516,7 @@ pub fn explain_joined_expr(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.merged = merged.to_vec();
         p.scopes.push(vec![def_rte(def)]);
         p.expr(n)?;
@@ -8508,7 +8534,7 @@ pub fn explain_qualified_expr(n: &Node, def: &TableDef) -> Option<String> {
 
 /// [`expr_node_def`] as EXPLAIN prints the planned expression, its
 /// constants folded.
-fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
+pub(crate) fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_printed(n, def, true)
 }
 
@@ -8552,6 +8578,8 @@ fn expr_node_printed_with(
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
     p.fold_consts = fold_consts;
+    // A planner's expression prints as EXPLAIN's `deparse_expression`.
+    p.pretty_indent = !fold_consts;
     p.scopes.push(vec![def_rte(def)]);
     p.expr(n)?;
     Some(p.buf)
@@ -8677,6 +8705,7 @@ pub fn explain_sort_keys(
                 let mut p = Printer::new(&cat, 0);
                 p.unqualified = true;
                 p.fold_consts = true;
+                p.pretty_indent = false;
                 p.explain_windows = true;
                 p.scopes.push(vec![Rte {
                     refname: refname.clone(),
@@ -8791,6 +8820,7 @@ pub fn explain_join_sort_keys(
     }
     let mut p = Printer::new(cat, 0);
     p.fold_consts = true;
+    p.pretty_indent = false;
     // A key may read a `CTE Scan` (RP-1331).
     p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
@@ -8899,6 +8929,7 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     p.scopes.push(Vec::new());
     p.expr(n)?;
     Some(p.buf)
@@ -10437,6 +10468,7 @@ pub fn explain_verbose_scan(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
             refname: refname.clone(),
             name: refname.clone(),
@@ -10631,6 +10663,7 @@ pub fn explain_verbose_agg(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
             refname: refname.clone(),
             name: refname.clone(),
@@ -11134,6 +11167,7 @@ pub fn explain_verbose_join(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
             refname: refname.clone(),
             name: refname.clone(),
@@ -11328,6 +11362,7 @@ pub fn explain_verbose_join(
                         let both = |bare: Option<&String>| -> Option<String> {
                             let mut p = Printer::new(&cat, 0);
                             p.fold_consts = true;
+                            p.pretty_indent = false;
                             p.bare_rel = bare.cloned();
                             p.scopes.push(
                                 sides
@@ -12147,6 +12182,7 @@ pub fn explain_verbose_chain(
             let mut p = Printer::new(&cat, 0);
             p.unqualified = unqualified;
             p.fold_consts = true;
+            p.pretty_indent = false;
             p.scopes.push(vec![Rte {
                 refname: refname.clone(),
                 name: refname.clone(),
