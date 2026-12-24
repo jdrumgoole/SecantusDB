@@ -435,8 +435,11 @@ impl<'a> FromSqlText<'a> for Interval {
     where
         Self: Sized,
     {
-        let interval_style =
-            IntervalStyle::try_from(format_options.interval_style.as_str()).map_err(Box::new)?;
+        let interval_style = format_options
+            .interval_style
+            .as_str()
+            .parse::<IntervalStyle>()
+            .map_err(Box::new)?;
         let input = to_str(input)?;
 
         match interval_style {

@@ -23,14 +23,6 @@ impl std::str::FromStr for IntervalStyle {
     type Err = PgWireError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value)
-    }
-}
-
-impl TryFrom<&str> for IntervalStyle {
-    type Error = PgWireError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value.trim().to_lowercase().as_ref() {
             INTERVAL_STYLE_POSTGRES => Ok(Self::Postgres),
             INTERVAL_STYLE_ISO_8601 => Ok(Self::ISO8601),
@@ -61,22 +53,22 @@ mod tests {
     #[test]
     fn test_interval_style_from_str() {
         assert!(matches!(
-            IntervalStyle::try_from("postgres").unwrap(),
+            "postgres".parse::<IntervalStyle>().unwrap(),
             IntervalStyle::Postgres
         ));
         assert!(matches!(
-            IntervalStyle::try_from("iso_8601").unwrap(),
+            "iso_8601".parse::<IntervalStyle>().unwrap(),
             IntervalStyle::ISO8601
         ));
         assert!(matches!(
-            IntervalStyle::try_from("sql_standard").unwrap(),
+            "sql_standard".parse::<IntervalStyle>().unwrap(),
             IntervalStyle::SQLStandard
         ));
         assert!(matches!(
-            IntervalStyle::try_from("postgres_verbose").unwrap(),
+            "postgres_verbose".parse::<IntervalStyle>().unwrap(),
             IntervalStyle::PostgresVerbose
         ));
-        assert!(IntervalStyle::try_from("invalid").is_err());
+        assert!("invalid".parse::<IntervalStyle>().is_err());
     }
 
     #[cfg(feature = "pg-type-chrono")]

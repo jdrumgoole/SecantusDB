@@ -430,6 +430,14 @@ _KEYED_ORDER = _ANALYSED + [
     "analyze k3",
 ]
 
+# A third analysed table of two integer columns, one `smallint`, and text
+# (RP-1934's classes).
+_CLASSES = _ANALYSED + [
+    "create table s (b int, s int2, t text)",
+    "insert into s select g, (g % 100)::int2, 't' || g from generate_series(1, 1000) g",
+    "analyze s",
+]
+
 _ANALYSED_THIRTY = _ANALYSED + [
     "create table s (a int, c text)",
     "insert into s select g, repeat('x', g % 50) from generate_series(1, 30) g",
@@ -21387,7 +21395,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join filtered above by a coalesce of its nullable side is priced": (
-        "RP-1981",
+        "RP-1981:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a where coalesce(e2.b, 'zz') = 'zz'",
         [
@@ -23176,6 +23184,90 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
             "  Filter: ((b = upper(b)) AND (((a)::text || 'x'::text) = b))",
         ],
     ),
+    # Measured on a private PostgreSQL 15.20 cluster (C.UTF-8), working
+    # RP-1934: `generate_base_implied_equalities` over one relation.
+    "two constants of one class are a false gate over its first": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from e where a + 1 = 5 and a + 1 = 3",
+        [
+            "Result  (cost=0.00..20.00 rows=1 width=7)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on e  (cost=0.00..20.00 rows=1 width=7)",
+            "        Filter: ((a + 1) = 5)",
+        ],
+    ),
+    "each member of a class is equated to its constant": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from e where a * 2 = a + 1 and a + 1 = 5",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=1 width=7)",
+            "  Filter: (((a * 2) = 5) AND ((a + 1) = 5))",
+        ],
+    ),
+    "a repeated cross-type constant is one member": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = '5'::smallint and b = '5'::smallint",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (b = '5'::smallint)"],
+    ),
+    "a class keeps its first constant of two types": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = '5'::smallint and b = 5",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (b = '5'::smallint)"],
+    ),
+    "a class keeps its first constant of two types, the other way": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = 5 and b = '5'::smallint",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (b = 5)"],
+    ),
+    "a column equal to a column fixed by a constant is fixed too": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = s and b = 5",
+        ["Seq Scan on s  (cost=0.00..21.00 rows=1 width=10)", "  Filter: ((b = 5) AND (s = 5))"],
+    ),
+    "a class's clauses follow the relation's other restrictions": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = s and s = 7 and t = 't7'",
+        [
+            "Seq Scan on s  (cost=0.00..23.50 rows=1 width=10)",
+            "  Filter: ((b = 7) AND (s = 7) AND (t = 't7'::text))",
+        ],
+    ),
+    "a varchar constant is the text constant it is coerced to": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where t = 'x'::varchar and t = 'x'",
+        ["Seq Scan on s  (cost=0.00..18.50 rows=1 width=10)", "  Filter: (t = 'x'::text)"],
+    ),
+    "two columns fixed to different constants gate the scan": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where b = s and b = 5 and s = 6",
+        [
+            "Result  (cost=0.00..21.00 rows=1 width=10)",
+            "  One-Time Filter: false",
+            "  ->  Seq Scan on s  (cost=0.00..21.00 rows=1 width=10)",
+            "        Filter: ((b = 5) AND (s = 5))",
+        ],
+    ),
+    "a key equal to an integer and a bigint constant is one index qual": (
+        "RP-1934",
+        _ANALYSED,
+        "explain select * from k where a = 5 and a = 5::int8",
+        ["Index Scan using k_pkey on k  (cost=0.28..8.29 rows=1 width=7)", "  Index Cond: (a = 5)"],
+    ),
+    "a constant written first joins a class as its member": (
+        "RP-1934",
+        _CLASSES,
+        "explain select * from s where 5 = b and b = s",
+        ["Seq Scan on s  (cost=0.00..21.00 rows=1 width=10)", "  Filter: ((b = 5) AND (s = 5))"],
+    ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
     # RP-1390): the `=` coerces the integer key to numeric.
     "a join on an integer key equal to a numeric cast is a merge join": (
@@ -23284,6 +23376,271 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         [
             "Seq Scan on e  (cost=0.00..17.50 rows=100 width=7)",
             "  Filter: (b = 'v1'::text)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (C.UTF-8), working
+    # RP-1937: `eval_const_expressions` folds an operator over constants,
+    # and what its probes found beside it.
+    "a concatenation of an integer constant is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where 1 || 'x' = b",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: ('1x'::text = b)",
+        ],
+    ),
+    "a concatenation of a boolean constant is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where true || 'x' = b",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: ('truex'::text = b)",
+        ],
+    ),
+    "a numeric division of constants is folded at its scale": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 1.5 / 3",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < 0.50000000000000000000)",
+        ],
+    ),
+    "a float8 product of constants is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::float8 < 2.5::float8 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::double precision < '5'::double precision)",
+        ],
+    ),
+    "a negative numeric constant folded is quoted": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < -1.5 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < '-3.0'::numeric)",
+        ],
+    ),
+    "a power of constants is a float8 constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a = 2 ^ 3",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((a)::double precision = '8'::double precision)",
+        ],
+    ),
+    "a chain of concatenations is one constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b = 'v' || 1 || 'x'",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (b = 'v1x'::text)",
+        ],
+    ),
+    "a comparison of constants folds to true and goes": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where (a > 1) = (2 < 3)",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=999 width=7)",
+            "  Filter: (a > 1)",
+        ],
+    ),
+    "a constant subtree beside a column is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 1.5 * 2 + a",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < (3.0 + (a)::numeric))",
+        ],
+    ),
+    "a numeric constant folded beside a column cast with a modifier": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::numeric(10,2) < 1.25 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=333 width=7)",
+            "  Filter: ((a)::numeric(10,2) < 2.50)",
+        ],
+    ),
+    "a concatenation of a numeric constant keeps its scale": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b < 'v' || 2.50",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=300 width=7)",
+            "  Filter: (b < 'v2.50'::text)",
+        ],
+    ),
+    "a char constant concatenated loses its blanks": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b = 'x'::char(3) || 'y'",
+        [
+            "Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+            "  Filter: (b = 'xy'::text)",
+        ],
+    ),
+    "a folded member of an in list is one array constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (1.5 * 2, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=10 width=7)",
+            "  Filter: ((a)::numeric = ANY ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "a float4 product with an integer is a float8 constant": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::float4 < 1.5::float4 * 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::real < '3'::double precision)",
+        ],
+    ),
+    "a numeric remainder of constants is folded": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a < 7.0 % 2",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=333 width=7)",
+            "  Filter: ((a)::numeric < 1.0)",
+        ],
+    ),
+    "an integer column in a list of numerics is cast": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (3.0, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=10 width=7)",
+            "  Filter: ((a)::numeric = ANY ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "an integer column not in a list of numerics is cast": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a not in (3.0, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=990 width=7)",
+            "  Filter: ((a)::numeric <> ALL ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "an integer column in a list with a float8 is cast to float8": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (3.0, 3.5::float8)",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=10 width=7)",
+            "  Filter: ((a)::double precision = ANY ('{3,3.5}'::double precision[]))",
+        ],
+    ),
+    "a cast integer in list beside a text equality": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (3, 3.5) and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "  Filter: ((b = 'v1'::text) AND ((a)::numeric = ANY ('{3,3.5}'::numeric[])))",
+        ],
+    ),
+    "a cast integer in list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a in (1.5 * 2, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=45 width=7)",
+            "  Filter: ((a)::numeric = ANY ('{3.0,4.5,5.5,6.5,7.5,8.5,9.5,10.5,11.5}'::numeric[]))",
+        ],
+    ),
+    "a cast integer not in list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a not in (3.0, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=955 width=7)",
+            "  Filter: ((a)::numeric <> ALL"
+            " ('{3.0,4.5,5.5,6.5,7.5,8.5,9.5,10.5,11.5}'::numeric[]))",
+        ],
+    ),
+    "a column cast with a modifier costs its length coercion": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::numeric(10,2) < 2.50",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=333 width=7)",
+            "  Filter: ((a)::numeric(10,2) < 2.50)",
+        ],
+    ),
+    "a column cast with a modifier in a list": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::numeric(10,2) in (3.0, 3.5)",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=10 width=7)",
+            "  Filter: ((a)::numeric(10,2) = ANY ('{3.0,3.5}'::numeric[]))",
+        ],
+    ),
+    "a column cast to a varchar with a modifier": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::varchar(3) = '12'",
+        [
+            "Seq Scan on e  (cost=0.00..25.00 rows=5 width=7)",
+            "  Filter: (((a)::character varying(3))::text = '12'::text)",
+        ],
+    ),
+    "a text column cast to a char with a modifier": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where b::char(3) = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: ((b)::character(3) = 'v1'::bpchar)",
+        ],
+    ),
+    "an expression in a list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a + 0 in (1,2,3,4,5,6,7,8,9)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=45 width=7)",
+            "  Filter: ((a + 0) = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[]))",
+        ],
+    ),
+    "an expression not in a list of nine is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a + 0 not in (1,2,3,4,5,6,7,8,9)",
+        [
+            "Seq Scan on e  (cost=0.02..22.52 rows=955 width=7)",
+            "  Filter: ((a + 0) <> ALL ('{1,2,3,4,5,6,7,8,9}'::integer[]))",
+        ],
+    ),
+    "a cast column in a list of nine strings is hashed": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a::text in ('1','2','3','4','5','6','7','8','9')",
+        [
+            "Seq Scan on e  (cost=0.02..25.02 rows=45 width=7)",
+            "  Filter: ((a)::text = ANY ('{1,2,3,4,5,6,7,8,9}'::text[]))",
+        ],
+    ),
+    "an expression in a list of nine beside an equality": (
+        "RP-1937",
+        _ANALYSED,
+        "explain select * from e where a + 0 in (1,2,3,4,5,6,7,8,9) and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.02..25.02 rows=5 width=7)",
+            "  Filter: ((b = 'v1'::text) AND ((a + 0) = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[])))",
         ],
     ),
     # Measured on a private PostgreSQL 15.20 cluster (found while working
@@ -23490,6 +23847,252 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         [
             "Seq Scan on e",
             "  Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1946): a CASE
+    # printed on one line wherever EXPLAIN deparses it, priced as a filter
+    # (a CASE costs nothing itself, `CASE x WHEN v` one `=` a WHEN), on one
+    # side of a join, as a join filter over both sides equal to a constant
+    # (`eqjoinsel` with no statistics, 1/200), and as a LEFT join's Filter
+    # over its nullable side (a `pushed_down` qual).
+    "a case filter is priced and printed on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 0 then a else 0 end = 5",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
+        ],
+    ),
+    "a simple case filter is priced and printed on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case b when 'v1' then 1 else 0 end = 1",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (CASE b WHEN 'v1'::text THEN 1 ELSE 0 END = 1)",
+        ],
+    ),
+    "a case filter with no else": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 500 then b end = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (CASE WHEN (a > 500) THEN b ELSE NULL::text END = 'v1'::text)",
+        ],
+    ),
+    "a nested case filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 0 then case when a > 500 then 1 else 2 end"
+        " else 0 end = 1",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=5 width=7)",
+            "  Filter: (CASE WHEN (a > 0) THEN CASE WHEN (a > 500) THEN 1 ELSE 2 END ELSE 0 END ="
+            " 1)",
+        ],
+    ),
+    "a case filter runs after a cheaper equality": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 0 then a else 0 end = 5 and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "  Filter: ((b = 'v1'::text) AND (CASE WHEN (a > 0) THEN a ELSE 0 END = 5))",
+        ],
+    ),
+    "a case in a verbose output list is on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (verbose, costs off) select case when a > 0 then 'p' else 'n' end from e",
+        [
+            "Seq Scan on public.e",
+            "  Output: CASE WHEN (a > 0) THEN 'p'::text ELSE 'n'::text END",
+        ],
+    ),
+    "a case sort key is on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (costs off) select * from e order by case when a > 500 then 0 else 1 end",
+        [
+            "Sort",
+            "  Sort Key: (CASE WHEN (a > 500) THEN 0 ELSE 1 END)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a case group key is on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (costs off) select case when a > 500 then 1 else 0 end, count(*) from e group by"
+        " 1",
+        [
+            "HashAggregate",
+            "  Group Key: CASE WHEN (a > 500) THEN 1 ELSE 0 END",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a case filter on one side of a hash join is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where case when e.a > 0 then e.a else 0 end"
+        " = 5",
+        [
+            "Hash Join  (cost=20.06..38.86 rows=5 width=14)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
+        ],
+    ),
+    "a simple case filter on one side of a hash join is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where case e.b when 'v1' then 1 else 0 end ="
+        " 1",
+        [
+            "Hash Join  (cost=20.06..38.86 rows=5 width=14)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: (CASE b WHEN 'v1'::text THEN 1 ELSE 0 END = 1)",
+        ],
+    ),
+    "an expression over both sides equal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a + k.a = 10",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((e.a + k.a) = 10)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an expression over both sides unequal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a + k.a <> 10",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=995 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((e.a + k.a) <> 10)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a case over both sides equal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where case when e.a > k.a then 1 else 0 end"
+        " = 1",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (CASE WHEN (e.a > k.a) THEN 1 ELSE 0 END = 1)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an on conjunct over both sides equal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a and e.a + k.a = 10",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((e.a + k.a) = 10)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's case filter of its nullable side is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where case when k.b is null then 0 else"
+        " 1 end = 1",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (CASE WHEN (k.b IS NULL) THEN 0 ELSE 1 END = 1)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's coalesce filter of its nullable side is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where coalesce(k.b, 'x') = 'v1'",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (COALESCE(k.b, 'x'::text) = 'v1'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's coalesce inequality of its nullable side is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where coalesce(k.b, 'x') <> 'v1'",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=995 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (COALESCE(k.b, 'x'::text) <> 'v1'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's null test beside a coalesce of its nullable side": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where k.b is null and coalesce(k.a, 0)"
+        " = 0",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=1 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: ((k.b IS NULL) AND (COALESCE(k.a, 0) = 0))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's case filter beside a restriction of its preserved side": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where case when k.b is null then 0 else"
+        " 1 end = 1 and e.a > 5",
+        [
+            "Hash Left Join  (cost=27.50..47.63 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (CASE WHEN (k.b IS NULL) THEN 0 ELSE 1 END = 1)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=995 width=7)",
+            "        Filter: (a > 5)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's pattern over a coalesce of its nullable side": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where coalesce(k.b, 'x') like 'v%'",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (COALESCE(k.b, 'x'::text) ~~ 'v%'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on PostgreSQL 15.19: ANALYZE of an anti join hashed on an
@@ -31916,6 +32519,9 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1946",
+        "RP-1937",
+        "RP-1934",
         "RP-1638",
         "RP-1778",
         "RP-1777",

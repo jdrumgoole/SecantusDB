@@ -30,14 +30,6 @@ impl std::str::FromStr for DateStyleOrder {
     type Err = PgWireError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value)
-    }
-}
-
-impl TryFrom<&str> for DateStyleOrder {
-    type Error = PgWireError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value.trim().to_lowercase().as_ref() {
             DATE_STYLE_ORDER_DMY => Ok(Self::DMY),
             DATE_STYLE_ORDER_MDY => Ok(Self::MDY),
@@ -61,14 +53,6 @@ impl std::str::FromStr for DateStyleDisplayStyle {
     type Err = PgWireError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value)
-    }
-}
-
-impl TryFrom<&str> for DateStyleDisplayStyle {
-    type Error = PgWireError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value.trim().to_lowercase().as_ref() {
             DATE_STYLE_DISPLAY_ISO => Ok(Self::ISO),
             DATE_STYLE_DISPLAY_SQL => Ok(Self::SQL),
@@ -97,8 +81,8 @@ impl DateStyle {
             .map(|(style, order)| (style, Some(order)))
             .unwrap_or((config, None));
         DateStyle {
-            order: order.map(|order| DateStyleOrder::try_from(order).unwrap_or_default()),
-            style: DateStyleDisplayStyle::try_from(style).unwrap_or_default(),
+            order: order.map(|order| order.parse::<DateStyleOrder>().unwrap_or_default()),
+            style: style.parse::<DateStyleDisplayStyle>().unwrap_or_default(),
         }
     }
 
@@ -182,39 +166,39 @@ mod tests {
     #[test]
     fn test_date_style_order_from_str() {
         assert!(matches!(
-            DateStyleOrder::try_from("DMY").unwrap(),
+            "DMY".parse::<DateStyleOrder>().unwrap(),
             DateStyleOrder::DMY
         ));
         assert!(matches!(
-            DateStyleOrder::try_from("MDY").unwrap(),
+            "MDY".parse::<DateStyleOrder>().unwrap(),
             DateStyleOrder::MDY
         ));
         assert!(matches!(
-            DateStyleOrder::try_from("YMD").unwrap(),
+            "YMD".parse::<DateStyleOrder>().unwrap(),
             DateStyleOrder::YMD
         ));
-        assert!(DateStyleOrder::try_from("invalid").is_err());
+        assert!("invalid".parse::<DateStyleOrder>().is_err());
     }
 
     #[test]
     fn test_date_style_display_style_from_str() {
         assert!(matches!(
-            DateStyleDisplayStyle::try_from("ISO").unwrap(),
+            "ISO".parse::<DateStyleDisplayStyle>().unwrap(),
             DateStyleDisplayStyle::ISO
         ));
         assert!(matches!(
-            DateStyleDisplayStyle::try_from("SQL").unwrap(),
+            "SQL".parse::<DateStyleDisplayStyle>().unwrap(),
             DateStyleDisplayStyle::SQL
         ));
         assert!(matches!(
-            DateStyleDisplayStyle::try_from("german").unwrap(),
+            "german".parse::<DateStyleDisplayStyle>().unwrap(),
             DateStyleDisplayStyle::German
         ));
         assert!(matches!(
-            DateStyleDisplayStyle::try_from("postgres").unwrap(),
+            "postgres".parse::<DateStyleDisplayStyle>().unwrap(),
             DateStyleDisplayStyle::Postgres
         ));
-        assert!(DateStyleDisplayStyle::try_from("invalid").is_err());
+        assert!("invalid".parse::<DateStyleDisplayStyle>().is_err());
     }
 
     #[cfg(feature = "pg-type-chrono")]

@@ -674,6 +674,74 @@ are two clauses.** Closes RP-1589.
 - The mark is put outside EXPLAIN too; a GROUP BY under a text range
   is still declined by the row-order item, so no order moves yet.
 
+**PR 23 (2026-12-24): EXPLAIN prints a bound parameter as its
+constant.** Closes RP-1593.
+- The unnamed statement's plan is a custom plan: `eval_const_expressions`
+  replaces each external Param by a Const of its bound value, and EXPLAIN
+  prints that Const. An EXPLAIN sent with values now has each of the
+  client's `$n` in place as `('value'::type)`, its declared type, or an
+  untyped `('value')` where the client sent none
+  (`explain_with_bound_constants`), before it is parsed: every later step
+  reads it as written SQL. Left to RP-1937: `$1::int + 1` folded to `5`.
+- Found and fixed: an IN list's member cast to another integer type
+  (`b in ('3'::smallint, 4)`) folds into the array constant,
+  `'{3,4}'::integer[]` (`folded_cast_member`).
+
+**PR 23, second commit (2026-12-24): one relation's equivalence classes.**
+Closes RP-1934, which RP-1593's probes reached (`b = $1 and b = $1`).
+- `equivclass.rs` ports `process_equivalence` and
+  `generate_base_implied_equalities` for a single-relation SELECT's
+  conjuncts, replacing RP-350's integer-and-text `reduce_const_classes`:
+  members are any expression of the row or a folded constant, keyed as
+  `equal()` keys them (a constant by its type and value, a `varchar`
+  constant as the `text` Const its coercion makes); classes merge on a
+  shared member; a class with a constant equates each other member with
+  its first, a constant member folding to nothing or to a `false` gate;
+  one without equates each member with the one before it. The integer,
+  float, numeric, text, `bpchar`, boolean and date/time families are
+  modelled, each clause's sides in one family without a coercion; any
+  other shape leaves the WHERE as written.
+- Where the classes are modelled, the clauses they leave share members
+  by construction: `qual_permutations` orders them by cost and the
+  estimate prices them (`merges_class` declines only unmodelled ones).
+
+**PR 24 (2026-12-24): an operator over constants is one Const.** Closes
+RP-1937.
+- `const_quals::fold_calls` (this server's `eval_const_expressions`)
+  runs an immutable operator of the integer, numeric, float, string and
+  boolean types over constants, as `simplify_function` does, and puts its
+  result in its place as a Const of the operator's type
+  (`int_fold::folded_const_op`, `ruleutils::constant_expr_type`): `1.5 *
+  2` is `3.0`, `'v' || '1'` `'v1'::text`, `1 || 'x'` `'1x'::text`; a
+  comparison of constants folds to its boolean. The deparser prints the
+  same fold where a tree is not simplified first.
+- Found by its probes and fixed with it: an integer column IN a list of
+  numerics is `(a)::numeric = ANY (...)`, an expression with no
+  statistics (`WhereClause::CoercedIn`, `transformAExprIn`'s common
+  type); a cast with a type modifier costs its length coercion function
+  (`coerce_type_typmod`); an IN list of nine or more over an expression
+  is a hashed ScalarArrayOpExpr (`costsize::Qual::Hashed`); a folded
+  numeric member of an IN list is one array constant.
+
+**PR 25 (2026-12-24): EXPLAIN deparses with no pretty flags.** Closes
+RP-1946.
+- EXPLAIN's `deparse_expression` passes `prettyFlags` 0, so
+  `appendContextKeyword` adds no newline and the CASE code puts one
+  space before each WHEN, ELSE and END: the Printer's `pretty_indent` is
+  off wherever it folds constants for a plan, on for `pg_get_viewdef` /
+  `pg_get_expr`.
+- Found by its probes and fixed with it: a CASE is priced as a filter
+  (`cost_qual_eval` charges a CaseExpr nothing, `CASE x WHEN v` one `=`
+  a WHEN) and is named by its planned text; a CASE over one table is
+  that table's conjunct under a join (`conjunct_table` scans a CASE's
+  `arg`, which pg_query's `nodes()` skips); an `=` or `<>` between an
+  expression over two tables and a constant is a join filter, never a
+  join clause, at `eqjoinsel`'s no-statistics `1/200`
+  (`FilterKind::ExprConst`), moved into a parameterized scan at the
+  inner's `var_eq_const`; and a LEFT join's WHERE comparison over its
+  nullable side that is not strict in it (`COALESCE(k.b, 'x') = 'v1'`)
+  is the join's Filter, a `pushed_down` qual beside the null tests.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

@@ -261,6 +261,10 @@ struct Printer<'a> {
     col_names_visible: bool,
     /// PRETTYFLAG_PAREN: parentheses only where precedence needs them.
     pretty: bool,
+    /// `PRETTYFLAG_INDENT`: each clause keyword on a line of its own,
+    /// indented. Set for `pg_get_viewdef` and `pg_get_expr` (pretty or
+    /// not); EXPLAIN deparses with no flags at all (RP-1946).
+    pretty_indent: bool,
     /// `pg_get_expr` over one relation: columns print bare.
     unqualified: bool,
     /// A scan's own relation, whose columns its quals print bare while
@@ -628,6 +632,7 @@ impl<'a> Printer<'a> {
             depth: 0,
             col_names_visible: true,
             pretty: false,
+            pretty_indent: true,
             unqualified: false,
             bare_rel: None,
             merged: Vec::new(),
@@ -684,6 +689,13 @@ impl<'a> Printer<'a> {
 
     /// ruleutils' `appendContextKeyword` under PRETTYFLAG_INDENT.
     fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+        // `appendContextKeyword` without `PRETTYFLAG_INDENT` (EXPLAIN's
+        // `deparse_expression`, `prettyFlags` 0): the keyword as written,
+        // on the line (RP-1946).
+        if !self.pretty_indent {
+            self.buf.push_str(s);
+            return;
+        }
         self.indent += before;
         self.remove_trailing_spaces();
         self.buf.push('\n');
@@ -1572,6 +1584,12 @@ impl<'a> Printer<'a> {
                 self.buf.push_str(&text);
                 return Some(());
             }
+            // So is any other operator of the folded types over constants
+            // (`1.5 * 2` is `3.0`, `'v' || '1'` is `'v1'::text`, RP-1937).
+            if let Some(text) = self.folded_op_text(n, want) {
+                self.buf.push_str(&text);
+                return Some(());
+            }
         }
         if !want.is_empty() {
             // A domain coerced to its base is a RelabelType that prints.
@@ -1899,6 +1917,48 @@ impl<'a> Printer<'a> {
             text
         } else {
             format!("'{text}'::{}", display_type(t))
+        })
+    }
+
+    /// The constant an operator tree over constants folds to
+    /// ([`crate::int_fold::folded_const_op`]), coerced to `want` (its own
+    /// type when empty), as `get_const_expr` prints a Const of that type:
+    /// an `integer` bare unless negative, a `numeric` bare where it reads
+    /// as a float and is not negative, a `boolean` as `true` / `false`,
+    /// anything else quoted and labelled (`'v1'::text`, `'3'::double
+    /// precision`).
+    fn folded_op_text(&mut self, n: &Node, want: &str) -> Option<String> {
+        let v = crate::int_fold::folded_const_op(n)?;
+        let own = self.typ(n)?;
+        let t = if want.is_empty() {
+            own.clone()
+        } else {
+            want.to_string()
+        };
+        let v = if t == own {
+            v
+        } else {
+            crate::cast_value(v, &t).ok()?
+        };
+        if matches!(v, bson::Bson::Null) {
+            return None;
+        }
+        let text = match &v {
+            bson::Bson::String(s) => s.clone(),
+            v => crate::typeout::iso_output_text(v, &t),
+        };
+        let bare = match t.as_str() {
+            "int4" => !text.starts_with('-'),
+            "numeric" => {
+                text.starts_with(|c: char| c.is_ascii_digit()) && text.contains(['.', 'e', 'E'])
+            }
+            "bool" => return Some(text),
+            _ => false,
+        };
+        Some(if bare {
+            text
+        } else {
+            format!("{}::{}", simple_quote_literal(&text), display_type(&t))
         })
     }
 
@@ -3910,6 +3970,9 @@ impl<'a> Printer<'a> {
             let Some(N::CaseWhen(cw)) = w.node.as_ref() else {
                 return None;
             };
+            if !self.pretty_indent {
+                self.buf.push(' ');
+            }
             self.keyword("WHEN ", 0, 0, 0);
             let cond = cw.expr.as_deref()?;
             match &arg_type {
@@ -3923,12 +3986,18 @@ impl<'a> Printer<'a> {
             self.buf.push_str(" THEN ");
             self.expr_as(cw.result.as_deref()?, &common)?;
         }
+        if !self.pretty_indent {
+            self.buf.push(' ');
+        }
         self.keyword("ELSE ", 0, 0, 0);
         match c.defresult.as_deref() {
             Some(d) => self.expr_as(d, &common)?,
             None => self
                 .buf
                 .push_str(&format!("NULL::{}", display_type(&common))),
+        }
+        if !self.pretty_indent {
+            self.buf.push(' ');
         }
         self.keyword("END", -PRETTYINDENT_VAR, 0, 0);
         Some(())
@@ -6638,8 +6707,12 @@ pub fn explain_conjuncts_ranked(
                 .map(|(p, (text, _))| qual_cost(p, text, &types))
                 .collect();
             let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
-            let (restrict, order) =
-                qual_permutations(&parts, &texts, &types).unwrap_or_else(|| {
+            // Clauses the equivalence classes derived share their members
+            // by construction (`crate::equivclass`).
+            let parts_ref: Vec<&Node> = parts.iter().map(|p| &**p).collect();
+            let derived = crate::equivclass::conjuncts_modelled(&parts_ref, def);
+            let (restrict, order) = qual_permutations_of(&parts, &texts, &types, derived)
+                .unwrap_or_else(|| {
                     let written: Vec<usize> = (0..printed.len()).collect();
                     (written.clone(), written)
                 });
@@ -6770,7 +6843,10 @@ fn folded_constant(n: &Node) -> bool {
     match n.node.as_ref() {
         Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
         Some(N::AArrayExpr(a)) => a.elements.iter().all(folded_constant),
-        Some(N::AExpr(_)) => crate::int_fold::folded_int_op(n).is_some(),
+        Some(N::AExpr(_)) => {
+            crate::int_fold::folded_int_op(n).is_some()
+                || crate::int_fold::folded_const_op(n).is_some()
+        }
         _ => false,
     }
 }
@@ -6817,6 +6893,18 @@ fn qual_permutations(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
+    qual_permutations_of(parts, texts, types, false)
+}
+
+/// [`qual_permutations`]; with `derived`, the clauses are the ones
+/// `generate_base_implied_equalities` left (`crate::equivclass`), whose
+/// classes share members by construction rather than merging unmodelled.
+fn qual_permutations_of(
+    parts: &[std::borrow::Cow<'_, Node>],
+    texts: &[&str],
+    types: &dyn Fn(&str) -> Option<String>,
+    derived: bool,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut keyed = Vec::with_capacity(texts.len());
     // Each class member's key, and whether it is a member of an equality
     // with no constant, whose keys hold no location: a class sharing a
@@ -6832,7 +6920,7 @@ fn qual_permutations(
                         || ((no_constant || *other) && without_locations(k) == without_locations(m))
                 })
             };
-            if c.iter().any(shared) {
+            if !derived && c.iter().any(shared) {
                 return None;
             }
             classes.extend(c.iter().map(|m| (m.clone(), no_constant)));
@@ -7222,6 +7310,7 @@ pub fn join_conditions_split(
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    p.pretty_indent = false;
     // The statement's CTEs, which a join side's `CTE Scan` reads by
     // their columns (RP-1158).
     p.push_statement_ctes(s)?;
@@ -7382,6 +7471,7 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    p.pretty_indent = false;
     // The statement's CTEs, as [`join_conditions_split`] reads them: a
     // comma join's WHERE over a `CTE Scan` (RP-1330).
     p.push_statement_ctes(s)?;
@@ -7536,6 +7626,7 @@ pub fn join_or_arms(
     let mut p = Printer::new(cat, 0);
     p.legacy_joins = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     if p.push_statement_ctes(s).is_none() {
         return out;
     }
@@ -7999,6 +8090,7 @@ pub fn comma_join_relabelled(
     let mut p = Printer::new(cat, 0);
     p.legacy_joins = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
@@ -8179,14 +8271,16 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
             let tn = tc.type_name.as_ref()?;
             let member = base_type(&crate::type_name_of(tn));
             if member != elem || crate::declared_typmod_public(tn) >= 0 {
-                // A member cast to another string type is folded to its
-                // constant, then coerced to the array's element type:
-                // `c in ('x19'::varchar, 'x2'::varchar)` over a `char(5)`
-                // is `'{x19,x2}'::bpchar[]` (PostgreSQL 15.20).
+                // A member cast to another string or integer type is
+                // folded to its constant, then coerced to the array's
+                // element type: `c in ('x19'::varchar, 'x2'::varchar)` over
+                // a `char(5)` is `'{x19,x2}'::bpchar[]`, and `b in
+                // ('3'::smallint, 4)` over an integer `'{3,4}'::integer[]`
+                // (PostgreSQL 15.20).
                 if length.is_some() {
                     return None;
                 }
-                let folded = folded_string_cast(item, &member)?;
+                let folded = folded_cast_member(item, &member)?;
                 out.extend(coerce_folded(vec![folded], &member, elem)?);
                 continue;
             }
@@ -8204,6 +8298,9 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
             ("int4" | "int8" | "numeric", Val::Ival(v)) => v.ival.to_string(),
             ("int8", Val::Fval(f)) => f.fval.parse::<i64>().ok()?.to_string(),
             ("numeric", Val::Fval(f)) => numeric_text(&f.fval)?,
+            // A constant `eval_const_expressions` folded, `'3.0'::numeric`
+            // (`a in (1.5 * 2, 3.5)`, RP-1937).
+            ("numeric", Val::Sval(v)) => numeric_text(v.sval.trim())?,
             ("float8", Val::Ival(v)) => float8_text(v.ival.into()),
             ("float8", Val::Fval(f)) => float8_value(&f.fval)?,
             // A string read by the integer types' input functions, which
@@ -8244,20 +8341,16 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
     Some(out)
 }
 
-/// Folded array members of type `from` coerced to `to`, an operator's input
-/// type, as the coercion's constant folds them: the same text for an
-/// integer read as a numeric, a `varchar` relabelled to `text`, and a
-/// `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for a coercion not
-/// reproduced here.
-/// A chain of casts to string types over a non-null string literal, as
-/// the constant of type `ty` it folds to (`eval_const_expressions`), each
-/// cast's modifier applied; `None` for any other shape.
-fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
-    const STRINGS: &[&str] = &["bpchar", "varchar", "text"];
+/// A chain of casts to string or integer types over a non-null string or
+/// integer literal, as the constant of type `ty` it folds to
+/// (`eval_const_expressions`), each cast's modifier applied: `'3'::int2`
+/// is `3`. `None` for any other shape.
+fn folded_cast_member(n: &Node, ty: &str) -> Option<Option<String>> {
+    const FOLDED: &[&str] = &["bpchar", "varchar", "text", "int2", "int4", "int8"];
     let mut leaf = n;
     while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
         let tn = tc.type_name.as_ref()?;
-        if !STRINGS.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+        if !FOLDED.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
             return None;
         }
         leaf = tc.arg.as_deref()?;
@@ -8265,20 +8358,28 @@ fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
     let Some(N::AConst(c)) = leaf.node.as_ref() else {
         return None;
     };
-    if c.isnull || !STRINGS.contains(&ty) || !matches!(c.val, Some(Val::Sval(_))) {
+    if c.isnull || !FOLDED.contains(&ty) || !matches!(c.val, Some(Val::Sval(_) | Val::Ival(_))) {
         return None;
     }
     match crate::const_value(n, &[]).ok()? {
-        bson::Bson::String(s) => Some(Some(s)),
+        bson::Bson::String(s) if matches!(ty, "bpchar" | "varchar" | "text") => Some(Some(s)),
+        bson::Bson::Int32(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
+        bson::Bson::Int64(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
         _ => None,
     }
 }
 
+/// Folded array members of type `from` coerced to `to`, an operator's input
+/// type, as the coercion's constant folds them: the same text for an
+/// integer read as a wider integer or a numeric, a `varchar` relabelled to
+/// `text`, and a `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for
+/// a coercion not reproduced here.
 fn coerce_folded(values: Vec<Option<String>>, from: &str, to: &str) -> Option<Vec<Option<String>>> {
     let convert = |v: &str| -> Option<String> {
         Some(match (from, to) {
             _ if from == to => v.to_string(),
             ("int2" | "int4" | "int8", "numeric" | "int8")
+            | ("int2", "int4")
             | ("varchar", "text")
             | ("varchar" | "text", "bpchar") => v.to_string(),
             // `rtrim1`: a `char(n)` read as a string loses its blanks.
@@ -8415,6 +8516,7 @@ pub fn explain_joined_expr(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.merged = merged.to_vec();
         p.scopes.push(vec![def_rte(def)]);
         p.expr(n)?;
@@ -8432,7 +8534,7 @@ pub fn explain_qualified_expr(n: &Node, def: &TableDef) -> Option<String> {
 
 /// [`expr_node_def`] as EXPLAIN prints the planned expression, its
 /// constants folded.
-fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
+pub(crate) fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_printed(n, def, true)
 }
 
@@ -8476,9 +8578,26 @@ fn expr_node_printed_with(
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
     p.fold_consts = fold_consts;
+    // A planner's expression prints as EXPLAIN's `deparse_expression`.
+    p.pretty_indent = !fold_consts;
     p.scopes.push(vec![def_rte(def)]);
     p.expr(n)?;
     Some(p.buf)
+}
+
+/// The analysed type of `n`, an expression over constants only (no
+/// relation in scope): the type of the Const `eval_const_expressions`
+/// folds it to.
+pub(crate) fn constant_expr_type(n: &Node) -> Option<String> {
+    let none_lookup = |_: &str| None;
+    let none_views = |_: &str| None;
+    let cat = Catalog {
+        lookup: &none_lookup,
+        view_sql: &none_views,
+        functions: &crate::ruleutils::no_functions,
+    };
+    let mut p = Printer::new(&cat, 0);
+    p.typ(n)
 }
 
 /// The one range table entry of a relation `def` describes.
@@ -8586,6 +8705,7 @@ pub fn explain_sort_keys(
                 let mut p = Printer::new(&cat, 0);
                 p.unqualified = true;
                 p.fold_consts = true;
+                p.pretty_indent = false;
                 p.explain_windows = true;
                 p.scopes.push(vec![Rte {
                     refname: refname.clone(),
@@ -8700,6 +8820,7 @@ pub fn explain_join_sort_keys(
     }
     let mut p = Printer::new(cat, 0);
     p.fold_consts = true;
+    p.pretty_indent = false;
     // A key may read a `CTE Scan` (RP-1331).
     p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
@@ -8808,6 +8929,7 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     p.scopes.push(Vec::new());
     p.expr(n)?;
     Some(p.buf)
@@ -9825,14 +9947,32 @@ mod inlined_concat {
         );
     }
 
-    /// Two classes sharing a member merge (`process_equivalence`), whose
-    /// clauses are not modelled: kept as written.
+    /// Two classes sharing a member merge (`process_equivalence`), and
+    /// the class's constant fixes each other member
+    /// (`generate_base_implied_equalities_const`, `crate::equivclass`):
+    /// `((a * 2) = 5) AND ((a + 1) = 5)`, as PostgreSQL 15.20 filters.
     #[test]
-    fn classes_sharing_a_member_keep_their_order() {
+    fn classes_sharing_a_member_are_one_class() {
+        let def = TableDef::new(
+            "e",
+            vec![
+                Column::new("a", "int4", false),
+                Column::new("b", "text", false),
+            ],
+        );
+        let p = pg_query::parse("select * from e where a * 2 = a + 1 and a + 1 = 5").unwrap();
+        let mut query = p.protobuf.stmts[0].stmt.clone().unwrap().node.unwrap();
+        let lookup = |_: &str| Some(def.clone());
         assert_eq!(
-            conjuncts("a * 2 = a + 1 and a + 1 = 5"),
+            crate::equivclass::reduce_const_classes(&mut query, &lookup),
+            Some(0)
+        );
+        let N::SelectStmt(s) = &query else { panic!() };
+        assert_eq!(
+            explain_conjuncts(s.where_clause.as_deref().unwrap(), &def)
+                .map(|got| got.into_iter().map(|(t, _)| t).collect::<Vec<_>>()),
             Some(vec![
-                "((a * 2) = (a + 1))".to_string(),
+                "((a * 2) = 5)".to_string(),
                 "((a + 1) = 5)".to_string(),
             ])
         );
@@ -10328,6 +10468,7 @@ pub fn explain_verbose_scan(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
             refname: refname.clone(),
             name: refname.clone(),
@@ -10522,6 +10663,7 @@ pub fn explain_verbose_agg(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
             refname: refname.clone(),
             name: refname.clone(),
@@ -11025,6 +11167,7 @@ pub fn explain_verbose_join(
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
             refname: refname.clone(),
             name: refname.clone(),
@@ -11219,6 +11362,7 @@ pub fn explain_verbose_join(
                         let both = |bare: Option<&String>| -> Option<String> {
                             let mut p = Printer::new(&cat, 0);
                             p.fold_consts = true;
+                            p.pretty_indent = false;
                             p.bare_rel = bare.cloned();
                             p.scopes.push(
                                 sides
@@ -12038,6 +12182,7 @@ pub fn explain_verbose_chain(
             let mut p = Printer::new(&cat, 0);
             p.unqualified = unqualified;
             p.fold_consts = true;
+            p.pretty_indent = false;
             p.scopes.push(vec![Rte {
                 refname: refname.clone(),
                 name: refname.clone(),

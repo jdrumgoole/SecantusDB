@@ -15,6 +15,11 @@ use crate::hashagg::{ColumnStats, Sampled};
 /// `DEFAULT_INEQ_SEL`, the selectivity of a range with no statistics.
 pub const DEFAULT_INEQ_SEL: f64 = 0.333_333_333_333_333_3;
 
+/// `selfuncs.h`'s `DEFAULT_NUM_DISTINCT`: the distinct values
+/// `get_variable_numdistinct` assumes for an operand with no statistics
+/// and no relation size to bound it.
+pub const DEFAULT_NUM_DISTINCT: f64 = 200.0;
+
 /// `eqsel`'s answer where it finds no variable compared with a constant
 /// (`selfuncs.h`).
 pub const DEFAULT_EQ_SEL: f64 = 0.005;

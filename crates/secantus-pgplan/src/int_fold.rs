@@ -117,12 +117,62 @@ fn folded_int(n: &Node) -> Option<(i64, IntType)> {
     }
 }
 
-/// Replaces an operator tree [`folded_int_op`] folds with a constant, so a
+/// The types whose operators and casts over constants
+/// `eval_const_expressions` folds here: each of their operators (`+`,
+/// `numeric_mul`, `textcat`, `float8pl`, the comparisons, ...) and the
+/// casts between them are immutable, so a call over constants is
+/// evaluated while planning (RP-1937). Other types (dates, intervals,
+/// arrays, ...) carry stable operators, or are not modelled.
+const FOLDED_TYPES: &[&str] = &[
+    "int2", "int4", "int8", "numeric", "float4", "float8", "text", "varchar", "bpchar", "bool",
+];
+
+/// The operators of [`FOLDED_TYPES`] folded over constants.
+const FOLDED_OPERATORS: &[&str] = &[
+    "+", "-", "*", "/", "%", "^", "||", "=", "<>", "!=", "<", "<=", ">", ">=",
+];
+
+/// The value an operator tree over constants evaluates to, which
+/// `eval_const_expressions` folds it to (`1.5 * 2` is `3.0`, `'v' || '1'`
+/// is `'v1'`, `1 || 'x'` is `'1x'`, RP-1937): its leaves literals or casts
+/// of them to [`FOLDED_TYPES`], its operators [`FOLDED_OPERATORS`].
+/// `None` for a bare constant, any other shape, a NULL (a strict operator
+/// over one is a NULL constant, not modelled), or a tree whose evaluation
+/// fails: an error PostgreSQL raises while planning (`1.5 / 0`).
+pub(crate) fn folded_const_op(n: &Node) -> Option<bson::Bson> {
+    fn shape(n: &Node, top: bool) -> bool {
+        match n.node.as_ref() {
+            Some(N::AConst(c)) => !top && !c.isnull && c.val.is_some(),
+            Some(N::TypeCast(tc)) => {
+                !top && tc.type_name.as_ref().is_some_and(|tn| {
+                    FOLDED_TYPES
+                        .contains(&crate::ruleutils::base_type(&crate::type_name_of(tn)).as_str())
+                }) && tc.arg.as_deref().is_some_and(|a| shape(a, false))
+            }
+            Some(N::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 => {
+                crate::operator_name(e).is_ok_and(|op| FOLDED_OPERATORS.contains(&op))
+                    && e.rexpr.as_deref().is_some_and(|r| shape(r, false))
+                    && e.lexpr.as_deref().is_none_or(|l| shape(l, false))
+            }
+            _ => false,
+        }
+    }
+    if !shape(n, true) {
+        return None;
+    }
+    match crate::const_value(n, &[]).ok()? {
+        bson::Bson::Null => None,
+        v => Some(v),
+    }
+}
+
+/// Replaces an operator tree [`folded_int_op`] or [`folded_const_op`]
+/// folds with a constant, so a
 /// walk counting operators charges none for it (`cost_qual_eval` of the
 /// folded `Const`). The constant stands in for the result's place only:
 /// its value is not the result's.
 pub(crate) fn replace_folded(n: &mut Node) {
-    if folded_int_op(n).is_some() {
+    if folded_int_op(n).is_some() || folded_const_op(n).is_some() {
         *n = Node {
             node: Some(N::AConst(pg_query::protobuf::AConst {
                 isnull: false,

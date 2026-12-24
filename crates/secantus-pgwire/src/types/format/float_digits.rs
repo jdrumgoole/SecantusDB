@@ -12,14 +12,6 @@ impl std::str::FromStr for ExtraFloatDigits {
     type Err = PgWireError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value)
-    }
-}
-
-impl TryFrom<&str> for ExtraFloatDigits {
-    type Error = PgWireError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
         let value = value
             .parse::<i8>()
             .map_err(|_| PgWireError::InvalidOptionValue(value.to_string()))?;

@@ -5477,22 +5477,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **EXPLAIN does not fold a numeric or text operator over constants.**
-      `explain select * from e where a < 1.5 * 2` prints `Filter:
-      ((a)::numeric < (1.5 * '2'::numeric))` under an unpriced `Seq Scan
-      on e (cost=0.00..0.00 rows=0 width=0)`, and `... where b = 'v' ||
-      '1'` prints `Filter: (b = ('v'::text || '1'::text))`. PostgreSQL
-      15.20 (a private cluster, the gap tests' analysed `e`) prints
-      `((a)::numeric < 3.0)` (cost=0.00..20.00 rows=333 width=7) and `(b =
-      'v1'::text)`: `eval_const_expressions` folds any immutable operator
-      over constants. Integer arithmetic is folded since RP-1391
-      (`int_fold.rs`); `numeric_mul`'s scale rules, float output and `||`
-      are not modelled there. A concatenation of a non-string constant is
-      the same: `where 1 || 'x' = b` is `Filter: ('1x'::text = b)` there
-      (`cost=0.00..17.50 rows=1`), here `(('1'::text || 'x'::text) = b)`
-      unpriced; `true || 'x'` prints `((true)::text || 'x'::text)`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter's numeric constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's text constant operand is folded]
-      Backlog-ID: RP-1937
 - [ ] **A join on an expression over two columns of one side, or on a
       non-strict key under an `IS NULL`, is unpriced.** `explain select *
       from e join k on k.a + length(k.b) = e.a` is in PostgreSQL 15.20 (a
@@ -5513,20 +5497,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1393 (2026-12-03)
 
-- [ ] **EXPLAIN prints a CASE across lines.** `explain (costs off) select
-      * from e where case when a > 0 then a else 0 end = 5` is in
-      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
-      `Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)`; here the CASE
-      is laid out on four lines, as `pg_get_viewdef` prints it. EXPLAIN
-      deparses with no pretty flags (`deparse_expression`'s
-      `prettyFlags` 0), so `appendContextKeyword` adds no newline, and the
-      CASE code adds a space before each WHEN, ELSE and END itself;
-      `ruleutils::Printer::keyword` always indents
-      (`PRETTYFLAG_INDENT`), whichever `explain_*` entry point built it.
-      A Hash Cond or Join Filter over a CASE is the same.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a case in a filter is printed on one line]
-      Backlog-ID: RP-1946
-
 ## Found while working RP-1390 (2026-12-03)
 
 - [ ] **A select-list or ORDER BY expression is not charged for the
@@ -5542,23 +5512,6 @@ a bare expression. The gap tests are in
       untyped, every operator one `cpu_operator_cost`, and declines a cast.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating an integer is charged its cast], tests/backlog/test_rp_explain_costs.py::test_plan[a select list adding a numeric to an integer is charged its coercion], tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating a cast integer is priced]
       Backlog-ID: RP-1933
-- [ ] **An equality of two expressions of one row that shares a member
-      with another equality is not merged into one equivalence class.**
-      `explain select * from e where a || 'x' = b and b = 'v1'` is in
-      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
-      `Seq Scan on e (cost=0.00..27.50 rows=1 width=7)`, `Filter: ((b =
-      'v1'::text) AND (((a)::text || 'x'::text) = 'v1'::text))`:
-      `process_equivalence` merges the two classes and
-      `generate_base_implied_equalities` derives a clause of each member
-      with the constant. `a || 'x' = b and upper(b) = b` is `Filter: ((b =
-      upper(b)) AND (((a)::text || 'x'::text) = b))` (cost 30.00). Here
-      each prints its WHERE as written, unpriced (RP-1390 prices such an
-      equality only alone in its class, `merges_class`). The same
-      merge over constants is wrong already: `a + 1 = 5 and a + 1 = 3` is
-      a `Result` with `One-Time Filter: false` there, and `a * 2 = a + 1
-      and a + 1 = 5` filters by `((a * 2) = 5) AND ((a + 1) = 5)`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[an expression equal to a column fixed by a constant is merged into its class], tests/backlog/test_rp_explain_costs.py::test_plan[two expression equalities sharing a column are one class]
-      Backlog-ID: RP-1934
 - [ ] **A join on a bare key the comparison coerces is unpriced.** `explain
       select * from e join e e2 on e.a = e2.a::numeric` is in PostgreSQL
       15.20 (a private cluster, the gap tests' analysed `e`) `Merge Join
@@ -5755,13 +5708,14 @@ a bare expression. The gap tests are in
       the comma join `from e e1, e e2 where e1.a = e2.a and (e2.b = 'v1'
       or e1.b = 'v2')` (61.25, rows=190); and above a LEFT join, the
       Hash Left Join's Filter `where (e2.b = 'v1' or e.b = 'v2')` (61.25,
-      rows=190) and `where coalesce(e2.b, 'zz') = 'zz'` (58.75, rows=5).
+      rows=190). (Its `coalesce(e2.b, 'zz') = 'zz'` is priced since
+      RP-1946.)
       An OR whose arms each restrict one table is priced since RP-1432
       (`JoinFilter::or_arms`) as an inner join's WHERE or ON filter, and
       one with an arm joining the two tables since RP-1374 (`OrArm::Join`),
       in a comma join's WHERE too, beside an inequality there or not; the
       comma join and the inequality left here are ORs of restrictions.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by a coalesce of its nullable side is priced]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced]
       Backlog-ID: RP-1981
 
 ## Found while working RP-1431 (2026-12-04)
@@ -6452,13 +6406,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 
 
 
-
-- [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
-      with a Bind value, `explain select b from t where c >= $1` prints
-      the `Seq Scan` alone, priced; 15.20 prints the value below it,
-      `Filter: (c >= 'x19  '::bpchar)`.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_prints_a_bound_parameters_filter
-      Backlog-ID: RP-1593
 
 - [ ] **EXPLAIN EXECUTE of a prepared SELECT is refused.** After `prepare p(int)
       as select b from t where a = $1`, `explain (costs off) execute p(5)`

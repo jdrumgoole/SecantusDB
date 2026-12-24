@@ -17,14 +17,6 @@ impl std::str::FromStr for ByteaOutput {
     type Err = PgWireError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value)
-    }
-}
-
-impl TryFrom<&str> for ByteaOutput {
-    type Error = PgWireError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value.trim().to_lowercase().as_ref() {
             BYTEA_OUTPUT_HEX => Ok(Self::Hex),
             BYTEA_OUTPUT_ESCAPE => Ok(Self::Escape),

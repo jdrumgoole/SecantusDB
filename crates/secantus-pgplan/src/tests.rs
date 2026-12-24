@@ -8574,14 +8574,18 @@ fn a_cast_of_a_column_is_an_expression_with_its_functions_cost() {
         None
     );
     // Not priced as an expression: a binary-coercible cast (a RelabelType
-    // stripped before planning, RP-912, so a column qual), and a cast with
-    // a type modifier.
-    for sql in [
-        "select * from t where name::varchar <> 'x'",
-        "select * from t where n::varchar(3) <> '5'",
-    ] {
-        assert_eq!(scan_expr_quals(sql), None, "{sql}");
-    }
+    // stripped before planning, RP-912, so a column qual).
+    assert_eq!(
+        scan_expr_quals("select * from t where name::varchar <> 'x'"),
+        None
+    );
+    // A cast with a type modifier is the cast and the type's length
+    // coercion function (`coerce_type_typmod`), one call more:
+    // `n::varchar(3) <> '5'` is four operators a row on PostgreSQL 15.20
+    // (`cost=0.00..35.40` over 1,270 estimated rows, `n::text <> '5'`
+    // 32.23), RP-1937.
+    let q = scan_expr_quals("select * from t where n::varchar(3) <> '5'").expect("priced");
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Ne, 4));
 }
 
 /// A three-part call name in another database is 0A000 naming the whole
