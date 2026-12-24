@@ -6404,21 +6404,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
       Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_execute_prints_the_prepared_plan
       Backlog-ID: RP-1594
 
-## Found while working RP-1352 (2026-12-01)
-
-Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over
-`create type ct as (a int, b int[])` and `t (k int, s smallint, txt text,
-arr int[], ta text[], j jsonb, c ct)`. The gap tests are in
-`tests/backlog/test_rp_found_rp1352.py`.
-
-- [ ] **EXPLAIN puts a subscripted qual before a cheaper one.** `where
-      arr[1] = 5 and txt is null` prints `Filter: ((arr[1] = 5) AND (txt
-      IS NULL))`; 15.20 sorts the cheaper qual first (`order_qual_clauses`),
-      `((txt IS NULL) AND (arr[1] = 5))`, as this server does for
-      `k = 5 and txt is null`.
-      Verify: tests/backlog/test_rp_found_rp1352.py::test_explain_orders_a_subscripted_qual_by_cost
-      Backlog-ID: RP-1611
-
 ## Found while working RP-1314 (2026-12-01)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over the

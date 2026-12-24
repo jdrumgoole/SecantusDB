@@ -4747,14 +4747,24 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
         }
         // A BETWEEN's bounds.
         Some(N::List(l)) => l.items.iter().all(priced_by_operator_count),
-        // A field of a composite (a FieldSelect, costing nothing of its
-        // own): its argument (RP-1970).
+        // `ARRAY[...]` of literals, folded to one constant (RP-1611).
+        Some(N::AArrayExpr(a)) => a
+            .elements
+            .iter()
+            .all(|x| matches!(x.node.as_ref(), Some(N::AConst(_)))),
+        // A field of a composite (a FieldSelect, RP-1970) or an array's
+        // subscript (a SubscriptingRef, RP-1611), costing nothing of its
+        // own: its argument and its bounds.
         Some(N::AIndirection(ind)) => {
             ind.arg.as_deref().is_some_and(priced_by_operator_count)
-                && ind
-                    .indirection
-                    .iter()
-                    .all(|i| matches!(i.node.as_ref(), Some(N::String(_))))
+                && ind.indirection.iter().all(|i| match i.node.as_ref() {
+                    Some(N::String(_)) => true,
+                    Some(N::AIndices(x)) => {
+                        x.lidx.as_deref().is_none_or(priced_by_operator_count)
+                            && x.uidx.as_deref().is_some_and(priced_by_operator_count)
+                    }
+                    _ => false,
+                })
         }
         // A CASE: its tests, results and ELSE (RP-1946); a CaseExpr
         // costs nothing of its own.

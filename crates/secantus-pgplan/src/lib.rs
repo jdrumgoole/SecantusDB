@@ -56923,6 +56923,29 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             if is_arr(&rhs) && null_elem(e.lexpr.as_deref(), &lhs) {
                 return arrays::call("array_prepend", &[lhs, rhs]);
             }
+            // And a NULL of an array type beside its element is
+            // `array_append` / `array_prepend` over an empty array: `'p' ||
+            // null::text[]` is `{p}` (RP-1611's probes), where the values
+            // alone read as a NULL operand.
+            let null_array = |node: Option<&pg_query::protobuf::Node>, v: &Bson| {
+                *v == Bson::Null && node.is_some_and(|n| static_type(n, v).ends_with("[]"))
+            };
+            let element = |node: Option<&pg_query::protobuf::Node>, v: &Bson| {
+                !is_arr(v)
+                    && node.is_some_and(|n| {
+                        let t = static_type(n, v);
+                        !unknown_operand(Some(n))
+                            && !t.is_empty()
+                            && t != "unknown"
+                            && !t.ends_with("[]")
+                    })
+            };
+            if null_array(e.lexpr.as_deref(), &lhs) && element(e.rexpr.as_deref(), &rhs) {
+                return arrays::call("array_append", &[lhs, rhs]);
+            }
+            if null_array(e.rexpr.as_deref(), &rhs) && element(e.lexpr.as_deref(), &lhs) {
+                return arrays::call("array_prepend", &[lhs, rhs]);
+            }
         }
         // money arithmetic types from the operands (`cash.c`); there is no
         // prefix minus for money.
@@ -60512,6 +60535,141 @@ fn builtin_type_name(t: &str) -> Option<String> {
     pgtypes::type_name_of_oid(oid)
 }
 
+/// [`expr_side`] of `ARRAY[...]` over literals of one type (an untyped
+/// one is `text`), folded to its constant and printed as `array_out` and
+/// `get_const_expr` print it: `'{q}'::text[]`, an element quoted where it
+/// is empty, holds a separator, a brace, a quote, a backslash or white
+/// space, or reads `NULL`. `None` for any other element.
+fn const_array_side(a: &pg_query::protobuf::AArrayExpr) -> Option<ExprSide> {
+    use pg_query::protobuf::a_const::Val;
+    if a.elements.is_empty() {
+        return None;
+    }
+    let mut ty: Option<&str> = None;
+    let mut items = Vec::with_capacity(a.elements.len());
+    for e in &a.elements {
+        let Some(N::AConst(c)) = e.node.as_ref() else {
+            return None;
+        };
+        let (t, text) = match c.val.as_ref()? {
+            Val::Ival(i) => ("int4", i.ival.to_string()),
+            Val::Sval(v) => ("text", v.sval.clone()),
+            _ => return None,
+        };
+        if ty.is_some_and(|x| x != t) {
+            return None;
+        }
+        ty = Some(t);
+        let quote = text.is_empty()
+            || text.eq_ignore_ascii_case("null")
+            || text
+                .chars()
+                .any(|ch| ch.is_whitespace() || "{},\"\\".contains(ch));
+        items.push(if quote {
+            format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            text
+        });
+    }
+    let ty = format!("{}[]", ty?);
+    let literal = format!("{{{}}}", items.join(","));
+    Some(ExprSide {
+        text: format!("'{}'::{}", literal.replace('\'', "''"), display_type(&ty)),
+        operators: 0,
+        ty,
+        fields: Vec::new(),
+        var: false,
+    })
+}
+
+/// `||` with an array operand (RP-1611): `array_cat` of two arrays of one
+/// type, `array_append` of an array and its element, `array_prepend` of
+/// an element and its array, each one call of `procost` 1 over its
+/// operands', its type the array's. `None` where neither side is an
+/// array; `Some(None)` where one is but the operands are not modelled (an
+/// untyped literal, which `anycompatiblearray` resolution makes either).
+fn array_concat_side(l: &ExprSide, r: &ExprSide) -> Option<Option<ExprSide>> {
+    let array = |s: &ExprSide| s.ty.ends_with("[]");
+    if !array(l) && !array(r) {
+        return None;
+    }
+    let element = |a: &ExprSide| a.ty.strip_suffix("[]").map(str::to_string);
+    let ty = match (array(l), array(r)) {
+        (true, true) if l.ty == r.ty => l.ty.clone(),
+        (true, false) if element(l).as_deref() == Some(r.ty.as_str()) => l.ty.clone(),
+        (false, true) if element(r).as_deref() == Some(l.ty.as_str()) => r.ty.clone(),
+        _ => return Some(None),
+    };
+    let mut fields = l.fields.clone();
+    for f in &r.fields {
+        if !fields.contains(f) {
+            fields.push(f.clone());
+        }
+    }
+    Some((!fields.is_empty()).then(|| ExprSide {
+        text: format!("({} || {})", l.text, r.text),
+        operators: l.operators + r.operators + 1,
+        ty,
+        fields,
+        var: false,
+    }))
+}
+
+/// [`expr_side`] of an array subscripted (RP-1611): the element's type,
+/// or the array's for a slice, each subscript an `int4` (a constant, or an
+/// expression of the row's), its operators beside the array's. Printed as
+/// `get_rule_expr` prints a SubscriptingRef: a column bare (`ar[1]`), any
+/// other array in parentheses (`((ar || '{q}'::text[]))[2]`). `None` for an
+/// omitted bound (`ar[:2]`) or a subscript of another type.
+fn subscript_side(ind: &pg_query::protobuf::AIndirection, def: &TableDef) -> Option<ExprSide> {
+    let arg = ind.arg.as_deref()?;
+    let base = expr_side(arg, def)?;
+    let element = base.ty.strip_suffix("[]")?.to_string();
+    let mut fields = base.fields.clone();
+    let mut operators = base.operators;
+    let mut slice = false;
+    let mut subscripts = String::new();
+    for i in &ind.indirection {
+        let Some(N::AIndices(x)) = i.node.as_ref() else {
+            return None;
+        };
+        slice |= x.is_slice;
+        let mut bound = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+            let side = expr_side(n?, def)?;
+            if side.ty != "int4" {
+                return None;
+            }
+            operators += side.operators;
+            for f in side.fields {
+                if !fields.contains(&f) {
+                    fields.push(f);
+                }
+            }
+            Some(side.text)
+        };
+        if x.is_slice {
+            let lo = bound(x.lidx.as_deref())?;
+            let hi = bound(x.uidx.as_deref())?;
+            subscripts.push_str(&format!("[{lo}:{hi}]"));
+        } else {
+            let at = bound(x.uidx.as_deref())?;
+            subscripts.push_str(&format!("[{at}]"));
+        }
+    }
+    let text = if base.var && matches!(arg.node.as_ref(), Some(N::ColumnRef(_))) {
+        format!("{}{subscripts}", base.text)
+    } else {
+        format!("({}){subscripts}", base.text)
+    };
+    Some(ExprSide {
+        text,
+        operators,
+        ty: if slice { base.ty } else { element },
+        fields,
+        var: false,
+    })
+}
+
 /// A `json` or `jsonb` field or path operator (`j ->> 'k'`, `j #> '{a,b}'`)
 /// as `cost_qual_eval` charges it: its function's `procost` (1) beside its
 /// operands' operators, typed as `oper_select_candidate` resolves it -- an
@@ -60833,6 +60991,21 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             },
             _ => return None,
         },
+        // An `ARRAY[...]` of literals, which `eval_const_expressions`
+        // folds to one array constant (`'{q}'::text[]`, RP-1611).
+        N::AArrayExpr(a) => return const_array_side(a),
+        // An array's element or slice (`ar[1]`, `ar[1:2]`): a
+        // SubscriptingRef, which `cost_qual_eval` charges nothing of its
+        // own over its operands (RP-1611).
+        N::AIndirection(ind)
+            if !ind.indirection.is_empty()
+                && ind
+                    .indirection
+                    .iter()
+                    .all(|i| matches!(i.node.as_ref(), Some(N::AIndices(_)))) =>
+        {
+            return subscript_side(ind, def);
+        }
         // A field of a user function's composite result (`(tobox(b)).w`).
         N::AIndirection(ind) => {
             let [field] = ind.indirection.as_slice() else {
@@ -60866,6 +61039,8 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 if let Some(side) = inexact_arithmetic(op, l.as_ref(), &r) {
                     return side;
                 }
+            } else if let Some(side) = array_concat_side(l.as_ref()?, &r) {
+                return side;
             } else if let Some(side) = anynonarray_concat(l.as_ref()?, &r) {
                 return side;
             }
@@ -61957,7 +62132,13 @@ fn same_type_sides(
         Op::Gt => "scalargtsel",
         Op::Ge => "scalargesel",
     };
-    if ty == "unknown" || funcsig::binary_operator_estimator(op, &ty, &ty) != Some(estimator) {
+    // An array's comparisons are `anyarray`'s (`array_eq`, RP-1611).
+    let input = if ty.ends_with("[]") {
+        "anyarray"
+    } else {
+        ty.as_str()
+    };
+    if ty == "unknown" || funcsig::binary_operator_estimator(op, input, input) != Some(estimator) {
         return None;
     }
     let typed = |s: ExprSide| ExprSide {

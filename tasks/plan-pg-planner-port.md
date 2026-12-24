@@ -773,6 +773,21 @@ RP-1946.
   column (GIN `jsonb_ops` scans; the scope decision that jsonb equality
   uses no B-tree), and an array subscript's qual (RP-1611, next).
 
+**PR 27 (2026-12-24): a subscript is a SubscriptingRef.** Closes
+RP-1611.
+- `cost_qual_eval` charges a SubscriptingRef nothing of its own: an
+  element or a slice (`ar[1]`, `ar[1:1]`, `ar[a]`) costs its array's and
+  its bounds' operators, and is an expression with no statistics, so
+  `order_qual_clauses` runs a cheaper qual before it and its estimate
+  takes the defaults. A column's subscript prints bare, any other
+  array's in parentheses (`((ar || '{q}'::text[]))[2]`).
+- Found by its probes and fixed with it: an array's comparisons are
+  `anyarray`'s (`array_eq`'s `eqsel`); `ARRAY[...]` of literals folds to
+  one constant; `||` with an array is one `array_cat` /
+  `array_append` / `array_prepend` call. `'p' || null::text[]` answered
+  NULL, where `array_prepend` takes the NULL array as empty and answers
+  `{p}` (and `array_append` the same).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
