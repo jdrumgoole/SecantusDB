@@ -8,6 +8,14 @@ use smol_str::{SmolStr, ToSmolStr, format_smolstr};
 #[derive(Debug)]
 pub struct ExtraFloatDigits(pub i8);
 
+impl std::str::FromStr for ExtraFloatDigits {
+    type Err = PgWireError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for ExtraFloatDigits {
     type Error = PgWireError;
 

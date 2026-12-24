@@ -19,6 +19,14 @@ pub enum IntervalStyle {
     PostgresVerbose,
 }
 
+impl std::str::FromStr for IntervalStyle {
+    type Err = PgWireError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for IntervalStyle {
     type Error = PgWireError;
 

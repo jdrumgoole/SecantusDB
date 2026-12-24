@@ -26,6 +26,14 @@ pub enum DateStyleOrder {
     YMD,
 }
 
+impl std::str::FromStr for DateStyleOrder {
+    type Err = PgWireError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for DateStyleOrder {
     type Error = PgWireError;
 
@@ -47,6 +55,14 @@ pub enum DateStyleDisplayStyle {
     SQL,
     German,
     Postgres,
+}
+
+impl std::str::FromStr for DateStyleDisplayStyle {
+    type Err = PgWireError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
 }
 
 impl TryFrom<&str> for DateStyleDisplayStyle {
