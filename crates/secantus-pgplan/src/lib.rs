@@ -53853,7 +53853,7 @@ fn signal_call_slots<'a>(
             ),
             _ => (None, Some(i), Some(a)),
         };
-        let ty = node.map(&type_of).unwrap_or_else(|| "unknown".to_string());
+        let ty = node.map(type_of).unwrap_or_else(|| "unknown".to_string());
         match slot {
             Some(s)
                 if s < slots.len()
