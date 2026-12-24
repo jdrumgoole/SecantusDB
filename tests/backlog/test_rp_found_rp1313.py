@@ -385,10 +385,11 @@ def test_a_bpchar_clause_run_per_row_is_estimated_from_its_column(
     assert got[: len(plan)] == plan
 
 
-@pytest.mark.backlog("RP-1589")
+@pytest.mark.backlog_fixed("RP-1589")
 def test_two_bounds_alike_but_for_their_blanks(dsn: str) -> None:
     """Each is estimated as written, and they are not one clause that
-    `process_duplicate_ors` could take out of the OR."""
+    `process_duplicate_ors` could take out of the OR: each bound's datum as
+    written rides beside its lowered comparison (RP-1589)."""
     plan = _explain(
         dsn,
         {"a": _CHAR},

@@ -250,6 +250,29 @@ fn boolean_test(doc: &Document) -> Option<WhereClause> {
     Some(WhereClause::BoolTest(field.clone(), kind))
 }
 
+/// A `char(n)` range bound the lowering marked with its datum as written
+/// (`crate::BPCHAR_BOUND_MARK`): its one comparison, of that datum, whose
+/// statistics key drops the blanks and whose datum keeps them (RP-1589).
+fn bpchar_bound(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
+    let written = doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::BPCHAR_BOUND_MARK)?
+        .strip_prefix(' ')?;
+    let [inner] = doc.get_array("$and").ok()?.as_slice() else {
+        return None;
+    };
+    if doc.len() != 2 {
+        return None;
+    }
+    let mut clauses = lowered_clauses(inner.as_document()?, pattern)?;
+    let (Some(WhereClause::Cmp(f, op, Bson::String(_))), None) = (clauses.pop(), clauses.pop())
+    else {
+        return None;
+    };
+    Some(WhereClause::Cmp(f, op, Bson::String(written.to_string())))
+}
+
 /// An IS [NOT] DISTINCT FROM the lowering marked (`crate::DISTINCT_MARK`):
 /// the one `=` it holds, under a `$nor` for IS DISTINCT FROM.
 fn distinct(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
@@ -504,6 +527,7 @@ pub fn lowered_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<Whe
         if doc.contains_key("$comment") {
             out.push(
                 boolean_test(doc)
+                    .or_else(|| bpchar_bound(doc, pattern))
                     .or_else(|| distinct(doc, pattern))
                     .or_else(|| row_compare(doc, pattern))
                     .or_else(|| scalar_array(doc, pattern))?,
@@ -774,7 +798,12 @@ pub fn conjunction(
             WhereClause::Cmp(f, op, v) => {
                 let i = at(f)?;
                 let k = key(i, v)?;
-                let datum = written(f, *op, &k);
+                // A marked bound's value is its datum as written, which its
+                // key trims (`bpchar_bound`).
+                let datum = match v {
+                    Bson::String(s) if s.as_bytes() != k.as_slice() => Some(s.as_bytes().to_vec()),
+                    _ => written(f, *op, &k),
+                };
                 let datum = datum.as_deref().unwrap_or(&k);
                 let sel = columns[i].clause_sel_written(*op, &k, datum)?;
                 cmps.push((&columns[i], *op, sel));

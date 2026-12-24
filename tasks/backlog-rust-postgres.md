@@ -6487,18 +6487,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 
 
 
-- [ ] **Two `char(n)` bounds alike but for their blanks are estimated alike.** `(c >= 'x19  ' and b < 1000) or (c >= 'x19' and b > 1500)` is
-      `(cost=0.00..46.00 rows=613)` here and `(cost=0.00..51.00 rows=676)`
-      in 15.20. The filter holds both as `x19`, so `where_or` takes them
-      out of the OR as one clause where `equal()` compares the datums, and
-      `explain_bpchar_bound`, which cannot tell them apart, reads the
-      key. The two arms of a UNION ALL over one table also read the key.
-      The fix carries each constant as written with its own clause. (What
-      is left of RP-1313. Outside EXPLAIN, where the planner's estimates
-      also choose a grouping's order, a bound is still read trimmed.)
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_two_bounds_alike_but_for_their_blanks
-      Backlog-ID: RP-1589
-
 - [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
       with a Bind value, `explain select b from t where c >= $1` prints
       the `Seq Scan` alone, priced; 15.20 prints the value below it,
