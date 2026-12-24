@@ -412,7 +412,7 @@ ON_EVERY_PLATFORM = [
         ("ok", [(3, 2, 3), (5, 3, 8), (5, 4, 13), (1, 5, 14)]),
     ),
     (
-        "SELECT lower(x), count(*), rank() OVER (ORDER BY count(*) DESC, lower(x) COLLATE \"C\")"
+        'SELECT lower(x), count(*), rank() OVER (ORDER BY count(*) DESC, lower(x) COLLATE "C")'
         f" FROM {V} GROUP BY lower(x) ORDER BY 3, 1 LIMIT 4",
         ("ok", [("ab", 3, 1), ("-ab", 1, 2), ("a b", 1, 3), ("a-b", 1, 4)]),
     ),
