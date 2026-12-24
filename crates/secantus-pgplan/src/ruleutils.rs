@@ -8179,14 +8179,16 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
             let tn = tc.type_name.as_ref()?;
             let member = base_type(&crate::type_name_of(tn));
             if member != elem || crate::declared_typmod_public(tn) >= 0 {
-                // A member cast to another string type is folded to its
-                // constant, then coerced to the array's element type:
-                // `c in ('x19'::varchar, 'x2'::varchar)` over a `char(5)`
-                // is `'{x19,x2}'::bpchar[]` (PostgreSQL 15.20).
+                // A member cast to another string or integer type is
+                // folded to its constant, then coerced to the array's
+                // element type: `c in ('x19'::varchar, 'x2'::varchar)` over
+                // a `char(5)` is `'{x19,x2}'::bpchar[]`, and `b in
+                // ('3'::smallint, 4)` over an integer `'{3,4}'::integer[]`
+                // (PostgreSQL 15.20).
                 if length.is_some() {
                     return None;
                 }
-                let folded = folded_string_cast(item, &member)?;
+                let folded = folded_cast_member(item, &member)?;
                 out.extend(coerce_folded(vec![folded], &member, elem)?);
                 continue;
             }
@@ -8244,20 +8246,16 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
     Some(out)
 }
 
-/// Folded array members of type `from` coerced to `to`, an operator's input
-/// type, as the coercion's constant folds them: the same text for an
-/// integer read as a numeric, a `varchar` relabelled to `text`, and a
-/// `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for a coercion not
-/// reproduced here.
-/// A chain of casts to string types over a non-null string literal, as
-/// the constant of type `ty` it folds to (`eval_const_expressions`), each
-/// cast's modifier applied; `None` for any other shape.
-fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
-    const STRINGS: &[&str] = &["bpchar", "varchar", "text"];
+/// A chain of casts to string or integer types over a non-null string or
+/// integer literal, as the constant of type `ty` it folds to
+/// (`eval_const_expressions`), each cast's modifier applied: `'3'::int2`
+/// is `3`. `None` for any other shape.
+fn folded_cast_member(n: &Node, ty: &str) -> Option<Option<String>> {
+    const FOLDED: &[&str] = &["bpchar", "varchar", "text", "int2", "int4", "int8"];
     let mut leaf = n;
     while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
         let tn = tc.type_name.as_ref()?;
-        if !STRINGS.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+        if !FOLDED.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
             return None;
         }
         leaf = tc.arg.as_deref()?;
@@ -8265,20 +8263,28 @@ fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
     let Some(N::AConst(c)) = leaf.node.as_ref() else {
         return None;
     };
-    if c.isnull || !STRINGS.contains(&ty) || !matches!(c.val, Some(Val::Sval(_))) {
+    if c.isnull || !FOLDED.contains(&ty) || !matches!(c.val, Some(Val::Sval(_) | Val::Ival(_))) {
         return None;
     }
     match crate::const_value(n, &[]).ok()? {
-        bson::Bson::String(s) => Some(Some(s)),
+        bson::Bson::String(s) if matches!(ty, "bpchar" | "varchar" | "text") => Some(Some(s)),
+        bson::Bson::Int32(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
+        bson::Bson::Int64(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
         _ => None,
     }
 }
 
+/// Folded array members of type `from` coerced to `to`, an operator's input
+/// type, as the coercion's constant folds them: the same text for an
+/// integer read as a wider integer or a numeric, a `varchar` relabelled to
+/// `text`, and a `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for
+/// a coercion not reproduced here.
 fn coerce_folded(values: Vec<Option<String>>, from: &str, to: &str) -> Option<Vec<Option<String>>> {
     let convert = |v: &str| -> Option<String> {
         Some(match (from, to) {
             _ if from == to => v.to_string(),
             ("int2" | "int4" | "int8", "numeric" | "int8")
+            | ("int2", "int4")
             | ("varchar", "text")
             | ("varchar" | "text", "bpchar") => v.to_string(),
             // `rtrim1`: a `char(n)` read as a string loses its blanks.

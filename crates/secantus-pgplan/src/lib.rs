@@ -7220,6 +7220,8 @@ pub fn plan_with_params(
     params: &[Bson],
 ) -> Result<Statement> {
     joins::clear_planned_joins();
+    let bound = explain_with_bound_constants(sql, params);
+    let sql = bound.as_deref().unwrap_or(sql);
     // A rewrite the parse runs may refuse the call already.
     let parsed = parse_one_as_sent(sql);
     answer_refused_call_name(sql, take_refused_call_name(), || {
@@ -7229,6 +7231,66 @@ pub fn plan_with_params(
         plan_with_params_parsed(sql, node, lookup, params)
     })
     .map(|st| with_prepare_source(sql, st))
+}
+
+/// An EXPLAIN sent with bound values, with each of the client's `$n` in
+/// place as the constant it is bound to: `('x19  ')` for a parameter of
+/// unknown type, as an untyped literal, else `('5'::int2)`. The unnamed
+/// statement's plan is a custom plan, where `eval_const_expressions`
+/// replaces each external Param by a Const of its value (`boundParams`),
+/// and EXPLAIN prints that Const (RP-1593). `None` for another statement,
+/// or with nothing bound.
+fn explain_with_bound_constants(sql: &str, params: &[Bson]) -> Option<String> {
+    if params.is_empty() {
+        return None;
+    }
+    let scanned = pg_query::scan(sql).ok()?;
+    let first = scanned.tokens.first()?;
+    if !sql
+        .get(first.start as usize..first.end as usize)?
+        .eq_ignore_ascii_case("explain")
+    {
+        return None;
+    }
+    let types = PLAN_PARAM_TYPES.with(|t| t.borrow().clone());
+    let param = pg_query::protobuf::Token::Param as i32;
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0usize;
+    for t in scanned.tokens.iter().filter(|t| t.token == param) {
+        let (start, end) = (t.start as usize, t.end as usize);
+        let Some(i) = sql
+            .get(start..end)
+            .and_then(|text| text.strip_prefix('$')?.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        else {
+            continue;
+        };
+        let Some(value) = params.get(i) else {
+            continue;
+        };
+        let ty = types.get(i).cloned().flatten();
+        let text = match (value, ty.as_deref()) {
+            (Bson::Null, _) => None,
+            (Bson::String(s), _) => Some(s.clone()),
+            (v, Some(ty)) => Some(typeout::iso_output_text(v, ty)),
+            (v, None) => Some(value_text(v)),
+        };
+        let literal = match text {
+            Some(t) => format!("'{}'", t.replace('\'', "''")),
+            None => "NULL".to_string(),
+        };
+        out.push_str(&sql[at..start]);
+        match ty {
+            Some(ty) => out.push_str(&format!("({literal}::{ty})")),
+            None => out.push_str(&format!("({literal})")),
+        }
+        at = end;
+    }
+    if at == 0 {
+        return None;
+    }
+    out.push_str(&sql[at..]);
+    Some(out)
 }
 
 /// A `SqlPrepare` or a `CreateView`, with the query's text as `sql` holds
@@ -7320,6 +7382,8 @@ pub fn plan_with_subqueries(
     params: &[Bson],
     run: SubqueryRunner<'_>,
 ) -> Result<Statement> {
+    let bound = explain_with_bound_constants(sql, params);
+    let sql = bound.as_deref().unwrap_or(sql);
     let parsed = parse_one_as_sent(sql);
     let missing = take_refused_call_name();
     // The statement as written, for a type error's qualified name: from the

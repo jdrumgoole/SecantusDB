@@ -674,6 +674,19 @@ are two clauses.** Closes RP-1589.
 - The mark is put outside EXPLAIN too; a GROUP BY under a text range
   is still declined by the row-order item, so no order moves yet.
 
+**PR 23 (2026-12-24): EXPLAIN prints a bound parameter as its
+constant.** Closes RP-1593.
+- The unnamed statement's plan is a custom plan: `eval_const_expressions`
+  replaces each external Param by a Const of its bound value, and EXPLAIN
+  prints that Const. An EXPLAIN sent with values now has each of the
+  client's `$n` in place as `('value'::type)`, its declared type, or an
+  untyped `('value')` where the client sent none
+  (`explain_with_bound_constants`), before it is parsed: every later step
+  reads it as written SQL. Left to RP-1937: `$1::int + 1` folded to `5`.
+- Found and fixed: an IN list's member cast to another integer type
+  (`b in ('3'::smallint, 4)`) folds into the array constant,
+  `'{3,4}'::integer[]` (`folded_cast_member`).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

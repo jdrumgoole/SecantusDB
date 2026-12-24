@@ -6487,13 +6487,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 
 
 
-- [ ] **EXPLAIN leaves out a Filter that compares with a bound parameter.** Sent
-      with a Bind value, `explain select b from t where c >= $1` prints
-      the `Seq Scan` alone, priced; 15.20 prints the value below it,
-      `Filter: (c >= 'x19  '::bpchar)`.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_prints_a_bound_parameters_filter
-      Backlog-ID: RP-1593
-
 - [ ] **EXPLAIN EXECUTE of a prepared SELECT is refused.** After `prepare p(int)
       as select b from t where a = $1`, `explain (costs off) execute p(5)`
       is 0A000 `EXPLAIN of this statement is not supported yet`; 15.20
