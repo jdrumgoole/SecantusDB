@@ -58121,8 +58121,11 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
             ))
         }
     })?;
-    note_bpchar_bound(def, &field, mongo_op, e.rexpr.as_deref(), &written, &value);
-    Ok(scalar_filter(def, &field, mongo_op, value))
+    let written = note_bpchar_bound(def, &field, mongo_op, e.rexpr.as_deref(), &written, &value);
+    Ok(bpchar_bound_marked(
+        scalar_filter(def, &field, mongo_op, value),
+        written,
+    ))
 }
 
 /// A WHERE as a filter, or -- when it does not lower -- an empty filter and
@@ -58997,6 +59000,10 @@ fn noting_bpchar_bounds<R>(f: impl FnOnce() -> R) -> (R, Vec<BpcharBound>) {
 /// from the constant `written` (the node `node`), which a cast to
 /// `char(n)` pads to its length (`bpchar()`). A `text` constant is no
 /// such bound: the column is cast to compare with it.
+///
+/// Returns the datum as written where it is not the key, for the clause to
+/// carry ([`bpchar_bound_marked`]): two bounds alike but for their blanks
+/// are two clauses to `equal()`, which compares the datums (RP-1589).
 fn note_bpchar_bound(
     def: &TableDef,
     field: &str,
@@ -59004,30 +59011,30 @@ fn note_bpchar_bound(
     node: Option<&pg_query::protobuf::Node>,
     written: &Bson,
     key: &Bson,
-) {
+) -> Option<String> {
     let op = match mql_op {
         "$lt" => colstats::Op::Lt,
         "$lte" => colstats::Op::Le,
         "$gt" => colstats::Op::Gt,
         "$gte" => colstats::Op::Ge,
-        _ => return,
+        _ => return None,
     };
     let (Bson::String(text), Bson::String(key)) = (written, key) else {
-        return;
+        return None;
     };
     if field_type(def, field) != Some("bpchar") || text.trim_end_matches(' ') != key {
-        return;
+        return None;
     }
+    let width = node
+        .and_then(expr_typmod::analysed_expr_typed)
+        .filter(|(ty, typmod)| ty == "bpchar" && *typmod > 4)
+        .and_then(|(_, typmod)| usize::try_from(typmod - 4).ok());
+    let Bson::String(written) = pad_bpchar(written.clone(), width) else {
+        return None;
+    };
     BPCHAR_BOUNDS.with(|b| {
         let mut b = b.borrow_mut();
         let Some(bounds) = b.as_mut() else {
-            return;
-        };
-        let width = node
-            .and_then(expr_typmod::analysed_expr_typed)
-            .filter(|(ty, typmod)| ty == "bpchar" && *typmod > 4)
-            .and_then(|(_, typmod)| usize::try_from(typmod - 4).ok());
-        let Bson::String(written) = pad_bpchar(written.clone(), width) else {
             return;
         };
         let bound = BpcharBound {
@@ -59035,12 +59042,27 @@ fn note_bpchar_bound(
             field: field.to_string(),
             op,
             key: key.clone(),
-            written,
+            written: written.clone(),
         };
         if !bounds.contains(&bound) {
             bounds.push(bound);
         }
     });
+    (written != *key).then_some(written)
+}
+
+/// The `$comment` naming a `char(n)` range bound's datum as written beside
+/// its lowered comparison, whose key drops the blanks: `BpcharBound x19  `.
+/// The planner estimates the clause from that datum, and two bounds alike
+/// but for their blanks stay two clauses (RP-1589). Storage ignores it.
+pub const BPCHAR_BOUND_MARK: &str = "BpcharBound";
+
+/// `clause` with its bound's datum as written beside it, where it has one.
+fn bpchar_bound_marked(clause: Document, written: Option<String>) -> Document {
+    match written {
+        Some(w) => doc! { "$and": [clause], "$comment": format!("{BPCHAR_BOUND_MARK} {w}") },
+        None => clause,
+    }
 }
 
 /// The constant `value` (the node `node`) compared with column `field` of
@@ -59096,9 +59118,31 @@ fn lower_between(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document>
     } else {
         ["$gte", "$lte"]
     };
+    let mut marks: Vec<Option<String>> = Vec::with_capacity(2);
     for ((node, op), value) in bounds.iter().zip(ops).zip([&lo, &hi]) {
         let written = const_value(node, params)?;
-        note_bpchar_bound(def, &field, op, Some(node), &written, value);
+        marks.push(note_bpchar_bound(
+            def,
+            &field,
+            op,
+            Some(node),
+            &written,
+            value,
+        ));
+    }
+    // A bound carrying its datum as written is a clause of its own.
+    if marks.iter().any(Option::is_some) {
+        let [lo_mark, hi_mark] = [marks[0].clone(), marks[1].clone()];
+        let (lo_op, hi_op) = (ops[0], ops[1]);
+        let lo = bpchar_bound_marked(scalar_filter(def, &field, lo_op, lo), lo_mark);
+        let hi = bpchar_bound_marked(scalar_filter(def, &field, hi_op, hi), hi_mark);
+        return Ok(
+            if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNotBetween) {
+                doc! { "$and": [ doc! { "$or": [lo, hi] }, doc! { &field: { "$ne": Bson::Null } } ] }
+            } else {
+                doc! { "$and": [lo, hi] }
+            },
+        );
     }
     if field_type(def, &field) == Some("date") && (is_instant(&lo) || is_instant(&hi)) {
         let bound = |v: &Bson, node: &pg_query::protobuf::Node, op: &str| {

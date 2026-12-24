@@ -661,6 +661,19 @@ Closes RP-1588.
   B-tree shape and `cost_indexes`), so `k = 'k5'` is the PK's Index Scan
   and `d >= 'x19'` a Seq Scan chosen over the index, as on 15.20.
 
+**PR 22 (2026-12-24): two `char(n)` bounds alike but for their blanks
+are two clauses.** Closes RP-1589.
+- A `char(n)` range bound's key drops its blanks, so `c >= 'x19  '` and
+  `c >= 'x19'` lowered alike, and `process_duplicate_ors` took them out
+  of an OR as one clause where PostgreSQL's `equal()` compares the
+  datums. The lowering now puts the datum as written beside its
+  comparison (`BPCHAR_BOUND_MARK`, a `$comment` storage ignores), and
+  the estimator reads it back as the clause's own: its statistics key
+  trimmed, its datum padded. The side channel keyed by (table, field,
+  op, key), which could not tell the two apart, is now only a fallback.
+- The mark is put outside EXPLAIN too; a GROUP BY under a text range
+  is still declined by the row-order item, so no order moves yet.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
