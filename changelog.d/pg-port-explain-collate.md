@@ -20,7 +20,22 @@ equality.
   as PostgreSQL prints it (`b COLLATE "C"`), and is priced. Under
   VERBOSE it is a resjunk entry of the scan's
   (`tests/backlog/test_rp_collate_explain.py::test_explain_verbose_of_a_collate`).
-- A sort key on a column declared `collate "C"` prints its collation.
+- A sort key names a collation that is not its type's, as
+  `show_sortorder_options` does: a column's declared one too, at a
+  single table's Sort, a join's Sort and under VERBOSE, while the Group
+  Key above it does not. Fixes RP-1820
+  (`tests/backlog/test_rp_found_rp1070.py::test_explain_sort_key_names_a_non_default_collation`,
+  `tests/backlog/test_rp_collate_explain.py::test_explain_a_sort_key_names_its_collation`).
+- `order by b collate "C", b` prints `Sort Key: b COLLATE "C", b`, not
+  its synthetic field. Fixes RP-1986
+  (`tests/backlog/test_rp_explain_costs.py::test_plan[a sort key under an explicit collate prints the collation]`).
+- An index serves a comparison only under the index's collation
+  (`IndexCollMatchesExprColl`): `t = 'x1' collate "C"` over an ICU
+  column's index is a Seq Scan, and a COLLATE of the column's own ICU
+  collation is dropped, so the index serves it with its `Index Cond`.
+  Fixes RP-1807
+  (`tests/backlog/test_rp_found_rp1070.py::test_an_icu_index_does_not_serve_a_c_comparison`,
+  `tests/backlog/test_rp_collate_explain.py::test_explain_an_index_serves_only_its_collation`).
 - A GROUP BY key with a COLLATE prints its relabelling (`Group Key:
   (b)::text`).
 - A join on `e.b = s.b collate "C"` is a priced Hash Join with `Hash

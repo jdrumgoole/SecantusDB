@@ -789,7 +789,7 @@ RP-1611.
   `{p}` (and `array_append` the same).
 
 **PR 28 (2026-12-24): a COLLATE is what `eval_const_expressions`
-leaves.** Closes RP-1971.
+leaves.** Closes RP-1971, and with it RP-1820, RP-1986 and RP-1807.
 - A COLLATE over a constant is its `constcollid` (`'v3'::text COLLATE
   "C"`); one of its argument's own collation is dropped; any other is a
   RelabelType, printed `(b)::text` where `showimplicit` applies (an
@@ -804,7 +804,13 @@ leaves.** Closes RP-1971.
   the scan's, its width counted, printed `b COLLATE "C"` where the
   select list holds the column (`tlist_member_ignore_relabel`) and
   `((b)::text) COLLATE "C"` where it does not; a key on a `"C"` column
-  prints its collation too.
+  prints its collation too. Every sort-key printer names a collation
+  not the key's type's (`show_sortorder_options`): a join's Sort and
+  VERBOSE keys too; a GroupAggregate's Group Key does not.
+- A COLLATE of a column's own collation is dropped whatever the
+  collation, so an ICU column's index serves `t collate "en-x-icu" =
+  'x1'`; under another collation the index is not read
+  (`IndexCollMatchesExprColl`).
 - A join equality with a deterministic COLLATE on one side is an
   equivalence-class key: hashed and priced as the bare equality, an inner
   join's members both relabelled to the class's collation
@@ -813,7 +819,8 @@ leaves.** Closes RP-1971.
   DISTINCT over a computed select-list entry (RP-2098), the Output lists
   of a join under VERBOSE (the item that names them), a GROUP BY with
   no aggregate (unpriced), and a plain DISTINCT under VERBOSE (no
-  Output lists).
+  Output lists), a range or LIKE over an ICU column (RP-1806), and a
+  join's Sort under a LIMIT, or by two keys (unpriced).
 
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the

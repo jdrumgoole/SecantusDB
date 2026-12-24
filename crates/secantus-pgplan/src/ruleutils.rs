@@ -6803,6 +6803,20 @@ pub fn explain_conjuncts_ranked(
             let text = rel_ec_relabelled(p, def, expr_node_planned(p, def)?);
             // A column compared through a call's coercion is no index key.
             let column = qual_column(p).filter(|_| column_coercions(&text, &def_types(def)) == 0);
+            // A COLLATE of the column's own collation, which
+            // `eval_const_expressions` drops: the comparison under it is
+            // the index's (`IndexCollMatchesExprColl`, RP-1807).
+            let column = column.or_else(|| {
+                let Some(N::AExpr(e)) = p.node.as_ref() else {
+                    return None;
+                };
+                let (bare, None) = crate::collated_comparison(e, def)? else {
+                    return None;
+                };
+                qual_column(&Node {
+                    node: Some(N::AExpr(Box::new(bare))),
+                })
+            });
             // An indexed expression compared with a constant: the hidden
             // field of the index keyed on it (`expr_where`), which is that
             // index's key (`match_index_to_operand`).
@@ -9179,7 +9193,13 @@ pub fn explain_join_sort_keys(
             continue;
         }
         seen.push((key, text.clone()));
-        out.push(format!("{text}{}", sort_key_suffix(sb)));
+        // The key's collation where it is not its type's
+        // (`show_sortorder_options`, RP-1820).
+        let collation = match p.expr_collation(key) {
+            Some(c) if c != "default" => format!(" COLLATE {}", q(&c)),
+            _ => String::new(),
+        };
+        out.push(format!("{text}{collation}{}", sort_key_suffix(sb)));
     }
     Some(out)
 }
@@ -11519,7 +11539,19 @@ pub fn explain_verbose_join(
             output.push(key.clone());
         }
         need(i, &col);
-        sort_keys.push(format!("{key}{dir}"));
+        // A column's declared collation, as the plain plan's key names it
+        // (RP-1820).
+        let collation = sides[i]
+            .1
+            .columns
+            .iter()
+            .find(|c| c.name == col)
+            .and_then(crate::collation::column_collation)
+            .map(|c| c.trim_matches('"').to_string())
+            .filter(|c| c != "default")
+            .map(|c| format!(" COLLATE {}", q(&c)))
+            .unwrap_or_default();
+        sort_keys.push(format!("{key}{collation}{dir}"));
     }
     let limit = s.limit_count.is_some() || s.limit_offset.is_some();
     if limit

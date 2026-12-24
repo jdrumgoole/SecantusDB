@@ -59096,9 +59096,6 @@ fn collated_comparison(e: &AExpr, def: &TableDef) -> Option<(AExpr, Option<Strin
         return None;
     };
     let name = collation::clause_name(c);
-    if !collation::bytewise(&name) {
-        return None;
-    }
     let Some(N::ColumnRef(cr)) = column.node.as_ref() else {
         return None;
     };
@@ -59110,6 +59107,12 @@ fn collated_comparison(e: &AExpr, def: &TableDef) -> Option<(AExpr, Option<Strin
         return None;
     }
     let own = own_collation(col)?;
+    // A COLLATE of the column's own collation is dropped whatever that
+    // collation is (`eval_const_expressions`); another is planned here
+    // only where it compares bytes.
+    if own != name && !collation::bytewise(&name) {
+        return None;
+    }
     let mut stripped = e.clone();
     let bare = Some(Box::new(arg.clone()));
     if left {

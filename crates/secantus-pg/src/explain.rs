@@ -970,6 +970,13 @@ pub(crate) fn group_aggregate_over_sort(
                     .iter()
                     .find_map(|d| text.strip_suffix(d))
                     .unwrap_or(text);
+                // The Sort names a collation that is not the key's type's
+                // (`show_sortorder_options`); its Group Key does not
+                // (`show_grouping_keys`, RP-1820).
+                let bare = match bare.rfind(" COLLATE ") {
+                    Some(at) if bare[at + 9..].chars().all(|c| c != ' ' && c != ')') => &bare[..at],
+                    _ => bare,
+                };
                 group_keys.push(bare.to_string());
                 if !fixed(o.group_index) {
                     sort_keys.push(text.clone());
@@ -8361,6 +8368,16 @@ fn reword_keys(
             .max_by_key(|(_, (plain, _))| plain.len())?;
         used.push(i);
         rest = &rest[plain.len()..];
+        // A Sort's key names a collation not its type's before its
+        // direction (`show_sortorder_options`, RP-1820).
+        let mut collation = "";
+        if directions {
+            if let Some(after) = rest.strip_prefix(" COLLATE ") {
+                let name = after.find([',', ' ']).map_or(after, |at| &after[..at]);
+                collation = &rest[.." COLLATE ".len() + name.len()];
+                rest = &rest[collation.len()..];
+            }
+        }
         let mut direction = "";
         if directions {
             for d in [" DESC NULLS LAST", " NULLS FIRST", " NULLS LAST", " DESC"] {
@@ -8371,7 +8388,7 @@ fn reword_keys(
             }
             rest = &rest[direction.len()..];
         }
-        out.push(format!("{verbose}{direction}"));
+        out.push(format!("{verbose}{collation}{direction}"));
         if rest.is_empty() {
             break;
         }

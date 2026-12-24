@@ -19,6 +19,7 @@ import pytest
 
 from tests.backlog.conftest import pg_answer
 from tests.backlog.test_rp_batch26 import _dsn
+from tests.backlog.test_rp_found_rp1070 import _ICU_MIXED
 from tests.backlog.test_rp_nonnullable import _SETUP as _NONNULLABLE
 
 _DB = "rp1971_collate"
@@ -28,6 +29,8 @@ _SETUP = [
     'create table hc (b text, c text collate "C")',
     "insert into hc select 'k' || g, 'k' || g from generate_series(1, 2000) g",
     "analyze hc",
+    *(q.format(t="hi") for q in _ICU_MIXED),
+    "analyze hi",
 ]
 
 
@@ -1024,6 +1027,312 @@ ROWS = [
 ]
 
 
+# A sort key names a collation that is not its type's
+# (`show_sortorder_options`, RP-1820): a column's declared one too, at a
+# join's Sort and under VERBOSE; a Group Key does not (`show_grouping_keys`).
+SORT_KEY_PLANS = [
+    (
+        "select * from hc order by b, c",
+        [
+            "Sort  (cost=140.66..145.66 rows=2000 width=10)",
+            '  Sort Key: b, c COLLATE "C"',
+            "  ->  Seq Scan on hc  (cost=0.00..31.00 rows=2000 width=10)",
+        ],
+    ),
+    (
+        "select * from hc order by c || 'x'",
+        [
+            "Sort  (cost=145.66..150.66 rows=2000 width=42)",
+            "  Sort Key: ((c || 'x'::text)) COLLATE \"C\"",
+            "  ->  Seq Scan on hc  (cost=0.00..36.00 rows=2000 width=42)",
+        ],
+    ),
+    (
+        "select e.a, hc.c from e join hc on e.b = hc.b order by hc.c",
+        [
+            "Sort  (cost=137.58..140.08 rows=1000 width=9)",
+            '  Sort Key: hc.c COLLATE "C"',
+            "  ->  Hash Join  (cost=56.00..87.75 rows=1000 width=9)",
+            "        Hash Cond: (e.b = hc.b)",
+            "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=31.00..31.00 rows=2000 width=10)",
+            "              ->  Seq Scan on hc  (cost=0.00..31.00 rows=2000 width=10)",
+        ],
+    ),
+    (
+        "select e.a, hc.c from e join hc on e.b = hc.b order by hc.c desc",
+        [
+            "Sort  (cost=137.58..140.08 rows=1000 width=9)",
+            '  Sort Key: hc.c COLLATE "C" DESC',
+            "  ->  Hash Join  (cost=56.00..87.75 rows=1000 width=9)",
+            "        Hash Cond: (e.b = hc.b)",
+            "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=7)",
+            "        ->  Hash  (cost=31.00..31.00 rows=2000 width=10)",
+            "              ->  Seq Scan on hc  (cost=0.00..31.00 rows=2000 width=10)",
+        ],
+    ),
+    (
+        "select * from hc order by c desc limit 4",
+        [
+            "Limit  (cost=61.00..61.01 rows=4 width=10)",
+            "  ->  Sort  (cost=61.00..66.00 rows=2000 width=10)",
+            '        Sort Key: c COLLATE "C" DESC',
+            "        ->  Seq Scan on hc  (cost=0.00..31.00 rows=2000 width=10)",
+        ],
+    ),
+    (
+        "select c, count(*) from hc group by c order by c",
+        [
+            "GroupAggregate  (cost=140.66..175.66 rows=2000 width=13)",
+            "  Group Key: c",
+            "  ->  Sort  (cost=140.66..145.66 rows=2000 width=5)",
+            '        Sort Key: c COLLATE "C"',
+            "        ->  Seq Scan on hc  (cost=0.00..31.00 rows=2000 width=5)",
+        ],
+    ),
+    (
+        "select c, count(*) from hc group by c order by c desc",
+        [
+            "GroupAggregate  (cost=140.66..175.66 rows=2000 width=13)",
+            "  Group Key: c",
+            "  ->  Sort  (cost=140.66..145.66 rows=2000 width=5)",
+            '        Sort Key: c COLLATE "C" DESC',
+            "        ->  Seq Scan on hc  (cost=0.00..31.00 rows=2000 width=5)",
+        ],
+    ),
+]
+
+SORT_KEY_VERBOSE = [
+    (
+        "select * from hc order by b, c",
+        [
+            "Sort",
+            "  Output: b, c",
+            '  Sort Key: hc.b, hc.c COLLATE "C"',
+            "  ->  Seq Scan on public.hc",
+            "        Output: b, c",
+        ],
+    ),
+    (
+        "select * from hc order by c || 'x'",
+        [
+            "Sort",
+            "  Output: b, c, ((c || 'x'::text))",
+            "  Sort Key: ((hc.c || 'x'::text)) COLLATE \"C\"",
+            "  ->  Seq Scan on public.hc",
+            "        Output: b, c, (c || 'x'::text)",
+        ],
+    ),
+    (
+        "select e.a, hc.c from e join hc on e.b = hc.b order by hc.c",
+        [
+            "Sort",
+            "  Output: e.a, hc.c",
+            '  Sort Key: hc.c COLLATE "C"',
+            "  ->  Hash Join",
+            "        Output: e.a, hc.c",
+            "        Hash Cond: (e.b = hc.b)",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.a, e.b, e.ar",
+            "        ->  Hash",
+            "              Output: hc.c, hc.b",
+            "              ->  Seq Scan on public.hc",
+            "                    Output: hc.c, hc.b",
+        ],
+    ),
+    (
+        "select e.a, hc.c from e join hc on e.b = hc.b order by hc.c desc",
+        [
+            "Sort",
+            "  Output: e.a, hc.c",
+            '  Sort Key: hc.c COLLATE "C" DESC',
+            "  ->  Hash Join",
+            "        Output: e.a, hc.c",
+            "        Hash Cond: (e.b = hc.b)",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.a, e.b, e.ar",
+            "        ->  Hash",
+            "              Output: hc.c, hc.b",
+            "              ->  Seq Scan on public.hc",
+            "                    Output: hc.c, hc.b",
+        ],
+    ),
+    (
+        "select * from hc order by c desc limit 4",
+        [
+            "Limit",
+            "  Output: b, c",
+            "  ->  Sort",
+            "        Output: b, c",
+            '        Sort Key: hc.c COLLATE "C" DESC',
+            "        ->  Seq Scan on public.hc",
+            "              Output: b, c",
+        ],
+    ),
+    (
+        "select c, count(*) from hc group by c order by c",
+        [
+            "GroupAggregate",
+            "  Output: c, count(*)",
+            "  Group Key: hc.c",
+            "  ->  Sort",
+            "        Output: c",
+            '        Sort Key: hc.c COLLATE "C"',
+            "        ->  Seq Scan on public.hc",
+            "              Output: c",
+        ],
+    ),
+    (
+        "select c, count(*) from hc group by c order by c desc",
+        [
+            "GroupAggregate",
+            "  Output: c, count(*)",
+            "  Group Key: hc.c",
+            "  ->  Sort",
+            "        Output: c",
+            '        Sort Key: hc.c COLLATE "C" DESC',
+            "        ->  Seq Scan on public.hc",
+            "              Output: c",
+        ],
+    ),
+    (
+        "select e.a, hc.c from e join hc on e.b = hc.b order by hc.c limit 3",
+        [
+            "Limit",
+            "  Output: e.a, hc.c",
+            "  ->  Sort",
+            "        Output: e.a, hc.c",
+            '        Sort Key: hc.c COLLATE "C"',
+            "        ->  Hash Join",
+            "              Output: e.a, hc.c",
+            "              Hash Cond: (e.b = hc.b)",
+            "              ->  Seq Scan on public.e",
+            "                    Output: e.a, e.b, e.ar",
+            "              ->  Hash",
+            "                    Output: hc.c, hc.b",
+            "                    ->  Seq Scan on public.hc",
+            "                          Output: hc.c, hc.b",
+        ],
+    ),
+    (
+        "select e.a, hc.c from e join hc on e.b = hc.b order by hc.c desc, e.a",
+        [
+            "Sort",
+            "  Output: e.a, hc.c",
+            '  Sort Key: hc.c COLLATE "C" DESC, e.a',
+            "  ->  Hash Join",
+            "        Output: e.a, hc.c",
+            "        Hash Cond: (e.b = hc.b)",
+            "        ->  Seq Scan on public.e",
+            "              Output: e.a, e.b, e.ar",
+            "        ->  Hash",
+            "              Output: hc.c, hc.b",
+            "              ->  Seq Scan on public.hc",
+            "                    Output: hc.c, hc.b",
+        ],
+    ),
+]
+
+# An index is read only under its clause's collation
+# (`IndexCollMatchesExprColl`, RP-1807): a COLLATE of the ICU column's own
+# collation is dropped, and the index serves it; any other is a filter.
+ICU_PLANS = [
+    (
+        "select b from hi where t = 'x1'",
+        [
+            "Bitmap Heap Scan on hi  (cost=4.43..13.68 rows=20 width=4)",
+            "  Recheck Cond: (t = 'x1'::text)",
+            "  ->  Bitmap Index Scan on hi_t  (cost=0.00..4.43 rows=20 width=0)",
+            "        Index Cond: (t = 'x1'::text)",
+        ],
+    ),
+    (
+        "select b from hi where t = 'x1' collate \"C\"",
+        [
+            "Seq Scan on hi  (cost=0.00..34.38 rows=20 width=4)",
+            "  Filter: (t = 'x1'::text COLLATE \"C\")",
+        ],
+    ),
+    (
+        "select b from hi where t collate \"C\" = 'x1'",
+        [
+            "Seq Scan on hi  (cost=0.00..34.38 rows=20 width=4)",
+            "  Filter: ((t)::text = 'x1'::text)",
+        ],
+    ),
+    (
+        "select b from hi where t collate \"en-x-icu\" = 'x1'",
+        [
+            "Bitmap Heap Scan on hi  (cost=4.43..13.68 rows=20 width=4)",
+            "  Recheck Cond: (t = 'x1'::text)",
+            "  ->  Bitmap Index Scan on hi_t  (cost=0.00..4.43 rows=20 width=0)",
+            "        Index Cond: (t = 'x1'::text)",
+        ],
+    ),
+    (
+        "select b from hi where t = 'x1' collate \"en-x-icu\"",
+        [
+            "Bitmap Heap Scan on hi  (cost=4.43..13.68 rows=20 width=4)",
+            "  Recheck Cond: (t = 'x1'::text COLLATE \"en-x-icu\")",
+            "  ->  Bitmap Index Scan on hi_t  (cost=0.00..4.43 rows=20 width=0)",
+            "        Index Cond: (t = 'x1'::text COLLATE \"en-x-icu\")",
+        ],
+    ),
+    (
+        "select b from hi where t < 'x5' collate \"C\"",
+        [
+            "Seq Scan on hi  (cost=0.00..34.38 rows=921 width=4)",
+            "  Filter: (t < 'x5'::text COLLATE \"C\")",
+        ],
+    ),
+    (
+        "select b from hi where t > 'x9' collate \"POSIX\"",
+        [
+            "Seq Scan on hi  (cost=0.00..34.38 rows=209 width=4)",
+            "  Filter: (t > 'x9'::text COLLATE \"POSIX\")",
+        ],
+    ),
+    (
+        'select * from hi order by t collate "C" limit 3',
+        [
+            "Limit  (cost=55.54..55.54 rows=3 width=39)",
+            "  ->  Sort  (cost=55.54..60.61 rows=2030 width=39)",
+            '        Sort Key: t COLLATE "C"',
+            "        ->  Seq Scan on hi  (cost=0.00..29.30 rows=2030 width=39)",
+        ],
+    ),
+    (
+        "select b from hi where t collate \"en-x-icu\" = 'é'",
+        [
+            "Bitmap Heap Scan on hi  (cost=4.30..11.14 rows=3 width=4)",
+            "  Recheck Cond: (t = 'é'::text)",
+            "  ->  Bitmap Index Scan on hi_t  (cost=0.00..4.30 rows=3 width=0)",
+            "        Index Cond: (t = 'é'::text)",
+        ],
+    ),
+    (
+        "select b from hi where t collate \"en-x-icu\" <> 'x1'",
+        [
+            "Seq Scan on hi  (cost=0.00..34.38 rows=2010 width=4)",
+            "  Filter: (t <> 'x1'::text)",
+        ],
+    ),
+]
+
+ICU_ROWS = [
+    ("select b from hi where t = 'x1'", 20),
+    ("select b from hi where t = 'x1' collate \"C\"", 20),
+    ("select b from hi where t collate \"C\" = 'x1'", 20),
+    ("select b from hi where t collate \"en-x-icu\" = 'x1'", 20),
+    ("select b from hi where t = 'x1' collate \"en-x-icu\"", 20),
+    ("select b from hi where t < 'x5' collate \"C\"", 921),
+    ("select b from hi where t > 'x9' collate \"POSIX\"", 209),
+    ('select * from hi order by t collate "C" limit 3', 3),
+    ("select b from hi where t collate \"en-x-icu\" = 'é'", 3),
+    ("select b from hi where t collate \"en-x-icu\" <> 'x1'", 2010),
+]
+
+
 @pytest.mark.backlog_fixed("RP-1971")
 @pytest.mark.parametrize("query, expected", PLANS)
 def test_explain_of_a_collate(query: str, expected: list[str], conn: psycopg.Connection) -> None:
@@ -1049,4 +1358,46 @@ def test_explain_verbose_of_a_collate(
 def test_a_collates_rows(query: str, expected: int, conn: psycopg.Connection) -> None:
     """PostgreSQL 15.20's row count: a COLLATE the planner drops from an
     equality, or prices by another collation's histogram, keeps the rows."""
+    assert pg_answer(conn, f"select count(*) from ({query}) t") == ("ok", [(expected,)])
+
+
+@pytest.mark.backlog_fixed("RP-1820")
+@pytest.mark.parametrize("query, expected", SORT_KEY_PLANS)
+def test_explain_a_sort_key_names_its_collation(
+    query: str, expected: list[str], conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20's plan, costs on."""
+    answer = pg_answer(conn, f"explain {query}")
+    assert answer[0] == "ok", answer
+    assert [r[0] for r in answer[1]] == expected
+
+
+@pytest.mark.backlog_fixed("RP-1820")
+@pytest.mark.parametrize("query, expected", SORT_KEY_VERBOSE)
+def test_explain_verbose_a_sort_key_names_its_collation(
+    query: str, expected: list[str], conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20's VERBOSE plan."""
+    answer = pg_answer(conn, f"explain (verbose, costs off) {query}")
+    assert answer[0] == "ok", answer
+    assert [r[0] for r in answer[1]] == expected
+
+
+@pytest.mark.backlog_fixed("RP-1807")
+@pytest.mark.parametrize("query, expected", ICU_PLANS)
+def test_explain_an_index_serves_only_its_collation(
+    query: str, expected: list[str], conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20's plan, costs on."""
+    answer = pg_answer(conn, f"explain {query}")
+    assert answer[0] == "ok", answer
+    assert [r[0] for r in answer[1]] == expected
+
+
+@pytest.mark.backlog_fixed("RP-1807")
+@pytest.mark.parametrize("query, expected", ICU_ROWS)
+def test_an_icu_columns_rows_under_a_collate(
+    query: str, expected: int, conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20's row count."""
     assert pg_answer(conn, f"select count(*) from ({query}) t") == ("ok", [(expected,)])

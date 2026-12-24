@@ -4581,20 +4581,6 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       in its bin. Only the plan differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_range_under_an_icu_collation
       Backlog-ID: RP-1806
-- [ ] **OPEN -- An index under one collation serves a comparison under
-      another.** Over `t text collate "en-x-icu"` with an index on `t`,
-      `t = 'x1' collate "C"` is a Seq Scan (`cost=0.00..34.38 rows=20`,
-      `Filter: (t = 'x1'::text COLLATE "C")`) on 15.20, which reads an
-      index only under the clause's collation
-      (`IndexCollMatchesExprColl`). Here the clause is planned as a plain
-      storage filter, its `COLLATE "C"` lost, and the ICU index serves
-      it: a Bitmap Heap Scan with no `Recheck Cond` or `Index Cond`
-      printed (an unpriced Index Scan before RP-1500). The rows are
-      right, as `"C"` and the ICU collation both compare `=` by bytes.
-      The fix carries the clause's collation to the scan's choice of
-      index. Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_an_icu_index_does_not_serve_a_c_comparison
-      Backlog-ID: RP-1807
 - [ ] **OPEN -- EXPLAIN does not price a Sort or Aggregate over an
       indexed array's `=`.** Over `t int[]` with a B-tree index, 2,000
       analysed rows `array[i%100, 1]`, `select count(*) ... where t =
@@ -4650,17 +4636,6 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_a_semi_join_of_two_collations
       Backlog-ID: RP-1819
-- [ ] **OPEN -- A Sort Key under a non-default collation does not name
-      it.** Over `t text collate "C"`, `order by b, t` prints `Sort Key:
-      b, t COLLATE "C"` on 15.20, and `order by t || 'x'` `Sort Key: ((t
-      || 'x'::text)) COLLATE "C"`: `show_sortorder_options` prints the
-      sort's collation wherever it is not its type's default
-      (`get_typcollation`), a column's declared one included. Here the
-      key is printed bare; the costs match. Every sort-key printer (Sort,
-      Incremental Sort, Merge Append, a join's ORDER BY) reads the same
-      rule.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_sort_key_names_a_non_default_collation
-      Backlog-ID: RP-1820
 - [ ] **OPEN -- EXPLAIN does not price a join filter on an indexed
       string key.** `a join b on b.t > a.a where a.b = 5`, over a
       default-collation text `a.a` and an indexed `b.t` (2,000 and 5,000
@@ -6629,19 +6604,6 @@ Measured on PostgreSQL 15.20 (port 5415) with the objects of
       clause. The rows come back in the same order.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort key the on equates with an earlier one prints once]
       Backlog-ID: RP-1985
-
-- [ ] **A Sort Key under an explicit COLLATE prints its synthetic
-      field.** `explain (costs off) select a, b from e order by b collate
-      "C", b` prints `Sort Key: __order0, b` here; a private PostgreSQL
-      15.20 cluster prints `Sort Key: b COLLATE "C", b`
-      (`show_sortorder_options` names a collation that is not the key's
-      type default). `explain_sort_keys` gives up on the `CollateClause`
-      and the plan's own text, the computed key's `__order0`, prints.
-      The second `b` is no redundant pathkey there: its collation makes
-      it another equivalence class. RP-1820 is a column's declared
-      collation.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a sort key under an explicit collate prints the collation]
-      Backlog-ID: RP-1986
 
 ## Found while working RP-1162 (2026-12-04)
 
