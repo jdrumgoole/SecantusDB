@@ -8078,6 +8078,19 @@ pub(crate) fn attach_verbose(
             .then_some((u, q, wrapped.len()))
         })
     };
+    // A key over a COLLATE or a relabelling cast (RP-1971): its plain
+    // text, then its direction.
+    let relabel = |key: &str| {
+        v.sort_relabels.iter().find(|r| {
+            key == r.plain
+                || key
+                    .strip_prefix(r.plain.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+        })
+    };
+    if v.prefixed && !v.sort_relabels.is_empty() {
+        return;
+    }
     let own = format!("{}.", v.refname);
     let mut texts: Vec<String> = Vec::new();
     let mut n: &PlanNode = root;
@@ -8091,7 +8104,12 @@ pub(crate) fn attach_verbose(
         texts = all.to_vec();
     }
     let mut keys: Vec<String> = Vec::new();
+    let mut relabels: Vec<&secantus_pgplan::ruleutils::SortRelabel> = Vec::new();
     for key in &texts {
+        if let Some(r) = relabel(key) {
+            relabels.push(r);
+            continue;
+        }
         if let Some((u, _, _)) = computed(key) {
             keys.push(u.clone());
             continue;
@@ -8143,7 +8161,7 @@ pub(crate) fn attach_verbose(
     }
     // A node above the scan references each entry the scan computed, and
     // prints it parenthesised.
-    let above: Vec<String> = output
+    let mut above: Vec<String> = output
         .iter()
         .map(|(u, p)| {
             if v.columns.contains(u) {
@@ -8153,16 +8171,22 @@ pub(crate) fn attach_verbose(
             }
         })
         .collect();
-    let output: Vec<String> = output.into_iter().map(|(_, p)| p).collect();
+    let mut output: Vec<String> = output.into_iter().map(|(_, p)| p).collect();
+    // A relabelled key is an entry of its own, even beside its column.
+    for r in &relabels {
+        output.push(r.scan.clone());
+        above.push(r.above.clone());
+    }
     let mut root = root;
     while upper(root) {
         if let Some(d) = root.details.iter_mut().find(|(k, _)| k == "Sort Key") {
             d.1 =
                 d.1.split(", ")
-                    .map(|key| match computed(key) {
-                        Some((_, q, len)) => format!("({q}){}", &key[len..]),
-                        None if v.prefixed => key.to_string(),
-                        None => format!("{}.{key}", v.refname),
+                    .map(|key| match (relabel(key), computed(key)) {
+                        (Some(r), _) => format!("{}{}", r.sorted, &key[r.plain.len()..]),
+                        (None, Some((_, q, len))) => format!("({q}){}", &key[len..]),
+                        (None, None) if v.prefixed => key.to_string(),
+                        (None, None) => format!("{}.{key}", v.refname),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");

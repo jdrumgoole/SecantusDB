@@ -1649,6 +1649,8 @@ fn filter_fields(filter: &Document, out: &mut Vec<String>) -> Option<()> {
                     filter_fields(item.as_document()?, out)?;
                 }
             }
+            // A clause's collation mark, which reads no field (RP-1971).
+            ("$comment", Bson::String(_)) if secantus_pgplan::collate_mark(filter) => {}
             (k, _) if k.starts_with('$') => return None,
             (field, _) => out.push(field.to_string()),
         }
@@ -7033,6 +7035,14 @@ impl PgHandler {
             secantus_pgplan::ts_catalog::set_user_dicts(self.user_ts_dicts());
             secantus_pgplan::misc_alter::set_user_opclasses(self.user_opclasses());
             secantus_pgplan::ts_catalog::set_dropped_builtins(self.dropped_builtin_ts_configs());
+            secantus_pgplan::collation::set_database_collate(
+                &self
+                    .databases
+                    .lookup(&self.storage, self.db())
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "C.UTF-8".to_string(), |info| info.collate.clone()),
+            );
             secantus_pgplan::collation::set_declared_collations(
                 self.shared_table_defs().map_or(true, |defs| {
                     !self.special_tables(&defs).collating.is_empty()
@@ -11222,6 +11232,9 @@ impl PgHandler {
                         }
                     }
                     WhereClause::Or(arms) => arms.iter().for_each(|a| fields_of(a, out)),
+                    WhereClause::Collated(inner, ..) => {
+                        fields_of(std::slice::from_ref(inner.as_ref()), out)
+                    }
                 }
             }
         }
@@ -11300,6 +11313,7 @@ impl PgHandler {
                 actual,
                 pad: facts.pad,
                 tuples,
+                foreign_collation: false,
             });
             bases.push(base);
         }
@@ -49009,6 +49023,7 @@ impl PgHandler {
             let join_key: Vec<OrderKey> = match sel.join.as_ref().and_then(|j| j.order.as_ref()) {
                 Some((_, _, ascending)) if sel.with_ties && sel.order.is_empty() => {
                     vec![OrderKey {
+                        junk: false,
                         field: "__join_order".into(),
                         ascending: *ascending,
                         nulls: if *ascending {
@@ -57007,7 +57022,7 @@ impl PgHandler {
                             let target = scan_estimate::target_cost(sel);
                             // A stored key the select list does not return
                             // is a resjunk column of the scan (RP-1025).
-                            let fields = first_occurrences(
+                            let mut fields = first_occurrences(
                                 Vec::new(),
                                 target.iter().flat_map(|(_, _, f)| f.iter().cloned()).chain(
                                     sel.order
@@ -57016,6 +57031,8 @@ impl PgHandler {
                                         .map(|k| k.field.clone()),
                                 ),
                             );
+                            // A key the scan returns twice (RP-1971).
+                            fields.extend(scan_estimate::junk_key_fields(sel));
                             // A computed key the scan computes (RP-966) is
                             // an index's order where the index keys its
                             // expression (RP-1797).
@@ -71862,6 +71879,7 @@ mod bpchar_sort_tests {
 
     fn key(bpchar: bool, ascending: bool) -> OrderKey {
         OrderKey {
+            junk: false,
             field: "f".into(),
             ascending,
             nulls: if ascending { Nulls::Last } else { Nulls::First },
@@ -72936,6 +72954,7 @@ impl PgHandler {
         // spellings (`{"x": 1}`, `{"x": 1.0}`) are adjacent in the merge.
         let order: Vec<OrderKey> = (0..agg.group_by.len())
             .map(|i| OrderKey {
+                junk: false,
                 field: if agg.group_by[i].pg_type == "jsonb" {
                     format!("__grpk{i}")
                 } else {

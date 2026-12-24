@@ -798,6 +798,7 @@ mod tests {
 
     fn run(n: usize, skip: usize, limit: Option<usize>) -> Vec<(i32, i32)> {
         let order = vec![OrderKey {
+            junk: false,
             field: "k".into(),
             ascending: false,
             nulls: Nulls::First,
@@ -866,6 +867,7 @@ mod tests {
     #[test]
     fn dedup_keeps_the_first_of_each_equal_run_before_offset_and_limit() {
         let order = vec![OrderKey {
+            junk: false,
             field: "k".into(),
             ascending: true,
             nulls: Nulls::Last,
@@ -930,6 +932,7 @@ mod tests {
     #[test]
     fn many_runs_are_merged_as_they_are_written() {
         let order = vec![OrderKey {
+            junk: false,
             field: "k".into(),
             ascending: true,
             nulls: Nulls::Last,
@@ -984,6 +987,7 @@ mod tests {
     #[test]
     fn a_tuplesort_spills_merges_and_keeps_every_row() {
         let order = vec![OrderKey {
+            junk: false,
             field: "k".into(),
             ascending: true,
             nulls: Nulls::Last,
@@ -1021,6 +1025,7 @@ mod tests {
     #[test]
     fn a_tuplesort_that_fits_writes_no_tape() {
         let order = vec![OrderKey {
+            junk: false,
             field: "k".into(),
             ascending: true,
             nulls: Nulls::Last,

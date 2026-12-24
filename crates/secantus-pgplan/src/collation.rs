@@ -49,6 +49,50 @@ thread_local! {
     static DECLARED_COLLATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+thread_local! {
+    /// The database's own collation (`datcollate`), which `default` names.
+    static DATABASE_COLLATE: std::cell::RefCell<String> =
+        std::cell::RefCell::new("C.UTF-8".to_string());
+}
+
+/// Record the database's collation, which a `default` collation is (the
+/// server installs it with the catalog).
+pub fn set_database_collate(collate: &str) {
+    DATABASE_COLLATE.with(|c| *c.borrow_mut() = collate.to_string());
+}
+
+/// The collation `name` is, `default` read as the database's.
+fn effective(name: &str) -> String {
+    if name == "default" {
+        DATABASE_COLLATE.with(|c| c.borrow().clone())
+    } else {
+        name.to_string()
+    }
+}
+
+/// Does a string compare by its bytes under the collation `name` (`C`,
+/// `POSIX`, `C.UTF-8`, or `default` where the database's is one)?
+pub fn bytewise(name: &str) -> bool {
+    matches!(effective(name).as_str(), "C" | "POSIX" | "C.UTF-8")
+}
+
+/// Is the collation `name` `C` or `POSIX` (`lc_collate_is_c`, which
+/// `C.UTF-8` is not)?
+pub fn is_c(name: &str) -> bool {
+    matches!(effective(name).as_str(), "C" | "POSIX")
+}
+
+/// Does an equality under collation `name` compare bytes, as every
+/// equality of the database's other text does? A deterministic collation's
+/// equality is byte equality (`texteq` under `collation_is_deterministic`),
+/// and only `CREATE COLLATION` makes one that is not: with no
+/// nondeterministic user collation, dropping a deterministic COLLATE from
+/// an equality leaves its answer as it is (RP-1971).
+pub fn equality_is_bytewise(name: &str) -> bool {
+    USER_COLLATIONS.with(|c| c.borrow().iter().all(|u| u.deterministic))
+        && resolve(name).is_ok_and(|r| r.deterministic())
+}
+
 /// Record whether any column or domain of the database declares a
 /// collation (the server installs it with the catalog).
 pub fn set_declared_collations(any: bool) {

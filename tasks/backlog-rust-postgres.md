@@ -6598,18 +6598,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join side keyed by a partial index its where implies]
       Backlog-ID: RP-1950
 
-## Found while working RP-1429 (2026-12-03)
-
-- [ ] **A COLLATE in an EXPLAIN qual prints `(...)`, or not at all.**
-      `explain (costs off) select count(*) from s where s.b collate "C" >
-      'v3'` is in PostgreSQL 15.20 `Seq Scan on s` with `Filter: ((b)::text
-      > 'v3'::text)`; here `Filter: (...)`. Over `e left join s` (which it
-      reduces to a Hash Join, as here) PostgreSQL prints that Filter on
-      `s`'s scan and here there is none. The ruleutils printer has no arm
-      for a `CollateClause`, as RP-1607 finds through `pg_get_viewdef`.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_prints_a_collate
-      Backlog-ID: RP-1971
-
 ## Found while working RP-1430 (2026-12-03)
 
 Measured on PostgreSQL 15.20 (port 5415) with the objects of

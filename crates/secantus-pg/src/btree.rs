@@ -203,6 +203,7 @@ impl IndexShape {
                 .iter()
                 .enumerate()
                 .map(|(i, f)| secantus_pgplan::OrderKey {
+                    junk: false,
                     field: f.clone(),
                     ascending: !self.desc.get(i).copied().unwrap_or(false),
                     nulls: if self.nulls_first.get(i).copied().unwrap_or(false) {

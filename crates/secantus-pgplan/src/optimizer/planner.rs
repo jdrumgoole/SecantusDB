@@ -578,11 +578,13 @@ pub fn plan_select(
     // `create_ordered_paths`.
     // The target list's width: each selected column, and once each ORDER
     // BY column the list does not select, its resjunk entry, which stays
-    // even when a WHERE fixes the key and no Sort reads it.
+    // even when a WHERE fixes the key and no Sort reads it. A key that is
+    // an entry of its own over a selected column (`OrderKey::junk`) is one
+    // more (RP-1971).
     let mut resjunk: Vec<&str> = Vec::new();
     for k in &select.order {
         let f = k.field.as_str();
-        if !select.columns.iter().any(|(_, g)| g == f) && !resjunk.contains(&f) {
+        if k.junk || (!select.columns.iter().any(|(_, g)| g == f) && !resjunk.contains(&f)) {
             resjunk.push(f);
         }
     }
@@ -701,6 +703,9 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
                 }
             }
             WhereClause::Or(arms) => arms.iter().for_each(|a| fields_of(a, out)),
+            WhereClause::Collated(inner, ..) => {
+                fields_of(std::slice::from_ref(inner.as_ref()), out)
+            }
         }
     }
 }
@@ -1269,6 +1274,7 @@ mod tests {
             order: order
                 .iter()
                 .map(|f| OrderKey {
+                    junk: false,
                     field: f.to_string(),
                     ascending: true,
                     nulls: Nulls::Last,

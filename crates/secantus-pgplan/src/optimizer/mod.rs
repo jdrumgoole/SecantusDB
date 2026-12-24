@@ -169,6 +169,7 @@ mod tests {
             filter: doc! {"a": {"$gt": 3}},
             residual: None,
             order: vec![OrderKey {
+                junk: false,
                 field: "a".into(),
                 ascending: true,
                 nulls: Nulls::Last,

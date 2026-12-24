@@ -799,6 +799,7 @@ impl SortedInput {
         if item.distinct {
             // `transformDistinctClause`: every argument, after the ORDER BY.
             keys.extend(arguments(item).map(|(i, field, ty)| OrderKey {
+                junk: false,
                 field: if secantus_pgplan::blank_insensitive_type(ty) {
                     distinct_key(i)
                 } else {

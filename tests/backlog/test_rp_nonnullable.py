@@ -921,7 +921,7 @@ def test_a_pushed_user_call_keeps_its_rows(
     assert answer[1][0][0] == count
 
 
-@pytest.mark.backlog("RP-1971")
+@pytest.mark.backlog_fixed("RP-1971")
 @pytest.mark.parametrize(
     "query",
     [

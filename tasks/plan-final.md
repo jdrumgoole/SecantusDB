@@ -479,7 +479,10 @@ A line here is a finding one platform or server session cannot fix itself
   `cache_pressure_error_for` answers WriteConflict when the transaction's
   `txn_bytes_dirty` is at most 0.75 of `cache_bytes_dirty_leaf`, so dirty
   bytes the transaction does not own (a non-logged oplog written on another
-  session is the first suspect) can decide it.
+  session is the first suspect) can decide it. Again in the logged lane
+  (`rust-storage (storage)`, run 51654537455 job 159668537763,
+  2026-12-24, on PR #3954, which changes only the PostgreSQL server):
+  "ended in the insert after 17 MB with WriteConflict".
 - MongoDB server, Linux CI (`mdb-binary (backlog)`, run 50587056796 job
   156092552547, 2026-12-20, on PR #3872, which changes only the PostgreSQL
   server; found by the Mac's PostgreSQL session): RM-711's regression test
