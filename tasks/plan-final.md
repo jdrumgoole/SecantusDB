@@ -489,7 +489,10 @@ A line here is a finding one platform or server session cannot fix itself
   `pg-batch-ci`):
   `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not[fam_in_one-3]`
   25 against 23. Job 157624608433 (2026-12-22, `main`): an admission
-  count 0 against 1. A rerun passes, so a count that depends on timing,
+  count 0 against 1. Job 159520155450 (2026-12-24, PR #3951,
+  `mdb-binary (backlog)`): RM-355's
+  `test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks[True]`
+  REGRESSED, 15 interrupt checks where mongod counted 17. A rerun passes, so a count that depends on timing,
   ours or mongod's.
 - MongoDB server, Linux CI (`mdb-binary (live)`, 2026-12-24; found by
   the Mac's PostgreSQL session): `tests/mongod_live/test_yield_iterations.py`

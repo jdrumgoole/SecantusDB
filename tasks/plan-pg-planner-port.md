@@ -723,6 +723,25 @@ RP-1937.
   is a hashed ScalarArrayOpExpr (`costsize::Qual::Hashed`); a folded
   numeric member of an IN list is one array constant.
 
+**PR 25 (2026-12-24): EXPLAIN deparses with no pretty flags.** Closes
+RP-1946.
+- EXPLAIN's `deparse_expression` passes `prettyFlags` 0, so
+  `appendContextKeyword` adds no newline and the CASE code puts one
+  space before each WHEN, ELSE and END: the Printer's `pretty_indent` is
+  off wherever it folds constants for a plan, on for `pg_get_viewdef` /
+  `pg_get_expr`.
+- Found by its probes and fixed with it: a CASE is priced as a filter
+  (`cost_qual_eval` charges a CaseExpr nothing, `CASE x WHEN v` one `=`
+  a WHEN) and is named by its planned text; a CASE over one table is
+  that table's conjunct under a join (`conjunct_table` scans a CASE's
+  `arg`, which pg_query's `nodes()` skips); an `=` or `<>` between an
+  expression over two tables and a constant is a join filter, never a
+  join clause, at `eqjoinsel`'s no-statistics `1/200`
+  (`FilterKind::ExprConst`), moved into a parameterized scan at the
+  inner's `var_eq_const`; and a LEFT join's WHERE comparison over its
+  nullable side that is not strict in it (`COALESCE(k.b, 'x') = 'v1'`)
+  is the join's Filter, a `pushed_down` qual beside the null tests.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

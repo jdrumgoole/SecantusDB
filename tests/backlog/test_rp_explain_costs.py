@@ -21395,7 +21395,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "a left join filtered above by a coalesce of its nullable side is priced": (
-        "RP-1981",
+        "RP-1981:fixed",
         _ANALYSED,
         "explain select * from e left join e e2 on e.a = e2.a where coalesce(e2.b, 'zz') = 'zz'",
         [
@@ -23847,6 +23847,252 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         [
             "Seq Scan on e",
             "  Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
+        ],
+    ),
+    # Measured on a private PostgreSQL 15.20 cluster (RP-1946): a CASE
+    # printed on one line wherever EXPLAIN deparses it, priced as a filter
+    # (a CASE costs nothing itself, `CASE x WHEN v` one `=` a WHEN), on one
+    # side of a join, as a join filter over both sides equal to a constant
+    # (`eqjoinsel` with no statistics, 1/200), and as a LEFT join's Filter
+    # over its nullable side (a `pushed_down` qual).
+    "a case filter is priced and printed on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 0 then a else 0 end = 5",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
+        ],
+    ),
+    "a simple case filter is priced and printed on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case b when 'v1' then 1 else 0 end = 1",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (CASE b WHEN 'v1'::text THEN 1 ELSE 0 END = 1)",
+        ],
+    ),
+    "a case filter with no else": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 500 then b end = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "  Filter: (CASE WHEN (a > 500) THEN b ELSE NULL::text END = 'v1'::text)",
+        ],
+    ),
+    "a nested case filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 0 then case when a > 500 then 1 else 2 end"
+        " else 0 end = 1",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=5 width=7)",
+            "  Filter: (CASE WHEN (a > 0) THEN CASE WHEN (a > 500) THEN 1 ELSE 2 END ELSE 0 END ="
+            " 1)",
+        ],
+    ),
+    "a case filter runs after a cheaper equality": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e where case when a > 0 then a else 0 end = 5 and b = 'v1'",
+        [
+            "Seq Scan on e  (cost=0.00..22.50 rows=1 width=7)",
+            "  Filter: ((b = 'v1'::text) AND (CASE WHEN (a > 0) THEN a ELSE 0 END = 5))",
+        ],
+    ),
+    "a case in a verbose output list is on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (verbose, costs off) select case when a > 0 then 'p' else 'n' end from e",
+        [
+            "Seq Scan on public.e",
+            "  Output: CASE WHEN (a > 0) THEN 'p'::text ELSE 'n'::text END",
+        ],
+    ),
+    "a case sort key is on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (costs off) select * from e order by case when a > 500 then 0 else 1 end",
+        [
+            "Sort",
+            "  Sort Key: (CASE WHEN (a > 500) THEN 0 ELSE 1 END)",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a case group key is on one line": (
+        "RP-1946",
+        _ANALYSED,
+        "explain (costs off) select case when a > 500 then 1 else 0 end, count(*) from e group by"
+        " 1",
+        [
+            "HashAggregate",
+            "  Group Key: CASE WHEN (a > 500) THEN 1 ELSE 0 END",
+            "  ->  Seq Scan on e",
+        ],
+    ),
+    "a case filter on one side of a hash join is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where case when e.a > 0 then e.a else 0 end"
+        " = 5",
+        [
+            "Hash Join  (cost=20.06..38.86 rows=5 width=14)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)",
+        ],
+    ),
+    "a simple case filter on one side of a hash join is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where case e.b when 'v1' then 1 else 0 end ="
+        " 1",
+        [
+            "Hash Join  (cost=20.06..38.86 rows=5 width=14)",
+            "  Hash Cond: (k.a = e.a)",
+            "  ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=20.00..20.00 rows=5 width=7)",
+            "        ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=7)",
+            "              Filter: (CASE b WHEN 'v1'::text THEN 1 ELSE 0 END = 1)",
+        ],
+    ),
+    "an expression over both sides equal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a + k.a = 10",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((e.a + k.a) = 10)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an expression over both sides unequal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where e.a + k.a <> 10",
+        [
+            "Hash Join  (cost=27.50..45.14 rows=995 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((e.a + k.a) <> 10)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a case over both sides equal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a where case when e.a > k.a then 1 else 0 end"
+        " = 1",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: (CASE WHEN (e.a > k.a) THEN 1 ELSE 0 END = 1)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "an on conjunct over both sides equal to a constant is a join filter": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e join k on e.a = k.a and e.a + k.a = 10",
+        [
+            "Hash Join  (cost=27.50..45.12 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Join Filter: ((e.a + k.a) = 10)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's case filter of its nullable side is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where case when k.b is null then 0 else"
+        " 1 end = 1",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (CASE WHEN (k.b IS NULL) THEN 0 ELSE 1 END = 1)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's coalesce filter of its nullable side is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where coalesce(k.b, 'x') = 'v1'",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (COALESCE(k.b, 'x'::text) = 'v1'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's coalesce inequality of its nullable side is priced": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where coalesce(k.b, 'x') <> 'v1'",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=995 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (COALESCE(k.b, 'x'::text) <> 'v1'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's null test beside a coalesce of its nullable side": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where k.b is null and coalesce(k.a, 0)"
+        " = 0",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=1 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: ((k.b IS NULL) AND (COALESCE(k.a, 0) = 0))",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's case filter beside a restriction of its preserved side": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where case when k.b is null then 0 else"
+        " 1 end = 1 and e.a > 5",
+        [
+            "Hash Left Join  (cost=27.50..47.63 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (CASE WHEN (k.b IS NULL) THEN 0 ELSE 1 END = 1)",
+            "  ->  Seq Scan on e  (cost=0.00..17.50 rows=995 width=7)",
+            "        Filter: (a > 5)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        ],
+    ),
+    "a left join's pattern over a coalesce of its nullable side": (
+        "RP-1946",
+        _ANALYSED,
+        "explain select * from e left join k on e.a = k.a where coalesce(k.b, 'x') like 'v%'",
+        [
+            "Hash Left Join  (cost=27.50..45.14 rows=5 width=14)",
+            "  Hash Cond: (e.a = k.a)",
+            "  Filter: (COALESCE(k.b, 'x'::text) ~~ 'v%'::text)",
+            "  ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+            "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+            "        ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
         ],
     ),
     # Measured on PostgreSQL 15.19: ANALYZE of an anti join hashed on an
@@ -32273,6 +32519,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1946",
         "RP-1937",
         "RP-1934",
         "RP-1638",

@@ -60165,10 +60165,20 @@ fn conjunct_table<'d>(
 ) -> Option<Option<&'d str>> {
     let mut alias: Option<&str> = None;
     let mut one_table = true;
-    for (n, _, _, _) in p.node.as_ref()?.nodes() {
-        let pg_query::NodeRef::ColumnRef(c) = n else {
-            continue;
-        };
+    // pg_query's `nodes()` does not visit a CASE's `arg` (`CASE e.b WHEN
+    // ...`), so each one is scanned in turn (RP-1946).
+    let mut refs: Vec<pg_query::protobuf::ColumnRef> = Vec::new();
+    let mut pending = vec![p.clone()];
+    while let Some(next) = pending.pop() {
+        for (n, _, _, _) in next.node.as_ref()?.nodes() {
+            match n {
+                pg_query::NodeRef::ColumnRef(c) => refs.push(c.clone()),
+                pg_query::NodeRef::CaseExpr(c) => pending.extend(c.arg.as_deref().cloned()),
+                _ => {}
+            }
+        }
+    }
+    for c in &refs {
         let names: Vec<&str> = c
             .fields
             .iter()
@@ -60686,6 +60696,81 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 return typed.then_some(side);
             }
             cast_side(arg, &ty)?
+        }
+        // CASE (RP-1946): `cost_qual_eval` charges a CaseExpr nothing of
+        // its own, only what it holds: each WHEN's test (`CASE x WHEN v`
+        // an `=` of x and v), each result and the ELSE. Its type is the
+        // results' `select_common_type`, modelled where they are of one
+        // type, an untyped literal beside `text` taking it. A CASE reading
+        // no column is not modelled.
+        N::CaseExpr(c) => {
+            let arg = match c.arg.as_deref() {
+                Some(a) => Some(expr_side(a, def)?),
+                None => None,
+            };
+            let mut operators = 0;
+            let mut fields: Vec<String> = Vec::new();
+            let mut merge = |from: &[String]| {
+                for f in from {
+                    if !fields.contains(f) {
+                        fields.push(f.clone());
+                    }
+                }
+            };
+            let mut results = Vec::with_capacity(c.args.len() + 1);
+            for w in &c.args {
+                let Some(N::CaseWhen(cw)) = w.node.as_ref() else {
+                    return None;
+                };
+                let cond = cw.expr.as_deref()?;
+                match &arg {
+                    Some(a) => {
+                        let v = expr_side(cond, def)?;
+                        operators += a.operators + v.operators + 1;
+                        merge(&a.fields);
+                        merge(&v.fields);
+                    }
+                    None => {
+                        let (ops, read) = clause_reads(cond, def)?;
+                        operators += ops;
+                        merge(&read);
+                    }
+                }
+                results.push(expr_side(cw.result.as_deref()?, def)?);
+            }
+            if let Some(d) = c.defresult.as_deref() {
+                results.push(expr_side(d, def)?);
+            }
+            let mut ty: Option<&str> = None;
+            for r in &results {
+                if r.ty == "unknown" {
+                    continue;
+                }
+                match ty {
+                    Some(t) if t != r.ty => return None,
+                    _ => ty = Some(&r.ty),
+                }
+            }
+            let ty = ty.unwrap_or("text").to_string();
+            if results.iter().any(|r| r.ty == "unknown") && ty != "text" {
+                return None;
+            }
+            for r in &results {
+                operators += r.operators;
+                merge(&r.fields);
+            }
+            if fields.is_empty() {
+                return None;
+            }
+            ExprSide {
+                // Its identity, as EXPLAIN prints it (a scan's filter is
+                // matched by that text).
+                text: ruleutils::expr_node_planned(n, def)?,
+                operators,
+                ty,
+                fields,
+                var: false,
+            }
         }
         // COALESCE (RP-1432): `cost_qual_eval` charges its arguments'
         // operators and nothing of its own, and it is an expression with

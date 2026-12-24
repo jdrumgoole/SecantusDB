@@ -5531,20 +5531,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1393 (2026-12-03)
 
-- [ ] **EXPLAIN prints a CASE across lines.** `explain (costs off) select
-      * from e where case when a > 0 then a else 0 end = 5` is in
-      PostgreSQL 15.20 (a private cluster, the gap tests' analysed `e`)
-      `Filter: (CASE WHEN (a > 0) THEN a ELSE 0 END = 5)`; here the CASE
-      is laid out on four lines, as `pg_get_viewdef` prints it. EXPLAIN
-      deparses with no pretty flags (`deparse_expression`'s
-      `prettyFlags` 0), so `appendContextKeyword` adds no newline, and the
-      CASE code adds a space before each WHEN, ELSE and END itself;
-      `ruleutils::Printer::keyword` always indents
-      (`PRETTYFLAG_INDENT`), whichever `explain_*` entry point built it.
-      A Hash Cond or Join Filter over a CASE is the same.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a case in a filter is printed on one line]
-      Backlog-ID: RP-1946
-
 ## Found while working RP-1390 (2026-12-03)
 
 - [ ] **A select-list or ORDER BY expression is not charged for the
@@ -5756,13 +5742,14 @@ a bare expression. The gap tests are in
       the comma join `from e e1, e e2 where e1.a = e2.a and (e2.b = 'v1'
       or e1.b = 'v2')` (61.25, rows=190); and above a LEFT join, the
       Hash Left Join's Filter `where (e2.b = 'v1' or e.b = 'v2')` (61.25,
-      rows=190) and `where coalesce(e2.b, 'zz') = 'zz'` (58.75, rows=5).
+      rows=190). (Its `coalesce(e2.b, 'zz') = 'zz'` is priced since
+      RP-1946.)
       An OR whose arms each restrict one table is priced since RP-1432
       (`JoinFilter::or_arms`) as an inner join's WHERE or ON filter, and
       one with an arm joining the two tables since RP-1374 (`OrArm::Join`),
       in a comma join's WHERE too, beside an inequality there or not; the
       comma join and the inequality left here are ORs of restrictions.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by a coalesce of its nullable side is priced]
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or with an in list arm is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a hash join filtered by an or beside an inequality is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a comma join filtered by an or over both sides is priced], tests/backlog/test_rp_explain_costs.py::test_plan[a left join filtered above by an or over both sides is priced]
       Backlog-ID: RP-1981
 
 ## Found while working RP-1431 (2026-12-04)
