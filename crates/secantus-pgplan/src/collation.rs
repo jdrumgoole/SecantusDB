@@ -563,7 +563,8 @@ fn libc_key(locale: &str, text: &str) -> Result<Vec<u8>> {
 /// keys: a libc collation on Windows, which `varstr_cmp` compares with
 /// `_wcscoll_l`, an order no Windows sort key reproduces (RP-2116). An
 /// ORDER BY under it is keyed by [`COMPARATOR_KEY`], which the sort
-/// compares by [`compare`]; any other ordering use is still refused.
+/// compares by [`compare`]; an operator, an extreme, a partition bound and
+/// a hypothetical row each call the same comparison.
 pub fn orders_by_comparator(collation: &str) -> bool {
     cfg!(windows) && matches!(resolve(collation), Ok(Resolved::Libc { .. }))
 }
@@ -638,12 +639,27 @@ pub fn comparator_key(collation: &str, text: &str) -> Result<Bson> {
                 .into(),
         ));
     }
+    compared_value(collation, text)
+}
+
+/// `text` tagged with the collation it compares under, for a caller that
+/// compares two such values with [`compare_tagged`] itself (a sort's
+/// comparator, a partition bound's `partition_rbound_cmp`). The locale is
+/// opened here, as `varstr_cmp` opens it: `could not create locale` first.
+pub fn compared_value(collation: &str, text: &str) -> Result<Bson> {
     if let Resolved::Libc { locale } = resolve(collation)? {
         libc_locale(&locale)?;
     }
     Ok(Bson::Document(
         bson::doc! { COMPARED: collation, "t": text },
     ))
+}
+
+/// Two [`compared_value`]s by [`compare`], under the first one's collation;
+/// `None` when either is not one.
+pub fn compare_tagged(a: &Bson, b: &Bson) -> Option<Result<std::cmp::Ordering>> {
+    let ((collation, x), (_, y)) = (compared_text(a)?, compared_text(b)?);
+    Some(compare(collation, x, y))
 }
 
 /// The field naming the collation in a [`comparator_key`] value.
@@ -725,22 +741,71 @@ pub fn comparator_order(expr: &crate::ColumnExpr) -> Option<&str> {
     let crate::ColumnExpr::Row { expr, .. } = expr else {
         return None;
     };
-    let Some(N::FuncCall(f)) = expr.node.as_ref() else {
+    match key_call(expr)? {
+        (COMPARATOR_KEY, collation, _) => Some(collation),
+        _ => None,
+    }
+}
+
+/// `__coll_key('<collation>', value)` or `__coll_cmp('<collation>', value)`,
+/// which the rewrite makes of a sort key under a collation: the function,
+/// the collation and the value keyed.
+fn key_call(node: &pg_query::protobuf::Node) -> Option<(&str, &str, &pg_query::protobuf::Node)> {
+    let Some(N::FuncCall(f)) = node.node.as_ref() else {
         return None;
     };
-    let name = f.funcname.last().and_then(|n| match n.node.as_ref() {
-        Some(N::String(s)) => Some(s.sval.as_str()),
-        _ => None,
-    })?;
-    if name != COMPARATOR_KEY {
+    let name = match f.funcname.as_slice() {
+        [n] => match n.node.as_ref() {
+            Some(N::String(s)) => s.sval.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if name != COMPARATOR_KEY && name != "__coll_key" {
         return None;
     }
-    match f.args.first().and_then(|a| a.node.as_ref()) {
+    let [collation, value] = f.args.as_slice() else {
+        return None;
+    };
+    match collation.node.as_ref() {
         Some(N::AConst(c)) => match c.val.as_ref() {
-            Some(pg_query::protobuf::a_const::Val::Sval(s)) => Some(s.sval.as_str()),
+            Some(pg_query::protobuf::a_const::Val::Sval(s)) => Some((name, s.sval.as_str(), value)),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The value a sort key under a collation keys: `x` of the `__coll_key` or
+/// `__coll_cmp` call the rewrite made of `x COLLATE c`. An ordered-set
+/// aggregate sorts by the key and answers from the value.
+pub fn keyed_value(node: &pg_query::protobuf::Node) -> Option<&pg_query::protobuf::Node> {
+    key_call(node).map(|(_, _, value)| value)
+}
+
+/// Whether a sort key is `__coll_cmp(...)`: one the sort compares by
+/// [`compare`], which only a sort over computed keys does.
+pub fn is_comparator_key(node: &pg_query::protobuf::Node) -> bool {
+    matches!(key_call(node), Some((COMPARATOR_KEY, ..)))
+}
+
+/// The collation a sort key expression keys its value under.
+pub fn key_collation(expr: &crate::ColumnExpr) -> Option<&str> {
+    let crate::ColumnExpr::Row { expr, .. } = expr else {
+        return None;
+    };
+    key_call(expr).map(|(_, collation, _)| collation)
+}
+
+/// What a sort key under `collation` makes of `text`: its tagged text where
+/// the collation orders by its comparator, its sort key elsewhere. A
+/// hypothetical-set aggregate's direct argument compares with the sorted
+/// rows' keys as this.
+pub fn order_key(collation: &str, text: &str) -> Result<Bson> {
+    if orders_by_comparator(collation) {
+        compared_value(collation, text)
+    } else {
+        sort_key(collation, text).map(Bson::String)
     }
 }
 
@@ -1706,6 +1771,40 @@ mod tests {
         assert_eq!(compared_text(&Bson::String("ab".into())), None);
         // The flag does not outlive the sort key.
         assert!(comparator_key("C", "ab").is_err());
+    }
+
+    /// A value tagged outside a sort (a partition bound, a hypothetical
+    /// row) compares with another by the collation; anything else does not.
+    #[test]
+    fn tagged_values_compare_by_their_collation() {
+        use std::cmp::Ordering;
+        let tag = |t: &str| compared_value("C", t).unwrap();
+        let cmp = |a: &str, b: &str| compare_tagged(&tag(a), &tag(b)).unwrap().unwrap();
+        assert_eq!(cmp("Ab", "ab"), Ordering::Less);
+        assert_eq!(cmp("ab", "ab"), Ordering::Equal);
+        assert_eq!(cmp("b", "ab"), Ordering::Greater);
+        assert!(compare_tagged(&tag("a"), &Bson::String("a".into())).is_none());
+        // What a sort key under a collation makes of a text: its key where
+        // the collation is keyed, as `__coll_key` answers.
+        if !orders_by_comparator("C") {
+            assert_eq!(
+                order_key("C", "ab").unwrap(),
+                Bson::String(sort_key("C", "ab").unwrap())
+            );
+        }
+    }
+
+    /// The value a collation's sort key keys is read back from the call
+    /// the rewrite made, and nothing else is taken for one.
+    #[test]
+    fn a_sort_key_call_names_its_value() {
+        let expr = |sql: &str| crate::enum_order::parse_expr(sql).unwrap();
+        let key = expr("SELECT __coll_key('C', lower(x))");
+        assert!(keyed_value(&key).is_some_and(|v| matches!(v.node, Some(N::FuncCall(_)))));
+        assert!(!is_comparator_key(&key));
+        assert!(is_comparator_key(&expr("SELECT __coll_cmp('C', x)")));
+        assert!(keyed_value(&expr("SELECT lower(x)")).is_none());
+        assert!(keyed_value(&expr("SELECT __coll_key('C')")).is_none());
     }
 
     /// `array_cmp`'s order, and `text_larger` / `text_smaller` folded.

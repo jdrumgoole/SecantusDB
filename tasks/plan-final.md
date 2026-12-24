@@ -434,12 +434,13 @@ it left, and the PostgreSQL server's turn.
   release target, then the weekly lane's PG half stops skipping, the wheel carries it,
   and the PostgreSQL backlog's regression tests run there (#3835 started
   this). What fails is fixed as it is met.
-- **W5. RP-2116:** ordering under a libc collation is refused on Windows
-  (Joe, 2026-12-11: refuse now, build the comparator later). This is later.
-  PostgreSQL compares with `_wcscoll_l`, which is
+- **W5. RP-2116:** done (2026-12-24). Ordering under a libc collation was
+  refused on Windows (Joe, 2026-12-11: refuse now, build the comparator
+  later). PostgreSQL compares with `_wcscoll_l`, which is
   `CompareStringEx(SORT_STRINGSORT)` tie-broken by the bytes, and no Windows
-  sort key matches it, so these collations get a comparator path beside the
-  byte keys, as the item says.
+  sort key matches it, so these collations have a comparator path beside
+  the byte keys: #3944, then the grouped ORDER BY, `WITHIN GROUP`, `IN` over
+  arrays and partition bounds. W4 and D5 no longer wait on it.
 - **W6. RP-268:** a COPY between two connections, seen once on a Windows
   runner. Loop it on the machine under load with the wire logged.
 - **W7. RM-137:** the WiredTiger build cache does not cover Windows, which

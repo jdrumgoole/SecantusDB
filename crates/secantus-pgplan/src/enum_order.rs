@@ -2061,6 +2061,50 @@ impl Rewriter<'_> {
                         c => c,
                     };
                     if let Some(collation) = collation {
+                        // A libc collation on Windows is compared, not
+                        // keyed (RP-2116): `transformAExprIn` makes an IN
+                        // over arrays the OR of its `=`s (an array type has
+                        // no array type for a ScalarArrayOpExpr), NOT IN
+                        // the AND of its `<>`s, each `array_eq`'s.
+                        if arrays && crate::collation::orders_by_comparator(&collation) {
+                            let negated = op.as_deref() == Some("<>");
+                            let lside = self.coll_array_side(l, &collation);
+                            let mut args: Vec<pg_query::protobuf::Node> = items
+                                .items
+                                .iter()
+                                .map(|i| {
+                                    op_expr(
+                                        if negated { "<>" } else { "=" },
+                                        Self::coll_compare(
+                                            &lside,
+                                            &self.coll_array_side(i, &collation),
+                                            &collation,
+                                        ),
+                                        Self::int_const(0),
+                                    )
+                                })
+                                .collect();
+                            *node = if args.len() == 1 {
+                                args.remove(0)
+                            } else {
+                                pg_query::protobuf::Node {
+                                    node: Some(N::BoolExpr(Box::new(
+                                        pg_query::protobuf::BoolExpr {
+                                            xpr: None,
+                                            boolop: if negated {
+                                                BoolExprType::AndExpr as i32
+                                            } else {
+                                                BoolExprType::OrExpr as i32
+                                            },
+                                            args,
+                                            location: -1,
+                                        },
+                                    ))),
+                                }
+                            };
+                            self.changed = true;
+                            return Ok(());
+                        }
                         let key = |n: &pg_query::protobuf::Node| {
                             if arrays {
                                 self.coll_array_side(n, &collation)
@@ -3404,6 +3448,41 @@ pub(crate) fn check_collate_operands(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Result<()> {
+    // A number or a boolean written in place, whatever the FROM: `ORDER BY
+    // 2 COLLATE "C"` is the integer 2 under a collation, not the second
+    // output column (measured on 15.20).
+    for e in s
+        .sort_clause
+        .iter()
+        .filter_map(|n| match n.node.as_ref() {
+            Some(N::SortBy(sb)) => sb.node.as_deref(),
+            _ => None,
+        })
+        .chain(s.target_list.iter().filter_map(|n| match n.node.as_ref() {
+            Some(N::ResTarget(rt)) => rt.val.as_deref(),
+            _ => None,
+        }))
+    {
+        let Some(N::CollateClause(cc)) = e.node.as_ref() else {
+            continue;
+        };
+        let Some(Some(N::AConst(k))) = cc.arg.as_deref().map(|a| a.node.as_ref()) else {
+            continue;
+        };
+        let ty = match k.val.as_ref() {
+            Some(a_const::Val::Ival(_)) => "integer",
+            // `make_const`: digits past int4 are a bigint while they fit
+            // one, and a numeric otherwise.
+            Some(a_const::Val::Fval(f)) if f.fval.parse::<i64>().is_ok() => "bigint",
+            Some(a_const::Val::Fval(_)) => "numeric",
+            Some(a_const::Val::Boolval(_)) => "boolean",
+            _ => continue,
+        };
+        set_error_location(cc.location);
+        return Err(Error::DatatypeMismatch(format!(
+            "collations are not supported by type {ty}"
+        )));
+    }
     let ctes: Vec<String> = s
         .with_clause
         .iter()

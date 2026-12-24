@@ -20808,12 +20808,60 @@ fn split_window_over_aggregate(
         location.replace_all(&format!("{n:?}"), "").into_owned()
     };
     let mut outer = s.clone();
+    // The GROUP BY items as expressions: `GROUP BY 2` names the second
+    // target of THIS select list, which the inner query's is not.
+    let group_clause: Vec<pg_query::protobuf::Node> = s
+        .group_clause
+        .iter()
+        .map(|g| {
+            let position = match g.node.as_ref() {
+                Some(N::AConst(c)) => match c.val.as_ref() {
+                    Some(a_const::Val::Ival(i)) => {
+                        usize::try_from(i.ival).ok().and_then(|k| k.checked_sub(1))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            position
+                .and_then(|k| s.target_list.get(k))
+                .and_then(|t| match t.node.as_ref() {
+                    Some(N::ResTarget(rt)) => rt.val.as_deref().cloned(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| g.clone())
+        })
+        .collect();
+    // Every grouping expression, those inside `ROLLUP` / `CUBE` /
+    // `GROUPING SETS` among them.
+    fn grouping_expressions(
+        items: &[pg_query::protobuf::Node],
+        out: &mut Vec<pg_query::protobuf::Node>,
+    ) {
+        for item in items {
+            match item.node.as_ref() {
+                Some(N::GroupingSet(set)) => grouping_expressions(&set.content, out),
+                Some(N::RowExpr(row)) => grouping_expressions(&row.args, out),
+                Some(_) => out.push(item.clone()),
+                None => {}
+            }
+        }
+    }
+    let mut grouped = Vec::new();
+    grouping_expressions(&group_clause, &mut grouped);
     let mut replace = |n: &mut pg_query::protobuf::Node| -> Result<()> {
         let is_agg = matches!(n.node.as_ref(), Some(N::FuncCall(f))
             if f.over.is_none() && func_name(f).is_some_and(|name| aggregate_func(&name, f.agg_within_group).is_some()));
         let is_col = matches!(n.node.as_ref(), Some(N::ColumnRef(c))
             if !c.fields.iter().any(|f| matches!(f.node, Some(N::AStar(_)))));
-        if !is_agg && !is_col {
+        // A grouped EXPRESSION (`GROUP BY lower(x)`) is one value of the
+        // grouped row, as a grouped column is: the inner query outputs it,
+        // where `lower(x)` computed outside would read a column the
+        // grouping does not keep.
+        let is_grouped = !is_col
+            && !matches!(n.node.as_ref(), Some(N::AConst(_)))
+            && grouped.iter().any(|g| same_expression(g, n));
+        if !is_agg && !is_col && !is_grouped {
             return Ok(());
         }
         let key = strip_location(n);
@@ -20839,6 +20887,35 @@ fn split_window_over_aggregate(
         }));
         Ok(())
     };
+    // `ORDER BY n` naming an output column sorts by that target
+    // (`findTargetlistEntrySQL92`: an output name before any input
+    // column's), so by its position: the name itself is no column of the
+    // grouping, which is where a column reference is read from below.
+    for item in &mut outer.sort_clause {
+        let Some(N::SortBy(sb)) = item.node.as_mut() else {
+            continue;
+        };
+        let name = match sb.node.as_deref().and_then(|n| n.node.as_ref()) {
+            Some(N::ColumnRef(c)) if c.fields.len() == 1 => column_ref_name(c),
+            _ => None,
+        };
+        let position = name.and_then(|name| {
+            s.target_list
+                .iter()
+                .position(|t| matches!(t.node.as_ref(), Some(N::ResTarget(rt)) if rt.name == name))
+        });
+        if let Some(position) = position {
+            sb.node = Some(Box::new(pg_query::protobuf::Node {
+                node: Some(N::AConst(pg_query::protobuf::AConst {
+                    isnull: false,
+                    location: -1,
+                    val: Some(a_const::Val::Ival(pg_query::protobuf::Integer {
+                        ival: position as i32 + 1,
+                    })),
+                })),
+            }));
+        }
+    }
     let mut targets = Vec::new();
     for mut t in std::mem::take(&mut outer.target_list) {
         if let Some(N::ResTarget(rt)) = t.node.as_mut() {
@@ -20870,7 +20947,7 @@ fn split_window_over_aggregate(
         target_list: inner_targets,
         from_clause: s.from_clause.clone(),
         where_clause: s.where_clause.clone(),
-        group_clause: s.group_clause.clone(),
+        group_clause,
         having_clause: s.having_clause.clone(),
         limit_option: pg_query::protobuf::LimitOption::Default as i32,
         op: pg_query::protobuf::SetOperation::SetopNone as i32,
@@ -25468,7 +25545,23 @@ fn plan_aggregate_item(
             .node
             .as_deref()
             .ok_or_else(|| Error::Parse("an empty WITHIN GROUP".into()))?;
-        let (field, ty, typmod, expr) = resolve(node, format!("__agg{index}"))?;
+        // Under a collation the rows sort by the key the rewrite made of
+        // the argument (`__coll_key`, or `__coll_cmp` where the collation
+        // compares, RP-2116), computed into a field of its own, and the
+        // aggregate answers from the argument: `percentile_disc` and
+        // `mode` returned the key.
+        let sort_key = match collation::keyed_value(node) {
+            Some(value) => Some((
+                value,
+                row_column_expr(node, &fields, params, &sample)?,
+                format!("__agg{index}_ord0"),
+            )),
+            None => None,
+        };
+        let (field, ty, typmod, expr) = resolve(
+            sort_key.as_ref().map_or(node, |(value, ..)| value),
+            format!("__agg{index}"),
+        )?;
         let ascending = !matches!(
             SortByDir::try_from(sb.sortby_dir),
             Ok(SortByDir::SortbyDesc)
@@ -25516,13 +25609,17 @@ fn plan_aggregate_item(
             .iter()
             .map(|a| const_value(a, params))
             .collect::<Result<_>>()?;
+        let (key_field, key_expr) = match sort_key {
+            Some((_, key, slot)) => (slot, Some(key)),
+            None => (field.clone(), None),
+        };
         item.order = vec![OrderKey {
-            field: field.clone(),
+            field: key_field,
             ascending,
             nulls,
             jsonb: false,
             bpchar: false,
-            expr: None,
+            expr: key_expr,
         }];
         // The further ordering columns, an expression computed into a
         // synthetic field before the rows are compared.
@@ -34702,6 +34799,19 @@ fn plan_select_rest(
         // supported yet`, which is false -- `sum` is supported, and a reader
         // chasing that message looks in the wrong place entirely.
         if has_window(s) {
+            return plan_select(&split_window_over_aggregate(s)?, lookup, params);
+        }
+        // An ORDER BY that compares by a collation's comparator (a libc
+        // collation on Windows, RP-2116) sorts the GROUPED rows too, as
+        // PostgreSQL's Sort above the aggregate does: the same two queries,
+        // the outer one's sort computing its keys per row, which is the
+        // sort that compares them. The aggregate planner's own ORDER BY
+        // orders group keys by their values.
+        let compared = s.sort_clause.iter().any(|item| {
+            matches!(item.node.as_ref(), Some(N::SortBy(sb))
+                if sb.node.as_deref().is_some_and(collation::is_comparator_key))
+        });
+        if compared {
             return plan_select(&split_window_over_aggregate(s)?, lookup, params);
         }
         return plan_aggregate(s, lookup, params);
