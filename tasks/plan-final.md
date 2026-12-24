@@ -479,6 +479,29 @@ A line here is a finding one platform or server session cannot fix itself
   21 buckets past the memory threshold. The rerun (job 156102257466) passed,
   so an expiry that depends on timing or on when the memory accounting
   (RM-710) is read.
+- MongoDB server, Linux CI (`mdb-binary (live)`, found by the Mac's
+  PostgreSQL session on PRs that change only the PostgreSQL server): the
+  yield and interrupt-check counts `tests/mongod_live/` compares with
+  mongod 8.2 differ by one or two now and then, a different test each
+  time. Run 51599120774 job 159483200870 (2026-12-24, PR #3949):
+  `test_yield_iterations.py::test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings[match_some-1000-1]`
+  counted 104 where mongod counted 106. Job 157399702751 (2026-12-22,
+  `pg-batch-ci`):
+  `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not[fam_in_one-3]`
+  25 against 23. Job 157624608433 (2026-12-22, `main`): an admission
+  count 0 against 1. A rerun passes, so a count that depends on timing,
+  ours or mongod's.
+- MongoDB server, Linux CI (`mdb-binary (live)`, 2026-12-24; found by
+  the Mac's PostgreSQL session): `tests/mongod_live/test_yield_iterations.py`
+  counted one fewer yield or tracker ping than mongod, a different test
+  each run -- on `main` at 5b4852dad (run 51610016334,
+  `test_a_hash_join_pings_the_yield_policy_as_its_stages_do`, 28 against
+  29) and twice on PR #3951, which changes only the PostgreSQL server
+  (run 51620827773: `test_a_sub_pipeline_past_its_trial_or_first_load_pings_a_tracker_for_each`
+  365 against 366, then
+  `test_groups_read_through_a_cursor_stage_load_in_buffers` and one more,
+  12 against 13 and 157 against 158). Its third run passed. A count that
+  depends on timing, at the boundary of a yield interval.
 
 ## 7. Decisions (Joe, 2026-12-20)
 

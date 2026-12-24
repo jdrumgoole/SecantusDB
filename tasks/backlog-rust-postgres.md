@@ -5511,22 +5511,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1241 (2026-11-30)
 
-- [ ] **EXPLAIN does not fold a numeric or text operator over constants.**
-      `explain select * from e where a < 1.5 * 2` prints `Filter:
-      ((a)::numeric < (1.5 * '2'::numeric))` under an unpriced `Seq Scan
-      on e (cost=0.00..0.00 rows=0 width=0)`, and `... where b = 'v' ||
-      '1'` prints `Filter: (b = ('v'::text || '1'::text))`. PostgreSQL
-      15.20 (a private cluster, the gap tests' analysed `e`) prints
-      `((a)::numeric < 3.0)` (cost=0.00..20.00 rows=333 width=7) and `(b =
-      'v1'::text)`: `eval_const_expressions` folds any immutable operator
-      over constants. Integer arithmetic is folded since RP-1391
-      (`int_fold.rs`); `numeric_mul`'s scale rules, float output and `||`
-      are not modelled there. A concatenation of a non-string constant is
-      the same: `where 1 || 'x' = b` is `Filter: ('1x'::text = b)` there
-      (`cost=0.00..17.50 rows=1`), here `(('1'::text || 'x'::text) = b)`
-      unpriced; `true || 'x'` prints `((true)::text || 'x'::text)`.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a filter's numeric constant operand is folded], tests/backlog/test_rp_explain_costs.py::test_plan[a filter's text constant operand is folded]
-      Backlog-ID: RP-1937
 - [ ] **A join on an expression over two columns of one side, or on a
       non-strict key under an `IS NULL`, is unpriced.** `explain select *
       from e join k on k.a + length(k.b) = e.a` is in PostgreSQL 15.20 (a

@@ -70,16 +70,24 @@ pub enum Qual {
     /// an element (`num_sa_scans`), costing half an operator an element
     /// a row.
     RangeIn(bool, usize),
+    /// A hashed ScalarArrayOpExpr over an expression of this many
+    /// operators a row (`ops`) and this many elements (RP-1937): a hash
+    /// and a comparison a row beside the expression's operators, and a
+    /// startup of one hash an element; on no column an index serves.
+    Hashed(f64, usize),
 }
 
 /// From this many elements a constant `IN` / `NOT IN` list is a hashed
 /// ScalarArrayOpExpr (`MIN_ARRAY_SIZE_FOR_HASHED_SAOP`).
-const HASHED_SAOP: usize = 9;
+pub const HASHED_SAOP: usize = 9;
 
 impl Qual {
     /// An index qual on its column (`match_clause_to_indexcol`).
     pub fn indexable(&self) -> bool {
-        !matches!(self, Qual::Ne | Qual::Filter(_) | Qual::NotIn(_))
+        !matches!(
+            self,
+            Qual::Ne | Qual::Filter(_) | Qual::NotIn(_) | Qual::Hashed(..)
+        )
     }
 }
 
@@ -188,6 +196,7 @@ fn qual_cost<'a>(quals: impl Iterator<Item = &'a (String, Qual)>) -> f64 {
                     CPU_OPERATOR_COST * *n as f64 * 0.5
                 }
                 Qual::Filter(ops) => CPU_OPERATOR_COST * ops,
+                Qual::Hashed(ops, _) => CPU_OPERATOR_COST * (ops + 2.0),
                 Qual::IsNull(_) => 0.0,
                 _ => CPU_OPERATOR_COST,
             };
@@ -202,6 +211,7 @@ fn qual_startup<'a>(quals: impl Iterator<Item = &'a Qual>) -> f64 {
     quals
         .map(|q| match q {
             Qual::In(n, _) | Qual::NotIn(n) if *n >= HASHED_SAOP => CPU_OPERATOR_COST * *n as f64,
+            Qual::Hashed(_, n) => CPU_OPERATOR_COST * *n as f64,
             _ => 0.0,
         })
         .sum()
@@ -217,7 +227,7 @@ fn column_selectivity<'a>(quals: impl Iterator<Item = &'a Qual>, ndistinct: f64)
         match q {
             Qual::Eq => sel *= eq,
             Qual::Ne => sel *= 1.0 - eq,
-            Qual::Filter(_) | Qual::IsNull(_) | Qual::NotIn(_) => {}
+            Qual::Filter(_) | Qual::Hashed(..) | Qual::IsNull(_) | Qual::NotIn(_) => {}
             Qual::In(_, n) => sel *= (eq * *n as f64).min(1.0),
             Qual::Range(true) | Qual::RangeIn(true, _) => lower = true,
             Qual::Range(false) | Qual::RangeIn(false, _) => upper = true,
