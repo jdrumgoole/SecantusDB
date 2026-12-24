@@ -185,8 +185,11 @@ impl ToSqlText for &[u8] {
         out: &mut BytesMut,
         format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        let bytea_output =
-            ByteaOutput::try_from(format_options.bytea_output.as_str()).map_err(Box::new)?;
+        let bytea_output = format_options
+            .bytea_output
+            .as_str()
+            .parse::<ByteaOutput>()
+            .map_err(Box::new)?;
 
         // for a bytea_array, the bytes are enclosed in quotes,
         // and \x is escaped
@@ -480,8 +483,11 @@ impl ToSqlText for Interval {
         out: &mut BytesMut,
         format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        let interval_style =
-            IntervalStyle::try_from(format_options.interval_style.as_str()).map_err(Box::new)?;
+        let interval_style = format_options
+            .interval_style
+            .as_str()
+            .parse::<IntervalStyle>()
+            .map_err(Box::new)?;
         match interval_style {
             IntervalStyle::Postgres => {
                 out.put_slice(self.to_postgres().as_bytes());

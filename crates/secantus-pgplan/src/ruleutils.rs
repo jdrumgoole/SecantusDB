@@ -11337,7 +11337,7 @@ pub fn explain_verbose_join(
                 .flatten()
                 .filter(|c| {
                     column_equals_constant(c)
-                        .and_then(&resolve)
+                        .and_then(resolve)
                         .is_some_and(|k| on_equalities.iter().any(|(x, y)| *x == k || *y == k))
                 });
             let part: &Node = commuted.as_ref().unwrap_or(part);
@@ -11358,7 +11358,7 @@ pub fn explain_verbose_join(
             let keyed = commuted_constant_equality(part);
             let keyed: &Node = keyed.as_ref().unwrap_or(part);
             if carries(i) {
-                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(&resolve) {
+                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(resolve) {
                     let text = print(keyed, i, true)?;
                     // The key bare, or a varchar's cast to text.
                     let forms = [("", ""), ("(", ")::text")];
@@ -12110,12 +12110,12 @@ pub fn explain_verbose_chain(
             // rebuilt with the key on the left (RP-1137).
             let commuted = commuted_constant_equality(part).filter(|c| {
                 column_equals_constant(c)
-                    .and_then(&resolve)
+                    .and_then(resolve)
                     .is_some_and(|k| ecs.iter().any(|e| e.len() > 1 && e.contains(&k)))
             });
             let part: &Node = commuted.as_ref().unwrap_or(part);
             let plain = print(part, i, true)?;
-            if let Some(key) = column_equals_constant(part).and_then(&resolve) {
+            if let Some(key) = column_equals_constant(part).and_then(resolve) {
                 if let (Some(ec), Some(rest)) = (
                     ecs.iter().position(|e| e.contains(&key)),
                     plain.strip_prefix(&format!("({} = ", q(&key.1))),

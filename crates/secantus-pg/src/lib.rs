@@ -32688,7 +32688,7 @@ impl PgHandler {
                     Some(_) => {
                         let mut out: Vec<_> = composite_docs
                             .iter()
-                            .filter(|d| Self::composite_relid(d).is_some_and(&wanted))
+                            .filter(|d| Self::composite_relid(d).is_some_and(wanted))
                             .map(|d| Self::composite_entry(d))
                             .collect();
                         out.sort();
