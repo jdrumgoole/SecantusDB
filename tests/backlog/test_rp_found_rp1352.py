@@ -339,7 +339,7 @@ def test_pg_get_expr_of_more_constant_expression_defaults(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1611")
+@pytest.mark.backlog_fixed("RP-1611")
 def test_explain_orders_a_subscripted_qual_by_cost(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as c:
         got = _ask(c, "explain (costs off) select * from t1352 where arr[1] = 5 and txt is null")

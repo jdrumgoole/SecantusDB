@@ -1090,3 +1090,224 @@ def test_a_full_join_a_where_reduces_is_priced(
     answer = pg_answer(conn, f"explain {query}")
     assert answer[0] == "ok", answer
     assert [r[0] for r in answer[1]] == expected
+
+
+@pytest.mark.backlog_fixed("RP-1611")
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        (
+            "select * from s where ar[1] = 'x3' and b is null",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=1 width=52)",
+                "  Filter: ((b IS NULL) AND (ar[1] = 'x3'::text))",
+            ],
+        ),
+        (
+            "select count(*) from s where (ar || b)[2] is null",
+            [
+                "Aggregate  (cost=6.75..6.76 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..6.75 rows=2 width=0)",
+                "        Filter: (((ar || b))[2] IS NULL)",
+            ],
+        ),
+        (
+            "select count(*) from s where (b || ar)[1] = 'v1'",
+            [
+                "Aggregate  (cost=7.50..7.51 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..7.50 rows=2 width=0)",
+                "        Filter: (((b || ar))[1] = 'v1'::text)",
+            ],
+        ),
+        (
+            "select * from s where ar = array['x3']",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=1 width=52)",
+                "  Filter: (ar = '{x3}'::text[])",
+            ],
+        ),
+        (
+            "select * from s where (ar || 'q'::text)[2] = 'q'",
+            [
+                "Seq Scan on s  (cost=0.00..7.50 rows=2 width=52)",
+                "  Filter: (((ar || 'q'::text))[2] = 'q'::text)",
+            ],
+        ),
+        (
+            "select * from s where ('p'::text || ar)[1] = 'p'",
+            [
+                "Seq Scan on s  (cost=0.00..7.50 rows=2 width=52)",
+                "  Filter: ((('p'::text || ar))[1] = 'p'::text)",
+            ],
+        ),
+        (
+            "select * from s where ar = array['a b', 'c']",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=1 width=52)",
+                "  Filter: (ar = '{\"a b\",c}'::text[])",
+            ],
+        ),
+        (
+            "select * from s where ar <> array['x3'] and a > 5",
+            [
+                "Seq Scan on s  (cost=0.00..7.50 rows=222 width=52)",
+                "  Filter: ((ar <> '{x3}'::text[]) AND (a > 5))",
+            ],
+        ),
+        (
+            "select count(*) from s where (ar || array['q'])[2] = 'q' and a > 100",
+            [
+                "Aggregate  (cost=8.25..8.26 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..8.25 rows=1 width=0)",
+                "        Filter: ((a > 100) AND (((ar || '{q}'::text[]))[2] = 'q'::text))",
+            ],
+        ),
+        (
+            "select count(*) from s where ar[1] like 'x1%'",
+            [
+                "Aggregate  (cost=6.75..6.76 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..6.75 rows=2 width=0)",
+                "        Filter: (ar[1] ~~ 'x1%'::text)",
+            ],
+        ),
+        (
+            "select * from s where (ar)[1:1] = '{x3}'",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=2 width=52)",
+                "  Filter: (ar[1:1] = '{x3}'::text[])",
+            ],
+        ),
+        (
+            "select * from s where ar[a] = 'x3'",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=2 width=52)",
+                "  Filter: (ar[a] = 'x3'::text)",
+            ],
+        ),
+        (
+            "select * from e join s on e.a = s.a where s.ar[1] = 'x3'",
+            [
+                "Hash Join  (cost=6.78..28.55 rows=2 width=80)",
+                "  Hash Cond: (e.a = s.a)",
+                "  ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=28)",
+                "  ->  Hash  (cost=6.75..6.75 rows=2 width=52)",
+                "        ->  Seq Scan on s  (cost=0.00..6.75 rows=2 width=52)",
+                "              Filter: (ar[1] = 'x3'::text)",
+            ],
+        ),
+        (
+            "select * from s where (ar || array['q'])[2] = 'q'",
+            [
+                "Seq Scan on s  (cost=0.00..7.50 rows=2 width=52)",
+                "  Filter: (((ar || '{q}'::text[]))[2] = 'q'::text)",
+            ],
+        ),
+        (
+            "select count(*) from s where (s.ar)[1] = 'x3'",
+            [
+                "Aggregate  (cost=6.75..6.76 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..6.75 rows=2 width=0)",
+                "        Filter: (ar[1] = 'x3'::text)",
+            ],
+        ),
+        (
+            "select * from s where (s.ar)[1] = 'x3' and s.a + 1 > 5",
+            [
+                "Seq Scan on s  (cost=0.00..8.25 rows=1 width=52)",
+                "  Filter: ((ar[1] = 'x3'::text) AND ((a + 1) > 5))",
+            ],
+        ),
+        (
+            "select count(*) from s where (s.ar)[1] = 'x3' and s.a > 5",
+            [
+                "Aggregate  (cost=7.50..7.51 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..7.50 rows=1 width=0)",
+                "        Filter: ((a > 5) AND (ar[1] = 'x3'::text))",
+            ],
+        ),
+        (
+            "select * from s where ar[1] > 'x5'",
+            [
+                "Seq Scan on s  (cost=0.00..6.75 rows=100 width=52)",
+                "  Filter: (ar[1] > 'x5'::text)",
+            ],
+        ),
+        (
+            "select * from s where ar[1] is null",
+            [
+                "Seq Scan on s  (cost=0.00..6.00 rows=2 width=52)",
+                "  Filter: (ar[1] IS NULL)",
+            ],
+        ),
+        (
+            "select count(*) from s where ar[1] = 'x3'",
+            [
+                "Aggregate  (cost=6.75..6.76 rows=1 width=8)",
+                "  ->  Seq Scan on s  (cost=0.00..6.75 rows=2 width=0)",
+                "        Filter: (ar[1] = 'x3'::text)",
+            ],
+        ),
+        (
+            "select count(*) from e left join s on e.a = s.a where s.ar[1] = 'x3'",
+            [
+                "Aggregate  (cost=35.26..35.27 rows=1 width=8)",
+                "  ->  Hash Left Join  (cost=9.75..35.25 rows=5 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        Filter: (s.ar[1] = 'x3'::text)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=6.00..6.00 rows=300 width=33)",
+                "              ->  Seq Scan on s  (cost=0.00..6.00 rows=300 width=33)",
+            ],
+        ),
+    ],
+)
+def test_explain_prices_a_subscript(
+    query: str, expected: list[str], conn: psycopg.Connection
+) -> None:
+    """A SubscriptingRef costs nothing of its own over its array and its
+    bounds (`cost_qual_eval`), an element or a slice compared with no
+    statistics takes the defaults, an array's `=` is `anyarray`'s, `||`
+    with an array is one `array_cat` / `array_append` / `array_prepend`
+    call, and `order_qual_clauses` runs the cheaper qual first. Each plan
+    is a private PostgreSQL 15.20 cluster's (2026-12-24)."""
+    answer = pg_answer(conn, f"explain {query}")
+    assert answer[0] == "ok", answer
+    assert [r[0] for r in answer[1]] == expected
+
+
+@pytest.mark.backlog_fixed("RP-1611")
+@pytest.mark.parametrize(
+    "query, count",
+    [
+        ("select count(*) from s where (ar || b)[2] is null", 120),
+        ("select count(*) from s where (b || ar)[1] = 'v1'", 34),
+        ("select count(*) from s where (ar || array['q'])[2] = 'q' and a > 100", 187),
+        ("select count(*) from s where ar[1] like 'x1%'", 84),
+        ("select count(*) from s where (s.ar)[1] = 'x3'", 1),
+        ("select count(*) from s where (s.ar)[1] = 'x3' and s.a > 5", 1),
+        ("select count(*) from s where ar[1] = 'x3'", 1),
+        ("select count(*) from e left join s on e.a = s.a where s.ar[1] = 'x3'", 1),
+    ],
+)
+def test_a_subscripts_filter_keeps_its_rows(
+    query: str, count: int, conn: psycopg.Connection
+) -> None:
+    """The counts a private PostgreSQL 15.20 cluster gives."""
+    answer = pg_answer(conn, query)
+    assert answer[0] == "ok", answer
+    assert answer[1][0][0] == count
+
+
+@pytest.mark.backlog_fixed("RP-1611")
+def test_a_null_array_beside_its_element_is_appended_to(conn: psycopg.Connection) -> None:
+    """`array_append` / `array_prepend` take a NULL array as empty: `'p' ||
+    null::text[]` is `{p}` on PostgreSQL 15.20, where this server answered
+    NULL (found by RP-1611's probes)."""
+    answer = pg_answer(
+        conn,
+        "select ('p'::text || null::text[])::text, (null::text[] || 'p'::text)::text,"
+        " (null::text[] || null::text)::text, (array['a'] || null::text[])::text,"
+        " (null::int[] || 3)::text, (4 || null::int[])::text",
+    )
+    assert answer[0] == "ok", answer
+    assert list(answer[1][0]) == ["{p}", "{p}", "{NULL}", "{a}", "{3}", "{4}"]
