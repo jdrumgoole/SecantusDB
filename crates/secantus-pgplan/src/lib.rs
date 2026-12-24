@@ -53008,11 +53008,15 @@ fn bpchar_default_as_written(column: &Column, raw: &pg_query::protobuf::Node, v:
 /// carries its system columns (`TableDef::from_document`); a materialised
 /// source's does not.
 fn keeps_bpchar_blanks(def: &TableDef, c: &Column) -> bool {
+    // Not the trimmed key field an index rewrite reads
+    // (`expr_where::rewrite`), nor a column marked so to be estimated.
+    if c.extra.get_bool(TRIMMED_BPCHAR_KEY).unwrap_or(false) {
+        return false;
+    }
     (def.system_columns.is_empty() && c.pg_type == "bpchar" && c.typmod <= 4)
         // So does a stored one (RP-693): a PRIMARY KEY in its own field,
-        // its key field holding it trimmed; any other in its cell. Not the
-        // trimmed key field an index rewrite reads (`expr_where::rewrite`).
-        || (c.keeps_written_bpchar() && !c.extra.get_bool(TRIMMED_BPCHAR_KEY).unwrap_or(false))
+        // its key field holding it trimmed; any other in its cell.
+        || c.keeps_written_bpchar()
 }
 
 /// `Column::extra`'s mark on a planning-only column that reads a `bpchar`
@@ -53043,6 +53047,31 @@ fn references_blank_keeping_bpchar(node: &pg_query::protobuf::Node, def: &TableD
         pg_query::NodeRef::ColumnRef(c) => keeps(c),
         _ => false,
     })
+}
+
+/// The stored fields of the columns `node` reads whose `bpchar` cells keep
+/// their blanks (`keeps_bpchar_blanks`), each once.
+fn blank_keeping_fields(node: &pg_query::protobuf::Node, def: &TableDef) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |c: &pg_query::protobuf::ColumnRef| {
+        if let Some(col) = column_ref_name(c).and_then(|name| def.column(&name)) {
+            if keeps_bpchar_blanks(def, col) && !out.iter().any(|f| f.as_str() == col.field()) {
+                out.push(col.field().to_string());
+            }
+        }
+    };
+    match node.node.as_ref() {
+        Some(N::ColumnRef(c)) => add(c),
+        Some(inner) => {
+            for (n, _, _, _) in inner.nodes() {
+                if let pg_query::NodeRef::ColumnRef(c) = n {
+                    add(c);
+                }
+            }
+        }
+        None => {}
+    }
+    out
 }
 
 /// Whether `node` reads a column anywhere beneath it.
@@ -59687,9 +59716,10 @@ fn scan_pattern(e: &AExpr, def: &TableDef) -> Option<ScanPattern> {
     let (negated, insensitive, is_like) = pattern_operator(operator_name(e).ok()?)?;
     let field = column_field(e.lexpr.as_deref(), def).ok()?;
     let column = def.columns.iter().find(|c| c.field() == field)?;
+    // `bpcharlike` reads a `char(n)` as `textlike` does (RP-1588).
     if !matches!(
         column.pg_type.trim_start_matches("pg_catalog."),
-        "text" | "varchar" | "character varying" | "name"
+        "text" | "varchar" | "character varying" | "name" | "bpchar" | "character"
     ) {
         return None;
     }
@@ -59789,6 +59819,12 @@ pub enum ExprClause {
     /// An OR, each arm the product of its quals, combined `s1 + s2 - s1 *
     /// s2` (`clauselist_selectivity_or`).
     Or(Vec<Vec<ExprQual>>),
+    /// A clause of a column, lowered to the table's filter, that runs per
+    /// row here (a `bpchar` whose cells keep their blanks, RP-1588) but
+    /// is a column's clause on PostgreSQL: estimated from its statistics
+    /// as [`Self::Lowered`] is, and costed as the filter's own clauses
+    /// are ([`ExprQual::cost_quals`]), an IN list by its elements.
+    Column(Document),
     /// `expr op ANY (array)` (or ALL, or an IN list of constants) over an
     /// expression with no statistics: `scalararraysel` of `elements`
     /// default selectivities of `op`, and `cost_qual_eval`'s half an
@@ -59802,6 +59838,23 @@ pub enum ExprClause {
 }
 
 impl ExprQual {
+    /// What `cost_qual_eval` charges for it, as the scan's quals: a
+    /// [`ExprClause::Column`] as its filter's clauses (on no column an
+    /// index serves), any other the filter of [`Self::cost_operators`].
+    pub fn cost_quals(
+        &self,
+        pattern: &optimizer::clausesel::PatternOf,
+    ) -> Vec<(String, costsize::Qual)> {
+        if let Some(ExprClause::Column(d)) = &self.clause {
+            if let Some(quals) = optimizer::clausesel::where_clauses(d, pattern)
+                .and_then(|c| optimizer::clausesel::cost_quals(&c))
+            {
+                return quals.into_iter().map(|(_, q)| (String::new(), q)).collect();
+            }
+        }
+        vec![(String::new(), costsize::Qual::Filter(self.cost_operators()))]
+    }
+
     /// The operators `cost_qual_eval` charges a row for it: an array's
     /// elements half an operator each.
     pub fn cost_operators(&self) -> f64 {
@@ -60778,6 +60831,57 @@ fn expr_quals(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<Vec<ExprQu
         no_constant: false,
         clause: Some(clause),
     };
+    // A clause over a `bpchar` column whose cells keep their blanks runs
+    // per row here (`references_blank_keeping_bpchar`), but it is a
+    // column's clause on PostgreSQL, estimated from its statistics
+    // (`d >= 'x19'` over a `d bpchar`, 15.20): lowered for the estimate
+    // only, the columns read as their filter would (RP-1588).
+    // So is a pattern match of a `char(n)` column, which matches the padded
+    // value per row (`bpcharlike`) and is `patternsel` of its statistics:
+    // lowered as the column's string.
+    let bpchar_pattern = match n.node.as_ref() {
+        Some(N::AExpr(e)) => {
+            scan_pattern(e, def).is_some()
+                && column_field(e.lexpr.as_deref(), def)
+                    .ok()
+                    .and_then(|f| def.columns.iter().find(|c| c.field() == f))
+                    .is_some_and(|c| {
+                        matches!(
+                            c.pg_type.trim_start_matches("pg_catalog."),
+                            "bpchar" | "character"
+                        )
+                    })
+        }
+        _ => false,
+    };
+    if bpchar_pattern || references_blank_keeping_bpchar(n, def) {
+        let mut trimmed = def.clone();
+        for c in &mut trimmed.columns {
+            if keeps_bpchar_blanks(def, c) {
+                c.extra.insert(TRIMMED_BPCHAR_KEY, true);
+            }
+            if bpchar_pattern
+                && matches!(
+                    c.pg_type.trim_start_matches("pg_catalog."),
+                    "bpchar" | "character"
+                )
+            {
+                c.pg_type = "text".to_string();
+                c.typmod = -1;
+            }
+        }
+        if let Ok(doc) = lower_where_nonvolatile(n, &trimmed, &[]) {
+            let mut fields = blank_keeping_fields(n, def);
+            if let (true, Some(N::AExpr(e))) = (bpchar_pattern, n.node.as_ref()) {
+                if let Ok(f) = column_field(e.lexpr.as_deref(), def) {
+                    if !fields.contains(&f) {
+                        fields.push(f);
+                    }
+                }
+            }
+            return Some(vec![own(1, fields, String::new(), ExprClause::Column(doc))]);
+        }
+    }
     Some(match n.node.as_ref()? {
         N::AExpr(e)
             if matches!(

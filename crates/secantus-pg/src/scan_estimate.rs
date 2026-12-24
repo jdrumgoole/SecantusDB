@@ -7310,8 +7310,7 @@ impl PgHandler {
         // already counts their selectivity.
         if let Some(k) = key_index.as_mut() {
             for q in exprs {
-                k.quals
-                    .push((String::new(), costsize::Qual::Filter(q.cost_operators())));
+                k.quals.extend(q.cost_quals(&explain_pattern));
             }
         }
         // The name a merge reading `key_index` presorted prints (RP-401).
@@ -8590,7 +8589,7 @@ impl PgHandler {
         if !exprs.is_empty() {
             let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
             selectivity *= expr_selectivity(exprs, pt.tuples, &lowered)?;
-            quals.extend(exprs.iter().map(expr_filter));
+            quals.extend(exprs.iter().flat_map(|q| q.cost_quals(&explain_pattern)));
         }
         let rows = costsize::clamp_row_est(pt.tuples * selectivity);
         let rel = costsize::Rel {
@@ -10080,7 +10079,11 @@ impl PgHandler {
         if !expr_quals.is_empty() {
             let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
             sel *= expr_selectivity(expr_quals, pt.tuples, &lowered)?;
-            quals.extend(expr_quals.iter().map(expr_filter));
+            quals.extend(
+                expr_quals
+                    .iter()
+                    .flat_map(|q| q.cost_quals(&explain_pattern)),
+            );
         }
         let width = output_width(&pt.def, pt.analyzed.as_ref(), fields)?;
         let rel = costsize::Rel {
@@ -13067,12 +13070,6 @@ pub(crate) fn explain_bpchar_bound(
             _ => None,
         }
     })
-}
-
-/// An expression comparison as a scan's cost model sees it: on no column
-/// an index holds, so a filter of each row the scan fetches.
-fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
-    (String::new(), costsize::Qual::Filter(q.cost_operators()))
 }
 
 /// An `IN` list's cost counts every element, NULLs included

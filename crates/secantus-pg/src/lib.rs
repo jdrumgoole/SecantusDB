@@ -568,11 +568,27 @@ impl IndexRelation {
                 })
                 .collect();
         }
+        // A column keeping its `bpchar` value as written is keyed trimmed
+        // (RP-693): a PRIMARY KEY in its key field, any other index in its
+        // storage key's field, which a WHERE comparing it reads
+        // (`expr_where`, RP-1588).
+        let stored = self
+            .expression_key
+            .as_ref()
+            .filter(|s| s.len() == self.keys.len());
         self.keys
             .iter()
-            .map(|k| {
+            .enumerate()
+            .map(|(at, k)| {
                 let i = usize::try_from(*k).ok()?.checked_sub(1)?;
-                Some(self.table.columns.get(i)?.field())
+                let c = self.table.columns.get(i)?;
+                if c.is_written_bpchar_key() {
+                    return Some(c.key_field());
+                }
+                match stored.map(|s| &s[at]) {
+                    Some(f) if *f != c.field() && c.keeps_written_bpchar() => Some(f.clone()),
+                    _ => Some(c.field()),
+                }
             })
             .collect()
     }
@@ -1550,6 +1566,7 @@ pub(crate) struct PlannerTable {
 
 /// A column's `pg_statistic` row: its scalars, and its most common values,
 /// histogram and correlation where they were recorded.
+#[derive(Clone)]
 struct AnalyzedColumn {
     stats: secantus_pgplan::hashagg::ColumnStats,
     slots: Option<secantus_pgplan::colstats::Slots>,
@@ -10302,6 +10319,7 @@ impl PgHandler {
         let mut analyzed = analyzed.or_else(|| (allvisfrac > 0.0).then(HashMap::new));
         let mut def = def;
         self.index_expression_fields(&mut def, relstats.as_ref(), analyzed.as_mut());
+        self.written_bpchar_key_fields(&mut def, analyzed.as_mut());
         Some(PlannerTable {
             def,
             unique,
@@ -10408,10 +10426,21 @@ impl PgHandler {
                 if col.pg_type == "bpchar" {
                     c.extra.insert(secantus_pgplan::TRIMMED_BPCHAR_KEY, true);
                 }
+                // A key that is a plain `bpchar` column, held trimmed in a
+                // field of its own (RP-693), is that column to
+                // `examine_variable`: its statistics (RP-1588).
+                let plain = def
+                    .column(col.sql.trim().trim_matches('"'))
+                    .filter(|c| c.pg_type == "bpchar")
+                    .map(secantus_pgcatalog::Column::field);
                 let stats = measured
                     .iter()
                     .find(|(oid, attnum, _, _)| *oid == ix.oid && i32::from(*attnum) == col.attnum)
-                    .and_then(|(_, _, _, entry)| Self::analyzed_column(entry));
+                    .and_then(|(_, _, _, entry)| Self::analyzed_column(entry))
+                    .or_else(|| {
+                        let a = analyzed.as_deref()?;
+                        a.get(plain.as_deref()?)?.clone()
+                    });
                 added.push((c, stats));
             }
         }
@@ -10421,6 +10450,61 @@ impl PgHandler {
             // has no `pg_statistic` row: no entry, as a column has none.
             if let (Some(a), Some(stats)) = (analyzed.as_deref_mut(), stats) {
                 a.insert(c.field(), Some(stats));
+            }
+            def.columns.push(c);
+        }
+    }
+
+    /// Each written-`bpchar` PRIMARY KEY's key field (`_id`, or `_id.<name>`),
+    /// which holds the value trimmed and which a WHERE comparing the column
+    /// reads (`expr_where`, RP-693), as a column of `def` with the key
+    /// column's statistics: `examine_variable` reads the column's
+    /// (RP-1588).
+    fn written_bpchar_key_fields(
+        &self,
+        def: &mut secantus_pgcatalog::TableDef,
+        mut analyzed: Option<&mut HashMap<String, Option<AnalyzedColumn>>>,
+    ) {
+        let mut keys: Vec<(String, String, i32)> = def
+            .columns
+            .iter()
+            .filter(|c| c.is_written_bpchar_key())
+            .map(|c| (c.field(), c.key_field(), c.typmod))
+            .collect();
+        // And each other index's key over such a column, held in its
+        // storage key's field.
+        for ix in self.table_index_relations_of(&def.name) {
+            if !ix.ready || ix.primary || ix.keys.contains(&0) {
+                continue;
+            }
+            let Some(fields) = ix.key_fields() else {
+                continue;
+            };
+            for (k, f) in ix.keys.iter().zip(fields) {
+                let Some(c) = usize::try_from(*k)
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| def.columns.get(i))
+                else {
+                    continue;
+                };
+                if f != c.field() && !keys.iter().any(|(_, key, _)| *key == f) {
+                    keys.push((c.field(), f, c.typmod));
+                }
+            }
+        }
+        for (own, key, typmod) in keys {
+            if def.columns.iter().any(|c| c.field() == key) {
+                continue;
+            }
+            let mut c = secantus_pgcatalog::Column::new(&key, "bpchar", false);
+            c.typmod = typmod;
+            c.field_override = Some(key.clone());
+            c.extra.insert(secantus_pgplan::TRIMMED_BPCHAR_KEY, true);
+            if let Some(a) = analyzed.as_deref_mut() {
+                if let Some(stats) = a.get(&own).cloned() {
+                    a.insert(key.clone(), stats);
+                }
             }
             def.columns.push(c);
         }
@@ -12010,11 +12094,12 @@ impl PgHandler {
                 later: Vec::new(),
             });
         };
+        // A written-`bpchar` key is searched in its key field (RP-693).
         let pk: Vec<String> = def
             .columns
             .iter()
             .filter(|c| c.pk)
-            .map(|c| c.field())
+            .map(secantus_pgcatalog::Column::key_field)
             .collect();
         add(pk, true);
         for u in &def.unique_constraints {
