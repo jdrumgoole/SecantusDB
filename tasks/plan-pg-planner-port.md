@@ -627,6 +627,23 @@ RP-1797.
 - Left to RP-1587: the folding of a cast constant (`('x19'::character
   varying)::bpchar`, an IN list's `ARRAY[('x1'::text)::bpchar, ...]`).
 
+**PR 20 (2026-12-22): a cast constant is one constant.** Closes RP-1587.
+- `eval_const_expressions` runs a chain of casts over a literal, with the
+  last cast's modifier applied (`coerce_type_typmod`, explicit: a
+  `char(n)` truncated and padded, a `numeric(p,s)` rounded), and an
+  operator's coercion of it, leaving one Const that `get_const_expr`
+  prints: `'x19'::char(5)` is `'x19  '::character(5)`, `c >=
+  'x19'::varchar(2)` is `c >= 'x1'::bpchar`, `1.234::numeric(5,1)` is
+  `1.2::numeric(5,1)`. The deparser evaluates the chain with the
+  executor's constant evaluator (`const_value`).
+- Found and fixed: an IN list or `ARRAY[...]` whose members are casts to
+  another string type folds to the element type's array constant
+  (`'{x19,x2}'::bpchar[]`, not `character[]`); a view's `get_coercion_
+  expr` prints a constant of the cast's type bare
+  (`1.234::numeric(5,1)`).
+- Left to RP-1937: an operator over constants (`-1.25::numeric(4,1)`,
+  `'x'::char(3)::text || 'y'`).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

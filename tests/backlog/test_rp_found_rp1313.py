@@ -189,7 +189,7 @@ def test_a_columns_equality_under_two_collations_is_relabelled(dsn: str) -> None
     ]
 
 
-@pytest.mark.backlog("RP-1587")
+@pytest.mark.backlog_fixed("RP-1587")
 def test_explain_folds_a_cast_constant(dsn: str) -> None:
     """A constant's length cast and relabel are folded into it."""
     plans = [
@@ -197,6 +197,64 @@ def test_explain_folds_a_cast_constant(dsn: str) -> None:
         for k in ("'x19'::char(5)", "'x19  '::varchar")
     ]
     assert plans == ["  Filter: (c >= 'x19  '::character(5))", "  Filter: (c >= 'x19  '::bpchar)"]
+
+
+_CASTS = [
+    "create table {t} (c char(5), v varchar(5), t text, n numeric(6,2), i int, b char(3))",
+]
+
+
+@pytest.mark.backlog_fixed("RP-1587")
+@pytest.mark.parametrize(
+    ("where", "folded"),
+    [
+        ("c >= 'x19'::varchar(2)", "(c >= 'x1'::bpchar)"),
+        ("c >= 'x1234567'::char(5)", "(c >= 'x1234'::character(5))"),
+        ("c >= 'x1'::char", "(c >= 'x'::character(1))"),
+        ("c >= 'x19'::text::bpchar", "(c >= 'x19'::bpchar)"),
+        ("c in ('x19'::varchar, 'x2'::varchar)", "(c = ANY ('{x19,x2}'::bpchar[]))"),
+        ("c = any(array['x19'::varchar, 'x2'])", "(c = ANY ('{x19,x2}'::bpchar[]))"),
+        ("c in ('a'::char(2), 'b'::varchar(3))", """(c = ANY ('{"a ",b}'::bpchar[]))"""),
+        ("v >= 'abcdefg'::varchar(3)", "((v)::text >= 'abc'::text)"),
+        ("v >= 'ab'::char(4)", "((v)::bpchar >= 'ab  '::character(4))"),
+        ("t >= 'ab'::char(4)", "(t >= 'ab'::text)"),
+        ("t >= 'ab'::varchar(1)", "(t >= 'a'::text)"),
+        ("n >= 1.234::numeric(5,1)", "(n >= 1.2::numeric(5,1))"),
+        ("n >= '1.234'::numeric(5,1)", "(n >= 1.2::numeric(5,1))"),
+        ("i >= 1.6::numeric(3,0)", "((i)::numeric >= '2'::numeric(3,0))"),
+        ("b = 'x'::char(5)", "(b = 'x    '::character(5))"),
+        ("c >= 'ab'::char(2)::varchar", "(c >= 'ab'::bpchar)"),
+        ("c >= ('ab'::varchar)::char(3)", "(c >= 'ab '::character(3))"),
+    ],
+)
+def test_a_cast_constant_is_one_constant(dsn: str, where: str, folded: str) -> None:
+    """Found working RP-1587: `eval_const_expressions` runs a chain of
+    casts over a literal, the last cast's modifier applied (a `char(n)`
+    truncated and padded, a `numeric(p,s)` rounded), and an operator's
+    coercion of it, leaving one constant of the last type. PostgreSQL
+    15.20."""
+    got = _explain(dsn, {"a": _CASTS}, f"(costs off) select * from {{a}} where {where}")
+    assert got == ["Seq Scan on a", f"  Filter: {folded}"]
+
+
+@pytest.mark.backlog_fixed("RP-1587")
+def test_a_view_prints_a_numeric_constant_bare_under_its_cast(dsn: str) -> None:
+    """Found working RP-1587: `get_coercion_expr` prints a constant of the
+    cast's own type unparenthesised, `1.234::numeric(5,1)`, and a view's
+    definition is not folded. PostgreSQL 15.20."""
+    name = f"v_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        try:
+            c.execute(
+                f"create view {name} as select 1 as a where 2 > 1.234::numeric(5,1)"
+                " and 'x19'::char(5) > 'x'"
+            )
+            got = c.execute(f"select pg_get_viewdef('{name}')").fetchone()[0]
+        finally:
+            c.execute(f"drop view if exists {name}")
+    assert got.splitlines()[-1] == (
+        "  WHERE (((2)::numeric > 1.234::numeric(5,1)) AND ('x19'::character(5) > 'x'::bpchar));"
+    )
 
 
 @pytest.mark.backlog("RP-1588")

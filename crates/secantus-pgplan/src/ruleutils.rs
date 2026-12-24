@@ -1615,6 +1615,23 @@ impl<'a> Printer<'a> {
                         }
                     }
                 }
+                // A cast constant coerced to its operator's type is one
+                // constant of that type, the coercion folded with the cast
+                // (`c >= 'x19'::varchar` over a `char(5)` is `c >=
+                // 'x19'::bpchar`, PostgreSQL 15.20).
+                if self.fold_consts && matches!(n.node.as_ref(), Some(N::TypeCast(_))) {
+                    let coerced = Node {
+                        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                            arg: Some(Box::new(n.clone())),
+                            type_name: Some(crate::type_name_node(want)),
+                            location: -1,
+                        }))),
+                    };
+                    let label = crate::scalar::format_type_text_public(want, Some(-1));
+                    if self.folded_const_cast(&coerced, want, -1, &label)? {
+                        return Some(());
+                    }
+                }
                 // A constant coerced to its operator's type is folded by
                 // `eval_const_expressions` into a constant of that type
                 // (RP-407), as a cast written on it is (RP-370).
@@ -1885,6 +1902,78 @@ impl<'a> Printer<'a> {
         })
     }
 
+    /// A chain of casts over a literal as the one constant
+    /// `eval_const_expressions` folds it to, the last cast's modifier
+    /// applied (`coerce_type_typmod`, explicit: a `char(n)` truncated and
+    /// padded, a `numeric(p,s)` rounded), printed as `get_const_expr`
+    /// prints a Const of the last cast's type and modifier: `'x19
+    /// '::character(5)` for `'x19'::char(5)`, `'x1'::bpchar` for
+    /// `'x19'::varchar(2)::bpchar`, `1.2::numeric(5,1)` (PostgreSQL 15.20).
+    /// False for a shape it leaves to the other cases: a single cast with
+    /// no modifier, which they already fold, or a type outside the strings
+    /// and numbers.
+    fn folded_const_cast(
+        &mut self,
+        n: &Node,
+        target: &str,
+        typmod: i32,
+        label: &str,
+    ) -> Option<bool> {
+        const FOLDED: &[&str] = &[
+            "bpchar", "varchar", "text", "name", "numeric", "int2", "int4", "int8",
+        ];
+        if !self.fold_consts || !FOLDED.contains(&target) {
+            return Some(false);
+        }
+        let mut depth = 0;
+        let mut leaf = n;
+        while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
+            let tn = tc.type_name.as_ref()?;
+            if !FOLDED.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+                return Some(false);
+            }
+            depth += 1;
+            leaf = tc.arg.as_deref()?;
+        }
+        let Some(N::AConst(c)) = leaf.node.as_ref() else {
+            return Some(false);
+        };
+        if c.isnull || (depth < 2 && typmod < 0) {
+            return Some(false);
+        }
+        let Ok(value) = crate::const_value(n, &[]) else {
+            return Some(false);
+        };
+        let text = match value {
+            bson::Bson::String(s) => s,
+            bson::Bson::Int32(v) => v.to_string(),
+            bson::Bson::Int64(v) => v.to_string(),
+            v @ bson::Bson::Decimal128(_) => match crate::cast_value(v, "text") {
+                Ok(bson::Bson::String(s)) => s,
+                _ => return Some(false),
+            },
+            _ => return Some(false),
+        };
+        match target {
+            "int4" => self.const_number(&text, target),
+            // `get_const_expr`: a numeric reading as a float is written
+            // bare, and labelled where it carries a modifier.
+            "numeric"
+                if text.starts_with(|c: char| c.is_ascii_digit())
+                    && text.contains(['.', 'e', 'E']) =>
+            {
+                self.buf.push_str(&text);
+                if typmod >= 0 {
+                    self.buf.push_str(&format!("::{label}"));
+                }
+            }
+            _ => self
+                .buf
+                .push_str(&format!("{}::{label}", simple_quote_literal(&text))),
+        }
+        Some(true)
+    }
+
     fn const_number(&mut self, text: &str, t: &str) {
         let label = display_type(t);
         let bare = match t {
@@ -1991,6 +2080,9 @@ impl<'a> Printer<'a> {
                     self.buf.push_str(&format!("::{label}"));
                     return Some(());
                 }
+                if self.folded_const_cast(n, &target, typmod, &label)? {
+                    return Some(());
+                }
                 if own == "unknown" {
                     // The parser folds a literal into a constant of the
                     // target type.
@@ -2044,6 +2136,21 @@ impl<'a> Printer<'a> {
                             _ => self
                                 .buf
                                 .push_str(&format!("{}::{label}", simple_quote_literal(&text))),
+                        }
+                        return Some(());
+                    }
+                }
+                // `get_coercion_expr`: a constant already of the cast's
+                // type, unmodified, prints bare under its length coercion,
+                // `1.234::numeric(5,1)` (PostgreSQL 15.20).
+                if let Some(N::AConst(c)) = arg.node.as_ref() {
+                    if let (Some(Val::Fval(f)), "numeric", "numeric") =
+                        (c.val.as_ref(), own.as_str(), target.as_str())
+                    {
+                        if f.fval.starts_with(|c: char| c.is_ascii_digit()) {
+                            self.buf.push_str(&format!("{}::{label}", f.fval));
+                        } else {
+                            self.buf.push_str(&format!("'{}'::{label}", f.fval));
                         }
                         return Some(());
                     }
@@ -2708,7 +2815,8 @@ impl<'a> Printer<'a> {
                 // the operator's right input, and ruleutils shows the
                 // coercion: `= ANY ((ARRAY[u.dd, u.dd])::integer[])`.
                 if let Some(values) = folded {
-                    let label = crate::scalar::format_type_text_public(&format!("{ew}[]"), None);
+                    let label =
+                        crate::scalar::format_type_text_public(&format!("{ew}[]"), Some(-1));
                     self.buf
                         .push_str(&format!("{}::{label}", array_literal(&values)));
                 } else if !ew.is_empty() {
@@ -8069,9 +8177,18 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
         let mut item = item;
         if let Some(N::TypeCast(tc)) = item.node.as_ref() {
             let tn = tc.type_name.as_ref()?;
-            if base_type(&crate::type_name_of(tn)) != elem || crate::declared_typmod_public(tn) >= 0
-            {
-                return None;
+            let member = base_type(&crate::type_name_of(tn));
+            if member != elem || crate::declared_typmod_public(tn) >= 0 {
+                // A member cast to another string type is folded to its
+                // constant, then coerced to the array's element type:
+                // `c in ('x19'::varchar, 'x2'::varchar)` over a `char(5)`
+                // is `'{x19,x2}'::bpchar[]` (PostgreSQL 15.20).
+                if length.is_some() {
+                    return None;
+                }
+                let folded = folded_string_cast(item, &member)?;
+                out.extend(coerce_folded(vec![folded], &member, elem)?);
+                continue;
             }
             item = tc.arg.as_deref()?;
         }
@@ -8132,11 +8249,40 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
 /// integer read as a numeric, a `varchar` relabelled to `text`, and a
 /// `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for a coercion not
 /// reproduced here.
+/// A chain of casts to string types over a non-null string literal, as
+/// the constant of type `ty` it folds to (`eval_const_expressions`), each
+/// cast's modifier applied; `None` for any other shape.
+fn folded_string_cast(n: &Node, ty: &str) -> Option<Option<String>> {
+    const STRINGS: &[&str] = &["bpchar", "varchar", "text"];
+    let mut leaf = n;
+    while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
+        let tn = tc.type_name.as_ref()?;
+        if !STRINGS.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+            return None;
+        }
+        leaf = tc.arg.as_deref()?;
+    }
+    let Some(N::AConst(c)) = leaf.node.as_ref() else {
+        return None;
+    };
+    if c.isnull || !STRINGS.contains(&ty) || !matches!(c.val, Some(Val::Sval(_))) {
+        return None;
+    }
+    match crate::const_value(n, &[]).ok()? {
+        bson::Bson::String(s) => Some(Some(s)),
+        _ => None,
+    }
+}
+
 fn coerce_folded(values: Vec<Option<String>>, from: &str, to: &str) -> Option<Vec<Option<String>>> {
     let convert = |v: &str| -> Option<String> {
         Some(match (from, to) {
-            ("int2" | "int4" | "int8", "numeric" | "int8") | ("varchar", "text") => v.to_string(),
-            ("bpchar", "text") => v.trim_end_matches(' ').to_string(),
+            _ if from == to => v.to_string(),
+            ("int2" | "int4" | "int8", "numeric" | "int8")
+            | ("varchar", "text")
+            | ("varchar" | "text", "bpchar") => v.to_string(),
+            // `rtrim1`: a `char(n)` read as a string loses its blanks.
+            ("bpchar", "text" | "varchar") => v.trim_end_matches(' ').to_string(),
             ("int2" | "int4" | "int8" | "numeric", "float8") => float8_value(v)?,
             _ => return None,
         })
