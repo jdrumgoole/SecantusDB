@@ -766,6 +766,9 @@ RP-1946.
   with an array column took a WHERE with no array comparison for one
   (`scan_array_cmp_filter`), which left an aggregate over a mixed WHERE
   unpriced; an array `=` beside an expression comparison is priced.
+- RP-1980 (a FULL join a WHERE reduces to RIGHT, drawn as a LEFT join
+  with its sides swapped) passes with this PR, found by its gate:
+  closed, with five FULL-join plans priced as 15.20 prices them.
 - Left as they are, each already recorded: an index over a `jsonb`
   column (GIN `jsonb_ops` scans; the scope decision that jsonb equality
   uses no B-tree), and an array subscript's qual (RP-1611, next).

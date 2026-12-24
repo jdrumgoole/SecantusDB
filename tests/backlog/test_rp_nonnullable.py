@@ -1003,7 +1003,7 @@ def test_like_any(query: str, conn: psycopg.Connection) -> None:
     assert pg_answer(conn, query) == ("ok", [(True,)])
 
 
-@pytest.mark.backlog("RP-1980")
+@pytest.mark.backlog_fixed("RP-1980")
 def test_a_full_join_reduced_to_right_is_drawn_right(conn: psycopg.Connection) -> None:
     """PostgreSQL 15.20's plan; here a Hash Left Join with the sides
     swapped."""
@@ -1015,3 +1015,78 @@ def test_a_full_join_reduced_to_right_is_drawn_right(conn: psycopg.Connection) -
         "        ->  Seq Scan on s",
         "              Filter: (a > 0)",
     ]
+
+
+@pytest.mark.backlog_fixed("RP-1980")
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        (
+            "select 1 from e full join s on e.a = s.a where s.a > 0",
+            [
+                "Hash Right Join  (cost=10.50..35.25 rows=300 width=4)",
+                "  Hash Cond: (e.a = s.a)",
+                "  ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "  ->  Hash  (cost=6.75..6.75 rows=300 width=4)",
+                "        ->  Seq Scan on s  (cost=0.00..6.75 rows=300 width=4)",
+                "              Filter: (a > 0)",
+            ],
+        ),
+        (
+            "select count(*) from e full join s on e.a = s.a where s.a > 0",
+            [
+                "Aggregate  (cost=36.00..36.01 rows=1 width=8)",
+                "  ->  Hash Right Join  (cost=10.50..35.25 rows=300 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=6.75..6.75 rows=300 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..6.75 rows=300 width=4)",
+                "                    Filter: (a > 0)",
+            ],
+        ),
+        (
+            "select * from e full join s on e.a = s.a where s.a > 100",
+            [
+                "Hash Right Join  (cost=9.88..34.12 rows=250 width=80)",
+                "  Hash Cond: (e.a = s.a)",
+                "  ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=28)",
+                "  ->  Hash  (cost=6.75..6.75 rows=250 width=52)",
+                "        ->  Seq Scan on s  (cost=0.00..6.75 rows=250 width=52)",
+                "              Filter: (a > 100)",
+            ],
+        ),
+        (
+            "select count(*) from e full join s on e.a = s.a where e.a > 0",
+            [
+                "Aggregate  (cost=39.50..39.51 rows=1 width=8)",
+                "  ->  Hash Left Join  (cost=9.75..37.00 rows=1000 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..20.50 rows=1000 width=4)",
+                "              Filter: (a > 0)",
+                "        ->  Hash  (cost=6.00..6.00 rows=300 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..6.00 rows=300 width=4)",
+            ],
+        ),
+        (
+            "select count(*) from s full join e on e.a = s.a where s.a > 0",
+            [
+                "Aggregate  (cost=36.00..36.01 rows=1 width=8)",
+                "  ->  Hash Right Join  (cost=10.50..35.25 rows=300 width=0)",
+                "        Hash Cond: (e.a = s.a)",
+                "        ->  Seq Scan on e  (cost=0.00..18.00 rows=1000 width=4)",
+                "        ->  Hash  (cost=6.75..6.75 rows=300 width=4)",
+                "              ->  Seq Scan on s  (cost=0.00..6.75 rows=300 width=4)",
+                "                    Filter: (a > 0)",
+            ],
+        ),
+    ],
+)
+def test_a_full_join_a_where_reduces_is_priced(
+    query: str, expected: list[str], conn: psycopg.Connection
+) -> None:
+    """`reduce_outer_joins` makes the FULL join a RIGHT (or LEFT) one,
+    drawn and priced as a private PostgreSQL 15.20 cluster draws it
+    (2026-12-24)."""
+    answer = pg_answer(conn, f"explain {query}")
+    assert answer[0] == "ok", answer
+    assert [r[0] for r in answer[1]] == expected

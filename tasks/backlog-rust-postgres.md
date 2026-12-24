@@ -5765,16 +5765,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
 
-- [ ] **A FULL join a WHERE reduces to RIGHT is drawn as a LEFT join with
-      its sides swapped.** `explain (costs off) select 1 from e full join
-      s on e.a = s.a where s.a > 0` (`e` 1000 rows, `s` 300, analysed)
-      prints `Hash Left Join` with `Hash Cond: (s.a = e.a)` over `s`'s
-      scan and a Hash of `e`; PostgreSQL 15.20 prints `Hash Right Join`,
-      `Hash Cond: (e.a = s.a)`, over `Seq Scan on e` and a Hash of `s`
-      with its `Filter: (a > 0)`. The rows are the same.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_full_join_reduced_to_right_is_drawn_right
-      Backlog-ID: RP-1980
-
 ## Found on another session's gate (2026-11-26)
 
 - [ ] **The Python test that `stop()` does not wait on an open connection

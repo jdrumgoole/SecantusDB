@@ -26,3 +26,9 @@ containment, key and path operators are estimated from them.
   answered "operator does not exist: jsonb ?| text[]".
 - An aggregate over a table with an array column, whose WHERE mixes a
   column comparison with an expression's, is priced.
+- A FULL join that a WHERE reduces to a RIGHT join is drawn as a
+  `Hash Right Join` over PostgreSQL's sides, and priced as PostgreSQL
+  15.20 prices it; it was drawn as a LEFT join with its sides swapped.
+  Fixes RP-1980
+  (`tests/backlog/test_rp_nonnullable.py::test_a_full_join_reduced_to_right_is_drawn_right`,
+  `tests/backlog/test_rp_nonnullable.py::test_a_full_join_a_where_reduces_is_priced`).
