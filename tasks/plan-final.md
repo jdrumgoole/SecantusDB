@@ -404,6 +404,14 @@ lives.
   forced, not looped); RP-014 and RP-006 (psycopg timing); RP-1546's oid
   renumbering on `rp-1546-initdb-oid-shift`, which needs the three scope
   answers that branch is waiting for; RP-312 (CI disk) and RP-380.
+  Also `tests/backlog/test_rp_catalog_latency.py` in CI's
+  `pg-oracle (backlog-long)` lane, which missed a bound twice in the 40
+  runs to 2026-12-24 (hand-off from Windows, not reproduced there): RP-1765's
+  block of CREATE TABLEs at 400 tables, 6.7 ms against 5.8 ms where the
+  bound was 6.6 (run 51626825786, PR #3950), and on `main` the 16 in one
+  block, whose later statements took 12 to 54 ms against the first's 5
+  (job 157624939786). Loop the file on WSL2 with the server's own timing
+  of each statement logged, to tell a stall in the server from the runner.
 - **L4. Durability on Linux under `--sync-on-commit` through
   `secantusd-mdb`** (RM-004): a droplet that can be hard-reset, as the
   PostgreSQL server's test did. WSL2 cannot stand in for a power cut.
