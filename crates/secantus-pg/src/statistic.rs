@@ -83,6 +83,8 @@ pub(crate) fn operators(pg_type: &str) -> Option<(i64, i64, i64)> {
         "numeric" | "decimal" => (1752, 1754, 0),
         "timestamp" | "timestamp without time zone" => (2060, 2062, 0),
         "timestamptz" | "timestamp with time zone" => (1320, 1322, 0),
+        // `jsonb_ops`: `jsonb_eq` and `jsonb_lt`; `jsonb` is not collatable.
+        "jsonb" => (3240, 3242, 0),
         _ => return None,
     })
 }
@@ -1103,8 +1105,9 @@ impl PgHandler {
         } else {
             coll
         };
-        // A numeric's slot value is the datum ANALYZE kept, at its own
-        // scale, which its key does not hold (`stats_entry`'s `shown`).
+        // A numeric's or a jsonb's slot value is the datum ANALYZE kept, at
+        // its own scale, which its key does not hold (`stats_entry`'s
+        // `shown`).
         let shown: Vec<(Vec<u8>, String)> = entry
             .get_array("shown")
             .map(|a| {

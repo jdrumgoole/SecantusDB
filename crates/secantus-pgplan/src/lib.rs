@@ -15603,7 +15603,7 @@ fn plan_explain_statement_options(
                     let cat = ruleutils::Catalog {
                         lookup,
                         view_sql: &none,
-                        functions: &crate::ruleutils::no_functions,
+                        functions: &crate::ruleutils::installed_functions,
                     };
                     ruleutils::explain_join_sort_keys(s, &cat)
                 }
@@ -15733,7 +15733,7 @@ fn plan_explain_statement_options(
                 let cat = ruleutils::Catalog {
                     lookup,
                     view_sql: &none,
-                    functions: &crate::ruleutils::no_functions,
+                    functions: &crate::ruleutils::installed_functions,
                 };
                 // A JOIN, or a comma list of plain relations (`FROM a, b`,
                 // RP-329) and JOINs (`FROM a JOIN b ON ..., c`, RP-1154),
@@ -48797,7 +48797,7 @@ fn json_input_error(text: &str, jsonb: bool, e: json::ParseError) -> Error {
 /// Every lookup that does not apply answers SQL NULL rather than an error: a
 /// missing key, an index past the end, a name against an array. That is
 /// PostgreSQL's rule and the reason these operators are usable at all.
-fn json_operator(op: &str, target: &str, lhs: &Bson, rhs: &Bson) -> Result<Bson> {
+pub(crate) fn json_operator(op: &str, target: &str, lhs: &Bson, rhs: &Bson) -> Result<Bson> {
     let text = value_text(lhs);
     let parsed = json::parse(&text).map_err(|e| json_input_error(&text, target != "json", e))?;
     // `#>` and `#>>` take a PATH; the others take one key.
@@ -57438,11 +57438,16 @@ fn explain_scan_array_cmp_filter(
     if lower_where_nonvolatile(where_clause, &def, &[]).is_ok() {
         return None;
     }
+    // What lowers without them: a WHERE whose array comparisons add
+    // nothing to it has none (a table with an array column, filtered by
+    // `a > 100` beside an expression's comparison).
+    let plain = split_lowerable_conjuncts(where_clause, &def, &[]).map(|(filter, _)| filter);
     let _filters = ArrayCompareAsFilter::set();
     match lower_where_nonvolatile(where_clause, &def, &[]) {
         Ok(filter) => Some((filter, true)),
         Err(Error::Unsupported(_)) => {
-            split_lowerable_conjuncts(where_clause, &def, &[]).map(|(filter, _)| (filter, false))
+            let (filter, _) = split_lowerable_conjuncts(where_clause, &def, &[])?;
+            (plain.as_ref() != Some(&filter)).then_some((filter, false))
         }
         Err(_) => None,
     }
@@ -58235,6 +58240,11 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
         return date_instant_filter(&field, mql, &value, zoned)
             .ok_or_else(|| Error::Unsupported("a date compared with this timestamp".into()));
     }
+    // `jsonb ?| text[]` and `?&` (and `hstore`'s) take an array of keys:
+    // evaluated per row.
+    if matches!(op, "?|" | "?&") && matches!(field_type(def, &field), Some("jsonb" | "hstore")) {
+        return Err(Error::Unsupported("a key list's operator".into()));
+    }
     // A SCALAR column compared to an ARRAY with no ANY/ALL is an operator
     // PostgreSQL does not have (`text = text[]` is 42883). An array COLUMN
     // compared to an array is a real element-wise operator and is left alone.
@@ -58851,6 +58861,117 @@ fn lower_scalar_array(
 /// The marker [`scalar_array_node`] puts beside a ScalarArrayOpExpr's
 /// lowered comparisons.
 pub const SCALAR_ARRAY_MARK: &str = "ScalarArrayOpExpr";
+
+/// A comparison of a `jsonb` column with a constant (`j = '[]'`, `j @>
+/// '{"k": 1}'`, `'k' ? ...` is not one), lowered to be estimated only:
+/// the column, and the filter its estimate reads. A comparison operator
+/// (`eqsel`, `neqsel`, `scalarltsel` and their kin) is lowered as over a
+/// `text` column, its constant the text `stats_key` keys as a `jsonb`
+/// (`jsonb_cmp`'s order); an operator whose estimator is `matchingsel` is
+/// marked ([`MATCHING_MARK`]) beside `{column: constant}`. A constant on
+/// the left is commuted (`'[]' = j`, `'{}' <@ j` is `j @> '{}'`). `None`
+/// for any other shape, a NULL constant, and an operator with no
+/// commutator to put the column on the left.
+fn jsonb_column_clause(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(String, Document)> {
+    use pg_query::protobuf::Node;
+    let N::AExpr(e) = n.node.as_ref()? else {
+        return None;
+    };
+    if AExprKind::try_from(e.kind) != Ok(AExprKind::AexprOp) {
+        return None;
+    }
+    let [name] = e.name.as_slice() else {
+        return None;
+    };
+    let Some(N::String(op)) = name.node.as_ref() else {
+        return None;
+    };
+    let jsonb = |side: Option<&pg_query::protobuf::Node>| {
+        let f = column_field(side, def).ok()?;
+        let c = def.columns.iter().find(|c| c.field() == f)?;
+        (c.pg_type.trim_start_matches("pg_catalog.") == "jsonb").then_some(f)
+    };
+    let (field, op, constant) = match (jsonb(e.lexpr.as_deref()), jsonb(e.rexpr.as_deref())) {
+        (Some(f), None) => (f, op.sval.as_str(), e.rexpr.as_deref()?),
+        (None, Some(f)) => {
+            let commuted = match op.sval.as_str() {
+                "=" => "=",
+                "<>" => "<>",
+                "!=" => "!=",
+                "<" => ">",
+                ">" => "<",
+                "<=" => ">=",
+                ">=" => "<=",
+                "@>" => "<@",
+                "<@" => "@>",
+                _ => return None,
+            };
+            (f, commuted, e.lexpr.as_deref()?)
+        }
+        _ => return None,
+    };
+    let value = const_value(constant, &[]).ok()?;
+    if value == Bson::Null {
+        return None;
+    }
+    match op {
+        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => {
+            let Bson::String(text) = &value else {
+                return None;
+            };
+            let mut standin = def.clone();
+            let c = standin.columns.iter_mut().find(|c| c.field() == field)?;
+            c.pg_type = "text".to_string();
+            c.typmod = -1;
+            let column = Node {
+                node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                    fields: vec![Node {
+                        node: Some(N::String(pg_query::protobuf::String {
+                            sval: c.name.clone(),
+                        })),
+                    }],
+                    location: -1,
+                })),
+            };
+            let literal = Node {
+                node: Some(N::AConst(pg_query::protobuf::AConst {
+                    isnull: false,
+                    location: -1,
+                    val: Some(pg_query::protobuf::a_const::Val::Sval(
+                        pg_query::protobuf::String { sval: text.clone() },
+                    )),
+                })),
+            };
+            let cmp = Node {
+                node: Some(N::AExpr(Box::new(AExpr {
+                    kind: AExprKind::AexprOp as i32,
+                    name: vec![Node {
+                        node: Some(N::String(pg_query::protobuf::String {
+                            sval: op.to_string(),
+                        })),
+                    }],
+                    lexpr: Some(Box::new(column)),
+                    rexpr: Some(Box::new(literal)),
+                    location: -1,
+                }))),
+            };
+            Some((field, lower_where_nonvolatile(&cmp, &standin, &[]).ok()?))
+        }
+        "@>" | "<@" | "?" | "?|" | "?&" | "@?" | "@@" => {
+            let mut doc = Document::new();
+            doc.insert("$comment", format!("{MATCHING_MARK} {op}"));
+            doc.insert(field.clone(), value);
+            Some((field, doc))
+        }
+        _ => None,
+    }
+}
+
+/// The `$comment` of a `jsonb` column's clause lowered to be estimated
+/// only, never run (`jsonb_matching_clause`): `<mark> <operator>` beside
+/// `{column: constant}`, read back as `optimizer::clausesel::WhereClause::
+/// Matching` and estimated by `matchingsel`.
+pub const MATCHING_MARK: &str = "MatchingSel";
 
 /// The `$comment` naming a `BooleanTest` over a boolean column beside the
 /// comparison it is lowered to: `BooleanTest IS_NOT_TRUE`. The planner
@@ -60391,6 +60512,46 @@ fn builtin_type_name(t: &str) -> Option<String> {
     pgtypes::type_name_of_oid(oid)
 }
 
+/// A `json` or `jsonb` field or path operator (`j ->> 'k'`, `j #> '{a,b}'`)
+/// as `cost_qual_eval` charges it: its function's `procost` (1) beside its
+/// operands' operators, typed as `oper_select_candidate` resolves it -- an
+/// untyped key a `text` (the string category is preferred over `int4`),
+/// an untyped path a `text[]`, printed with its cast (`'k'::text`).
+fn json_field_side(op: &str, e: &AExpr, def: &TableDef) -> Option<ExprSide> {
+    let l = expr_side(e.lexpr.as_deref()?, def)?;
+    if !matches!(l.ty.as_str(), "json" | "jsonb") {
+        return None;
+    }
+    let mut r = expr_side(e.rexpr.as_deref()?, def)?;
+    if r.ty == "unknown" {
+        let to = if op.starts_with('#') {
+            "text[]"
+        } else {
+            "text"
+        };
+        r = ExprSide {
+            text: format!("{}::{}", r.text, display_type(to)),
+            ty: to.to_string(),
+            ..r
+        };
+    }
+    let ty = funcsig::binary_operator_result(op, &l.ty, &r.ty)?;
+    let mut fields = l.fields.clone();
+    for f in &r.fields {
+        if !fields.contains(f) {
+            fields.push(f.clone());
+        }
+    }
+    let below = l.operators + r.operators;
+    Some(ExprSide {
+        text: format!("({} {op} {})", l.text, r.text),
+        operators: if fields.is_empty() { 0 } else { below + 1 },
+        ty,
+        fields,
+        var: false,
+    })
+}
+
 /// `s` under the cast to `to` that an operator's input adds
 /// (`make_fn_arguments`): itself where it is of that type, an integer
 /// constant folded to the input type's constant (`'1'::double
@@ -60492,6 +60653,75 @@ fn inexact_arithmetic(op: &str, l: Option<&ExprSide>, r: &ExprSide) -> Option<Op
             var: false,
         })
     })())
+}
+
+/// [`expr_side`] of a call of the user's function `u` (RP-1970), or with
+/// `field` of the field it names of the composite the call returns
+/// (`(tobox(b)).w`, a FieldSelect, which costs nothing more):
+/// `cost_qual_eval` charges its `procost` a row, over its arguments' own
+/// operators and the coercions to its parameter types
+/// (`make_fn_arguments`); its type is its return type, or the field's.
+/// `None` for a set-returning function or one with OUT columns, a
+/// fractional `COST`, a call `inline_function` inlines (a `LANGUAGE sql`
+/// body, whose expression replaces the call before it is costed), or a
+/// call reading no column.
+fn user_call_side(
+    f: &pg_query::protobuf::FuncCall,
+    u: &correlated::UserFn,
+    def: &TableDef,
+    field: Option<&str>,
+) -> Option<ExprSide> {
+    if u.returns_set || !u.columns.is_empty() || u.variadic {
+        return None;
+    }
+    if u.inline_body.is_some() && crate::nonnullable::inline_call(&u.name, f, &[]).is_some() {
+        return None;
+    }
+    if u.cost.fract() != 0.0 || u.arg_types.len() != f.args.len() {
+        return None;
+    }
+    let ty = match field {
+        None => builtin_type_name(&crate::ruleutils::base_type(&u.return_type))?,
+        Some(name) => {
+            let fields = user_composite_fields(&crate::ruleutils::base_type(&u.return_type))?;
+            let (_, t) = fields.into_iter().find(|(n, _)| n == name)?;
+            builtin_type_name(&t)?
+        }
+    };
+    let mut fields: Vec<String> = Vec::new();
+    let mut below = 0;
+    let mut texts = Vec::with_capacity(f.args.len());
+    for (a, p) in f.args.iter().zip(&u.arg_types) {
+        let side = expr_side(a, def)?;
+        texts.push(side.text.clone());
+        if side.fields.is_empty() {
+            continue;
+        }
+        below += side.operators
+            + pg_casts::coercion_cost(
+                pgtypes::oid_of_name(&side.ty)?,
+                pgtypes::oid_of_name(&crate::ruleutils::base_type(p))?,
+            )? as u32;
+        for g in side.fields {
+            if !fields.contains(&g) {
+                fields.push(g);
+            }
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let call = format!("{}({})", u.name, texts.join(", "));
+    Some(ExprSide {
+        text: match field {
+            None => call,
+            Some(name) => format!("({call}).{}", scalar::quote_identifier(name)),
+        },
+        operators: below + u.cost as u32,
+        ty,
+        fields,
+        var: false,
+    })
 }
 
 /// `anynonarray || text` or `text || anynonarray` (RP-1390): `Some` once
@@ -60603,11 +60833,26 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             },
             _ => return None,
         },
+        // A field of a user function's composite result (`(tobox(b)).w`).
+        N::AIndirection(ind) => {
+            let [field] = ind.indirection.as_slice() else {
+                return None;
+            };
+            let Some(N::String(name)) = field.node.as_ref() else {
+                return None;
+            };
+            let Some(N::FuncCall(f)) = ind.arg.as_deref()?.node.as_ref() else {
+                return None;
+            };
+            let u = correlated::user_function_for(&func_name(f)?, &f.args)?;
+            return user_call_side(f, &u, def, Some(&name.sval));
+        }
         N::AExpr(e) if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprOp) => {
             let op = operator_name(e).ok()?;
             let integer = match op {
                 "+" | "-" | "*" | "/" | "%" => true,
                 "||" => false,
+                "->" | "->>" | "#>" | "#>>" => return json_field_side(op, e, def),
                 _ => return None,
             };
             let r = expr_side(e.rexpr.as_deref()?, def)?;
@@ -60673,9 +60918,10 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
                 return None;
             }
             let name = func_name(f)?;
-            if !funcsig::is_builtin_function_name(&name)
-                || correlated::user_function_for(&name, &f.args).is_some()
-            {
+            if let Some(u) = correlated::user_function_for(&name, &f.args) {
+                return user_call_side(f, &u, def, None);
+            }
+            if !funcsig::is_builtin_function_name(&name) {
                 return None;
             }
             let mut args = Vec::with_capacity(f.args.len());
@@ -61265,6 +61511,16 @@ fn expr_quals(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<Vec<ExprQu
             return Some(vec![own(1, fields, String::new(), ExprClause::Column(doc))]);
         }
     }
+    // A `jsonb` column compared with a constant runs per row here, but it is
+    // a column's clause on PostgreSQL, estimated from its statistics.
+    if let Some((field, doc)) = jsonb_column_clause(n, def) {
+        return Some(vec![own(
+            1,
+            vec![field],
+            String::new(),
+            ExprClause::Column(doc),
+        )]);
+    }
     Some(match n.node.as_ref()? {
         N::AExpr(e)
             if matches!(
@@ -61526,6 +61782,8 @@ fn clause_reads(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(u32, Ve
                 }
                 (x.operators + 1, x.fields)
             }
+            // A `jsonb` column's comparison with a constant: its operator.
+            _ if jsonb_column_clause(n, def).is_some() => (1, vec![jsonb_column_clause(n, def)?.0]),
             _ => {
                 let (_, l, r) = comparison_sides(e, def)?;
                 let mut fields = l.fields;

@@ -742,6 +742,37 @@ RP-1946.
   nullable side that is not strict in it (`COALESCE(k.b, 'x') = 'v1'`)
   is the join's Filter, a `pushed_down` qual beside the null tests.
 
+**PR 26 (2026-12-24): a user function's call is priced at its
+`procost`.** Closes RP-1970.
+- `cost_qual_eval` charges a FuncExpr of a user function its `procost`
+  over its arguments' operators and coercions, typed by its return type
+  (`get_func_expr` through the session's `pg_proc`); a field of a
+  composite it returns is a FieldSelect, nothing more. `inline_function`
+  runs first: a `LANGUAGE sql` body replaces the call when its rules
+  allow (a strict function only where its body is strict in every
+  parameter, `contain_nonstrict_functions`), so only the calls it leaves
+  are priced. `order_qual_clauses` sorts by that cost, and a field
+  selection's conjunct is pushed to its relation like any other.
+- Found by its probes and fixed with it: a table with a `jsonb` column
+  was never priced. Its heap widths and ANALYZE statistics are modelled
+  (`jsonb_cmp`'s order as a sort key, `jsonb_ops` 3240/3242), `eqsel` /
+  `scalarineqsel` read them (`convert_to_scalar` fails for jsonb, so a
+  bin counts half), its containment, key and path operators are
+  `matchingsel` (`generic_restriction_selectivity`), a scan's column
+  clauses are one clause list (so `j >= x and j < y` pairs as a range),
+  and `->`, `->>`, `#>`, `#>>` are typed and priced. `j ?| ARRAY[...]`
+  and `?&` were refused as `jsonb ?| text[]`; a commuted `<@` constant
+  and a `jsonpath` constant print as PostgreSQL prints them. A table
+  with an array column took a WHERE with no array comparison for one
+  (`scan_array_cmp_filter`), which left an aggregate over a mixed WHERE
+  unpriced; an array `=` beside an expression comparison is priced.
+- RP-1980 (a FULL join a WHERE reduces to RIGHT, drawn as a LEFT join
+  with its sides swapped) passes with this PR, found by its gate:
+  closed, with five FULL-join plans priced as 15.20 prices them.
+- Left as they are, each already recorded: an index over a `jsonb`
+  column (GIN `jsonb_ops` scans; the scope decision that jsonb equality
+  uses no B-tree), and an array subscript's qual (RP-1611, next).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

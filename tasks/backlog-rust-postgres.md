@@ -5731,16 +5731,6 @@ a bare expression. The gap tests are in
       Verify: tests/backlog/test_rp_nonnullable.py::test_a_double_not_exists_is_not_pulled_up
       Backlog-ID: RP-1976
 
-- [ ] **A FULL join a WHERE reduces to RIGHT is drawn as a LEFT join with
-      its sides swapped.** `explain (costs off) select 1 from e full join
-      s on e.a = s.a where s.a > 0` (`e` 1000 rows, `s` 300, analysed)
-      prints `Hash Left Join` with `Hash Cond: (s.a = e.a)` over `s`'s
-      scan and a Hash of `e`; PostgreSQL 15.20 prints `Hash Right Join`,
-      `Hash Cond: (e.a = s.a)`, over `Seq Scan on e` and a Hash of `s`
-      with its `Filter: (a > 0)`. The rows are the same.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_a_full_join_reduced_to_right_is_drawn_right
-      Backlog-ID: RP-1980
-
 ## Found on another session's gate (2026-11-26)
 
 - [ ] **The Python test that `stop()` does not wait on an open connection
@@ -6624,21 +6614,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
       Backlog-ID: RP-1950
 
 ## Found while working RP-1429 (2026-12-03)
-
-- [ ] **A user function's call in an EXPLAIN qual prints `(...)`, or not
-      at all.** With `create function uloose(text) returns int language
-      plpgsql immutable as ...`, `explain (costs off) select count(*) from
-      s where uloose(s.b) > 0` is in PostgreSQL 15.20 `Seq Scan on s` with
-      `Filter: (uloose(b) > 0)`; here `Filter: (...)` (under a Subquery
-      Scan: an aggregate over a qual EXPLAIN does not price keeps the FROM
-      subquery the executor filters in). Over an inner join the scan's Filter reads `(...)`
-      too, and over a LEFT join (`e left join s ... where uloose(s.b) >
-      0`) the join's `Filter: (uloose(s.b) > 0)` is missing outright. A
-      field of one, `(tobox(s.b)).w > 0`, is the same. The ruleutils
-      printer types a call through `function_sig` and `funcsig`, which do
-      not know a user function's result type, so the qual is not printed.
-      Verify: tests/backlog/test_rp_nonnullable.py::test_explain_prints_a_user_functions_call
-      Backlog-ID: RP-1970
 
 - [ ] **A COLLATE in an EXPLAIN qual prints `(...)`, or not at all.**
       `explain (costs off) select count(*) from s where s.b collate "C" >

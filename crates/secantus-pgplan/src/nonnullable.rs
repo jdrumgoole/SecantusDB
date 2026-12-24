@@ -692,76 +692,7 @@ impl Walker<'_> {
     /// dearer than ten operators, holding a subquery or a VOLATILE call. A
     /// call with named arguments is not served for a user function at all.
     fn inlined(&self, name: &str, f: &pg_query::protobuf::FuncCall) -> Option<(String, Node)> {
-        if f.args
-            .iter()
-            .any(|a| matches!(a.node.as_ref(), Some(N::NamedArgExpr(_))))
-        {
-            return None;
-        }
-        let u = correlated::user_function_for(name, &f.args)?;
-        let sql = u.inline_body.as_deref()?;
-        if self.inlining.borrow().contains(&u.key) {
-            return None;
-        }
-        let parsed = pg_query::parse(sql).ok()?;
-        // A name the body's binding left is no parameter, and there is no
-        // FROM for it to be a column of.
-        if parsed
-            .protobuf
-            .nodes()
-            .iter()
-            .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
-        {
-            return None;
-        }
-        let body = select_target(&parsed.protobuf)?;
-        if !u.volatile && correlated::has_volatile_call(&body) {
-            return None;
-        }
-        let nparams = u.arg_types.len();
-        let mut args: Vec<Node> = if u.variadic && !f.func_variadic {
-            let fixed = nparams.checked_sub(1)?;
-            let packed = f.args.get(fixed..)?.to_vec();
-            let mut args = f.args[..fixed].to_vec();
-            args.push(Node {
-                node: Some(N::AArrayExpr(pg_query::protobuf::AArrayExpr {
-                    elements: packed,
-                    location: -1,
-                })),
-            });
-            args
-        } else {
-            f.args.clone()
-        };
-        for i in args.len()..nparams {
-            let default = u.defaults.get(i)?.as_deref()?;
-            let parsed = pg_query::parse(&format!("select {default}")).ok()?;
-            args.push(select_target(&parsed.protobuf)?);
-        }
-        if args.len() != nparams {
-            return None;
-        }
-        let mut uses = vec![0usize; nparams];
-        let mut copy = body.clone();
-        let _ = walk_expr(&mut copy, &mut |n| {
-            if let Some(N::ParamRef(p)) = n.node.as_ref() {
-                if let Some(u) = usize::try_from(p.number - 1)
-                    .ok()
-                    .and_then(|i| uses.get_mut(i))
-                {
-                    *u += 1;
-                }
-            }
-            Ok(())
-        });
-        if uses
-            .iter()
-            .zip(&args)
-            .any(|(&n, arg)| n > 1 && dear_argument(arg))
-        {
-            return None;
-        }
-        Some((u.key.clone(), substitute(body, &args)))
+        inline_call(name, f, &self.inlining.borrow())
     }
 
     fn boolean(&self, b: &pg_query::protobuf::BoolExpr, top: bool, negated: bool) -> Rels {
@@ -993,6 +924,146 @@ impl Walker<'_> {
             _ => false,
         }
     }
+}
+
+/// `inline_function` of a call of the user function `name`: the function's
+/// key and the expression the call is replaced by -- its SQL body with each
+/// parameter the call's argument, the trailing ones a VARIADIC function
+/// packs an array of them, a left-out one its DEFAULT. `None` when it is
+/// not inlined: not a `LANGUAGE sql` function whose body is one expression
+/// ([`UserFn::inline_body`]), one of `active` (being inlined already), an
+/// IMMUTABLE or STABLE one whose body calls a VOLATILE function (one
+/// calling only STABLE ones from an IMMUTABLE body is not told apart), a
+/// STRICT one whose body holds a construct that is not strict
+/// (`contain_nonstrict_functions`) or leaves a parameter unused, or one
+/// whose parameter used more than once is handed an argument dearer than
+/// ten operators, holding a subquery or a VOLATILE call. A call with named
+/// arguments is not served for a user function at all.
+pub(crate) fn inline_call(
+    name: &str,
+    f: &pg_query::protobuf::FuncCall,
+    active: &[String],
+) -> Option<(String, Node)> {
+    if f.args
+        .iter()
+        .any(|a| matches!(a.node.as_ref(), Some(N::NamedArgExpr(_))))
+    {
+        return None;
+    }
+    let u = correlated::user_function_for(name, &f.args)?;
+    let sql = u.inline_body.as_deref()?;
+    if active.contains(&u.key) {
+        return None;
+    }
+    let parsed = pg_query::parse(sql).ok()?;
+    // A name the body's binding left is no parameter, and there is no
+    // FROM for it to be a column of.
+    if parsed
+        .protobuf
+        .nodes()
+        .iter()
+        .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
+    {
+        return None;
+    }
+    let body = select_target(&parsed.protobuf)?;
+    if !u.volatile && correlated::has_volatile_call(&body) {
+        return None;
+    }
+    let nparams = u.arg_types.len();
+    let mut args: Vec<Node> = if u.variadic && !f.func_variadic {
+        let fixed = nparams.checked_sub(1)?;
+        let packed = f.args.get(fixed..)?.to_vec();
+        let mut args = f.args[..fixed].to_vec();
+        args.push(Node {
+            node: Some(N::AArrayExpr(pg_query::protobuf::AArrayExpr {
+                elements: packed,
+                location: -1,
+            })),
+        });
+        args
+    } else {
+        f.args.clone()
+    };
+    for i in args.len()..nparams {
+        let default = u.defaults.get(i)?.as_deref()?;
+        let parsed = pg_query::parse(&format!("select {default}")).ok()?;
+        args.push(select_target(&parsed.protobuf)?);
+    }
+    if args.len() != nparams {
+        return None;
+    }
+    let mut uses = vec![0usize; nparams];
+    let mut copy = body.clone();
+    let _ = walk_expr(&mut copy, &mut |n| {
+        if let Some(N::ParamRef(p)) = n.node.as_ref() {
+            if let Some(u) = usize::try_from(p.number - 1)
+                .ok()
+                .and_then(|i| uses.get_mut(i))
+            {
+                *u += 1;
+            }
+        }
+        Ok(())
+    });
+    // A STRICT function's body must be strict too, and use every
+    // parameter (`inline_function`: "overkill, but an exact analysis is
+    // hard").
+    if u.strict && (uses.contains(&0) || contain_nonstrict_functions(&body)) {
+        return None;
+    }
+    if uses
+        .iter()
+        .zip(&args)
+        .any(|(&n, arg)| n > 1 && dear_argument(arg))
+    {
+        return None;
+    }
+    Some((u.key.clone(), substitute(body, &args)))
+}
+
+/// `contain_nonstrict_functions`: does `body` hold a construct that can
+/// return non-NULL from a NULL input -- an AND or OR, a CASE, COALESCE,
+/// NULLIF, GREATEST / LEAST, IS [NOT] DISTINCT FROM, a null or boolean
+/// test, an ARRAY[] or ROW(), a subquery, an aggregate or window call, or
+/// a call of a function that is not STRICT?
+fn contain_nonstrict_functions(body: &Node) -> bool {
+    let mut found = false;
+    let mut copy = body.clone();
+    let _ = walk_expr(&mut copy, &mut |n| {
+        found |= match n.node.as_ref() {
+            Some(N::BoolExpr(b)) => b.boolop != BoolExprType::NotExpr as i32,
+            Some(
+                N::CaseExpr(_)
+                | N::CoalesceExpr(_)
+                | N::MinMaxExpr(_)
+                | N::NullTest(_)
+                | N::BooleanTest(_)
+                | N::AArrayExpr(_)
+                | N::RowExpr(_)
+                | N::SubLink(_),
+            ) => true,
+            Some(N::AExpr(e)) => matches!(
+                AExprKind::try_from(e.kind),
+                Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct | AExprKind::AexprNullif)
+            ),
+            Some(N::FuncCall(f)) => {
+                let aggregate_or_window = f.over.is_some()
+                    || f.agg_star
+                    || f.agg_distinct
+                    || f.agg_filter.is_some()
+                    || !f.agg_order.is_empty();
+                aggregate_or_window
+                    || func_name(f).is_none_or(|name| {
+                        !correlated::user_strictness(&name)
+                            .map_or_else(|| builtin_strict(&name, f.args.len()), |(s, _)| s)
+                    })
+            }
+            _ => false,
+        };
+        Ok(())
+    });
+    found
 }
 
 /// The one target of a parsed `SELECT <expression>`.

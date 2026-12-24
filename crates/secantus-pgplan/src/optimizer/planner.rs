@@ -694,7 +694,8 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::Distinct(f, ..)
             | WhereClause::RowCompare(f, ..)
             | WhereClause::Coerced(f, ..)
-            | WhereClause::CoercedIn(f, ..) => {
+            | WhereClause::CoercedIn(f, ..)
+            | WhereClause::Matching(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }
