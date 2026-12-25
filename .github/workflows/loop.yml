@@ -104,7 +104,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable
       - name: Install uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
       - name: Set up Python
@@ -135,7 +135,7 @@ jobs:
       - name: Sync dependencies
         run: uv sync --extra dev
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           shared-key: ${{ steps.req.outputs.server == 'pg' && 'pg-oracle' || 'mdb-binary' }}
           workspaces: ${{ steps.req.outputs.server == 'pg' && 'crates/secantus-pg' || 'crates/secantusdb -> target' }}
@@ -219,7 +219,7 @@ jobs:
           ! grep -q -E ', [1-9][0-9]* failed' summary.txt
       - name: Keep the logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: loop-logs
           path: |
