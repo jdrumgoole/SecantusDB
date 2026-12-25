@@ -878,7 +878,10 @@ casts.** Closes RP-1933.
   modifier as it sizes a varchar's (`type_maximum_size`).
 - Found by its probes and fixed with it: a select list's plain cast of a
   column (a cast chain) left the whole plan unpriced, and a sort key
-  equal to one was counted twice.
+  equal to one was counted twice. Its gate found RP-1920's join closed
+  by the same change: `dd join e on dd.a::int = e.a`, `dd.a` of a domain
+  over `int`, is PostgreSQL's Hash Join; that scenario is marked fixed,
+  and RP-1920 stays open for the WHERE's printed cast.
 - Seen by its probes and left, each showing with no cast too: a grouped
   select whose output is its computed key (`select a + 1 from e group by
   a + 1`) is unpriced, and so is a join whose select list computes

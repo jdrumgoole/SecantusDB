@@ -26,3 +26,10 @@ a type modifier adds its length-coercion function.
   `get_typavgwidth` sizes a numeric or bit type's modifier.
 - `select a::text from e order by a::text` counts the key once, as the
   select-list entry it is.
+- A join on a domain column cast to its base type, `dd join e on dd.a::int
+  = e.a`, is PostgreSQL 15.20's `Hash Join (cost=27.50..56.25 rows=1000)`,
+  `Hash Cond: ((dd.a)::integer = e.a)`, where it was an unpriced Nested
+  Loop: the cast is a RelabelType of the column. Fixes RP-1920 in part
+  (`tests/backlog/test_rp_explain_costs.py::test_plan[a join on a domain
+  column cast to its base type is a hash join]`); a WHERE's cast is still
+  printed without it.

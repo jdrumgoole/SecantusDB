@@ -22890,7 +22890,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
     # RP-1387): a domain column cast to its base type is a RelabelType that
     # EXPLAIN prints and `examine_variable` looks through.
     "a join on a domain column cast to its base type is a hash join": (
-        "RP-1920",
+        "RP-1920:fixed",
         _DOMAIN_ANALYSED,
         "explain select * from dd join e on dd.a::int = e.a",
         [

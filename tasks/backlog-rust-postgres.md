@@ -5438,7 +5438,10 @@ a bare expression. The gap tests are in
       PostgreSQL's `Filter: ((a)::integer = 5)`, unpriced; a cast to the
       domain itself (`a::dint`) prints the same. RP-1387's EXPLAIN pass
       treats a domain column as of its domain, so it leaves these casts in.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a domain column cast to its base type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a domain column cast to its base type prints the cast]
+      (Since 2026-12-25 the join is PostgreSQL's Hash Join, its key the
+      column through a RelabelType, as a select list's coercion is: RP-1933.
+      The WHERE's printed cast is still missing.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a domain column cast to its base type prints the cast]
       Backlog-ID: RP-1920
 
 ## Found while working RP-1241 (2026-11-30)
