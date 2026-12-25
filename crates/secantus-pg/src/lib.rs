@@ -10374,6 +10374,53 @@ impl PgHandler {
         }
     }
 
+    /// The deterministic locale collation a string column compares under,
+    /// its declared one, where its keys (the text's bytes) do not order as
+    /// it compares (RP-1806): `None` for a column whose keys do, or under
+    /// a nondeterministic collation, whose equality is not the bytes'.
+    pub(crate) fn column_locale_collation(&self, c: &secantus_pgcatalog::Column) -> Option<String> {
+        let base = c.pg_type.trim_start_matches("pg_catalog.");
+        if !matches!(base, "text" | "varchar" | "character varying") || self.column_key_order(c).1 {
+            return None;
+        }
+        let name = c.extra.get_str("collation").ok()?.trim_matches('"');
+        if name == "default" {
+            return None;
+        }
+        let resolved = secantus_pgplan::collation::resolve(name).ok()?;
+        (resolved.is_locale()
+            && resolved.deterministic()
+            && !matches!(resolved, secantus_pgplan::collation::Resolved::Lower))
+        .then(|| name.to_string())
+    }
+
+    /// Stats keys sorted as a B-tree over their column holds them: by their
+    /// bytes, or under the column's locale collation (RP-1806). `None`
+    /// where the collation cannot compare them.
+    pub(crate) fn sort_keys_under(collation: Option<&str>, keys: &mut Vec<Vec<u8>>) -> Option<()> {
+        let Some(collation) = collation else {
+            keys.sort();
+            return Some(());
+        };
+        let mut texts = std::mem::take(keys)
+            .into_iter()
+            .map(String::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let mut failed = false;
+        texts.sort_by(|a, b| {
+            secantus_pgplan::collation::compare(collation, a, b).unwrap_or_else(|_| {
+                failed = true;
+                std::cmp::Ordering::Equal
+            })
+        });
+        if failed {
+            return None;
+        }
+        *keys = texts.into_iter().map(String::into_bytes).collect();
+        Some(())
+    }
+
     /// A column's average width (`get_attavgwidth`): the `stawidth`
     /// ANALYZE stored where it is positive, otherwise `get_typavgwidth` of
     /// its type and typmod.
@@ -11263,8 +11310,20 @@ impl PgHandler {
         }
         let mut columns = Vec::with_capacity(fields.len());
         let mut bases = Vec::with_capacity(fields.len());
+        // Each column's locale collation, which its estimate compares under
+        // (RP-1806).
+        let locales: Vec<Option<String>> = fields
+            .iter()
+            .map(|f| {
+                def.columns
+                    .iter()
+                    .find(|c| c.field() == *f)
+                    .and_then(|c| self.column_locale_collation(c))
+            })
+            .collect();
         for f in &fields {
             let c = def.columns.iter().find(|c| c.field() == *f)?;
+            let locale = locales[columns.len()].as_deref();
             let base = c.pg_type.trim_start_matches("pg_catalog.");
             let facts = self.column_facts(c);
             let (numeric, ordered, string, c_collation) = (
@@ -11291,14 +11350,14 @@ impl PgHandler {
             };
             // `get_actual_variable_range`: the current extremes, read from a
             // B-tree index that leads with the column.
-            let actual = ((numeric || (string && ordered))
+            let actual = ((numeric || (string && (ordered || locale.is_some())))
                 && indexes.iter().any(|ix| ix.field == *f))
             .then(|| {
                 let mut keys: Vec<Vec<u8>> = docs
                     .iter()
                     .filter_map(|d| Self::stats_key(base, d.get(*f)?))
                     .collect();
-                keys.sort();
+                Self::sort_keys_under(locale, &mut keys)?;
                 Some((keys.first()?.clone(), keys.last()?.clone()))
             })
             .flatten();
@@ -11315,6 +11374,7 @@ impl PgHandler {
                 pad: facts.pad,
                 tuples,
                 foreign_collation: false,
+                collation: locale,
             });
             bases.push(base);
         }

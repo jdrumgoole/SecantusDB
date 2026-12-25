@@ -68,6 +68,7 @@ impl PlannerCatalog for ServerCatalog<'_> {
                 ColumnInfo {
                     unique: pt.unique.contains(&field),
                     facts: h.column_facts(c),
+                    collation: h.column_locale_collation(c),
                     unmodelled: matches!(entry, Some(None)),
                     stats: analyzed.map(|a| a.stats),
                     slots: analyzed.and_then(|a| a.slots.clone()),
@@ -100,7 +101,9 @@ impl PlannerCatalog for ServerCatalog<'_> {
             .iter()
             .filter_map(|d| PgHandler::stats_key(base, d.get(field)?))
             .collect();
-        keys.sort();
+        // Under a locale collation the B-tree's ends are its least and
+        // greatest in the collation's order (RP-1806).
+        PgHandler::sort_keys_under(h.column_locale_collation(c).as_deref(), &mut keys)?;
         Some((keys.first()?.clone(), keys.last()?.clone()))
     }
 

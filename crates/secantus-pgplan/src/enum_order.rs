@@ -510,6 +510,29 @@ fn oidvector_type(
     }
 }
 
+thread_local! {
+    /// Set while EXPLAIN plans a statement for its estimate only: a
+    /// column's ordering comparison with a constant under its declared
+    /// locale collation is left as the comparison, which lowers to the
+    /// filter the estimate reads (RP-1806).
+    static COLLATED_RANGE_AS_FILTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `COLLATED_RANGE_AS_FILTER` for as long as the guard lives.
+pub(crate) struct CollatedRangeAsFilter(bool);
+
+impl CollatedRangeAsFilter {
+    pub(crate) fn set() -> Self {
+        Self(COLLATED_RANGE_AS_FILTER.with(|f| f.replace(true)))
+    }
+}
+
+impl Drop for CollatedRangeAsFilter {
+    fn drop(&mut self) {
+        COLLATED_RANGE_AS_FILTER.with(|f| f.set(self.0));
+    }
+}
+
 /// The labels of `ty` when it is an ENUM. The user-type table the planner
 /// holds carries composites and other user types beside enums, and treating
 /// one of those as an enum with no labels turned every ordering comparison
@@ -1284,6 +1307,41 @@ impl Rewriter<'_> {
         }
     }
 
+    /// Whether `l op r` is a column under its declared collation
+    /// `collation`, a deterministic locale one, and a string constant, in
+    /// either order (RP-1806).
+    fn declared_range(
+        &self,
+        l: &pg_query::protobuf::Node,
+        r: &pg_query::protobuf::Node,
+        collation: &str,
+    ) -> bool {
+        let column = |n: &pg_query::protobuf::Node| {
+            matches!(n.node.as_ref(), Some(N::ColumnRef(_)))
+                && self
+                    .coll_of(n)
+                    .is_some_and(|(c, explicit)| !explicit && c == collation)
+        };
+        let constant = |n: &pg_query::protobuf::Node| {
+            match n.node.as_ref() {
+            Some(N::AConst(c)) => matches!(c.val, Some(a_const::Val::Sval(_))),
+            Some(N::TypeCast(tc)) => {
+                tc.arg.as_deref().is_some_and(|a| {
+                    matches!(a.node.as_ref(), Some(N::AConst(c)) if matches!(c.val, Some(a_const::Val::Sval(_))))
+                }) && tc.type_name.as_ref().is_some_and(|t| {
+                    matches!(
+                        crate::type_name_of(t).as_str(),
+                        "text" | "varchar" | "pg_catalog.text" | "pg_catalog.varchar"
+                    )
+                })
+            }
+            _ => false,
+        }
+        };
+        crate::collation::resolve(collation).is_ok_and(|r| r.is_locale() && r.deterministic())
+            && ((column(l) && constant(r)) || (constant(l) && column(r)))
+    }
+
     /// `__coll_compare('collation', l, r)` over two `__coll_key` sides: the
     /// collation's comparator on the values they key (RP-2116).
     fn coll_compare(
@@ -1930,6 +1988,19 @@ impl Rewriter<'_> {
                             return Ok(());
                         }
                         let arrays = self.array_of(l) || self.array_of(r);
+                        // While EXPLAIN plans for its estimate only, a
+                        // column compared under its own deterministic
+                        // locale collation with a constant is the filter
+                        // the estimate reads under that collation
+                        // (RP-1806); the statement, when it runs, compares
+                        // sort keys.
+                        if ordered
+                            && !arrays
+                            && COLLATED_RANGE_AS_FILTER.with(std::cell::Cell::get)
+                            && self.declared_range(l, r, &collation)
+                        {
+                            return Ok(());
+                        }
                         // A libc collation on Windows is compared, not
                         // keyed: `l < r` is `__coll_compare(l, r) < 0`
                         // (RP-2116). Equality of two texts is the bytes',

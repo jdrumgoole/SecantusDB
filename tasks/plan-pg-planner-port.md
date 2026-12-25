@@ -999,6 +999,33 @@ priced.** Closes RP-1817.
   model a column holding a multi-dimensional array (`analyze_sample`
   declines one), so a table of them is estimated without statistics.
 
+**PR 37 (2026-12-25): a range under a column's ICU collation is
+estimated.** Closes RP-1806.
+- While EXPLAIN plans a statement for its estimate only, a column's
+  ordering comparison with a string constant under its declared,
+  deterministic locale collation is left as the comparison (the
+  `CollatedRangeAsFilter` guard), which lowers to the filter the estimate
+  reads; the statement, when it runs, still compares sort keys. The port
+  then plans it, and PostgreSQL's Bitmap Heap Scan over the column's index.
+- `scalarineqsel` under that collation: the constant is compared with the
+  most common values, the histogram's bounds (ANALYZE sorts them in the
+  collation's order, RP-1500) and the B-tree's ends (sorted under the
+  collation too, in both planners) by the collation's comparator;
+  `convert_string_datum` places it in its bin by `strxfrm` of the
+  database's `LC_COLLATE`, `C` here, so by the bytes. A clause's explicit
+  `COLLATE` still reads the column bytewise (RP-1971). The old planner's
+  estimate reads the same collation, so a GROUP BY over such a range is
+  priced too.
+- Seen by its probes and left, outside this mechanism: an ORDER BY over a
+  column under an ICU collation is unpriced with no WHERE at all, and its
+  Sort prints `Sort Key: t COLLATE "en-x-icu"` where PostgreSQL prints
+  `t` (or reads the index); `min` / `max` of such a column is unpriced
+  with no WHERE; a nondeterministic collation's comparisons, equality
+  included, are unpriced; DELETE / UPDATE and a join over an indexed range
+  are unpriced under the `C` collation too; a partial index whose predicate
+  is a text range is never proven (`predtest` decides text by equality
+  alone), under `C` too.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

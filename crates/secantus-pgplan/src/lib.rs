@@ -15877,6 +15877,9 @@ fn plan_explain_statement_options(
     } else {
         planning_without_running(|| {
             let _filters = as_filters.then(ArrayCompareAsFilter::set);
+            // An ordering comparison under a column's locale collation is
+            // estimated as the filter it would be (RP-1806).
+            let _ranges = enum_order::CollatedRangeAsFilter::set();
             plan_node(query, lookup, params)
         })?
     };

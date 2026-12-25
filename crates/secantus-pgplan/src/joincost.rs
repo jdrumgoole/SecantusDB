@@ -4269,6 +4269,7 @@ mod tests {
             string: false,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 1000.0,
