@@ -110,7 +110,7 @@ dependency, are attached to the releases on
 | Server | Release tag | Archive | Platforms |
 | --- | --- | --- | --- |
 | MongoDB | `secantusdb-v<version>` | `secantusdb-<version>-<target>.tar.gz` | Linux x86_64, macOS arm64, Windows x86_64 (a `.zip` too from the release after 0.5.3-beta.197) |
-| PostgreSQL | `secantusd-pg-v<version>` | `secantusd-pg-<version>-<target>.tar.gz` | Linux x86_64, macOS arm64 |
+| PostgreSQL | `secantusd-pg-v<version>` | `secantusd-pg-<version>-<target>.tar.gz` | Linux x86_64, macOS arm64, and from the release after 0.1.0-beta.21 Windows x86_64 (with a `.zip` too) |
 
 `<target>` is the Rust target triple: `x86_64-unknown-linux-gnu`,
 `aarch64-apple-darwin` or `x86_64-pc-windows-msvc`. Each archive has a
@@ -148,13 +148,12 @@ tar xzf "$stem.tar.gz"                 # unpacks into .\$stem\
 & ".\$stem\secantusd-mdb.exe" --version
 ```
 
-The Windows build links the C runtime statically, so it needs no Visual C++
-redistributable — the `.exe` runs on a clean machine. It is currently built
-without PGO, so it is a few percent slower on write-heavy paths than the Linux
-and macOS archives; it is otherwise identical.
+The Windows builds link the C runtime statically, so they need no Visual C++
+redistributable — the `.exe` runs on a clean machine. They are built as the
+Linux and macOS archives are, with link-time optimisation and a profile
+collected from the binary on the build machine.
 
-On a platform none of these cover (Linux on arm64; `secantusd-pg` on
-Windows), build from crates.io.
+On a platform none of these cover (Linux on arm64), build from crates.io.
 
 ## Development install
 

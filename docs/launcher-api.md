@@ -147,7 +147,7 @@ passed is kept.
 | `ServerStartError` | The server did not start: a port in use, a store locked by another server, a child process that exited or stayed silent past `startup_timeout`, or no in-process extension for this Python. For a child process the message carries the server's output. |
 | `ForkedServerError` | `start()` or `stop()` on an in-process `MongoServer` in a forked child of the process that started it. |
 | `RuntimeError` | `start()` on a server already started, or an in-process `stop()` whose final checkpoint failed. |
-| `FileNotFoundError` | The install has no binary for this platform. A Windows install has no `secantusd-pg`, so `PostgresServer().start()` raises this there. |
+| `FileNotFoundError` | The install has no binary for this platform. A Windows wheel that bundles `secantusd-pg` 0.1.0-beta.21 or older has no `secantusd-pg` (that release has no Windows build), so `PostgresServer().start()` raises this there. |
 
 ## `binary_path(name)`
 

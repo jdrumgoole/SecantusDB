@@ -1,8 +1,10 @@
 name: Publish to PyPI
 
 # The SecantusDB PyPI wheels: both Rust servers, prebuilt, for Linux x86_64 and
-# macOS arm64, and the MongoDB server for Windows x86_64 (no secantusd-pg
-# release has a Windows build yet). Nothing is compiled here. The wheels repackage the archives the
+# macOS arm64, and for Windows x86_64 the MongoDB server, with secantusd-pg
+# once the newest secantusd-pg-v* release has a Windows archive
+# (release-pg-binaries.yml builds one since 2026-12-25; 0.1.0-beta.21 and
+# older have none). Nothing is compiled here. The wheels repackage the archives the
 # two binary-release workflows already built, smoke-tested and attached to
 # their GitHub Releases (packaging/pypi/build_wheels.py):
 #
@@ -107,9 +109,10 @@ jobs:
           # Windows: releases since the Windows extension was built
           # (tasks/plan-windows-mdb.md, Phase 8) carry `secantusdb-ext` for
           # it; an older one has no Windows wheel to give, which the
-          # `smoke windows` job then reports as skipped, by name. No
-          # secantusd-pg release has a Windows archive yet: the wheel goes
-          # without one, and takes it the day a release has it.
+          # `smoke windows` job then reports as skipped, by name. A
+          # secantusd-pg release cut before release-pg-binaries.yml built
+          # Windows (0.1.0-beta.21 and older) has no Windows archive: the
+          # wheel then goes without one, which its smoke test checks by name.
           win=x86_64-pc-windows-msvc
           windows=false
           if gh release view "${{ steps.resolve.outputs.tag }}" -R "$GITHUB_REPOSITORY" --json assets \

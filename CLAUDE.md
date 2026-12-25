@@ -36,7 +36,7 @@ carries the Rust servers instead).
 | server | binary / entry point | wire | role |
 | --- | --- | --- | --- |
 | **Rust MongoDB server** | `secantusd-mdb` (`crates/secantusdb`) | MongoDB | **the flagship.** Ships as the `secantus-mdb` crate (crates.io) and prebuilt binaries per platform |
-| **Rust PostgreSQL server** | `secantusd-pg` (`crates/secantus-pg`) | PostgreSQL | **the newest.** Ships as the `secantus-pg` crate (on crates.io since `0.1.0-beta.3`, 2026-10-07) and standalone binaries on the `secantusd-pg-v*` releases (Linux x86_64, macOS arm64); builds from its own directory |
+| **Rust PostgreSQL server** | `secantusd-pg` (`crates/secantus-pg`) | PostgreSQL | **the newest.** Ships as the `secantus-pg` crate (on crates.io since `0.1.0-beta.3`, 2026-10-07) and standalone binaries on the `secantusd-pg-v*` releases (Linux x86_64, macOS arm64, and Windows x86_64 from the release after `0.1.0-beta.21`); builds from its own directory |
 | Python MongoDB server | `SecantusDBServer` / `secantusd-py` | MongoDB | **fully deprecated** (2026-10-20): not tested in CI, not published |
 | Python PostgreSQL server | `secantusd-py-pg` (`secantus.sql.pgserver`) | PostgreSQL | **fully deprecated** (2026-10-20): not tested in CI, not published |
 
@@ -75,8 +75,10 @@ with different contents: `publish-pypi.yml` repackages the released
 `secantusd-mdb`, the in-process extension `_secantus_server` built beside it,
 and the newest released `secantusd-pg` into two wheels per platform (Linux
 x86_64, macOS arm64, and from the first `secantusdb-v*` release after
-2026-12-15 Windows x86_64 (`win_amd64`), which carries no `secantusd-pg`
-because no release builds one for Windows), versioned as the MongoDB server
+2026-12-15 Windows x86_64 (`win_amd64`), which carries `secantusd-pg` only
+once the bundled release has a Windows archive: `release-pg-binaries.yml`
+builds one since 2026-12-25, and `0.1.0-beta.21` and older have none),
+versioned as the MongoDB server
 (`0.5.3-beta.196` -> `0.5.3b196`), with the `secantusdb` launcher
 (`packaging/pypi/`). It runs after every `secantusdb-v*` release; nothing is
 compiled in it. The wheel carries **no Python server**, and no other PyPI

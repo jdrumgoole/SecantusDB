@@ -24,11 +24,25 @@ target=${1:?usage: build_pg_release.sh <target triple>}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 manifest="$repo/crates/secantus-pg/Cargo.toml"
 bin="$repo/crates/secantus-pg/target/$target/release/secantusd-pg"
+# Flags every stage is built with. Windows: `+crt-static`, to match the static
+# C runtime WiredTiger's MSVC build links. Rust's MSVC target defaults to the
+# dynamic one, and two runtimes in one process are two heaps; with it the
+# .exe also needs no VC++ redistributable (`release-binaries.yml` has the
+# same flag on `secantusd-mdb` for the same reason).
+flags=""
+windows=""
+case "$target" in
+  *-windows-msvc)
+    windows=1
+    bin="$bin.exe"
+    flags="-Ctarget-feature=+crt-static"
+    ;;
+esac
 build() { cargo build --release --locked --target "$target" --manifest-path "$manifest" "$@"; }
 
 if [ "${SECANTUS_PG_NO_PGO:-}" = "1" ]; then
   echo "=== release build, no profile ===" >&2
-  build >&2
+  RUSTFLAGS="$flags" build >&2
   echo "$bin"
   exit 0
 fi
@@ -44,7 +58,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-profdata=$(find "$(rustc --print sysroot)" -name llvm-profdata -type f | head -1)
+sysroot=$(rustc --print sysroot)
+if [ -n "$windows" ]; then
+  # rustc and cargo take Windows paths, this shell and `find` POSIX ones.
+  sysroot=$(cygpath -u "$sysroot")
+  raw=$(cygpath -m "$raw")
+fi
+profdata=$(find "$sysroot" \( -name llvm-profdata -o -name llvm-profdata.exe \) -type f | head -1)
 if [ -z "$profdata" ]; then
   echo "error: no llvm-profdata in the Rust toolchain (rustup component add llvm-tools)" >&2
   exit 1
@@ -76,12 +96,31 @@ WRAP
     instrument=(--features pgo-instrument)
     export SECANTUS_PGO_OUT="$raw/pg-self.profraw"
     ;;
+  *-windows-msvc)
+    # The server is stopped by a console control event (stage 2), and writes
+    # its profile itself as it stops, as on macOS. The instrumented stage
+    # uses the system allocator, as `secantusd-mdb`'s Windows build does; the
+    # profile is a hint, and stage 3 builds with mimalloc again.
+    instrument=(--no-default-features --features bin,pgo-instrument)
+    export SECANTUS_PGO_OUT="$raw/pg-self.profraw"
+    ;;
 esac
 
 echo "=== stage 1: instrumented build ===" >&2
-RUSTFLAGS="-Cprofile-generate=$raw" build ${instrument[@]+"${instrument[@]}"} >&2
+RUSTFLAGS="$flags -Cprofile-generate=$raw" build ${instrument[@]+"${instrument[@]}"} >&2
 
 echo "=== stage 2: run the workload against the instrumented binary ===" >&2
+if [ -n "$windows" ]; then
+  # `kill` from this shell is TerminateProcess for a native process: no close,
+  # no profile. The helper starts the server in its own process group and
+  # stops it with CTRL_BREAK, the clean path, checking its exit status.
+  if ! (cd "$repo" && LLVM_PROFILE_FILE="$raw/pg-%p-%m.profraw" \
+    uv run --no-project --with "psycopg[binary]" python scripts/pgo_run_pg_windows.py \
+    "$(cygpath -m "$bin")" "$(cygpath -m "$work/store")" "$(cygpath -m "$work/server.log")") >&2; then
+    cat "$work/server.log" >&2
+    exit 1
+  fi
+else
 LLVM_PROFILE_FILE="$raw/pg-%p-%m.profraw" \
   "$bin" "$work/store" 127.0.0.1:0 > "$work/server.log" 2>&1 &
 server=$!
@@ -110,6 +149,7 @@ if [ "$status" != 0 ]; then
   cat "$work/server.log" >&2
   exit 1
 fi
+fi
 
 count=$(find "$raw" -name '*.profraw' | wc -l | tr -d ' ')
 if [ "$count" = 0 ]; then
@@ -117,9 +157,11 @@ if [ "$count" = 0 ]; then
   cat "$work/server.log" >&2
   exit 1
 fi
-"$profdata" merge -o "$work/merged.profdata" "$raw"
+merged="$work/merged.profdata"
+[ -n "$windows" ] && merged=$(cygpath -m "$merged")
+"$profdata" merge -o "$merged" "$raw"
 echo "profile: $count raw file(s), $(du -h "$work/merged.profdata" | cut -f1) merged" >&2
 
 echo "=== stage 3: build with the profile ===" >&2
-RUSTFLAGS="-Cprofile-use=$work/merged.profdata" build >&2
+RUSTFLAGS="$flags -Cprofile-use=$merged" build >&2
 echo "$bin"
