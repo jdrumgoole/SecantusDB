@@ -350,7 +350,9 @@ jobs:
           "$B/initdb.exe" -D "$D" -U postgres --locale=en-US -E UTF8 -A trust > /dev/null
           "$B/pg_ctl.exe" -D "$D" -l "$D.log" -w \
             -o "-p 5415 -c listen_addresses=127.0.0.1" start
-          "$B/psql.exe" "host=127.0.0.1 port=5415 dbname=postgres user=postgres" -Atc 'show server_version'
+          # Options first: psql on Windows reads nothing after the
+          # connection string as an option.
+          "$B/psql.exe" -Atc 'show server_version' "host=127.0.0.1 port=5415 dbname=postgres user=postgres"
 
       - name: Run the Rust PG backlog regression and gap tests
         if: ${{ !cancelled() }}
