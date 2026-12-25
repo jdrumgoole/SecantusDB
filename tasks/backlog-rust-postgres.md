@@ -5082,15 +5082,6 @@ Measured on PostgreSQL 15.20 (ICU 79, a private cluster, as each needs
 DDL). The gap tests are in `tests/backlog/test_rp_found_rp1436.py`.
 
 
-- [ ] **A hash index under a nondeterministic collation is never used.**
-      PostgreSQL's hash index over a `collate ci` column hashes ICU's sort
-      key, so `t = 'A'` is an Index Scan that finds `'a'`. Here the plan is
-      a Seq Scan at `cost=0.00..0.00 rows=0` (the rows are right):
-      `hash_index.rs` keys by `hashpart::standard_hash`, the bytes, so it
-      cannot serve the collation's equality. Keying it by
-      `collation::hash_key` would.
-      Verify: tests/backlog/test_rp_found_rp1436.py::test_a_hash_index_serves_a_nondeterministic_collation
-      Backlog-ID: RP-1838
 
 ## Found while working RP-1054 (2026-11-25)
 

@@ -1026,6 +1026,28 @@ estimated.** Closes RP-1806.
   is a text range is never proven (`predtest` decides text by equality
   alone), under `C` too.
 
+**PR 38 (2026-12-25): a column under a nondeterministic collation is
+estimated, and its indexes serve it.** Closes RP-1838, and the
+nondeterministic collation PR 37's probes left.
+- CREATE INDEX over such a column stores its sort key (`__coll_key('c',
+  t)`), which the storage index compares. PostgreSQL's index is the
+  column's under the collation: the port's catalog lists it so
+  (`collated_key_column`), its quals drawn as the index's, and the hash
+  index's shape hashes the column's value as `hashtext` does there --
+  `hash_any` of ICU's sort key -- so its buckets are PostgreSQL's.
+- The EXPLAIN-only guard of PR 37 takes a nondeterministic collation's
+  comparisons too, equality and an IN list of constants included, and the
+  estimate compares under the collation with no byte tie-break
+  (`varstr_cmp`): `var_eq_const` finds the first MCV the collation calls
+  equal.
+- ANALYZE sorts the sample under a nondeterministic ICU collation as well,
+  and counts the values it calls equal as one (`compute_scalar_stats`'s
+  runs, the first by tuple standing for them), its distinct count too: on
+  mixed-case data the statistics are PostgreSQL's, where they were the
+  bytes' and only coincided on single-case data.
+- Seen by its probes and left: as PR 37's -- ORDER BY, min/max, DML and
+  joins over such a column.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

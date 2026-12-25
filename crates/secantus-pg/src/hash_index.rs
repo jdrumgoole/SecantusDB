@@ -34,6 +34,8 @@ pub(crate) struct HashShape {
     /// indexed. An expression index's is already in its stored field, which
     /// a row lacks when the WHERE does not hold.
     pub(crate) predicate: Option<std::sync::Arc<secantus_pgplan::ColumnExpr>>,
+    /// Its key column's declared collation, which its hash reads (RP-1838).
+    pub(crate) collation: Option<String>,
 }
 
 impl HashShape {
@@ -42,13 +44,17 @@ impl HashShape {
     pub(crate) fn hashkey(&self, doc: &Document) -> Option<u32> {
         match doc.get(&self.field) {
             None | Some(Bson::Null) => None,
-            Some(v) => secantus_pgplan::hashpart::standard_hash(v, &self.pg_type),
+            Some(v) => self.hash_value(v),
         }
     }
 
-    /// [`Self::hashkey`] of a value.
+    /// [`Self::hashkey`] of a value, hashed under the key's collation.
     pub(crate) fn hash_value(&self, v: &Bson) -> Option<u32> {
-        secantus_pgplan::hashpart::standard_hash(v, &self.pg_type)
+        secantus_pgplan::hashpart::collated_standard_hash(
+            v,
+            &self.pg_type,
+            self.collation.as_deref(),
+        )
     }
 }
 
@@ -463,10 +469,20 @@ impl crate::PgHandler {
             else {
                 continue;
             };
-            // An expression's key is its stored field (`expr_index`).
-            let col = (ix.keys[0] > 0)
-                .then(|| def.columns.iter().find(|c| c.field() == field))
+            // An expression's key is its stored field (`expr_index`); a
+            // column's sort key under its nondeterministic collation is the
+            // column's, hashed under the collation (RP-1838).
+            let collated = (ix.keys[0] == 0)
+                .then(|| crate::collated_key_column(def, &crate::stored_expressions(d)))
                 .flatten();
+            let field = collated.map_or(field, |c| c.field());
+            let col = if collated.is_some() {
+                collated
+            } else {
+                (ix.keys[0] > 0)
+                    .then(|| def.columns.iter().find(|c| c.field() == field))
+                    .flatten()
+            };
             let predicate = match (col, opt("sqlPredicate")) {
                 (Some(_), Some(Bson::String(sql))) => {
                     match secantus_pgplan::plan_check_expression(&sql, def) {
@@ -487,10 +503,32 @@ impl crate::PgHandler {
                         | "character"
                         | "char"
                 );
+                // A string under a collation is hashed as `hashtext` hashes
+                // it there (RP-1838); one this server does not resolve,
+                // or a `char(n)`'s padded key, is not modelled.
+                let collated = col
+                    .extra
+                    .get_str("collation")
+                    .ok()
+                    .map(|c| c.trim_matches('"'));
+                let hashed = match collated {
+                    None => true,
+                    Some(c) => {
+                        matches!(
+                            col.pg_type.as_str(),
+                            "text" | "varchar" | "character varying"
+                        ) && secantus_pgplan::collation::resolve(c).is_ok_and(|r| {
+                            !matches!(r, secantus_pgplan::collation::Resolved::Lower)
+                        })
+                    }
+                };
                 secantus_pgplan::hashpart::supported_type(&col.pg_type)
-                    && !(textual && col.extra.contains_key("collation"))
+                    && (!textual || hashed)
                     && opt("sqlPredicate").is_none()
             });
+            let collation = col
+                .and_then(|c| c.extra.get_str("collation").ok())
+                .map(|c| c.trim_matches('"').to_string());
             let fillfactor = match opt("sqlReloptions") {
                 Some(Bson::Array(a)) => a
                     .iter()
@@ -510,6 +548,7 @@ impl crate::PgHandler {
                     fillfactor,
                     modelled,
                     predicate,
+                    collation,
                 });
         }
         let m = std::sync::Arc::new(by_table);

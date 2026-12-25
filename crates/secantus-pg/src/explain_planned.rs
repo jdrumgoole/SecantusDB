@@ -290,7 +290,12 @@ impl PgHandler {
         };
         // The old path's own steps, in its order.
         let relations = self.index_relations();
-        let index_columns = |name: &str| self.index_columns_of(&relations, name);
+        // An index over a column's sort key under its nondeterministic
+        // collation is the column's, as the port plans it (RP-1838).
+        let index_columns = |name: &str| match self.collated_index_column(&relations, name) {
+            Some(column) => vec![column],
+            None => self.index_columns_of(&relations, name),
+        };
         explain::attach_scan_quals(
             &mut tree,
             &options.scan_quals,
