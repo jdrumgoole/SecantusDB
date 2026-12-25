@@ -602,9 +602,12 @@ fn jsonb_operator(op: &str, r: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// A text-search operator of PostgreSQL 15's `pg_operator` over operands
-/// of types `l` and `r` (`unknown` for an untyped literal): the input
-/// types it takes and its result type. An exact match wins; else an
+/// A text-search operator of PostgreSQL 15's `pg_operator`
+/// (`pg_binary_operators.tsv`) over operands of types `l` and `r`
+/// (`unknown` for an untyped literal): the input types it takes and its
+/// result type. The candidates are the operator's rows over `tsvector` or
+/// `tsquery`, and `text @@ text` (`ts_match_tt`); `@@@` has none over text
+/// (`text @@@ tsquery` is 42883 on 15.20). An exact match wins; else an
 /// untyped literal takes the one candidate the other side's type leaves,
 /// a string-category one preferred (`oper_select_candidate`,
 /// `func_select_candidate`). `None` where neither operand is a
@@ -614,27 +617,17 @@ fn text_search_operator(
     l: &str,
     r: &str,
 ) -> Option<(&'static str, &'static str, &'static str)> {
-    const OPS: &[(&str, &str, &str, &str)] = &[
-        ("@@", "tsvector", "tsquery", "bool"),
-        ("@@", "tsquery", "tsvector", "bool"),
-        ("@@", "text", "tsquery", "bool"),
-        ("@@", "text", "text", "bool"),
-        ("@@@", "tsvector", "tsquery", "bool"),
-        ("@@@", "tsquery", "tsvector", "bool"),
-        ("@@@", "text", "tsquery", "bool"),
-        ("@@@", "text", "text", "bool"),
-        ("@>", "tsquery", "tsquery", "bool"),
-        ("<@", "tsquery", "tsquery", "bool"),
-        ("&&", "tsquery", "tsquery", "tsquery"),
-        ("||", "tsquery", "tsquery", "tsquery"),
-        ("||", "tsvector", "tsvector", "tsvector"),
-        ("<->", "tsquery", "tsquery", "tsquery"),
-    ];
     let ts = |t: &str| matches!(t, "tsvector" | "tsquery");
+    let ops: Vec<(&'static str, &'static str, &'static str)> =
+        crate::funcsig::binary_operator_rows(op)
+            .iter()
+            .filter(|(a, b, _)| ts(a) || ts(b) || (op == "@@" && a == "text" && b == "text"))
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
     // A string type coerces to text implicitly; `text @@ text` is a
-    // text-search match too (`ts_match_tt`).
+    // text-search match too.
     let string = |t: &str| matches!(t, "text" | "varchar" | "bpchar" | "name");
-    let matching = matches!(op, "@@" | "@@@")
+    let matching = ops.iter().any(|o| o.0 == "text" && o.1 == "text")
         && (string(l) || string(r))
         && (string(l) || l == "unknown")
         && (string(r) || r == "unknown");
@@ -645,22 +638,21 @@ fn text_search_operator(
         if string(l) { "text" } else { l },
         if string(r) { "text" } else { r },
     );
-    let of_op = || OPS.iter().filter(|o| o.0 == op);
-    if let Some(o) = of_op().find(|o| o.1 == l && o.2 == r) {
-        return Some((o.1, o.2, o.3));
+    if let Some(o) = ops.iter().find(|o| o.0 == l && o.1 == r) {
+        return Some(*o);
     }
-    let pick = |c: Vec<&(&str, &'static str, &'static str, &'static str)>, left: bool| {
+    let pick = |c: Vec<&(&'static str, &'static str, &'static str)>, left: bool| {
         let o = match c.as_slice() {
             [one] => *one,
             many => *many
                 .iter()
-                .find(|o| (if left { o.1 } else { o.2 }) == "text")?,
+                .find(|o| (if left { o.0 } else { o.1 }) == "text")?,
         };
-        Some((o.1, o.2, o.3))
+        Some(*o)
     };
     match (l, r) {
-        ("unknown", _) => pick(of_op().filter(|o| o.2 == r).collect(), true),
-        (_, "unknown") => pick(of_op().filter(|o| o.1 == l).collect(), false),
+        ("unknown", _) => pick(ops.iter().filter(|o| o.1 == r).collect(), true),
+        (_, "unknown") => pick(ops.iter().filter(|o| o.0 == l).collect(), false),
         _ => None,
     }
 }

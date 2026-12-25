@@ -253,6 +253,26 @@ VALUES = [
             )
         ],
     ),
+    # `@@@` has no text candidate: an untyped document is the tsvector
+    # its one candidate over a tsquery takes, read as a vector, not
+    # parsed by `to_tsvector` (whose stop words drop `a`).
+    (
+        "select 'a b' @@@ 'a'::tsquery, 'cat'::tsquery @@@ 'cat dog', 'a b' @@ 'a'::tsquery",
+        [(True, True, False)],
+    ),
+]
+
+#: `@@@` takes no text (`pg_operator` has it over tsvector and tsquery
+#: alone): 42883, as on PostgreSQL 15.20.
+REFUSED = [
+    (
+        "select 'a b'::text @@@ 'a'::tsquery",
+        ("err", "42883", "operator does not exist: text @@@ tsquery"),
+    ),
+    (
+        "select 'a b'::text @@@ 'a'::text",
+        ("err", "42883", "operator does not exist: text @@@ text"),
+    ),
 ]
 
 
@@ -286,3 +306,12 @@ def test_a_text_search_operators_answer(
     """PostgreSQL 15.20's answer: the operator each shape resolves to, and
     its result type (`tsvector || 'x'` was refused as `text = tsvector`)."""
     assert pg_answer(conn, query) == ("ok", expected)
+
+
+@pytest.mark.backlog_fixed("RP-1781")
+@pytest.mark.parametrize("query, expected", REFUSED)
+def test_a_text_search_operator_is_refused_over_text(
+    query: str, expected: tuple, conn: psycopg.Connection
+) -> None:
+    """PostgreSQL 15.20's 42883: no `@@@` takes text."""
+    assert pg_answer(conn, query) == expected

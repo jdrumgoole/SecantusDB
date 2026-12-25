@@ -27,3 +27,9 @@ operator's other operand leaves it.
   comparison of the result (`(c::tsvector || 'x') = 'a'::tsvector`) was
   refused with `42883 operator does not exist: text = tsvector`
   (`tests/backlog/test_rp_text_search_explain.py::test_a_text_search_operators_answer`).
+- `'a b' @@@ 'a'::tsquery` reads its untyped document as a tsvector, the
+  only `@@@` candidate over a tsquery, and is true; it was parsed as text
+  by `to_tsvector`, whose stop words left it false. `text @@@ tsquery` is
+  42883 `operator does not exist`, as PostgreSQL's catalogue has no `@@@`
+  over text
+  (`tests/backlog/test_rp_text_search_explain.py::test_a_text_search_operator_is_refused_over_text`).
