@@ -686,7 +686,7 @@ def test_an_aggregate_over_a_series_reads_its_scan(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2144")
+@pytest.mark.backlog_fixed("RP-2144")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -729,9 +729,9 @@ def test_an_aggregate_over_a_series_reads_its_scan(
 def test_an_aggregate_over_a_function_reads_its_scan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The Aggregate is priced at zeros: over `unnest`, grouped or under
-    VERBOSE over a series, or over a series whose WHERE is not priced, which
-    reads it through a `Subquery Scan` (RP-2144)."""
+    """The Aggregate was priced at zeros: over `unnest`, grouped or under
+    VERBOSE over a series, or over a series whose WHERE was not priced, which
+    read it through a `Subquery Scan` (RP-2144)."""
     assert _plan(rust_pg, query) == expected
 
 

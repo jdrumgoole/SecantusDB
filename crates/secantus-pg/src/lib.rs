@@ -2274,6 +2274,16 @@ impl<T: Default> OrIncomplete<T> for Option<T> {
     }
 }
 
+/// One value of a series: a `bigint` for the `int8` overload, else an
+/// `integer` (RP-2144: a bigint series past the `int4` range wrapped).
+fn series_value(series: &secantus_pgplan::Series, v: i64) -> Bson {
+    if series.int8 {
+        Bson::Int64(v)
+    } else {
+        Bson::Int32(v as i32)
+    }
+}
+
 fn user_fn_of(d: &Document) -> secantus_pgplan::UserFn {
     let strings = |key: &str| -> Vec<String> {
         d.get_array(key)
@@ -9354,7 +9364,7 @@ impl PgHandler {
                         self.check_cancel()?;
                     }
                     let mut d = Document::new();
-                    d.insert(series.column.clone(), Bson::Int32(v as i32));
+                    d.insert(series.column.clone(), series_value(series, v));
                     if agg.filter.is_empty()
                         || secantus_core::query::matches(&d, &agg.filter, &empty, None)
                             .unwrap_or(false)
@@ -48925,7 +48935,7 @@ impl PgHandler {
                         self.check_cancel()?;
                     }
                     let mut d = Document::new();
-                    d.insert(column.clone(), Bson::Int32(v as i32));
+                    d.insert(column.clone(), series_value(series, v));
                     // The WHERE clause, over the one generated column.
                     if sel.filter.is_empty()
                         || secantus_core::query::matches(&d, &sel.filter, &empty, None)
@@ -58532,6 +58542,13 @@ impl PgHandler {
                 if let Statement::Aggregate(agg) = inner.as_ref() {
                     if !options.analyze {
                         explain::series_aggregate(&mut tree, agg, options.series_qual.as_ref());
+                        explain::series_grouped_aggregate(
+                            &mut tree,
+                            agg,
+                            options.series_qual.as_ref(),
+                            self.sort_gucs(),
+                            options.sort_keys.as_deref(),
+                        );
                     }
                 }
                 if let (Some(shown), Some(call)) =
@@ -58544,6 +58561,12 @@ impl PgHandler {
                         options.function_scan_where.as_deref(),
                         options.function_scan_builtin.as_ref(),
                     )?;
+                    // A plain aggregate over it (RP-2144).
+                    if let Statement::Aggregate(agg) = inner.as_ref() {
+                        if !options.analyze {
+                            explain::function_aggregate(&mut tree, agg, shown);
+                        }
+                    }
                 }
                 // Its scan returns the relation's target list beneath the
                 // Result (RP-1597).
