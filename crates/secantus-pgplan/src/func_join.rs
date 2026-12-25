@@ -600,3 +600,184 @@ mod tests {
         assert_eq!(of("no_such_function"), None);
     }
 }
+
+/// A built-in set-returning function's Function Scan as
+/// `cost_functionscan` and `set_function_size_estimates` see it (RP-2137):
+/// its `procost`, its rows (its support function's where it answers, else
+/// its `prorows`), and its result columns, `pg_proc`'s OUT parameters or
+/// its one SETOF type, a polymorphic one resolved from its argument.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltinScan {
+    pub cost: f64,
+    pub rows: f64,
+    /// The OUT columns (name, type); empty for a SETOF scalar result.
+    pub columns: Vec<(String, String)>,
+    /// The result type: the SETOF scalar's, or `record`.
+    pub return_type: String,
+}
+
+/// [`BuiltinScan`] of the FROM call `f`; `None` for one that is not a
+/// built-in returning a set, or whose result type is not resolved here.
+pub fn builtin_scan(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Option<BuiltinScan> {
+    let name = plain_call(f)?;
+    let facts = call(f, params)?;
+    let rows = facts.rows?;
+    let types: Vec<String> = f.args.iter().map(|a| static_type(a, &Bson::Null)).collect();
+    let (columns, return_type) = builtin_signature(&name, &types)?;
+    Some(BuiltinScan {
+        cost: facts.cost,
+        rows,
+        columns,
+        return_type,
+    })
+}
+
+/// One `pg_proc` row of a SETOF built-in: its input types, its OUT
+/// columns, its SETOF type.
+type Signature = (Vec<String>, Vec<(String, String)>, String);
+
+/// The result columns and type of built-in `name` called with arguments of
+/// `types`: the overload whose inputs are those types exactly, else the one
+/// polymorphic overload of that many inputs (`func_select_candidate` among
+/// the SETOF built-ins this models), its `anyelement` / `anyarray` result
+/// resolved from its `anyarray` argument (`enforce_generic_type_consistency`).
+fn builtin_signature(name: &str, types: &[String]) -> Option<(Vec<(String, String)>, String)> {
+    type Table = std::collections::HashMap<String, Vec<Signature>>;
+    static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut out = Table::new();
+        for line in include_str!("pg15_function_defs.tsv").lines() {
+            let Some((name, rest)) = line
+                .split_once("FUNCTION pg_catalog.")
+                .and_then(|(_, r)| r.split_once('('))
+            else {
+                continue;
+            };
+            let Some((args, rest)) = rest.split_once(")\\n RETURNS SETOF ") else {
+                continue;
+            };
+            let ret = rest.split(['\\', ' ']).next().unwrap_or("");
+            let unquote = |t: &str| t.trim().trim_matches('"').to_string();
+            let (mut inputs, mut outs) = (Vec::new(), Vec::new());
+            for a in args.split(", ").filter(|a| !a.is_empty()) {
+                let words: Vec<&str> = a.split(' ').collect();
+                match words.as_slice() {
+                    ["OUT", n, t @ ..] => outs.push((unquote(n), unquote(&t.join(" ")))),
+                    ["VARIADIC", ..] | ["INOUT", ..] => {
+                        inputs.clear();
+                        outs.clear();
+                        break;
+                    }
+                    [t] => inputs.push(unquote(t)),
+                    [_, t @ ..] => inputs.push(unquote(&t.join(" "))),
+                    [] => {}
+                }
+            }
+            out.entry(name.trim_matches('"').to_string())
+                .or_default()
+                .push((inputs, outs, unquote(ret)));
+        }
+        out
+    });
+    let candidates: Vec<&Signature> = table
+        .get(name)?
+        .iter()
+        .filter(|(inputs, ..)| inputs.len() == types.len())
+        .collect();
+    let normal = |t: &str| crate::pgtypes::oid_of_type_text(t);
+    let exact = candidates.iter().find(|(inputs, ..)| {
+        inputs
+            .iter()
+            .zip(types)
+            .all(|(i, t)| normal(i).is_some() && normal(i) == normal(t))
+    });
+    let polymorphic = |t: &str| t.starts_with("any");
+    let chosen = match exact {
+        Some(c) => *c,
+        None => {
+            // Each polymorphic input takes an argument of its kind.
+            let accepts = |i: &str, t: &str| match i {
+                "anyarray" | "anycompatiblearray" => t.ends_with("[]"),
+                "anymultirange" | "anycompatiblemultirange" => t.ends_with("multirange"),
+                "anyrange" | "anycompatiblerange" => t.ends_with("range"),
+                "anyelement" | "anycompatible" => true,
+                i => normal(i).is_some() && normal(i) == normal(t),
+            };
+            let poly: Vec<&&Signature> = candidates
+                .iter()
+                .filter(|(inputs, ..)| {
+                    inputs.iter().any(|i| polymorphic(i))
+                        && inputs.iter().zip(types).all(|(i, t)| accepts(i, t))
+                })
+                .collect();
+            match poly.as_slice() {
+                [one] => **one,
+                _ => return None,
+            }
+        }
+    };
+    let (inputs, outs, ret) = chosen;
+    // `anyarray`'s argument fixes `anyelement` as its element type.
+    let array = inputs
+        .iter()
+        .zip(types)
+        .find(|(i, _)| i.as_str() == "anyarray")
+        .map(|(_, t)| t.clone());
+    let resolve = |t: &str| -> Option<String> {
+        match t {
+            "anyarray" => array.clone(),
+            "anyelement" => array.as_deref()?.strip_suffix("[]").map(str::to_string),
+            t if polymorphic(t) => None,
+            t => Some(t.to_string()),
+        }
+    };
+    let columns = outs
+        .iter()
+        .map(|(n, t)| Some((n.clone(), resolve(t)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some((columns, resolve(ret)?))
+}
+
+#[cfg(test)]
+mod builtin_scan_tests {
+    use super::builtin_signature;
+
+    fn cols(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_builtins_result_columns_are_its_out_parameters_or_its_setof_type() {
+        assert_eq!(
+            builtin_signature("jsonb_array_elements", &["jsonb".into()]),
+            Some((cols(&[("value", "jsonb")]), "jsonb".into()))
+        );
+        assert_eq!(
+            builtin_signature("json_each", &["json".into()]),
+            Some((cols(&[("key", "text"), ("value", "json")]), "record".into()))
+        );
+        assert_eq!(
+            builtin_signature("regexp_split_to_table", &["text".into(), "text".into()]),
+            Some((Vec::new(), "text".into()))
+        );
+        // `unnest(anyarray)`'s element, and `unnest(tsvector)`'s own row.
+        assert_eq!(
+            builtin_signature("unnest", &["int4[]".into()]),
+            Some((Vec::new(), "int4".into()))
+        );
+        assert_eq!(
+            builtin_signature("unnest", &["tsvector".into()]),
+            Some((
+                cols(&[
+                    ("lexeme", "text"),
+                    ("positions", "smallint[]"),
+                    ("weights", "text[]")
+                ]),
+                "record".into()
+            ))
+        );
+        assert_eq!(builtin_signature("count", &["int4".into()]), None);
+    }
+}

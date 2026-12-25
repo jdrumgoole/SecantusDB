@@ -10184,6 +10184,7 @@ mod heap_fetches_tests {
             function_scan: None,
             function_scan_call: None,
             function_scan_where: None,
+            function_scan_builtin: None,
         }
     }
 

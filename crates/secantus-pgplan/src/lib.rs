@@ -4517,6 +4517,9 @@ pub struct ExplainOptions {
     /// That scan's WHERE, for the server to print and price as its
     /// Filter once it knows the function's result columns (RP-475).
     pub function_scan_where: Option<Box<FunctionScanWhere>>,
+    /// That function as a built-in's scan: its cost, rows and result
+    /// columns (RP-2137), where it is one.
+    pub function_scan_builtin: Option<func_join::BuiltinScan>,
     /// A SELECT whose WHERE is one IN or EXISTS sublink pulled up into a
     /// semi join (RP-411).
     pub semi_join: Option<Box<SemiJoin>>,
@@ -4613,7 +4616,17 @@ impl FunctionScanWhere {
                 .map(|(n, t)| secantus_pgcatalog::Column::new(n, t, false))
                 .collect(),
         );
-        let texts: Vec<String> = ruleutils::explain_conjuncts(&self.where_clause, &def)?
+        // A function whose result is one scalar (one OUT column, no
+        // `record`): the relation's name alone is that column, as its
+        // whole-row Var is the scalar (RP-2137).
+        let mut where_clause = self.where_clause.clone();
+        if let [(column, _)] = columns.as_slice() {
+            if return_type != "record" && *column != self.relation {
+                rename_bare_column(&mut where_clause, &self.relation, column);
+            }
+        }
+        let where_clause = &where_clause;
+        let texts: Vec<String> = ruleutils::explain_conjuncts(where_clause, &def)?
             .into_iter()
             .map(|(t, _)| t)
             .collect();
@@ -4621,10 +4634,13 @@ impl FunctionScanWhere {
             [one] => one.clone(),
             many => format!("({})", many.join(" AND ")),
         };
-        let qual = match columns.as_slice() {
-            [(c, _)] => series_qual(&self.where_clause, c),
-            _ => None,
-        };
+        // Priced over the scan's typed columns, none with statistics
+        // (RP-2137).
+        let typed: Vec<(&str, &str)> = columns
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        let qual = no_stats_qual(where_clause, &typed);
         Some((text, qual))
     }
 }
@@ -4709,17 +4725,13 @@ impl SeriesQual {
     }
 }
 
-/// A series scan's WHERE priced (RP-847), over the one column `column`;
-/// `None` for a clause not modelled: a function call, a cast, a sublink,
-/// a comparison reading no column (a constant gate, not a Filter).
-fn series_qual(w: &pg_query::protobuf::Node, column: &str) -> Option<SeriesQual> {
-    no_stats_qual(w, &[(column, "")])
-}
-
-/// [`series_qual`] over a relation of several `columns` (name, type), a
-/// `CTE Scan`'s (RP-1735). A float constant compared with an integer
-/// column is `None` too: the column is cast to `numeric`, an operator
-/// more, and no longer the bare column.
+/// A scan's WHERE priced as `cost_qual_eval` and `clauselist_selectivity`
+/// price it over a relation with no statistics of several `columns`
+/// (name, type): a series' (RP-847), a `CTE Scan`'s (RP-1735), a FROM
+/// function's (RP-2137); `None` for a clause not modelled: a function
+/// call, a sublink, a comparison reading no column (a constant gate, not a
+/// Filter). A float constant compared with an integer column casts the
+/// column to `numeric`, an operator more, and no longer the bare column.
 fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Option<SeriesQual> {
     // (operators, reads a column, the bare column's index, a float constant)
     type Operand = (u32, bool, Option<usize>, bool);
@@ -4744,6 +4756,29 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
                 }
                 _ => None,
             },
+            // A cast of a typed column: `cost_qual_eval`'s charge for the
+            // FuncExpr or CoerceViaIO `find_coercion_pathway` builds, the
+            // column no longer bare (RP-2137).
+            N::TypeCast(tc) => {
+                let N::ColumnRef(c) = tc.arg.as_deref()?.node.as_ref()? else {
+                    return None;
+                };
+                let N::String(s) = c.fields.last()?.node.as_ref()? else {
+                    return None;
+                };
+                let (_, ty) = columns.iter().find(|(n, _)| *n == s.sval)?;
+                let target = tc.type_name.as_ref().and_then(|t| {
+                    t.names.iter().rev().find_map(|n| match n.node.as_ref() {
+                        Some(N::String(s)) => Some(s.sval.clone()),
+                        _ => None,
+                    })
+                })?;
+                let ops = crate::pg_casts::explicit_cast_cost(
+                    crate::pgtypes::oid_of_type_text(ty)?,
+                    crate::pgtypes::oid_of_type_text(&target)?,
+                )?;
+                Some((u32::try_from(ops).ok()?, true, None, false))
+            }
             N::AExpr(e) if e.kind == AExprKind::AexprOp as i32 => {
                 let op = match e.name.last()?.node.as_ref()? {
                     N::String(s) => s.sval.as_str(),
@@ -4787,7 +4822,7 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
             return None;
         }
         // The column's side first, the operator commuted to match.
-        let ((_, _, bare, _), (_, _, _, float), op) = if l.1 {
+        let ((_, _, mut bare, _), (_, _, _, float), op) = if l.1 {
             (l, r, op)
         } else {
             let c = match op.as_str() {
@@ -4799,8 +4834,13 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
             };
             (r, l, c.to_string())
         };
+        // A float constant against an integer column casts the column to
+        // `numeric` (`int4_numeric`, a FuncExpr of `procost` 1): an
+        // operator more, and the column no longer bare (RP-2137).
+        let mut cast = 0;
         if float && bare.is_some_and(|i| matches!(columns[i].1, "int2" | "int4" | "int8")) {
-            return None;
+            cast = 1;
+            bare = None;
         }
         let kind = match (op.as_str(), bare) {
             ("=", _) => SeriesCmp::Eq { negated: false },
@@ -4816,7 +4856,7 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
             ("<" | "<=" | ">" | ">=", None) => SeriesCmp::Ineq,
             _ => return None,
         };
-        Some((l.0 + r.0 + 1, kind))
+        Some((l.0 + r.0 + 1 + cast, kind))
     }
     fn arms(
         n: &pg_query::protobuf::Node,
@@ -4837,6 +4877,7 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
         out.push(c);
         Some(ops)
     }
+    let w = &between_desugared(w);
     let mut conj = Vec::new();
     fn flatten<'a>(n: &'a pg_query::protobuf::Node, out: &mut Vec<&'a pg_query::protobuf::Node>) {
         if let Some(N::BoolExpr(b)) = n.node.as_ref() {
@@ -4857,6 +4898,70 @@ fn no_stats_qual(w: &pg_query::protobuf::Node, columns: &[(&str, &str)]) -> Opti
         conjuncts.push(a);
     }
     Some(SeriesQual { ops, conjuncts })
+}
+
+/// `w` with each `[NOT] BETWEEN` the AND (OR) of its two comparisons, as
+/// `transformAExprBetween` builds it; a SYMMETRIC one is left as written.
+fn between_desugared(w: &pg_query::protobuf::Node) -> pg_query::protobuf::Node {
+    fn op(
+        name: &str,
+        l: &pg_query::protobuf::Node,
+        r: &pg_query::protobuf::Node,
+    ) -> pg_query::protobuf::Node {
+        pg_query::protobuf::Node {
+            node: Some(N::AExpr(Box::new(pg_query::protobuf::AExpr {
+                kind: AExprKind::AexprOp as i32,
+                name: vec![pg_query::protobuf::Node {
+                    node: Some(N::String(pg_query::protobuf::String {
+                        sval: name.to_string(),
+                    })),
+                }],
+                lexpr: Some(Box::new(l.clone())),
+                rexpr: Some(Box::new(r.clone())),
+                location: -1,
+            }))),
+        }
+    }
+    match w.node.as_ref() {
+        Some(N::BoolExpr(b)) => {
+            let mut b = b.clone();
+            b.args = b.args.iter().map(between_desugared).collect();
+            pg_query::protobuf::Node {
+                node: Some(N::BoolExpr(b)),
+            }
+        }
+        Some(N::AExpr(e))
+            if e.kind == AExprKind::AexprBetween as i32
+                || e.kind == AExprKind::AexprNotBetween as i32 =>
+        {
+            let (Some(x), Some(N::List(bounds))) = (
+                e.lexpr.as_deref(),
+                e.rexpr.as_deref().and_then(|r| r.node.as_ref()),
+            ) else {
+                return w.clone();
+            };
+            let [lo, hi] = bounds.items.as_slice() else {
+                return w.clone();
+            };
+            let (args, boolop) = if e.kind == AExprKind::AexprBetween as i32 {
+                (
+                    vec![op(">=", x, lo), op("<=", x, hi)],
+                    BoolExprType::AndExpr,
+                )
+            } else {
+                (vec![op("<", x, lo), op(">", x, hi)], BoolExprType::OrExpr)
+            };
+            pg_query::protobuf::Node {
+                node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                    xpr: None,
+                    boolop: boolop as i32,
+                    args,
+                    location: -1,
+                }))),
+            }
+        }
+        _ => w.clone(),
+    }
 }
 
 /// `CREATE [OR REPLACE] VIEW`.
@@ -15357,6 +15462,7 @@ fn plan_explain_statement_options(
         function_scan: None,
         function_scan_call: None,
         function_scan_where: None,
+        function_scan_builtin: None,
         semi_join: None,
         join_removals: Vec::new(),
         barrier_join: None,
@@ -15667,6 +15773,12 @@ fn plan_explain_statement_options(
             None => (None, None, None),
         },
         _ => (None, None, None),
+    };
+    options.function_scan_builtin = match &query {
+        N::SelectStmt(s) if options.function_scan.is_some() => {
+            explain_function_call(s).and_then(|f| func_join::builtin_scan(f, params))
+        }
+        _ => None,
     };
     options.sort_keys = match &query {
         N::SelectStmt(s) => match s.from_clause.as_slice() {
@@ -63294,6 +63406,51 @@ type SeriesScan = (Option<String>, Option<String>);
 /// its WHERE.
 type FunctionScanParts = (String, (String, usize), Option<Box<FunctionScanWhere>>);
 
+/// Each unqualified `ColumnRef` of `from` in `node` renamed `to`.
+fn rename_bare_column(node: &mut pg_query::protobuf::Node, from: &str, to: &str) {
+    // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
+    // outlives the loop; each name is changed in place and no node the
+    // walk listed is freed.
+    let Some(inner) = node.node.as_mut() else {
+        return;
+    };
+    unsafe {
+        for (n, _, _) in inner.nodes_mut() {
+            if let pg_query::NodeMut::ColumnRef(c) = n {
+                if let [f] = (*c).fields.as_mut_slice() {
+                    if let Some(N::String(s)) = f.node.as_mut() {
+                        if s.sval == from {
+                            s.sval = to.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The one call of [`explain_function_scan`]'s FROM function.
+fn explain_function_call(
+    s: &pg_query::protobuf::SelectStmt,
+) -> Option<&pg_query::protobuf::FuncCall> {
+    let [item] = s.from_clause.as_slice() else {
+        return None;
+    };
+    let Some(N::RangeFunction(rf)) = item.node.as_ref() else {
+        return None;
+    };
+    let [call] = rf.functions.as_slice() else {
+        return None;
+    };
+    let Some(N::List(l)) = call.node.as_ref() else {
+        return None;
+    };
+    match l.items.first().and_then(|n| n.node.as_ref()) {
+        Some(N::FuncCall(f)) => Some(f),
+        _ => None,
+    }
+}
+
 fn explain_function_scan(s: &pg_query::protobuf::SelectStmt) -> Option<FunctionScanParts> {
     let [item] = s.from_clause.as_slice() else {
         return None;
@@ -63404,10 +63561,12 @@ fn explain_series_scan(
             })
         }
     };
-    let qual = s
-        .where_clause
-        .as_deref()
-        .and_then(|w| series_qual(w, &column));
+    let qual = s.where_clause.as_deref().and_then(|w| {
+        // The series' own type: an integer one's `int4`, whose
+        // comparison with a float constant is a cast (RP-2137).
+        let ty = non_integer_series_kind(f).unwrap_or("int4");
+        no_stats_qual(w, &[(column.as_str(), ty)])
+    });
     Some(((alias, filter), qual))
 }
 
@@ -63802,12 +63961,16 @@ mod rp1735_cte_scan_qual {
     }
 
     /// An integer column compared with a float constant is cast to
-    /// `numeric`: not modelled. Another relation's column is not either.
+    /// `numeric` (RP-2137): PostgreSQL 15.20, the CTE of 1,000 rows,
+    /// `a = 1.5` keeps 5 rows at 40.00 to `a = 1`'s 37.50, the cast one
+    /// operator more. Another relation's column is not modelled.
     #[test]
-    fn a_cast_column_or_an_unknown_one_is_not_modelled() {
-        assert_eq!(qual("a = 1.5"), None);
+    fn a_cast_column_is_charged_and_an_unknown_one_is_not_modelled() {
+        let cast = qual("a = 1.5").unwrap();
+        assert_eq!(cast.ops, 2);
+        assert!((cast.selectivity(1000.0) * 1000.0 - 5.0).abs() < 1e-9);
+        assert_eq!(qual("a = 1").unwrap().ops, 1);
         assert_eq!(qual("z = 1"), None);
-        assert!(qual("a = 1").is_some());
     }
 }
 

@@ -3308,21 +3308,6 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_scan_initplan_under_analyze
       Backlog-ID: RP-2131
 
-- [ ] **EXPLAIN of a FROM function answered at plan time prints no
-      Filter, priced at zeros.** `explain (costs off) select * from
-      unnest(array[1,2]) u where u = 2` prints `Function Scan on unnest u`
-      alone, and `jsonb_array_elements('[1,2]') j where j::text = '1'`
-      likewise; PostgreSQL 15.20 prints `Filter: (u = 2)` and `Filter:
-      ((value)::text = '1'::text)`. Even with no WHERE, `explain select *
-      from unnest(array[1,2]) u` is `(cost=0.00..0.00 rows=0 width=0)`
-      where PostgreSQL prints `(cost=0.00..0.02 rows=2 width=4)`: the
-      function's rows are a VALUES list under a Subquery Scan renamed to
-      the Function Scan (RP-475, `explain::attach_function_scan`), whose
-      filter and estimate are not carried over. Found while working
-      RP-2131.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_answered_at_plan_time_draws_its_filter
-      Backlog-ID: RP-2137
-
 - [ ] **EXPLAIN puts a WHERE that reads no column in the scan's Filter,
       not a gating Result.** `explain (costs off) select * from
       generate_series(1,3) g where now() is not null` prints `Filter:

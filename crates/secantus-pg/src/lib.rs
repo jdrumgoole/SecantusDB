@@ -18300,6 +18300,7 @@ impl PgHandler {
         shown: &str,
         (name, nargs): &(String, usize),
         filter: Option<&secantus_pgplan::FunctionScanWhere>,
+        builtin: Option<&secantus_pgplan::func_join::BuiltinScan>,
     ) -> PgWireResult<()> {
         const CPU_OPERATOR_COST: f64 = 0.0025;
         let Some(node) = explain::find_node(tree, shown) else {
@@ -18310,15 +18311,42 @@ impl PgHandler {
             .iter()
             .filter(|d| d.get_str("name") == Ok(name.as_str()))
             .collect();
-        let doc = match named.as_slice() {
-            [d] => *d,
-            _ => match named
+        let found = match named.as_slice() {
+            [d] => Some(*d),
+            _ => named
                 .iter()
                 .find(|d| user_fn_of(d).arg_types.len() == *nargs)
-            {
-                Some(d) => *d,
-                None => return Ok(()),
-            },
+                .copied(),
+        };
+        let Some(doc) = found else {
+            // A built-in set-returning function (RP-2137): its `procost`,
+            // its support function's or `prorows`' rows, its result
+            // columns' widths.
+            let Some(b) = builtin else {
+                return Ok(());
+            };
+            let width = if b.columns.is_empty() {
+                scan_estimate::type_width(&b.return_type, -1)
+            } else {
+                b.columns
+                    .iter()
+                    .map(|(_, t)| scan_estimate::type_width(t, -1))
+                    .sum()
+            };
+            let startup = b.cost * CPU_OPERATOR_COST;
+            let (mut per_row, mut out_rows) = (secantus_pgplan::costsize::CPU_TUPLE_COST, b.rows);
+            if let Some((text, qual)) = filter.and_then(|w| w.filter(&b.columns, &b.return_type)) {
+                if !node.details.iter().any(|(k, _)| k == "Filter") {
+                    node.details.push(("Filter".into(), text));
+                }
+                let Some(q) = qual else {
+                    return Ok(());
+                };
+                per_row += CPU_OPERATOR_COST * f64::from(q.ops);
+                out_rows = scan_estimate::clamp_rows(b.rows * q.selectivity(b.rows));
+            }
+            node.estimate = Some((startup, startup + per_row * b.rows, out_rows, width));
+            return Ok(());
         };
         let f = user_fn_of(doc);
         let width = if f.columns.is_empty() {
@@ -58500,6 +58528,7 @@ impl PgHandler {
                         shown,
                         call,
                         options.function_scan_where.as_deref(),
+                        options.function_scan_builtin.as_ref(),
                     )?;
                 }
                 // Its scan returns the relation's target list beneath the
