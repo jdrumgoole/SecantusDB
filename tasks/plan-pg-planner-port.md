@@ -964,6 +964,24 @@ Closes RP-1815.
   unpriced; and VERBOSE over a BitmapOr prints its quals unqualified, an
   arm being part of a conjunct.
 
+**PR 35 (2026-12-25): an IN list of arrays is the OR of its
+comparisons.** Closes RP-1816.
+- `transformAExprIn` builds a ScalarArrayOpExpr only over the members'
+  array type, and an array type has none, so an array column's `IN` list
+  is the OR of its `=`s, a `NOT IN` the AND of its `<>`s, one member its
+  comparison alone. EXPLAIN's statement is rewritten so before anything
+  reads it (`in_lists_of_arrays_as_ors`), and every later step sees the
+  OR written out, already PostgreSQL's: a BitmapOr with an arm per member,
+  a NULL member folded, a NOT IN with one a `false` gate. The two forms are
+  one expression in PostgreSQL, so EXPLAIN ANALYZE returns the same rows.
+- Seen by its probes and left, each showing with the OR written out or with
+  a scalar key too: EXPLAIN ANALYZE of a BitmapOr over an array column
+  prints no `Heap Blocks` and no actual rows on its bitmap nodes, since the
+  executor reads an array comparison per row by Seq Scan (RP-733), where a
+  scalar key's is right; VERBOSE over a BitmapOr prints its quals
+  unqualified (PR 34); and `EXPLAIN EXECUTE` of a prepared statement is
+  refused for any key.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
