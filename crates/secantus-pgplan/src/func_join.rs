@@ -616,6 +616,11 @@ pub struct BuiltinScan {
     pub return_type: String,
 }
 
+/// The name of a plain call to a built-in, as [`builtin_scan`] reads it.
+pub(crate) fn func_name_of(f: &pg_query::protobuf::FuncCall) -> Option<String> {
+    plain_call(f)
+}
+
 /// [`BuiltinScan`] of the FROM call `f`; `None` for one that is not a
 /// built-in returning a set, or whose result type is not resolved here.
 pub fn builtin_scan(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Option<BuiltinScan> {

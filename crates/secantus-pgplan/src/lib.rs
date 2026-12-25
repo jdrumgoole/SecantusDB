@@ -15829,6 +15829,17 @@ fn plan_explain_statement_options(
                         )
                     })
                 }),
+                // A FROM function's scan (RP-2064), its result the
+                // relation `<schema>.<function>`.
+                Some(N::RangeFunction(rf)) if !rf.lateral && !rf.ordinality && !rf.is_rowsfrom => {
+                    function_result_def(rf, params).and_then(|def| {
+                        ruleutils::explain_verbose_scan(
+                            s,
+                            &def,
+                            !options.init_plans.is_empty() || ruleutils::select_list_init_plans(),
+                        )
+                    })
+                }
                 _ => None,
             },
             _ => None,
@@ -15848,6 +15859,13 @@ fn plan_explain_statement_options(
                 [item] => match item.node.as_ref() {
                     Some(N::RangeVar(rv)) => {
                         lookup(&rv.relname).and_then(|def| ruleutils::explain_verbose_agg(s, &def))
+                    }
+                    // An aggregate over a FROM function (RP-2064).
+                    Some(N::RangeFunction(rf))
+                        if !rf.lateral && !rf.ordinality && !rf.is_rowsfrom =>
+                    {
+                        function_result_def(rf, params)
+                            .and_then(|def| ruleutils::explain_verbose_agg(s, &def))
                     }
                     _ => None,
                 },
@@ -63427,6 +63445,81 @@ fn rename_bare_column(node: &mut pg_query::protobuf::Node, from: &str, to: &str)
             }
         }
     }
+}
+
+/// A FROM function's result as a relation named `<schema>.<function>`
+/// (RP-2064), a built-in's schema `pg_catalog`: its OUT columns, or one
+/// column of its SETOF type named by the alias (else the function), each
+/// renamed by the alias's column list in order
+/// (`addRangeTableEntryForFunction`).
+fn function_result_def(
+    rf: &pg_query::protobuf::RangeFunction,
+    params: &[Bson],
+) -> Option<TableDef> {
+    let [f] = rf.functions.as_slice() else {
+        return None;
+    };
+    let Some(N::List(l)) = f.node.as_ref() else {
+        return None;
+    };
+    let Some(N::FuncCall(call)) = l.items.first().and_then(|n| n.node.as_ref()) else {
+        return None;
+    };
+    if !rf.coldeflist.is_empty() {
+        return None;
+    }
+    // A user function, in its own schema; else a built-in, in
+    // `pg_catalog`. A temporary one's schema is the session's `pg_temp_<n>`,
+    // which this does not model.
+    let user = func_name(call).and_then(|n| correlated::user_function_for(&n, &call.args));
+    let (schema, name, columns, return_type) = match user {
+        Some(u) if u.name.starts_with("pg_temp.") => return None,
+        Some(u) => {
+            let bare = u.name.rsplit('.').next().unwrap_or(&u.name).to_string();
+            (u.schema, bare, u.columns, u.return_type)
+        }
+        None => {
+            let name = func_join::func_name_of(call)?;
+            let b = func_join::builtin_scan(call, params)?;
+            ("pg_catalog".to_string(), name, b.columns, b.return_type)
+        }
+    };
+    if columns.is_empty() && return_type == "record" {
+        return None;
+    }
+    let alias = rf.alias.as_ref();
+    let base: Vec<(String, String)> = if columns.is_empty() {
+        let n = alias.map_or_else(|| name.clone(), |a| a.aliasname.clone());
+        vec![(n, return_type)]
+    } else {
+        columns
+    };
+    let renamed: Vec<String> = alias
+        .map(|a| {
+            a.colnames
+                .iter()
+                .filter_map(|n| match n.node.as_ref() {
+                    Some(N::String(s)) => Some(s.sval.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let columns = base
+        .into_iter()
+        .enumerate()
+        .map(|(i, (n, t))| {
+            let n = renamed.get(i).cloned().unwrap_or(n);
+            secantus_pgcatalog::Column::new(&n, &t, false)
+        })
+        .collect();
+    // Keyed as a relation is: one in `public` by its bare name.
+    let key = if schema == "public" {
+        name
+    } else {
+        format!("{schema}.{name}")
+    };
+    Some(TableDef::new(&key, columns))
 }
 
 /// The one call of [`explain_function_scan`]'s FROM function.

@@ -3439,15 +3439,6 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_a_from_less_limit
       Backlog-ID: RP-2063
 
-- [ ] **EXPLAIN VERBOSE of a FROM function names it bare, with no Output
-      or Function Call.** `explain (verbose, costs off) select 1 from
-      generate_series(1,2)` prints `Function Scan on generate_series`;
-      PostgreSQL (15.20) prints `Function Scan on
-      pg_catalog.generate_series` with `Output: 1` and `Function Call:
-      generate_series(1, 2)`. Found while working RP-1744.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_function_scan
-      Backlog-ID: RP-2064
-
 - [ ] **EXPLAIN draws no SubPlan for a correlated scalar subquery in the
       select list.** `explain (costs off) select (select max(a) from k
       where k.a = e.a) from e` and `select a, (select b from k where k.a =

@@ -636,9 +636,9 @@ def test_a_from_less_limit(query: str, expected: list[str], rust_pg: Any) -> Non
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2064")
+@pytest.mark.backlog_fixed("RP-2064")
 def test_verbose_function_scan(rust_pg: Any) -> None:
-    """The scan is `Function Scan on generate_series`, with no schema, no
+    """The scan was `Function Scan on generate_series`, with no schema, no
     Output and no Function Call (RP-2064)."""
     assert _plan(rust_pg, "explain (verbose, costs off) select 1 from generate_series(1,2)") == [
         "Function Scan on pg_catalog.generate_series",

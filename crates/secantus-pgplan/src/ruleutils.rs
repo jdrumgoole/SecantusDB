@@ -11052,6 +11052,9 @@ pub struct VerboseScan {
     /// RP-1060): the target lists are prefixed too (`show_plan_tlist`'s
     /// `useprefix`), and so are the plain plan's sort keys.
     pub prefixed: bool,
+    /// A Function Scan's `Function Call` (`show_expression` of its
+    /// function, RP-2064); `None` for a relation's scan.
+    pub function_call: Option<String>,
 }
 
 /// An ORDER BY key over a COLLATE or a relabelling cast, as each part of
@@ -11081,11 +11084,26 @@ pub fn explain_verbose_scan(
     let [item] = s.from_clause.as_slice() else {
         return None;
     };
-    let Some(N::RangeVar(rv)) = item.node.as_ref() else {
-        return None;
+    // A FROM function's scan (RP-2064): `def` is its result, named by its
+    // schema and function, and its call prints as its `Function Call`.
+    let (alias, call) = match item.node.as_ref() {
+        Some(N::RangeVar(rv)) => (rv.alias.as_ref().map(|a| a.aliasname.clone()), None),
+        Some(N::RangeFunction(rf)) => {
+            let [f] = rf.functions.as_slice() else {
+                return None;
+            };
+            let Some(N::List(l)) = f.node.as_ref() else {
+                return None;
+            };
+            (
+                rf.alias.as_ref().map(|a| a.aliasname.clone()),
+                Some(l.items.first()?.clone()),
+            )
+        }
+        _ => return None,
     };
     let (schema, bare) = crate::schemas::relation_namespace(&def.name);
-    let alias = rv.alias.as_ref().map(|a| a.aliasname.clone());
+    let alias = alias.filter(|a| call.is_none() || *a != bare);
     let refname = alias.clone().unwrap_or_else(|| bare.clone());
     let none_lookup = |_: &str| None;
     let none_views = |_: &str| None;
@@ -11223,8 +11241,29 @@ pub fn explain_verbose_scan(
         qd.expr(key)?;
         sort_exprs.push((u.buf, qd.buf));
     }
+    let function_call = match &call {
+        Some(c) => {
+            let mut p = printer(true);
+            // A user function's set-returning call, which no expression
+            // prints (`get_func_expr`): unqualified, as `public` is visible.
+            let user = match c.node.as_ref() {
+                Some(N::FuncCall(f)) => crate::func_name(f)
+                    .and_then(|n| crate::correlated::user_function_for(&n, &f.args))
+                    .map(|u| (f, u)),
+                _ => None,
+            };
+            match user {
+                Some((f, u)) if u.schema == "public" => p.user_call(f, &u)?,
+                Some(_) => return None,
+                None => p.expr(c)?,
+            }
+            Some(p.buf)
+        }
+        None => None,
+    };
     let suffix = alias.map(|a| format!(" {}", q(&a))).unwrap_or_default();
     Some(VerboseScan {
+        function_call,
         relation: format!("{}.{}{suffix}", q(&schema), q(&bare)),
         plain: format!("{}{suffix}", q(&bare)),
         output,
