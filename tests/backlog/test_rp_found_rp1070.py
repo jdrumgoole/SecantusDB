@@ -718,7 +718,7 @@ def test_explain_orders_an_array_equality_after_a_filter(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1815")
+@pytest.mark.backlog_fixed("RP-1815")
 def test_explain_prices_an_aggregate_over_an_array_key(dsn: str) -> None:
     """An Aggregate over an indexed array's `=` is priced over its Bitmap
     Heap Scan, with no Subquery Scan between."""
@@ -733,7 +733,7 @@ def test_explain_prices_an_aggregate_over_an_array_key(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1815")
+@pytest.mark.backlog_fixed("RP-1815")
 def test_explain_prices_a_sort_over_an_array_key(dsn: str) -> None:
     """A Sort over an indexed array's `=` ANDed with a filter is priced."""
     plan = _explain(

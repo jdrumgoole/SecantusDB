@@ -15854,11 +15854,28 @@ fn plan_explain_statement_options(
         _ => None,
     };
     cancel::check()?;
+    // An array column's comparison with a constant runs per row, by
+    // `array_cmp`, which no filter expresses (RP-733); PostgreSQL plans it
+    // as any other column's clause, an index clause of the column's B-tree
+    // estimated by `eqsel` / `scalarineqsel` over its statistics. Planned
+    // and not run, a WHERE that lowers whole with them as filters is that
+    // filter, so a Sort, Limit or Aggregate over the scan is planned as
+    // over any other WHERE, the FROM subquery the residual needed gone as
+    // `pull_up_simple_subquery` merges it (RP-1815). Under ANALYZE the
+    // statement runs as written.
+    let as_filters = !options.analyze
+        && options
+            .scan_array_cmp_filter
+            .as_ref()
+            .is_some_and(|(_, whole)| *whole);
     // Without ANALYZE the statement is planned and not run.
     let mut inner = if options.analyze {
         plan_node(query, lookup, params)?
     } else {
-        planning_without_running(|| plan_node(query, lookup, params))?
+        planning_without_running(|| {
+            let _filters = as_filters.then(ArrayCompareAsFilter::set);
+            plan_node(query, lookup, params)
+        })?
     };
     match (&mut inner, &result_tlist) {
         (Statement::SelectConstant(sc), Some(tlist)) => sc.output = result_output(tlist, sc),
