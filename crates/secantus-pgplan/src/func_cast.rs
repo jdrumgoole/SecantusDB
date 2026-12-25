@@ -15,10 +15,24 @@ use super::*;
 /// The numeric-literal "trailing junk" check, over the SQL text: strings,
 /// quoted identifiers, dollar quotes, comments and `$n` parameters skipped.
 pub(crate) fn check_numeric_junk(sql: &str) -> Result<()> {
-    let b: Vec<char> = sql.chars().collect();
+    // A cancellation point every 65,536 characters copied, and as many
+    // steps of the scan: over a statement of megabytes each was a stretch a
+    // cancel waited out (RP-303).
+    let mut b: Vec<char> = Vec::with_capacity(sql.len());
+    for c in sql.chars() {
+        if b.len() % (1 << 16) == (1 << 16) - 1 {
+            crate::cancel::check()?;
+        }
+        b.push(c);
+    }
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || (c as u32) > 127;
     let mut i = 0;
+    let mut steps = 0u32;
     while i < b.len() {
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(1 << 16) {
+            crate::cancel::check()?;
+        }
         let c = b[i];
         match c {
             '\'' | '"' => {

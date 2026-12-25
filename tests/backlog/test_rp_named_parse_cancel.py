@@ -141,7 +141,7 @@ def test_a_cancel_while_a_named_parse_records_its_statement_is_the_parses_57014(
 
 
 @pytest.mark.backlog_fixed("RP-303")
-def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any) -> None:
+def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any, rust_pg: Any) -> None:
     """PostgreSQL 15.19 answers a cancelled Parse about 0.015 s after the
     cancel is sent, wherever in the Parse it lands. Here the named record's
     describe of a FROM-less EXPLAIN deparsed the select list for a VERBOSE
@@ -149,7 +149,13 @@ def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any) -> None
     point: a cancel landing in it waited up to 1.16 s (a debug build, 400,000
     items, measured 2026-12-19), and the test above, which aims at the middle
     of its window, met it on a CI runner (0.61 s). Each cancel here lands
-    deeper into the named Parse."""
+    deeper into the named Parse.
+
+    The planner's passes between two cancellation points are what a cancel
+    waits out, and each is a share of the Parse: 0.71 s at 80% of a 12.84 s
+    Parse on a CI runner (2026-12-25), where the longest of them was 3.8%
+    of it. A miss prints the server's cancel trace from the cancel on,
+    which names the two checks the wait fell between."""
     pgconn = pg.pgconn
     size = 400_000
     n = 1_000
@@ -162,6 +168,7 @@ def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any) -> None
 
     def cancel() -> None:
         sent["at"] = time.monotonic()
+        sent["wall"] = time.time()
         pg.cancel()
 
     for i, depth in enumerate((0.6, 0.8, 0.92)):
@@ -175,7 +182,10 @@ def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any) -> None
         if result.status == pq.ExecStatus.FATAL_ERROR:
             assert result.error_field(pq.DiagnosticField.SQLSTATE) == b"57014"
             if took >= 0.5:
-                late.append(f"{depth:.0%} of {named:.2f}s: honoured {took:.2f}s after it was sent")
+                late.append(
+                    f"{depth:.0%} of {named:.2f}s: honoured {took:.2f}s after it was sent"
+                    + cancel_trace_window(rust_pg, sent["wall"], sent["wall"] + took)
+                )
         else:
             # The Parse answered first, which only a cancel that left too
             # late to reach it may let it do.
@@ -186,4 +196,4 @@ def test_a_cancel_late_in_a_named_parse_is_honoured_as_promptly(pg: Any) -> None
         # A cancel that met no statement must not cancel the next trial's.
         time.sleep(0.5)
         pgconn.exec_(b"select 1")
-    assert not late, late
+    assert not late, "\n".join(late)
