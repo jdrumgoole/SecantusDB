@@ -8164,7 +8164,10 @@ pub(crate) fn attach_verbose(
         }
         keys.push(col.to_string());
     }
-    if !is_scan_name(&n.name) || !n.children.is_empty() || !n.name.ends_with(&plain) {
+    if !is_scan_name(&n.name)
+        || !(n.children.is_empty() || over_one_bitmap_index(n))
+        || !n.name.ends_with(&plain)
+    {
         return;
     }
     // Each entry unqualified, and as it prints: prefixed when the range
@@ -8235,7 +8238,21 @@ pub(crate) fn attach_verbose(
     };
     root.name = format!("{head} on {}", v.relation);
     prefix_quals(root, &v.quals);
+    for index_scan in &mut root.children {
+        prefix_quals(index_scan, &v.quals);
+    }
     root.details.insert(0, ("Output".into(), output.join(", ")));
+}
+
+/// A Bitmap Heap Scan over a single Bitmap Index Scan. Under VERBOSE the
+/// heap scan prints its target list and its quals prefixed, and the
+/// index scan, which returns no tuples, its Index Cond prefixed
+/// (`show_scan_qual`). A BitmapAnd's or BitmapOr's arm is an arm of a
+/// conjunct, which is not one of the quals [`prefix_quals`] knows.
+fn over_one_bitmap_index(n: &PlanNode) -> bool {
+    n.name.starts_with("Bitmap Heap Scan on ")
+        && matches!(n.children.as_slice(), [index]
+            if index.name.starts_with("Bitmap Index Scan on ") && index.children.is_empty())
 }
 
 /// `EXPLAIN VERBOSE` of an aggregate over one relation (RP-1152): the
@@ -8319,9 +8336,21 @@ pub(crate) fn attach_verbose_agg(
     };
     let scan = &n.children[0];
     let plain = format!(" on {}", v.scan.plain);
-    if !is_scan_name(&scan.name) || !scan.children.is_empty() || !scan.name.ends_with(&plain) {
+    let bitmap = over_one_bitmap_index(scan);
+    if !is_scan_name(&scan.name)
+        || !(scan.children.is_empty() || bitmap)
+        || !scan.name.ends_with(&plain)
+    {
         return;
     }
+    // A bitmap scan whose path target is empty keeps it so
+    // (`use_physical_tlist`), which lets the executor skip heap fetches:
+    // it prints no Output.
+    let empty_target = match (&v.scan_output, &v.group_input) {
+        (None, Some(input)) => bitmap && input.is_empty(),
+        (None, None) if bitmap => return,
+        _ => false,
+    };
     let scan_output = match &v.scan_output {
         Some(out) => out.clone(),
         None => match scan
@@ -8372,8 +8401,13 @@ pub(crate) fn attach_verbose_agg(
     };
     scan.name = format!("{head} on {}", v.scan.relation);
     prefix_quals(scan, &v.scan.quals);
-    scan.details
-        .insert(0, ("Output".into(), scan_output.join(", ")));
+    for index_scan in &mut scan.children {
+        prefix_quals(index_scan, &v.scan.quals);
+    }
+    if !empty_target {
+        scan.details
+            .insert(0, ("Output".into(), scan_output.join(", ")));
+    }
 }
 
 /// A key list read key by key from its start, each key the plain form of

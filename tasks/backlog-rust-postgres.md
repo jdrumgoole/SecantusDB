@@ -4572,20 +4572,6 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       in its bin. Only the plan differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_range_under_an_icu_collation
       Backlog-ID: RP-1806
-- [ ] **OPEN -- EXPLAIN does not price a Sort or Aggregate over an
-      indexed array's `=`.** Over `t int[]` with a B-tree index, 2,000
-      analysed rows `array[i%100, 1]`, `select count(*) ... where t =
-      array[1, 1]` is an Aggregate (`cost=22.63..22.64`) over a Bitmap
-      Heap Scan on 15.20, and `... and b < 500 order by b` a Sort
-      (`cost=22.68..22.69 rows=5`) over one. Here both are unpriced over
-      a Seq Scan, the Aggregate through a Subquery Scan, where the same
-      WHERE alone is priced as 15.20's Bitmap Heap Scan (RP-1501). Not
-      yet traced; an array comparison is evaluated per row
-      (`array_compare_is_per_row`), the likely place to start. A scalar
-      `int` key's Sort and Aggregate are priced. Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_aggregate_over_an_array_key
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_sort_over_an_array_key
-      Backlog-ID: RP-1815
 - [ ] **OPEN -- An `IN` list of arrays is one Bitmap Index Scan, not a
       BitmapOr.** Over the same indexed `t int[]`, `t in (array[1, 1],
       array[2, 1])` is an `OR` of two `=` on 15.20 (`transformAExprIn`

@@ -51,7 +51,15 @@ fn undrawn(options: &ExplainOptions) -> Option<&'static str> {
         (o.analyze, "ANALYZE"),
         (DEPTH.with(|d| d.get()) > 1, "an EXPLAIN inside another"),
         (o.scan_array_quals.is_some(), "an array qual"),
-        (o.scan_array_cmp_filter.is_some(), "an array comparison"),
+        // A WHERE that lowers whole with its array comparisons as filters
+        // is planned as that filter (`plan_explain`, RP-1815); one with a
+        // conjunct that lowers no way is not.
+        (
+            o.scan_array_cmp_filter
+                .as_ref()
+                .is_some_and(|(_, whole)| !*whole),
+            "an array comparison beside a conjunct no filter lowers",
+        ),
         (!o.bpchar_bounds.is_empty(), "a bpchar bound"),
         (!o.subquery_quals.is_empty(), "a subquery qual"),
         (o.nullable_gate.is_some(), "a nullable side's gate"),

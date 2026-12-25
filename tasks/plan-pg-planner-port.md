@@ -940,6 +940,30 @@ RP-1818.
   where PostgreSQL hashes it; and `t = t` over an array column is not
   `t IS NOT NULL` (`MERGEJOINABLE_EQ_TYPES` holds no array type).
 
+**PR 34 (2026-12-25): a node over an array comparison is planned.**
+Closes RP-1815.
+- An array column's comparison with a constant runs per row, by
+  `array_cmp` (RP-733). A plain EXPLAIN lowers a WHERE that lowers whole
+  with its array comparisons as filters (`ArrayCompareAsFilter`) to that
+  filter, which the estimate already read for the bare scan (RP-1501).
+  The port then routes the statement as any other, so a Sort or Limit over
+  the scan is the port's, and an Aggregate loses the FROM subquery the
+  residual needed, as `pull_up_simple_subquery` merges it. GROUP BY and
+  DISTINCT follow. The executor's statement is untouched, and EXPLAIN
+  ANALYZE runs it as written. As for the bare scan since RP-1501, EXPLAIN
+  prints the index plan while the executor reads by Seq Scan.
+- Found by its probes and fixed with it: under VERBOSE a Bitmap Heap Scan
+  over one Bitmap Index Scan printed no Output and its quals unqualified,
+  for any column. It prints its target list, the physical one under an
+  Aggregate unless it returns nothing (`use_physical_tlist` keeps a bitmap
+  scan's empty target), and both conditions prefixed.
+- Seen by its probes and left, each showing with no array comparison too:
+  `min` / `max` of an array column is an unpriced Aggregate where
+  PostgreSQL draws the min/max InitPlan, even with no WHERE; a join with a
+  WHERE that an index serves (`s join x on ... where s.t = 1`) is
+  unpriced; and VERBOSE over a BitmapOr prints its quals unqualified, an
+  arm being part of a conjunct.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
