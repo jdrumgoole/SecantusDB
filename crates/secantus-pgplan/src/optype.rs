@@ -2261,15 +2261,17 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
                     nonvars.push(item);
                 }
             }
+            crate::cancel::check()?;
             let target = match (e.lexpr.as_deref(), nonvars.len()) {
                 (Some(lexpr), n) if n > 1 => {
                     let mut parts = Vec::with_capacity(n + 1);
                     parts.push(lexpr);
                     parts.extend(nonvars.iter().copied());
-                    common_type(&parts, scope).map(crate::domain_base)
+                    common_type_cancellable(&parts, scope)?.map(crate::domain_base)
                 }
                 _ => Some(crate::domain_base(l.clone())),
             };
+            crate::cancel::check()?;
             if let Some(target) = target {
                 for (i, item) in nonvars.iter().enumerate() {
                     if i % 1024 == 1023 {
@@ -3843,24 +3845,51 @@ fn nth_output_type(
 /// The type several branches share: their known types agreeing (numbers
 /// meeting as numeric), untyped literals ignored.
 fn common_type(parts: &[&pg_query::protobuf::Node], scope: &Scope) -> Option<String> {
+    common_type_with(parts, scope, &|| Ok(())).unwrap_or_default()
+}
+
+/// [`common_type`] of a list long enough to plan for a noticeable time (an
+/// `IN` list's members): a cancellation point every 1,024 members, as the
+/// loops around its one caller have (RP-303).
+fn common_type_cancellable(
+    parts: &[&pg_query::protobuf::Node],
+    scope: &Scope,
+) -> Result<Option<String>> {
+    common_type_with(parts, scope, &crate::cancel::check)
+}
+
+fn common_type_with(
+    parts: &[&pg_query::protobuf::Node],
+    scope: &Scope,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<String>> {
     use pg_query::protobuf::a_const::Val;
     let mut out: Option<String> = None;
-    for p in parts {
+    for (i, p) in parts.iter().enumerate() {
+        if i % 1024 == 1023 {
+            check()?;
+        }
         let t = match p.node.as_ref() {
             Some(N::AConst(c)) if c.isnull || matches!(c.val, Some(Val::Sval(_))) => continue,
-            _ => operand_type(p, scope)?,
+            _ => match operand_type(p, scope) {
+                Some(t) => t,
+                None => return Ok(None),
+            },
         };
         out = Some(match out {
             None => t,
-            Some(o) => select_common(&o, &t)?,
+            Some(o) => match select_common(&o, &t) {
+                Some(common) => common,
+                None => return Ok(None),
+            },
         });
     }
     // Every input an untyped literal (or NULL): `select_common_type`
     // resolves them as text.
-    match out {
+    Ok(match out {
         None if !parts.is_empty() => Some("text".into()),
         out => out,
-    }
+    })
 }
 
 /// A bare column in HAVING that no FROM item (nor an enclosing query) has is

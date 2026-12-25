@@ -6264,8 +6264,11 @@ fn parse_tree(sql: &str) -> Result<std::sync::Arc<pg_query::protobuf::ParseResul
         LAST.with(|l| *l.borrow_mut() = Some((sql.to_string(), Arc::clone(&tree))));
         return Ok(tree);
     }
+    cancel::check()?;
     func_cast::check_numeric_junk(sql)?;
+    cancel::check()?;
     let tree = Arc::new(parse_guarded(sql)?.protobuf);
+    cancel::check()?;
     // A level of nesting costs at least a character of text (`- - - 1` is
     // the densest: a level every two), so a statement this short is several
     // times too small to reach the limit and is not walked to find out.
@@ -6273,6 +6276,7 @@ fn parse_tree(sql: &str) -> Result<std::sync::Arc<pg_query::protobuf::ParseResul
     if sql.len() > TOO_SHORT_TO_NEST {
         check_depth(&tree)?;
     }
+    cancel::check()?;
     // Bounded by text too: a tree costs about 160 bytes per byte of text
     // (a 1.2 MB statement holds 200 MB), so a count alone let a few large
     // statements pin gigabytes (measured: +200 MB resident per distinct
@@ -7649,6 +7653,8 @@ fn plan_query_node_inner(
         lookup,
         &params,
     )?;
+    // The statement's tree was freed as `plan_node` returned (RP-303).
+    cancel::check()?;
     if let Some(w) = write_domains {
         w.apply(&mut st);
     }
@@ -7756,16 +7762,27 @@ fn plan_node(
 ) -> Result<Statement> {
     // `checkTargetlistSize`, before any rewrite walks the list (RP-387).
     targetlist_size::check(&node, lookup)?;
+    // Each of these passes reads the whole statement, and a cancel cannot
+    // interrupt one: a cancellation point after each keeps a cancel's wait
+    // to one pass of a large statement, not all of them (RP-303).
+    cancel::check()?;
     let mut node = node;
     schemas::resolve_shadowed_calls(&mut node, lookup)?;
+    cancel::check()?;
     collation::citext_operators(&mut node, lookup)?;
+    cancel::check()?;
     refuse_qualified_builtins(&node)?;
+    cancel::check()?;
     refuse_named_args_to_unnamed_builtins(&node)?;
+    cancel::check()?;
     refuse_invisible_extension_functions(&node)?;
+    cancel::check()?;
     if let Some(st) = fdw::plan(&node, lookup, params)? {
         return Ok(st);
     }
+    cancel::check()?;
     fdw::refuse_foreign_access(&node, lookup)?;
+    cancel::check()?;
     // A write or ALTER over an inheritance parent reaches every descendant.
     if let Some((tag, nodes)) = inherit::per_table(&node)? {
         let statements = nodes
@@ -15237,20 +15254,29 @@ fn plan_explain_statement_options(
     // under every EXPLAIN form, ANALYZE included, ahead of an option's own
     // error (RP-419).
     let mut analysed = e.query.as_deref().and_then(|q| q.node.clone());
+    // A cancellation point around each copy and each comparison of the
+    // whole statement here: none can be interrupted, and with a
+    // 400,000-item list three of them ran back to back (RP-303).
+    cancel::check()?;
     if let Some(q) = analysed.as_mut() {
         analysis_refusals(q, lookup, params)?;
     }
+    cancel::check()?;
     // An uncorrelated scalar subquery of the select list is an InitPlan,
     // numbered ahead of the quals' (RP-1332): the statement is planned with
     // each one's output parameter in its place. Under ANALYZE that plan is
     // drawn too, and the statement runs as written ([`plan_explain_run`],
     // RP-1742).
     if let Some(mut lifted) = analysed.clone() {
+        cancel::check()?;
         let targets =
             initplan::target_init_plans(&mut lifted, lookup, params, explain_analyzes(e))?;
+        cancel::check()?;
         // Or a FROM-less WHERE folded to `false` with its sublinks
         // (RP-2131).
-        if !targets.is_empty() || Some(&lifted) != analysed.as_ref() {
+        let changed = !targets.is_empty() || Some(&lifted) != analysed.as_ref();
+        cancel::check()?;
+        if changed {
             let mut alt = e.clone();
             alt.query = Some(Box::new(pg_query::protobuf::Node { node: Some(lifted) }));
             let subplans = initplan::subplans(&targets);
@@ -15439,6 +15465,7 @@ fn plan_explain_statement_options(
     }
     cancel::check()?;
     subquery_pullup::pull_up_simple_subquery(&mut query, lookup)?;
+    cancel::check()?;
     // So is a view, a CTE or a subquery that is a JOIN's side, before any
     // join is planned or removed (RP-1157). Under ANALYZE the statement
     // runs as written.
@@ -15471,6 +15498,7 @@ fn plan_explain_statement_options(
     // indexes, decides. Under ANALYZE the statement runs as written.
     if !options.analyze && options.modify_table.is_none() {
         let candidates = join_removal::candidates(&query, lookup);
+        cancel::check()?;
         // One to a single row goes first, and whatever the indexes say:
         // `remove_useless_result_rtes` runs before any join is planned
         // (RP-1106).
@@ -15511,6 +15539,7 @@ fn plan_explain_statement_options(
             });
         }
     }
+    cancel::check()?;
     // A join to a `security_barrier` view, which is never pulled up: its
     // table stands for its subquery's path (RP-1326). Under ANALYZE the
     // statement runs as written.
@@ -15529,6 +15558,7 @@ fn plan_explain_statement_options(
             }));
         }
     }
+    cancel::check()?;
     // A `security_barrier` view read alone is the subquery it stays, the
     // WHERE pushed into it where its operators are leakproof (RP-1704).
     if !options.analyze && !options.verbose && options.modify_table.is_none() {
@@ -23836,22 +23866,55 @@ fn in_member_untyped(n: &pg_query::protobuf::Node) -> bool {
 /// for a row, a record or an array (`get_array_type`). `None` -- every
 /// member a plain `=` -- otherwise, and wherever a type cannot be told or
 /// the inputs share no category (`select_common_type` with no context).
+///
+/// A cancellation point every 1,024 members, as the loop that compares them
+/// has: typing a 400,000-member list was a stretch in which no cancel was
+/// seen (RP-303). An `Err` is that cancel, and nothing is memoised for it.
 fn in_list_common_type(
     e: &AExpr,
     items: &[pg_query::protobuf::Node],
     row_from: usize,
+) -> Result<Option<String>> {
+    let mut nonvars: Vec<&pg_query::protobuf::Node> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if i % 1024 == 1023 {
+            cancel::check()?;
+        }
+        if !in_member_has_var(item, row_from) {
+            nonvars.push(item);
+        }
+    }
+    let mut cut = None;
+    let common = in_list_common_type_of(e, &nonvars, &mut cut);
+    match cut {
+        Some(cancelled) => Err(cancelled),
+        None => Ok(common),
+    }
+}
+
+/// [`in_list_common_type`] over the members with no Var in them. `cut` is
+/// the cancel that stopped it part-way, when its answer means nothing.
+fn in_list_common_type_of(
+    e: &AExpr,
+    nonvars: &[&pg_query::protobuf::Node],
+    cut: &mut Option<Error>,
 ) -> Option<String> {
-    let nonvars: Vec<&pg_query::protobuf::Node> = items
-        .iter()
-        .filter(|item| !in_member_has_var(item, row_from))
-        .collect();
     if nonvars.len() < 2 {
         return None;
     }
     let lexpr = e.lexpr.as_deref()?;
     let mut typed: Vec<String> = Vec::new();
     let mut untyped = 0;
-    for n in std::iter::once(lexpr).chain(nonvars.iter().copied()) {
+    for (i, n) in std::iter::once(lexpr)
+        .chain(nonvars.iter().copied())
+        .enumerate()
+    {
+        if i % 1024 == 1023 {
+            if let Err(cancelled) = cancel::check() {
+                *cut = Some(cancelled);
+                return None;
+            }
+        }
         if in_member_untyped(n) {
             untyped += 1;
             continue;
@@ -29260,6 +29323,7 @@ fn resolve_sublinks_in_select(
     if let Some(split) = agg_hoist::split_for_outer_aggregates(s, lookup)? {
         *s = split;
     }
+    cancel::check()?;
     // The scoped body pushes this statement's CTEs once their own bodies are
     // resolved; whatever it pushed is popped here, on every exit.
     let depth = VISIBLE_CTES.with(|v| v.borrow().len());
@@ -29376,10 +29440,13 @@ fn resolve_sublinks_in_select_scoped(
         resolve_sublinks_in_from(item, i > 0, &from, lookup, params, run)?;
     }
 
+    cancel::check()?;
     // A FILTER holding a subquery, as the CASE argument it is equivalent to.
     filter_sublink::rewrite(s)?;
+    cancel::check()?;
     // `EXISTS` over one equality, as the uncorrelated `IN` it is.
     semijoin::rewrite(s, lookup);
+    cancel::check()?;
     for t in &mut s.target_list {
         if let Some(N::ResTarget(rt)) = t.node.as_mut() {
             resolve_sublinks_in_target(rt, lookup, params, run, outer)?;
@@ -56358,7 +56425,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             // operand is read as `bpchar` (RP-792). The rest, and every
             // member of a list with one such, are a plain `=` each.
             let row_from = correlated::row_params_from();
-            let common = expr_memo::in_list_type(e, || in_list_common_type(e, items, row_from));
+            let common = expr_memo::in_list_type(e, || in_list_common_type(e, items, row_from))?;
             for (i, item) in items.iter().enumerate() {
                 if i % 1024 == 1023 {
                     cancel::check()?;
