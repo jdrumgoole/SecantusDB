@@ -412,6 +412,15 @@ lives.
   block, whose later statements took 12 to 54 ms against the first's 5
   (job 157624939786). Loop the file on WSL2 with the server's own timing
   of each statement logged, to tell a stall in the server from the runner.
+  And `test_rp_windows_build.py::test_a_finished_session_leaves_no_memory_behind`
+  in `pg-oracle (backlog)`, which Phase 0 closed as retention (6 of 6,
+  flat from 4,500 sessions): it missed its 10,240 KB bound twice on
+  2026-12-25 (hand-off from Windows, where it passed both dispatches of
+  `psycopg-windows.yml` that day): 10,632 KB on a dependabot PR (job
+  160079264270) and 27,524 KB on PR #3971 (job 160253001373), whose diff
+  adds nothing a session allocates. 18 KB a session is near what RP-2123's
+  leak was on Windows, so measure the slope again on WSL2 at 1x, 4x and
+  16x the sessions on current `main` before calling it retention.
 - **L4. Durability on Linux under `--sync-on-commit` through
   `secantusd-mdb`** (RM-004): a droplet that can be hard-reset, as the
   PostgreSQL server's test did. WSL2 cannot stand in for a power cut.
