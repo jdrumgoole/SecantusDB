@@ -231,6 +231,23 @@ impl IndexShape {
         self.predicate.is_some() || self.computed.is_some()
     }
 
+    /// The columns a partial index's predicate reads, whether a storage
+    /// filter or a computed one; `None` where that cannot be told.
+    pub(crate) fn predicate_reads(&self) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.predicate {
+            crate::filter_fields(p, &mut out)?;
+        }
+        if let Some(e) = &self.computed {
+            let mut keys = std::collections::HashSet::new();
+            if !secantus_pgplan::joins::expr_reads(e, &mut keys) {
+                return None;
+            }
+            out.extend(keys);
+        }
+        Some(out)
+    }
+
     pub(crate) fn is_plain(&self) -> bool {
         self.predicate.is_none()
             && self.computed.is_none()

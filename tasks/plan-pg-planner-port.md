@@ -887,6 +887,38 @@ casts.** Closes RP-1933.
   a + 1`) is unpriced, and so is a join whose select list computes
   (`select e.a + 1 from e join e e2 on ...`).
 
+**PR 32 (2026-12-25): a partial index's predicate is proved through its
+operator.** Closes RP-1949.
+- `operator_predicate_proof` and `BT_implic_table`
+  (`crate::predtest`, `optimizer::predtest::constants_imply`): a
+  predicate conjunct is implied by a clause on its column whose
+  constants compare, under the column's operator family (`integer_ops`,
+  `float_ops` / `numeric_ops` by value, text under its collation), as the
+  table says. A ScalarArrayOpExpr of at most `MAX_SAOP_ARRAY_SIZE`
+  elements is the OR (`= ANY`) or AND (`<> ALL`) of its comparisons. A
+  clause the predicate implies is left out of the scan's quals and its
+  printed Filter (`indrestrictinfo`), by kind of qual.
+- Found by its probes and fixed with it: a partial index whose predicate
+  is computed (no storage filter expresses a text range under an ICU
+  collation) made `implied_partials` give up on its whole table, so a
+  `float8` or `numeric` partial index beside it was never weighed. A
+  predicate on no column the WHERE names is now skipped first, its columns
+  read from the computed predicate too (`IndexShape::predicate_reads`).
+- Seen by its probes and left, each outside this mechanism:
+  `canonicalize_qual`'s `process_duplicate_ors` folds `b = 'v1' or b =
+  'v1'` to `b = 'v1'` before any proof, and `(b = 'x' and a < 10) or (b =
+  'x' and a > 990)` to `b = 'x' AND (...)`; the planned and printed WHERE
+  keeps the OR, with full indexes too (`e2 where a = 5 or a = 5` prints a
+  Filter, not an Index Cond). RP-1949's own text cited `b = 'v1' or b =
+  'v1'` as an OR the proof should take: PostgreSQL never reaches the
+  proof with it. A BitmapOr over a partial index's arms
+  (`generate_bitmap_or_paths` / `build_paths_for_OR` with `indpred`) is
+  not built: `r where a > 900 or a > 950` is a Seq Scan. A cross-type
+  comparison on a table with a partial index (`r where a > 900.5`) is
+  unpriced, the storage router's index drawn, as on `main`. A partial
+  index with a computed predicate is never priced (`f where t > 'w9' and
+  a < 10`, an ICU text predicate).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
