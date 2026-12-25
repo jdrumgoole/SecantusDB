@@ -527,6 +527,16 @@ A line here is a finding one platform or server session cannot fix itself
   `test_groups_read_through_a_cursor_stage_load_in_buffers` and one more,
   12 against 13 and 157 against 158). Its third run passed. A count that
   depends on timing, at the boundary of a yield interval.
+- MongoDB server, Linux CI (`mdb-binary (backlog)`, run 51768153782 job
+  160038926011, 2026-12-25, on PR #3961, which changes only the PostgreSQL
+  server; found by the Mac's PostgreSQL session): RM-216's regression test
+  `tests/backlog/test_rm_216_current_op_fields.py::test_a_running_writes_row_counts_its_yields_and_delinquency`
+  REGRESSED, `'delinquencyInfo' is not in list` -- a running update's
+  currentOp row with `numYields` but no `delinquencyInfo`, against
+  mongod 8.2.12; the traceback does not say whose row. Another PR's run of
+  the same job at the same time (51767977081) passed it, and the rerun
+  passed: a ticket held past the 50 ms delinquency interval or not, so a
+  shape that depends on timing.
 
 ## 7. Decisions (Joe, 2026-12-20)
 
