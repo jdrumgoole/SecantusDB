@@ -6267,13 +6267,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 
 
 
-- [ ] **EXPLAIN EXECUTE of a prepared SELECT is refused.** After `prepare p(int)
-      as select b from t where a = $1`, `explain (costs off) execute p(5)`
-      is 0A000 `EXPLAIN of this statement is not supported yet`; 15.20
-      prints `Seq Scan on t` and `Filter: (a = 5)`.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_execute_prints_the_prepared_plan
-      Backlog-ID: RP-1594
-
 ## Found while working RP-1314 (2026-12-01)
 
 Measured on a private, freshly initdb'd PostgreSQL 15.20 cluster over the
