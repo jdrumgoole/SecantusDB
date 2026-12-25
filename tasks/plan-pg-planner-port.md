@@ -1047,6 +1047,18 @@ nondeterministic collation PR 37's probes left.
   bytes' and only coincided on single-case data.
 - Seen by its probes and left: as PR 37's -- ORDER BY, min/max, DML and
   joins over such a column.
+**PR 39 (2026-12-25): VERBOSE names a catalog's schema `pg_catalog`.**
+Closes RP-2007.
+- A catalog's storage key is its bare name, which `split_key` gives the
+  schema `public`, and `name_relations` and the VERBOSE scan target
+  (`verbose_scan`) both took it from there. A bare key naming a
+  `pg_catalog` relation is the catalog -- a `public` relation of the name
+  is keyed `public.name` (RP-1657) -- so `schemas::relation_namespace`
+  gives it `pg_catalog`, as `get_rel_namespace` does, and both read it.
+- Seen by its probes and left: a view over the catalogs (`pg_tables`,
+  `information_schema.tables`) scanned as one relation; an ORDER BY over
+  a catalog's index column sorts a Seq Scan, where 15.20 reads the index;
+  a DELETE from a catalog prints its target unqualified (RP-1990's).
 
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the

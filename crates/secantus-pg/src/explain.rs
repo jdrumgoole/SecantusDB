@@ -3310,7 +3310,7 @@ fn costs_text(n: &PlanNode) -> String {
 pub(crate) fn name_relations(n: &mut PlanNode, verbose: bool) {
     if let Some(i) = n.props.iter().position(|(k, _)| k == "Relation Name") {
         let key = n.props[i].1.clone();
-        let (schema, bare) = secantus_pgplan::schemas::split_key(&key);
+        let (schema, bare) = secantus_pgplan::schemas::relation_namespace(&key);
         let schema = if schema.starts_with("pg_temp_") {
             "pg_temp".to_string()
         } else {
