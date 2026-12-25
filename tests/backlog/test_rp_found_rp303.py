@@ -350,7 +350,7 @@ def test_a_function_scan_initplan_under_analyze(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2137")
+@pytest.mark.backlog_fixed("RP-2137")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [

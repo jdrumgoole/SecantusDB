@@ -1078,6 +1078,32 @@ Closes RP-1594.
   is replanned on every EXECUTE (`force_custom_plan`'s behaviour), and
   `pg_prepared_statements` reports fixed plan counts, where 15.20's
   `choose_custom_plan` moves to a generic plan after five custom ones.
+**PR 41 (2026-12-25): a built-in FROM function's scan is priced, its
+Filter drawn.** Closes RP-2137.
+- A built-in set-returning function answered at plan time is planned as
+  its rows' VALUES list, drawn as its Function Scan (RP-475), and priced
+  only when it was a user function. `func_join::builtin_scan` gives a
+  built-in's `cost_functionscan` inputs: its `procost` and rows from
+  `func_join::call` (its support function's -- an array's length -- else
+  `prorows`), and its result columns, `pg_proc`'s OUT parameters or its
+  SETOF type, a polymorphic one resolved from its argument
+  (`enforce_generic_type_consistency`); the server prices the scan from
+  it where no user function of the name matches.
+- A function whose result is one scalar names that column by its
+  relation's name too (its whole-row Var is the scalar): `j::text` is
+  `(value)::text`.
+- The no-statistics qual pricing shared with a series and a CTE Scan
+  charges a cast of a column (`cost_qual_eval` of the FuncExpr or
+  CoerceViaIO `find_coercion_pathway` builds), an integer column compared
+  with a float constant (`int4_numeric`, the column no longer bare), and
+  `[NOT] BETWEEN` as `transformAExprBetween` builds it. A series' column
+  is typed for it, so `g < 2.5` over an integer series is priced right.
+- Seen by its probes and left: BETWEEN SYMMETRIC (an OR of ANDs, which the
+  pricing does not model); WITH ORDINALITY and a multi-argument `unnest`
+  drawn as a WindowAgg or unpriced; `pg_get_keywords()` drawn as a Seq
+  Scan; a `generate_series` of timestamps drawn as a Values Scan; a
+  `generate_series` under a Sort and Limit unpriced; a CTE over a computed
+  text column unpriced.
 
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
