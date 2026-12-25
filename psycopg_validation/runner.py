@@ -256,7 +256,10 @@ def main() -> int:
     server_log = raw_out.with_suffix(".server.log")
     server_log.parent.mkdir(parents=True, exist_ok=True)
     log_file = server_log.open("wb")
-    daemon = subprocess.Popen(argv, stdout=log_file, stderr=subprocess.STDOUT)
+    # ... and which row each write conflict it answers 40001 was on, which
+    # the error itself cannot say (`storage_err`).
+    daemon_env = {**os.environ, "SECANTUS_PG_CONFLICT_LOG": "1"}
+    daemon = subprocess.Popen(argv, stdout=log_file, stderr=subprocess.STDOUT, env=daemon_env)
     log_file.close()
     try:
         _wait_for_listener(host, port)

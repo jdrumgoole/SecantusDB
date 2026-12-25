@@ -1171,41 +1171,6 @@ one beside it.
       Backlog-ID: RP-014
       Verify: none -- CI-runner timing flakes in psycopg's own suite on Linux
 
-- [ ] **OPEN — RUST pgserver on WINDOWS: a COPY between two connections
-      once failed 40001 (2026-10-25).** In the Windows psycopg gauge of
-      PR #2175 (run 40217508289, attempt 1), all three variants of
-      `tests/test_copy_async.py::test_copy_table_across` failed at once
-      with `SerializationFailure: could not serialize access due to
-      concurrent update`. The test creates a table with a serial primary
-      key and 20 random columns in each of two open transactions, then
-      copies one into the other. PostgreSQL never fails it, since the two
-      transactions write nothing in common. Every WiredTiger write conflict
-      reaches the client as this 40001 (`storage_err`), including a
-      transaction WiredTiger rolls back to relieve its cache. Batch 79's
-      run passed the test, and so did attempt 2 of the same commit (4846
-      passed). It did not reproduce locally on macOS: the test alone 90
-      times, under 60 seeds, with autovacuum waking every second, the whole
-      file under eight random orders, and a 4-thread stress of the same
-      pattern. One way this server raised that 40001 where PostgreSQL does
-      not was found and fixed in batch 82. A CREATE TABLE of a name another
-      open transaction was creating failed at once. PostgreSQL waits for the
-      other, then raises 23505 on `pg_type_typname_nsp_index` or goes on
-      (`tests/backlog/test_rp_batch82.py`). The test's two connections
-      create different names, though, so that does not explain this run.
-      The next step is the server's log from a failing Windows run: since
-      batch 81 the gauge keeps it
-      (`.validation/psycopg-raw-rust.server.log`, in the job's artifact).
-      It has not recurred since: the weekly Windows gauge passed on
-      2026-11-29 and 2026-12-13, and its two red runs between failed
-      building the wheel, before psycopg ran. Nor did it reproduce on
-      Windows 11 (2026-12-18): psycopg's `test_copy.py` and
-      `test_copy_async.py`, 224 tests a round, 25 rounds under 25
-      random orders against one debug `secantusd-pg` (5,600 tests, none
-      failed, no panic), and 500 rounds of the test's shape (two open
-      transactions, 20 random columns, COPY across) on a fresh store.
-      Backlog-ID: RP-268
-      Verify: none -- not reproduced outside one Windows CI run; no test fails on demand
-
 ## Found running the PostgreSQL server on Windows (2026-12-18, batch 3)
 
 - [ ] **A new session's first statement, and every session's first

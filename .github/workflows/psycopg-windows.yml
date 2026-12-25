@@ -314,6 +314,26 @@ jobs:
             "tests/test_rust_crash_kill_loop.py::test_pg_kill_loop" \
             -q -o addopts= -p no:cacheprovider --timeout 900 -rs
 
+      - name: A COPY between two open transactions, each write held in turn
+        # RP-268 was seen once, on this runner: all three variants of
+        # psycopg's test_copy_table_across failed 40001. Its interleavings
+        # are forced through the storage's test hook in
+        # crates/secantus-pg/tests/embedded.rs, and they run here, on the
+        # platform it was seen on (tasks/plan-final.md, W6 and decision D2
+        # b). One test thread: the hook is process-wide.
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RUSTFLAGS: -Ctarget-feature=+crt-static
+        run: |
+          set -euo pipefail
+          wt=$(ls -d "$PWD"/build/*/wt-build 2>/dev/null | head -1)
+          [ -f "$wt/include/wiredtiger.h" ] || { echo "::error::vendored WiredTiger not found under build/*/wt-build"; exit 1; }
+          export SECANTUS_WT_INCLUDE="$wt/include" SECANTUS_WT_LIB="$wt"
+          cd crates/secantus-pg
+          cargo test --locked --test embedded a_copy_between_two_open_transactions \
+            -- --test-threads=1 --nocapture
+
       # The regression tests fixed Rust PG backlog items became
       # (`backlog_fixed`, tests/backlog/), and the open items' gap tests:
       # about 8,600 tests that CI ran on Linux only (test.yml, the

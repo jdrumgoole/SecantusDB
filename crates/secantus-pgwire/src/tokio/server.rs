@@ -339,10 +339,18 @@ where
                                 let status = socket.transaction_status();
                                 send_ready_for_query(socket, status).await?
                             } else {
-                                // In the extended protocol (at least as
-                                // implemented by rust-postgres) we get a Sync
-                                // after the CopyDone, so we should let the
-                                // on_sync handler send the ReadyForQuery.
+                                // SecantusDB patch: the backend "reverts to
+                                // the command-processing mode it was in before
+                                // the COPY started" (protocol-flow, COPY
+                                // Operations), which here is the extended
+                                // protocol's: the Sync that follows CopyDone
+                                // (libpq's `PQputCopyEnd` and rust-postgres
+                                // both send one) is answered by `on_sync` with
+                                // ReadyForQuery. Left in CopyInProgress, where
+                                // a Sync is ignored as one sent DURING the
+                                // copy is, that Sync was dropped and the
+                                // client waited for ever.
+                                socket.set_state(PgWireConnectionState::ReadyForQuery);
                             }
                         }
                         err => return err,
