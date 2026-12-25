@@ -838,6 +838,13 @@ Closes RP-1961.
   not modelled: two record constants in one equivalence class are
   compared while planning, a `false` gate when unequal and `record_eq`'s
   error when a field pair cannot be compared.
+  A row cast to a composite was parenthesised and its literals untyped
+  (`coerce_record_to_complex`); a constant one now folds in a plan.
+- Seen by its probes and left, each outside this mechanism: a view whose
+  output is a row (`select row(a, b)::w2 from e`) is not pulled up, a
+  Subquery Scan where PostgreSQL scans `e`; and a pulled-up view's VERBOSE
+  Output prints its columns unqualified (`Output: a` for `e.a`), for any
+  view.
 
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the

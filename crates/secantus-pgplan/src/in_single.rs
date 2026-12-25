@@ -338,7 +338,7 @@ mod tests {
         // A row in a row is compared as a record.
         assert_eq!(
             rewritten("SELECT * FROM e WHERE ((a, b), c) = ((1, 2), 3)"),
-            "SELECT * FROM e WHERE (a, b) = (1, 2) AND c = 3"
+            "SELECT * FROM e WHERE (a, b) = (1, 2)::record AND c = 3"
         );
         // A row comparison as a column's value is a comparison of its own.
         assert_eq!(

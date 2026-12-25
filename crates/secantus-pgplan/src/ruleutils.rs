@@ -2249,6 +2249,49 @@ impl<'a> Printer<'a> {
                 if self.folded_const_cast(n, &target, typmod, &label)? {
                     return Some(());
                 }
+                // A row of constants cast to a composite is the Const of
+                // that type `eval_const_expressions` folds it to
+                // (`'(1,x)'::w`, RP-1961).
+                if let Some(N::RowExpr(r)) = arg.node.as_ref() {
+                    if let Some(Some(text)) = self.folded_record(r) {
+                        self.buf
+                            .push_str(&format!("{}::{label}", simple_quote_literal(&text)));
+                        return Some(());
+                    }
+                    // A RowExpr of an explicit cast prints its type after
+                    // it, unparenthesised (`get_rule_expr`'s
+                    // `COERCE_EXPLICIT_CAST`): `ROW(a, b)::w`.
+                    if target != "record" {
+                        // `coerce_record_to_complex` coerces each field
+                        // to its column's type: an untyped literal is a
+                        // Const of it (`ROW(1, 'x'::text)::w`).
+                        let fields = crate::user_composite_fields(&target)
+                            .filter(|f| f.len() == r.args.len());
+                        match fields {
+                            Some(fields) => {
+                                self.buf.push_str("ROW(");
+                                for (i, (x, (_, ty))) in r.args.iter().zip(&fields).enumerate() {
+                                    if i > 0 {
+                                        self.buf.push_str(", ");
+                                    }
+                                    let untyped = matches!(
+                                        x.node.as_ref(),
+                                        Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_)))
+                                    );
+                                    if untyped {
+                                        self.const_as(x, ty)?;
+                                    } else {
+                                        self.expr(x)?;
+                                    }
+                                }
+                                self.buf.push(')');
+                            }
+                            None => self.expr(arg)?,
+                        }
+                        self.buf.push_str(&format!("::{label}"));
+                        return Some(());
+                    }
+                }
                 if own == "unknown" {
                     // The parser folds a literal into a constant of the
                     // target type.
@@ -2623,6 +2666,11 @@ impl<'a> Printer<'a> {
     /// empty): `Some(None)` for a row that reads anything else, `None` for
     /// a constant whose output is not reproduced here.
     fn folded_record(&mut self, r: &pg_query::protobuf::RowExpr) -> Option<Option<String>> {
+        // A stored expression (a view, a CHECK, a default) is printed as
+        // parse analysis left it, never folded.
+        if !self.fold_consts {
+            return Some(None);
+        }
         let mut fields: Vec<Option<String>> = Vec::with_capacity(r.args.len());
         for x in &r.args {
             match x.node.as_ref() {

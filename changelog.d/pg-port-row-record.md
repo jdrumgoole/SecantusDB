@@ -28,3 +28,8 @@ while planning.
 - Two inner rows equated to different constants gate the plan with
   `One-Time Filter: false` and return no row; two whose fields cannot be
   compared raise `record_eq`'s error while planning.
+- A row cast to a composite prints `ROW(e.a, e.b)::w2`, where it was
+  parenthesised, each untyped literal as its field's type (`ROW(1,
+  'x'::text)::w2`), and a row of constants cast to one is that type's
+  constant in a plan (`'(1,x)'::w2`). A stored expression keeps the row
+  unfolded: `pg_get_viewdef` prints `ROW(3, 'x')`, as PostgreSQL does.

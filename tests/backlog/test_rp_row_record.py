@@ -14,6 +14,12 @@ planning time, a `false` gate when unequal (`One-Time Filter: false`) and
 the inner `record_eq` checks every field pair it reaches (42804 for two
 types, 42883 for `unknown`) and takes two NULL fields as equal.
 
+Only a plan folds: a stored expression keeps the row as parse analysis
+left it (`pg_get_viewdef` prints `ROW(3, 'x')`). A row cast to a composite
+prints its type after it, `ROW(e.a, e.b)::w2`, each untyped literal coerced
+to its field's type (`coerce_record_to_complex`: `ROW(1, 'x'::text)::w2`),
+and folds in a plan to that type's Const, `'(1,x)'::w2`.
+
 Every plan and answer was measured on a private, freshly initdb'd
 PostgreSQL 15.20 cluster (`--locale=C.UTF-8`) with `_SETUP`'s objects
 (2026-12-24).
@@ -35,6 +41,11 @@ _SETUP = [
     "create table e (a int, b text)",
     "insert into e select g, 'v' || (g % 10) from generate_series(1, 1000) g",
     "analyze e",
+    "create type w2 as (a int, b text)",
+    "create view vrow as select * from e where ((a, b), a) = ((3, 'x'), 3)"
+    " and row(1, 'y') = row(a, b)",
+    "create view vw2 as select row(a, b)::w2 as r, row(1, 'x')::w2 as k from e"
+    " where (a, b)::w2 = row(3, 'x')::w2",
 ]
 
 
@@ -217,6 +228,22 @@ PLANS = [
             "        Filter: (ROW(a, b) = '(3,x)'::record)",
         ],
     ),
+    (
+        "(verbose, costs off) select row(1, 'x')::w2 from e",
+        ["Seq Scan on public.e", "  Output: '(1,x)'::w2"],
+    ),
+    (
+        "(verbose, costs off) select * from e where (a, b)::w2 = row(3, 'x')::w2",
+        ["Seq Scan on public.e", "  Output: a, b", "  Filter: (ROW(e.a, e.b)::w2 = '(3,x)'::w2)"],
+    ),
+    (
+        "(verbose, costs off) select * from e where ((a, b), a) = ((3, 'x'), 3)",
+        [
+            "Seq Scan on public.e",
+            "  Output: a, b",
+            "  Filter: ((ROW(e.a, e.b) = '(3,x)'::record) AND (e.a = 3))",
+        ],
+    ),
 ]
 
 ANSWERS = [
@@ -295,6 +322,32 @@ ANSWERS = [
         "= ((3, 'v3'::text), 1)",
         ("ok", [(1,)]),
     ),
+    (
+        "select pg_get_viewdef('vrow')",
+        (
+            "ok",
+            [
+                (
+                    " SELECT e.a,\n    e.b\n   FROM e\n  WHERE (((ROW(e.a, e.b) = ROW(3, "
+                    "'x')) AND (e.a = 3)) AND ((1 = e.a) AND ('y'::text = e.b)));",
+                )
+            ],
+        ),
+    ),
+    (
+        "select pg_get_viewdef('vw2')",
+        (
+            "ok",
+            [
+                (
+                    " SELECT ROW(e.a, e.b)::w2 AS r,\n    ROW(1, 'x'::text)::w2 AS k\n   "
+                    "FROM e\n  WHERE (ROW(e.a, e.b)::w2 = ROW(3, 'x'::text)::w2);",
+                )
+            ],
+        ),
+    ),
+    ("select * from vw2", ("ok", [])),
+    ("select row(1, 'x')::w2, (row(1, 'x')::w2).b", ("ok", [("(1,x)", "x")])),
 ]
 
 
