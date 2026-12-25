@@ -48101,6 +48101,92 @@ impl PgHandler {
         }
     }
 
+    /// The prepared statement `name`'s query, its arguments `args` coerced
+    /// to its parameters' types, and those types (`EvaluateParams`): each
+    /// argument is coerced as an assignment would be, `EXECUTE p('1')` for
+    /// an int parameter.
+    fn prepared_with_args(
+        &self,
+        name: &str,
+        args: Vec<Bson>,
+    ) -> PgWireResult<(String, Vec<Bson>, Vec<Option<String>>)> {
+        let found = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| (r.query.clone(), r.arg_types.clone()));
+        let Some((query, types)) = found else {
+            return Err(Self::prepared_missing(name));
+        };
+        if args.len() != types.len() {
+            let mut info = ErrorInfo::new(
+                "ERROR".into(),
+                "42601".into(), // syntax_error
+                format!("wrong number of parameters for prepared statement \"{name}\""),
+            );
+            info.detail = Some(format!(
+                "Expected {} parameters but got {}.",
+                types.len(),
+                args.len()
+            ));
+            return Err(PgWireError::UserError(Box::new(info)));
+        }
+        let tz = self.session_timezone();
+        let params = args
+            .into_iter()
+            .zip(&types)
+            .map(|(a, t)| {
+                if t.is_empty() || a == Bson::Null {
+                    Ok(a)
+                } else {
+                    secantus_pgplan::cast_value_with_tz(a, t, &tz)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::err(&e))?;
+        let declared = types
+            .iter()
+            .map(|t| Some(t.clone()).filter(|t| !t.is_empty()))
+            .collect();
+        Ok((query, params, declared))
+    }
+
+    /// `EXPLAIN (options) query`'s text, for the prepared statement's
+    /// `query` (`ExplainExecuteQuery` explains its plan under the
+    /// EXPLAIN's own options).
+    fn explain_of_prepared(
+        query: &str,
+        options: Vec<pg_query::protobuf::Node>,
+    ) -> PgWireResult<String> {
+        let internal = |e: String| PgWireError::ApiError(e.into());
+        let parsed = pg_query::parse(query).map_err(|e| internal(e.to_string()))?;
+        let inner = parsed
+            .protobuf
+            .stmts
+            .into_iter()
+            .next()
+            .and_then(|s| s.stmt)
+            .ok_or_else(|| internal("a prepared statement with no statement".into()))?;
+        let explain = pg_query::protobuf::ParseResult {
+            version: parsed.protobuf.version,
+            stmts: vec![pg_query::protobuf::RawStmt {
+                stmt: Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(pg_query::protobuf::node::Node::ExplainStmt(Box::new(
+                        pg_query::protobuf::ExplainStmt {
+                            query: Some(inner),
+                            options,
+                        },
+                    ))),
+                })),
+                stmt_location: 0,
+                stmt_len: 0,
+            }],
+        };
+        explain.deparse().map_err(|e| internal(e.to_string()))
+    }
+
     fn user_error(sqlstate: &str, message: String) -> PgWireError {
         PgWireError::UserError(Box::new(ErrorInfo::new(
             "ERROR".into(),
@@ -60961,42 +61047,40 @@ impl PgHandler {
                     });
                 Ok(vec![Response::Execution(Tag::new("PREPARE"))])
             }
-            Statement::SqlExecute { name, args } => {
-                let found = self
-                    .prepared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .find(|r| r.name == name)
-                    .map(|r| (r.query.clone(), r.arg_types.clone()));
-                let Some((query, types)) = found else {
-                    return Err(Self::prepared_missing(&name));
-                };
-                if args.len() != types.len() {
-                    return Err(Self::user_error(
-                        "42601",
-                        format!("wrong number of parameters for prepared statement \"{name}\""),
-                    ));
-                }
-                // Each argument is coerced to its parameter's type, as an
-                // assignment would be: `EXECUTE p('1')` for an int parameter.
+            Statement::ExplainExecute {
+                name,
+                args,
+                options,
+            } => {
+                let (query, params, declared) = self.prepared_with_args(&name, args)?;
+                // `ExplainExecuteQuery`: the prepared statement's query,
+                // explained under this EXPLAIN's options with its
+                // arguments bound, as a custom plan is (RP-1594).
+                let explain = Self::explain_of_prepared(&query, options)?;
+                self.within_block(|| self.check_sql_privileges(&explain))?;
                 let tz = self.session_timezone();
-                let params = args
-                    .into_iter()
-                    .zip(&types)
-                    .map(|(a, t)| {
-                        if t.is_empty() || a == Bson::Null {
-                            Ok(a)
-                        } else {
-                            secantus_pgplan::cast_value_with_tz(a, t, &tz)
-                        }
+                let run = |stmt: &Statement| -> std::result::Result<Vec<Vec<Bson>>, PlanError> {
+                    self.subquery_rows(stmt)
+                };
+                let stmt = self.with_executor_hooks(|| {
+                    secantus_pgplan::planning_to_execute(|| {
+                        secantus_pgplan::plan_with_session_types_and_subqueries(
+                            &explain,
+                            &|n| self.lookup(n),
+                            &params,
+                            &declared,
+                            &tz,
+                            Some(&run),
+                        )
                     })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| Self::err(&e))?;
-                let declared: Vec<Option<String>> = types
-                    .iter()
-                    .map(|t| Some(t.clone()).filter(|t| !t.is_empty()))
-                    .collect();
+                });
+                self.collect_planner_warnings();
+                let stmt = stmt.map_err(|e| Self::err(&e))?;
+                self.execute_statement(stmt, max_rows)
+            }
+            Statement::SqlExecute { name, args } => {
+                let (query, params, declared) = self.prepared_with_args(&name, args)?;
+                let tz = self.session_timezone();
                 self.within_block(|| self.check_sql_privileges(&query))?;
                 let run = |stmt: &Statement| -> std::result::Result<Vec<Vec<Bson>>, PlanError> {
                     self.subquery_rows(stmt)
@@ -70344,6 +70428,32 @@ impl PgHandler {
                     _ => Type::TEXT,
                 },
             )],
+            Statement::ExplainExecute { options, .. } => {
+                let format = options
+                    .iter()
+                    .filter_map(|o| match o.node.as_ref() {
+                        Some(pg_query::protobuf::node::Node::DefElem(d))
+                            if d.defname == "format" =>
+                        {
+                            match d.arg.as_deref().and_then(|a| a.node.as_ref()) {
+                                Some(pg_query::protobuf::node::Node::String(s)) => {
+                                    Some(s.sval.to_ascii_lowercase())
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+                    .next_back();
+                vec![self.field(
+                    "QUERY PLAN".to_string(),
+                    match format.as_deref() {
+                        Some("json") => Type::JSON,
+                        Some("xml") => Type::XML,
+                        _ => Type::TEXT,
+                    },
+                )]
+            }
             Statement::SelectConstant(sc) => sc
                 .columns
                 .iter()

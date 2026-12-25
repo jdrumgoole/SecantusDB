@@ -1060,6 +1060,25 @@ Closes RP-2007.
   a catalog's index column sorts a Seq Scan, where 15.20 reads the index;
   a DELETE from a catalog prints its target unqualified (RP-1990's).
 
+**PR 40 (2026-12-25): EXPLAIN EXECUTE explains the prepared plan.**
+Closes RP-1594.
+- EXPLAIN of an `EXECUTE` was refused. pgplan plans it as
+  `Statement::ExplainExecute` (its name, its evaluated arguments, the
+  EXPLAIN's options), and the server does what `ExplainExecuteQuery`
+  does: it finds the prepared statement, evaluates the arguments against
+  its parameters' types (`EvaluateParams`, shared with EXECUTE), and plans
+  and runs `EXPLAIN (options)` of its query with them bound -- the custom
+  plan, ANALYZE included. Its describe is EXPLAIN's `QUERY PLAN` column.
+- EXECUTE's wrong-count error carries `EvaluateParams`' DETAIL
+  (`Expected 1 parameters but got 2.`), which it lacked.
+- Seen by its probes and left: an `EXPLAIN ANALYZE` of an INSERT prints
+  no actuals on its Result, EXECUTE or not; `PREPARE p(unknown)` refuses
+  the type where 15.20 takes it, and takes `select 1` where 15.20 says
+  `could not determine data type of parameter $1`; a prepared statement
+  is replanned on every EXECUTE (`force_custom_plan`'s behaviour), and
+  `pg_prepared_statements` reports fixed plan counts, where 15.20's
+  `choose_custom_plan` moves to a generic plan after five custom ones.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
