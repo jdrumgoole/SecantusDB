@@ -1337,6 +1337,23 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
             {
                 return Some("text".into());
             }
+            // A type with its own `T || T` (`byteacat`, `bitcat`,
+            // `tsvector_concat`, `tsquery_or`, `jsonb_concat`): an untyped
+            // literal beside it takes the type (`binary_oper_exact`), and
+            // the result is the type, never text.
+            let own_concat = |t: &Option<String>| {
+                t.as_deref()
+                    .filter(|t| matches!(*t, "bytea" | "varbit" | "tsvector" | "tsquery" | "jsonb"))
+                    .map(str::to_string)
+            };
+            if op == "||" && !user_ops::defines("||") {
+                match (own_concat(&l), own_concat(&r)) {
+                    (Some(a), Some(b)) if a == b => return Some(a),
+                    (Some(a), None) if untyped(e.rexpr.as_deref()) => return Some(a),
+                    (None, Some(b)) if untyped(e.lexpr.as_deref()) => return Some(b),
+                    _ => {}
+                }
+            }
             // An untyped literal beside a typed non-array operand resolves
             // to `textanycat` / `anytextcat` (`'x' || 1` is text): the
             // literal takes `text`, the other side `anynonarray`.

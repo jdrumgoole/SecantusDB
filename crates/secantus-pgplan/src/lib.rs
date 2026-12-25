@@ -50168,8 +50168,14 @@ fn fts_operator(e: &AExpr, op: &str, lhs: &Bson, rhs: &Bson) -> Option<Result<Bs
             "text".into()
         };
     }
+    // An untyped document is text where the operator has a text candidate
+    // (`text @@ tsquery`, a string category's preferred), else the
+    // tsvector the only candidate takes (`'a b' @@@ q`, RP-1781).
     if du {
-        dt = "text".into();
+        let text = crate::funcsig::binary_operator_rows(op)
+            .iter()
+            .any(|(a, _, _)| a == "text");
+        dt = if text { "text" } else { "tsvector" }.into();
     }
     Some((|| {
         let vector = if dt == "tsvector" {

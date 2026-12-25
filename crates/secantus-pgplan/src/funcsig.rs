@@ -270,6 +270,35 @@ fn binary_operators() -> &'static HashMap<String, Vec<(String, String)>> {
     })
 }
 
+/// One `pg_operator` row of a binary operator: its left, right and result
+/// types, by the catalogue's names.
+pub(crate) type OperatorRow = (String, String, String);
+
+/// Every built-in binary operator named `op`, as PostgreSQL 15's
+/// `pg_operator` has it (`bool`, `tsvector`, `anynonarray`).
+pub(crate) fn binary_operator_rows(op: &str) -> &'static [OperatorRow] {
+    static O: OnceLock<HashMap<String, Vec<OperatorRow>>> = OnceLock::new();
+    O.get_or_init(|| {
+        let mut m: HashMap<String, Vec<OperatorRow>> = HashMap::new();
+        for l in OPERATORS.lines() {
+            let mut it = l.split('\t');
+            let (Some(name), Some(left), Some(right), Some(result)) =
+                (it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            m.entry(name.to_string()).or_default().push((
+                left.to_string(),
+                right.to_string(),
+                result.to_string(),
+            ));
+        }
+        m
+    })
+    .get(op)
+    .map_or(&[], Vec::as_slice)
+}
+
 /// `Some(false)` when no built-in binary operator `op` takes a left operand
 /// of type `l` and a right one of type `r` -- exactly, through an implicit
 /// cast or through a polymorphic parameter -- which is PostgreSQL's 42883

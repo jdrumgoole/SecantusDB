@@ -602,6 +602,61 @@ fn jsonb_operator(op: &str, r: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// A text-search operator of PostgreSQL 15's `pg_operator`
+/// (`pg_binary_operators.tsv`) over operands of types `l` and `r`
+/// (`unknown` for an untyped literal): the input types it takes and its
+/// result type. The candidates are the operator's rows over `tsvector` or
+/// `tsquery`, and `text @@ text` (`ts_match_tt`); `@@@` has none over text
+/// (`text @@@ tsquery` is 42883 on 15.20). An exact match wins; else an
+/// untyped literal takes the one candidate the other side's type leaves,
+/// a string-category one preferred (`oper_select_candidate`,
+/// `func_select_candidate`). `None` where neither operand is a
+/// text-search type.
+fn text_search_operator(
+    op: &str,
+    l: &str,
+    r: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let ts = |t: &str| matches!(t, "tsvector" | "tsquery");
+    let ops: Vec<(&'static str, &'static str, &'static str)> =
+        crate::funcsig::binary_operator_rows(op)
+            .iter()
+            .filter(|(a, b, _)| ts(a) || ts(b) || (op == "@@" && a == "text" && b == "text"))
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+    // A string type coerces to text implicitly; `text @@ text` is a
+    // text-search match too.
+    let string = |t: &str| matches!(t, "text" | "varchar" | "bpchar" | "name");
+    let matching = ops.iter().any(|o| o.0 == "text" && o.1 == "text")
+        && (string(l) || string(r))
+        && (string(l) || l == "unknown")
+        && (string(r) || r == "unknown");
+    if !ts(l) && !ts(r) && !matching {
+        return None;
+    }
+    let (l, r) = (
+        if string(l) { "text" } else { l },
+        if string(r) { "text" } else { r },
+    );
+    if let Some(o) = ops.iter().find(|o| o.0 == l && o.1 == r) {
+        return Some(*o);
+    }
+    let pick = |c: Vec<&(&'static str, &'static str, &'static str)>, left: bool| {
+        let o = match c.as_slice() {
+            [one] => *one,
+            many => *many
+                .iter()
+                .find(|o| (if left { o.0 } else { o.1 }) == "text")?,
+        };
+        Some(*o)
+    };
+    match (l, r) {
+        ("unknown", _) => pick(ops.iter().filter(|o| o.1 == r).collect(), true),
+        (_, "unknown") => pick(ops.iter().filter(|o| o.0 == l).collect(), false),
+        _ => None,
+    }
+}
+
 /// The built-ins taking `VARIADIC "any"`, by result type: each argument is
 /// taken as it is, an untyped literal printed bare.
 fn variadic_any(name: &str) -> Option<&'static str> {
@@ -1083,6 +1138,12 @@ impl<'a> Printer<'a> {
                 match kind {
                     AExprKind::AexprOp => {
                         let op = crate::operator_name(e).ok()?.to_string();
+                        if let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) {
+                            let (l, r) = (self.typ(l)?, self.typ(r)?);
+                            if let Some((_, _, result)) = text_search_operator(&op, &l, &r) {
+                                return Some(result.into());
+                            }
+                        }
                         if matches!(
                             op.as_str(),
                             "=" | "<>"
@@ -1941,6 +2002,17 @@ impl<'a> Printer<'a> {
                                 simple_quote_literal(&text),
                                 display_type(t)
                             ));
+                        }
+                        // A text-search constant prints as `tsqueryout` /
+                        // `tsvectorout` give it, quoted again (`'a'::tsquery`
+                        // is `'''a'''::tsquery`, RP-1781).
+                        "tsquery" | "tsvector" => {
+                            let v = crate::cast_value(bson::Bson::String(lit.clone()), t).ok()?;
+                            let bson::Bson::String(text) = v else {
+                                return None;
+                            };
+                            self.buf
+                                .push_str(&format!("{}::{t}", simple_quote_literal(&text)));
                         }
                         // An interval constant prints as interval's output.
                         "interval" => {
@@ -2836,6 +2908,14 @@ impl<'a> Printer<'a> {
                 // is a jsonb (`'{"a": 3}'::jsonb <@ j`).
                 if lt == "unknown" && rt == "jsonb" && matches!(op.as_str(), "@>" | "<@") {
                     return self.binary(l, "jsonb", &op, r, "");
+                }
+                // A text-search operator: an operand of another type than
+                // its input is coerced to it (`'a'::tsquery` for an untyped
+                // literal, `(c)::text` for a varchar).
+                if let Some((lw, rw, _)) = text_search_operator(&op, &lt, &rt) {
+                    let lw = if lt == lw { "" } else { lw };
+                    let rw = if rt == rw { "" } else { rw };
+                    return self.binary(l, lw, &op, r, rw);
                 }
                 let json_op = match lt.as_str() {
                     "jsonb" => jsonb_operator(&op, &rt),

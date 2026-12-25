@@ -822,6 +822,25 @@ leaves.** Closes RP-1971, and with it RP-1820, RP-1986 and RP-1807.
   Output lists), a range or LIKE over an ICU column (RP-1806), and a
   join's Sort under a LIMIT, or by two keys (unpriced).
 
+**PR 29 (2026-12-24): a text-search constant is its type's output.**
+Closes RP-1781.
+- A tsquery or tsvector Const prints as `get_const_expr` prints it,
+  the type's output quoted again (`'''a'''::tsquery`).
+- The text-search operators resolve from `pg_binary_operators.tsv`,
+  PostgreSQL 15's `pg_operator` (`@@`, `@@@`, `@>`, `<@`, `&&`, `||`,
+  `<->`, `text @@ text`; `@@@` takes no text), an untyped literal taking
+  the one candidate the other operand leaves (`oper_select_candidate`),
+  a string operand coerced to text. Executed, an untyped document of
+  `@@@` is a tsvector, of `@@` text.
+- `T || unknown` for a type with its own `T || T` (bytea, varbit,
+  tsvector, tsquery, jsonb) is a T (`binary_oper_exact`), not
+  `textanycat`'s text; comparing its result was refused with 42883.
+- Seen by its probes and left, each showing with no text-search
+  constant too: the text-search operators' estimators (`tsmatchsel`,
+  `matchingsel` over a text column, each function's `procost`) leave a
+  plan over one unpriced, and a select list's `jsonb || constant` is
+  not folded to a constant under VERBOSE (no Output list).
+
 **PR 30 (2026-12-24): a row compared within a row is one `record_eq`.**
 Closes RP-1961.
 - `make_row_comparison_op` resolves each pair with `make_op`, so a pair

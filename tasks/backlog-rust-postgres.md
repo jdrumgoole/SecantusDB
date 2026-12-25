@@ -4237,15 +4237,6 @@ a regression test.
       Measured on a private 15.20 cluster (found while working RP-393 and RP-397).
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a merge right join over a nested loop in its key's order], tests/backlog/test_rp_explain_costs.py::test_plan[a left join over a nested pair restricted on its other table]
       Backlog-ID: RP-978
-- [ ] **EXPLAIN prints a tsquery constant as written, not as its
-      type's output.** `explain select * from w where
-      numnode(ts_rewrite(c::tsquery, 'a'::tsquery, 'b'::tsquery)) = 1`
-      prints `'a'::tsquery`; PostgreSQL 15.20 prints the constant's
-      output, quoted, `'''a'''::tsquery` (`get_const_expr` over the folded
-      Const). The estimate (`cost=0.00..28.50 rows=5`) matches since
-      RP-423. Measured on a private 15.20 cluster.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a tsquery constant prints as its output]
-      Backlog-ID: RP-1781
 - [ ] **A semi join cheaper unique-ified keeps the semi join's shape.**
       Since RP-411's first slice (2026-11-16) a WHERE that is one
       uncorrelated `col IN (select col from t)` / `= any`, or one `EXISTS`
