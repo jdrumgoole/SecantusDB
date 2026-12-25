@@ -58530,7 +58530,7 @@ impl PgHandler {
                 // `cost_functionscan`, and the Aggregate by `cost_agg`'s
                 // AGG_PLAIN over it.
                 if let Statement::Aggregate(agg) = inner.as_ref() {
-                    if !options.verbose && !options.analyze {
+                    if !options.analyze {
                         explain::series_aggregate(&mut tree, agg, options.series_qual.as_ref());
                     }
                 }

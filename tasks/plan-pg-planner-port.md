@@ -1105,6 +1105,26 @@ Filter drawn.** Closes RP-2137.
   `generate_series` under a Sort and Limit unpriced; a CTE over a computed
   text column unpriced.
 
+**PR 42 (2026-12-25): VERBOSE prints a FROM function's schema, Output
+and Function Call.** Closes RP-2064.
+- `explain_verbose_scan` takes a FROM function: its relation is the
+  function's result (`addRangeTableEntryForFunction`), named by its schema
+  (a built-in's `pg_catalog`, a user function's own, keyed bare in
+  `public` as a relation is), its columns the OUT columns or one column
+  of its SETOF type named by the alias, else the function, each renamed by
+  the alias's column list. `VerboseScan::function_call` is the call as
+  `show_expression` prints it after the target list; a user function's
+  set-returning call prints through `user_call` (`get_func_expr`). A
+  temporary function's or a `record` result's is not modelled.
+- An aggregate over a series is RP-2144's drawing under VERBOSE too, and
+  `explain_verbose_agg` takes the function's relation, its scan printing
+  the call.
+- Seen by its probes and left (each wrong without VERBOSE too): a cross
+  join of two FROM functions drawn without their aliases; a numeric
+  `generate_series` drawn as a Values Scan; an ORDER BY over a computed
+  column of a series drawn over a Values Scan; a GROUP BY over a series
+  drawn as the executor's subquery.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

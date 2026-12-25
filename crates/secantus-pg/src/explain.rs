@@ -8242,6 +8242,12 @@ pub(crate) fn attach_verbose(
         prefix_quals(index_scan, &v.quals);
     }
     root.details.insert(0, ("Output".into(), output.join(", ")));
+    // `ExplainNode` prints a Function Scan's call after its target list
+    // (RP-2064).
+    if let Some(call) = &v.function_call {
+        root.details
+            .insert(1, ("Function Call".into(), call.clone()));
+    }
 }
 
 /// A Bitmap Heap Scan over a single Bitmap Index Scan. Under VERBOSE the
@@ -8407,6 +8413,13 @@ pub(crate) fn attach_verbose_agg(
     if !empty_target {
         scan.details
             .insert(0, ("Output".into(), scan_output.join(", ")));
+    }
+    // A Function Scan's call follows its target list (RP-2064).
+    if let Some(call) = &v.scan.function_call {
+        scan.details.insert(
+            usize::from(!empty_target),
+            ("Function Call".into(), call.clone()),
+        );
     }
 }
 
@@ -9978,6 +9991,7 @@ pub(crate) fn attach_verbose_nested_join(
 fn is_scan_name(name: &str) -> bool {
     name.starts_with("Seq Scan on ")
         || name.starts_with("CTE Scan on ")
+        || name.starts_with("Function Scan on ")
         || name.starts_with("Bitmap Heap Scan on ")
         || name.starts_with("Index Scan using ")
         || name.starts_with("Index Only Scan using ")
