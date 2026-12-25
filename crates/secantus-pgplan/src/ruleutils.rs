@@ -2733,6 +2733,44 @@ impl<'a> Printer<'a> {
         Some(folded_array_values(&a.elements, &elem, typmod).map(|v| (elem, typmod, v)))
     }
 
+    /// A multi-dimensional `ARRAY[...]` of constants, bare or under a
+    /// cast, as the one array constant `eval_const_expressions` folds it
+    /// to (`ExecEvalArrayExpr` over Consts, RP-1817): `ARRAY[[1, 1], [2,
+    /// 2]]` is `'{{1,1},{2,2}}'::integer[]`. Its element type, the cast's
+    /// typmod and `array_out`'s text. `Some(None)` for any other shape:
+    /// a one-dimensional array, a sub-array that is not an `ARRAY[...]`,
+    /// or sub-arrays of different dimensions, which is an error when the
+    /// statement runs ("multidimensional arrays must have array
+    /// expressions with matching dimensions").
+    fn folded_multidim_array(&mut self, n: &Node) -> Option<Option<(String, i32, String)>> {
+        if !self.fold_consts {
+            return Some(None);
+        }
+        let (a, elem, typmod) = match n.node.as_ref() {
+            Some(N::AArrayExpr(a)) => (a, self.typ(n)?.strip_suffix("[]").map(str::to_string), -1),
+            Some(N::TypeCast(tc)) => {
+                let tn = tc.type_name.as_ref()?;
+                let target = base_type(&crate::type_name_of(tn));
+                let Some(N::AArrayExpr(a)) = tc.arg.as_deref().and_then(|x| x.node.as_ref()) else {
+                    return Some(None);
+                };
+                (
+                    a,
+                    target.strip_suffix("[]").map(str::to_string),
+                    crate::declared_typmod_public(tn),
+                )
+            }
+            _ => return Some(None),
+        };
+        let Some(elem) = elem else {
+            return Some(None);
+        };
+        if !multidims(a) || elem.ends_with("[]") {
+            return Some(None);
+        }
+        Some(multidim_text(a, &elem, typmod).map(|(text, _)| (elem, typmod, text)))
+    }
+
     /// A row of constants as the record Const `eval_const_expressions`
     /// folds it to, in `record_out`'s form (`(3,"x y")`, a NULL field
     /// empty): `Some(None)` for a row that reads anything else, `None` for
@@ -2793,6 +2831,12 @@ impl<'a> Printer<'a> {
     /// Prints `n` as the array constant [`Self::folded_array`] folds it
     /// to, `'{x1,x2}'::bpchar[]`; false when it does not fold.
     fn folded_array_const(&mut self, n: &Node) -> Option<bool> {
+        if let Some((elem, typmod, text)) = self.folded_multidim_array(n)? {
+            let label = crate::scalar::format_type_text_public(&format!("{elem}[]"), Some(typmod));
+            self.buf
+                .push_str(&format!("'{}'::{label}", text.replace('\'', "''")));
+            return Some(true);
+        }
         let Some((elem, typmod, values)) = self.folded_array(n)? else {
             return Some(false);
         };
@@ -8828,7 +8872,48 @@ fn float8_value(lit: &str) -> Option<String> {
 /// One-dimensional array members as `array_out` prints them, quoted as a
 /// SQL literal: `'{1,2,3}'`, a member quoted when it is empty, `NULL`, or
 /// holds a blank, a brace, a comma, a quote or a backslash.
+/// `array_out`'s text of a multi-dimensional `ARRAY[...]` of constants and
+/// its dimensions: each sub-array an `ARRAY[...]` of the same dimensions as
+/// the others, the innermost folded as a one-dimensional array's members
+/// are. `None` for any other shape.
+fn multidim_text(
+    a: &pg_query::protobuf::AArrayExpr,
+    elem: &str,
+    typmod: i32,
+) -> Option<(String, Vec<usize>)> {
+    if a.elements.is_empty() {
+        return None;
+    }
+    if !multidims(a) {
+        let values = folded_array_values(&a.elements, elem, typmod)?;
+        return Some((array_text(&values), vec![values.len()]));
+    }
+    let mut texts = Vec::with_capacity(a.elements.len());
+    let mut dims: Option<Vec<usize>> = None;
+    for x in &a.elements {
+        let Some(N::AArrayExpr(sub)) = x.node.as_ref() else {
+            return None;
+        };
+        let (text, d) = multidim_text(sub, elem, typmod)?;
+        match &dims {
+            Some(seen) if *seen != d => return None,
+            _ => dims = Some(d),
+        }
+        texts.push(text);
+    }
+    let mut dims = dims?;
+    dims.insert(0, texts.len());
+    Some((format!("{{{}}}", texts.join(",")), dims))
+}
+
 fn array_literal(values: &[Option<String>]) -> String {
+    format!("'{}'", array_text(values).replace('\'', "''"))
+}
+
+/// `array_out`'s text of one dimension's members, a member quoted where
+/// it is empty, `NULL`, or holds a quote, a backslash, a brace, a comma or
+/// white space.
+fn array_text(values: &[Option<String>]) -> String {
     let mut out = String::from("{");
     for (i, v) in values.iter().enumerate() {
         if i > 0 {
@@ -8858,7 +8943,7 @@ fn array_literal(values: &[Option<String>]) -> String {
         }
     }
     out.push('}');
-    format!("'{}'", out.replace('\'', "''"))
+    out
 }
 
 /// An expression over one relation as EXPLAIN prints it, constants
@@ -13425,5 +13510,48 @@ mod array_equality_order {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod multidim_array_text {
+    use super::*;
+
+    fn array_of(sql: &str) -> pg_query::protobuf::AArrayExpr {
+        let parsed = pg_query::parse(&format!("select {sql}")).expect("parses");
+        let Some(N::SelectStmt(s)) = parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+        else {
+            panic!("a SELECT")
+        };
+        let Some(N::ResTarget(t)) = s.target_list[0].node.clone() else {
+            panic!("a target")
+        };
+        let Some(N::AArrayExpr(a)) = t.val.and_then(|v| v.node) else {
+            panic!("an ARRAY[...]")
+        };
+        a
+    }
+
+    /// `array_out` of a folded multi-dimensional `ARRAY[...]` (RP-1817),
+    /// and no fold where the sub-arrays' dimensions differ.
+    #[test]
+    fn a_multidimensional_array_folds_to_one_literal() {
+        let text = |sql: &str| multidim_text(&array_of(sql), "int4", -1);
+        assert_eq!(
+            text("array[[1, 1], [2, 2]]"),
+            Some(("{{1,1},{2,2}}".to_string(), vec![2, 2]))
+        );
+        assert_eq!(
+            text("array[[[1, 1]]]"),
+            Some(("{{{1,1}}}".to_string(), vec![1, 1, 2]))
+        );
+        assert_eq!(
+            text("array[[1, null]]"),
+            Some(("{{1,NULL}}".to_string(), vec![1, 2]))
+        );
+        assert_eq!(text("array[[1, 1], [2]]"), None);
     }
 }

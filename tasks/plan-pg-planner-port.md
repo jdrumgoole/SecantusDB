@@ -982,6 +982,23 @@ comparisons.** Closes RP-1816.
   unqualified (PR 34); and `EXPLAIN EXECUTE` of a prepared statement is
   refused for any key.
 
+**PR 36 (2026-12-25): a multi-dimensional array constant is folded and
+priced.** Closes RP-1817.
+- `ARRAY[[1, 1], [2, 2]]` of constants is the one array constant
+  `eval_const_expressions` folds it to, printed as `array_out` writes it
+  (`'{{1,1},{2,2}}'::integer[]`), where only its inner arrays were folded.
+  Sub-arrays of different dimensions are left unfolded, the error the
+  statement raises when it runs.
+- Its statistics key orders it as `array_cmp` does: the elements in
+  row-major order, keyed as a one-dimensional array's are, then the
+  dimensions, so it sorts after the one-dimensional array of the same
+  elements and before one with more. A one-dimensional key is unchanged.
+  `eqsel` and `scalarineqsel` then estimate it, written as `ARRAY[...]` or
+  as a literal.
+- Seen by its probes and left, outside this mechanism: ANALYZE does not
+  model a column holding a multi-dimensional array (`analyze_sample`
+  declines one), so a table of them is estimated without statistics.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

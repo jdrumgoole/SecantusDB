@@ -771,7 +771,7 @@ def test_explain_an_in_list_of_arrays_is_a_bitmap_or(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1817")
+@pytest.mark.backlog_fixed("RP-1817")
 def test_explain_a_two_dimensional_array_key(dsn: str) -> None:
     """`ARRAY[[1, 1]]` folds to one constant, `'{{1,1}}'::integer[]`, and
     an indexed `=` against it is an Index Scan."""

@@ -11493,15 +11493,29 @@ impl PgHandler {
             let Bson::Array(items) = v else {
                 return None;
             };
-            let keys = items
-                .iter()
+            // A multi-dimensional constant (RP-1817): `array_cmp` compares
+            // the elements in row-major order, then their counts, then
+            // `ndim` and each dimension, so its key is a one-dimensional
+            // array's of the same elements followed by its dimensions,
+            // after that array and before any with more elements.
+            let mut flat = Vec::new();
+            let mut dims = Vec::new();
+            flatten_array(items, 0, &mut flat, &mut dims)?;
+            let keys = flat
+                .into_iter()
                 .map(|x| match x {
                     Bson::Null => Some(None),
-                    Bson::Array(_) => None,
                     x => Self::stats_key(elem, x).map(Some),
                 })
                 .collect::<Option<Vec<_>>>()?;
-            return Some(statistic::array_key(&keys));
+            let mut key = statistic::array_key(&keys);
+            if dims.len() > 1 {
+                key.push(u8::try_from(dims.len()).ok()?);
+                for d in dims {
+                    key.extend(u32::try_from(d).ok()?.to_be_bytes());
+                }
+            }
+            return Some(key);
         }
         match (base, v) {
             ("int2" | "int4" | "int8", Bson::Int32(n)) => {
@@ -74129,4 +74143,99 @@ fn pk_include_attnums(t: &TableDef) -> Vec<i32> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// An array value's elements in row-major order and its dimensions, at
+/// `depth`: every member at one level either an array or not, and the
+/// arrays at a level all of one length (`ReadArrayStr`'s "multidimensional
+/// arrays must have sub-arrays with matching dimensions"). `None` for any
+/// other value, or a sub-array that is empty.
+fn flatten_array<'a>(
+    items: &'a [Bson],
+    depth: usize,
+    flat: &mut Vec<&'a Bson>,
+    dims: &mut Vec<usize>,
+) -> Option<()> {
+    match dims.get(depth) {
+        Some(&n) if n != items.len() => return None,
+        Some(_) => {}
+        None => dims.push(items.len()),
+    }
+    let nested = items.iter().filter(|x| matches!(x, Bson::Array(_))).count();
+    if nested == 0 {
+        // The innermost level is the deepest one seen.
+        if dims.len() != depth + 1 {
+            return None;
+        }
+        flat.extend(items);
+        return Some(());
+    }
+    if nested != items.len() {
+        return None;
+    }
+    for x in items {
+        let Bson::Array(sub) = x else { return None };
+        if sub.is_empty() {
+            return None;
+        }
+        flatten_array(sub, depth + 1, flat, dims)?;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod multidim_array_key_tests {
+    use super::*;
+
+    fn key(v: Bson) -> Option<Vec<u8>> {
+        PgHandler::stats_key("int4[]", &v)
+    }
+
+    fn arr(items: Vec<Bson>) -> Bson {
+        Bson::Array(items)
+    }
+
+    /// `array_cmp` (RP-1817): the elements in row-major order, then their
+    /// counts, then `ndim`, then each dimension.
+    #[test]
+    fn a_multidimensional_constant_sorts_as_array_cmp_orders_it() {
+        let one = |n: i32| Bson::Int32(n);
+        let flat11 = key(arr(vec![one(1), one(1)])).expect("keyed");
+        let nested11 = key(arr(vec![arr(vec![one(1), one(1)])])).expect("keyed");
+        let flat111 = key(arr(vec![one(1), one(1), one(1)])).expect("keyed");
+        let flat12 = key(arr(vec![one(1), one(2)])).expect("keyed");
+        assert!(
+            flat11 < nested11,
+            "one dimension before two of the same elements"
+        );
+        assert!(nested11 < flat111, "fewer elements first");
+        assert!(nested11 < flat12, "the elements first");
+        // 1x4 before 2x2: the same elements and ndim, the first dimension.
+        let one_by_four = key(arr(vec![arr(vec![one(1), one(1), one(2), one(2)])]));
+        let two_by_two = key(arr(vec![
+            arr(vec![one(1), one(1)]),
+            arr(vec![one(2), one(2)]),
+        ]));
+        assert!(one_by_four.expect("keyed") < two_by_two.expect("keyed"));
+        // A one-dimensional key is ANALYZE's, unchanged.
+        assert_eq!(
+            flat11,
+            statistic::array_key(&[
+                Some(secantus_pgplan::colstats::int_key(1)),
+                Some(secantus_pgplan::colstats::int_key(1)),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_ragged_or_mixed_array_has_no_key() {
+        let one = |n: i32| Bson::Int32(n);
+        assert_eq!(
+            key(arr(vec![arr(vec![one(1), one(1)]), arr(vec![one(2)])])),
+            None
+        );
+        assert_eq!(key(arr(vec![arr(vec![one(1)]), one(2)])), None);
+        assert_eq!(key(arr(vec![arr(vec![])])), None);
+        assert!(key(arr(vec![arr(vec![one(1), Bson::Null])])).is_some());
+    }
 }
