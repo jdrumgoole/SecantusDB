@@ -1308,8 +1308,8 @@ impl Rewriter<'_> {
     }
 
     /// Whether `l op r` is a column under its declared collation
-    /// `collation`, a deterministic locale one, and a string constant, in
-    /// either order (RP-1806).
+    /// `collation`, a locale one, and a string constant, in either order
+    /// (RP-1806; a nondeterministic one's equality too, RP-1838).
     fn declared_range(
         &self,
         l: &pg_query::protobuf::Node,
@@ -1338,7 +1338,9 @@ impl Rewriter<'_> {
             _ => false,
         }
         };
-        crate::collation::resolve(collation).is_ok_and(|r| r.is_locale() && r.deterministic())
+        // `Lower` is citext's, whose equality is not a collation's.
+        crate::collation::resolve(collation)
+            .is_ok_and(|r| r.is_locale() && !matches!(r, crate::collation::Resolved::Lower))
             && ((column(l) && constant(r)) || (constant(l) && column(r)))
     }
 
@@ -1994,8 +1996,7 @@ impl Rewriter<'_> {
                         // the estimate reads under that collation
                         // (RP-1806); the statement, when it runs, compares
                         // sort keys.
-                        if ordered
-                            && !arrays
+                        if !arrays
                             && COLLATED_RANGE_AS_FILTER.with(std::cell::Cell::get)
                             && self.declared_range(l, r, &collation)
                         {
@@ -2132,6 +2133,20 @@ impl Rewriter<'_> {
                         c => c,
                     };
                     if let Some(collation) = collation {
+                        // While EXPLAIN plans for its estimate only, a
+                        // column's IN list of string constants under its
+                        // own collation is the `= ANY` the estimate reads
+                        // under it (RP-1838), as a comparison is.
+                        if !arrays
+                            && COLLATED_RANGE_AS_FILTER.with(std::cell::Cell::get)
+                            && !items.items.is_empty()
+                            && items
+                                .items
+                                .iter()
+                                .all(|i| self.declared_range(l, i, &collation))
+                        {
+                            return Ok(());
+                        }
                         // A libc collation on Windows is compared, not
                         // keyed (RP-2116): `transformAExprIn` makes an IN
                         // over arrays the OR of its `=`s (an array type has

@@ -161,13 +161,28 @@ impl ServerCatalog<'_> {
                 })
                 .map(str::to_string)
         };
+        let expressions_of = |name: &str| -> Vec<String> {
+            stored
+                .iter()
+                .find(|d| d.get_str("name") == Ok(name))
+                .map(crate::stored_expressions)
+                .unwrap_or_default()
+        };
         let tuples = pt.tuples;
         let mut out = Vec::new();
         for ix in h.table_index_relations_of(table) {
             if !ix.ready {
                 continue;
             }
-            if ix.keys.contains(&0) {
+            // An index over a column under a nondeterministic collation is
+            // stored over its sort key (`__coll_key`), which the storage
+            // index compares; PostgreSQL's is the column's, read under its
+            // collation (RP-1838).
+            let collated = (ix.keys == [0])
+                .then(|| crate::collated_key_column(&pt.def, &expressions_of(&ix.name)))
+                .flatten()
+                .map(|c| c.field());
+            if ix.keys.contains(&0) && collated.is_none() {
                 return Err(Decline::UnsupportedIndex(ix.name));
             }
             if let Some(shape) = btrees.iter().find(|s| s.oid == ix.oid) {
@@ -194,7 +209,7 @@ impl ServerCatalog<'_> {
                         .iter()
                         .enumerate()
                         .map(|(i, f)| IndexColumn {
-                            field: f.clone(),
+                            field: collated.clone().unwrap_or_else(|| f.clone()),
                             descending: shape.descending(i),
                             nulls_first: shape.nulls_first(i),
                         })
