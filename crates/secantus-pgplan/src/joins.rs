@@ -4785,11 +4785,32 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
         }
         // A BETWEEN's bounds.
         Some(N::List(l)) => l.items.iter().all(priced_by_operator_count),
-        // `ARRAY[...]` of literals, folded to one constant (RP-1611).
-        Some(N::AArrayExpr(a)) => a
-            .elements
-            .iter()
-            .all(|x| matches!(x.node.as_ref(), Some(N::AConst(_)))),
+        // `ARRAY[...]` of literals is folded to one constant (RP-1611); one
+        // reading the row is an ArrayExpr, which `cost_qual_eval_walker`
+        // charges nothing over its elements (RP-1818). Where an element
+        // could be coerced to the others' type (a second expression of the
+        // row, a fraction beside an integer) the coercion is not modelled.
+        Some(N::AArrayExpr(a)) => {
+            use pg_query::protobuf::a_const::Val;
+            let constant = |x: &pg_query::protobuf::Node| {
+                matches!(x.node.as_ref(), Some(N::AConst(c))
+                    if matches!(c.val, Some(Val::Ival(_) | Val::Sval(_))))
+            };
+            let mut reads: Vec<String> = a
+                .elements
+                .iter()
+                .filter(|x| !constant(x))
+                .map(|x| crate::ruleutils::without_locations(&format!("{x:?}")))
+                .collect();
+            reads.dedup();
+            if reads.is_empty() {
+                a.elements
+                    .iter()
+                    .all(|x| matches!(x.node.as_ref(), Some(N::AConst(_))))
+            } else {
+                reads.len() == 1 && a.elements.iter().all(priced_by_operator_count)
+            }
+        }
         // A COLLATE, a RelabelType or a constant's collation, costing
         // nothing of its own (RP-1971).
         Some(N::CollateClause(c)) => c.arg.as_deref().is_some_and(priced_by_operator_count),

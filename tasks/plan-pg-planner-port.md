@@ -919,6 +919,27 @@ operator.** Closes RP-1949.
   index with a computed predicate is never priced (`f where t > 'w9' and
   a < 10`, an ICU text predicate).
 
+**PR 33 (2026-12-25): an array built from a column is priced.** Closes
+RP-1818.
+- `ARRAY[b, 1]` reading the row is an ArrayExpr (`transformArrayExpr`),
+  which `cost_qual_eval_walker` charges nothing over its elements: an
+  expression side of its own (`array_side`), its elements of one type, a
+  literal meeting it as `select_common_type` resolves an integer beside
+  a wider number (folded, `'2'::bigint`). Compared with the relation on
+  both sides, `eqsel` / `neqsel` / `scalarineqsel` take their defaults
+  (RP-1390's no-constant clause). An equality of two such sides is a
+  class of its own, printed after the other clauses: a filter's qual
+  cost now prices an ARRAY's elements (`priced_by_calls`) where no
+  coercion meets one.
+- Seen by its probes and left, each outside this mechanism: `b = ANY
+  (ARRAY[b, 1])` (`scalararraysel` over an ArrayExpr, element by element)
+  and `t @> ARRAY[b]` (`arraycontsel`'s default) are unpriced; two
+  equalities sharing a member that reads the row (`t = ARRAY[b, 1] and t
+  = ARRAY[1, b]`, and `t[1] = b and t[1] = b + 1` over scalars) do not
+  merge into one class; a join's `a.t = ARRAY[k.w, 1]` is a Join Filter
+  where PostgreSQL hashes it; and `t = t` over an array column is not
+  `t IS NOT NULL` (`MERGEJOINABLE_EQ_TYPES` holds no array type).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

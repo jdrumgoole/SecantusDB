@@ -4605,13 +4605,6 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       also unpriced. Only the plan differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_a_two_dimensional_array_key
       Backlog-ID: RP-1817
-- [ ] **OPEN -- EXPLAIN does not price an array built from a column.**
-      Over the same `t int[]`, `t = array[b, 1]` is a Seq Scan at
-      `cost=0.00..42.00 rows=10` on 15.20 (no index qual; `eqsel` with a
-      non-constant). Here the Seq Scan is unpriced. Only the plan
-      differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_an_array_built_from_a_column
-      Backlog-ID: RP-1818
 - [ ] **OPEN -- EXPLAIN does not price a semi join of keys of two
       collations, nor relabel its key.** `exists (select from b where
       b.t = a.a)`, over a default-collation text PRIMARY KEY `a.a` and an
