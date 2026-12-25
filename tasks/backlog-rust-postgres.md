@@ -4572,15 +4572,6 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       in its bin. Only the plan differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_range_under_an_icu_collation
       Backlog-ID: RP-1806
-- [ ] **OPEN -- A two-dimensional array constant is printed unfolded and
-      not priced.** Over the same indexed `t int[]`, `t = array[[1, 1]]`
-      is an Index Scan (`cost=0.28..8.29 rows=1`, `Index Cond: (t =
-      '{{1,1}}'::integer[])`) on 15.20. Here it is an unpriced Seq Scan
-      printing `Filter: (t = ARRAY['{1,1}'::integer[]])`: the inner
-      `ARRAY[...]` is folded, the outer one not. `t = '{{1,1}}'` is
-      also unpriced. Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_a_two_dimensional_array_key
-      Backlog-ID: RP-1817
 - [ ] **OPEN -- EXPLAIN does not price a semi join of keys of two
       collations, nor relabel its key.** `exists (select from b where
       b.t = a.a)`, over a default-collation text PRIMARY KEY `a.a` and an
