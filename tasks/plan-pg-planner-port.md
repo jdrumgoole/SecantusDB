@@ -1124,6 +1124,33 @@ and Function Call.** Closes RP-2064.
   `generate_series` drawn as a Values Scan; an ORDER BY over a computed
   column of a series drawn over a Values Scan; a GROUP BY over a series
   drawn as the executor's subquery.
+**PR 44 (2026-12-25): a FROM function's sort by a column its WHERE fixes
+is redundant.** Closes RP-2139.
+- `plan_series_select` clears the ORDER BY of a series whose WHERE
+  equates its column with a constant of `integer_ops` or an InitPlan's
+  Param (`series_column_fixed`); a set-returning built-in's FROM-subquery
+  select drops each such key (`function_column_fixed`). PostgreSQL drops
+  the pathkey under a DISTINCT and a WITH TIES too (measured).
+- `expr_where::where_fixes_expression`: `residual_fixes_expression` over a
+  WHERE as written. An InitPlan's Param is a class member where its type
+  shares the column's btree family (`same_btree_family`); the lowered
+  filter cannot tell the marked Param from a NULL.
+- Found by its probes and fixed: `optype`'s parse-analysis scope named a
+  one-column function's column after the alias, so `select value from
+  jsonb_array_elements_text(...) e where ...` (any WHERE) was 42703; the
+  function's own column name (`function_column_name`,
+  `chooseScalarFunctionAlias`) now wins.
+- Seen by its probes and left: `pg_partition_ancestors` of a relation
+  that is neither a partition nor partitioned answers the relation where
+  PostgreSQL answers no rows (`check_rel_can_be_partition`), and an index
+  partition is missing from `pg_inherits` with `relispartition` false, so
+  its ancestors stop at itself; `pg_partition_tree` and
+  `pg_partition_root` are refused, in FROM too. Also left (each older than
+  this change): a GROUP BY over a constant-fixed series key (RP-2144's
+  grouping declines it), an ORDER BY of an expression over a function
+  source printed as `__order0`, `WITH ORDINALITY` drawn as a WindowAgg
+  over a Values Scan, and a computed series column under ORDER BY drawn
+  over a Values Scan.
 
 **PR 43 (2026-12-25): an aggregate over a FROM function is priced; a
 bigint series answers in bigint.** Closes RP-2144 (its VERBOSE shape

@@ -284,7 +284,14 @@ impl<'p> Scope<'p> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if names.is_empty() && def.columns.len() == 1 {
+                        // A function that names its one column (a single
+                        // OUT parameter: `value` of
+                        // `jsonb_array_elements_text`) keeps that name under
+                        // the alias (`chooseScalarFunctionAlias`), the
+                        // alias its whole row (RP-2139).
+                        let own = crate::joins::range_function_call(rf)
+                            .and_then(crate::function_column_name);
+                        if names.is_empty() && def.columns.len() == 1 && own.is_none() {
                             def.columns[0].name = alias.clone();
                         }
                         for (c, n) in def.columns.iter_mut().zip(names) {

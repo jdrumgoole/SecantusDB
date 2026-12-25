@@ -23046,6 +23046,14 @@ fn plan_series_select(
         });
     }
     drop_redundant_order_keys(&mut order);
+    // A WHERE equating the column with a constant, or with an InitPlan's
+    // output, puts the constant in the column's equivalence class, so its
+    // pathkey is redundant (`pathkey_is_redundant`, `ec_has_const`): the
+    // series is read in no order, every row it keeps holding the one value
+    // (RP-2139). A DISTINCT's Unique and a WITH TIES Limit read it so too.
+    if series_column_fixed(s, &filter, &series) {
+        order.clear();
+    }
     let (limit, offset) = limit_offset(s, params)?;
     let distinct = plan_distinct(s, &|name| {
         columns
@@ -23075,6 +23083,61 @@ fn plan_series_select(
         sort_input,
         order_targets: Vec::new(),
     }))
+}
+
+/// Whether the WHERE of a select over a set-returning function equates the
+/// column an ORDER BY key reads (`field`, written as the key names it or as
+/// the column is named) with a constant or an InitPlan's output
+/// ([`expr_where::where_fixes_expression`]).
+fn function_column_fixed(
+    s: &pg_query::protobuf::SelectStmt,
+    sb: &pg_query::protobuf::SortBy,
+    def: &TableDef,
+    field: &str,
+) -> bool {
+    let (Some(w), Some(col)) = (
+        s.where_clause.as_deref(),
+        def.columns.iter().find(|c| c.field() == field),
+    ) else {
+        return false;
+    };
+    let written = match sb.node.as_deref().and_then(|n| n.node.as_ref()) {
+        Some(N::ColumnRef(c)) => column_ref_name(c),
+        _ => None,
+    };
+    [Some(col.name.clone()), written]
+        .into_iter()
+        .flatten()
+        .any(|name| expr_where::where_fixes_expression(w, &name, &col.pg_type))
+}
+
+/// Whether a series select's WHERE equates its column with a constant of
+/// the column's btree operator family (`integer_ops`) or with an InitPlan's
+/// output: as written ([`expr_where::where_fixes_expression`]), or as
+/// lowered to its filter (`g = 2::int8`).
+fn series_column_fixed(
+    s: &pg_query::protobuf::SelectStmt,
+    filter: &Document,
+    series: &Series,
+) -> bool {
+    fn in_filter(d: &Document, column: &str) -> bool {
+        d.iter().any(|(k, v)| match (k.as_str(), v) {
+            ("$and", Bson::Array(a)) => a
+                .iter()
+                .filter_map(Bson::as_document)
+                .any(|x| in_filter(x, column)),
+            (k, Bson::Int32(_) | Bson::Int64(_)) => k == column,
+            (k, Bson::Document(op)) if k == column && op.len() == 1 => {
+                matches!(op.get("$eq"), Some(Bson::Int32(_) | Bson::Int64(_)))
+            }
+            _ => false,
+        })
+    }
+    let ty = if series.int8 { "int8" } else { "int4" };
+    in_filter(filter, &series.column)
+        || s.where_clause
+            .as_deref()
+            .is_some_and(|w| expr_where::where_fixes_expression(w, &series.column, ty))
 }
 
 /// The WHERE clause of a select over a generated series, lowered against the
@@ -35273,6 +35336,7 @@ fn plan_select_rest(
     // LIMIT -- plans against it unchanged and never learns the source was not
     // a table.
     let mut alias: Option<String> = None;
+    let from_function = srf.is_some();
     let (table, def, sub) = match s.from_clause[0].node.as_ref() {
         _ if srf.is_some() => {
             let src = srf.expect("checked");
@@ -35510,6 +35574,14 @@ fn plan_select_rest(
             .and_then(|n| n.parse::<usize>().ok())
             .map(|i| order_exprs[i].clone());
         if constant && drops_constant_keys {
+            continue;
+        }
+        // Over a set-returning function, a column the WHERE equates with a
+        // constant or an InitPlan's output is in a class with it, so its
+        // pathkey is redundant (`pathkey_is_redundant`, `ec_has_const`):
+        // every row kept holds the one value (RP-2139). (A table's is
+        // drawn so by `order_keys_fixed`, RP-1348.)
+        if from_function && expr.is_none() && function_column_fixed(s, sb, &def, &field) {
             continue;
         }
         let junk = matches!(sb.node.as_deref().and_then(|n| n.node.as_ref()),

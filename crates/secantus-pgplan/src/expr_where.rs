@@ -118,15 +118,32 @@ fn row_expression_node(e: &ColumnExpr) -> Option<pg_query::protobuf::Node> {
 /// unconverted (`(a + 1) = 5.0` over an integer compares the expression
 /// cast) answers `false`.
 pub fn residual_fixes_expression(residual: &ColumnExpr, sql: &str, ty: &str) -> bool {
-    let Some(node) = row_expression_node(residual) else {
-        return false;
-    };
+    row_expression_node(residual).is_some_and(|node| where_fixes_expression(&node, sql, ty))
+}
+
+/// [`residual_fixes_expression`] over a WHERE clause as written, before it
+/// is lowered: an InitPlan's output Param there is a NULL of its type
+/// marked as the Param ([`crate::initplan::init_plan_param`]), which a
+/// lowered filter cannot tell from a NULL (RP-2139).
+pub(crate) fn where_fixes_expression(node: &pg_query::protobuf::Node, sql: &str, ty: &str) -> bool {
     let conjuncts: Vec<&pg_query::protobuf::Node> = match node.node.as_ref() {
         Some(N::BoolExpr(b)) if b.boolop == BoolExprType::AndExpr as i32 => b.args.iter().collect(),
-        _ => vec![&node],
+        _ => vec![node],
     };
     let in_class = |n: &pg_query::protobuf::Node| -> bool {
         use pg_query::protobuf::a_const::Val;
+        // An InitPlan's output Param is a pseudoconstant member of the
+        // class too (`ec_has_const`), where its type is in the
+        // expression's btree operator family (RP-2139).
+        if crate::initplan::init_plan_param(n).is_some() {
+            let Some(N::TypeCast(t)) = n.node.as_ref() else {
+                return false;
+            };
+            return t
+                .type_name
+                .as_ref()
+                .is_some_and(|tn| same_btree_family(ty, &crate::type_name_of(tn)));
+        }
         let Some(N::AConst(c)) = n.node.as_ref() else {
             return false;
         };
@@ -163,6 +180,18 @@ pub fn residual_fixes_expression(residual: &ColumnExpr, sql: &str, ty: &str) -> 
         };
         (is_expression(l) && in_class(r)) || (in_class(l) && is_expression(r))
     })
+}
+
+/// Whether two types' equality is one btree operator family's
+/// (`integer_ops`, `float_ops`), so a comparison of the two joins one
+/// equivalence class.
+fn same_btree_family(a: &str, b: &str) -> bool {
+    let family = |t: &str| match t {
+        "int2" | "int4" | "int8" => "integer_ops",
+        "float4" | "float8" => "float_ops",
+        _ => "",
+    };
+    a == b || (!family(a).is_empty() && family(a) == family(b))
 }
 
 /// `w` with every top-level comparison of an indexed expression against a

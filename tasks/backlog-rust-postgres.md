@@ -3289,17 +3289,6 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_a_qual_reading_no_column_gates_the_scan
       Backlog-ID: RP-2138
 
-- [ ] **EXPLAIN sorts a function scan by a column its WHERE equates with a
-      constant.** `explain (costs off) select * from generate_series(1,3) g
-      where g = 2 order by g desc` prints a `Sort` over the scan, as does
-      `g = (select 2)`; PostgreSQL 15.20 prints the scan alone: the
-      constant (or the InitPlan's Param) is in `g`'s equivalence class, so
-      the pathkey is redundant (`pathkey_is_redundant`). RP-1747 made a
-      table's constant key redundant, and RP-2094 is a table's InitPlan.
-      Found while working RP-2131.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_column_equated_with_a_constant_sorts_nothing
-      Backlog-ID: RP-2139
-
 - [ ] **EXPLAIN of a plain aggregate under an ORDER BY reads it through a
       Subquery Scan, unpriced.** `explain select count(*) order by 1` (or
       `from n order by 1`) draws the `Sort` over a `Subquery Scan on
