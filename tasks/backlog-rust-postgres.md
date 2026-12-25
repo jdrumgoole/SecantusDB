@@ -6509,24 +6509,6 @@ Measured on a private PostgreSQL 15.20 cluster, the gap tests' analysed
 
 ## Found while working RP-1412 (2026-12-03)
 
-- [ ] **A clause a partial index's predicate implies through an operator
-      is left on the scan.** With `create index p_part on p (a) where b =
-      'v1'`, `explain select * from p where b = 'v1' and b <> 'v2'` is in
-      PostgreSQL 15.20 `Index Scan using p_part on p (cost=0.14..13.64
-      rows=90 width=7)` and nothing more: `check_index_predicates` drops
-      `b <> 'v2'` from `indrestrictinfo` too, as `predicate_implied_by`'s
-      B-tree proof shows `b = 'v1'` implies it. Here a `Seq Scan on p
-      (cost=0.00..20.00 rows=90 width=7)`: `implied_partials` proves only
-      conjuncts the WHERE holds as written (and `IS NOT NULL` from a strict
-      clause), and declines a further clause on a predicate's column; so
-      does a predicate of a range (`a > 0`) a narrower one (`a > 5`)
-      implies, and an `OR` whose every arm implies it (`b = 'v1' or b =
-      'v1'`, left unpriced). The scan's `Filter` needs the clause's text
-      left out, which `quals_on_scan` matches only against the predicate's
-      own conjuncts.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a clause a partial index's predicate implies by its operator]
-      Backlog-ID: RP-1949
-
 - [ ] **A join side's partial index is no key index, and no join clause
       proves a predicate.** With `p_part` on `p (a) where b = 'v1'`,
       `explain select * from k join p on k.a = p.a where p.b = 'v1'` is in

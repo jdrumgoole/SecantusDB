@@ -174,6 +174,10 @@ pub(crate) struct ScanIndex {
     /// nor checked on the rows it returns (`check_index_predicates`'
     /// `indrestrictinfo`, RP-1412). Empty for a full index.
     pub predicate: Vec<String>,
+    /// The columns each of whose WHERE clauses the predicate implies
+    /// through an operator (`b <> 'v2'` under `b = 'v1'`, RP-1949): a
+    /// comparison of one with a constant is not checked either.
+    pub implied: Vec<String>,
 }
 
 /// [`PgHandler::upper_scan`]'s answer: the scan's estimate, its index
@@ -202,8 +206,130 @@ pub(crate) struct ImpliedPartial {
     /// The stored fields whose WHERE clauses are its predicate's own,
     /// which its scan neither seeks nor checks.
     fields: Vec<String>,
+    /// On another field, the kinds of clause it implies, each of whose
+    /// clauses is no qual either (RP-1949).
+    kinds: Vec<(String, QualKind)>,
     /// Its predicate's conjuncts, as `pg_get_expr` prints them.
     predicate: Vec<String>,
+    /// The columns whose clauses it implies through an operator
+    /// ([`ScanIndex::implied`]).
+    implied: Vec<String>,
+}
+
+/// Conditions as single comparisons, as PostgreSQL holds them, one
+/// restriction clause each: a document of several comparison operators on
+/// a field (a `BETWEEN`, or bounds the storage filter merged) is one
+/// condition an operator. Any other condition is kept whole.
+fn single_comparisons(conds: Vec<(String, Bson)>) -> Vec<(String, Bson)> {
+    let mut out = Vec::new();
+    for (f, v) in conds {
+        match &v {
+            Bson::Document(d)
+                if d.len() > 1
+                    && d.keys().all(|k| {
+                        matches!(k.as_str(), "$eq" | "$ne" | "$lt" | "$lte" | "$gt" | "$gte")
+                    }) =>
+            {
+                for (k, x) in d {
+                    let mut one = Document::new();
+                    one.insert(k.clone(), x.clone());
+                    out.push((f.clone(), Bson::Document(one)));
+                }
+            }
+            _ => out.push((f, v)),
+        }
+    }
+    out
+}
+
+/// The kind of restriction clause a qual of one column is, by which a
+/// clause a partial index's predicate implies is told from another of its
+/// column that stays a qual (RP-1949).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QualKind {
+    Eq,
+    Ne,
+    /// `>` or `>=`.
+    Lower,
+    /// `<` or `<=`.
+    Upper,
+    NotNull,
+    /// `= ANY`, an `IN` list.
+    In,
+    /// `<> ALL`, a `NOT IN` list.
+    NotIn,
+}
+
+impl QualKind {
+    const ALL: [QualKind; 7] = [
+        QualKind::Eq,
+        QualKind::Ne,
+        QualKind::Lower,
+        QualKind::Upper,
+        QualKind::NotNull,
+        QualKind::In,
+        QualKind::NotIn,
+    ];
+
+    /// The kind of one storage condition ([`single_comparisons`]).
+    fn of_condition(v: &Bson) -> Option<QualKind> {
+        let Bson::Document(d) = v else {
+            return (!matches!(v, Bson::Null | Bson::RegularExpression(_))).then_some(QualKind::Eq);
+        };
+        let [(k, x)] = d.iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        Some(match (k.as_str(), x) {
+            ("$ne", Bson::Null) => QualKind::NotNull,
+            ("$eq", _) => QualKind::Eq,
+            ("$ne", _) => QualKind::Ne,
+            ("$gt" | "$gte", _) => QualKind::Lower,
+            ("$lt" | "$lte", _) => QualKind::Upper,
+            ("$in", _) => QualKind::In,
+            ("$nin", _) => QualKind::NotIn,
+            _ => return None,
+        })
+    }
+
+    /// The kind of a qual of the scan's cost model.
+    fn of_qual(q: &costsize::Qual) -> Option<QualKind> {
+        Some(match q {
+            costsize::Qual::Eq => QualKind::Eq,
+            costsize::Qual::Ne => QualKind::Ne,
+            costsize::Qual::Range(true) => QualKind::Lower,
+            costsize::Qual::Range(false) => QualKind::Upper,
+            costsize::Qual::IsNull(false) => QualKind::NotNull,
+            costsize::Qual::In(..) => QualKind::In,
+            costsize::Qual::NotIn(_) => QualKind::NotIn,
+            _ => return None,
+        })
+    }
+
+    /// How EXPLAIN prints the operator of a clause of the kind, after its
+    /// column.
+    fn symbols(self) -> &'static [&'static str] {
+        match self {
+            QualKind::Eq => &["="],
+            QualKind::Ne => &["<>"],
+            QualKind::Lower => &[">", ">="],
+            QualKind::Upper => &["<", "<="],
+            QualKind::NotNull => &["IS NOT NULL"],
+            QualKind::In => &["= ANY"],
+            QualKind::NotIn => &["<> ALL"],
+        }
+    }
+}
+
+impl ImpliedPartial {
+    /// Is the qual `q` on stored field `field` one the predicate implies,
+    /// which its scan neither seeks nor checks?
+    fn drops(&self, field: &str, q: &costsize::Qual) -> bool {
+        self.fields.iter().any(|f| f == field)
+            || self
+                .kinds
+                .iter()
+                .any(|(f, k)| f == field && QualKind::of_qual(q) == Some(*k))
+    }
 }
 
 /// A storage filter's `IS NOT NULL` of its field.
@@ -227,10 +353,36 @@ fn strict(v: &Bson) -> bool {
     }
 }
 
-/// [`crate::serializable::flat_conditions`] of a partial index's
-/// predicate.
-fn flat_conditions_of(pred: &Document) -> Option<Vec<(String, Bson)>> {
-    crate::serializable::flat_conditions(pred)
+/// What [`storage_conditions`] reads a filter as: its single comparisons
+/// of a field, then the `OR`s of the query's own.
+type StorageConditions = (Vec<(String, Bson)>, Vec<Document>);
+
+/// A storage filter's conjuncts as single comparisons of a field
+/// ([`single_comparisons`]), and the `OR`s of the query's own: an `OR` that
+/// is the storage's form of one comparison (a float's NaN arm, a
+/// numeric's or a timestamp's several forms, `storage_comparison`) is that
+/// comparison. `None` where a conjunct cannot be read.
+fn storage_conditions(filter: &Document) -> Option<StorageConditions> {
+    let mut conds = Vec::new();
+    let mut ors = Vec::new();
+    for c in top_conjuncts(filter)? {
+        if c.contains_key("$or") {
+            match secantus_pgplan::storage_comparison(&c) {
+                Some((f, op, v)) => {
+                    let mut d = Document::new();
+                    d.insert(op, v);
+                    conds.push((f, Bson::Document(d)));
+                }
+                None => ors.push(c),
+            }
+        } else {
+            match crate::serializable::flat_conditions(&c) {
+                Some(flat) => conds.extend(flat),
+                None => ors.push(c),
+            }
+        }
+    }
+    Some((single_comparisons(conds), ors))
 }
 
 /// What a node over a user table's scan asks of it (RP-382).
@@ -272,6 +424,7 @@ impl ScanIndex {
             bitmap: None,
             or_arms: Vec::new(),
             predicate: Vec::new(),
+            implied: Vec::new(),
         }
     }
 
@@ -7519,14 +7672,18 @@ impl PgHandler {
     /// WHERE implies (`predOK`), sized as `plancat` sizes it, and skipping
     /// each one it does not, which PostgreSQL builds no path through
     /// (RP-1412). Implied is proven as `predicate_implied_by` proves it
-    /// where each of the predicate's conjuncts is one of the WHERE's; not
-    /// implied where no clause names a column the predicate reads, or an
-    /// equality refutes one of its equalities. An `IS NOT NULL` is implied
-    /// by a strict clause on its column too. `None` where neither is
-    /// shown (a proof through an operator, `a > 5` implying `a > 0`, or a
-    /// predicate the storage filter does not express), and where a further
-    /// clause reads the column of a conjunct the WHERE holds (one the
-    /// predicate may imply, `b <> 'v2'` beside `b = 'v1'`, RP-1949).
+    /// where each of the predicate's conjuncts is one of the WHERE's or a
+    /// single clause on its column implies it through its operator
+    /// (`operator_predicate_proof`, `a > 600` implying `a > 500`, RP-1949);
+    /// an `IS NOT NULL` is implied by a strict clause on its column too.
+    /// Not implied where no clause names a column the predicate reads, an
+    /// equality refutes one of its equalities, or every condition is one
+    /// the proof reads and it proves nothing. A clause the predicate
+    /// implies (`b <> 'v2'` under `b = 'v1'`) is no qual of the scan.
+    /// `None` where it cannot tell (a predicate or clause the storage
+    /// filter does not express, or the proof does not read), and where a
+    /// column has one clause the predicate implies and another it does
+    /// not.
     fn implied_partials(
         &self,
         table: &str,
@@ -7543,13 +7700,12 @@ impl PgHandler {
         }
         let mut named = Vec::new();
         crate::filter_fields(filter, &mut named)?;
-        // An `OR` is proved from its arms, not as `flat_conditions` folds
-        // one into a range of its field.
-        let conds = if top_conjuncts(filter)?.iter().any(|c| c.contains_key("$or")) {
-            None
-        } else {
-            crate::serializable::flat_conditions(filter)
-        };
+        // The WHERE's clauses, each one comparison of a field: an `OR`
+        // that is the storage's form of one comparison (a float's NaN arm,
+        // a timestamp's companion) is that comparison; any other is an
+        // `OR` of the query's own, proved from its arms.
+        let tops = top_conjuncts(filter)?;
+        let (conds, ors) = storage_conditions(filter)?;
         // A plain value an equality compares with.
         let eq_value = |v: &Bson| -> Option<Bson> {
             match v {
@@ -7561,20 +7717,50 @@ impl PgHandler {
                 v => Some(v.clone()),
             }
         };
+        // The column of a field, and the operator family its comparisons
+        // are proved under.
+        let column = |f: &str| pt.def.columns.iter().find(|c| c.field() == f);
+        let family = |f: &str| {
+            column(f).map_or(crate::predtest::Family::Other, |c| {
+                crate::predtest::Family::of(
+                    &c.pg_type,
+                    secantus_pgplan::collation::column_collation(c),
+                )
+            })
+        };
+        // `operator_predicate_proof`: does condition `c` on field `f` imply
+        // condition `p` on it (RP-1949)? `None` where it cannot tell.
+        let implies =
+            |f: &str, c: &Bson, p: &Bson| crate::predtest::condition_implies(c, p, &family(f));
         let mut out = Vec::new();
         let mut defs: Option<Vec<secantus_pgplan::IndexDefText>> = None;
         for shape in shapes {
-            let pred = flat_conditions_of(shape.plain_predicate()?)?;
-            let pred_fields: Vec<String> = pred.iter().map(|(f, _)| f.clone()).collect();
-            if pred.is_empty() || !named.iter().any(|f| pred_fields.contains(f)) {
+            // A predicate on no column the WHERE names is not implied,
+            // whatever it says.
+            let read = shape.predicate_reads()?;
+            if !named.iter().any(|f| read.contains(f)) {
                 continue;
             }
-            // An `OR` the predicate's equality is not implied by: one of
-            // its arms an equality of the column with another value, and no
-            // other conjunct reading the column (`predicate_implied_by`
-            // proves an `OR` only from each of its arms).
-            let Some(conds) = conds.as_ref() else {
-                let tops = top_conjuncts(filter)?;
+            let plain = shape.plain_predicate()?;
+            let pred = match storage_conditions(plain)? {
+                (pred, ors) if ors.is_empty() => pred,
+                _ => return None,
+            };
+            let mut pred_fields: Vec<String> = pred.iter().map(|(f, _)| f.clone()).collect();
+            pred_fields.dedup();
+            if pred.is_empty() {
+                continue;
+            }
+            // An `OR` reading a column of the predicate: proved only from
+            // each of its arms (`predicate_implied_by`), which is not
+            // modelled, but one whose arm is an equality of the column
+            // with another value than the predicate's, and no other
+            // conjunct reading the column, refutes it.
+            let reads = |c: &Document, f: &str| {
+                let mut read = Vec::new();
+                crate::filter_fields(c, &mut read).is_none() || read.iter().any(|r| r == f)
+            };
+            if ors.iter().any(|c| pred_fields.iter().any(|f| reads(c, f))) {
                 let refuted = pred.iter().any(|(f, pv)| {
                     let Some(pv) = eq_value(pv) else {
                         return false;
@@ -7588,28 +7774,29 @@ impl PgHandler {
                                 })
                         })
                     };
-                    let reads = |c: &Document| {
-                        let mut read = Vec::new();
-                        crate::filter_fields(c, &mut read).is_none() || read.contains(f)
-                    };
                     let or_refutes = |c: &Document| {
                         c.len() == 1
                             && c.get_array("$or")
                                 .is_ok_and(|arms| arms.iter().any(arm_refutes))
                     };
-                    tops.iter().any(or_refutes) && tops.iter().all(|c| or_refutes(c) || !reads(c))
+                    tops.iter().any(or_refutes)
+                        && tops.iter().all(|c| or_refutes(c) || !reads(c, f))
                 });
                 if refuted {
                     continue;
                 }
                 return None;
-            };
-            // A conjunct the WHERE holds, or an `IS NOT NULL` a strict
+            }
+            // A conjunct the WHERE holds, one a single clause on its column
+            // implies through its operator, or an `IS NOT NULL` a strict
             // clause on its column proves (`predicate_implied_by`'s
-            // strictness proof): the clause stays a qual.
+            // strictness proof).
             let proved = |p: &(String, Bson)| {
                 conds.contains(p)
                     || (is_not_null(&p.1) && conds.iter().any(|(f, v)| *f == p.0 && strict(v)))
+                    || conds
+                        .iter()
+                        .any(|(f, v)| *f == p.0 && implies(f, v, &p.1) == Some(true))
             };
             if !pred.iter().all(proved) {
                 let refuted = pred.iter().any(|(f, pv)| {
@@ -7624,31 +7811,95 @@ impl PgHandler {
                             })
                     })
                 });
-                if refuted {
+                // Every condition on the predicate's columns read, and
+                // each one's comparison with a conjunct on its column
+                // decided, the proof is PostgreSQL's: what it does not
+                // prove, `predicate_implied_by` does not either, and the
+                // index is no path (`predOK` false).
+                let read = |v: &Bson| crate::predtest::conjunction(v).is_some() || is_not_null(v);
+                let decided = pred.iter().all(|(f, p)| {
+                    read(p)
+                        && conds.iter().filter(|(cf, _)| cf == f).all(|(_, c)| {
+                            read(c)
+                                && (is_not_null(p) || is_not_null(c) || implies(f, c, p).is_some())
+                        })
+                });
+                if refuted || decided {
                     continue;
                 }
                 return None;
             }
-            // The columns whose clauses are the predicate's own.
-            let exact: Vec<String> = pred
+            // `indrestrictinfo`: a clause the predicate implies -- equal to
+            // one of its conjuncts, or implied by one through its operator
+            // -- is no qual of the index's scan. A clause's `IS NOT NULL`
+            // (or the guard a `<>` lowers with) is implied by a strict
+            // conjunct on its column (`predicate_implied_by_simple_clause`).
+            let dropped = |c: &(String, Bson)| {
+                pred.contains(c)
+                    || pred
+                        .iter()
+                        .any(|(f, v)| *f == c.0 && implies(f, v, &c.1) == Some(true))
+                    || (is_not_null(&c.1) && pred.iter().any(|(f, v)| *f == c.0 && strict(v)))
+            };
+            // The fields each of whose clauses is dropped, and on another
+            // field the kinds of qual each of whose clauses is: a kind with
+            // a clause dropped and another kept is not modelled.
+            let mut exact: Vec<String> = Vec::new();
+            let mut kinds: Vec<(String, QualKind)> = Vec::new();
+            for f in &pred_fields {
+                let on: Vec<&(String, Bson)> = conds.iter().filter(|c| c.0 == *f).collect();
+                if on.is_empty() {
+                    continue;
+                }
+                if on.iter().all(|c| dropped(c)) {
+                    exact.push(f.clone());
+                    continue;
+                }
+                let mut seen: Vec<QualKind> = Vec::new();
+                for c in &on {
+                    match QualKind::of_condition(&c.1) {
+                        Some(k) if !seen.contains(&k) => seen.push(k),
+                        Some(_) => {}
+                        None if dropped(c) => return None,
+                        None => {}
+                    }
+                }
+                for k in seen {
+                    let of: Vec<&&(String, Bson)> = on
+                        .iter()
+                        .filter(|c| QualKind::of_condition(&c.1) == Some(k))
+                        .collect();
+                    match (of.iter().all(|c| dropped(c)), of.iter().any(|c| dropped(c))) {
+                        (true, _) => kinds.push((f.clone(), k)),
+                        (false, true) => return None,
+                        (false, false) => {}
+                    }
+                }
+            }
+            // What EXPLAIN leaves out of the scan's quals beside the
+            // predicate's own conjuncts: each `column operator` a dropped
+            // clause on the column prints as.
+            let mut implied: Vec<String> = Vec::new();
+            for (f, ks) in exact
                 .iter()
-                .filter(|p| conds.contains(p))
-                .map(|p| p.0.clone())
-                .collect();
-            if conds
-                .iter()
-                .any(|c| exact.contains(&c.0) && !pred.contains(c))
+                .map(|f| (f, QualKind::ALL.to_vec()))
+                .chain(kinds.iter().map(|(f, k)| (f, vec![*k])))
             {
-                return None;
+                if let Some(c) = column(f) {
+                    for k in ks {
+                        implied.extend(k.symbols().iter().map(|op| format!("{} {op}", c.name)));
+                    }
+                }
             }
             let (pages, height, tuples) = self.partial_index_size(table, pt, &shape)?;
             // `add_predicate_to_index_quals`: the predicate's conjuncts no
-            // index qual implies -- all but an `IS NOT NULL` of a key
-            // column a strict clause bounds -- are its selectivity.
+            // index qual implies -- all but one of a key column a clause
+            // on it that stays an index qual bounds -- are its
+            // selectivity.
             let keys = shape.key_fields();
             let selective: Vec<Bson> = pred
                 .iter()
-                .filter(|p| conds.contains(p) || !keys.contains(&p.0))
+                .filter(|p| exact.contains(&p.0) || !keys.contains(&p.0))
                 .map(|(f, v)| {
                     let mut d = Document::new();
                     d.insert(f.clone(), v.clone());
@@ -7684,7 +7935,9 @@ impl PgHandler {
                     later: Vec::new(),
                 },
                 fields: exact,
+                kinds,
                 predicate: crate::explain::split_conjuncts(text),
+                implied,
             });
         }
         Some(out)
@@ -8627,6 +8880,7 @@ impl PgHandler {
                                 bitmap: None,
                                 or_arms: Vec::new(),
                                 predicate: Vec::new(),
+                                implied: Vec::new(),
                             };
                             presorted.push((ordered, path));
                         }
@@ -8729,7 +8983,7 @@ impl PgHandler {
         for p in &partials {
             let quals_p: Vec<(String, costsize::Qual)> = quals
                 .iter()
-                .filter(|(f, _)| !p.fields.contains(f))
+                .filter(|(f, q)| !p.drops(f, q))
                 .cloned()
                 .collect();
             let mut ix = p.index.clone();
@@ -8773,7 +9027,7 @@ impl PgHandler {
             let quals_b: Vec<(String, costsize::Qual)> = quals
                 .iter()
                 .map(|(f, q)| {
-                    let f = if p.fields.contains(f) {
+                    let f = if p.drops(f, q) {
                         String::new()
                     } else {
                         f.clone()
@@ -8790,7 +9044,9 @@ impl PgHandler {
             let clauses: Vec<usize> = quals_b
                 .iter()
                 .enumerate()
-                .filter(|(i, (f, q))| plain_ix.index_qual(f, q) || p.fields.contains(&quals[*i].0))
+                .filter(|(i, (f, q))| {
+                    plain_ix.index_qual(f, q) || p.drops(&quals[*i].0, &quals[*i].1)
+                })
                 .map(|(i, _)| i)
                 .collect();
             let bitmap = costsize::bitmap_index_path(&rel, &plain_ix, &quals_b, cs, rows, clauses)
@@ -8808,6 +9064,7 @@ impl PgHandler {
                 bitmap: None,
                 or_arms: Vec::new(),
                 predicate: p.predicate.clone(),
+                implied: p.implied.clone(),
             };
             if let Some(first) = want.order.first() {
                 match ix.columns.iter().position(|c| c == first) {
@@ -9053,6 +9310,7 @@ impl PgHandler {
                 bitmap: None,
                 or_arms: Vec::new(),
                 predicate: Vec::new(),
+                implied: Vec::new(),
             },
             Pick::Bitmap => {
                 let b = bitmap?;
@@ -9075,6 +9333,7 @@ impl PgHandler {
                         bitmap: Some((0.0, itotal, costsize::clamp_row_est(isel * pt.tuples), 0)),
                         or_arms: Vec::new(),
                         predicate: Vec::new(),
+                        implied: Vec::new(),
                     }
                 } else {
                     // A BitmapOr of one index scan per arm; anything else
@@ -9106,6 +9365,7 @@ impl PgHandler {
                         )),
                         or_arms: arms,
                         predicate: Vec::new(),
+                        implied: Vec::new(),
                     }
                 }
             }
@@ -10685,6 +10945,7 @@ impl PgHandler {
                     bitmap: None,
                     or_arms: Vec::new(),
                     predicate: Vec::new(),
+                    implied: Vec::new(),
                 })
             }
             // A bitmap heap scan over one index (`create_bitmap_subplan`):
@@ -10700,6 +10961,7 @@ impl PgHandler {
                     bitmap: Some((0.0, itotal, costsize::clamp_row_est(isel * tuples), 0)),
                     or_arms: Vec::new(),
                     predicate: Vec::new(),
+                    implied: Vec::new(),
                 })
             }
         };

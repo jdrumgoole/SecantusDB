@@ -82,6 +82,9 @@ pub(crate) struct PlanNode {
     /// the WHERE's clauses equal to one are not checked against
     /// (`ScanIndex::predicate`, RP-1412).
     pub index_predicate: Vec<String>,
+    /// Its columns whose every clause the predicate implies through an
+    /// operator (`ScanIndex::implied`, RP-1949).
+    pub index_implied: Vec<String>,
     /// A LEFT or anti join's clause whose outer key the WHERE fixes, which
     /// orders the clauses the join prints (RP-1495).
     pub fixed_clause: Option<FixedClause>,
@@ -300,6 +303,7 @@ impl PlanNode {
             skip_cond_keeps_filter: false,
             implied_filters: Vec::new(),
             index_predicate: Vec::new(),
+            index_implied: Vec::new(),
             fixed_clause: None,
             filters_first: None,
             param_cond: None,
@@ -3243,6 +3247,10 @@ fn name_two_scans(
             .as_ref()
             .map(|ix| ix.predicate.clone())
             .unwrap_or_default();
+        scan.index_implied = index
+            .as_ref()
+            .map(|ix| ix.implied.clone())
+            .unwrap_or_default();
     }
 }
 
@@ -4884,7 +4892,27 @@ fn ranked_quals_on_scan(
         .and_then(|(_, rel)| rel.rsplit(' ').next())
         .unwrap_or_default()
         .to_string();
-    let implied = |text: &String| scan.index_predicate.contains(&unqualify(text, &alias));
+    // And one the predicate implies through an operator (RP-1949): a
+    // comparison of a column with a constant, an `IS NOT NULL`, an `= ANY`
+    // or a `<> ALL` of a constant array, whose column and operator are
+    // among those `ScanIndex::implied` names.
+    let implied = |text: &String| {
+        let bare = unqualify(text, &alias);
+        let shape = secantus_pgplan::optimizer::predtest::compared_column(&bare)
+            .map(|(c, op)| format!("{c} {op}"))
+            .or_else(|| {
+                let body = bare.strip_prefix('(')?.strip_suffix(')')?;
+                if let Some(c) = body.strip_suffix(" IS NOT NULL") {
+                    return Some(format!("{c} IS NOT NULL"));
+                }
+                ["= ANY", "<> ALL"].into_iter().find_map(|op| {
+                    let (c, rest) = body.split_once(&format!(" {op} ("))?;
+                    (rest.starts_with('\'') && !c.contains([' ', '('])).then(|| format!("{c} {op}"))
+                })
+            });
+        scan.index_predicate.contains(&bare)
+            || shape.is_some_and(|s| scan.index_implied.contains(&s))
+    };
     let predicate = scan.index_predicate.clone();
     let (quals, ranks): (Vec<(String, Option<String>)>, Vec<usize>) = quals
         .iter()
@@ -5092,6 +5120,7 @@ pub(crate) fn index_path_node(
 ) {
     tree.name = index.node_name(table);
     tree.index_predicate = index.predicate.clone();
+    tree.index_implied = index.implied.clone();
     tree.props.retain(|(k, _)| k != "Index Name");
     tree.children.clear();
     match index.bitmap {
