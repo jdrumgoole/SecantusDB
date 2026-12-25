@@ -12266,6 +12266,9 @@ fn expr_ops(n: &pg_query::protobuf::Node, nparams: usize, calls: bool) -> Option
             Some((if reads { ops + procost } else { 0.0 }, reads))
         }
         N::AConst(_) => Some((0.0, false)),
+        // A COLLATE is a RelabelType, or a constant's collation: nothing of
+        // its own (RP-1971).
+        N::CollateClause(c) => expr_ops(c.arg.as_deref()?, nparams, calls),
         // An InitPlan's output parameter costs nothing to read, and is not
         // a constant `eval_const_expressions` folds: an operator over it
         // is evaluated for every row, as one over a column is (RP-1332).
@@ -12484,7 +12487,19 @@ pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Ve
             Some(_) => return None,
         }
     }
+    fields.extend(junk_key_fields(sel));
     Some((cost, width, fields))
+}
+
+/// The stored field of each ORDER BY key that is a resjunk entry of its
+/// own over a column (`OrderKey::junk`): the scan's target list holds it
+/// again, and its width counts again (`set_pathtarget_cost_width`, RP-1971).
+pub(crate) fn junk_key_fields(sel: &secantus_pgplan::Select) -> Vec<String> {
+    sel.order
+        .iter()
+        .filter(|k| k.junk)
+        .map(|k| k.field.clone())
+        .collect()
 }
 
 /// What a GROUP BY's keys bring to its estimate (RP-440, RP-1310).
@@ -12658,11 +12673,61 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
         {
             return None;
         }
-        let (ops, _) = expr_ops(expr, params.len(), true)?;
+        let ops = if relabelled_column(expr, params.len(), fields) {
+            0.0
+        } else {
+            expr_ops(expr, params.len(), true)?.0
+        };
         cost += ops * costsize::CPU_OPERATOR_COST;
         width += type_width(result_type, -1);
     }
     Some((cost, width))
+}
+
+/// Is `expr` a column of a string type cast to `text` or `varchar`, which
+/// is binary-coercible: a RelabelType, costing nothing (RP-1971)?
+fn relabelled_column(
+    expr: &pg_query::protobuf::Node,
+    nparams: usize,
+    fields: &[secantus_pgplan::RowField],
+) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    let Some(N::TypeCast(tc)) = expr.node.as_ref() else {
+        return false;
+    };
+    let Some(N::ParamRef(p)) = tc.arg.as_deref().and_then(|a| a.node.as_ref()) else {
+        return false;
+    };
+    let Some(column) = usize::try_from(p.number)
+        .ok()
+        .filter(|&i| i > nparams)
+        .and_then(|i| fields.get(i - nparams - 1))
+    else {
+        return false;
+    };
+    // `text` or `varchar`, by one name each.
+    let string = |t: &str| match t.trim_start_matches("pg_catalog.") {
+        "text" => Some("text"),
+        "varchar" | "character varying" => Some("varchar"),
+        _ => None,
+    };
+    let Some(target) = tc.type_name.as_ref() else {
+        return false;
+    };
+    let name = target
+        .names
+        .last()
+        .and_then(|n| match n.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    // A cast to the column's own type is no node at all.
+    target.typmods.is_empty()
+        && target.array_bounds.is_empty()
+        && string(name)
+            .zip(string(&column.2))
+            .is_some_and(|(to, from)| to != from)
 }
 
 /// `equal()` of two row expressions: the same tree over the same columns,
@@ -16826,6 +16891,7 @@ fn merge_column(s: &HashSide) -> Option<secantus_pgplan::colstats::Column<'_>> {
         // unpriced, as it was.
         string: false,
         c_collation: false,
+        foreign_collation: false,
         actual: None,
         pad: 0,
         tuples: s.tuples,
@@ -17977,6 +18043,10 @@ fn joins_tables(e: &secantus_pgplan::ColumnExpr) -> bool {
 /// each of its other fields as a one-field document. `None` where an
 /// `$and` holds anything but documents.
 fn top_conjuncts(filter: &Document) -> Option<Vec<Document>> {
+    // One clause under another collation, its mark beside it (RP-1971).
+    if secantus_pgplan::collate_mark(filter) {
+        return Some(vec![filter.clone()]);
+    }
     let mut out = Vec::new();
     for (k, v) in filter {
         if k == "$and" {
@@ -18050,6 +18120,9 @@ fn scan_fields(filter: &Document, field: &dyn Fn(&str) -> Option<String>) -> Opt
                 .map(|i| Some(bson::Bson::Document(scan_fields(i.as_document()?, field)?)))
                 .collect::<Option<_>>()?;
             out.insert(k.clone(), items);
+        } else if k == "$comment" && secantus_pgplan::collate_mark(filter) {
+            // A clause's collation mark (RP-1971).
+            out.insert(k.clone(), v.clone());
         } else if k.starts_with('$') {
             return None;
         } else {

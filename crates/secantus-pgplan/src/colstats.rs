@@ -475,9 +475,26 @@ pub struct Column<'a> {
     pub pad: usize,
     /// `rel->tuples`.
     pub tuples: f64,
+    /// A clause reads it under a collation other than the one ANALYZE
+    /// sorted its histogram by (`stacoll`, RP-1971):
+    /// `ineq_histogram_selectivity` then counts the bounds the operator
+    /// holds for.
+    pub foreign_collation: bool,
 }
 
 impl Column<'_> {
+    /// The column as a clause reads it under the collation `name`, not its
+    /// own (RP-1971): its keys order bytewise, as a collation the planner
+    /// marks does, and `C` or `POSIX` is `lc_collate_is_c`.
+    pub fn collated(&self, name: &str) -> Self {
+        Self {
+            ordered: self.ordered || self.string,
+            c_collation: crate::collation::is_c(name),
+            foreign_collation: true,
+            ..self.clone()
+        }
+    }
+
     /// A stored key as its datum reads: blanks added up to `pad` characters.
     fn padded(&self, key: &[u8]) -> Vec<u8> {
         let mut out = key.to_vec();
@@ -673,6 +690,14 @@ impl Column<'_> {
         let nvalues = slots.histogram.len();
         if nvalues < 2 {
             return Some(-1.0);
+        }
+        // A histogram not sorted as the operator compares: the share of
+        // its bounds the operator holds for, kept a hundredth of a bin
+        // from 0 and 1.
+        if self.foreign_collation {
+            let matched = slots.histogram.iter().filter(|v| holds(v)).count();
+            let cutoff = 0.01 / (nvalues - 1) as f64;
+            return Some((matched as f64 / nvalues as f64).clamp(cutoff, 1.0 - cutoff));
         }
         let mut hv = slots.histogram.clone();
         let mut have_end = false;
@@ -1541,6 +1566,7 @@ mod tests {
             ordered: true,
             string: false,
             c_collation: false,
+            foreign_collation: false,
             actual: None,
             pad: 0,
             tuples: 1000.0,
@@ -1579,6 +1605,7 @@ mod tests {
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
             actual: None,
             pad: 0,
             tuples: 1000.0,
@@ -1648,6 +1675,7 @@ mod tests {
             ordered: true,
             string: true,
             c_collation: true,
+            foreign_collation: false,
             actual: None,
             pad: 0,
             tuples: 30.0,
@@ -2015,6 +2043,7 @@ mod tests {
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
             actual: Some((int_key(1), int_key(tuples as i64))),
             pad: 0,
             tuples,
@@ -2043,6 +2072,7 @@ mod tests {
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
             actual: None,
             pad: 0,
             tuples: 300.0,
@@ -2076,6 +2106,7 @@ mod tests {
             ordered,
             string: true,
             c_collation: false,
+            foreign_collation: false,
             actual: None,
             pad: 0,
             tuples: 2000.0,
@@ -2138,6 +2169,7 @@ mod tests {
             ordered: false,
             string: true,
             c_collation: false,
+            foreign_collation: false,
             actual: None,
             pad: 0,
             tuples: 9.0,
@@ -2165,6 +2197,7 @@ mod tests {
                 ordered: false,
                 string: false,
                 c_collation: false,
+                foreign_collation: false,
                 actual: None,
                 pad: 0,
                 tuples: 300.0,

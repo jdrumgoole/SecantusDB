@@ -970,6 +970,13 @@ pub(crate) fn group_aggregate_over_sort(
                     .iter()
                     .find_map(|d| text.strip_suffix(d))
                     .unwrap_or(text);
+                // The Sort names a collation that is not the key's type's
+                // (`show_sortorder_options`); its Group Key does not
+                // (`show_grouping_keys`, RP-1820).
+                let bare = match bare.rfind(" COLLATE ") {
+                    Some(at) if bare[at + 9..].chars().all(|c| c != ' ' && c != ')') => &bare[..at],
+                    _ => bare,
+                };
                 group_keys.push(bare.to_string());
                 if !fixed(o.group_index) {
                     sort_keys.push(text.clone());
@@ -8078,6 +8085,19 @@ pub(crate) fn attach_verbose(
             .then_some((u, q, wrapped.len()))
         })
     };
+    // A key over a COLLATE or a relabelling cast (RP-1971): its plain
+    // text, then its direction.
+    let relabel = |key: &str| {
+        v.sort_relabels.iter().find(|r| {
+            key == r.plain
+                || key
+                    .strip_prefix(r.plain.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+        })
+    };
+    if v.prefixed && !v.sort_relabels.is_empty() {
+        return;
+    }
     let own = format!("{}.", v.refname);
     let mut texts: Vec<String> = Vec::new();
     let mut n: &PlanNode = root;
@@ -8091,7 +8111,12 @@ pub(crate) fn attach_verbose(
         texts = all.to_vec();
     }
     let mut keys: Vec<String> = Vec::new();
+    let mut relabels: Vec<&secantus_pgplan::ruleutils::SortRelabel> = Vec::new();
     for key in &texts {
+        if let Some(r) = relabel(key) {
+            relabels.push(r);
+            continue;
+        }
         if let Some((u, _, _)) = computed(key) {
             keys.push(u.clone());
             continue;
@@ -8143,7 +8168,7 @@ pub(crate) fn attach_verbose(
     }
     // A node above the scan references each entry the scan computed, and
     // prints it parenthesised.
-    let above: Vec<String> = output
+    let mut above: Vec<String> = output
         .iter()
         .map(|(u, p)| {
             if v.columns.contains(u) {
@@ -8153,16 +8178,22 @@ pub(crate) fn attach_verbose(
             }
         })
         .collect();
-    let output: Vec<String> = output.into_iter().map(|(_, p)| p).collect();
+    let mut output: Vec<String> = output.into_iter().map(|(_, p)| p).collect();
+    // A relabelled key is an entry of its own, even beside its column.
+    for r in &relabels {
+        output.push(r.scan.clone());
+        above.push(r.above.clone());
+    }
     let mut root = root;
     while upper(root) {
         if let Some(d) = root.details.iter_mut().find(|(k, _)| k == "Sort Key") {
             d.1 =
                 d.1.split(", ")
-                    .map(|key| match computed(key) {
-                        Some((_, q, len)) => format!("({q}){}", &key[len..]),
-                        None if v.prefixed => key.to_string(),
-                        None => format!("{}.{key}", v.refname),
+                    .map(|key| match (relabel(key), computed(key)) {
+                        (Some(r), _) => format!("{}{}", r.sorted, &key[r.plain.len()..]),
+                        (None, Some((_, q, len))) => format!("({q}){}", &key[len..]),
+                        (None, None) if v.prefixed => key.to_string(),
+                        (None, None) => format!("{}.{key}", v.refname),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -8337,6 +8368,16 @@ fn reword_keys(
             .max_by_key(|(_, (plain, _))| plain.len())?;
         used.push(i);
         rest = &rest[plain.len()..];
+        // A Sort's key names a collation not its type's before its
+        // direction (`show_sortorder_options`, RP-1820).
+        let mut collation = "";
+        if directions {
+            if let Some(after) = rest.strip_prefix(" COLLATE ") {
+                let name = after.find([',', ' ']).map_or(after, |at| &after[..at]);
+                collation = &rest[.." COLLATE ".len() + name.len()];
+                rest = &rest[collation.len()..];
+            }
+        }
         let mut direction = "";
         if directions {
             for d in [" DESC NULLS LAST", " NULLS FIRST", " NULLS LAST", " DESC"] {
@@ -8347,7 +8388,7 @@ fn reword_keys(
             }
             rest = &rest[direction.len()..];
         }
-        out.push(format!("{verbose}{direction}"));
+        out.push(format!("{verbose}{collation}{direction}"));
         if rest.is_empty() {
             break;
         }

@@ -788,6 +788,40 @@ RP-1611.
   NULL, where `array_prepend` takes the NULL array as empty and answers
   `{p}` (and `array_append` the same).
 
+**PR 28 (2026-12-24): a COLLATE is what `eval_const_expressions`
+leaves.** Closes RP-1971, and with it RP-1820, RP-1986 and RP-1807.
+- A COLLATE over a constant is its `constcollid` (`'v3'::text COLLATE
+  "C"`); one of its argument's own collation is dropped; any other is a
+  RelabelType, printed `(b)::text` where `showimplicit` applies (an
+  operator's operand, a grouping key, a reference to a resjunk entry)
+  and bare at the top of a target list.
+- A comparison of a column under a collation other than its statistics'
+  is estimated by `ineq_histogram_selectivity`'s count of the histogram
+  bounds that satisfy it, clamped as PostgreSQL clamps it; under the
+  column's own collation, as the bare column. An index of another
+  collation is not used.
+- A sort key's COLLATE (or binary-coercible cast) is a resjunk entry of
+  the scan's, its width counted, printed `b COLLATE "C"` where the
+  select list holds the column (`tlist_member_ignore_relabel`) and
+  `((b)::text) COLLATE "C"` where it does not; a key on a `"C"` column
+  prints its collation too. Every sort-key printer names a collation
+  not the key's type's (`show_sortorder_options`): a join's Sort and
+  VERBOSE keys too; a GroupAggregate's Group Key does not.
+- A COLLATE of a column's own collation is dropped whatever the
+  collation, so an ICU column's index serves `t collate "en-x-icu" =
+  'x1'`; under another collation the index is not read
+  (`IndexCollMatchesExprColl`).
+- A join equality with a deterministic COLLATE on one side is an
+  equivalence-class key: hashed and priced as the bare equality, an inner
+  join's members both relabelled to the class's collation
+  (`canonicalize_ec_expression`).
+- Seen by its probes and left, each showing with no COLLATE too: a
+  DISTINCT over a computed select-list entry (RP-2098), the Output lists
+  of a join under VERBOSE (the item that names them), a GROUP BY with
+  no aggregate (unpriced), and a plain DISTINCT under VERBOSE (no
+  Output lists), a range or LIKE over an ICU column (RP-1806), and a
+  join's Sort under a LIMIT, or by two keys (unpriced).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

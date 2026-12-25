@@ -4752,6 +4752,9 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
             .elements
             .iter()
             .all(|x| matches!(x.node.as_ref(), Some(N::AConst(_)))),
+        // A COLLATE, a RelabelType or a constant's collation, costing
+        // nothing of its own (RP-1971).
+        Some(N::CollateClause(c)) => c.arg.as_deref().is_some_and(priced_by_operator_count),
         // A field of a composite (a FieldSelect, RP-1970) or an array's
         // subscript (a SubscriptingRef, RP-1611), costing nothing of its
         // own: its argument and its bounds.
@@ -5161,7 +5164,26 @@ fn equalities(
                     _ => None,
                 }
             };
-            match (key(e.lexpr.as_deref()), key(e.rexpr.as_deref())) {
+            // A COLLATE whose equality compares bytes is the column's own
+            // equality: its class's key (RP-1971).
+            let collated = |n: Option<&pg_query::protobuf::Node>| -> Option<String> {
+                match n?.node.as_ref()? {
+                    N::CollateClause(c)
+                        if crate::collation::equality_is_bytewise(
+                            &crate::collation::clause_name(c),
+                        ) =>
+                    {
+                        key(c.arg.as_deref())
+                    }
+                    _ => key(n),
+                }
+            };
+            let (l, r) = match (key(e.lexpr.as_deref()), key(e.rexpr.as_deref())) {
+                (Some(a), None) => (Some(a), collated(e.rexpr.as_deref())),
+                (None, Some(b)) => (collated(e.lexpr.as_deref()), Some(b)),
+                other => other,
+            };
+            match (l, r) {
                 (Some(a), Some(b)) if left.contains(&a) && right.contains(&b) => {
                     vec![(a, b, false)]
                 }
@@ -7370,6 +7392,8 @@ fn alias_of(
             // (RP-440); set only while EXPLAIN places its quals.
             Some(N::SubLink(s)) if crate::ruleutils::is_init_plan(s) => true,
             Some(N::TypeCast(t)) => t.arg.as_deref().is_some_and(&mut rec),
+            // A COLLATE reads what its argument reads (RP-1971).
+            Some(N::CollateClause(c)) => c.arg.as_deref().is_some_and(&mut rec),
             Some(N::AExpr(e)) => {
                 e.lexpr.as_deref().is_none_or(&mut rec) && e.rexpr.as_deref().is_none_or(&mut rec)
             }

@@ -103,6 +103,12 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
             out.push((String::new(), Qual::Filter(columns as f64)));
             continue;
         }
+        // A clause under another collation, which no index of the
+        // column's collation takes: its one operator (RP-1971).
+        if crate::collate_mark(doc) {
+            out.push((String::new(), Qual::Filter(1.0)));
+            continue;
+        }
         for (key, value) in doc {
             match (key.as_str(), value) {
                 ("$and", Bson::Array(items)) => {

@@ -457,7 +457,7 @@ def test_explain_prices_a_range_under_an_icu_collation(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1807")
+@pytest.mark.backlog_fixed("RP-1807")
 def test_an_icu_index_does_not_serve_a_c_comparison(dsn: str) -> None:
     """An index is read only under its clause's collation
     (`IndexCollMatchesExprColl`): an ICU column's index does not serve
@@ -616,7 +616,7 @@ def test_explain_a_semi_join_of_two_collations(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1820")
+@pytest.mark.backlog_fixed("RP-1820")
 def test_explain_sort_key_names_a_non_default_collation(dsn: str) -> None:
     """A sort under a collation other than its type's default prints it
     (`show_sortorder_options`): `t COLLATE "C"`, and an expression's too."""

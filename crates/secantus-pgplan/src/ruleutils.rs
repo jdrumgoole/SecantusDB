@@ -150,6 +150,9 @@ struct Rte {
     printed: Vec<String>,
     /// `colinfo->printaliases`.
     print_aliases: bool,
+    /// Each column's declared collation, where the relation is a planned
+    /// one's ([`def_rte`]); empty for the other kinds.
+    collations: Vec<Option<String>>,
     join: Option<Box<JoinRte>>,
     /// A JOIN ... USING's `AS alias`: the JOIN's index in the level. It
     /// names the JOIN's merged columns only.
@@ -750,6 +753,87 @@ impl<'a> Printer<'a> {
             |c| c.trim_matches('"').to_string(),
         );
         Some((ty.to_string(), collation))
+    }
+
+    /// A COLLATE as the planner holds it (RP-1971): `eval_const_expressions`
+    /// folds a CollateExpr over a constant into the Const's
+    /// `constcollid`, which `get_const_expr` prints after it when it is not
+    /// the type's own (`'v3'::text COLLATE "C"`), drops one whose
+    /// collation its argument already has, and makes any other a
+    /// RelabelType, shown where implicit coercions are (an operator's or a
+    /// function's argument: `(b)::text`), the argument bare elsewhere.
+    fn planned_collate(
+        &mut self,
+        c: &pg_query::protobuf::CollateClause,
+        want: &str,
+        parent: Parent<'_>,
+        show_implicit: bool,
+    ) -> Option<()> {
+        let name = crate::collation::clause_name(c);
+        let arg = c.arg.as_deref()?;
+        if folded_constant(arg) {
+            self.child(arg, want, parent)?;
+            if name != "default" {
+                self.buf.push_str(" COLLATE ");
+                self.buf.push_str(&crate::scalar::quote_identifier(&name));
+            }
+            return Some(());
+        }
+        let own = self.typ(arg)?;
+        let ty = if want.is_empty() {
+            own
+        } else {
+            want.to_string()
+        };
+        if !show_implicit || self.expr_collation(arg).as_deref() == Some(name.as_str()) {
+            return self.child(arg, want, parent);
+        }
+        // `get_coercion_expr`, its argument parenthesised as no pretty
+        // printing leaves out.
+        self.buf.push('(');
+        self.expr(arg)?;
+        self.buf.push_str(&format!(")::{}", display_type(&ty)));
+        Some(())
+    }
+
+    /// The collation `assign_collations_walker` derives for `n`: a
+    /// column's declared one (`default` without), a COLLATE's, and over an
+    /// expression the one non-default collation its inputs carry, the
+    /// database's `default` yielding to any other. `None` where two
+    /// differ (indeterminate).
+    fn expr_collation(&self, n: &Node) -> Option<String> {
+        let merge = |ns: &mut dyn Iterator<Item = &Node>| -> Option<String> {
+            let mut found: Option<String> = None;
+            for x in ns {
+                let c = self.expr_collation(x)?;
+                if c == "default" {
+                    continue;
+                }
+                match &found {
+                    Some(f) if *f != c => return None,
+                    _ => found = Some(c),
+                }
+            }
+            Some(found.unwrap_or_else(|| "default".to_string()))
+        };
+        match n.node.as_ref()? {
+            N::ColumnRef(c) => {
+                let (scope, rte, col) = self.lookup_entry(&names(&c.fields))?;
+                let r = self.scopes.get(scope)?.get(rte)?;
+                if let Some(coll) = r.collations.get(col) {
+                    return Some(coll.clone().unwrap_or_else(|| "default".to_string()));
+                }
+                Some(
+                    self.column_ref_collation(n)
+                        .map_or_else(|| "default".to_string(), |x| x.1),
+                )
+            }
+            N::CollateClause(c) => Some(crate::collation::clause_name(c)),
+            N::TypeCast(t) => self.expr_collation(t.arg.as_deref()?),
+            N::AExpr(e) => merge(&mut e.lexpr.as_deref().into_iter().chain(e.rexpr.as_deref())),
+            N::FuncCall(f) => merge(&mut f.args.iter()),
+            _ => Some("default".to_string()),
+        }
     }
 
     /// A relation's columns: a table, a view (its own output), a CTE.
@@ -1582,6 +1666,12 @@ impl<'a> Printer<'a> {
 
     /// `get_rule_expr_paren`: `n` inside `parent`, coerced to `want`.
     fn child(&mut self, n: &Node, want: &str, parent: Parent<'_>) -> Option<()> {
+        // A planned COLLATE is no CollateExpr (RP-1971).
+        if self.fold_consts {
+            if let Some(N::CollateClause(c)) = n.node.as_ref() {
+                return self.planned_collate(c, want, parent, true);
+            }
+        }
         // Integer arithmetic over constants is folded by
         // `eval_const_expressions` into one constant (`e.a + 2 * 3` plans
         // as `e.a + 6`), and so is its coercion to the operator's type
@@ -2302,6 +2392,9 @@ impl<'a> Printer<'a> {
             // `get_rule_expr`'s CollateExpr: the argument, parenthesised
             // unless simple, then the collation's quoted name, the whole
             // wrapped unless pretty.
+            N::CollateClause(c) if self.fold_consts => {
+                self.planned_collate(c, "", Parent::Direct, false)?;
+            }
             N::CollateClause(c) => {
                 let name = c.collname.last().and_then(|n| match n.node.as_ref() {
                     Some(N::String(s)) => Some(s.sval.clone()),
@@ -6710,6 +6803,20 @@ pub fn explain_conjuncts_ranked(
             let text = rel_ec_relabelled(p, def, expr_node_planned(p, def)?);
             // A column compared through a call's coercion is no index key.
             let column = qual_column(p).filter(|_| column_coercions(&text, &def_types(def)) == 0);
+            // A COLLATE of the column's own collation, which
+            // `eval_const_expressions` drops: the comparison under it is
+            // the index's (`IndexCollMatchesExprColl`, RP-1807).
+            let column = column.or_else(|| {
+                let Some(N::AExpr(e)) = p.node.as_ref() else {
+                    return None;
+                };
+                let (bare, None) = crate::collated_comparison(e, def)? else {
+                    return None;
+                };
+                qual_column(&Node {
+                    node: Some(N::AExpr(Box::new(bare))),
+                })
+            });
             // An indexed expression compared with a constant: the hidden
             // field of the index keyed on it (`expr_where`), which is that
             // index's key (`match_index_to_operand`).
@@ -7274,6 +7381,41 @@ fn ec_relabelled(p: &mut Printer<'_>, part: &Node, text: String) -> Option<Strin
     let (Some(l), Some(r)) = (a.lexpr.as_deref(), a.rexpr.as_deref()) else {
         return Some(text);
     };
+    // A COLLATE on one member is the class's collation (RP-1971): the
+    // other member, a column of another, is relabelled to it; the COLLATE's
+    // own member already prints its RelabelType.
+    let collate = |n: &Node| match n.node.as_ref() {
+        Some(N::CollateClause(c)) => Some(crate::collation::clause_name(c)),
+        _ => None,
+    };
+    if let Some((left, class)) = match (collate(l), collate(r)) {
+        (None, Some(c)) => Some((true, c)),
+        (Some(c), None) => Some((false, c)),
+        _ => None,
+    } {
+        let other = if left { l } else { r };
+        let Some((ty, own)) = p.column_ref_collation(other) else {
+            return Some(text);
+        };
+        if own == class {
+            return Some(text);
+        }
+        p.buf.clear();
+        p.expr(other)?;
+        let operand = std::mem::take(&mut p.buf);
+        let relabelled = format!("({operand})::{ty}");
+        return Some(if left {
+            match text.strip_prefix(&format!("({operand} = ")) {
+                Some(rest) => format!("({relabelled} = {rest}"),
+                None => text,
+            }
+        } else {
+            match text.strip_suffix(&format!(" = {operand})")) {
+                Some(rest) => format!("{rest} = {relabelled})"),
+                None => text,
+            }
+        });
+    }
     let (Some((lt, lc)), Some((rt, rc))) = (p.column_ref_collation(l), p.column_ref_collation(r))
     else {
         return Some(text);
@@ -8518,6 +8660,32 @@ pub fn explain_expr(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_planned(n, def)
 }
 
+/// [`explain_expr`] and [`explain_qualified_expr`] of a GROUP BY key: a
+/// COLLATE's RelabelType shows, as `show_grouping_keys` deparses with
+/// `showimplicit` (`(b)::text`, RP-1971).
+pub fn explain_group_key(n: &Node, def: &TableDef) -> Option<(String, String)> {
+    let Some(N::CollateClause(c)) = n.node.as_ref() else {
+        return explain_expr(n, def).zip(explain_qualified_expr(n, def));
+    };
+    let one = |unqualified: bool| {
+        let none_lookup = |_: &str| None;
+        let none_views = |_: &str| None;
+        let cat = Catalog {
+            lookup: &none_lookup,
+            view_sql: &none_views,
+            functions: &crate::ruleutils::installed_functions,
+        };
+        let mut p = Printer::new(&cat, 0);
+        p.unqualified = unqualified;
+        p.fold_consts = true;
+        p.pretty_indent = false;
+        p.scopes.push(vec![def_rte(def)]);
+        p.planned_collate(c, "", Parent::Direct, true)?;
+        Some(p.buf)
+    };
+    one(true).zip(one(false))
+}
+
 /// [`explain_expr`] and [`explain_qualified_expr`] of a grouping key over
 /// joined rows, whose USING joins' merged columns print as `merged` gives
 /// them (`joins::merged_column_texts`, RP-1338).
@@ -8622,6 +8790,14 @@ pub(crate) fn constant_expr_type(n: &Node) -> Option<String> {
 }
 
 /// The one range table entry of a relation `def` describes.
+/// Each of `def`'s columns' declared collation, unquoted.
+fn def_collations(def: &TableDef) -> Vec<Option<String>> {
+    def.columns
+        .iter()
+        .map(|c| crate::collation::column_collation(c).map(|n| n.trim_matches('"').to_string()))
+        .collect()
+}
+
 fn def_rte(def: &TableDef) -> Rte {
     Rte {
         refname: def.name.clone(),
@@ -8632,6 +8808,7 @@ fn def_rte(def: &TableDef) -> Rte {
             .map(|c| (c.name.clone(), base_type(&c.pg_type)))
             .collect(),
         qualified_only: false,
+        collations: def_collations(def),
         ..Default::default()
     }
 }
@@ -8708,10 +8885,65 @@ pub fn explain_sort_keys(
         _ => None,
     }
     .unwrap_or_else(|| def.name.clone());
+    let printer = || {
+        let mut p = Printer::new(&cat, 0);
+        p.unqualified = true;
+        p.fold_consts = true;
+        p.pretty_indent = false;
+        p.explain_windows = true;
+        p.scopes.push(vec![Rte {
+            collations: def_collations(def),
+            refname: refname.clone(),
+            name: refname.clone(),
+            columns: def
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), base_type(&c.pg_type)))
+                .collect(),
+            qualified_only: false,
+            ..Default::default()
+        }]);
+        p
+    };
+    // A bare column of the select list (or a `*`), which a relabelled key
+    // over it is matched to (`tlist_member_ignore_relabel`).
+    let listed = |name: &str| lists_column(s, name);
     // A key's text: a column bare, anything else its parenthesised
-    // expression, which no plain-column plan text prints (`computed`).
+    // expression, which no plain-column plan text prints (`computed`),
+    // then its collation where it is not the type's (`show_sortorder_options`,
+    // RP-1971).
     let key_text = |key: &Node, computed: &mut bool| -> Option<String> {
-        Some(match key.node.as_ref() {
+        let mut p = printer();
+        let collation = p
+            .expr_collation(key)
+            .unwrap_or_else(|| "default".to_string());
+        let suffix = if collation == "default" {
+            String::new()
+        } else {
+            *computed = true;
+            format!(" COLLATE {}", crate::scalar::quote_identifier(&collation))
+        };
+        if let Some((inner, relabel)) = sort_relabel_parts(&mut p, key) {
+            *computed = true;
+            let var = match inner.node.as_ref() {
+                Some(N::ColumnRef(c)) => {
+                    let name = c.fields.last().and_then(sval)?;
+                    def.columns
+                        .iter()
+                        .any(|col| col.name == name)
+                        .then_some(name)
+                }
+                _ => None,
+            };
+            let mut arg = printer();
+            arg.expr(inner)?;
+            let listed = var.is_some_and(|name| relabel.is_none() || listed(name));
+            return Some(format!(
+                "{}{suffix}",
+                relabelled_key_text(var.map(q).as_deref(), listed, &arg.buf, &relabel)
+            ));
+        }
+        let text = match key.node.as_ref() {
             Some(N::ColumnRef(c)) => {
                 let name = c.fields.last().and_then(sval)?;
                 // An output alias, or a column this does not resolve.
@@ -8723,26 +8955,11 @@ pub fn explain_sort_keys(
             }
             _ => {
                 *computed = true;
-                let mut p = Printer::new(&cat, 0);
-                p.unqualified = true;
-                p.fold_consts = true;
-                p.pretty_indent = false;
-                p.explain_windows = true;
-                p.scopes.push(vec![Rte {
-                    refname: refname.clone(),
-                    name: refname.clone(),
-                    columns: def
-                        .columns
-                        .iter()
-                        .map(|c| (c.name.clone(), base_type(&c.pg_type)))
-                        .collect(),
-                    qualified_only: false,
-                    ..Default::default()
-                }]);
                 p.expr(key)?;
                 format!("({})", p.buf)
             }
-        })
+        };
+        Some(format!("{text}{suffix}"))
     };
     let mut out = Vec::new();
     // The expression each key resolved to, for the keys a DISTINCT adds.
@@ -8811,6 +9028,80 @@ pub fn explain_sort_keys(
         }
     }
     computed.then_some(out)
+}
+
+/// Whether the select list holds the bare column `name` (or a `*`), which
+/// a relabelled sort key over it is matched to (`tlist_member_ignore_relabel`).
+fn lists_column(s: &pg_query::protobuf::SelectStmt, name: &str) -> bool {
+    s.target_list.iter().any(|t| match t.node.as_ref() {
+        Some(N::ResTarget(rt)) => match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+            Some(N::ColumnRef(c)) => match c.fields.last().and_then(|f| f.node.as_ref()) {
+                Some(N::AStar(_)) => true,
+                Some(N::String(s)) => s.sval == name,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// A sort key PostgreSQL keeps as a resjunk entry of the scan beneath its
+/// Sort, after `eval_const_expressions`: a COLLATE (dropped where it is
+/// its argument's own collation, else a RelabelType, `COERCE_IMPLICIT_CAST`)
+/// or a column's binary-coercible cast (a RelabelType written as a cast).
+/// Its argument, and `(explicit, type)` where a RelabelType stays. `None`
+/// for any other key (RP-1971).
+fn sort_relabel_parts<'a>(
+    p: &mut Printer<'_>,
+    key: &'a Node,
+) -> Option<(&'a Node, Option<(bool, String)>)> {
+    match key.node.as_ref()? {
+        N::CollateClause(c) => {
+            let arg = c.arg.as_deref()?;
+            if folded_constant(arg) {
+                return None;
+            }
+            let name = crate::collation::clause_name(c);
+            if p.expr_collation(arg).as_deref() == Some(name.as_str()) {
+                Some((arg, None))
+            } else {
+                let ty = p.typ(arg)?;
+                Some((arg, Some((false, display_type(&ty)))))
+            }
+        }
+        N::TypeCast(tc) => {
+            let arg = tc.arg.as_deref()?;
+            let typmod = crate::declared_typmod_public(tc.type_name.as_ref()?);
+            let target = base_type(&crate::type_name_of(tc.type_name.as_ref()?));
+            let own = p.typ(arg)?;
+            (typmod < 0
+                && matches!(arg.node.as_ref(), Some(N::ColumnRef(_)))
+                && own != target
+                && binary_coercible(&own, &target))
+            .then(|| (arg, Some((true, display_type(&target)))))
+        }
+        _ => None,
+    }
+}
+
+/// A [`sort_relabel_parts`] key's text, without its collation or
+/// direction: a column (`var`) the select list holds, or one with no
+/// RelabelType left, bare; a RelabelType over `arg` as `get_variable`
+/// prints a reference to it, `((arg)::type)`; any other expression
+/// parenthesised.
+fn relabelled_key_text(
+    var: Option<&str>,
+    listed: bool,
+    arg: &str,
+    relabel: &Option<(bool, String)>,
+) -> String {
+    match (var, relabel) {
+        (Some(name), _) if listed => name.to_string(),
+        (_, Some((_, ty))) => format!("(({arg})::{ty})"),
+        (Some(name), None) => name.to_string(),
+        (None, None) => format!("({arg})"),
+    }
 }
 
 /// A Sort key's direction and NULLS placement as EXPLAIN prints them.
@@ -8902,7 +9193,13 @@ pub fn explain_join_sort_keys(
             continue;
         }
         seen.push((key, text.clone()));
-        out.push(format!("{text}{}", sort_key_suffix(sb)));
+        // The key's collation where it is not its type's
+        // (`show_sortorder_options`, RP-1820).
+        let collation = match p.expr_collation(key) {
+            Some(c) if c != "default" => format!(" COLLATE {}", q(&c)),
+            _ => String::new(),
+        };
+        out.push(format!("{text}{collation}{}", sort_key_suffix(sb)));
     }
     Some(out)
 }
@@ -9011,6 +9308,7 @@ pub fn expr_def(sql: &str, def: &TableDef) -> Option<String> {
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
     p.scopes.push(vec![Rte {
+        collations: def_collations(def),
         refname: bare,
         name: def.name.clone(),
         columns: def
@@ -9060,6 +9358,7 @@ pub fn statistics_expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     p.unqualified = true;
     p.pretty = true;
     p.scopes.push(vec![Rte {
+        collations: def_collations(def),
         refname: def.name.clone(),
         name: def.name.clone(),
         columns: def
@@ -10454,10 +10753,28 @@ pub struct VerboseScan {
     /// Each ORDER BY key that is not a bare column (RP-966): its text
     /// unqualified, as the scan's resjunk `Output` entry, and qualified.
     pub sort_exprs: Vec<(String, String)>,
+    /// Each ORDER BY key over a COLLATE or a relabelling cast (RP-1971),
+    /// a resjunk entry even where it reads a listed column.
+    pub sort_relabels: Vec<SortRelabel>,
     /// The range table holds more than this relation (a join removed,
     /// RP-1060): the target lists are prefixed too (`show_plan_tlist`'s
     /// `useprefix`), and so are the plain plan's sort keys.
     pub prefixed: bool,
+}
+
+/// An ORDER BY key over a COLLATE or a relabelling cast, as each part of
+/// a VERBOSE plan prints it (RP-1971).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SortRelabel {
+    /// The plain plan's Sort Key, its direction left off.
+    pub plain: String,
+    /// The scan's resjunk `Output` entry: the RelabelType a COLLATE leaves
+    /// is implicit, and prints as its argument at the top of a target list.
+    pub scan: String,
+    /// The entry as a node above the scan prints its reference to it.
+    pub above: String,
+    /// The VERBOSE Sort Key, qualified, its direction left off.
+    pub sorted: String,
 }
 
 /// [`VerboseScan`] for a SELECT over one relation; `None` for any other
@@ -10491,6 +10808,7 @@ pub fn explain_verbose_scan(
         p.fold_consts = true;
         p.pretty_indent = false;
         p.scopes.push(vec![Rte {
+            collations: def_collations(def),
             refname: refname.clone(),
             name: refname.clone(),
             columns: def
@@ -10553,12 +10871,58 @@ pub fn explain_verbose_scan(
         }
     }
     let mut sort_exprs = Vec::new();
+    let mut sort_relabels = Vec::new();
     for sort in &s.sort_clause {
         let Some(N::SortBy(sb)) = sort.node.as_ref() else {
             return None;
         };
         let key = sb.node.as_deref()?;
         if matches!(key.node.as_ref(), Some(N::ColumnRef(_) | N::AConst(_))) {
+            continue;
+        }
+        let mut p = printer(true);
+        if let Some((inner, relabel)) = sort_relabel_parts(&mut p, key) {
+            let collation = p
+                .expr_collation(key)
+                .unwrap_or_else(|| "default".to_string());
+            let suffix = if collation == "default" {
+                String::new()
+            } else {
+                format!(" COLLATE {}", q(&collation))
+            };
+            let var = match inner.node.as_ref() {
+                Some(N::ColumnRef(c)) => {
+                    let name = c.fields.last().and_then(sval)?;
+                    def.columns
+                        .iter()
+                        .any(|col| col.name == name)
+                        .then_some(name)
+                }
+                _ => None,
+            };
+            let listed = var.is_some_and(|name| relabel.is_none() || lists_column(s, name));
+            let mut u = printer(true);
+            u.expr(inner)?;
+            let mut qd = printer(false);
+            qd.expr(inner)?;
+            let scan = match &relabel {
+                Some((true, ty)) => format!("({})::{ty}", u.buf),
+                _ => u.buf.clone(),
+            };
+            let above = match (&relabel, var) {
+                (Some((_, ty)), _) => format!("(({})::{ty})", u.buf),
+                (None, Some(_)) => u.buf.clone(),
+                (None, None) => format!("({})", u.buf),
+            };
+            let plain = relabelled_key_text(var.map(q).as_deref(), listed, &u.buf, &relabel);
+            let qualified = var.map(|name| format!("{}.{}", q(&refname), q(name)));
+            let sorted = relabelled_key_text(qualified.as_deref(), listed, &qd.buf, &relabel);
+            sort_relabels.push(SortRelabel {
+                plain: format!("{plain}{suffix}"),
+                scan,
+                above,
+                sorted: format!("{sorted}{suffix}"),
+            });
             continue;
         }
         let mut u = printer(true);
@@ -10577,6 +10941,7 @@ pub fn explain_verbose_scan(
         refname: q(&refname),
         columns: def.columns.iter().map(|c| q(&c.name)).collect(),
         sort_exprs,
+        sort_relabels,
         prefixed,
     })
 }
@@ -10680,12 +11045,17 @@ pub fn explain_verbose_agg(
         functions: &crate::ruleutils::installed_functions,
     };
     let refname = scan.refname.clone();
-    let print = |n: &Node, unqualified: bool| -> Option<String> {
+    // `shown`: a COLLATE's RelabelType shows (`deparse_expression`'s
+    // `showimplicit`), as an Agg's key and its reference to its input's
+    // entry print it; at the top of the input's target list it does not
+    // (RP-1971).
+    let printed = |n: &Node, unqualified: bool, shown: bool| -> Option<String> {
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
         p.pretty_indent = false;
         p.scopes.push(vec![Rte {
+            collations: def_collations(def),
             refname: refname.clone(),
             name: refname.clone(),
             columns: def
@@ -10696,9 +11066,13 @@ pub fn explain_verbose_agg(
             qualified_only: false,
             ..Default::default()
         }]);
-        p.expr(n)?;
+        match n.node.as_ref() {
+            Some(N::CollateClause(c)) if shown => p.planned_collate(c, "", Parent::Direct, true)?,
+            _ => p.expr(n)?,
+        }
         Some(p.buf)
     };
+    let print = |n: &Node, unqualified: bool| printed(n, unqualified, true);
     // Every expression the Agg's input reads: no subquery, window or
     // grouping set, and whether any aggregate is called.
     let mut aggregated = !s.group_clause.is_empty();
@@ -10849,9 +11223,9 @@ pub fn explain_verbose_agg(
     // order, then each column the other entries and the HAVING read.
     let group_input = (|| {
         let mut out: Vec<String> = Vec::new();
-        for (i, e) in entries.iter().enumerate() {
+        for (i, (n, _)) in targets.iter().enumerate().take(entries.len()) {
             if grouped.contains(&i) {
-                out.push(e.unqualified.clone());
+                out.push(printed(n, true, false)?);
             }
         }
         let mut rest: Vec<Node> = (0..targets.len())
@@ -11165,7 +11539,19 @@ pub fn explain_verbose_join(
             output.push(key.clone());
         }
         need(i, &col);
-        sort_keys.push(format!("{key}{dir}"));
+        // A column's declared collation, as the plain plan's key names it
+        // (RP-1820).
+        let collation = sides[i]
+            .1
+            .columns
+            .iter()
+            .find(|c| c.name == col)
+            .and_then(crate::collation::column_collation)
+            .map(|c| c.trim_matches('"').to_string())
+            .filter(|c| c != "default")
+            .map(|c| format!(" COLLATE {}", q(&c)))
+            .unwrap_or_default();
+        sort_keys.push(format!("{key}{collation}{dir}"));
     }
     let limit = s.limit_count.is_some() || s.limit_offset.is_some();
     if limit
@@ -11190,6 +11576,7 @@ pub fn explain_verbose_join(
         p.fold_consts = true;
         p.pretty_indent = false;
         p.scopes.push(vec![Rte {
+            collations: def_collations(def),
             refname: refname.clone(),
             name: refname.clone(),
             columns: def
@@ -12205,6 +12592,7 @@ pub fn explain_verbose_chain(
             p.fold_consts = true;
             p.pretty_indent = false;
             p.scopes.push(vec![Rte {
+                collations: def_collations(def),
                 refname: refname.clone(),
                 name: refname.clone(),
                 columns: def

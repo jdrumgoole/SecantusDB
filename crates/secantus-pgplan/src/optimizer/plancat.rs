@@ -87,6 +87,7 @@ impl ColumnInfo {
             ordered: f.ordered,
             string: f.string,
             c_collation: f.c_collation,
+            foreign_collation: false,
             actual,
             pad: f.pad,
             tuples,

@@ -32519,6 +32519,7 @@ def _marked(name: str, item: str) -> Any:
             name, marks=pytest.mark.backlog_fixed(item.removesuffix(":fixed")), id=name
         )
     fixed = item in (
+        "RP-1986",
         "RP-1946",
         "RP-1937",
         "RP-1934",

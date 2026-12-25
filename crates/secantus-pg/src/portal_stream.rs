@@ -394,6 +394,7 @@ impl PgHandler {
         def: &TableDef,
     ) -> Option<(Vec<OrderKey>, Option<Vec<String>>)> {
         let asc = |f: &str| OrderKey {
+            junk: false,
             field: f.to_string(),
             ascending: true,
             nulls: secantus_pgplan::Nulls::Last,
@@ -934,6 +935,7 @@ fn ctid_order_only(order: &[OrderKey]) -> bool {
 /// [`FTS_TEXT`].
 fn fts_text_key(i: usize, field: &str) -> OrderKey {
     OrderKey {
+        junk: false,
         field: format!("__dfts{i}"),
         ascending: true,
         nulls: secantus_pgplan::Nulls::Last,

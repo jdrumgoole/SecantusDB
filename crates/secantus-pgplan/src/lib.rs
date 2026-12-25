@@ -1688,6 +1688,13 @@ pub struct OrderKey {
     ///
     /// `None` is the ordinary case: `field` already names a stored column.
     pub expr: Option<ColumnExpr>,
+    /// A key over a stored column that is still a resjunk entry of its own
+    /// beside the select list's (`col COLLATE "x"`, `x` the column's own
+    /// collation, which `eval_const_expressions` reduces to the column
+    /// after `findTargetlistEntrySQL99` found no target equal to it): the
+    /// scan's target list carries the column twice, and its width counts
+    /// twice (RP-1971).
+    pub junk: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -19661,6 +19668,7 @@ fn window_sort_key(
         if let Some(name) = column_ref_name(c) {
             if let Some(column) = def.column(&name) {
                 return Ok(OrderKey {
+                    junk: false,
                     field: column.field(),
                     ascending,
                     nulls,
@@ -19692,6 +19700,7 @@ fn window_sort_key(
     // can. An empty name here would make every computed key the same field.
     *keys += 1;
     Ok(OrderKey {
+        junk: false,
         field: format!("__wkey{}", *keys - 1),
         ascending,
         nulls,
@@ -22796,6 +22805,7 @@ fn plan_series_select(
             _ => Nulls::First,
         };
         order.push(OrderKey {
+            junk: false,
             field: series.column.clone(),
             ascending,
             nulls,
@@ -25679,6 +25689,7 @@ fn plan_aggregate_item(
             None => (field.clone(), None),
         };
         item.order = vec![OrderKey {
+            junk: false,
             field: key_field,
             ascending,
             nulls,
@@ -26266,8 +26277,7 @@ fn resolve_group_key(
                     // Over joined rows a USING join's merged column prints
                     // as the expression it stands for (RP-1338).
                     explain: if merged.is_empty() {
-                        ruleutils::explain_expr(node, def)
-                            .zip(ruleutils::explain_qualified_expr(node, def))
+                        ruleutils::explain_group_key(node, def)
                     } else {
                         ruleutils::explain_joined_expr(node, def, merged)
                     },
@@ -26342,6 +26352,7 @@ fn plan_aggregate_order(
             _ => Nulls::First,
         };
         keys.push(OrderKey {
+            junk: false,
             jsonb: jsonb_field(def, &field),
             bpchar: bpchar_field(def, &field),
             field,
@@ -26984,6 +26995,7 @@ fn distinct_sort_tail(
         keys.push(key);
         let field = field.clone();
         tail.push(OrderKey {
+            junk: false,
             jsonb: jsonb_field(def, &field),
             bpchar: bpchar_field(def, &field),
             field,
@@ -35112,6 +35124,13 @@ fn plan_select_rest(
                         .ok_or_else(|| Error::UndefinedColumn(col.clone()))?,
                 }
             }
+            // A COLLATE of the column's own collation is the column
+            // (RP-1971).
+            Some(N::CollateClause(cc)) if own_collate_column(cc, &def).is_some() => {
+                let col = own_collate_column(cc, &def).expect("matched");
+                def.field_of(&col)
+                    .ok_or_else(|| Error::UndefinedColumn(col.clone()))?
+            }
             // A key holding a window call. One written exactly as a target
             // IS that target (`findTargetlistEntrySQL99` matches by
             // `equal()`), sorted as its position would be; any other is a
@@ -35225,7 +35244,10 @@ fn plan_select_rest(
         if constant && drops_constant_keys {
             continue;
         }
+        let junk = matches!(sb.node.as_deref().and_then(|n| n.node.as_ref()),
+            Some(N::CollateClause(cc)) if own_collate_column(cc, &def).is_some());
         order.push(OrderKey {
+            junk,
             jsonb: jsonb_field(&def, &field),
             bpchar: bpchar_field(&def, &field),
             field,
@@ -39657,6 +39679,7 @@ fn plan_select_srf(
             _ => Nulls::First,
         };
         order.push(OrderKey {
+            junk: false,
             field: column.clone(),
             ascending,
             nulls,
@@ -58185,6 +58208,14 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
         return Err(err);
     }
     composite_compare_is_per_row(e, def, params)?;
+    // A COLLATE beside a column's comparison (RP-1971).
+    if let Some((stripped, mark)) = collated_comparison(e, def) {
+        let inner = lower_aexpr(&stripped, def, params)?;
+        return Ok(match mark {
+            Some(mark) => doc! { "$and": [inner], "$comment": mark },
+            None => inner,
+        });
+    }
     // Named enum, never the wire integer. Written against the integers first,
     // this had `Op = 0` (it is 1, so every plain `=` was refused) and
     // `Between = 10` (it is 11, so BETWEEN silently ran the NOT BETWEEN arm and
@@ -58995,6 +59026,133 @@ fn jsonb_column_clause(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<(
 /// `{column: constant}`, read back as `optimizer::clausesel::WhereClause::
 /// Matching` and estimated by `matchingsel`.
 pub const MATCHING_MARK: &str = "MatchingSel";
+
+/// The `$comment` naming a column's comparison under a collation other
+/// than the column's own (RP-1971): `Collate column C` where the COLLATE
+/// is on the column (a RelabelType, an expression of its own), `Collate
+/// const C` where it is on the constant (the Const's `constcollid`). The
+/// planner reads the column's statistics under that collation
+/// (`ineq_histogram_selectivity` then counts the histogram's bounds).
+pub const COLLATE_MARK: &str = "Collate";
+
+/// Does `doc` carry a [`COLLATE_MARK`]?
+pub fn collate_mark(doc: &Document) -> bool {
+    doc.get_str("$comment").is_ok_and(|m| {
+        m.strip_prefix(COLLATE_MARK)
+            .is_some_and(|r| r.starts_with(' '))
+    })
+}
+
+/// A comparison or a pattern match of a column and a constant, one of
+/// them under a COLLATE whose collation compares by bytes, as every
+/// comparison lowered to a filter does (RP-1971): the clause without it,
+/// and the [`COLLATE_MARK`] it carries where the collation is not the
+/// column's own (`eval_const_expressions` drops a COLLATE of the
+/// argument's own collation). `None` for any other shape, a collation
+/// that does not compare by bytes, or a `citext` column, whose own
+/// comparison a COLLATE changes.
+fn collated_comparison(e: &AExpr, def: &TableDef) -> Option<(AExpr, Option<String>)> {
+    let kind = AExprKind::try_from(e.kind).ok()?;
+    let op = operator_name(e).ok()?;
+    let compares = match kind {
+        AExprKind::AexprOp => {
+            matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") || pattern_operator(op).is_some()
+        }
+        AExprKind::AexprLike | AExprKind::AexprIlike => true,
+        _ => false,
+    };
+    if !compares {
+        return None;
+    }
+    fn collate(n: Option<&pg_query::protobuf::Node>) -> Option<&pg_query::protobuf::CollateClause> {
+        match n?.node.as_ref()? {
+            N::CollateClause(c) => Some(c.as_ref()),
+            _ => None,
+        }
+    }
+    let (left, c) = match (collate(e.lexpr.as_deref()), collate(e.rexpr.as_deref())) {
+        (Some(c), None) => (true, c),
+        (None, Some(c)) => (false, c),
+        _ => return None,
+    };
+    let arg = c.arg.as_deref()?;
+    let other = if left {
+        e.rexpr.as_deref()?
+    } else {
+        e.lexpr.as_deref()?
+    };
+    let is_column = |n: &pg_query::protobuf::Node| matches!(n.node.as_ref(), Some(N::ColumnRef(_)));
+    let is_constant = |n: &pg_query::protobuf::Node| {
+        matches!(
+            n.node.as_ref(),
+            Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_))
+        ) && !references_columns(n)
+    };
+    let (on_column, column) = if is_column(arg) && is_constant(other) {
+        (true, arg)
+    } else if is_constant(arg) && is_column(other) {
+        (false, other)
+    } else {
+        return None;
+    };
+    let name = collation::clause_name(c);
+    let Some(N::ColumnRef(cr)) = column.node.as_ref() else {
+        return None;
+    };
+    let col = def
+        .columns
+        .iter()
+        .find(|x| Some(&x.name) == column_ref_name(cr).as_ref())?;
+    if collation::is_citext(&col.pg_type) {
+        return None;
+    }
+    let own = own_collation(col)?;
+    // A COLLATE of the column's own collation is dropped whatever that
+    // collation is (`eval_const_expressions`); another is planned here
+    // only where it compares bytes.
+    if own != name && !collation::bytewise(&name) {
+        return None;
+    }
+    let mut stripped = e.clone();
+    let bare = Some(Box::new(arg.clone()));
+    if left {
+        stripped.lexpr = bare;
+    } else {
+        stripped.rexpr = bare;
+    }
+    let mark = (own != name).then(|| {
+        format!(
+            "{COLLATE_MARK} {} {name}",
+            if on_column { "column" } else { "const" }
+        )
+    });
+    Some((stripped, mark))
+}
+
+/// A string column's collation: its declared one, else its type's
+/// (`default`, or `C` for `name`). `None` for a type with none.
+fn own_collation(col: &Column) -> Option<String> {
+    let fallback = match col.pg_type.trim_start_matches("pg_catalog.") {
+        "text" | "varchar" | "character varying" | "bpchar" | "character" => "default",
+        "name" => "C",
+        _ => return None,
+    };
+    Some(
+        collation::column_collation(col)
+            .map_or_else(|| fallback.to_string(), |c| c.trim_matches('"').to_string()),
+    )
+}
+
+/// The column of `col COLLATE "x"` where `x` is the column's own
+/// collation, which `eval_const_expressions` drops (RP-1971).
+fn own_collate_column(cc: &pg_query::protobuf::CollateClause, def: &TableDef) -> Option<String> {
+    let Some(N::ColumnRef(cr)) = cc.arg.as_deref().and_then(|a| a.node.as_ref()) else {
+        return None;
+    };
+    let name = column_ref_name(cr)?;
+    let col = def.columns.iter().find(|c| c.name == name)?;
+    (own_collation(col)? == collation::clause_name(cc)).then_some(name)
+}
 
 /// The `$comment` naming a `BooleanTest` over a boolean column beside the
 /// comparison it is lowered to: `BooleanTest IS_NOT_TRUE`. The planner
@@ -60070,6 +60228,10 @@ fn where_patterns(where_clause: &pg_query::protobuf::Node, def: &TableDef) -> Ve
 }
 
 fn scan_pattern(e: &AExpr, def: &TableDef) -> Option<ScanPattern> {
+    // Under a COLLATE, the clause lowered without it (RP-1971).
+    if let Some((stripped, _)) = collated_comparison(e, def) {
+        return scan_pattern(&stripped, def);
+    }
     if !matches!(
         AExprKind::try_from(e.kind),
         Ok(AExprKind::AexprLike | AExprKind::AexprIlike | AExprKind::AexprOp)
@@ -60991,6 +61153,19 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
             },
             _ => return None,
         },
+        // A COLLATE over an expression: `eval_const_expressions` makes it a
+        // RelabelType, which `cost_qual_eval` charges nothing (RP-1971). A
+        // column under one is the lowered filter's.
+        N::CollateClause(c) => {
+            let arg = expr_side(c.arg.as_deref()?, def)?;
+            if arg.var {
+                return None;
+            }
+            return Some(ExprSide {
+                text: format!("({})::{}", arg.text, display_type(&arg.ty)),
+                ..arg
+            });
+        }
         // An `ARRAY[...]` of literals, which `eval_const_expressions`
         // folds to one array constant (`'{q}'::text[]`, RP-1611).
         N::AArrayExpr(a) => return const_array_side(a),

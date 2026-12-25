@@ -1767,6 +1767,7 @@ pub(crate) fn in_ctid_order(mut rows: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 /// streamed scan's bounded-memory sort.
 pub(crate) fn ctid_order_key() -> secantus_pgplan::OrderKey {
     secantus_pgplan::OrderKey {
+        junk: false,
         field: "__sys_ctid".to_string(),
         ascending: true,
         nulls: secantus_pgplan::Nulls::First,
