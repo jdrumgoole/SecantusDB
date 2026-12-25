@@ -154,7 +154,7 @@ def test_every_verify_entry_is_a_node_id() -> None:
 # raise either number -- a red here means an item was filed, and the fix is
 # to fix that finding in the branch, not to move the ceiling.
 ID_CEILING = {"RM": 10085, "RP": 2145}
-OPEN_CEILING = {"backlog-rust-mongodb.md": 57, "backlog-rust-postgres.md": 354}
+OPEN_CEILING = {"backlog-rust-mongodb.md": 57, "backlog-rust-postgres.md": 353}
 
 
 def _rust_items():

@@ -387,8 +387,19 @@ pub fn type_avg_width(pg_type: &str, typmod: i32, typlen: i64) -> i64 {
         base,
         "varchar" | "bpchar" | "character varying" | "character"
     );
-    if bounded && typmod >= 4 {
-        let maxwidth = i64::from(typmod - 4) * 4 + 4;
+    // `type_maximum_size`: a `numeric(p, s)` is its header and a
+    // two-byte digit a four decimal digits (`numeric_maximum_size`); a
+    // `bit(n)` / `varbit(n)` its header, its length word and its bits.
+    let maximum = match base {
+        _ if bounded && typmod >= 4 => Some(i64::from(typmod - 4) * 4 + 4),
+        "numeric" if typmod >= 4 => {
+            let precision = i64::from(((typmod - 4) >> 16) & 0xffff);
+            Some(8 + (precision + 6) / 4 * 2)
+        }
+        "bit" | "varbit" if typmod > 0 => Some(8 + (i64::from(typmod) + 7) / 8),
+        _ => None,
+    };
+    if let Some(maxwidth) = maximum {
         if matches!(base, "bpchar" | "character") || maxwidth <= 32 {
             return maxwidth;
         }

@@ -287,6 +287,19 @@ pub fn explicit_cast_cost(source: i64, target: i64) -> Option<usize> {
     }
 }
 
+/// `coerce_type_typmod`'s charge, in `cpu_operator_cost` units, for
+/// applying a type modifier to a value of built-in type `oid`: its
+/// length-coercion function, the `pg_cast` row from the type to itself
+/// (`varchar(varchar, int4, bool)`, `numeric(numeric, int4)`), at
+/// `procost` 1; none for a type without one.
+pub fn length_coercion_cost(oid: i64) -> usize {
+    usize::from(
+        BUILTIN_CASTS
+            .iter()
+            .any(|(_, s, t, f, _, _)| *s == oid && *t == oid && *f != 0),
+    )
+}
+
 /// [`explicit_cast_cost`] for the coercion an operator adds to an operand
 /// of type `source` to make it its input type `target`: none where the two
 /// are one type or binary coercible (a RelabelType costs nothing).

@@ -10769,6 +10769,13 @@ pub(crate) fn declared_typmod_public(tn: &pg_query::protobuf::TypeName) -> i32 {
     declared_typmod(tn)
 }
 
+/// A `TypeName`'s type as the planner names it (`int4`, `text[]`) and the
+/// modifier it is written with (-1 for none), for a caller outside the
+/// planner (the executor's estimates, RP-1933).
+pub fn type_name_and_typmod(tn: &pg_query::protobuf::TypeName) -> (String, i32) {
+    (type_name_of(tn), declared_typmod(tn))
+}
+
 /// The array dimensions a type name is written with -- `int[][]` 2, `int
 /// ARRAY[4]` 1, `_int4` 0 -- which `pg_attribute.attndims` records
 /// (`BuildDescForRelation`: `list_length(typeName->arrayBounds)`).
