@@ -4572,16 +4572,6 @@ EXPLAIN with costs, over analysed tables. The gap tests are in
       in its bin. Only the plan differs.
       Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_range_under_an_icu_collation
       Backlog-ID: RP-1806
-- [ ] **OPEN -- An `IN` list of arrays is one Bitmap Index Scan, not a
-      BitmapOr.** Over the same indexed `t int[]`, `t in (array[1, 1],
-      array[2, 1])` is an `OR` of two `=` on 15.20 (`transformAExprIn`
-      finds no array type of `integer[]` for a ScalarArrayOpExpr): a
-      BitmapOr of two Bitmap Index Scans, `cost=8.88..26.48 rows=40`.
-      Here the `OR` is the Index Cond of one Bitmap Index Scan
-      (`cost=8.87..26.37`). The Recheck Cond is 15.20's. Only the plan
-      differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_an_in_list_of_arrays_is_a_bitmap_or
-      Backlog-ID: RP-1816
 - [ ] **OPEN -- A two-dimensional array constant is printed unfolded and
       not priced.** Over the same indexed `t int[]`, `t = array[[1, 1]]`
       is an Index Scan (`cost=0.28..8.29 rows=1`, `Index Cond: (t =

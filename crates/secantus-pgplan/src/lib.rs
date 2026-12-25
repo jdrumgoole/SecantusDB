@@ -15428,6 +15428,9 @@ fn plan_explain_statement_options(
     cancel::check()?;
     // A join alias's columns are its sides' own (RP-471).
     join_alias::flatten_join_aliases(&mut query, lookup)?;
+    // An array column's IN list is the OR of its `=`s, as parse analysis
+    // builds it (RP-1816).
+    in_lists_of_arrays_as_ors(&mut query, lookup);
     // A simple FROM-subquery is merged into its parent (RP-422), and so
     // is a view read alone, the subquery the rewriter makes it (RP-1750).
     // Under ANALYZE a view runs as written.
@@ -57365,6 +57368,82 @@ fn operator_name(e: &AExpr) -> Result<&str> {
 
 fn in_is_negated(e: &AExpr) -> bool {
     matches!(operator_name(e), Ok("<>"))
+}
+
+/// `transformAExprIn` over an array column: a ScalarArrayOpExpr needs the
+/// members' array type, and an array type has none (`get_array_type` of
+/// `integer[]` is invalid), so `t IN (a, b)` is built as `t = a OR t = b`
+/// (`make_op` each), `t NOT IN (a, b)` as `t <> a AND t <> b`, and one
+/// member as its comparison alone. Rewritten in a single-relation SELECT's
+/// WHERE before anything reads it, so the clauses are the OR PostgreSQL
+/// plans: an arm each under a BitmapOr, and a NULL member's comparison
+/// folded as the written OR's is (RP-1816).
+fn in_lists_of_arrays_as_ors(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>) {
+    let N::SelectStmt(s) = query else {
+        return;
+    };
+    let [item] = s.from_clause.as_slice() else {
+        return;
+    };
+    let Some(N::RangeVar(rv)) = item.node.as_ref() else {
+        return;
+    };
+    let Some(def) = lookup(&rv.relname) else {
+        return;
+    };
+    fn rewrite(node: &mut pg_query::protobuf::Node, def: &TableDef) {
+        match node.node.as_mut() {
+            Some(N::BoolExpr(b)) => {
+                for arg in &mut b.args {
+                    rewrite(arg, def);
+                }
+            }
+            Some(N::AExpr(e)) if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprIn) => {
+                let array = column_field(e.lexpr.as_deref(), def)
+                    .ok()
+                    .and_then(|f| field_type(def, &f).map(|t| t.ends_with("[]")))
+                    .unwrap_or(false);
+                let items = match e.rexpr.as_deref().and_then(|r| r.node.as_ref()) {
+                    Some(N::List(l)) if array && !l.items.is_empty() => l.items.clone(),
+                    _ => return,
+                };
+                let negated = in_is_negated(e);
+                let op = if negated { "<>" } else { "=" };
+                let mut arms: Vec<pg_query::protobuf::Node> = items
+                    .into_iter()
+                    .map(|member| pg_query::protobuf::Node {
+                        node: Some(N::AExpr(Box::new(AExpr {
+                            kind: AExprKind::AexprOp as i32,
+                            name: vec![string_node(op)],
+                            lexpr: e.lexpr.clone(),
+                            rexpr: Some(Box::new(member)),
+                            location: e.location,
+                        }))),
+                    })
+                    .collect();
+                *node = if arms.len() == 1 {
+                    arms.remove(0)
+                } else {
+                    pg_query::protobuf::Node {
+                        node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                            boolop: if negated {
+                                BoolExprType::AndExpr
+                            } else {
+                                BoolExprType::OrExpr
+                            } as i32,
+                            args: arms,
+                            location: e.location,
+                            ..Default::default()
+                        }))),
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Some(w) = s.where_clause.as_deref_mut() {
+        rewrite(w, &def);
+    }
 }
 
 /// The stored field behind a bare column reference, or a typed error.

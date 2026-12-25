@@ -9572,3 +9572,72 @@ fn an_array_built_from_a_column_has_no_constant_side() {
     // Elements of two types are coerced to their common one, not modelled.
     assert_eq!(quals("select b from a where t = array[b, 1.5]"), None);
 }
+
+/// `transformAExprIn` over an array column (RP-1816): the list is the OR
+/// of its `=`s, a NOT IN the AND of its `<>`s, one member its `=` alone; a
+/// list over a scalar column is left for the ScalarArrayOpExpr it is.
+#[test]
+fn an_in_list_of_arrays_is_rewritten_as_its_or() {
+    use pg_query::protobuf::node::Node as N;
+    let arrays = |name: &str| {
+        (name == "a").then(|| {
+            TableDef::new(
+                "a",
+                vec![
+                    Column::new("t", "int4[]", false),
+                    Column::new("b", "int4", false),
+                ],
+            )
+        })
+    };
+    let rewritten = |sql: &str| {
+        let parsed = pg_query::parse(sql).expect("parses");
+        let mut node = parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+            .expect("a statement");
+        in_lists_of_arrays_as_ors(&mut node, &arrays);
+        let N::SelectStmt(s) = node else {
+            panic!("a SELECT")
+        };
+        s.where_clause.and_then(|w| w.node).expect("a WHERE")
+    };
+    let boolop = |n: &N| match n {
+        N::BoolExpr(b) => Some((b.boolop, b.args.len())),
+        _ => None,
+    };
+    let or = pg_query::protobuf::BoolExprType::OrExpr as i32;
+    let and = pg_query::protobuf::BoolExprType::AndExpr as i32;
+    assert_eq!(
+        boolop(&rewritten(
+            "select b from a where t in (array[1, 1], array[2, 1])"
+        )),
+        Some((or, 2))
+    );
+    assert_eq!(
+        boolop(&rewritten(
+            "select b from a where t not in (array[1, 1], array[2, 1], null)"
+        )),
+        Some((and, 3))
+    );
+    match rewritten("select b from a where t in (array[1, 1])") {
+        N::AExpr(e) => assert_eq!(e.kind, AExprKind::AexprOp as i32),
+        other => panic!("one member is its `=`: {other:?}"),
+    }
+    // Inside an AND and a NOT too.
+    match rewritten("select b from a where b < 5 and not (t in (array[1, 1], array[2, 1]))") {
+        N::BoolExpr(b) => match b.args[1].node.as_ref() {
+            Some(N::BoolExpr(not)) => assert_eq!(
+                boolop(not.args[0].node.as_ref().expect("an operand")),
+                Some((or, 2))
+            ),
+            other => panic!("a NOT: {other:?}"),
+        },
+        other => panic!("an AND: {other:?}"),
+    }
+    match rewritten("select b from a where b in (1, 2)") {
+        N::AExpr(e) => assert_eq!(e.kind, AExprKind::AexprIn as i32),
+        other => panic!("a scalar list stays a list: {other:?}"),
+    }
+}

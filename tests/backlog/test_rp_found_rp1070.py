@@ -751,7 +751,7 @@ def test_explain_prices_a_sort_over_an_array_key(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1816")
+@pytest.mark.backlog_fixed("RP-1816")
 def test_explain_an_in_list_of_arrays_is_a_bitmap_or(dsn: str) -> None:
     """An `IN` list of arrays is an `OR` of `=` (there is no array of
     `integer[]` for a ScalarArrayOpExpr), each arm its own Bitmap Index
