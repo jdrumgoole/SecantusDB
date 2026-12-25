@@ -412,6 +412,15 @@ lives.
   block, whose later statements took 12 to 54 ms against the first's 5
   (job 157624939786). Loop the file on WSL2 with the server's own timing
   of each statement logged, to tell a stall in the server from the runner.
+  And `test_rp_windows_build.py::test_a_finished_session_leaves_no_memory_behind`
+  in `pg-oracle (backlog)`, which Phase 0 closed as retention (6 of 6,
+  flat from 4,500 sessions): it missed its 10,240 KB bound twice on
+  2026-12-25 (hand-off from Windows, where it passed both dispatches of
+  `psycopg-windows.yml` that day): 10,632 KB on a dependabot PR (job
+  160079264270) and 27,524 KB on PR #3971 (job 160253001373), whose diff
+  adds nothing a session allocates. 18 KB a session is near what RP-2123's
+  leak was on Windows, so measure the slope again on WSL2 at 1x, 4x and
+  16x the sessions on current `main` before calling it retention.
 - **L4. Durability on Linux under `--sync-on-commit` through
   `secantusd-mdb`** (RM-004): a droplet that can be hard-reset, as the
   PostgreSQL server's test did. WSL2 cannot stand in for a power cut.
@@ -462,8 +471,18 @@ it left, and the PostgreSQL server's turn.
   sort key matches it, so these collations have a comparator path beside
   the byte keys: #3944, then the grouped ORDER BY, `WITHIN GROUP`, `IN` over
   arrays and partition bounds. W4 and D5 no longer wait on it.
-- **W6. RP-268:** a COPY between two connections, seen once on a Windows
-  runner. Loop it on the machine under load with the wire logged.
+- **W6. RP-268:** closed under D2 (b) (2026-12-25). A COPY between two
+  connections failed 40001 once on a Windows runner and never again. Its
+  interleavings are forced through the storage's test hook
+  (`crates/secantus-pg/tests/embedded.rs`,
+  `a_copy_between_two_open_transactions_*`, which carries the history): each
+  row write of each statement held while the other connection runs each of
+  its own, and each block's move to a new snapshot held between its rollback
+  and its replay. None fails, and the two transactions write no row in
+  common. The Windows lane runs them, and the gauge's server now logs the
+  row and cause of any 40001 (`SECANTUS_PG_CONFLICT_LOG`). Found on the way
+  and fixed: a COPY FROM STDIN sent in the extended protocol never answered
+  its Sync.
 - **W7. RM-137:** the WiredTiger build cache does not cover Windows, which
   keeps the full lane weekly. Cache the built WiredTiger by its submodule
   sha and patch list. If the lane then fits a PR, Decision 6 of the Windows

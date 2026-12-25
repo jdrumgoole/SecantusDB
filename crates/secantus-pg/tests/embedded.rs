@@ -645,6 +645,7 @@ fn a_block_reads_sequences_as_they_stand() {
 /// the gap only if there is one.
 #[test]
 fn a_write_cannot_slip_in_under_a_moving_transactions_guard() {
+    let _serial = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     // One test, the cases in turn: the hook is process-wide. The writer's
     // statement is a lone autocommit one, the first write of a block, or a
     // write after others in its block: the server waits for the holder in a
@@ -865,6 +866,569 @@ fn a_write_slips_under_a_guard(writer_isolation: &str, writer_sql: &str) {
 /// the index-comment collection in this test's own database, as a
 /// WiredTiger `WT_ROLLBACK` would; the other tests in this binary use other
 /// databases, so the process-wide fault never reaches them.
+/// The tests that install the storage's process-wide test hook, one at a
+/// time.
+static HOOK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The table psycopg's `test_copy_table_across` copies between two
+/// connections: a serial key and 20 columns.
+mod copy_across {
+    const TYPES: [&str; 10] = [
+        "int4",
+        "text",
+        "numeric",
+        "date",
+        "bool",
+        "float8",
+        "bytea",
+        "timestamptz",
+        "int8",
+        "varchar(40)",
+    ];
+    const VALUES: [&str; 10] = [
+        "{n}",
+        "'row {n}'",
+        "{n}.25",
+        "date '2026-01-01'",
+        "true",
+        "{n}.5",
+        "'\\x00ff'",
+        "timestamptz '2026-01-01 00:00:00+00'",
+        "{n}00000000000",
+        "'v{n}'",
+    ];
+    const COPY_TEXT: [&str; 10] = [
+        "{n}",
+        "row {n}",
+        "{n}.25",
+        "2026-01-01",
+        "t",
+        "{n}.5",
+        "\\\\x00ff",
+        "2026-01-01 00:00:00+00",
+        "{n}00000000000",
+        "v{n}",
+    ];
+
+    pub fn create(name: &str) -> String {
+        let columns: Vec<String> = (0..20).map(|i| format!("c{i} {}", TYPES[i % 10])).collect();
+        format!(
+            "CREATE TABLE {name} (id serial PRIMARY KEY, {})",
+            columns.join(", ")
+        )
+    }
+
+    pub fn insert(name: &str, n: usize) -> String {
+        let names: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+        let values: Vec<String> = (0..20)
+            .map(|i| VALUES[i % 10].replace("{n}", &n.to_string()))
+            .collect();
+        format!(
+            "INSERT INTO {name} ({}) VALUES ({})",
+            names.join(", "),
+            values.join(", ")
+        )
+    }
+
+    /// A database of the test's own on `server`, and the DSN to it. The
+    /// storage's test hook is process-wide and sees every server's writes,
+    /// the ones of a test running beside this one too: a row is this
+    /// test's when it is in this database.
+    pub fn database(
+        rt: &tokio::runtime::Runtime,
+        server: &secantus_pg::RunningPgServer,
+        name: &str,
+    ) -> String {
+        super::run(rt, server, &[&format!("CREATE DATABASE {name}")]);
+        let address = server.address();
+        format!(
+            "host={} port={} dbname={name} user=postgres",
+            address.ip(),
+            address.port()
+        )
+    }
+
+    /// `rows` rows of the table as `COPY ... FROM STDIN` reads them.
+    pub fn copy_text(rows: usize) -> String {
+        (1..=rows)
+            .map(|n| {
+                let mut fields = vec![n.to_string()];
+                fields.extend((0..20).map(|i| COPY_TEXT[i % 10].replace("{n}", &n.to_string())));
+                fields.join("\t") + "\n"
+            })
+            .collect()
+    }
+}
+
+/// psycopg's `test_copy_table_across`, statement for statement: two open
+/// transactions, each dropping and creating its own table, 20 rows into
+/// the first, then `COPY ... TO STDOUT` of the first fed to `COPY ... FROM
+/// STDIN` of the second, twice (the second round drops what the first
+/// committed). PostgreSQL never fails it, "since the two transactions write
+/// nothing in common": the storage's test hook records every row each
+/// writes, and here too they have none in common (RP-268).
+///
+/// Both COPYs go through the extended protocol, as rust-postgres sends
+/// them. The Sync that follows a COPY FROM STDIN's CopyDone was dropped,
+/// so the next statement on that connection waited for ever, which this
+/// test found.
+#[test]
+fn a_copy_between_two_open_transactions_writes_no_row_in_common() {
+    use futures::{SinkExt, StreamExt};
+    use secantus_storage::{set_test_hook, TestPoint};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let _serial = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Whose statement is running: connection 1 or 2.
+    static WHO: AtomicUsize = AtomicUsize::new(0);
+    type Seen = Vec<(usize, TestPoint, (String, String, i64))>;
+    let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_seen = Arc::clone(&seen);
+    const DB: &str = "rp268_rows";
+    let hook = Arc::new(move |point: TestPoint, row: &(String, String, i64)| {
+        if row.0 != DB {
+            return;
+        }
+        hook_seen.lock().unwrap_or_else(|e| e.into_inner()).push((
+            WHO.load(Ordering::SeqCst),
+            point,
+            row.clone(),
+        ));
+    });
+    struct Unhook;
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            set_test_hook(None);
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    let dsn = copy_across::database(&rt, &server, DB);
+    let _unhook = Unhook;
+    set_test_hook(Some(hook));
+    rt.block_on(async {
+        async fn connect(dsn: &str) -> tokio_postgres::Client {
+            let (c, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            c
+        }
+        for round in 0..2 {
+            let (conn1, conn2) = (connect(&dsn).await, connect(&dsn).await);
+            let step = |who: usize| WHO.store(who, Ordering::SeqCst);
+            step(1);
+            let mut first = vec![
+                "BEGIN".to_string(),
+                "DROP TABLE IF EXISTS copy_src".to_string(),
+                copy_across::create("copy_src"),
+            ];
+            first.extend((0..20).map(|n| copy_across::insert("copy_src", n)));
+            for sql in &first {
+                conn1
+                    .batch_execute(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}: {sql}: {e}"));
+            }
+            step(2);
+            for sql in [
+                "BEGIN".to_string(),
+                "DROP TABLE IF EXISTS copy_tgt".to_string(),
+                copy_across::create("copy_tgt"),
+            ] {
+                conn2
+                    .batch_execute(&sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}: {sql}: {e}"));
+            }
+            // Both run from here to the COPY's end. The COPY out writes
+            // nothing itself, but its block may be moved to a new snapshot
+            // as it starts, which writes the block's rows again.
+            step(3);
+            let out = conn1
+                .copy_out("COPY copy_src TO STDOUT")
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: copy out: {e}"));
+            let sink = conn2
+                .copy_in::<_, bytes::Bytes>("COPY copy_tgt FROM STDIN")
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: copy in: {e}"));
+            let (mut out, mut sink) = (Box::pin(out), Box::pin(sink));
+            while let Some(chunk) = out.next().await {
+                let chunk = chunk.unwrap_or_else(|e| panic!("round {round}: copy out row: {e}"));
+                sink.send(chunk)
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}: copy in row: {e}"));
+            }
+            let copied = sink
+                .as_mut()
+                .finish()
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: copy in end: {e}"));
+            assert_eq!(copied, 20, "round {round}: rows copied");
+            let rows = conn2
+                .query("SELECT id FROM copy_tgt ORDER BY id", &[])
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: select: {e}"));
+            assert_eq!(rows.len(), 20, "round {round}: rows read back");
+            // psycopg's `async with` leaves the inner connection first.
+            step(2);
+            conn2.batch_execute("COMMIT").await.expect("commit 2");
+            step(1);
+            conn1.batch_execute("COMMIT").await.expect("commit 1");
+            step(0);
+        }
+    });
+    set_test_hook(None);
+    server.stop();
+
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rows_of = |who: usize| -> std::collections::BTreeSet<(String, String, i64)> {
+        seen.iter()
+            .filter(|(w, _, _)| *w == who)
+            .map(|(_, _, row)| row.clone())
+            .collect()
+    };
+    let (first, second) = (rows_of(1), rows_of(2));
+    // Both wrote, and to the same catalogs: the check below is of rows.
+    for rows in [&first, &second] {
+        assert!(
+            rows.iter().any(|(_, coll, _)| coll == "__sql_catalog__"),
+            "the hook saw no catalog write: {rows:?}"
+        );
+    }
+    let common: Vec<_> = first.intersection(&second).collect();
+    assert!(
+        common.is_empty(),
+        "rows both transactions wrote: {common:?}"
+    );
+    let refused: Vec<_> = seen
+        .iter()
+        .filter(|(_, point, _)| *point == TestPoint::GuardedConflict)
+        .collect();
+    assert!(refused.is_empty(), "writes turned away: {refused:?}");
+}
+
+/// RP-268: all three variants of psycopg's `test_copy_table_across` once
+/// failed 40001 (`could not serialize access due to concurrent update`) on
+/// a Windows CI runner (2026-10-25, run 40217508289, attempt 1), and never
+/// again: not in attempt 2, not in 90 runs under 60 seeds on macOS, not in
+/// 5,600 COPY tests under 25 random orders or 500 rounds of this shape on
+/// Windows 11 (2026-12-18). PostgreSQL never fails it. One way to that
+/// 40001 was found and fixed in batch 82 (a CREATE TABLE of a name another
+/// open transaction was creating, `tests/backlog/test_rp_batch82.py`); the
+/// test's two connections create different names.
+///
+/// What is left is forced here (`tasks/plan-final.md`, decision D2 b). Each
+/// statement of one connection is held at each of its row writes in turn,
+/// between its check of the row and its write (`TestPoint::AfterRowCheck`),
+/// while the other connection runs one whole statement of its own, in both
+/// directions, over tables that do not exist yet and over committed ones.
+/// And each statement's block is moved to a new snapshot as the statement
+/// starts (READ COMMITTED's, after a commit it may read) and held between
+/// the move's rollback and its replay (`TestPoint::AfterRollback`) while
+/// the other connection runs a statement, whose own block is moved too: a
+/// move that fails answers this 40001 (`could not move a transaction to a
+/// new snapshot`, in the server's log). The entry's third suspect, a
+/// transaction WiredTiger rolls back to relieve its cache, is not an
+/// interleaving of these two: since then a rollback keeps its reason
+/// (`take_write_conflict_cause`), and the server run with
+/// `SECANTUS_PG_CONFLICT_LOG` set, as the psycopg gauge runs it, writes
+/// the row and the cause of every 40001 to its log.
+/// No statement may fail. A failure names the statement held, the write it
+/// was held at, the statement run meanwhile, and the error.
+#[test]
+fn a_copy_between_two_open_transactions_meets_no_conflict_at_any_write() {
+    use futures::{SinkExt, StreamExt};
+    use secantus_storage::{set_test_hook, TestPoint};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    let _serial = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Sql(String),
+        CopyIn(String, String),
+        CopyOut(String),
+    }
+    async fn run_step(
+        client: &tokio_postgres::Client,
+        step: &Step,
+    ) -> Result<(), tokio_postgres::Error> {
+        match step {
+            Step::Sql(sql) => client.batch_execute(sql).await,
+            Step::CopyIn(sql, data) => {
+                let sink = client.copy_in::<str, bytes::Bytes>(sql.as_str()).await?;
+                let mut sink = Box::pin(sink);
+                sink.send(bytes::Bytes::from(data.clone())).await?;
+                sink.as_mut().finish().await.map(|_| ())
+            }
+            Step::CopyOut(sql) => {
+                let mut rows = Box::pin(client.copy_out(sql.as_str()).await?);
+                while let Some(chunk) = rows.next().await {
+                    chunk?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn name(step: &Step) -> String {
+        let (Step::Sql(sql) | Step::CopyIn(sql, _) | Step::CopyOut(sql)) = step;
+        sql.chars().take(40).collect()
+    }
+
+    #[derive(Default)]
+    struct Stage {
+        /// How many more writes pass before one is held.
+        arm: Option<usize>,
+        /// Hold a block's move instead, between its rollback and its
+        /// replay, when its rows are in no WiredTiger transaction.
+        moves: bool,
+        parked: bool,
+        go: bool,
+    }
+    let stage = Arc::new((Mutex::new(Stage::default()), Condvar::new()));
+    let hook_stage = Arc::clone(&stage);
+    const DB: &str = "rp268_held";
+    let hook = Arc::new(move |point: TestPoint, row: &(String, String, i64)| {
+        if row.0 != DB {
+            return;
+        }
+        let (lock, cv) = &*hook_stage;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let wanted = if g.moves {
+            TestPoint::AfterRollback
+        } else {
+            TestPoint::AfterRowCheck
+        };
+        if point != wanted {
+            return;
+        }
+        match g.arm {
+            Some(0) => {
+                g.arm = None;
+                g.parked = true;
+                cv.notify_all();
+                // A stuck test fails, it does not hang.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !g.go {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    g = cv
+                        .wait_timeout(g, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                g.parked = false;
+                g.go = false;
+            }
+            Some(n) => g.arm = Some(n - 1),
+            None => {}
+        }
+    });
+    struct Unhook;
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            set_test_hook(None);
+        }
+    }
+
+    let source = vec![
+        Step::Sql("DROP TABLE IF EXISTS copy_src".into()),
+        Step::Sql(copy_across::create("copy_src")),
+        Step::Sql(copy_across::insert("copy_src", 1)),
+        Step::CopyOut("COPY copy_src TO STDOUT".into()),
+    ];
+    let target = vec![
+        Step::Sql("DROP TABLE IF EXISTS copy_tgt".into()),
+        Step::Sql(copy_across::create("copy_tgt")),
+        Step::CopyIn("COPY copy_tgt FROM STDIN".into(), copy_across::copy_text(3)),
+        Step::Sql("SELECT * FROM copy_tgt".into()),
+    ];
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    let dsn = copy_across::database(&rt, &server, DB);
+    let _unhook = Unhook;
+    set_test_hook(Some(hook));
+    let (mut failures, mut scenarios, mut held, mut waited) = (Vec::new(), 0, 0, 0);
+    let (mut moved, mut ticks) = (0, 0);
+    rt.block_on(async {
+        async fn connect(dsn: &str) -> Arc<tokio_postgres::Client> {
+            let (c, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Arc::new(c)
+        }
+        let (conn1, conn2) = (connect(&dsn).await, connect(&dsn).await);
+        let conn3 = connect(&dsn).await;
+        for committed in [false, true] {
+            if committed {
+                // The tables stand committed: each DROP is of a real table.
+                for sql in [
+                    copy_across::create("copy_src"),
+                    copy_across::create("copy_tgt"),
+                ] {
+                    conn1
+                        .batch_execute(&sql)
+                        .await
+                        .expect("the committed table");
+                }
+            }
+            // Whose statement is held: the source's connection, then the
+            // target's.
+            for (holder, other, held_steps, other_steps) in [
+                (&conn1, &conn2, &source, &target),
+                (&conn2, &conn1, &target, &source),
+            ] {
+                for moves in [false, true] {
+                    for i in 0..held_steps.len() {
+                        for j in 0..other_steps.len() {
+                            // The write held: each in turn, until the statement
+                            // has no more. Or the statement's move, once.
+                            for k in 0.. {
+                                scenarios += 1;
+                                let what = format!(
+                                "committed tables: {committed}; `{}` held at {} {k} while `{}` ran",
+                                name(&held_steps[i]),
+                                if moves { "its block's move, at row" } else { "write" },
+                                name(&other_steps[j]),
+                            );
+                                for (conn, steps) in
+                                    [(holder, &held_steps[..i]), (other, &other_steps[..j])]
+                                {
+                                    conn.batch_execute("BEGIN").await.expect("begin");
+                                    for step in steps {
+                                        run_step(conn, step).await.unwrap_or_else(|e| {
+                                            panic!("{what}: before it, {step:?}: {e:?}")
+                                        });
+                                    }
+                                }
+                                {
+                                    let mut g = stage.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    *g = Stage {
+                                        arm: Some(k),
+                                        moves,
+                                        ..Stage::default()
+                                    };
+                                }
+                                if moves {
+                                    // A commit both blocks' next statements may
+                                    // read: each is moved to a new snapshot, its
+                                    // writes replayed, as it starts.
+                                    ticks += 1;
+                                    conn3
+                                        .batch_execute(if ticks % 2 == 1 {
+                                            "CREATE TABLE rp268_tick (i int)"
+                                        } else {
+                                            "DROP TABLE rp268_tick"
+                                        })
+                                        .await
+                                        .expect("the commit between statements");
+                                }
+                                let held_run = tokio::spawn({
+                                    let (conn, step) = (Arc::clone(holder), held_steps[i].clone());
+                                    async move { run_step(&conn, &step).await }
+                                });
+                                let parked = loop {
+                                    if stage.0.lock().unwrap_or_else(|e| e.into_inner()).parked {
+                                        break true;
+                                    }
+                                    if held_run.is_finished() {
+                                        break false;
+                                    }
+                                    std::thread::sleep(Duration::from_micros(200));
+                                };
+                                let other_result = if parked {
+                                    if moves {
+                                        moved += 1;
+                                    } else {
+                                        held += 1;
+                                    }
+                                    let other_run = tokio::spawn({
+                                        let (conn, step) =
+                                            (Arc::clone(other), other_steps[j].clone());
+                                        async move { run_step(&conn, &step).await }
+                                    });
+                                    // One that waits for the held write (a lock
+                                    // the writer holds) is let through when the
+                                    // write is released: a wait is not a failure.
+                                    let deadline = Instant::now() + Duration::from_millis(500);
+                                    while !other_run.is_finished() {
+                                        if Instant::now() > deadline {
+                                            waited += 1;
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_micros(200));
+                                    }
+                                    {
+                                        let (lock, cv) = &*stage;
+                                        lock.lock().unwrap_or_else(|e| e.into_inner()).go = true;
+                                        cv.notify_all();
+                                    }
+                                    Some(other_run.await.expect("the other statement's task"))
+                                } else {
+                                    stage.0.lock().unwrap_or_else(|e| e.into_inner()).arm = None;
+                                    None
+                                };
+                                let held_result =
+                                    held_run.await.expect("the held statement's task");
+                                for (which, result) in [
+                                    ("the held statement", Some(held_result)),
+                                    ("the other", other_result),
+                                ] {
+                                    if let Some(Err(e)) = result {
+                                        failures.push(format!("{what}: {which} failed: {e:?}"));
+                                    }
+                                }
+                                for conn in [holder, other] {
+                                    conn.batch_execute("ROLLBACK").await.expect("rollback");
+                                }
+                                if !parked || moves {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if committed {
+                conn1
+                    .batch_execute("DROP TABLE copy_src, copy_tgt")
+                    .await
+                    .expect("drop the committed tables");
+            }
+        }
+    });
+    set_test_hook(None);
+    server.stop();
+    eprintln!(
+        "{scenarios} scenarios, {held} with a write held, {moved} with a move held, \
+         {waited} where the other waited"
+    );
+    assert!(
+        held > 100,
+        "only {held} writes were held: the hook is not reached"
+    );
+    assert!(
+        moved >= 6,
+        "only {moved} moves were held: no block was moved"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn a_failed_comment_read_is_an_error_not_a_null() {
     use secantus_storage::{set_read_fault, StorageError, WtError};

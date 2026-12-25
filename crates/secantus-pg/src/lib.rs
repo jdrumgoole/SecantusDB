@@ -35325,6 +35325,20 @@ impl PgHandler {
         // PostgreSQL's serialization failure: retryable, and what a client's
         // retry loop keys on. It is not an internal error.
         if text.starts_with("WriteConflict error:") {
+            // WiredTiger's WT_ROLLBACK does not say which row it was on,
+            // and a 40001 PostgreSQL would not raise cannot be explained
+            // afterwards without it (RP-268: once, on a CI runner). Asked
+            // for, each one is written to the server's log with the row
+            // this thread last wrote or tried to write.
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *LOG.get_or_init(|| std::env::var_os("SECANTUS_PG_CONFLICT_LOG").is_some()) {
+                eprintln!(
+                    "secantusd-pg: write conflict, answered 40001 ({context}): \
+                     last row written {:?}, cause {:?}",
+                    secantus_storage::last_row_written(),
+                    secantus_storage::take_write_conflict_cause(),
+                );
+            }
             return PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "40001".into(), // serialization_failure
@@ -71482,12 +71496,24 @@ impl CopyHandler for PgHandler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        // `CopyFromErrorCallback`: the line being read when the failure
+        // arrived, the one after the last whole line (15.20: `line 1` with
+        // no data or half a line, `line 3` after two lines).
+        let context = state.as_ref().map(|state| {
+            format!(
+                "COPY {}, line {}",
+                secantus_pgplan::schemas::split_key(&state.table).1,
+                state.lineno + 1
+            )
+        });
         self.copy_abort(state);
-        PgWireError::UserError(Box::new(ErrorInfo::new(
+        let mut info = ErrorInfo::new(
             "ERROR".into(),
             "57014".into(), // query_canceled
             format!("COPY from stdin failed: {}", fail.message),
-        )))
+        );
+        info.where_context = context;
+        PgWireError::UserError(Box::new(info))
     }
 }
 

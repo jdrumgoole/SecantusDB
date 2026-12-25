@@ -436,12 +436,18 @@ def read_report(text: str) -> tuple[dict[str, dict], list[str]]:
     A test whose process dies writes no record, so what failed cannot be read
     off the records alone: what was collected has to be compared with what
     reported. An RM-688 regression test that a timeout killed left verify
-    exiting 0 (2026-12-01)."""
+    exiting 0 (2026-12-01). A line that is no record is a problem too, not
+    a crash: the run's other verdicts are still worth printing."""
     results: dict[str, dict] = {}
     collected: list[str] | None = None
     problems = []
     for line in text.splitlines():
-        rec = json.loads(line)
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            # Two processes' records run into one another: neither is known.
+            problems.append(f"an unreadable record: {line[:120]}")
+            continue
         if "collected" in rec:
             collected = rec["collected"]
         elif "lost_worker" in rec:
