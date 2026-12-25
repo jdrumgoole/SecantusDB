@@ -156,6 +156,7 @@ def test_every_verify_entry_is_a_node_id() -> None:
 ID_CEILING = {"RM": 10085, "RP": 2145}
 OPEN_CEILING = {"backlog-rust-mongodb.md": 57, "backlog-rust-postgres.md": 355}
 
+
 def _rust_items():
     import sys
 
