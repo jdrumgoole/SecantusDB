@@ -4058,8 +4058,21 @@ fn cast_cost(n: &pg_query::protobuf::Node, scope: &Scope, params: &[Bson]) -> Op
             return Ok(());
         }
         let cost = operand_type(arg, scope, params)
-            .zip(cast_target(tc))
-            .and_then(|(source, target)| crate::pg_casts::explicit_cast_cost(source, target))
+            .zip(cast_target_typmod(tc))
+            .and_then(|(source, (target, typmod))| {
+                // A binary-coercible cast is a RelabelType, which costs
+                // nothing (`b::varchar` over a text column, RP-1933).
+                let cast = crate::pg_casts::coercion_cost(source, target)?;
+                // A type modifier adds the type's length-coercion function
+                // (`coerce_type_typmod`), unless the value already has it:
+                // a column's own modifier is not known here.
+                let length = match typmod {
+                    m if m < 0 => 0,
+                    _ if source == target && bare_key(arg).is_some() => return None,
+                    _ => crate::pg_casts::length_coercion_cost(target),
+                };
+                Some(cast + length)
+            })
             .and_then(|c| Some(c + operand_coercions(arg, scope, params)?));
         total = match (total, cost) {
             (Some(t), Some(c)) => Some(t + c),
@@ -4313,6 +4326,20 @@ fn cast_key_target(tc: &pg_query::protobuf::TypeCast, scope: &Scope) -> Option<(
 
 /// A cast's target type, a built-in oid. `None` for one with a type
 /// modifier, an array bound or SETOF.
+/// [`cast_target`], a type modifier allowed: the target and the modifier
+/// the grammar reads (`varchar(3)` is 7, -1 for none).
+fn cast_target_typmod(tc: &pg_query::protobuf::TypeCast) -> Option<(i64, i32)> {
+    let tn = tc.type_name.as_ref()?;
+    if tn.typmods.is_empty() {
+        return cast_target(tc).map(|t| (t, -1));
+    }
+    let mut bare = tc.clone();
+    bare.type_name.as_mut()?.typmods.clear();
+    let typmod = crate::declared_typmod_public(tn);
+    (typmod >= 0).then_some(())?;
+    cast_target(&bare).map(|t| (t, typmod))
+}
+
 fn cast_target(tc: &pg_query::protobuf::TypeCast) -> Option<i64> {
     let tn = tc.type_name.as_ref()?;
     if !tn.typmods.is_empty() || !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
@@ -5306,6 +5333,68 @@ fn bare_key(n: &pg_query::protobuf::Node) -> Option<String> {
         Some(N::ColumnRef(c)) if c.fields.len() == 1 => column_ref_name(c),
         _ => None,
     }
+}
+
+/// What a select-list entry or a sort key over one relation's row costs
+/// `cost_qual_eval` per row, in `cpu_operator_cost` units, as
+/// [`key_expr_ops`] prices a join key: its operators, its casts, its
+/// calls' `procost` and the coercions its operators and calls add to the
+/// operands that read a column (`a || 'x'` is the inlined `anytextcat`,
+/// `(a)::text || 'x'::text`: `int4out` and `textin` beside `textcat`,
+/// RP-1933). `expr` is a `ColumnExpr::Row`'s, each column a parameter past
+/// the statement's `params` naming one of `fields`. `None` where a part
+/// is not typed or not priced.
+pub fn row_entry_ops(
+    expr: &pg_query::protobuf::Node,
+    fields: &[crate::RowField],
+    params: &[Bson],
+) -> Option<u32> {
+    let nparams = params.len();
+    let key = |i: usize| format!("__row_field_{i}");
+    let mut node = expr.clone();
+    let mut known = true;
+    let _ = walk_expr(&mut node, &mut |x| {
+        if let Some(N::ParamRef(p)) = x.node.as_ref() {
+            let i = usize::try_from(p.number).unwrap_or(0);
+            if i > nparams {
+                if i - nparams > fields.len() {
+                    known = false;
+                } else {
+                    *x = pg_query::protobuf::Node {
+                        node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                            fields: vec![pg_query::protobuf::Node {
+                                node: Some(N::String(pg_query::protobuf::String { sval: key(i) })),
+                            }],
+                            location: -1,
+                        })),
+                    };
+                }
+            }
+        }
+        Ok(())
+    });
+    if !known {
+        return None;
+    }
+    let scope = Scope {
+        cols: fields
+            .iter()
+            .enumerate()
+            .map(|(i, (_, _, ty))| ScopeCol {
+                alias: String::new(),
+                name: key(nparams + i + 1),
+                key: key(nparams + i + 1),
+                pg_type: ty.clone(),
+                bare: true,
+                star: false,
+                source: None,
+                typmod: -1,
+                qual: String::new(),
+            })
+            .collect(),
+        ..Scope::default()
+    };
+    key_expr_ops(&node, &scope, params)
 }
 
 /// What a join key's expression costs `cost_qual_eval`, in

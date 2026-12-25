@@ -12461,6 +12461,10 @@ pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Ve
             Some(ColumnExpr::Const { result_type, .. }) => {
                 width += type_width(result_type, -1);
             }
+            // A cast that comes back to the column's own type through
+            // RelabelTypes alone is the column (`b::text` over text,
+            // `applyRelabelType`), its width its statistics' (RP-1933).
+            Some(e @ ColumnExpr::Row { .. }) if noop_cast_entry(e) => fields.push(field.clone()),
             Some(e @ ColumnExpr::Row { .. }) => {
                 let (c, w) = row_entry_cost(e)?;
                 cost += c;
@@ -12484,6 +12488,19 @@ pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Ve
                 cost += procost * costsize::CPU_OPERATOR_COST;
                 width += type_width(result_type, -1);
             }
+            // A chain of casts over the column (`a::text::int4`, RP-1933).
+            Some(ColumnExpr::Casts {
+                source: Some(source),
+                chain,
+            }) => {
+                let c = cast_chain(source, chain)?;
+                if c.noop {
+                    fields.push(field.clone());
+                } else {
+                    cost += c.ops * costsize::CPU_OPERATOR_COST;
+                    width += type_width(&c.pg_type, c.typmod);
+                }
+            }
             Some(_) => return None,
         }
     }
@@ -12500,6 +12517,45 @@ pub(crate) fn junk_key_fields(sel: &secantus_pgplan::Select) -> Vec<String> {
         .filter(|k| k.junk)
         .map(|k| k.field.clone())
         .collect()
+}
+
+/// What a chain of casts over a column of declared type `source` costs
+/// `cost_qual_eval` per row, and what it yields.
+pub(crate) struct CastChain {
+    /// Each cast a cast function's `procost` or a CoerceViaIO's output and
+    /// input functions (1 each), a binary-coercible one a RelabelType that
+    /// costs nothing, and a type modifier its length-coercion function
+    /// (`coerce_type_typmod`) unless the value already has it.
+    pub(crate) ops: f64,
+    /// The last cast's type and modifier.
+    pub(crate) pg_type: String,
+    pub(crate) typmod: i32,
+    /// The chain comes back to the column's own type and modifier through
+    /// RelabelTypes alone, which `applyRelabelType` strips: the entry is
+    /// the column itself.
+    pub(crate) noop: bool,
+}
+
+pub(crate) fn cast_chain(source: &str, chain: &[String]) -> Option<CastChain> {
+    let oid = |t: &str| secantus_pgplan::pgtypes::oid_of_name(t).filter(|&oid| oid < 10000);
+    let (mut ty, mut typmod) = secantus_pgplan::declared_type_and_typmod(source)?;
+    let from = (ty.clone(), typmod);
+    let mut ops = 0usize;
+    for t in chain {
+        let (to, to_mod) = secantus_pgplan::declared_type_and_typmod(t)?;
+        let (a, b) = (oid(&ty)?, oid(&to)?);
+        ops += secantus_pgplan::pg_casts::coercion_cost(a, b)?;
+        if to_mod >= 0 && !(a == b && typmod == to_mod) {
+            ops += secantus_pgplan::pg_casts::length_coercion_cost(b);
+        }
+        (ty, typmod) = (to, to_mod);
+    }
+    Some(CastChain {
+        ops: ops as f64,
+        noop: ops == 0 && (ty.as_str(), typmod) == (from.0.as_str(), from.1),
+        pg_type: ty,
+        typmod,
+    })
 }
 
 /// What a GROUP BY's keys bring to its estimate (RP-440, RP-1310).
@@ -12607,6 +12663,47 @@ pub(crate) fn same_group_key(a: &secantus_pgplan::GroupKey, b: &secantus_pgplan:
     }
 }
 
+/// An entry's per-row operators as `cost_qual_eval` charges them over its
+/// typed tree (`secantus_pgplan::joins::row_entry_ops`): the coercions its
+/// operators and calls add and its casts of what reads the row, which the
+/// untyped [`expr_ops`] cannot see (`a || 'x'` is three, RP-1933). Only
+/// for an entry of the shapes [`expr_ops`] prices, with a cast of anything
+/// besides; `None` otherwise, and [`expr_ops`] answers.
+fn typed_entry_ops(
+    expr: &pg_query::protobuf::Node,
+    fields: &[secantus_pgplan::RowField],
+    params: &[bson::Bson],
+) -> Option<f64> {
+    fn shape(n: &pg_query::protobuf::Node) -> bool {
+        use pg_query::protobuf::node::Node as N;
+        if secantus_pgplan::init_plan_param(n).is_some() {
+            return false;
+        }
+        match n.node.as_ref() {
+            Some(N::AConst(_) | N::ParamRef(_)) => true,
+            Some(N::TypeCast(tc)) => tc.arg.as_deref().is_some_and(shape),
+            Some(N::FuncCall(f)) => {
+                secantus_pgplan::joins::plain_call_procost(f).is_some() && f.args.iter().all(shape)
+            }
+            Some(N::AExpr(e)) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+                let unit = match e.name.last().and_then(|x| x.node.as_ref()) {
+                    Some(N::String(s)) => UNIT_COST_OPERATORS.contains(&s.sval.as_str()),
+                    _ => false,
+                };
+                unit && [e.lexpr.as_deref(), e.rexpr.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .all(shape)
+            }
+            _ => false,
+        }
+    }
+    if !shape(expr) {
+        return None;
+    }
+    secantus_pgplan::joins::row_entry_ops(expr, fields, params).map(f64::from)
+}
+
 /// `(per-row cost, width)` of one computed target entry over built-in
 /// types (RP-333): each operator one `cpu_operator_cost`, each built-in
 /// call its `procost` (RP-1036), the width its
@@ -12633,13 +12730,25 @@ fn row_entry_cost(e: &secantus_pgplan::ColumnExpr) -> Option<(f64, i64)> {
     // that comes to more than `make_sort_input_target`'s expensive bound
     // may be postponed above a Sort, which this target does not model:
     // declined, as before calls were priced.
-    let (ops, _) = expr_ops(expr, params.len(), true)?;
+    let ops = match typed_entry_ops(expr, read, params) {
+        Some(ops) => ops,
+        None => expr_ops(expr, params.len(), true)?.0,
+    };
     if ops > 10.0 && row_expr_ops(expr, params.len()).is_none() {
         return None;
     }
+    // A cast with a modifier is that modifier's width
+    // (`get_typavgwidth`: `b::varchar(3)` is 16, RP-1933).
+    let typmod = match expr.node.as_ref() {
+        Some(pg_query::protobuf::node::Node::TypeCast(tc)) => tc
+            .type_name
+            .as_ref()
+            .map_or(-1, |t| secantus_pgplan::type_name_and_typmod(t).1),
+        _ => -1,
+    };
     Some((
         ops * costsize::CPU_OPERATOR_COST,
-        type_width(result_type, -1),
+        type_width(result_type, typmod),
     ))
 }
 
@@ -12654,7 +12763,13 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
     let (mut cost, mut width) = (0.0, 0);
     for k in &sel.order {
         let Some(e) = &k.expr else { continue };
-        if sel.casts.iter().flatten().any(|c| same_row_expr(c, e)) {
+        if sel.casts.iter().flatten().any(|c| same_row_expr(c, e))
+            || sel
+                .columns
+                .iter()
+                .zip(&sel.casts)
+                .any(|((_, field), c)| c.as_ref().is_some_and(|c| cast_entry_is(c, field, e)))
+        {
             continue;
         }
         let secantus_pgplan::ColumnExpr::Row {
@@ -12676,7 +12791,10 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
         let ops = if relabelled_column(expr, params.len(), fields) {
             0.0
         } else {
-            expr_ops(expr, params.len(), true)?.0
+            match typed_entry_ops(expr, fields, params) {
+                Some(ops) => ops,
+                None => expr_ops(expr, params.len(), true)?.0,
+            }
         };
         cost += ops * costsize::CPU_OPERATOR_COST;
         width += type_width(result_type, -1);
@@ -12728,6 +12846,124 @@ fn relabelled_column(
         && string(name)
             .zip(string(&column.2))
             .is_some_and(|(to, from)| to != from)
+}
+
+/// The casts of a row expression that is casts alone over one column,
+/// innermost first: each its type and modifier, with the column's type.
+fn casts_over_column(e: &secantus_pgplan::ColumnExpr) -> Option<(String, Vec<(String, i32)>)> {
+    use pg_query::protobuf::node::Node as N;
+    let secantus_pgplan::ColumnExpr::Row {
+        expr,
+        fields,
+        params,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let [(_, _, column_type)] = fields.as_slice() else {
+        return None;
+    };
+    let mut casts = Vec::new();
+    let mut n: &pg_query::protobuf::Node = expr;
+    loop {
+        match n.node.as_ref()? {
+            N::TypeCast(tc) => {
+                let tn = tc.type_name.as_ref()?;
+                if !tn.array_bounds.is_empty() {
+                    return None;
+                }
+                casts.push(secantus_pgplan::type_name_and_typmod(tn));
+                n = tc.arg.as_deref()?;
+            }
+            N::ParamRef(p) if usize::try_from(p.number).ok()? == params.len() + 1 => break,
+            _ => return None,
+        }
+    }
+    casts.reverse();
+    Some((column_type.clone(), casts))
+}
+
+/// Is `e` casts over one column that come back to its own type through
+/// binary-coercible steps with no modifier, which `applyRelabelType`
+/// strips to the column itself?
+fn noop_cast_entry(e: &secantus_pgplan::ColumnExpr) -> bool {
+    let Some((column_type, casts)) = casts_over_column(e) else {
+        return false;
+    };
+    let oid = |t: &str| secantus_pgplan::pgtypes::oid_of_name(t).filter(|&o| o < 10000);
+    let mut from = column_type.as_str();
+    for (t, typmod) in &casts {
+        if *typmod >= 0 {
+            return false;
+        }
+        match oid(from).zip(oid(t)) {
+            Some((a, b)) if secantus_pgplan::pg_casts::coercion_cost(a, b) == Some(0) => from = t,
+            _ => return false,
+        }
+    }
+    !casts.is_empty() && from == column_type
+}
+
+/// Is the select-list entry `entry`, a chain of casts over the stored
+/// column `field`, the same expression as the row expression `key`
+/// (`select a::text ... order by a::text`, RP-1933)? The key is then the
+/// entry, already in the target list.
+fn cast_entry_is(
+    entry: &secantus_pgplan::ColumnExpr,
+    field: &str,
+    key: &secantus_pgplan::ColumnExpr,
+) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    let (
+        secantus_pgplan::ColumnExpr::Casts { chain, .. },
+        secantus_pgplan::ColumnExpr::Row {
+            expr,
+            fields,
+            params,
+            ..
+        },
+    ) = (entry, key)
+    else {
+        return false;
+    };
+    let [(_, f, _)] = fields.as_slice() else {
+        return false;
+    };
+    if f != field {
+        return false;
+    }
+    // The key's casts, outermost first, down to the column's parameter.
+    let mut names = Vec::new();
+    let mut n: &pg_query::protobuf::Node = expr;
+    loop {
+        match n.node.as_ref() {
+            Some(N::TypeCast(tc)) => {
+                let Some(t) = tc.type_name.as_ref() else {
+                    return false;
+                };
+                names.push(secantus_pgplan::type_name_and_typmod(t).0);
+                let Some(a) = tc.arg.as_deref() else {
+                    return false;
+                };
+                n = a;
+            }
+            Some(N::ParamRef(p)) => {
+                if usize::try_from(p.number).ok() != Some(params.len() + 1) {
+                    return false;
+                }
+                break;
+            }
+            _ => return false,
+        }
+    }
+    names.reverse();
+    let canon = |t: &str| secantus_pgplan::declared_type_and_typmod(t);
+    names.len() == chain.len()
+        && names
+            .iter()
+            .zip(chain)
+            .all(|(a, b)| canon(a).is_some() && canon(a) == canon(b))
 }
 
 /// `equal()` of two row expressions: the same tree over the same columns,

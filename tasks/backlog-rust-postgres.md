@@ -5438,7 +5438,10 @@ a bare expression. The gap tests are in
       PostgreSQL's `Filter: ((a)::integer = 5)`, unpriced; a cast to the
       domain itself (`a::dint`) prints the same. RP-1387's EXPLAIN pass
       treats a domain column as of its domain, so it leaves these casts in.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a join on a domain column cast to its base type is a hash join], tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a domain column cast to its base type prints the cast]
+      (Since 2026-12-25 the join is PostgreSQL's Hash Join, its key the
+      column through a RelabelType, as a select list's coercion is: RP-1933.
+      The WHERE's printed cast is still missing.)
+      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a domain column cast to its base type prints the cast]
       Backlog-ID: RP-1920
 
 ## Found while working RP-1241 (2026-11-30)
@@ -5465,19 +5468,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1390 (2026-12-03)
 
-- [ ] **A select-list or ORDER BY expression is not charged for the
-      coercions its operators add or for its casts.** `explain select a ||
-      'x' from e` is in PostgreSQL 15.20 (a private cluster, the gap tests'
-      analysed `e`) `Seq Scan on e (cost=0.00..22.50 rows=1000 width=32)`:
-      the inlined `anytextcat` casts `a` to text, an `int4out` and a
-      `textin` a row beside `textcat`. Here 17.50; `a + 1.5` is 20.00 there
-      (`numeric(int4)`) and 17.50 here, and `a::text || 'x'` is unpriced.
-      An ORDER BY on `a || 'x'` under a select list of `b || 'x'` is a
-      `Sort (cost=74.83..77.33 ...)` over a 25.00 Seq Scan there, 69.83 and
-      20.00 here. `scan_estimate::expr_ops` prices a select-list entry
-      untyped, every operator one `cpu_operator_cost`, and declines a cast.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating an integer is charged its cast], tests/backlog/test_rp_explain_costs.py::test_plan[a select list adding a numeric to an integer is charged its coercion], tests/backlog/test_rp_explain_costs.py::test_plan[a select list concatenating a cast integer is priced]
-      Backlog-ID: RP-1933
 - [ ] **A join on a bare key the comparison coerces is unpriced.** `explain
       select * from e join e e2 on e.a = e2.a::numeric` is in PostgreSQL
       15.20 (a private cluster, the gap tests' analysed `e`) `Merge Join

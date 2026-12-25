@@ -865,6 +865,28 @@ Closes RP-1961.
   Output prints its columns unqualified (`Output: a` for `e.a`), for any
   view.
 
+**PR 31 (2026-12-25): a select-list entry is charged its coercions and
+casts.** Closes RP-1933.
+- A select-list entry or computed sort key is priced over its typed
+  tree, as a join key already was (`key_expr_ops`): its operators, the
+  coercions they add to their operands (`make_fn_arguments`), its calls'
+  `procost` and its casts. A cast is its function's `procost` or a
+  CoerceViaIO's two functions; a binary-coercible one is a RelabelType,
+  free, and a chain of them back to the column's own type is the column
+  (`applyRelabelType`). A type modifier adds the length-coercion function
+  (`coerce_type_typmod`), and `get_typavgwidth` sizes a numeric or bit
+  modifier as it sizes a varchar's (`type_maximum_size`).
+- Found by its probes and fixed with it: a select list's plain cast of a
+  column (a cast chain) left the whole plan unpriced, and a sort key
+  equal to one was counted twice. Its gate found RP-1920's join closed
+  by the same change: `dd join e on dd.a::int = e.a`, `dd.a` of a domain
+  over `int`, is PostgreSQL's Hash Join; that scenario is marked fixed,
+  and RP-1920 stays open for the WHERE's printed cast.
+- Seen by its probes and left, each showing with no cast too: a grouped
+  select whose output is its computed key (`select a + 1 from e group by
+  a + 1`) is unpriced, and so is a join whose select list computes
+  (`select e.a + 1 from e join e e2 on ...`).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
