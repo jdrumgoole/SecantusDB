@@ -1,10 +1,11 @@
 # The Rust PostgreSQL server (`secantusd-pg`) scored by psycopg 3's own,
 # unmodified test suite -- ON WINDOWS.
 #
-# Why its own workflow: nothing else builds `secantusd-pg` on Windows (the
-# pg-oracle lane is Linux; `storage-engine (windows-latest)` builds the wheel,
-# not this binary), and the gauge once hung there in a way no Linux/macOS run
-# could show (tasks/backlog.md, "The Rust PG psycopg gauge does not finish on
+# Why its own workflow: nothing else builds `secantusd-pg` on Windows before a
+# release does (the pg-oracle lane is Linux; `storage-engine (windows-latest)`
+# builds the wheel, not this binary; release-pg-binaries.yml builds it at a
+# tag), and the gauge once hung there in a way no Linux/macOS run could show
+# (tasks/backlog.md, "The Rust PG psycopg gauge does not finish on
 # Windows"). A Windows WiredTiger + bindgen + libpg_query build is ~15 minutes,
 # so this runs only weekly and on demand, never on a PR or a push.
 #
@@ -276,3 +277,29 @@ jobs:
           # -o addopts= : the repo's addopts assume the full dev venv.
           SECANTUSDB_BIN="$mdb" PYTHONPATH=tests .slice-venv/Scripts/python -m pytest $files \
             -q -n 4 -o addopts= -p no:cacheprovider --timeout 900 -rfE
+
+      - name: The binary's smoke test and kill loop, on Windows
+        # tests/test_rust_crash_kill_loop.py's PostgreSQL half skipped in
+        # test.yml's weekly Windows cell, which builds no secantusd-pg.exe
+        # (tasks/plan-final.md, W4); it runs here, where the binary is. The
+        # MongoDB half stays in that cell. The kill is TerminateProcess, and
+        # the restart is where Windows differs: the store's lock is released
+        # asynchronously after a kill, and the flush is FlushFileBuffers.
+        # Serial, and after the slice suites: a kill loop measures recovery,
+        # not recovery beside four other servers. The smoke test is the one
+        # release-pg-binaries.yml runs against the binary it ships.
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Named, so a missing binary is fatal in both files: the kill loop
+          # skips when it finds none.
+          bin="$PWD/crates/secantus-pg/target/debug/secantusd-pg.exe"
+          [ -f "$bin" ] || { echo "::error::no secantusd-pg.exe at $bin"; exit 1; }
+          for v in $(env | sed -n 's/^\(PG[A-Z]*\)=.*/\1/p'); do
+            unset "$v"
+          done
+          SECANTUSD_PG_BIN="$bin" PYTHONPATH=tests .slice-venv/Scripts/python -m pytest \
+            tests/test_rust_pg_binary_smoke.py \
+            "tests/test_rust_crash_kill_loop.py::test_pg_kill_loop" \
+            -q -o addopts= -p no:cacheprovider --timeout 900 -rs

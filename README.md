@@ -209,14 +209,16 @@ Python launcher. It needs Python 3.10 or newer and is published for:
 - Linux x86_64 (glibc; the tag names the minimum glibc version)
 - macOS arm64 (Apple Silicon)
 - Windows x86_64, from the first release after 2026-12-15 (`secantusd-mdb`
-  only: no release builds `secantusd-pg` for Windows)
+  only until a `secantusd-pg` release newer than 0.1.0-beta.21, the first
+  with a Windows build, is the one the wheel bundles)
 
 On any other platform,
 install from crates.io: `cargo install secantus-mdb --version 0.5.3-beta.200`
 and `cargo install secantus-pg --version 0.1.0-beta.21`. Each needs a Rust
 toolchain and builds WiredTiger as part of the crate. Standalone archives of
 `secantusd-mdb` (Linux x86_64, macOS arm64, Windows x86_64) and `secantusd-pg`
-(Linux x86_64, macOS arm64) are attached to the `secantusdb-v*` and
+(Linux x86_64, macOS arm64, and Windows x86_64 from the release after
+0.1.0-beta.21) are attached to the `secantusdb-v*` and
 `secantusd-pg-v*` tags on
 [GitHub Releases](https://github.com/jdrumgoole/SecantusDB/releases).
 

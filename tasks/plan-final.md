@@ -442,6 +442,16 @@ it left, and the PostgreSQL server's turn.
   release target, then the weekly lane's PG half stops skipping, the wheel carries it,
   and the PostgreSQL backlog's regression tests run there (#3835 started
   this). What fails is fixed as it is met.
+  Progress (2026-12-25, the Windows session): the release target is in
+  `release-pg-binaries.yml` with `dry_run` / `source_ref` inputs, and
+  `scripts/build_pg_release.sh` builds the three stages on Windows
+  (measured on the Windows machine: instrumented build 16 min, the final
+  fat-LTO build 33 min at two cargo jobs; 73 MB, no VC++ runtime DLL, smoke
+  5 of 5). The wheel builder already takes the archive when a release has
+  it. The kill loop's PG half and the binary's smoke test run weekly in
+  `psycopg-windows.yml`, where a `secantusd-pg.exe` is built. Left: the
+  backlog's regression tests as a weekly Windows job (it needs PostgreSQL
+  15 on the runner), and the first real release (W8).
 - **W5. RP-2116:** done (2026-12-24). Ordering under a libc collation was
   refused on Windows (Joe, 2026-12-11: refuse now, build the comparator
   later). PostgreSQL compares with `_wcscoll_l`, which is

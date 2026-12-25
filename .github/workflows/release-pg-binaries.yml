@@ -23,11 +23,14 @@
 #
 #     git tag secantusd-pg-v0.1.0-beta.0 && git push origin secantusd-pg-v0.1.0-beta.0
 #
-# SCOPE: two targets to start — x86_64 glibc Linux and arm64 macOS, the pair
-# whose static-WiredTiger build this repo exercises most. Windows is a
-# follow-on at the bottom with its blocker; shipping correct beats shipping
-# everywhere, and an unverified target in a release matrix is a red run at tag
-# time rather than a caught mistake.
+# SCOPE: three targets — x86_64 glibc Linux, arm64 macOS and x86_64 Windows
+# (tasks/plan-final.md W4 / D5: it waited on RP-2116, ordering under a libc
+# collation, which Windows refused until 2026-12-24). An unverified target in
+# a release matrix is a red run at tag time rather than a caught mistake, so
+# try a change to this file, or a new target, with a dry run first:
+#
+#     gh workflow run release-pg-binaries.yml -f tag=secantusd-pg-v<version> \
+#       -f dry_run=true -f source_ref=<branch>
 
 name: Release secantusd-pg binary
 
@@ -40,6 +43,14 @@ on:
       tag:
         description: "Existing secantusd-pg-v* tag to (re)build binaries for"
         required: true
+      dry_run:
+        description: "Build, check and keep the archives on the run only: attach nothing to the Release"
+        type: boolean
+        default: false
+      source_ref:
+        description: "Dry runs only: build this branch or commit instead of the tag (its crate must carry the tag's version)"
+        required: false
+        default: ""
 
 permissions:
   contents: write # create / upload assets to the GitHub Release
@@ -62,13 +73,18 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
             os: macos
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            os: windows
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # The vendored WiredTiger lives in a submodule — without it the wheel
           # build (and thus the static lib) can't be produced.
           submodules: recursive
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          # A dry run may build a branch (`source_ref`), to try a change to this
+          # workflow, or to what it builds, before a tag exists for it.
+          ref: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref }}
 
       - name: Resolve tag + assert it matches the crate version
         shell: bash
@@ -78,8 +94,15 @@ jobs:
         # github.event_name is a GitHub-set enum, not user input.
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           set -euo pipefail
+          # A build of anything but the tag is never attached to its Release.
+          if [ -n "${INPUT_SOURCE_REF}" ] && [ "${INPUT_DRY_RUN}" != "true" ]; then
+            echo "::error::source_ref builds a branch: it is for dry runs only"
+            exit 1
+          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             tag="${INPUT_TAG}"
           else
@@ -126,6 +149,28 @@ jobs:
             echo "SECANTUS_WT_EXTRA_LIBDIR=$HOME/.secantus-lz4/lib"
           } >> "$GITHUB_ENV"
 
+      # The three Windows steps below are those of release-binaries.yml and of
+      # test.yml's `storage-engine` job, which build this same static
+      # WiredTiger on windows-latest. Keep them in sync with those.
+      - name: Disable Defender real-time scanning (Windows)
+        if: matrix.os == 'windows'
+        # Real-time scanning synchronously inspects every file the build creates
+        # on an ephemeral VM that builds only this checkout. Best-effort.
+        shell: pwsh
+        run: |
+          try { Set-MpPreference -DisableRealtimeMonitoring $true }
+          catch { Write-Warning "could not disable Defender real-time scanning: $_" }
+
+      - name: Install toolchain (Windows)
+        if: matrix.os == 'windows'
+        run: choco install -y swig ninja llvm
+
+      - name: Point bindgen at libclang (Windows)
+        if: matrix.os == 'windows'
+        # clang-sys doesn't always find choco's LLVM on PATH within the same job;
+        # pin it explicitly for the build step below.
+        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable
         with:
@@ -146,8 +191,17 @@ jobs:
         # scikit-build-core forwards SKBUILD_CMAKE_DEFINE as a -D define, flipping
         # the storage-engine CMake option ON for this build only. Side effect we
         # want: libwiredtiger.a + include/wiredtiger.h under build/*/wt-build.
+        #
+        # The wheel itself is thrown away, so it is built as
+        # release-binaries.yml builds it: no PGO, no LTO, 16 codegen units
+        # (the full mode spent ~50 min of a Windows job linking an extension
+        # nobody used). These are step-level variables: they reach neither
+        # WiredTiger, a CMake build with its own flags, nor the binary below.
         env:
           SKBUILD_CMAKE_DEFINE: SECANTUS_BUILD_STORAGE_ENGINE=ON
+          SECANTUS_PGO_DISABLE: "1"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: uv build --wheel --out-dir dist-storage
 
       - name: Link the compressors statically (Linux)
@@ -246,7 +300,9 @@ jobs:
           set -euo pipefail
           stem="secantusd-pg-${VERSION}-${{ matrix.target }}"
           mkdir -p "$stem"
-          cp "$BIN" "$stem/secantusd-pg"
+          exe=""
+          [ "${{ matrix.os }}" = "windows" ] && exe=".exe"
+          cp "$BIN" "$stem/secantusd-pg$exe"
           cp LICENSE README.md "$stem/"
           # ICU 57.1 is linked in (crates/secantus-icu); its licence asks
           # for its notice to travel with the binary.
@@ -261,6 +317,14 @@ jobs:
           fi
           tar -czf "$stem.tar.gz" "$stem"
           sha "$stem.tar.gz" > "$stem.tar.gz.sha256"
+          # Windows also gets a .zip: it is what Explorer opens on a
+          # double-click. The .tar.gz stays, as on the other targets: it is
+          # the archive publish-pypi.yml reads `secantusd-pg.exe` from.
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            powershell -NoProfile -Command \
+              "Compress-Archive -Path '$stem' -DestinationPath '$stem.zip' -Force"
+            sha "$stem.zip" > "$stem.zip.sha256"
+          fi
           ls -l "$stem".*
 
       # Keep the artifacts on the run too, so a workflow_dispatch dry-run can be
@@ -272,9 +336,15 @@ jobs:
           path: |
             secantusd-pg-*.tar.gz
             secantusd-pg-*.tar.gz.sha256
+            secantusd-pg-*.zip
+            secantusd-pg-*.zip.sha256
           if-no-files-found: error
 
       - name: Attach to the GitHub Release
+        # A dispatched dry run attaches nothing: rebuilding an existing tag
+        # would otherwise replace assets a published wheel was built from.
+        # On a tag push `inputs` is empty, so this always attaches.
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           tag_name: ${{ env.TAG }}
@@ -287,17 +357,23 @@ jobs:
             secantusd-pg-*.tar.gz
             secantusd-pg-*.tar.gz.sha256
 
+      # `fail_on_unmatched_files` applies per pattern, so the .zip globs
+      # cannot go in the step above: they would fail the two targets that
+      # build none.
+      - name: Attach the Windows .zip to the GitHub Release
+        if: matrix.os == 'windows' && !inputs.dry_run
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        with:
+          tag_name: ${{ env.TAG }}
+          prerelease: ${{ contains(env.VERSION, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            secantusd-pg-*.zip
+            secantusd-pg-*.zip.sha256
+
 # ---------------------------------------------------------------------------
 # Follow-ons (NOT enabled — each needs verifying before it goes in the matrix):
 #
-#   - x86_64-pc-windows-msvc
-#       `release-binaries.yml` ships it for the MongoDB binary and its two
-#       requirements are known: `+crt-static` to match WiredTiger's static CRT
-#       (mixing CRTs means two heaps in one process, which for a database is
-#       undefined behaviour rather than a warning), and choco swig/ninja/llvm
-#       plus an explicit LIBCLANG_PATH for bindgen. Left out here only because
-#       nothing has yet built THIS binary on Windows; copy that target's matrix
-#       entry and toolchain steps once a run proves it.
 #   - musl-static / aarch64 Linux
 #       Same blockers and the same appeal as for the MongoDB binary.
 # ---------------------------------------------------------------------------
