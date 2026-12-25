@@ -9508,3 +9508,67 @@ fn a_volatile_call_is_an_expression_read_each_row() {
         None
     );
 }
+
+/// An array column compared with an `ARRAY[...]` reading the row (RP-1818):
+/// measured on PostgreSQL 15.20 over 2,000 rows of 17 pages, `t = ARRAY[b,
+/// 1]` is `cost=0.00..42.00 rows=10`: the ArrayExpr is charged nothing over
+/// its elements, so the row pays the comparison alone, and with no
+/// constant side `eqsel` is `DEFAULT_EQ_SEL`. `ARRAY[(b + 1), 1]` adds the
+/// `+`, and `ARRAY[d, 2]` over a bigint `d` folds the literal to
+/// `'2'::bigint` (`select_common_type`). An array of constants is the
+/// folded constant, not this.
+#[test]
+fn an_array_built_from_a_column_has_no_constant_side() {
+    let arrays = |name: &str| {
+        (name == "a").then(|| {
+            TableDef::new(
+                "a",
+                vec![
+                    Column::new("t", "int4[]", false),
+                    Column::new("b", "int4", false),
+                    Column::new("e", "int8[]", false),
+                    Column::new("d", "int8", false),
+                ],
+            )
+        })
+    };
+    let quals = |sql: &str| {
+        let parsed = pg_query::parse(sql).expect("parses");
+        let node = parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+            .expect("a statement");
+        explain_scan_expr_quals(&node, &arrays)
+    };
+    for (sql, op, operators) in [
+        ("select b from a where t = array[b, 1]", colstats::Op::Eq, 1),
+        (
+            "select b from a where array[1, b] <> t",
+            colstats::Op::Ne,
+            1,
+        ),
+        (
+            "select b from a where t < array[b + 1, 1]",
+            colstats::Op::Lt,
+            2,
+        ),
+        // The literal is the bigint constant `'2'::bigint`, folded.
+        ("select b from a where e = array[d, 2]", colstats::Op::Eq, 1),
+    ] {
+        let q = quals(sql).unwrap_or_else(|| panic!("{sql} priced"));
+        assert_eq!(q.len(), 1, "{sql}");
+        assert_eq!((q[0].op, q[0].operators), (op, operators), "{sql}");
+        assert!(q[0].no_constant, "{sql}");
+        let mut fields = q[0].fields.clone();
+        fields.sort();
+        let want = if sql.contains(" e ") {
+            ["d", "e"]
+        } else {
+            ["b", "t"]
+        };
+        assert_eq!(fields, want, "{sql}");
+    }
+    // Elements of two types are coerced to their common one, not modelled.
+    assert_eq!(quals("select b from a where t = array[b, 1.5]"), None);
+}

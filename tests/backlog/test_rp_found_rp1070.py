@@ -783,7 +783,7 @@ def test_explain_a_two_dimensional_array_key(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1818")
+@pytest.mark.backlog_fixed("RP-1818")
 def test_explain_prices_an_array_built_from_a_column(dsn: str) -> None:
     """`t = ARRAY[b, 1]` is no index qual; its Seq Scan is priced, the
     `=` estimated without a constant (`eqsel`'s non-constant branch)."""

@@ -13373,3 +13373,57 @@ mod verbose_agg_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod array_equality_order {
+    use super::*;
+
+    /// `t = ARRAY[b, 1]` joins an equivalence class of its own
+    /// (`process_equivalence`), put back after the other clauses: measured
+    /// on PostgreSQL 15.20, `t = array[b, 1] and b < 100` prints `Filter:
+    /// ((b < 100) AND (t = ARRAY[b, 1]))`, each one operator (RP-1818).
+    /// An array whose elements a coercion would meet is not priced.
+    #[test]
+    fn an_array_built_from_a_column_is_a_class_of_its_own() {
+        let order = |sql: &str, texts: &[&str]| {
+            let parsed = pg_query::parse(sql).expect("parses");
+            let stmt = parsed.protobuf.stmts[0].stmt.as_ref().expect("a statement");
+            let Some(N::SelectStmt(s)) = stmt.node.as_ref() else {
+                panic!("a select")
+            };
+            let Some(N::BoolExpr(b)) = s.where_clause.as_deref().and_then(|w| w.node.as_ref())
+            else {
+                panic!("an AND")
+            };
+            let parts: Vec<std::borrow::Cow<'_, Node>> =
+                b.args.iter().map(std::borrow::Cow::Borrowed).collect();
+            let types = |c: &str| match c {
+                "t" => Some("int4[]".to_string()),
+                "b" | "c" => Some("int4".to_string()),
+                _ => None,
+            };
+            qual_permutation(&parts, texts, &types)
+        };
+        assert_eq!(
+            order(
+                "select b from a where t = array[b, 1] and b < 100",
+                &["(t = ARRAY[b, 1])", "(b < 100)"]
+            ),
+            Some(vec![1, 0])
+        );
+        assert_eq!(
+            order(
+                "select b from a where t = array[b, 1.5] and b < 100",
+                &["(t = ARRAY[(b)::numeric, 1.5])", "(b < 100)"]
+            ),
+            None
+        );
+        assert_eq!(
+            order(
+                "select b from a where t = array[b, c] and b < 100",
+                &["(t = ARRAY[b, c])", "(b < 100)"]
+            ),
+            None
+        );
+    }
+}

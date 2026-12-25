@@ -60736,6 +60736,63 @@ fn builtin_type_name(t: &str) -> Option<String> {
     pgtypes::type_name_of_oid(oid)
 }
 
+/// [`expr_side`] of `ARRAY[...]` an element of which reads the row
+/// (`ARRAY[b, 1]`): the ArrayExpr `transformArrayExpr` makes, its elements
+/// of one type (an untyped literal taking it), printed as `get_rule_expr`
+/// prints it, `ARRAY[b, 1]`, and charged only its elements' operators
+/// (`cost_qual_eval_walker` has no case of its own for it). `None` where
+/// no element reads the row, or where `select_common_type` would coerce
+/// one that does.
+fn array_side(a: &pg_query::protobuf::AArrayExpr, def: &TableDef) -> Option<ExprSide> {
+    let sides = a
+        .elements
+        .iter()
+        .map(|e| expr_side(e, def))
+        .collect::<Option<Vec<_>>>()?;
+    if sides.iter().all(|s| s.fields.is_empty()) {
+        return None;
+    }
+    // The elements reading the row give the type; a literal meets it as
+    // `select_common_type` resolves an integer literal beside a wider
+    // number, its coercion folded into the constant (`'2'::bigint`).
+    let mut ty: Option<&str> = None;
+    for s in sides.iter().filter(|s| !s.fields.is_empty()) {
+        if ty.is_some_and(|t| t != s.ty) {
+            return None;
+        }
+        ty = Some(&s.ty);
+    }
+    let ty = ty?.to_string();
+    let promoted = |from: &str| {
+        from == "int4" && matches!(ty.as_str(), "int8" | "numeric" | "float4" | "float8")
+    };
+    let mut operators = 0;
+    let mut fields: Vec<String> = Vec::new();
+    let mut texts = Vec::with_capacity(sides.len());
+    for s in &sides {
+        operators += s.operators;
+        for f in &s.fields {
+            if !fields.contains(f) {
+                fields.push(f.clone());
+            }
+        }
+        texts.push(if !s.fields.is_empty() || s.ty == ty {
+            s.text.clone()
+        } else if s.ty == "unknown" || promoted(&s.ty) {
+            format!("'{}'::{}", s.text.trim_matches('\''), display_type(&ty))
+        } else {
+            return None;
+        });
+    }
+    Some(ExprSide {
+        text: format!("ARRAY[{}]", texts.join(", ")),
+        operators,
+        ty: format!("{ty}[]"),
+        fields,
+        var: false,
+    })
+}
+
 /// [`expr_side`] of `ARRAY[...]` over literals of one type (an untyped
 /// one is `text`), folded to its constant and printed as `array_out` and
 /// `get_const_expr` print it: `'{q}'::text[]`, an element quoted where it
@@ -61253,7 +61310,9 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
         }
         // An `ARRAY[...]` of literals, which `eval_const_expressions`
         // folds to one array constant (`'{q}'::text[]`, RP-1611).
-        N::AArrayExpr(a) => return const_array_side(a),
+        // One reading the row is an ArrayExpr, which `cost_qual_eval`
+        // charges nothing over its elements (RP-1818).
+        N::AArrayExpr(a) => return const_array_side(a).or_else(|| array_side(a, def)),
         // An array's element or slice (`ar[1]`, `ar[1:2]`): a
         // SubscriptingRef, which `cost_qual_eval` charges nothing of its
         // own over its operands (RP-1611).
