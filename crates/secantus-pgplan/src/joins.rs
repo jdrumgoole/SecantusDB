@@ -4716,10 +4716,21 @@ fn priced_by_calls(n: &pg_query::protobuf::Node, calls: bool, volatile: bool) ->
         Some(N::FuncCall(f)) if calls => {
             call_procost(f, volatile).is_some() && f.args.iter().all(priced_by_operator_count)
         }
-        Some(N::TypeCast(t)) => matches!(
-            t.arg.as_deref().and_then(|a| a.node.as_ref()),
-            Some(N::AConst(_))
-        ),
+        Some(N::TypeCast(t)) => match t.arg.as_deref().and_then(|a| a.node.as_ref()) {
+            Some(N::AConst(_)) => true,
+            // A row cast to `record`, the type it has, is the row
+            // (RP-1961).
+            Some(N::RowExpr(_)) => {
+                t.type_name.as_ref().is_some_and(|tn| {
+                    matches!(tn.names.as_slice(), [n] if matches!(n.node.as_ref(),
+                        Some(N::String(s)) if s.sval == "record"))
+                }) && t.arg.as_deref().is_some_and(priced_by_operator_count)
+            }
+            _ => false,
+        },
+        // A row costs nothing of its own, only its fields
+        // (`cost_qual_eval_walker`, RP-1961).
+        Some(N::RowExpr(r)) => r.args.iter().all(priced_by_operator_count),
         Some(N::BoolExpr(b)) => b.args.iter().all(priced_by_operator_count),
         Some(N::AExpr(e))
             if in_list_of_constants(e).is_some() || array_of_constants(e).is_some() =>

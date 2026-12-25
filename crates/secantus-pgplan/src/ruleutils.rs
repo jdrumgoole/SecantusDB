@@ -2249,6 +2249,49 @@ impl<'a> Printer<'a> {
                 if self.folded_const_cast(n, &target, typmod, &label)? {
                     return Some(());
                 }
+                // A row of constants cast to a composite is the Const of
+                // that type `eval_const_expressions` folds it to
+                // (`'(1,x)'::w`, RP-1961).
+                if let Some(N::RowExpr(r)) = arg.node.as_ref() {
+                    if let Some(Some(text)) = self.folded_record(r) {
+                        self.buf
+                            .push_str(&format!("{}::{label}", simple_quote_literal(&text)));
+                        return Some(());
+                    }
+                    // A RowExpr of an explicit cast prints its type after
+                    // it, unparenthesised (`get_rule_expr`'s
+                    // `COERCE_EXPLICIT_CAST`): `ROW(a, b)::w`.
+                    if target != "record" {
+                        // `coerce_record_to_complex` coerces each field
+                        // to its column's type: an untyped literal is a
+                        // Const of it (`ROW(1, 'x'::text)::w`).
+                        let fields = crate::user_composite_fields(&target)
+                            .filter(|f| f.len() == r.args.len());
+                        match fields {
+                            Some(fields) => {
+                                self.buf.push_str("ROW(");
+                                for (i, (x, (_, ty))) in r.args.iter().zip(&fields).enumerate() {
+                                    if i > 0 {
+                                        self.buf.push_str(", ");
+                                    }
+                                    let untyped = matches!(
+                                        x.node.as_ref(),
+                                        Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_)))
+                                    );
+                                    if untyped {
+                                        self.const_as(x, ty)?;
+                                    } else {
+                                        self.expr(x)?;
+                                    }
+                                }
+                                self.buf.push(')');
+                            }
+                            None => self.expr(arg)?,
+                        }
+                        self.buf.push_str(&format!("::{label}"));
+                        return Some(());
+                    }
+                }
                 if own == "unknown" {
                     // The parser folds a literal into a constant of the
                     // target type.
@@ -2460,6 +2503,33 @@ impl<'a> Printer<'a> {
             }
             N::CaseExpr(c) => self.case_expr(c)?,
             N::SubLink(s) => self.sublink(s)?,
+            // A row: `eval_const_expressions` folds one of constants to a
+            // record Const, which prints as `record_out` gives it
+            // (`'(3,x)'::record`); any other is `ROW(...)`, an untyped
+            // literal in it bare (`get_rule_expr`'s T_RowExpr, RP-1961).
+            N::RowExpr(r) => match self.folded_record(r)? {
+                Some(text) => self
+                    .buf
+                    .push_str(&format!("{}::record", simple_quote_literal(&text))),
+                None => {
+                    self.buf.push_str("ROW(");
+                    for (i, x) in r.args.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        match x.node.as_ref() {
+                            Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_))) => {
+                                let Some(Val::Sval(s)) = c.val.as_ref() else {
+                                    return None;
+                                };
+                                self.buf.push_str(&simple_quote_literal(&s.sval));
+                            }
+                            _ => self.expr(x)?,
+                        }
+                    }
+                    self.buf.push(')');
+                }
+            },
             N::AArrayExpr(a) => {
                 if self.folded_array_const(n)? {
                     return Some(());
@@ -2589,6 +2659,63 @@ impl<'a> Printer<'a> {
             return Some(None);
         }
         Some(folded_array_values(&a.elements, &elem, typmod).map(|v| (elem, typmod, v)))
+    }
+
+    /// A row of constants as the record Const `eval_const_expressions`
+    /// folds it to, in `record_out`'s form (`(3,"x y")`, a NULL field
+    /// empty): `Some(None)` for a row that reads anything else, `None` for
+    /// a constant whose output is not reproduced here.
+    fn folded_record(&mut self, r: &pg_query::protobuf::RowExpr) -> Option<Option<String>> {
+        // A stored expression (a view, a CHECK, a default) is printed as
+        // parse analysis left it, never folded.
+        if !self.fold_consts {
+            return Some(None);
+        }
+        let mut fields: Vec<Option<String>> = Vec::with_capacity(r.args.len());
+        for x in &r.args {
+            match x.node.as_ref() {
+                Some(N::RowExpr(inner)) => match self.folded_record(inner)? {
+                    Some(text) => fields.push(Some(text)),
+                    None => return Some(None),
+                },
+                Some(N::AConst(c)) if c.isnull || c.val.is_none() => fields.push(None),
+                // An untyped literal stays `unknown`, its text as written.
+                Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_))) => {
+                    let Some(Val::Sval(s)) = c.val.as_ref() else {
+                        return None;
+                    };
+                    fields.push(Some(s.sval.clone()));
+                }
+                _ if !folded_constant(x) => return Some(None),
+                _ => {
+                    let ty = self.typ(x)?;
+                    let mut v = folded_array_values(std::slice::from_ref(x), &ty, -1)?;
+                    fields.push(v.pop()?);
+                }
+            }
+        }
+        if fields.is_empty() {
+            return Some(None);
+        }
+        // `record_out`: a field that is empty or holds a quote, a
+        // backslash, a parenthesis, a comma or white space is quoted, its
+        // quotes and backslashes doubled.
+        let field = |f: &Option<String>| match f {
+            None => String::new(),
+            Some(v)
+                if v.is_empty()
+                    || v.chars().any(|c| {
+                        matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_ascii_whitespace()
+                    }) =>
+            {
+                format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\"\""))
+            }
+            Some(v) => v.clone(),
+        };
+        Some(Some(format!(
+            "({})",
+            fields.iter().map(field).collect::<Vec<_>>().join(",")
+        )))
     }
 
     /// Prints `n` as the array constant [`Self::folded_array`] folds it

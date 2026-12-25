@@ -7508,6 +7508,7 @@ fn analysis_refusals(
     func_cast::refuse_unresolved(inner)?;
     cancel::check()?;
     optype::check_and_type_row_literals(inner, lookup)?;
+    equivclass::record_class_gate(inner, lookup)?;
     cancel::check()?;
     if let N::SelectStmt(sel) = inner {
         order_by_ambiguity(sel)?;
@@ -7572,6 +7573,21 @@ fn plan_query_node_inner(
     cancel::check()?;
     if let Some(inner) = node.node.as_mut() {
         analysis_refusals(inner, lookup, params)?;
+        // A class of rows whose record constants are unequal gates the
+        // plan: its WHERE is false, no row compared (RP-1961).
+        if equivclass::record_class_gate(inner, lookup)? {
+            if let N::SelectStmt(s) = inner {
+                s.where_clause = Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(N::AConst(pg_query::protobuf::AConst {
+                        isnull: false,
+                        location: -1,
+                        val: Some(pg_query::protobuf::a_const::Val::Boolval(
+                            pg_query::protobuf::Boolean { boolval: false },
+                        )),
+                    })),
+                }));
+            }
+        }
     }
     cancel::check()?;
     if let Some(inner) = node.node.as_mut() {
@@ -41932,16 +41948,26 @@ fn record_compare(
     };
     // One field pair -> an Ordering, recursing into a nested record. Only
     // reached for a pair with no NULL on either side (the callers handle NULLs
-    // first), so the nested record's own NULLs follow `composite`.
-    fn cmp_pair(op: &str, x: &Bson, y: &Bson, composite: bool) -> Result<Ordering> {
+    // first). A nested pair of records is `record_eq` / `record_cmp`'s
+    // whatever the outer comparison: `make_row_comparison_op` resolves each
+    // pair with `make_op`, never expanding it again, so its own fields are
+    // type-checked and its NULLs compare equal (RP-1961).
+    fn cmp_pair(op: &str, x: &Bson, y: &Bson) -> Result<Ordering> {
         if let (Some(rx), Some(ry)) = (record_fields(x), record_fields(y)) {
             let (tx, ty) = (record_field_types(x), record_field_types(y));
             let types = tx.as_deref().zip(ty.as_deref());
+            // An equality is `record_eq`'s alone (its own messages).
+            if matches!(op, "=" | "<>" | "!=") {
+                return match record_compare("=", rx, ry, true, types)? {
+                    Bson::Boolean(true) => Ok(Ordering::Equal),
+                    _ => Ok(Ordering::Greater),
+                };
+            }
             // A `<`-form comparison gives a total order over the nested record,
             // which is the tie-break the caller needs.
-            return match record_compare("<", rx, ry, composite, types)? {
+            return match record_compare("<", rx, ry, true, types)? {
                 Bson::Boolean(true) => Ok(Ordering::Less),
-                _ => match record_compare("=", rx, ry, composite, types)? {
+                _ => match record_compare("=", rx, ry, true, types)? {
                     Bson::Boolean(true) => Ok(Ordering::Equal),
                     _ => Ok(Ordering::Greater),
                 },
@@ -41979,7 +42005,7 @@ fn record_compare(
                 }
                 (false, false) => {}
             }
-            if cmp_pair(op, x, y, composite)? != Ordering::Equal {
+            if cmp_pair(op, x, y)? != Ordering::Equal {
                 return Ok(Bson::Boolean(op != "="));
             }
         }
@@ -42017,7 +42043,7 @@ fn record_compare(
             }
             (false, false) => {}
         }
-        match cmp_pair(op, x, y, composite)? {
+        match cmp_pair(op, x, y)? {
             Ordering::Equal => continue,
             ord => return Ok(Bson::Boolean(decide_ord(op, ord))),
         }
@@ -61102,6 +61128,52 @@ fn anynonarray_concat(l: &ExprSide, r: &ExprSide) -> Option<Option<ExprSide>> {
     })())
 }
 
+/// A row as [`expr_side`] takes it: a `record` reading its fields'
+/// columns, charged their operators (a RowExpr itself costs nothing,
+/// `cost_qual_eval_walker`).
+fn row_side(r: &pg_query::protobuf::RowExpr, def: &TableDef) -> Option<ExprSide> {
+    let mut texts = Vec::with_capacity(r.args.len());
+    let mut operators = 0;
+    let mut fields: Vec<String> = Vec::new();
+    for a in &r.args {
+        // A constant field `expr_side` does not take (a NULL, cast or
+        // not) reads nothing and costs nothing.
+        let constant = match a.node.as_ref() {
+            Some(N::AConst(_)) => true,
+            Some(N::TypeCast(t)) => matches!(
+                t.arg.as_deref().and_then(|x| x.node.as_ref()),
+                Some(N::AConst(_))
+            ),
+            _ => false,
+        };
+        let s = match expr_side(a, def) {
+            Some(s) => s,
+            None if constant => ExprSide {
+                text: "NULL".to_string(),
+                operators: 0,
+                ty: "unknown".to_string(),
+                fields: Vec::new(),
+                var: false,
+            },
+            None => return None,
+        };
+        operators += s.operators;
+        for f in s.fields {
+            if !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        texts.push(s.text);
+    }
+    Some(ExprSide {
+        text: format!("ROW({})", texts.join(", ")),
+        operators,
+        ty: "record".to_string(),
+        fields,
+        var: false,
+    })
+}
+
 fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
     use pg_query::protobuf::a_const::Val;
     Some(match n.node.as_ref()? {
@@ -61321,6 +61393,24 @@ fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
         // input functions where it is an I/O conversion (`c::tsquery`),
         // each of `procost` 1 (`cost_qual_eval` of a FuncExpr or
         // CoerceViaIO), over its argument's own operators.
+        // A row, compared by `record_eq` and its kin (RP-1961): an
+        // expression with no statistics that evaluates its fields; a cast
+        // of one to `record` is the row itself.
+        N::RowExpr(r) => row_side(r, def)?,
+        N::TypeCast(tc)
+            if matches!(
+                tc.arg.as_deref().and_then(|a| a.node.as_ref()),
+                Some(N::RowExpr(_))
+            ) && tc.type_name.as_ref().is_some_and(|t| {
+                matches!(t.names.as_slice(), [n] if matches!(n.node.as_ref(),
+                    Some(N::String(s)) if s.sval == "record"))
+            }) =>
+        {
+            let Some(N::RowExpr(r)) = tc.arg.as_deref()?.node.as_ref() else {
+                return None;
+            };
+            row_side(r, def)?
+        }
         N::TypeCast(tc) => {
             let tn = tc.type_name.as_ref()?;
             if !tn.array_bounds.is_empty() || tn.setof || tn.pct_type {
@@ -61611,6 +61701,9 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
         return None;
     }
     let (op, l, r) = comparison_sides(e, def)?;
+    // A RowCompareExpr is charged an operator a pair of columns
+    // (`cost_qual_eval_walker`, RP-1961); any other comparison one.
+    let compares = ordered_rows(e).map_or(1, |(l, ..)| u32::try_from(l.len()).unwrap_or(1));
     // A side that is a volatile call reads each row, though no column
     // (RP-2113).
     let volatile = |n: Option<&pg_query::protobuf::Node>| {
@@ -61638,7 +61731,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
         return Some(ExprQual {
             expr: String::new(),
             op,
-            operators: l.operators + r.operators + 1,
+            operators: l.operators + r.operators + compares,
             fields,
             pattern: None,
             no_constant: true,
@@ -61667,7 +61760,7 @@ fn expr_qual(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprQual> {
     Some(ExprQual {
         expr: expr.text,
         op,
-        operators: expr.operators + 1,
+        operators: expr.operators + compares,
         fields: expr.fields,
         pattern: None,
         no_constant: false,

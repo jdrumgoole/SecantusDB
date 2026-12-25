@@ -32520,6 +32520,7 @@ def _marked(name: str, item: str) -> Any:
         )
     fixed = item in (
         "RP-1986",
+        "RP-1961",
         "RP-1946",
         "RP-1937",
         "RP-1934",

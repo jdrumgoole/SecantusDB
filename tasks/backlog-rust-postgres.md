@@ -5631,16 +5631,6 @@ a bare expression. The gap tests are in
 
 ## Found while working RP-1242 (2026-11-30)
 
-- [ ] **A row compared within a compared row is drawn as its columns.**
-      `explain select * from e where ((a, b), a) = ((3, 'x'), 3)` is in
-      PostgreSQL 15.20 `Filter: ((ROW(a, b) = '(3,x)'::record) AND (a =
-      3))`, `cost=0.00..20.00 rows=1 width=7`: `make_row_comparison_op`
-      compares the inner rows with `record_eq`, once, and does not recurse
-      (`in_single.rs` keeps it so since RP-1415). Here `Filter: (((a = 3)
-      AND (b = 'x'::text)) AND (a = 3))` and every cost zero.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a scan filtered by a row compared within a row]
-      Backlog-ID: RP-1961
-
 - [ ] **A join whose WHERE restricts its float8, numeric or timestamp key
       is unpriced.** Over analysed `m (c numeric, d timestamp, f float8)`
       and a 500-row `j` of the same columns, `explain select * from m join
