@@ -1,0 +1,52 @@
+name: pg15-windows
+description: >
+  Put PostgreSQL 15.20's Windows binaries (EDB's build, the one postgresql.org
+  links to; checksum-pinned) in D:/pg15, restored from the Actions cache when
+  an earlier run has fetched them. Windows runners only. The programs are in
+  D:/pg15/bin.
+
+# The reference PostgreSQL for the Windows steps that compare against it: the
+# backlog's regression and gap tests in psycopg-windows.yml. 15 because that
+# is the major the answers were measured against and the one secantusd-pg
+# reports; the runner image's own PostgreSQL is a later major. The archive is
+# 376 MB, most of it pgAdmin; only bin, lib and share (125 MB) are kept, which
+# is what initdb, postgres and the client programs need.
+
+runs:
+  using: composite
+  steps:
+    - name: Restore PostgreSQL 15.20
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: D:/pg15
+        key: postgresql-windows-x64-15.20-1
+
+    - name: Download PostgreSQL 15.20
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        z=postgresql-15.20-1-windows-x64-binaries.zip
+        curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$z" "https://get.enterprisedb.com/postgresql/$z"
+        # Pinned: a changed archive fails here. Measured 2026-12-25 on the
+        # archive the Windows machine's reference was unpacked from.
+        echo "6fbe06a1c3d63494baa7a76ad6426968fa5b6cfdd37fbfd5c2febd3be748eb09  $RUNNER_TEMP/$z" | sha256sum -c -
+        # Python's zipfile, not unzip: Git Bash does not promise one.
+        python - "$RUNNER_TEMP/$z" <<'PY'
+        import pathlib, sys, zipfile
+        out = pathlib.Path("D:/pg15")
+        keep = ("pgsql/bin/", "pgsql/lib/", "pgsql/share/")
+        with zipfile.ZipFile(sys.argv[1]) as z:
+            for info in z.infolist():
+                if info.is_dir() or not info.filename.startswith(keep):
+                    continue
+                target = out / info.filename.removeprefix("pgsql/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(z.read(info))
+        PY
+        rm "$RUNNER_TEMP/$z"
+
+    - name: Report the version
+      shell: bash
+      run: D:/pg15/bin/postgres.exe --version

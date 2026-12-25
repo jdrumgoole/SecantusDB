@@ -449,9 +449,12 @@ it left, and the PostgreSQL server's turn.
   fat-LTO build 33 min at two cargo jobs; 73 MB, no VC++ runtime DLL, smoke
   5 of 5). The wheel builder already takes the archive when a release has
   it. The kill loop's PG half and the binary's smoke test run weekly in
-  `psycopg-windows.yml`, where a `secantusd-pg.exe` is built. Left: the
-  backlog's regression tests as a weekly Windows job (it needs PostgreSQL
-  15 on the runner), and the first real release (W8).
+  `psycopg-windows.yml`, where a `secantusd-pg.exe` is built. So do the
+  backlog's tests, against PostgreSQL 15.20's Windows build
+  (`.github/actions/pg15-windows`): on run 51790408240 (2026-12-25) 10,008
+  regression tests passed in 40 min, the latency file's 13 alone, and
+  `verify` read 185 OPEN, 34 UNCHECKED; the gauge started and reported
+  5,060; the whole job took 100 min. Left: the first real release (W8).
 - **W5. RP-2116:** done (2026-12-24). Ordering under a libc collation was
   refused on Windows (Joe, 2026-12-11: refuse now, build the comparator
   later). PostgreSQL compares with `_wcscoll_l`, which is

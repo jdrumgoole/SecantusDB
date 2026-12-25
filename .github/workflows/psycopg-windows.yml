@@ -111,17 +111,27 @@ jobs:
             crates/secantus-pg/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: psycopg-win-cargo-${{ hashFiles('**/Cargo.lock') }}-wt-${{ steps.wt-sha.outputs.sha }}
+          key: psycopg-win-cargo-fast-${{ hashFiles('**/Cargo.lock') }}-wt-${{ steps.wt-sha.outputs.sha }}
           restore-keys: |
-            psycopg-win-cargo-${{ hashFiles('**/Cargo.lock') }}-
-            psycopg-win-cargo-
+            psycopg-win-cargo-fast-${{ hashFiles('**/Cargo.lock') }}-
+            psycopg-win-cargo-fast-
 
       - name: Build vendored WiredTiger (static) via the storage-engine wheel build
         # Same route as release-binaries.yml / release-pg-binaries.yml: the
         # side effect we want is the static WT lib + headers under
         # build/*/wt-build.
+        #
+        # In test.yml's `fast` mode, as its Windows cell and the release
+        # workflows build this wheel: no PGO, no LTO, 16 codegen units. The
+        # full mode was 80 of this job's 105 minutes (run 50580333607,
+        # 2026-12-20), spent on an extension nothing here measures: the
+        # steps below take WiredTiger, the `secantus` package and
+        # secantusd-mdb from it, and check behaviour, not speed.
         env:
           SKBUILD_CMAKE_DEFINE: SECANTUS_BUILD_STORAGE_ENGINE=ON
+          SECANTUS_PGO_DISABLE: "1"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: uv build --wheel --out-dir dist-storage
 
       - name: Build secantusd-pg (debug, where the gauge runner looks)
@@ -154,7 +164,7 @@ jobs:
             crates/secantus-pg/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: psycopg-win-cargo-${{ hashFiles('**/Cargo.lock') }}-wt-${{ steps.wt-sha.outputs.sha }}
+          key: psycopg-win-cargo-fast-${{ hashFiles('**/Cargo.lock') }}-wt-${{ steps.wt-sha.outputs.sha }}
 
       - name: Install the gauge's Python dependencies
         # Not `uv sync`: that builds the whole secantus package again. The
@@ -303,3 +313,90 @@ jobs:
             tests/test_rust_pg_binary_smoke.py \
             "tests/test_rust_crash_kill_loop.py::test_pg_kill_loop" \
             -q -o addopts= -p no:cacheprovider --timeout 900 -rs
+
+      # The regression tests fixed Rust PG backlog items became
+      # (`backlog_fixed`, tests/backlog/), and the open items' gap tests:
+      # about 8,600 tests that CI ran on Linux only (test.yml, the
+      # `pg-oracle` backlog shards). They first ran on Windows by hand on
+      # 2026-12-18 (#3835), and found three faults of the server's that show
+      # only there. Weekly, against the debug binary built above
+      # (tasks/plan-final.md, W4). The reference is PostgreSQL 15.20's own
+      # Windows build: where PostgreSQL answers from MSVC's C library (a
+      # memcmp's sign, a libc collation's order), that build is this
+      # platform's truth, not the Linux one's.
+      - name: Put PostgreSQL 15.20 in D:/pg15
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/pg15-windows
+
+      - name: Put mongod 8.2.11 in D:/mongod-8.2.11
+        # RP-1074's gap tests start mongod on a store secantusd-pg wrote.
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/mongod-windows
+
+      - name: Start a PostgreSQL 15 reference
+        # As test.yml starts one on Linux, on the port a developer box uses.
+        # `en-US`: Windows has no C.UTF-8 locale, and this is the locale the
+        # Windows machine's reference was made with when the tests were
+        # first held to it.
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for v in $(env | sed -n 's/^\(PG[A-Z]*\)=.*/\1/p'); do
+            unset "$v"
+          done
+          B=D:/pg15/bin
+          D="$(cygpath -m "$RUNNER_TEMP")/pg15-reference"
+          "$B/initdb.exe" -D "$D" -U postgres --locale=en-US -E UTF8 -A trust > /dev/null
+          "$B/pg_ctl.exe" -D "$D" -l "$D.log" -w \
+            -o "-p 5415 -c listen_addresses=127.0.0.1" start
+          # Options first: psql on Windows reads nothing after the
+          # connection string as an option.
+          "$B/psql.exe" -Atc 'show server_version' "host=127.0.0.1 port=5415 dbname=postgres user=postgres"
+
+      - name: Run the Rust PG backlog regression and gap tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SECANTUS_PG_ORACLE_DSN_15: "host=127.0.0.1 port=5415 dbname=postgres user=postgres"
+          SECANTUS_PG15_BIN: D:\pg15\bin
+          SECANTUS_BACKLOG_WORKERS: "4"
+        run: |
+          set -euo pipefail
+          for v in $(env | sed -n 's/^\(PG[A-Z]*\)=.*/\1/p'); do
+            unset "$v"
+          done
+          export PATH="/d/mongod-8.2.11:$PATH"
+          mdb=$(.slice-venv/Scripts/python -c "import pathlib,sys; p=pathlib.Path(sys.prefix,'Scripts','secantusd-mdb.exe'); print(p) if p.exists() else sys.exit(1)") \
+            || { echo "::error::secantusd-mdb not in the storage wheel's Scripts"; exit 1; }
+          export SECANTUSDB_BIN="$mdb" PYTHONPATH=tests
+          # Every file, as test.yml's two backlog shards run between them.
+          # The catalog latency file times two servers against each other
+          # and runs alone, after the rest, for the reason given there.
+          serial=tests/backlog/test_rp_catalog_latency.py
+          files="tests/backlog/test_rust_postgres_gaps.py"
+          for f in tests/backlog/test_rp_*.py; do
+            [ "$f" = "$serial" ] || files="$files $f"
+          done
+          echo "$files" | wc -w
+          rc=0
+          # -o addopts= : the repo's addopts assume the full dev venv.
+          .slice-venv/Scripts/python -m pytest -m backlog_fixed $files \
+            -q -n 4 --dist worksteal -o addopts= -p no:cacheprovider -rs \
+            --durations=0 --durations-min=5.0 || rc=$?
+          .slice-venv/Scripts/python -m pytest -m backlog_fixed "$serial" \
+            -q -n0 -o addopts= -p no:cacheprovider -rs || rc=$?
+          [ "$rc" = 0 ] || exit "$rc"
+          # And the OPEN items' gap tests, through the backlog's own runner:
+          # non-zero when a gap test no longer measures its gap (BROKEN) or
+          # now passes (FIXED?).
+          .slice-venv/Scripts/python tools/backlog.py verify --file backlog-rust-postgres.md
+
+      - name: Stop the PostgreSQL 15 reference
+        if: always()
+        shell: bash
+        run: |
+          D="$(cygpath -m "$RUNNER_TEMP")/pg15-reference"
+          [ -d "$D" ] || exit 0
+          D:/pg15/bin/pg_ctl.exe -D "$D" -m fast -w stop || true
+          tail -20 "$D.log" || true
