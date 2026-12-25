@@ -1352,6 +1352,15 @@ pub enum Statement {
         name: String,
         args: Vec<Bson>,
     },
+    /// `EXPLAIN [(options)] EXECUTE name [(args)]`, the arguments already
+    /// evaluated (`ExplainExecuteQuery`): the server finds the prepared
+    /// statement and explains its query planned with them, under the
+    /// EXPLAIN's own options (RP-1594).
+    ExplainExecute {
+        name: String,
+        args: Vec<Bson>,
+        options: Vec<pg_query::protobuf::Node>,
+    },
     /// `NOTIFY channel [, payload]`: queued for the transaction, delivered
     /// to every backend LISTENing on the channel when it commits.
     Notify {
@@ -7870,7 +7879,18 @@ fn plan_node(
         N::CreateSeqStmt(c) => plan_create_sequence(&c),
         N::IndexStmt(i) => plan_create_index(&i, lookup, params),
         N::ViewStmt(v) => plan_create_view(&v),
-        N::ExplainStmt(e) => plan_explain_analysed(&e, lookup, params),
+        N::ExplainStmt(e) => match e.query.as_deref().and_then(|q| q.node.as_ref()) {
+            Some(N::ExecuteStmt(x)) => Ok(Statement::ExplainExecute {
+                name: x.name.clone(),
+                args: x
+                    .params
+                    .iter()
+                    .map(|a| const_value(a, params))
+                    .collect::<Result<Vec<_>>>()?,
+                options: e.options.clone(),
+            }),
+            _ => plan_explain_analysed(&e, lookup, params),
+        },
         N::AlterSeqStmt(a) => plan_alter_sequence(&a),
         N::CreateAmStmt(c) => misc_alter::plan_create_am(&c),
         N::DropStmt(d)

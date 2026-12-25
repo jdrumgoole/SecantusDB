@@ -614,7 +614,7 @@ def test_an_in_list_of_cast_integers_is_one_array(dsn: str, where: str, folded: 
     assert got == ["Seq Scan on a", f"  Filter: {folded}"]
 
 
-@pytest.mark.backlog("RP-1594")
+@pytest.mark.backlog_fixed("RP-1594")
 def test_explain_execute_prints_the_prepared_plan(dsn: str) -> None:
     t = f"ex_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as c:

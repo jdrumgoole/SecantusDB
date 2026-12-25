@@ -1047,6 +1047,37 @@ nondeterministic collation PR 37's probes left.
   bytes' and only coincided on single-case data.
 - Seen by its probes and left: as PR 37's -- ORDER BY, min/max, DML and
   joins over such a column.
+**PR 39 (2026-12-25): VERBOSE names a catalog's schema `pg_catalog`.**
+Closes RP-2007.
+- A catalog's storage key is its bare name, which `split_key` gives the
+  schema `public`, and `name_relations` and the VERBOSE scan target
+  (`verbose_scan`) both took it from there. A bare key naming a
+  `pg_catalog` relation is the catalog -- a `public` relation of the name
+  is keyed `public.name` (RP-1657) -- so `schemas::relation_namespace`
+  gives it `pg_catalog`, as `get_rel_namespace` does, and both read it.
+- Seen by its probes and left: a view over the catalogs (`pg_tables`,
+  `information_schema.tables`) scanned as one relation; an ORDER BY over
+  a catalog's index column sorts a Seq Scan, where 15.20 reads the index;
+  a DELETE from a catalog prints its target unqualified (RP-1990's).
+
+**PR 40 (2026-12-25): EXPLAIN EXECUTE explains the prepared plan.**
+Closes RP-1594.
+- EXPLAIN of an `EXECUTE` was refused. pgplan plans it as
+  `Statement::ExplainExecute` (its name, its evaluated arguments, the
+  EXPLAIN's options), and the server does what `ExplainExecuteQuery`
+  does: it finds the prepared statement, evaluates the arguments against
+  its parameters' types (`EvaluateParams`, shared with EXECUTE), and plans
+  and runs `EXPLAIN (options)` of its query with them bound -- the custom
+  plan, ANALYZE included. Its describe is EXPLAIN's `QUERY PLAN` column.
+- EXECUTE's wrong-count error carries `EvaluateParams`' DETAIL
+  (`Expected 1 parameters but got 2.`), which it lacked.
+- Seen by its probes and left: an `EXPLAIN ANALYZE` of an INSERT prints
+  no actuals on its Result, EXECUTE or not; `PREPARE p(unknown)` refuses
+  the type where 15.20 takes it, and takes `select 1` where 15.20 says
+  `could not determine data type of parameter $1`; a prepared statement
+  is replanned on every EXECUTE (`force_custom_plan`'s behaviour), and
+  `pg_prepared_statements` reports fixed plan counts, where 15.20's
+  `choose_custom_plan` moves to a generic plan after five custom ones.
 
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the

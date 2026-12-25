@@ -2565,20 +2565,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a three-way join merges a nested loop in its outer order]
       Backlog-ID: RP-1059
 
-- [ ] **EXPLAIN VERBOSE names a system catalog's schema `public`.**
-      `explain (costs off, verbose) select relname from pg_class` prints
-      `Seq Scan on public.pg_class`; a private PostgreSQL 15.20 cluster
-      prints `Seq Scan on pg_catalog.pg_class` (`ExplainScanTarget`'s
-      `get_namespace_name_or_temp`). A catalog's storage key is its bare
-      name, and `schemas::split_key` gives a bare key the schema `public`
-      (`explain::name_relations` takes its `Schema` from it; where the
-      scan's name gets its `public.` was not traced). A bare key naming a
-      catalog is the catalog: a `public` relation of the name is keyed
-      `public.name` since RP-1657.
-      Found while working RP-1541.
-      Verify: tests/backlog/test_rp_explain_costs.py::test_plan[verbose names a catalog's schema pg_catalog]
-      Backlog-ID: RP-2007
-
 - [ ] **EXPLAIN draws a DISTINCT over an expression WHERE as an
       unpriced Unique.** `explain select distinct b from s30 where
       length(c) > 1` (analysed, 30 rows, no index) is a `Unique
@@ -6245,13 +6231,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8 over
 
 
 
-
-- [ ] **EXPLAIN EXECUTE of a prepared SELECT is refused.** After `prepare p(int)
-      as select b from t where a = $1`, `explain (costs off) execute p(5)`
-      is 0A000 `EXPLAIN of this statement is not supported yet`; 15.20
-      prints `Seq Scan on t` and `Filter: (a = 5)`.
-      Verify: tests/backlog/test_rp_found_rp1313.py::test_explain_execute_prints_the_prepared_plan
-      Backlog-ID: RP-1594
 
 ## Found while working RP-1314 (2026-12-01)
 

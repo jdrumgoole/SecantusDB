@@ -11084,7 +11084,7 @@ pub fn explain_verbose_scan(
     let Some(N::RangeVar(rv)) = item.node.as_ref() else {
         return None;
     };
-    let (schema, bare) = crate::schemas::split_key(&def.name);
+    let (schema, bare) = crate::schemas::relation_namespace(&def.name);
     let alias = rv.alias.as_ref().map(|a| a.aliasname.clone());
     let refname = alias.clone().unwrap_or_else(|| bare.clone());
     let none_lookup = |_: &str| None;

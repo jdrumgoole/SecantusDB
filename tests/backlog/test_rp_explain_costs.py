@@ -7405,7 +7405,7 @@ SCENARIOS: dict[str, tuple[str, list[str], str, list[str]]] = {
         ],
     ),
     "verbose names a catalog's schema pg_catalog": (
-        "RP-2007",
+        "RP-2007:fixed",
         _ANALYSED_CHAIN,
         "explain (costs off, verbose) select relname from pg_class",
         [
