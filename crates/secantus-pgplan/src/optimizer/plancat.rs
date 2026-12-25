@@ -54,6 +54,9 @@ pub struct ColumnInfo {
     /// The column alone is unique (a single-column unique index or key).
     pub unique: bool,
     pub facts: ColumnFacts,
+    /// The deterministic locale collation it compares under, where its
+    /// keys do not order as it does ([`colstats::Column::collation`]).
+    pub collation: Option<String>,
     /// ANALYZE stored a row for it this model does not keep: a clause on
     /// it is not estimated.
     pub unmodelled: bool,
@@ -88,6 +91,7 @@ impl ColumnInfo {
             string: f.string,
             c_collation: f.c_collation,
             foreign_collation: false,
+            collation: self.collation.as_deref(),
             actual,
             pad: f.pad,
             tuples,

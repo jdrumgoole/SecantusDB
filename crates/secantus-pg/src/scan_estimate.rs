@@ -17390,6 +17390,7 @@ fn merge_column(s: &HashSide) -> Option<secantus_pgplan::colstats::Column<'_>> {
         string: false,
         c_collation: false,
         foreign_collation: false,
+        collation: None,
         actual: None,
         pad: 0,
         tuples: s.tuples,

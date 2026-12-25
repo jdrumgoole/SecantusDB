@@ -138,7 +138,8 @@ pub fn plan_select(
     let mut types = Vec::with_capacity(fields.len());
     for f in &fields {
         let c = column(f).ok_or_else(|| unmodelled("a column the WHERE reads"))?;
-        let ordered_keys = c.facts.numeric || (c.facts.string && c.facts.ordered);
+        let ordered_keys =
+            c.facts.numeric || (c.facts.string && (c.facts.ordered || c.collation.is_some()));
         let actual = (ordered_keys && leads_btree(f))
             .then(|| catalog.actual_range(table, f))
             .flatten();
@@ -1231,6 +1232,7 @@ mod tests {
                     string: !numeric,
                     ..ColumnFacts::default()
                 },
+                collation: None,
                 unmodelled: false,
             };
             Ok(RelationInfo {

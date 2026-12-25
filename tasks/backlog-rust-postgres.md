@@ -4559,19 +4559,6 @@ Measured on a fresh private PostgreSQL 15.20 cluster in C.UTF-8, full
 EXPLAIN with costs, over analysed tables. The gap tests are in
 `tests/backlog/test_rp_found_rp1070.py`.
 
-- [ ] **OPEN -- EXPLAIN does not price a range over a column under an ICU
-      collation.** Over `t text collate "en-x-icu"`, indexed, 2,030
-      analysed rows (`'x'||(i%100)` and ten one-letter words three times
-      each), `t < 'b'` is a Bitmap Heap Scan (`cost=4.32..12.38 rows=5`)
-      on 15.20, and here an unpriced Seq Scan. An ordering comparison
-      under a locale collation compares sort keys (`__coll_key`), a
-      residual no storage filter or index serves; the estimate needs the
-      histogram, now in the collation's order (RP-1500), compared under
-      it, and `convert_string_datum`'s `strxfrm` of the DATABASE's
-      `LC_COLLATE` (not the column's ICU collation) to place a constant
-      in its bin. Only the plan differs.
-      Verify: tests/backlog/test_rp_found_rp1070.py::test_explain_prices_a_range_under_an_icu_collation
-      Backlog-ID: RP-1806
 - [ ] **OPEN -- EXPLAIN does not price a semi join of keys of two
       collations, nor relabel its key.** `exists (select from b where
       b.t = a.a)`, over a default-collation text PRIMARY KEY `a.a` and an

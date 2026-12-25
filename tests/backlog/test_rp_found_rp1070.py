@@ -443,7 +443,7 @@ def test_analyze_records_an_icu_columns_collation(dsn: str) -> None:
     assert rows == [("en-x-icu", "en-x-icu", "en-x-icu")]
 
 
-@pytest.mark.backlog("RP-1806")
+@pytest.mark.backlog_fixed("RP-1806")
 def test_explain_prices_a_range_under_an_icu_collation(dsn: str) -> None:
     """A range over an ICU column is estimated from its histogram, in the
     collation's order, and served by its index."""

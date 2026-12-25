@@ -480,6 +480,14 @@ pub struct Column<'a> {
     /// `ineq_histogram_selectivity` then counts the bounds the operator
     /// holds for.
     pub foreign_collation: bool,
+    /// The deterministic locale collation it compares under, its declared
+    /// one, where its keys (the text's bytes) do not order as it compares
+    /// (RP-1806): ANALYZE sorted its histogram in that collation's order
+    /// (RP-1500), and `scalarineqsel` compares a constant with its most
+    /// common values, its histogram's bounds and its index's ends under
+    /// it. `convert_string_datum` still places the constant inside its bin
+    /// by `strxfrm` of the DATABASE's `LC_COLLATE`, here `C`: the bytes.
+    pub collation: Option<&'a str>,
 }
 
 impl Column<'_> {
@@ -491,6 +499,8 @@ impl Column<'_> {
             ordered: self.ordered || self.string,
             c_collation: crate::collation::is_c(name),
             foreign_collation: true,
+            // Not its own collation's order: the bounds compare bytewise.
+            collation: None,
             ..self.clone()
         }
     }
@@ -612,13 +622,28 @@ impl Column<'_> {
         // bytewise collation, a string (`convert_to_scalar`); any other
         // ordered column only compares its most common values, which needs
         // no histogram.
+        let ordered = self.ordered || self.collation.is_some();
         if !self.numeric
             && self.scalar.is_none()
-            && !(self.ordered && (self.string || slots.histogram.len() < 2))
+            && !(ordered && (self.string || slots.histogram.len() < 2))
         {
             return None;
         }
-        let holds = |v: &[u8]| holds(v, key, isgt, iseq);
+        // Under a locale collation the operator compares as it does
+        // (`varstr_cmp`); one the collation cannot compare is not modelled.
+        if let Some(collation) = self.collation {
+            for v in slots.mcv.iter().map(|(v, _)| v).chain(&slots.histogram) {
+                collated_holds(collation, v, key, isgt, iseq)?;
+            }
+            if let Some((lo, hi)) = &self.actual {
+                collated_holds(collation, lo, key, isgt, iseq)?;
+                collated_holds(collation, hi, key, isgt, iseq)?;
+            }
+        }
+        let holds = |v: &[u8]| match self.collation {
+            Some(collation) => collated_holds(collation, v, key, isgt, iseq).unwrap_or(false),
+            None => holds(v, key, isgt, iseq),
+        };
         let mut mcv_selec = 0.0;
         let mut sumcommon = 0.0;
         for (v, f) in &slots.mcv {
@@ -753,7 +778,7 @@ impl Column<'_> {
                     // `jsonb`'s, `unconverted_key`): `binfrac = 0.5`.
                     _ => (0.5, 0.0, 1.0),
                 }
-            } else if self.ordered && self.string {
+            } else if (self.ordered || self.collation.is_some()) && self.string {
                 // `convert_string_datum`: a bytewise collation's
                 // `strxfrm` is the string itself, a bound's padded to a
                 // `char(n)`'s length.
@@ -1079,6 +1104,20 @@ impl Column<'_> {
 /// Whether the comparison `v OP key` holds, `OP` being `>` / `>=` (`isgt`)
 /// or `<` / `<=`, with equality when `iseq`, over keys that order as their
 /// type does.
+/// [`holds`] under the locale collation `collation`, `v` and `key` the
+/// texts' bytes: `None` where they are not text the collation compares.
+fn collated_holds(collation: &str, v: &[u8], key: &[u8], isgt: bool, iseq: bool) -> Option<bool> {
+    use std::cmp::Ordering;
+    let (v, key) = (std::str::from_utf8(v).ok()?, std::str::from_utf8(key).ok()?);
+    let order = crate::collation::compare(collation, v, key).ok()?;
+    Some(match (isgt, iseq) {
+        (true, true) => order != Ordering::Less,
+        (true, false) => order == Ordering::Greater,
+        (false, true) => order != Ordering::Greater,
+        (false, false) => order == Ordering::Less,
+    })
+}
+
 fn holds(v: &[u8], key: &[u8], isgt: bool, iseq: bool) -> bool {
     match (isgt, iseq) {
         (true, true) => v >= key,
@@ -1567,6 +1606,7 @@ mod tests {
             string: false,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 1000.0,
@@ -1606,6 +1646,7 @@ mod tests {
             string: false,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 1000.0,
@@ -1676,6 +1717,7 @@ mod tests {
             string: true,
             c_collation: true,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 30.0,
@@ -2044,6 +2086,7 @@ mod tests {
             string: false,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: Some((int_key(1), int_key(tuples as i64))),
             pad: 0,
             tuples,
@@ -2073,6 +2116,7 @@ mod tests {
             string: false,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 300.0,
@@ -2107,6 +2151,7 @@ mod tests {
             string: true,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 2000.0,
@@ -2170,6 +2215,7 @@ mod tests {
             string: true,
             c_collation: false,
             foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 9.0,
@@ -2198,6 +2244,7 @@ mod tests {
                 string: false,
                 c_collation: false,
                 foreign_collation: false,
+                collation: None,
                 actual: None,
                 pad: 0,
                 tuples: 300.0,
@@ -2219,5 +2266,38 @@ mod tests {
         assert_eq!(rows(or_sel(&arms)), 101.0);
         assert_eq!(rows(model(&gn).null_sel(true)), 60.0);
         assert_eq!(rows(model(&gn).null_sel(false)), 240.0);
+    }
+}
+
+#[cfg(test)]
+mod collated_range_tests {
+    use super::*;
+
+    /// A range under a locale collation compares as the collation orders
+    /// (RP-1806): `'B' < 'b'` by the bytes, after it in `en-x-icu`.
+    #[test]
+    fn a_range_under_a_locale_collation_compares_as_it_orders() {
+        assert!(holds(b"B", b"b", false, false));
+        assert_eq!(
+            collated_holds("en-x-icu", b"B", b"b", false, false),
+            Some(false)
+        );
+        assert_eq!(
+            collated_holds("en-x-icu", "ä".as_bytes(), b"b", false, false),
+            Some(true)
+        );
+        assert_eq!(
+            collated_holds("en-x-icu", b"b", b"b", false, true),
+            Some(true)
+        );
+        assert_eq!(
+            collated_holds("en-x-icu", b"b", b"b", true, false),
+            Some(false)
+        );
+        // Not text: not modelled.
+        assert_eq!(
+            collated_holds("en-x-icu", &[0xff], b"b", false, false),
+            None
+        );
     }
 }
