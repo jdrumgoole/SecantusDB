@@ -307,10 +307,29 @@ pub fn scalar_slots_ordered(
         .enumerate()
         .map(|(tupno, (key, _))| (key.as_slice(), tupno))
         .collect();
-    match order {
-        None => items.sort(),
-        Some(order) => items.sort_by_cached_key(|&(key, tupno)| (order(key), tupno)),
+    // Each item's order key: the key itself, or its order under the
+    // column's collation, whose equality is the collation's -- a
+    // nondeterministic one's runs hold the values it calls equal, the
+    // first by tuple standing for them (`compare_scalars` ties on
+    // `tupno`, RP-1838).
+    let mut ranked: Vec<(Vec<u8>, &[u8], usize)> = match order {
+        None => {
+            items.sort();
+            Vec::new()
+        }
+        Some(order) => items
+            .iter()
+            .map(|&(key, tupno)| (order(key), key, tupno))
+            .collect(),
+    };
+    if order.is_some() {
+        ranked.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
+        items = ranked.iter().map(|&(_, key, tupno)| (key, tupno)).collect();
     }
+    let same = |a: usize, b: usize| match order {
+        None => items[a].0 == items[b].0,
+        Some(_) => ranked[a].0 == ranked[b].0,
+    };
     let n = items.len();
     let mut slots = Slots::default();
     if n == 0 {
@@ -322,7 +341,7 @@ pub fn scalar_slots_ordered(
     let mut i = 0;
     while i < n {
         let mut j = i;
-        while j < n && items[j].0 == items[i].0 {
+        while j < n && same(j, i) {
             xysum += j as f64 * items[j].1 as f64;
             j += 1;
         }
@@ -542,7 +561,22 @@ impl Column<'_> {
             if !self.numeric && !self.ordered && !slots.sorted && !slots.mcv_complete {
                 return None;
             }
-            match slots.mcv.iter().find(|(v, _)| v.as_slice() == key) {
+            // `var_eq_const`: the first MCV the operator calls equal, under
+            // a nondeterministic collation its equality (RP-1838).
+            let found = match self.collation {
+                Some(collation) => {
+                    let mut found = None;
+                    for mcv in &slots.mcv {
+                        if collated_order(collation, &mcv.0, key)? == std::cmp::Ordering::Equal {
+                            found = Some(mcv);
+                            break;
+                        }
+                    }
+                    found
+                }
+                None => slots.mcv.iter().find(|(v, _)| v.as_slice() == key),
+            };
+            match found {
                 Some((_, freq)) => f64::from(*freq),
                 None => {
                     let sumcommon: f64 = slots.mcv.iter().map(|(_, f)| f64::from(*f)).sum();
@@ -1108,14 +1142,30 @@ impl Column<'_> {
 /// texts' bytes: `None` where they are not text the collation compares.
 fn collated_holds(collation: &str, v: &[u8], key: &[u8], isgt: bool, iseq: bool) -> Option<bool> {
     use std::cmp::Ordering;
-    let (v, key) = (std::str::from_utf8(v).ok()?, std::str::from_utf8(key).ok()?);
-    let order = crate::collation::compare(collation, v, key).ok()?;
+    let order = collated_order(collation, v, key)?;
     Some(match (isgt, iseq) {
         (true, true) => order != Ordering::Less,
         (true, false) => order == Ordering::Greater,
         (false, true) => order != Ordering::Greater,
         (false, false) => order == Ordering::Less,
     })
+}
+
+/// `varstr_cmp` of two texts' bytes under the locale collation
+/// `collation`: a deterministic one breaks a tie by the bytes, a
+/// nondeterministic one does not (RP-1838). `None` where they are not text
+/// the collation compares.
+fn collated_order(collation: &str, a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
+    let (a, b) = (std::str::from_utf8(a).ok()?, std::str::from_utf8(b).ok()?);
+    let resolved = crate::collation::resolve(collation).ok()?;
+    if resolved.deterministic() {
+        return crate::collation::compare(collation, a, b).ok();
+    }
+    let (ka, kb) = (
+        crate::collation::sort_key(collation, a).ok()?,
+        crate::collation::sort_key(collation, b).ok()?,
+    );
+    Some(ka.cmp(&kb))
 }
 
 fn holds(v: &[u8], key: &[u8], isgt: bool, iseq: bool) -> bool {

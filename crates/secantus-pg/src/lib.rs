@@ -3598,6 +3598,55 @@ fn may_hold_wide_numeric(c: &secantus_pgcatalog::Column) -> bool {
         && (c.typmod < 4 || ((c.typmod - 4) >> 16) & 0xffff > 34)
 }
 
+/// A stored index's `sqlExpressions`, at the top or under `options`.
+pub(crate) fn stored_expressions(d: &Document) -> Vec<String> {
+    d.get_array("sqlExpressions")
+        .ok()
+        .or_else(|| {
+            d.get_document("options")
+                .ok()?
+                .get_array("sqlExpressions")
+                .ok()
+        })
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The column an index keys when its one key is that column's sort key
+/// under its own declared, nondeterministic collation (`__coll_key('c',
+/// col)`, as CREATE INDEX stores it): PostgreSQL's index over the column
+/// itself, compared under the collation (RP-1838). `None` for any other
+/// key.
+pub(crate) fn collated_key_column<'a>(
+    def: &'a TableDef,
+    expressions: &[String],
+) -> Option<&'a secantus_pgcatalog::Column> {
+    let [e] = expressions else {
+        return None;
+    };
+    let (coll, col) = e
+        .strip_prefix("__coll_key(")?
+        .strip_suffix(')')?
+        .rsplit_once(", ")?;
+    let coll = coll
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .replace("''", "'");
+    let name = match col.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => col.to_string(),
+    };
+    let column = def.column(&name)?;
+    let declared = secantus_pgplan::collation::column_collation(column)?;
+    (declared.trim_matches('"') == coll
+        && secantus_pgplan::collation::resolve(&coll).is_ok_and(|r| !r.deterministic()))
+    .then_some(column)
+}
+
 /// Whether a UNIQUE / PRIMARY KEY constraint covers a column whose equality
 /// the storage index over the stored form cannot see -- a `jsonb` (equal by
 /// value) or a nondeterministic collation -- so `check_collated_unique`
@@ -10374,10 +10423,10 @@ impl PgHandler {
         }
     }
 
-    /// The deterministic locale collation a string column compares under,
-    /// its declared one, where its keys (the text's bytes) do not order as
-    /// it compares (RP-1806): `None` for a column whose keys do, or under
-    /// a nondeterministic collation, whose equality is not the bytes'.
+    /// The locale collation a string column compares under, its declared
+    /// one, where its keys (the text's bytes) do not order as it compares
+    /// (RP-1806), nor, under a nondeterministic one, equal as it does
+    /// (RP-1838): `None` for a column whose keys do.
     pub(crate) fn column_locale_collation(&self, c: &secantus_pgcatalog::Column) -> Option<String> {
         let base = c.pg_type.trim_start_matches("pg_catalog.");
         if !matches!(base, "text" | "varchar" | "character varying") || self.column_key_order(c).1 {
@@ -10388,10 +10437,8 @@ impl PgHandler {
             return None;
         }
         let resolved = secantus_pgplan::collation::resolve(name).ok()?;
-        (resolved.is_locale()
-            && resolved.deterministic()
-            && !matches!(resolved, secantus_pgplan::collation::Resolved::Lower))
-        .then(|| name.to_string())
+        (resolved.is_locale() && !matches!(resolved, secantus_pgplan::collation::Resolved::Lower))
+            .then(|| name.to_string())
     }
 
     /// Stats keys sorted as a B-tree over their column holds them: by their
@@ -16771,6 +16818,22 @@ impl PgHandler {
 
     fn index_relations(&self) -> Vec<IndexRelation> {
         self.try_index_relations().unwrap_or_default()
+    }
+
+    /// The column the index `name` keys where its one key is that column's
+    /// sort key under its own nondeterministic collation
+    /// ([`collated_key_column`], RP-1838), by name.
+    pub(crate) fn collated_index_column(
+        &self,
+        relations: &[IndexRelation],
+        name: &str,
+    ) -> Option<String> {
+        let ix = relations
+            .iter()
+            .find(|ix| ix.name == name && ix.keys.as_slice() == [0])?;
+        let stored = self.storage.list_indexes(self.db(), &ix.table.name).ok()?;
+        let d = stored.iter().find(|d| d.get_str("name") == Ok(name))?;
+        collated_key_column(&ix.table, &stored_expressions(d)).map(|c| c.name.clone())
     }
 
     /// [`Self::index_relations`] of the one table `def`, in the same order,
@@ -24370,7 +24433,25 @@ impl PgHandler {
         let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
         match values {
             Some(values) => {
-                let s = hashagg::analyze_column_of(&values, typlen, totalrows);
+                // Under a nondeterministic collation the values it calls
+                // equal are one distinct value (`compute_scalar_stats`
+                // counts its sorted runs, RP-1838).
+                let nondeterministic = statistic::sort_collation(c).filter(|coll| {
+                    secantus_pgplan::collation::resolve(coll).is_ok_and(|r| !r.deterministic())
+                });
+                let s = match &nondeterministic {
+                    Some(coll) => {
+                        let keyed: Vec<hashagg::Sampled> = values
+                            .iter()
+                            .map(|v| {
+                                v.as_ref()
+                                    .map(|(k, w)| (statistic::collation_order(coll, k), *w))
+                            })
+                            .collect();
+                        hashagg::analyze_column_of(&keyed, typlen, totalrows)
+                    }
+                    None => hashagg::analyze_column_of(&values, typlen, totalrows),
+                };
                 entry.insert("null_frac", f64::from(s.null_frac));
                 entry.insert("distinct", f64::from(s.distinct));
                 entry.insert("width", s.width);

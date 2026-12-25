@@ -81,7 +81,7 @@ def test_a_hash_index_scan_is_never_index_only(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1838")
+@pytest.mark.backlog_fixed("RP-1838")
 def test_a_hash_index_serves_a_nondeterministic_collation(dsn: str) -> None:
     """The index hashes under the column's collation, so `t = 'A'` reads it
     and finds `'a'`; here the plan is a Seq Scan priced at nothing."""

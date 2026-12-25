@@ -108,12 +108,10 @@ pub(crate) fn sort_collation(c: &secantus_pgcatalog::Column) -> Option<String> {
         return None;
     }
     let coll = c.extra.get_str("collation").ok()?.trim_matches('"');
+    // A nondeterministic ICU collation too: its sort key carries no tie
+    // break, so values it calls equal sort, and count, as one (RP-1838).
     match collation::resolve(coll).ok()? {
-        Resolved::Libc { .. }
-        | Resolved::Icu {
-            deterministic: true,
-            ..
-        } => {}
+        Resolved::Libc { .. } | Resolved::Icu { .. } => {}
         _ => return None,
     }
     // Its locale opens (`pg_newlocale_from_collation`).
@@ -122,8 +120,9 @@ pub(crate) fn sort_collation(c: &secantus_pgcatalog::Column) -> Option<String> {
 }
 
 /// A sampled key's order under [`sort_collation`]'s `collation`: its sort
-/// key, then its bytes (`varstr_cmp`'s `strcmp` tie-break), whose bytes
-/// order as the collation compares.
+/// key, then, under a deterministic one, its bytes (`varstr_cmp`'s
+/// `strcmp` tie-break), whose bytes order as the collation compares, and
+/// are equal exactly where it calls two values equal.
 pub(crate) fn collation_order(collation: &str, key: &[u8]) -> Vec<u8> {
     secantus_pgplan::collation::sort_key(collation, &String::from_utf8_lossy(key))
         .map_or_else(|_| key.to_vec(), String::into_bytes)
