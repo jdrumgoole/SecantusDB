@@ -3437,15 +3437,6 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp1747.py::test_a_distinct_ordered_by_a_constant_is_a_hashaggregate
       Backlog-ID: RP-2072
 
-- [ ] **EXPLAIN numbers a select-list InitPlan's own min/max InitPlan
-      twice.** `explain (costs off) select a, (select max(a) from k) as x
-      from e` prints `InitPlan 1 (returns $0)` over a `Result` holding
-      another `InitPlan 1 (returns $0)`; PostgreSQL (a private 15.20
-      cluster) numbers the outer one `InitPlan 2 (returns $1)`: the
-      `build_minmax_path` InitPlan inside is planned first. Found while
-      working RP-1747.
-      Verify: tests/backlog/test_rp_found_rp1747.py::test_a_select_list_minmax_initplan_is_numbered_after_its_own
-      Backlog-ID: RP-2073
 
 - [ ] **EXPLAIN of a locking select over a FROM subquery or a view draws
       its Subquery Scan, priced at zeros.** `explain select * from (select

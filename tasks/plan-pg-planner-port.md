@@ -1242,6 +1242,31 @@ scan.** Closes RP-2138.
   `cpu_operator_cost` and the other cost settings are not read; `explain
   execute` of a prepared select is refused.
 
+**PR 46 (2026-12-26): a min/max subquery's own InitPlan is numbered
+before it.** Closes RP-2073.
+- The select-list InitPlans' numbers come from the planner, which does not
+  know a subquery's `min` / `max` becomes InitPlans of its own: that is
+  `minmax_agg_plan`'s cost comparison when the subquery is drawn. So once
+  each is drawn, `explain::renumber_subplans` moves its number, the
+  InitPlans after it and every later Param a WHERE, a select list or a
+  gating qual prints, by the InitPlans it holds beyond the planner's count
+  (`init_plans_within`), and its own subplans by those before it.
+- Plan numbers and Param numbers move apart: `preprocess_minmax_aggregates`
+  makes each aggregate's output Param once every one has its path, before
+  `add_path` compares it with the plain Aggregate, so a min/max path that
+  loses still takes a Param (`minmax_params`, counted while each InitPlan
+  is drawn). `(select max(a) from h), (select max(a) from k)` is `InitPlan
+  1 (returns $1)` there.
+- Found by its probes and fixed: a min/max InitPlan inside a later
+  select-list InitPlan was numbered from 0, not after its earlier
+  siblings (`subplan_base`).
+- Seen by its probes and left: a never-analysed table's min/max scan
+  prints `rows=1270` where PostgreSQL prints 1264 (the `IS NOT NULL`
+  selectivity, 0.995, is not applied to its rows); `min(a) + max(a)` in
+  one subquery is drawn as an Aggregate over a Seq Scan, not two
+  InitPlans; a statement's own `max(a)` beside a select-list InitPlan is
+  drawn as an Aggregate.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

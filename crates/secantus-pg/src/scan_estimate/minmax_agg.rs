@@ -20,6 +20,21 @@ use super::*;
 use secantus_pgplan::costsize::CPU_TUPLE_COST;
 use secantus_pgplan::{AggFunc, OutputCol};
 
+thread_local! {
+    /// How many output Params the min/max paths built so far took
+    /// (RP-2073): `preprocess_minmax_aggregates` makes one for each
+    /// aggregate once every one has its path, before the path competes
+    /// with the plain Aggregate, so a min/max path that loses still moves
+    /// the Params numbered after it.
+    static MINMAX_PARAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`MINMAX_PARAMS`]: a count only ever added to, read before and after
+/// drawing a plan.
+pub(crate) fn minmax_params() -> usize {
+    MINMAX_PARAMS.with(std::cell::Cell::get)
+}
+
 /// What a plain aggregate of `min`, `max` and `count` over one relation's
 /// scan is priced as.
 pub(crate) enum MinMaxPlan {
@@ -235,7 +250,9 @@ impl PgHandler {
             return Some(MinMaxPlan::Plain(scan, index, estimate));
         }
         // Each call's InitPlan, numbered after the statement's own.
-        let first = tree.init_plans.len();
+        // After the subplans numbered before this statement's own: a
+        // select-list InitPlan's earlier siblings (RP-2073).
+        let first = secantus_pgplan::subplan_base() + tree.init_plans.len();
         let mut inits = Vec::with_capacity(calls.len());
         let mut cost = 0.0;
         for (i, (func, f)) in calls.iter().enumerate() {
@@ -322,6 +339,8 @@ impl PgHandler {
             limit.subplan_name = Some(format!("InitPlan {} (returns ${n})", n + 1));
             inits.push(limit);
         }
+        // Each aggregate's output Param, whichever path wins.
+        MINMAX_PARAMS.with(|c| c.set(c.get() + calls.len()));
         // `create_minmaxagg_path`, and the InitPlans' cost on the top node
         // (`SS_charge_for_initplans`).
         let startup = cost + init_cost;

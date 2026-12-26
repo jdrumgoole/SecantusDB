@@ -50,7 +50,7 @@ def test_a_distinct_ordered_by_a_constant_is_a_hashaggregate(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2073")
+@pytest.mark.backlog_fixed("RP-2073")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -71,5 +71,6 @@ def test_a_distinct_ordered_by_a_constant_is_a_hashaggregate(
 def test_a_select_list_minmax_initplan_is_numbered_after_its_own(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """It numbers both `InitPlan 1 (returns $0)` (RP-2073)."""
+    """It numbered both `InitPlan 1 (returns $0)` (RP-2073); the other
+    shapes: `tests/backlog/test_rp_minmax_initplan_numbers.py`."""
     assert _plan(rust_pg, query) == expected
