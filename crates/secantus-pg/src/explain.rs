@@ -4972,6 +4972,74 @@ pub(crate) fn gate_scan(root: &mut PlanNode, falses: usize, scan_width: Option<i
     scan.children.push(child);
 }
 
+/// Gate a single-relation plan's scan with its pseudoconstant WHERE
+/// conjuncts (RP-2138): a `Result` directly over the scan, below any Sort,
+/// Limit, LockRows or Aggregate, printing them as its `One-Time Filter`
+/// (`create_gating_plan`). Their `cost_qual_eval` (`cost`) is a sequential
+/// or bitmap heap scan's startup and total too (`get_restriction_qual_cost`;
+/// an index scan's `extract_nonindex_conditions` skips it), so every node
+/// up to the root moves by it, unless the scan was priced with it
+/// (`charged`). The Result projects a computed select list
+/// (`projection` per row, which the scan's estimate carried), the scan
+/// returning the columns it reads; it carries the scan's estimate
+/// otherwise, and the top node's InitPlans where the scan was the top. A
+/// plan with more than one scan is left alone.
+pub(crate) fn gate_scan_qual(
+    root: &mut PlanNode,
+    filter: &str,
+    cost: f64,
+    projection: f64,
+    charged: bool,
+) {
+    fn count(n: &PlanNode) -> usize {
+        if is_scan_name(&n.name) {
+            return 1;
+        }
+        n.children.iter().map(count).sum()
+    }
+    fn shift(n: &mut PlanNode, cost: f64) {
+        if let Some(e) = n.estimate.as_mut() {
+            e.0 += cost;
+            e.1 += cost;
+        }
+    }
+    fn apply(n: &mut PlanNode, filter: &str, cost: f64, projection: f64) -> bool {
+        if is_scan_name(&n.name) {
+            shift(n, cost);
+            let mut scan = std::mem::replace(n, PlanNode::new("Result"));
+            n.estimate = scan.estimate;
+            if let Some(e) = scan.estimate.as_mut() {
+                e.1 -= projection * e.2;
+            }
+            n.init_plans = std::mem::take(&mut scan.init_plans);
+            n.details
+                .push(("One-Time Filter".into(), filter.to_string()));
+            n.children.push(scan);
+            return true;
+        }
+        for c in &mut n.children {
+            if apply(c, filter, cost, projection) {
+                shift(n, cost);
+                return true;
+            }
+        }
+        false
+    }
+    fn scan_name(n: &PlanNode) -> Option<&str> {
+        if is_scan_name(&n.name) {
+            return Some(&n.name);
+        }
+        n.children.iter().find_map(scan_name)
+    }
+    if count(root) != 1 {
+        return;
+    }
+    let charges = scan_name(root)
+        .is_some_and(|n| n.starts_with("Seq Scan on ") || n.starts_with("Bitmap Heap Scan on "));
+    let cost = if charged || !charges { 0.0 } else { cost };
+    apply(root, filter, cost, projection);
+}
+
 /// Gate the scan of one named relation with `falses` `false`
 /// pseudoconstants (RP-400): a LEFT join's nullable side whose ON made an
 /// equivalence class contradictory, as `create_gating_plan` builds it
@@ -10248,7 +10316,7 @@ pub(crate) fn attach_verbose_nested_join(
     *root = drawn;
 }
 
-fn is_scan_name(name: &str) -> bool {
+pub(crate) fn is_scan_name(name: &str) -> bool {
     name.starts_with("Seq Scan on ")
         || name.starts_with("CTE Scan on ")
         || name.starts_with("Function Scan on ")
@@ -10437,6 +10505,7 @@ mod heap_fetches_tests {
             class_ranks: Vec::new(),
             subquery_quals: Vec::new(),
             one_time_false: 0,
+            gating_qual: None,
             nullable_gate: None,
             dummy_sides: Vec::new(),
             dummy_relation: false,

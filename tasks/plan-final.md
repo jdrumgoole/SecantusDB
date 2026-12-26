@@ -536,8 +536,13 @@ A line here is a finding one platform or server session cannot fix itself
   count 0 against 1. Job 159520155450 (2026-12-24, PR #3951,
   `mdb-binary (backlog)`): RM-355's
   `test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks[True]`
-  REGRESSED, 15 interrupt checks where mongod counted 17. A rerun passes, so a count that depends on timing,
-  ours or mongod's.
+  REGRESSED, 15 interrupt checks where mongod counted 17. Run 51895202340
+  job 160445647417 (2026-12-26, PR #3977):
+  `test_yield_iterations.py::test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker[update_sorted-1]`
+  counted 187 interrupt checks where mongod counted 185. A rerun passes, so a count that depends on timing,
+  ours or mongod's. Run 51915417937 job 160510071555 (2026-12-26, PR #3979):
+  `test_yield_iterations.py::test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for`
+  counted 46 interrupt checks on the first command where mongod counted 47.
 - MongoDB server, Linux CI (`mdb-binary (live)`, 2026-12-24; found by
   the Mac's PostgreSQL session): `tests/mongod_live/test_yield_iterations.py`
   counted one fewer yield or tracker ping than mongod, a different test

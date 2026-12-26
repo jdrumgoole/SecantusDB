@@ -68,6 +68,11 @@ pub struct Analysed<'a> {
     /// expression `clause_selectivity` reads with no statistics of its own
     /// (`ExplainOptions::scan_expr_quals`); `None` where it has none.
     pub expr_quals: Option<&'a [crate::ExprQual]>,
+    /// `cost_qual_eval` of the WHERE's pseudoconstant conjuncts, taken out
+    /// of the statement planned (`ExplainOptions::gating_qual`, RP-2138):
+    /// a scan evaluates them once, at its startup, and is gated by a Result
+    /// that prints them. `None` where there are none.
+    pub gating_cost: Option<f64>,
 }
 
 /// Plan `select`, which [`super::routes`] took, over the catalog's picture
@@ -204,6 +209,7 @@ pub fn plan_select(
         tuple_fraction: 1.0,
         settings,
         one_time_false,
+        gated: analysed.gating_cost.is_some(),
         ..PlannerInfo::default()
     };
     info.quals = clauses
@@ -337,6 +343,10 @@ pub fn plan_select(
     let colsel = |f: &str| ColSel::Given(index_sel(f).unwrap_or(1.0));
 
     // `set_plain_rel_pathlist`: the scans, each kept or not by `add_path`.
+    // A pseudoconstant qual is evaluated once, at a sequential or bitmap
+    // heap scan's startup (`cost_qual_eval_walker`'s `pseudoconstant`
+    // RestrictInfo); an index scan charges none (RP-2138).
+    let pseudo = analysed.gating_cost.unwrap_or(0.0);
     let common = |cost: (f64, f64), pathkeys: Vec<PathKey>| PathCommon {
         parent: relid_set(RELID),
         rows,
@@ -373,7 +383,7 @@ pub fn plan_select(
         Path::SeqScan(common(
             disabled(
                 settings.enable_seqscan,
-                costsize::seq_scan_path(&rel, &quals),
+                costsize::seq_scan_path_gated(&rel, &quals, pseudo),
             ),
             Vec::new(),
         )),
@@ -532,7 +542,7 @@ pub fn plan_select(
             .find(|(p, _)| *p == pick)
             .map(|(_, n)| n.clone())
             .ok_or_else(|| unmodelled("a BitmapAnd"))?;
-        let cost = costsize::bitmap_heap(&rel, &pick, &quals);
+        let cost = costsize::bitmap_heap_gated(&rel, &pick, &quals, pseudo);
         add_path(
             &mut pathlist,
             Path::BitmapHeapScan {
@@ -1046,7 +1056,7 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
     // Result with the scan's own costs and size.
     match path {
         Path::SeqScan(_) | Path::IndexScan { .. } | Path::BitmapHeapScan { .. }
-            if info.one_time_false =>
+            if info.one_time_false || info.gated =>
         {
             let costs = match &plan {
                 Plan::SeqScan { costs, .. }
@@ -1057,7 +1067,7 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
             Plan::Result {
                 costs,
                 one_time_filter: Vec::new(),
-                one_time_false: true,
+                one_time_false: info.one_time_false,
                 input: Some(Box::new(plan)),
             }
         }
@@ -1345,6 +1355,7 @@ mod tests {
             &s,
             Analysed {
                 one_time_false: 1,
+                gating_cost: None,
                 ..Analysed::default()
             },
             &Never::new(),

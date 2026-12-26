@@ -235,6 +235,7 @@ impl PgHandler {
                 dummy_relation: options.dummy_relation,
                 in_lengths: &options.scan_in_lengths,
                 expr_quals: options.scan_expr_quals.as_deref(),
+                gating_cost: options.gating_qual.as_ref().map(|(_, cost)| *cost),
             },
             &ServerCatalog::new(self),
             &|field: &str, regex: &str, insensitive: bool, negated: bool| {
@@ -341,6 +342,16 @@ fn draw_planned(
             format!("({})", vec!["false"; options.one_time_false].join(" AND "))
         };
         gate.details.push(("One-Time Filter".into(), filter));
+    }
+    // The WHERE's pseudoconstant conjuncts (RP-2138), as the analysis
+    // printed them.
+    if let Some((filter, _)) = &options.gating_qual {
+        if options.one_time_false > 0 {
+            return None;
+        }
+        let gate = find_result(&mut tree)?;
+        gate.details
+            .push(("One-Time Filter".into(), filter.clone()));
     }
     Some(tree)
 }

@@ -519,7 +519,19 @@ fn bitmap_heap_cost(
 /// `sel` of the rows: the heap pages fetched, nearer sequential the more
 /// of them, and every qual rechecked on each row.
 fn bitmap_heap_from(rel: &Rel, startup: f64, sel: f64, quals: &[(String, Qual)]) -> (f64, f64) {
-    let startup = startup + qual_startup(quals.iter().map(|(_, q)| q));
+    bitmap_heap_gated_from(rel, startup, sel, quals, 0.0)
+}
+
+/// [`bitmap_heap_from`] with `pseudo`, a pseudoconstant qual's
+/// `cost_qual_eval`, in the quals' startup (RP-2138).
+fn bitmap_heap_gated_from(
+    rel: &Rel,
+    startup: f64,
+    sel: f64,
+    quals: &[(String, Qual)],
+    pseudo: f64,
+) -> (f64, f64) {
+    let startup = startup + (qual_startup(quals.iter().map(|(_, q)| q)) + pseudo);
     let tuples_fetched = clamp_row_est(sel * rel.tuples);
     let t = if rel.pages > 1.0 { rel.pages } else { 1.0 };
     let pages = index_pages_fetched(tuples_fetched, rel.pages);
@@ -890,7 +902,15 @@ pub fn seq_scan(rel: &Rel, quals: &[(String, Qual)]) -> f64 {
 
 /// `cost_seqscan`: `(startup, total)`, the quals' startup first.
 pub fn seq_scan_path(rel: &Rel, quals: &[(String, Qual)]) -> (f64, f64) {
-    let startup = qual_startup(quals.iter().map(|(_, q)| q));
+    seq_scan_path_gated(rel, quals, 0.0)
+}
+
+/// [`seq_scan_path`] where the WHERE's pseudoconstant conjuncts cost
+/// `pseudo`: `cost_seqscan` charges them once, in its startup, before the
+/// run (RP-2138). An index scan charges none (`extract_nonindex_conditions`
+/// skips a pseudoconstant).
+pub fn seq_scan_path_gated(rel: &Rel, quals: &[(String, Qual)], pseudo: f64) -> (f64, f64) {
+    let startup = qual_startup(quals.iter().map(|(_, q)| q)) + pseudo;
     (
         startup,
         startup
@@ -1124,6 +1144,18 @@ pub fn bitmap_or_path(arms: &[BitmapPath], clause: usize) -> BitmapPath {
 /// `cost_bitmap_heap_scan` over `path`: `(startup, total)`.
 pub fn bitmap_heap(rel: &Rel, path: &BitmapPath, quals: &[(String, Qual)]) -> (f64, f64) {
     bitmap_heap_from(rel, path.cost, path.selectivity, quals)
+}
+
+/// [`bitmap_heap`] where the WHERE's pseudoconstant conjuncts cost
+/// `pseudo`, which `cost_bitmap_heap_scan` charges once, at startup
+/// (`get_restriction_qual_cost`, RP-2138).
+pub fn bitmap_heap_gated(
+    rel: &Rel,
+    path: &BitmapPath,
+    quals: &[(String, Qual)],
+    pseudo: f64,
+) -> (f64, f64) {
+    bitmap_heap_gated_from(rel, path.cost, path.selectivity, quals, pseudo)
 }
 
 /// `choose_bitmap_and`: of paths reading the same clauses the cheaper (the

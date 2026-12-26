@@ -4431,6 +4431,12 @@ pub struct ExplainOptions {
     /// class generates, which gate the scan as a `Result`'s
     /// `One-Time Filter` (RP-350). Zero when there are none.
     pub one_time_false: usize,
+    /// A one-relation select's WHERE conjuncts that read no column and
+    /// call nothing volatile (`is_pseudo_constant_clause`, RP-2138): the
+    /// gating qual `create_gating_plan` puts on a `Result` over the scan,
+    /// as its `One-Time Filter` prints it, and its `cost_qual_eval`, which
+    /// the scan's startup and total carry. The WHERE planned is the rest.
+    pub gating_qual: Option<(String, f64)>,
     /// A LEFT join whose ON equates a column of its nullable side to two or
     /// more distinct constants: that side's name and how many `false`
     /// pseudoconstants gate its scan as a `Result` (RP-400).
@@ -15450,6 +15456,7 @@ fn plan_explain_statement_options(
         class_ranks: Vec::new(),
         subquery_quals: Vec::new(),
         one_time_false: 0,
+        gating_qual: None,
         nullable_gate: None,
         dummy_sides: Vec::new(),
         dummy_relation: false,
@@ -15713,6 +15720,10 @@ fn plan_explain_statement_options(
     // executes as written.
     if !options.analyze && !options.dummy_relation && join_const_contradiction(&query, lookup) {
         options.dummy_relation = true;
+    }
+    // A conjunct reading no column gates the scan (RP-2138).
+    if !options.analyze && !options.dummy_relation {
+        options.gating_qual = split_gating_quals(&mut query);
     }
     if !options.analyze && !options.dummy_relation {
         if let Some(n) = equivclass::reduce_const_classes(&mut query, lookup) {
@@ -23243,9 +23254,24 @@ fn one_time_qual_cost(n: &pg_query::protobuf::Node) -> Option<f64> {
     const OPS: &[&str] = &[
         "+", "-", "*", "/", "%", "=", "<>", "!=", "<", "<=", ">", ">=",
     ];
-    const STABLE_CALLS: &[&str] = &["current_setting", "current_database", "pg_backend_pid"];
+    // Each `procost` 1 and not volatile.
+    const STABLE_CALLS: &[&str] = &[
+        "current_setting",
+        "current_database",
+        "pg_backend_pid",
+        "now",
+        "statement_timestamp",
+        "transaction_timestamp",
+        "current_schema",
+    ];
     fn walk(n: &pg_query::protobuf::Node) -> Option<f64> {
-        if folds_to_constant(n) {
+        // An InitPlan's output parameter costs nothing to read; an
+        // expression over one is evaluated, however its marker folds
+        // (RP-2138).
+        if initplan::init_plan_param(n).is_some() {
+            return Some(0.0);
+        }
+        if folds_to_constant(n) && !initplan::reads_init_plan(n) {
             return Some(0.0);
         }
         let op = crate::costsize::CPU_OPERATOR_COST;
@@ -23280,13 +23306,73 @@ fn one_time_qual_cost(n: &pg_query::protobuf::Node) -> Option<f64> {
                 }
                 Some(op + f.args.iter().map(walk).sum::<Option<f64>>()?)
             }
+            // `IS [NOT] NULL` costs nothing of its own (RP-2138).
+            N::NullTest(t) => walk(t.arg.as_deref()?),
+            // `CURRENT_USER`, `CURRENT_DATE`: `cpu_operator_cost` each.
+            N::SqlvalueFunction(_) => Some(op),
             _ => None,
         }
     }
-    if folds_to_constant(n) {
+    if folds_to_constant(n) && !initplan::reads_init_plan(n) {
         return None;
     }
     walk(n)
+}
+
+/// The conjuncts of a one-relation select's WHERE that are pseudoconstant
+/// (`is_pseudo_constant_clause`: no column, no volatile call, no subquery
+/// but an InitPlan's output), taken out of it as the gating qual
+/// `create_gating_plan` puts on a `Result` over the relation's scan
+/// (RP-2138): its text as the `One-Time Filter` prints it, and its
+/// `cost_qual_eval` ([`one_time_qual_cost`]), which `cost_seqscan` and the
+/// other scans charge as startup (`get_restriction_qual_cost` counts a
+/// pseudoconstant clause too). The relation's estimate does not count
+/// them (`clause_selectivity` skips a pseudoconstant). `None`, and the
+/// WHERE untouched, where no conjunct is one or one's cost is not
+/// modelled.
+fn split_gating_quals(query: &mut N) -> Option<(String, f64)> {
+    let N::SelectStmt(s) = query else {
+        return None;
+    };
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 || s.with_clause.is_some() {
+        return None;
+    }
+    let [item] = s.from_clause.as_slice() else {
+        return None;
+    };
+    if !matches!(item.node, Some(N::RangeVar(_) | N::RangeFunction(_))) {
+        return None;
+    }
+    let w = s.where_clause.as_deref()?;
+    let mut args = Vec::new();
+    subquery_pullup::and_args(w.clone(), &mut args);
+    let (mut gating, mut kept) = (Vec::new(), Vec::new());
+    let mut cost = 0.0;
+    for a in args {
+        if correlated::pseudoconstant(&a) {
+            cost += one_time_qual_cost(&a)?;
+            gating.push(a);
+        } else {
+            kept.push(a);
+        }
+    }
+    if gating.is_empty() {
+        return None;
+    }
+    let and = |mut args: Vec<pg_query::protobuf::Node>| match args.len() {
+        1 => args.pop().expect("one"),
+        _ => pg_query::protobuf::Node {
+            node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                xpr: None,
+                boolop: pg_query::protobuf::BoolExprType::AndExpr as i32,
+                args,
+                location: -1,
+            }))),
+        },
+    };
+    let text = ruleutils::explain_one_time_qual(&and(gating))?;
+    s.where_clause = (!kept.is_empty()).then(|| Box::new(and(kept)));
+    Some((text, cost))
 }
 
 fn constant_where(w: &pg_query::protobuf::Node, params: &[Bson]) -> Result<bool> {
