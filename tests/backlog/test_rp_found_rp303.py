@@ -418,7 +418,7 @@ def test_a_qual_reading_no_column_gates_the_scan(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2139")
+@pytest.mark.backlog_fixed("RP-2139")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -440,7 +440,7 @@ def test_a_qual_reading_no_column_gates_the_scan(
 def test_a_function_column_equated_with_a_constant_sorts_nothing(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """A `Sort` by `g` is drawn over the scan (RP-2139); the pathkey is
+    """A `Sort` by `g` was drawn over the scan (RP-2139); the pathkey is
     redundant (`pathkey_is_redundant`)."""
     assert _plan(rust_pg, query) == expected
 

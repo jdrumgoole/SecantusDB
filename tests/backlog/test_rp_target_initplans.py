@@ -887,18 +887,256 @@ def test_rows_ordered_beside_a_constant_key(
     assert _rows(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2094")
+# A column the WHERE sets equal to an InitPlan's output (RP-440) is in an
+# equivalence class with its Param, a pseudoconstant (`ec_has_const`), where
+# the equality is of the column's operator family: its pathkey is redundant
+# (`pathkey_is_redundant`), so the Sort is by the other keys, or gone, under
+# a DISTINCT or a WITH TIES too, the column a resjunk entry of the scan
+# still. An equality that casts the column (`a = (select 2.5)`) or an
+# inequality leaves it.
+@pytest.mark.backlog_fixed("RP-2094")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
         (
-            "explain (costs off) select a from e where a = (select 1) order by a limit 2",
+            "explain select a from e where a = (select 1) order by a limit 2",
             [
-                "Limit",
+                "Limit  (cost=0.01..17.51 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a, b from e where a = (select 1) order by a, b",
+            [
+                "Sort  (cost=17.52..17.53 rows=1 width=7)",
+                "  Sort Key: e.b",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a, b from e where a = (select 1) order by a desc, b desc",
+            [
+                "Sort  (cost=17.52..17.53 rows=1 width=7)",
+                "  Sort Key: e.b DESC",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1) order by a",
+            [
+                "Seq Scan on e  (cost=0.01..17.51 rows=1 width=4)",
+                "  Filter: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select b from e where a = (select 1) order by a",
+            [
+                "Seq Scan on e  (cost=0.01..17.51 rows=1 width=7)",
+                "  Filter: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select a from e x where x.a = (select 1) order by x.a",
+            [
+                "Seq Scan on e x  (cost=0.01..17.51 rows=1 width=4)",
+                "  Filter: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select a from e where (select 1) = a order by a desc nulls last",
+            [
+                "Seq Scan on e  (cost=0.01..17.51 rows=1 width=4)",
+                "  Filter: ($0 = a)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1::bigint) order by a",
+            [
+                "Seq Scan on e  (cost=0.01..17.51 rows=1 width=4)",
+                "  Filter: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=8)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1::int2) order by a",
+            [
+                "Seq Scan on e  (cost=0.01..17.51 rows=1 width=4)",
+                "  Filter: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=2)",
+            ],
+        ),
+        (
+            "explain select b from e where b = (select 'v3'::text) order by b",
+            [
+                "Seq Scan on e  (cost=0.01..17.51 rows=100 width=3)",
+                "  Filter: (b = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+            ],
+        ),
+        (
+            "explain (costs off) select b from e where b = (select 'v3') order by b, a",
+            [
+                "Sort",
+                "  Sort Key: e.a",
                 "  InitPlan 1 (returns $0)",
                 "    ->  Result",
                 "  ->  Seq Scan on e",
+                "        Filter: (b = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 2.5) order by a",
+            [
+                "Sort  (cost=20.07..20.08 rows=5 width=4)",
+                "  Sort Key: e.a",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=32)",
+                "  ->  Seq Scan on e  (cost=0.00..20.00 rows=5 width=4)",
+                "        Filter: ((a)::numeric = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1) and b = 'v1' order by a, b",
+            [
+                "Seq Scan on e  (cost=0.01..20.01 rows=1 width=7)",
+                "  Filter: ((a = $0) AND (b = 'v1'::text))",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select a, b from e where a = (select 1) order by b, a",
+            [
+                "Sort  (cost=17.52..17.53 rows=1 width=7)",
+                "  Sort Key: e.b",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
                 "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select distinct a from e where a = (select 1) order by a",
+            [
+                "Result  (cost=0.01..17.51 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Unique  (cost=0.00..17.50 rows=1 width=4)",
+                "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+                "              Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1) order by a fetch first 2 rows with ties",
+            [
+                "Limit  (cost=0.01..17.51 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1) order by a for update",
+            [
+                "LockRows  (cost=0.01..17.52 rows=1 width=10)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=10)",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1) order by a limit 3 for update",
+            [
+                "Limit  (cost=0.01..17.52 rows=1 width=10)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  LockRows  (cost=0.00..17.51 rows=1 width=10)",
+                "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=10)",
+                "              Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a from e where a = (select 1) order by a offset 1",
+            [
+                "Limit  (cost=17.51..17.51 rows=1 width=4)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=4)",
+                "        Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a, b from e where a > (select 1) order by a",
+            [
+                "Sort  (cost=31.46..32.29 rows=333 width=7)",
+                "  Sort Key: e.a",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Seq Scan on e  (cost=0.00..17.50 rows=333 width=7)",
+                "        Filter: (a > $0)",
+            ],
+        ),
+        (
+            "explain select a from h where a = (select 1) order by a",
+            [
+                "Seq Scan on h  (cost=0.01..0.01 rows=1 width=8)",
+                "  Filter: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select a from u where a = (select 2) order by a",
+            [
+                "Index Only Scan using u_a on u  (cost=0.29..8.30 rows=1 width=4)",
+                "  Index Cond: (a = $0)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+            ],
+        ),
+        (
+            "explain select a, b from e where a = (select 1) order by a, b limit 3",
+            [
+                "Limit  (cost=17.52..17.53 rows=1 width=7)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  ->  Sort  (cost=17.51..17.52 rows=1 width=7)",
+                "        Sort Key: e.b",
+                "        ->  Seq Scan on e  (cost=0.00..17.50 rows=1 width=7)",
+                "              Filter: (a = $0)",
+            ],
+        ),
+        (
+            "explain select a, (select 2) from e where a = (select 1) order by a",
+            [
+                "Seq Scan on e  (cost=0.02..17.52 rows=1 width=8)",
+                "  Filter: (a = $1)",
+                "  InitPlan 1 (returns $0)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
+                "  InitPlan 2 (returns $1)",
+                "    ->  Result  (cost=0.00..0.01 rows=1 width=4)",
             ],
         ),
     ],
@@ -906,8 +1144,30 @@ def test_rows_ordered_beside_a_constant_key(
 def test_an_order_by_a_column_equated_with_an_initplan_sorts_nothing(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """It prints a `Sort` by `e.a` under the Limit (RP-2094)."""
+    """It printed a `Sort` by `e.a` under the Limit (RP-2094)."""
     assert _plan(rust_pg, query) == expected
+
+
+@pytest.mark.backlog_fixed("RP-2094")
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("select a, b from e where a = (select 7) order by a, b desc", [(7, "v7")]),
+        ("select a, b from e where a = (select 7) order by a limit 2", [(7, "v7")]),
+        ("select b from e where a = (select 7) order by a", [("v7",)]),
+        ("select distinct a from e where a = (select 7) order by a", [(7,)]),
+        ("select a from e where a = (select 7) order by a fetch first 1 rows with ties", [(7,)]),
+        (
+            "select a, b from e where b = (select 'v3'::text) order by b, a limit 3",
+            [(3, "v3"), (13, "v3"), (23, "v3")],
+        ),
+    ],
+)
+def test_rows_ordered_beside_a_column_equated_with_an_initplan(
+    query: str, expected: list[tuple[Any, ...]], rust_pg: Any
+) -> None:
+    """The rows keep the other keys' order with the fixed column's dropped."""
+    assert _rows(rust_pg, query) == expected
 
 
 @pytest.mark.backlog_fixed("RP-1748")

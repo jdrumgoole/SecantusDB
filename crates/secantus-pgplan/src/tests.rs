@@ -9641,3 +9641,38 @@ fn an_in_list_of_arrays_is_rewritten_as_its_or() {
         other => panic!("a scalar list stays a list: {other:?}"),
     }
 }
+
+/// A series column its WHERE equates with a constant of its btree operator
+/// family is a redundant pathkey, so the select sorts by nothing; a
+/// `numeric` constant joins no class and sorts still (RP-2139).
+#[test]
+fn a_series_column_fixed_by_a_constant_sorts_nothing() {
+    let order = |sql: &str| match plan_ok(sql) {
+        Statement::Select(s) => s.order.len(),
+        other => panic!("not a Select: {other:?}"),
+    };
+    assert_eq!(
+        order("select * from generate_series(1,3) g where g = 2 order by g desc"),
+        0
+    );
+    assert_eq!(
+        order("select * from generate_series(1,3) g where 2 = g and g > 0 order by g"),
+        0
+    );
+    assert_eq!(
+        order("select * from generate_series(1,3) g where g = 2.5 order by g"),
+        1
+    );
+    assert_eq!(
+        order("select * from generate_series(1,3) g where g > 2 order by g"),
+        1
+    );
+    assert_eq!(
+        order("select * from unnest(array[1,2]) u where u = 2 order by u"),
+        0
+    );
+    assert_eq!(
+        order("select * from unnest(array[1,2]) u where u > 1 order by u"),
+        1
+    );
+}
