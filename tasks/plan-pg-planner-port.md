@@ -1316,6 +1316,29 @@ Closes RP-2063.
   one; a table's `a = (select 1 limit 1)` is not an InitPlan (RP-440
   lifts constant subqueries only).
 
+**PR 49 (2026-12-26): a constant ORDER BY key under WITH TIES is no
+Sort.** Closes RP-2071.
+- `make_pathkeys_for_sortclauses` drops a pseudoconstant key's pathkey
+  (`pathkey_is_redundant`, `ec_has_const`) whatever the LIMIT; the planner
+  and the plain plan's Sort Key now drop it under WITH TIES too (a
+  DISTINCT still keeps it, RP-2072). The Limit finds its ties by the whole
+  sort clause (`create_limit_plan`'s `uniqColIdx`, from
+  `parse->sortClause`): a pseudoconstant key is equal on every row, so the
+  executor's tie test over the keys kept finds the same rows, and with
+  none kept every row ties.
+- Found by its probes and fixed: under VERBOSE a Limit straight over the
+  scan printed a constant output as `(1)`, as the Sort and Limit over a
+  scan always had. `set_dummy_tlist_references` keeps a Const entry as
+  the Const, not a Var over the scan's entry, so it prints as itself
+  (`VerboseScan::constants`, from `folds_to_constant`). An InitPlan's
+  output parameter is a Param, not a Const, however its marker folds:
+  above the scan it still prints `($0)`, and `(($0 + 1))` for an
+  expression over it (`reads_init_plan`; the first cut printed both bare,
+  which the targeted run caught in `test_rp_target_initplans.py`).
+- Seen by its probes and left: a WITH TIES Limit is drawn unpriced
+  (zeros) with or without a constant key; a scan's `1 + 1` output prints
+  unfolded, where PostgreSQL prints `2`.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
