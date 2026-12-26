@@ -23223,7 +23223,7 @@ fn series_where(
 /// NULL` and the built-in comparison and arithmetic operators, all
 /// immutable. A function call (`now()`, stable) or anything else may stay
 /// unfolded in PostgreSQL's plan, so it is not claimed.
-fn folds_to_constant(n: &pg_query::protobuf::Node) -> bool {
+pub(crate) fn folds_to_constant(n: &pg_query::protobuf::Node) -> bool {
     use pg_query::protobuf::AExprKind;
     const OPS: &[&str] = &[
         "+", "-", "*", "/", "%", "=", "<>", "!=", "<", "<=", ">", ">=",
@@ -35490,9 +35490,13 @@ fn plan_select_rest(
     // by x`, `order by 2` over `select a, 1`) is a pseudoconstant pathkey,
     // which `make_pathkeys_for_sortclauses` drops (`pathkey_is_redundant`,
     // `ec_has_const`): PostgreSQL sorts by the other keys, or not at all
-    // (RP-1747). WITH TIES compares the rows by every key, and a DISTINCT
-    // sorts by its own, so those keep it.
-    let drops_constant_keys = !with_ties(s) && s.distinct_clause.is_empty();
+    // (RP-1747). A DISTINCT sorts by its own, so it keeps it. WITH TIES
+    // drops it too (RP-2071): its Limit finds the ties by the whole sort
+    // clause (`create_limit_plan`'s `uniqColIdx`, from `parse->sortClause`,
+    // not the pathkeys), and a pseudoconstant key is equal on every row, so
+    // comparing by the keys kept finds the same ties; with none kept, every
+    // row ties.
+    let drops_constant_keys = s.distinct_clause.is_empty();
     // A literal, a select list InitPlan's output parameter (RP-1332), or
     // any other expression that reads nothing of the row and is not
     // volatile (`now()`, `1 + 1`).

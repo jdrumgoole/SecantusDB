@@ -8609,11 +8609,13 @@ pub(crate) fn attach_verbose(
         }
     }
     // A node above the scan references each entry the scan computed, and
-    // prints it parenthesised.
+    // prints it parenthesised; a Const it keeps as itself
+    // (`set_dummy_tlist_references`, RP-2071).
     let mut above: Vec<String> = output
         .iter()
-        .map(|(u, p)| {
-            if v.columns.contains(u) {
+        .enumerate()
+        .map(|(i, (u, p))| {
+            if v.columns.contains(u) || v.constants.get(i).copied().unwrap_or(false) {
                 p.clone()
             } else {
                 format!("({p})")
