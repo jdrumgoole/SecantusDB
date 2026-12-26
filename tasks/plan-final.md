@@ -468,9 +468,11 @@ it left, and the PostgreSQL server's turn.
   `.zip` and `.tar.gz` built by Actions (run 51942706583). The published
   `.zip` matched its `.sha256` on the Windows machine, the binary reports
   the release commit's `crates/` tree, and it served psycopg a smoke
-  (priced EXPLAIN, COPY, a temporary view). Left: its crates, which wait
-  on the MongoDB line's (Hand-offs), then the site's tag and post
-  (branch `website-pg-0.1.0-beta.22`), and the wheel (W8).
+  (priced EXPLAIN, COPY, a temporary view). Its crates are on crates.io: they waited on
+  the MongoDB line's beta.200 crates, whose publish had stopped at the new
+  `secantus-admin` crate until an owner created it by hand. The site's tag
+  and post are on `main`. Left: `invoke deploy` from a Mac (the Windows
+  machine has no AWS state), and the wheel (W8).
 - **W5. RP-2116:** done (2026-12-24). Ordering under a libc collation was
   refused on Windows (Joe, 2026-12-11: refuse now, build the comparator
   later). PostgreSQL compares with `_wcscoll_l`, which is
@@ -503,17 +505,6 @@ it left, and the PostgreSQL server's turn.
 A line here is a finding one platform or server session cannot fix itself
 (rule 3): platform, reproduction, who found it.
 
-- MongoDB line, crates.io (found by the Windows PostgreSQL session,
-  2026-12-26): the `secantusdb-v0.5.3-beta.200` crate publish (run
-  50892278815) stopped at `secantus-admin`, a new crate: "Trusted
-  Publishing tokens do not support creating new crates. Publish the crate
-  manually, first". The crates after it in the order never went up:
-  crates.io has `secantus-storage` and `secantus-mdb` at beta.199. So
-  `secantusd-pg-v0.1.0-beta.22`'s publish (run 51942706594) refused:
-  "the pg line depends on crates not on crates.io yet: secantus-storage
-  0.5.3-beta.200". An owner publishes `secantus-admin` once by hand;
-  then re-run 50892278815, then 51942706594 (the script skips what is
-  already published).
 
 - MongoDB, Linux, C gauge (validate dispatch 50558949157, 2026-12-20; found
   by the Mac's PostgreSQL session): `/command_monitoring/legacy/find`, a
