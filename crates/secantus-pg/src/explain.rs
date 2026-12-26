@@ -8574,6 +8574,22 @@ pub(crate) fn attach_verbose(
         }
         keys.push(col.to_string());
     }
+    // A dropped pseudoconstant key is a resjunk entry still, in its ORDER
+    // BY place among the others (RP-2061).
+    if !v.junk_keys.is_empty() {
+        for (u, _) in &v.junk_keys {
+            if !keys.contains(u) {
+                keys.push(u.clone());
+            }
+        }
+        let place = |k: &String| {
+            v.order_entries
+                .iter()
+                .position(|e| e == k)
+                .unwrap_or(usize::MAX)
+        };
+        keys.sort_by_key(place);
+    }
     if !is_scan_name(&n.name)
         || !(n.children.is_empty() || over_one_bitmap_index(n))
         || !n.name.ends_with(&plain)
@@ -8615,7 +8631,8 @@ pub(crate) fn attach_verbose(
         .iter()
         .enumerate()
         .map(|(i, (u, p))| {
-            if v.columns.contains(u) || v.constants.get(i).copied().unwrap_or(false) {
+            let junk_const = v.junk_keys.iter().any(|(k, c)| k == u && *c);
+            if v.columns.contains(u) || v.constants.get(i).copied().unwrap_or(false) || junk_const {
                 p.clone()
             } else {
                 format!("({p})")

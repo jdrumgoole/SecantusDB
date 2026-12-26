@@ -260,6 +260,22 @@ fn a_constant_order_key_is_dropped() {
     assert!(!fields("SELECT DISTINCT id, 1 AS x FROM t ORDER BY x").is_empty());
 }
 
+/// A dropped pseudoconstant key no select-list entry equals is a resjunk
+/// entry still, which the scan computes (RP-2061).
+#[test]
+fn a_dropped_constant_key_is_a_resjunk_entry() {
+    let junk = |sql: &str| match plan_ok(sql) {
+        Statement::Select(s) => s.junk_keys.len(),
+        other => panic!("wrong statement: {other:?}"),
+    };
+    assert_eq!(junk("SELECT id FROM t ORDER BY 1 + 1"), 1);
+    assert_eq!(junk("SELECT id FROM t ORDER BY now(), n"), 1);
+    assert_eq!(junk("SELECT id, 1 + 1 FROM t ORDER BY 1 + 1"), 0);
+    assert_eq!(junk("SELECT id, 1 FROM t ORDER BY 2"), 0);
+    assert_eq!(junk("SELECT id, 1 AS x FROM t ORDER BY x"), 0);
+    assert_eq!(junk("SELECT id FROM t ORDER BY n + 1"), 0);
+}
+
 #[test]
 fn explicit_nulls_placement_overrides_the_direction_default() {
     match plan_ok("SELECT id FROM t ORDER BY n ASC NULLS FIRST") {

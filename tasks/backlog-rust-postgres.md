@@ -3392,17 +3392,6 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_a_correlated_select_list_subquery_is_a_subplan
       Backlog-ID: RP-2060
 
-- [ ] **EXPLAIN of an ORDER BY a scalar subquery sorts by it.** `explain
-      (costs off) select a from e order by (select 1)` prints `Sort` with
-      `Sort Key: (( SELECT 1))` over the scan; PostgreSQL (a private 15.20
-      cluster) makes the subquery an InitPlan and sorts nothing: the key is
-      its output parameter, a pseudoconstant `make_pathkeys_for_sortclauses`
-      drops, so it prints `Seq Scan on e` over `InitPlan 1 (returns $0)`.
-      Only the select list's sublinks are lifted (`initplan::lift_targets`).
-      Found while working RP-1743.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
-      Backlog-ID: RP-2061
-
 - [ ] **EXPLAIN draws a DISTINCT ordered by a constant as Unique over a
       Sort.** `explain (costs off) select distinct a, 1 as x from e order
       by x` prints `Unique` over `Sort` with `Sort Key: (1), a`; PostgreSQL

@@ -1312,6 +1312,36 @@ Sort.** Closes RP-2071.
   `$0` above the scan prints bare, where PostgreSQL prints `($0)`; a scan's
   `1 + 1` output prints unfolded, where PostgreSQL prints `2`.
 
+**PR 50 (2026-12-26): an ORDER BY a scalar subquery is an InitPlan.**
+Closes RP-2061.
+- An ORDER BY key matching no select-list entry is a resjunk target entry
+  (`findTargetlistEntrySQL99`), and `SS_process_sublinks` runs over the
+  whole target list, so `initplan::lift_targets` now lifts a key's
+  uncorrelated sublinks after the select list's and before the WHERE's.
+  A key matching a written target takes that target's lifted form. The
+  key is the InitPlan's Param, a pseudoconstant whose pathkey
+  `make_pathkeys_for_sortclauses` drops.
+- The resjunk entry stays in the target list when its pathkey is dropped:
+  `Select::junk_keys` carries it into the scan's width and cost
+  (`target_cost`), and `VerboseScan::junk_keys` into its VERBOSE Output,
+  in sort-clause order. The ported optimizer declines such a plan
+  (ComputedOrder) until it carries resjunk entries itself.
+- Found by its probes and fixed: a key like `(select true) and false`
+  simplified to a bare constant and was refused as "non-integer constant
+  in ORDER BY" (it is kept as a `bool` cast, as the select list's are);
+  `same_expression` took the `$0` and `$1` markers for one expression (it
+  now compares their Param numbers); a dropped constant key such as
+  `1 + 1` or `now()` (RP-1747's) was missing from the width and the
+  VERBOSE Output.
+- Seen by its probes and left: a correlated ORDER BY subquery is not a
+  SubPlan, and its Sort Key prints an internal name, `__order0`, where
+  PostgreSQL prints `((SubPlan 1))` over the SubPlan (the same before this
+  change; RP-2060's mechanism, slice 5); under VERBOSE an
+  InitPlan's `$n` above the scan prints bare, where PostgreSQL prints
+  `($n)`, for a select-list `(select 1)` too; a target `now()` is not
+  charged its per-row cost (15.00 against PostgreSQL's 17.50); a scan's
+  `1 + 1` output prints unfolded.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

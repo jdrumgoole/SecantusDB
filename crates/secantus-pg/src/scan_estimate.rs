@@ -4570,6 +4570,7 @@ impl PgHandler {
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
             order_targets: Vec::new(),
+            junk_keys: Vec::new(),
         }
     }
 
@@ -12720,8 +12721,18 @@ pub(crate) fn const_entry_width(e: &secantus_pgplan::ColumnExpr) -> Option<i64> 
 pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Vec<String>)> {
     use secantus_pgplan::ColumnExpr;
     let (mut cost, mut width, mut fields) = (0.0, 0, Vec::new());
-    for (i, (_, field)) in sel.columns.iter().enumerate() {
-        match sel.casts.get(i).and_then(Option::as_ref) {
+    // The select list, then each resjunk entry a dropped pseudoconstant
+    // ORDER BY key still is (`Select::junk_keys`, RP-2061): the scan
+    // computes it, and its width counts.
+    let entries = sel
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, field))| (sel.casts.get(i).and_then(Option::as_ref), field.as_str()))
+        .chain(sel.junk_keys.iter().map(|e| (Some(e), "")));
+    for (entry, field) in entries {
+        let field = field.to_string();
+        match entry {
             None => fields.push(field.clone()),
             Some(ColumnExpr::Const { result_type, .. }) => {
                 width += type_width(result_type, -1);

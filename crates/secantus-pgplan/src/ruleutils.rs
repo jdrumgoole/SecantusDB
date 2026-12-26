@@ -11037,6 +11037,14 @@ pub struct VerboseScan {
     /// a Const, which a node above the scan keeps as itself rather than a
     /// Var over the scan's entry (`set_dummy_tlist_references`, RP-2071).
     pub constants: Vec<bool>,
+    /// Each ORDER BY key whose pathkey is dropped as a pseudoconstant but
+    /// that is a resjunk entry of its own (RP-2061): its text as the scan's
+    /// `Output` entry, and whether it is a Const.
+    pub junk_keys: Vec<(String, bool)>,
+    /// Every ORDER BY key's entry as the scan's `Output` names it, in
+    /// order: a column by its name, any other key by its text, an ordinal
+    /// empty. The resjunk entries follow the select list in this order.
+    pub order_entries: Vec<String>,
     /// Each WHERE conjunct: its text as the plain plan prints it, and
     /// qualified.
     pub quals: Vec<(String, String)>,
@@ -11186,6 +11194,33 @@ pub fn explain_verbose_scan(
             quals.push((plain, p.buf));
         }
     }
+    let mut order_entries = Vec::new();
+    let mut junk_keys = Vec::new();
+    for sort in &s.sort_clause {
+        let Some(N::SortBy(sb)) = sort.node.as_ref() else {
+            return None;
+        };
+        let key = sb.node.as_deref()?;
+        match key.node.as_ref() {
+            Some(N::ColumnRef(c)) => {
+                order_entries.push(c.fields.last().and_then(sval).map(q).unwrap_or_default());
+            }
+            Some(N::AConst(_)) => order_entries.push(String::new()),
+            _ => {
+                let mut u = printer(true);
+                u.expr(key)?;
+                let entry = s.target_list.iter().any(|t| {
+                    matches!(t.node.as_ref(), Some(N::ResTarget(rt))
+                        if rt.val.as_deref().is_some_and(|v| crate::same_expression(v, key)))
+                });
+                if !entry && drops_constant_key(s, false) && crate::correlated::pseudoconstant(key)
+                {
+                    junk_keys.push((u.buf.clone(), crate::folds_to_constant(key)));
+                }
+                order_entries.push(u.buf);
+            }
+        }
+    }
     let mut sort_exprs = Vec::new();
     let mut sort_relabels = Vec::new();
     for sort in &s.sort_clause {
@@ -11275,6 +11310,8 @@ pub fn explain_verbose_scan(
         output,
         output_prefixed,
         constants,
+        junk_keys,
+        order_entries,
         quals,
         refname: q(&refname),
         columns: def.columns.iter().map(|c| q(&c.name)).collect(),

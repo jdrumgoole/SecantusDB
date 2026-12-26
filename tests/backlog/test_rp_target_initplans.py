@@ -481,10 +481,10 @@ def test_a_correlated_select_list_subquery_is_a_subplan(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2061")
+@pytest.mark.backlog_fixed("RP-2061")
 def test_an_order_by_a_scalar_subquery_is_an_initplan(rust_pg: Any) -> None:
-    """A Sort with `Sort Key: (( SELECT 1))` over the scan, and no InitPlan
-    (RP-2061)."""
+    """The key is the InitPlan's parameter, a pseudoconstant whose pathkey
+    is dropped, so nothing is sorted (RP-2061)."""
     assert _plan(rust_pg, "explain (costs off) select a from e order by (select 1)") == [
         "Seq Scan on e",
         "  InitPlan 1 (returns $0)",
