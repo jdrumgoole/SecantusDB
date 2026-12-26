@@ -14442,6 +14442,7 @@ impl PgHandler {
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
             order_targets: Vec::new(),
+            junk_keys: Vec::new(),
         };
         // The outer side's estimate first, then the inner's: under a right
         // join the inner is the preserved side.

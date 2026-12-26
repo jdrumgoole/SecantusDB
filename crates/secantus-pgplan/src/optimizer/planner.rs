@@ -1303,6 +1303,7 @@ mod tests {
             lock_clauses: vec![],
             sort_input: vec![],
             order_targets: vec![],
+            junk_keys: vec![],
         }
     }
 
