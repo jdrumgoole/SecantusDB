@@ -18040,10 +18040,20 @@ def test_pg_temp_types_live_in_the_temp_namespace_and_go_with_the_session(
                 b.execute("select 'e971'::regtype")
             a.execute("drop type r971")
             assert a.execute("select to_regtype('pg_temp.r971') is null").fetchone() == (True,)
+        # The session's end runs after its client has gone, as a
+        # PostgreSQL backend clears its temp namespace while it exits: a
+        # session opened at once may still see them for a moment.
         with server.connect() as c:
-            assert c.execute(
-                "select count(*) from pg_type where typname in ('c971', 'e971', '_e971')"
-            ).fetchone() == (0,)
+            deadline = time.monotonic() + 10
+            left = None
+            while time.monotonic() < deadline:
+                left = c.execute(
+                    "select count(*) from pg_type where typname in ('c971', 'e971', '_e971')"
+                ).fetchone()
+                if left == (0,):
+                    break
+                time.sleep(0.05)
+            assert left == (0,)
 
 
 def test_startup_parameter_status_matches_postgresql_15(home: Path) -> None:

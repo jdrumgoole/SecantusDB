@@ -1223,6 +1223,10 @@ scan.** Closes RP-2138.
   the scan too when it is the final path (`SS_charge_for_initplans`).
 - Found by its probes and fixed: a FROM-less WHERE's gating qual over two
   InitPlans was priced without its operators.
+- Found by its CI and fixed: `test_pg_temp_types_live_in_the_temp_namespace_and_go_with_the_session`
+  counted a closed session's temp types from a session opened at once
+  (3, not 0, on Linux): the end of a session runs after its client has
+  gone, as a PostgreSQL backend's does, so the test now waits for it.
 - A conjunct after one whose sublink RP-440 keeps is not lifted: RP-440's
   InitPlans are numbered after the lifted ones, where PostgreSQL numbers a
   WHERE's in its order, so `a < (select 3) and 1 = (select 1)` stays the
