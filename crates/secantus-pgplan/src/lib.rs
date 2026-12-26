@@ -7765,6 +7765,9 @@ fn plan_query_node_inner(
     // now expanded -- is materialised the same way as one at the top.
     materialize_nested_recursive_ctes(&mut node, lookup, &mut params, run)?;
     cancel::check()?;
+    // `eval_const_expressions` before `SS_process_sublinks`: a sublink in
+    // an arm a constant decides is never run (RP-2136).
+    initplan::simplify_statement_bools(&mut node, &params)?;
     resolve_sublinks(&mut node, lookup, &mut params, run)?;
     cancel::check()?;
     let mut st = plan_node(
@@ -16167,12 +16170,15 @@ fn result_output(tlist: &[pg_query::protobuf::Node], sc: &SelectConstant) -> Opt
                 return None;
             };
             let val = rt.val.as_deref()?;
-            // A literal, cast or not, prints as the parser made it.
-            let folded = (matches!(
-                val.node.as_ref(),
-                Some(N::AExpr(_) | N::BoolExpr(_) | N::NullTest(_))
-            ) && folds_to_constant(val))
-                || (ty == "text" && text_concat_of_literals(val));
+            // A literal, cast or not, prints as the parser made it. A
+            // lifted sublink is a Param there, which no fold reads
+            // through: `1 + (select 2)` is `Output: (1 + $0)` (RP-2136).
+            let folded = !initplan::reads_init_plan(val)
+                && ((matches!(
+                    val.node.as_ref(),
+                    Some(N::AExpr(_) | N::BoolExpr(_) | N::NullTest(_))
+                ) && folds_to_constant(val))
+                    || (ty == "text" && text_concat_of_literals(val)));
             Some(match (folded, col) {
                 (true, ConstCol::Value(Bson::Null)) => {
                     format!("NULL::{}", scalar::format_type_text(ty, Some(-1)))
