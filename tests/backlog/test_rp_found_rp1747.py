@@ -16,7 +16,7 @@ import pytest
 from tests.backlog.test_rp_cte_scan import _plan
 
 
-@pytest.mark.backlog("RP-2071")
+@pytest.mark.backlog_fixed("RP-2071")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -29,7 +29,7 @@ from tests.backlog.test_rp_cte_scan import _plan
 def test_with_ties_over_a_constant_key_sorts_nothing(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """It prints `Limit` over a `Sort` by `(1)` (RP-2071)."""
+    """A Limit straight over the scan: the constant's pathkey is dropped (RP-2071)."""
     assert _plan(rust_pg, query) == expected
 
 

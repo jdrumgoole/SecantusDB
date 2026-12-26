@@ -3403,18 +3403,6 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_scalar_subquery_is_an_initplan
       Backlog-ID: RP-2061
 
-- [ ] **EXPLAIN keeps a Sort for a constant key under WITH TIES.**
-      `explain (costs off) select a, 1 as x from e order by x fetch first 1
-      rows with ties` prints `Limit` over `Sort` with `Sort Key: (1)`;
-      PostgreSQL (a private 15.20 cluster) prints `Limit` over `Seq Scan
-      on e`: the constant's pathkey is dropped (RP-1747) while the Limit
-      still compares rows by the key for ties. The planner keeps the key
-      under WITH TIES because the executor's tie test reads the ORDER BY;
-      dropping it needs the tie test to read the sort clause on its own.
-      The rows already match. Found while working RP-1747.
-      Verify: tests/backlog/test_rp_found_rp1747.py::test_with_ties_over_a_constant_key_sorts_nothing
-      Backlog-ID: RP-2071
-
 - [ ] **EXPLAIN draws a DISTINCT ordered by a constant as Unique over a
       Sort.** `explain (costs off) select distinct a, 1 as x from e order
       by x` prints `Unique` over `Sort` with `Sort Key: (1), a`; PostgreSQL

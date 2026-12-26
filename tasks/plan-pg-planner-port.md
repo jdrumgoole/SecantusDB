@@ -1292,6 +1292,26 @@ and a constant decides before a sublink is planned.** Closes RP-2136.
   1` is `0.01..0.02` where PostgreSQL has `0.01..0.03`); a table's select
   list `(select true) and a > 1` is drawn priced at zeros.
 
+**PR 49 (2026-12-26): a constant ORDER BY key under WITH TIES is no
+Sort.** Closes RP-2071.
+- `make_pathkeys_for_sortclauses` drops a pseudoconstant key's pathkey
+  (`pathkey_is_redundant`, `ec_has_const`) whatever the LIMIT; the planner
+  and the plain plan's Sort Key now drop it under WITH TIES too (a
+  DISTINCT still keeps it, RP-2072). The Limit finds its ties by the whole
+  sort clause (`create_limit_plan`'s `uniqColIdx`, from
+  `parse->sortClause`): a pseudoconstant key is equal on every row, so the
+  executor's tie test over the keys kept finds the same rows, and with
+  none kept every row ties.
+- Found by its probes and fixed: under VERBOSE a Limit straight over the
+  scan printed a constant output as `(1)`, as the Sort and Limit over a
+  scan always had. `set_dummy_tlist_references` keeps a Const entry as
+  the Const, not a Var over the scan's entry, so it prints as itself
+  (`VerboseScan::constants`, from `folds_to_constant`).
+- Seen by its probes and left: a WITH TIES Limit is drawn unpriced
+  (zeros) with or without a constant key; under VERBOSE an InitPlan's
+  `$0` above the scan prints bare, where PostgreSQL prints `($0)`; a scan's
+  `1 + 1` output prints unfolded, where PostgreSQL prints `2`.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

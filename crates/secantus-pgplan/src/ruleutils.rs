@@ -9498,12 +9498,11 @@ pub fn explain_join_sort_keys(
 
 /// Whether a SELECT's ORDER BY leaves out a key that is a pseudoconstant
 /// (`make_pathkeys_for_sortclauses`, RP-1747), as its planned ORDER BY
-/// does: not under WITH TIES, which compares rows by every key, nor a
-/// DISTINCT, which sorts by its own. Over a `*` a key's ordinal does not
-/// name its target here (`ordinal`), so that key stays.
+/// does, WITH TIES included (RP-2071): not under a DISTINCT, which sorts by
+/// its own. Over a `*` a key's ordinal does not name its target here
+/// (`ordinal`), so that key stays.
 fn drops_constant_key(s: &pg_query::protobuf::SelectStmt, ordinal: bool) -> bool {
-    s.limit_option != pg_query::protobuf::LimitOption::WithTies as i32
-        && s.distinct_clause.is_empty()
+    s.distinct_clause.is_empty()
         && !(ordinal
             && s.target_list.iter().any(|t| {
                 matches!(t.node.as_ref(), Some(N::ResTarget(rt))
@@ -11034,6 +11033,10 @@ pub struct VerboseScan {
     /// `output` prefixed, as it prints when the range table holds more
     /// than this relation.
     pub output_prefixed: Vec<String>,
+    /// Whether each `output` entry is one `eval_const_expressions` folds to
+    /// a Const, which a node above the scan keeps as itself rather than a
+    /// Var over the scan's entry (`set_dummy_tlist_references`, RP-2071).
+    pub constants: Vec<bool>,
     /// Each WHERE conjunct: its text as the plain plan prints it, and
     /// qualified.
     pub quals: Vec<(String, String)>,
@@ -11133,6 +11136,7 @@ pub fn explain_verbose_scan(
     };
     let mut output = Vec::new();
     let mut output_prefixed = Vec::new();
+    let mut constants = Vec::new();
     for t in &s.target_list {
         let Some(N::ResTarget(rt)) = t.node.as_ref() else {
             return None;
@@ -11149,8 +11153,10 @@ pub fn explain_verbose_scan(
                     .iter()
                     .map(|c| format!("{}.{}", q(&refname), q(&c.name))),
             );
+            constants.extend(def.columns.iter().map(|_| false));
             continue;
         }
+        constants.push(crate::folds_to_constant(val));
         let mut p = printer(true);
         p.expr(val)?;
         output.push(p.buf);
@@ -11268,6 +11274,7 @@ pub fn explain_verbose_scan(
         plain: format!("{}{suffix}", q(&bare)),
         output,
         output_prefixed,
+        constants,
         quals,
         refname: q(&refname),
         columns: def.columns.iter().map(|c| q(&c.name)).collect(),
