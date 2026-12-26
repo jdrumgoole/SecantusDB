@@ -55562,7 +55562,7 @@ impl PgHandler {
                 }
                 // A select with no FROM is a one-row Result (RP-325).
                 if let Statement::SelectConstant(sc) = inner.as_ref() {
-                    tree.estimate = scan_estimate::result_estimate(sc);
+                    explain::price_select_constant(&mut tree, sc);
                 }
                 // A VALUES list of several rows is a Values Scan (RP-326).
                 if let Statement::ValuesConstant(vc) = inner.as_ref() {
@@ -55767,7 +55767,7 @@ impl PgHandler {
                         .map(|(i, ip)| {
                             let mut n = explain::plan_tree(&ip.plan, &chooser);
                             if let Statement::SelectConstant(sc) = ip.plan.as_ref() {
-                                n.estimate = scan_estimate::result_estimate(sc);
+                                explain::price_select_constant(&mut n, sc);
                             }
                             if options.verbose {
                                 explain::result_output(&mut n, &ip.plan);
@@ -59200,7 +59200,7 @@ impl PgHandler {
                                 let mut n = explain::plan_tree(&t.plan, &chooser);
                                 if let (Statement::SelectConstant(sc), None) = (&t.plan, &t.explain)
                                 {
-                                    n.estimate = scan_estimate::result_estimate(sc);
+                                    explain::price_select_constant(&mut n, sc);
                                 }
                                 if options.verbose {
                                     explain::result_output(&mut n, &t.plan);

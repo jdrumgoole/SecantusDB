@@ -1267,6 +1267,30 @@ before it.** Closes RP-2073.
   InitPlans; a statement's own `max(a)` beside a select-list InitPlan is
   drawn as an Aggregate.
 
+**PR 48 (2026-12-26): a FROM-less SELECT's LIMIT is a Limit node.**
+Closes RP-2063.
+- `create_limit_path` puts a Limit over the one-row Result wherever
+  `limit_needed` holds: a non-NULL count, or an OFFSET other than 0 (a
+  `LIMIT ALL`, a `LIMIT NULL` and an `OFFSET 0` alone draw none). The
+  planned statement carries `preprocess_limit`'s estimates
+  (`SelectConstant::limit`: a count of 0 or less counted as 1), and
+  `adjust_limit_rows_costs` (`limit_estimate`, RP-319) prices it from the
+  Result's estimate (`explain::price_select_constant`). The select list's
+  InitPlans hang on the Limit, the top node, and VERBOSE prints the
+  `Output` on both. A subquery drawn as an InitPlan gets its Limit too.
+- Found by its probes and fixed: a subquery in a LIMIT or an OFFSET was
+  never resolved (`resolve_sublinks_in_select` read the targets, WHERE,
+  HAVING and ORDER BY), so `limit (select 1)` was typed as text and
+  refused with 42804 for every statement.
+- Seen by its probes and left: EXPLAIN refuses a negative LIMIT or OFFSET
+  (2201W / 2201X), which PostgreSQL raises only when the Limit runs
+  (`ExecLimit`), for every statement; EXPLAIN of a LIMIT holding a
+  subquery is still refused with 42804, where PostgreSQL draws its
+  InitPlan on the Limit; a union arm, a FROM subquery and a CTE over a
+  FROM-less LIMIT are drawn unpriced (`Subquery Scan` kept), as without
+  one; a table's `a = (select 1 limit 1)` is not an InitPlan (RP-440
+  lifts constant subqueries only).
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

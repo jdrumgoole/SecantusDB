@@ -3380,15 +3380,6 @@ a regression test.
       Verify: tests/backlog/test_rp_target_initplans.py::test_verbose_union_all_arms
       Backlog-ID: RP-2062
 
-- [ ] **EXPLAIN draws no `Limit` over a FROM-less SELECT's `Result`.**
-      `explain (costs off) select 1 limit 1` prints `Result` alone;
-      PostgreSQL (15.20) prints `Limit` over it, and under VERBOSE
-      `Output: 1` on both. The LIMIT is folded into the `SelectConstant`'s
-      `where_true`, so the plan tree has no node for it. Found while
-      working RP-1744.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_a_from_less_limit
-      Backlog-ID: RP-2063
-
 - [ ] **EXPLAIN draws no SubPlan for a correlated scalar subquery in the
       select list.** `explain (costs off) select (select max(a) from k
       where k.a = e.a) from e` and `select a, (select b from k where k.a =

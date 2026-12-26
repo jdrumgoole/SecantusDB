@@ -537,7 +537,11 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             if let Some(f) = &sc.one_time_filter {
                 n.details.push(("One-Time Filter".into(), f.clone()));
             }
-            n
+            // A LIMIT or an OFFSET is a Limit over it (RP-2063).
+            match sc.limit {
+                Some(_) => PlanNode::over("Limit", n),
+                None => n,
+            }
         }
         Statement::ValuesConstant(_) => PlanNode::new("Values Scan on \"*VALUES*\""),
         Statement::Insert(ins) => {
@@ -700,11 +704,38 @@ pub(crate) fn result_output(n: &mut PlanNode, stmt: &Statement) {
     let Some(output) = &sc.output else {
         return;
     };
+    // A Limit over it prints the same list (RP-2063).
+    if sc.limit.is_some() && n.name == "Limit" && n.children.len() == 1 {
+        if n.details.iter().any(|(k, _)| k == "Output") {
+            return;
+        }
+        n.details.insert(0, ("Output".into(), output.join(", ")));
+        let child = &mut n.children[0];
+        if child.name == "Result" && !child.details.iter().any(|(k, _)| k == "Output") {
+            child
+                .details
+                .insert(0, ("Output".into(), output.join(", ")));
+        }
+        return;
+    }
     if n.name != "Result" || !n.children.is_empty() || n.details.iter().any(|(k, _)| k == "Output")
     {
         return;
     }
     n.details.insert(0, ("Output".into(), output.join(", ")));
+}
+
+/// A FROM-less SELECT's estimate (RP-325), on its `Result` and on the
+/// Limit over it (`adjust_limit_rows_costs`, RP-2063).
+pub(crate) fn price_select_constant(n: &mut PlanNode, sc: &secantus_pgplan::SelectConstant) {
+    let estimate = crate::scan_estimate::result_estimate(sc);
+    match sc.limit {
+        Some((offset, count)) if n.name == "Limit" && n.children.len() == 1 => {
+            n.children[0].estimate = estimate;
+            n.estimate = estimate.map(|e| crate::scan_estimate::limit_estimate(e, offset, count));
+        }
+        _ => n.estimate = estimate,
+    }
 }
 
 /// A ModifyTable over `child`: `<operation> on <table>`, naming its target

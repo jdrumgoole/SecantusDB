@@ -4150,6 +4150,11 @@ pub struct SelectConstant {
     /// `NULL::text` / `'x'::text` is text.
     /// Empty when not recorded.
     pub untyped: Vec<bool>,
+    /// The Limit `create_limit_path` puts over the `Result` (RP-2063):
+    /// `preprocess_limit`'s estimates of its OFFSET and its count (0 for
+    /// none; a count of 0 or less is counted as 1), set where
+    /// `limit_needed` holds: a non-NULL count, or an OFFSET other than 0.
+    pub limit: Option<(i64, i64)>,
 }
 
 /// The three wire formats a COPY can use. They are not interchangeable: text
@@ -29759,9 +29764,14 @@ fn resolve_sublinks_in_select_scoped(
             resolve_sublinks_in_target(rt, lookup, params, run, outer)?;
         }
     }
+    // A LIMIT's and an OFFSET's sublinks are the statement's InitPlans
+    // too (`SS_process_sublinks` over `limitCount` / `limitOffset`):
+    // `limit (select 1)` is a bigint expression like any other.
     for clause in [
         s.where_clause.as_deref_mut(),
         s.having_clause.as_deref_mut(),
+        s.limit_count.as_deref_mut(),
+        s.limit_offset.as_deref_mut(),
     ]
     .into_iter()
     .flatten()
@@ -40538,6 +40548,8 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
     // evaluated at all, which is right for LIMIT 0 (the Limit node never
     // reads it) and skips an error an OFFSET would raise.
     let (limit, offset) = limit_offset(s, params)?;
+    let limit_path =
+        (limit.is_some() || offset != 0).then(|| (offset, limit.map_or(0, |c| c.max(1))));
     let where_true = where_true && limit != Some(0) && offset < 1;
     let mut columns: Vec<(String, ConstCol, String, i32)> = Vec::new();
     for t in &s.target_list {
@@ -40596,6 +40608,7 @@ fn plan_select_constant(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> 
         output: None,
         source: None,
         untyped,
+        limit: limit_path,
     }))
 }
 
@@ -41534,6 +41547,7 @@ fn plan_function_source_select(
         output: None,
         source: Some(Box::new(source_col)),
         untyped: Vec::new(),
+        limit: None,
     }))
 }
 
