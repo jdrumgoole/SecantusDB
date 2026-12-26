@@ -3463,17 +3463,6 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp1747.py::test_a_select_list_minmax_initplan_is_numbered_after_its_own
       Backlog-ID: RP-2073
 
-- [ ] **EXPLAIN sorts by a column a WHERE equates with an InitPlan's
-      output.** `explain (costs off) select a from e where a = (select 1)
-      order by a limit 2` prints a `Sort` by `e.a` under the Limit;
-      PostgreSQL (a private 15.20 cluster) prints the scan alone: the
-      InitPlan's Param is a pseudoconstant member of `e.a`'s equivalence
-      class (`ec_has_const`), so the pathkey is redundant
-      (`pathkey_is_redundant`), as RP-1747 made a constant key's. Found
-      while working RP-1748.
-      Verify: tests/backlog/test_rp_target_initplans.py::test_an_order_by_a_column_equated_with_an_initplan_sorts_nothing
-      Backlog-ID: RP-2094
-
 - [ ] **EXPLAIN of a locking select over a FROM subquery or a view draws
       its Subquery Scan, priced at zeros.** `explain select * from (select
       a from e) s for update` and `explain select a from kv for update`

@@ -6174,16 +6174,6 @@ impl PgHandler {
         )
     }
 
-    /// Per ORDER BY key of a one-table select, whether a WHERE equality to
-    /// a constant fixes it (RP-1348): a bare stored column the WHERE sets
-    /// equal to a non-NULL value of its type's operator family puts the
-    /// constant in the key's equivalence class, so the pathkey is redundant
-    /// (`pathkey_is_redundant`) and PostgreSQL sorts by the other keys
-    /// alone, or not at all. A computed key the WHERE sets equal to a
-    /// constant is fixed so too, as a comparison of its own or, over an
-    /// index on the expression, of the index's hidden field (RP-1797). A
-    /// `jsonb` key and a column cast first (`a = 5.0` over an integer,
-    /// `constant_in_class`) stay.
     /// Each expression an index of `table` keys in a hidden field of its
     /// own: the expression normalized, the field, and its type.
     pub(crate) fn indexed_expressions(&self, table: &str) -> Vec<(String, String, String)> {
@@ -6232,6 +6222,18 @@ impl PgHandler {
             .collect()
     }
 
+    /// Per ORDER BY key of a one-table select, whether a WHERE equality to
+    /// a constant fixes it (RP-1348): a bare stored column the WHERE sets
+    /// equal to a non-NULL value of its type's operator family puts the
+    /// constant in the key's equivalence class, so the pathkey is redundant
+    /// (`pathkey_is_redundant`) and PostgreSQL sorts by the other keys
+    /// alone, or not at all. A computed key the WHERE sets equal to a
+    /// constant is fixed so too, as a comparison of its own or, over an
+    /// index on the expression, of the index's hidden field (RP-1797). A
+    /// `jsonb` key and a column cast first (`a = 5.0` over an integer,
+    /// `constant_in_class`) stay.
+    /// A column the WHERE sets equal to an InitPlan's output is
+    /// [`init_plan_fixed_keys`]'s (RP-2094).
     pub(crate) fn order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Vec<bool> {
         let def = self.lookup(&sel.table);
         let indexed = std::cell::OnceCell::new();

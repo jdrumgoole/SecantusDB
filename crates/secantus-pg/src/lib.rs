@@ -55741,6 +55741,9 @@ impl PgHandler {
                         }
                     }
                 }
+                // The ORDER BY keys an InitPlan's equality leaves the Sort
+                // (RP-2094), as `order_kept` holds them.
+                let mut init_order_kept: Option<(Vec<usize>, usize)> = None;
                 // Each uncorrelated scalar subquery a qual compares with is
                 // an InitPlan the scan runs first (RP-440): its cost is in
                 // the scan's startup and total, and its comparison is with
@@ -55768,7 +55771,43 @@ impl PgHandler {
                         .collect();
                     let init_cost: Option<f64> =
                         inits.iter().map(|n| n.estimate.map(|e| e.1)).sum();
-                    if let (Statement::Select(sel), Some(init_cost)) = (inner.as_ref(), init_cost) {
+                    // A column the WHERE sets equal to an InitPlan's output
+                    // is no pathkey (RP-2094): the select ordered by the
+                    // other keys, and its Sort by them, or gone.
+                    let trimmed = match inner.as_ref() {
+                        Statement::Select(sel) => {
+                            let constants = self.order_keys_fixed(sel);
+                            init_plan_fixed_keys(sel, &options.init_plans, &constants, &mut tree)
+                                .map(|(trimmed, at)| {
+                                    init_order_kept = Some((at, sel.order.len()));
+                                    trimmed
+                                })
+                        }
+                        _ => None,
+                    };
+                    let select = match (&trimmed, inner.as_ref()) {
+                        (Some(t), _) => Some(t),
+                        (None, Statement::Select(sel)) => Some(sel),
+                        _ => None,
+                    };
+                    // A key left out stays a resjunk entry of the scan's
+                    // target list (RP-2094).
+                    let junk: Vec<String> = match (&trimmed, inner.as_ref()) {
+                        (Some(_), Statement::Select(sel)) => sel
+                            .order
+                            .iter()
+                            .filter(|k| k.expr.is_none())
+                            .map(|k| k.field.clone())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    // A SELECT DISTINCT whose every ORDER BY key is so left
+                    // out: `create_ordered_paths` projects the Unique's rows
+                    // to the ordered target list, a Result above it.
+                    let distinct_projected = trimmed.as_ref().is_some_and(|t| {
+                        t.order.is_empty() && !matches!(t.distinct, secantus_pgplan::Distinct::None)
+                    });
+                    if let (Some(sel), Some(init_cost)) = (select, init_cost) {
                         // A Sort of the scan's rows for an ORDER BY over
                         // returned columns (`cost_sort`); the InitPlans'
                         // cost is on the top node only.
@@ -55792,7 +55831,9 @@ impl PgHandler {
                             && (sel.limit.is_some() || sel.offset != 0)
                             && sel.order.is_empty()
                             && matches!(sel.distinct, secantus_pgplan::Distinct::None)
-                            && !sel.with_ties;
+                            // WITH TIES by keys all left out: a Limit by
+                            // its count alone (RP-2094).
+                            && (!sel.with_ties || trimmed.is_some());
                         // A Limit above a Sort of the scan's rows: the
                         // Sort is bounded by OFFSET + LIMIT (`cost_sort`'s
                         // `limit_tuples`).
@@ -55896,7 +55937,12 @@ impl PgHandler {
                             // in the order wanted, the select list computed
                             // on every one.
                             let path = scan_estimate::target_cost(sel).and_then(
-                                |(cost, width, fields)| {
+                                |(cost, width, mut fields)| {
+                                    for f in &junk {
+                                        if !fields.contains(f) {
+                                            fields.push(f.clone());
+                                        }
+                                    }
                                     let (((startup, total, rows, w), index, ordered), floor) = self
                                         .init_plan_scan_path(
                                             &sel.table,
@@ -56146,6 +56192,28 @@ impl PgHandler {
                             });
                         }
                     }
+                    if distinct_projected {
+                        // Under the Limit, or at the top, where the
+                        // InitPlans' cost moves up to it.
+                        let limited = tree.name == "Limit" && tree.children.len() == 1;
+                        let unique = if limited {
+                            &mut tree.children[0]
+                        } else {
+                            &mut tree
+                        };
+                        if unique.name == "Unique" {
+                            let estimate = unique.estimate;
+                            let mut inner_unique =
+                                std::mem::replace(unique, explain::PlanNode::new("Result"));
+                            if !limited {
+                                inner_unique.estimate = estimate
+                                    .zip(init_cost)
+                                    .map(|((s, t, r, w), c)| (s - c, t - c, r, w));
+                            }
+                            unique.estimate = estimate;
+                            unique.children.push(inner_unique);
+                        }
+                    }
                     // Counts over the one relation whose WHERE reads an
                     // InitPlan: the executor runs that WHERE as a FROM
                     // subquery, which `pull_up_simple_subquery` merges, so
@@ -56298,7 +56366,7 @@ impl PgHandler {
                 // The positions of the ORDER BY keys a Sort keeps, where a
                 // WHERE constant fixes the others, and their count
                 // (RP-1348).
-                let mut order_kept: Option<(Vec<usize>, usize)> = None;
+                let mut order_kept: Option<(Vec<usize>, usize)> = init_order_kept;
                 let joined_sort = match stmt {
                     Statement::Select(sel)
                         if sel.limit.is_none()
@@ -66496,6 +66564,85 @@ thread_local! {
 /// The `relname` `filter` requires a `pg_class` row to hold, if it requires
 /// one: an equality with a string at the top of the filter or in its
 /// top-level `$and`.
+/// A one-table select's ORDER BY with each stored column its WHERE sets
+/// equal to an InitPlan's output (RP-440) left out, and the positions of
+/// the keys kept; `None` where no key is so fixed, or `tree` draws no Sort
+/// of them. The Param is a pseudoconstant member of the column's
+/// equivalence class (`ec_has_const`) where the equality is the column's
+/// own operator family's, its operand alone coerced at most
+/// ([`secantus_pgplan::Coercion::None`] or `Param`), so the column's
+/// pathkey is redundant (`pathkey_is_redundant`, RP-2094): `tree`'s Sort
+/// is by the other keys, or replaced by its input where none is left, as
+/// under a DISTINCT or a WITH TIES too. A key a WHERE constant fixes
+/// beside them (`constants`, `order_keys_fixed`) is left out too.
+fn init_plan_fixed_keys(
+    sel: &secantus_pgplan::Select,
+    init_plans: &[secantus_pgplan::InitPlan],
+    constants: &[bool],
+    tree: &mut explain::PlanNode,
+) -> Option<(secantus_pgplan::Select, Vec<usize>)> {
+    let by_param: Vec<bool> = sel
+        .order
+        .iter()
+        .map(|k| {
+            k.expr.is_none()
+                && !k.jsonb
+                && init_plans.iter().any(|ip| {
+                    ip.field == k.field
+                        && ip.op == secantus_pgplan::colstats::Op::Eq
+                        && matches!(
+                            ip.coercion,
+                            secantus_pgplan::Coercion::None | secantus_pgplan::Coercion::Param
+                        )
+                })
+        })
+        .collect();
+    if !by_param.contains(&true) || sel.sub.is_some() || sel.join.is_some() || sel.series.is_some()
+    {
+        return None;
+    }
+    let fixed: Vec<bool> = by_param
+        .iter()
+        .enumerate()
+        .map(|(i, p)| *p || constants.get(i).copied().unwrap_or(false))
+        .collect();
+    // The Sort under the Limit, Unique and LockRows above it.
+    let mut node = &mut *tree;
+    while node.name != "Sort" {
+        if !matches!(node.name.as_str(), "Limit" | "Unique" | "LockRows")
+            || node.children.len() != 1
+        {
+            return None;
+        }
+        node = &mut node.children[0];
+    }
+    if node.children.len() != 1 {
+        return None;
+    }
+    let at: Vec<usize> = fixed
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !**f)
+        .map(|(i, _)| i)
+        .collect();
+    let mut trimmed = sel.clone();
+    trimmed.order = at.iter().map(|&i| sel.order[i].clone()).collect();
+    if trimmed.order.is_empty() {
+        let input = node.children.pop().expect("one child");
+        let init_plans = std::mem::take(&mut node.init_plans);
+        *node = input;
+        node.init_plans.extend(init_plans);
+    } else if let Some(d) = node.details.iter_mut().find(|(k, _)| k == "Sort Key") {
+        d.1 = trimmed
+            .order
+            .iter()
+            .map(|k| explain::order_key_text(&trimmed, k))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    Some((trimmed, at))
+}
+
 fn pinned_relname(filter: &Document) -> Option<String> {
     static FIELD: OnceLock<Option<String>> = OnceLock::new();
     let field = FIELD
