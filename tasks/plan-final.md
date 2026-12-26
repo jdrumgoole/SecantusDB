@@ -505,7 +505,6 @@ it left, and the PostgreSQL server's turn.
 A line here is a finding one platform or server session cannot fix itself
 (rule 3): platform, reproduction, who found it.
 
-
 - MongoDB, Linux, C gauge (validate dispatch 50558949157, 2026-12-20; found
   by the Mac's PostgreSQL session): `/command_monitoring/legacy/find`, a
   `find` with `sort`, `skip: 2`, `hint` and `max` on `_id`, returned
