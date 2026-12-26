@@ -8244,6 +8244,88 @@ pub(crate) fn number_cte_relations(tree: &PlanNode, ctes: &mut [PlanNode]) {
 }
 
 /// Number each relation of the subplans `plans` after the query's own in
+/// How many InitPlans `node` holds at any depth, itself not counted.
+pub(crate) fn init_plans_within(node: &PlanNode) -> usize {
+    node.init_plans
+        .iter()
+        .chain(&node.children)
+        .map(|n| usize::from(n.subplan_name.is_some()) + init_plans_within(n))
+        .sum()
+}
+
+/// `text` with each Param `$n` mapped through `f`, outside a quoted
+/// literal and not inside a name (`a$1`).
+fn renumber_params(text: &str, f: &dyn Fn(usize) -> usize) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i, mut quoted) = (String::with_capacity(text.len()), 0, false);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' {
+            quoted = !quoted;
+        }
+        let named =
+            i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$');
+        if c == b'$' && !quoted && !named && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let end = (i + 1..b.len())
+                .find(|&j| !b[j].is_ascii_digit())
+                .unwrap_or(b.len());
+            match text[i + 1..end].parse::<usize>() {
+                Ok(n) => out.push_str(&format!("${}", f(n))),
+                Err(_) => out.push_str(&text[i..end]),
+            }
+            i = end;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("a char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Every subplan number printed in `node` and below mapped through `plan`
+/// and every Param through `param`, zero-based: `InitPlan k (returns
+/// $n)`, `SubPlan k` and each `$n` (RP-2073). A min/max aggregate's own
+/// InitPlans inside a select-list InitPlan are planned before it
+/// (`build_minmax_path` runs in the subquery's planning), so it and
+/// everything numbered after it move up by their count; its Params move
+/// the later Params even where the plain Aggregate won.
+pub(crate) fn renumber_subplans(
+    node: &mut PlanNode,
+    plan: &dyn Fn(usize) -> usize,
+    param: &dyn Fn(usize) -> usize,
+) {
+    if let Some(name) = node.subplan_name.as_mut() {
+        for kind in ["InitPlan ", "SubPlan "] {
+            if let Some(rest) = name.strip_prefix(kind) {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                if let Some(k) = rest[..end].parse::<usize>().ok().filter(|k| *k > 0) {
+                    let tail = renumber_params(&rest[end..], param);
+                    *name = format!("{kind}{}{tail}", plan(k - 1) + 1);
+                }
+                break;
+            }
+        }
+    }
+    let f = param;
+    for (_, v) in node.details.iter_mut().chain(node.props.iter_mut()) {
+        *v = renumber_params(v, f);
+    }
+    for v in node
+        .index_predicate
+        .iter_mut()
+        .chain(node.index_implied.iter_mut())
+    {
+        *v = renumber_params(v, f);
+    }
+    node.name = renumber_params(&node.name, f);
+    for n in node.init_plans.iter_mut().chain(node.children.iter_mut()) {
+        renumber_subplans(n, plan, param);
+    }
+}
+
 /// `tree` and every one of the subplans `earlier`, named already
 /// ([`number_cte_relations`]): a select list's InitPlans after the CTEs'
 /// (RP-1743), so a subquery's `e` beside the query's is `e_1`.

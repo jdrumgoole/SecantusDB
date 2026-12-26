@@ -55375,18 +55375,24 @@ impl PgHandler {
                 // EXPLAIN draws it, its subplans numbered from its base
                 // (RP-1743); first, before this statement's own drawing
                 // state is set.
+                // The Params a min/max path inside each took (RP-2073).
+                let mut minmax_params: Vec<usize> = Vec::new();
                 let target_trees: Vec<Option<explain::PlanNode>> = options
                     .target_init_plans
                     .iter()
                     .map(|t| {
-                        let e = t.explain.as_deref()?;
-                        secantus_pgplan::with_subplan_base(t.base, || {
-                            explain::capturing_tree(|| {
-                                // A plan that cannot be drawn leaves no
-                                // tree: it is drawn unpriced instead.
-                                drop(self.execute_statement(e.clone(), 0));
+                        let before = scan_estimate::minmax_params();
+                        let drawn = t.explain.as_deref().and_then(|e| {
+                            secantus_pgplan::with_subplan_base(t.base, || {
+                                explain::capturing_tree(|| {
+                                    // A plan that cannot be drawn leaves no
+                                    // tree: it is drawn unpriced instead.
+                                    drop(self.execute_statement(e.clone(), 0));
+                                })
                             })
-                        })
+                        });
+                        minmax_params.push(scan_estimate::minmax_params() - before);
+                        drawn
                     })
                     .collect();
                 // Only the CTEs this statement's trees draw (RP-1158).
@@ -59248,6 +59254,62 @@ impl PgHandler {
                     // than one: every Sort Key and Group Key is prefixed.
                     explain::qualify_keys_by_scan(&mut tree);
                     let mut inits = inits;
+                    // A min/max aggregate's InitPlans inside one are
+                    // numbered before it (RP-2073): it, the InitPlans after
+                    // it and this statement's later ones move up by their
+                    // count, and each one's own subplans by the count
+                    // before it.
+                    // Their Params move the later Params, whichever
+                    // path won.
+                    let extra: Vec<(usize, usize)> = inits
+                        .iter()
+                        .zip(&options.target_init_plans)
+                        .zip(&minmax_params)
+                        .map(|((n, t), params)| {
+                            (
+                                explain::init_plans_within(n).saturating_sub(t.nested),
+                                *params,
+                            )
+                        })
+                        .collect();
+                    let (moved, moved_params) =
+                        extra.iter().fold((0, 0), |(a, b), (p, q)| (a + p, b + q));
+                    if moved + moved_params > 0 {
+                        let (mut shift, mut shift_params) = (0, 0);
+                        let mut outer: Vec<(usize, usize, usize)> = Vec::new();
+                        for ((n, t), (m, q)) in
+                            inits.iter_mut().zip(&options.target_init_plans).zip(&extra)
+                        {
+                            explain::renumber_subplans(n, &|id| id + shift, &|id| {
+                                id + shift_params
+                            });
+                            // Its own label, which the shift moved too.
+                            let old = t.id() + ctes;
+                            shift += m;
+                            shift_params += q;
+                            outer.push((old, old + shift, old + shift_params));
+                            n.subplan_name = Some(format!(
+                                "InitPlan {} (returns ${})",
+                                old + shift + 1,
+                                old + shift_params
+                            ));
+                        }
+                        let end =
+                            ctes + secantus_pgplan::subplan_base() + options.target_subplans();
+                        explain::renumber_subplans(
+                            &mut tree,
+                            &|id| match outer.iter().find(|(old, _, _)| *old == id) {
+                                Some((_, new, _)) => *new,
+                                None if id >= end => id + moved,
+                                None => id,
+                            },
+                            &|id| match outer.iter().find(|(old, _, _)| *old == id) {
+                                Some((_, _, new)) => *new,
+                                None if id >= end => id + moved_params,
+                                None => id,
+                            },
+                        );
+                    }
                     // Its relations are named after the query's own and
                     // the CTEs' (RP-1743).
                     inits.iter_mut().for_each(explain::qualify_keys_by_scan);
