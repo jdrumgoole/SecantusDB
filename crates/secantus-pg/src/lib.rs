@@ -18311,6 +18311,7 @@ impl PgHandler {
         (name, nargs): &(String, usize),
         filter: Option<&secantus_pgplan::FunctionScanWhere>,
         builtin: Option<&secantus_pgplan::func_join::BuiltinScan>,
+        gating: f64,
     ) -> PgWireResult<()> {
         const CPU_OPERATOR_COST: f64 = 0.0025;
         let Some(node) = explain::find_node(tree, shown) else {
@@ -18343,7 +18344,8 @@ impl PgHandler {
                     .map(|(_, t)| scan_estimate::type_width(t, -1))
                     .sum()
             };
-            let startup = b.cost * CPU_OPERATOR_COST;
+            // A pseudoconstant qual's cost, once, at startup (RP-2138).
+            let startup = b.cost * CPU_OPERATOR_COST + gating;
             let (mut per_row, mut out_rows) = (secantus_pgplan::costsize::CPU_TUPLE_COST, b.rows);
             if let Some((text, qual)) = filter.and_then(|w| w.filter(&b.columns, &b.return_type)) {
                 if !node.details.iter().any(|(k, _)| k == "Filter") {
@@ -18380,7 +18382,7 @@ impl PgHandler {
         } else {
             1.0
         };
-        let startup = f.cost * CPU_OPERATOR_COST;
+        let startup = f.cost * CPU_OPERATOR_COST + gating;
         let (mut per_row, mut out_rows) = (secantus_pgplan::costsize::CPU_TUPLE_COST, rows);
         if let Some((text, qual)) = filter.and_then(|w| w.filter(&f.columns, &f.return_type)) {
             if !node.details.iter().any(|(k, _)| k == "Filter") {
@@ -55287,6 +55289,9 @@ impl PgHandler {
             Statement::Explain { inner, options } => {
                 let _recording = self.planner_diff(&inner, &options);
                 let _explaining = explain_planned::Explaining::enter();
+                let _gating = scan_estimate::explain_gating_cost(
+                    options.gating_qual.as_ref().map_or(0.0, |(_, c)| *c),
+                );
                 let limit_over = explain::take_limit_over();
                 // The planner port's plan, where it draws one (PR 4).
                 if limit_over.is_none() {
@@ -58628,6 +58633,7 @@ impl PgHandler {
                         call,
                         options.function_scan_where.as_deref(),
                         options.function_scan_builtin.as_ref(),
+                        options.gating_qual.as_ref().map_or(0.0, |(_, c)| *c),
                     )?;
                     // A plain aggregate over it (RP-2144).
                     if let Statement::Aggregate(agg) = inner.as_ref() {
@@ -58642,6 +58648,30 @@ impl PgHandler {
                     .then(|| self.gated_scan_width(inner.as_ref()))
                     .flatten();
                 explain::gate_scan(&mut tree, options.one_time_false, gated_width);
+                // A WHERE conjunct reading no column (RP-2138).
+                // The gated scan is the statement's final path when nothing
+                // is drawn over it and its select list computes nothing: the
+                // path `SS_charge_for_initplans` charges, under the Result
+                // `create_gating_plan` puts over it at `create_plan`.
+                let mut gated_scan_final = false;
+                if let Some((filter, cost)) = &options.gating_qual {
+                    let projection = match inner.as_ref() {
+                        Statement::Select(sel) => {
+                            scan_estimate::target_cost(sel).map_or(0.0, |(c, _, _)| c)
+                        }
+                        _ => 0.0,
+                    };
+                    // A Function Scan was priced with it (RP-2138).
+                    let charged = options.function_scan.is_some() || options.series_scan.is_some();
+                    explain::gate_scan_qual(&mut tree, filter, *cost, projection, charged);
+                    gated_scan_final = projection == 0.0
+                        && tree.name == "Result"
+                        && tree.details.iter().any(|(k, _)| k == "One-Time Filter")
+                        && tree
+                            .children
+                            .first()
+                            .is_some_and(|c| explain::is_scan_name(&c.name));
+                }
                 explain::gate_named_scan(&mut tree, &options.nullable_gate);
                 if options.dummy_relation {
                     explain::dummy_relation(&mut tree);
@@ -59204,6 +59234,13 @@ impl PgHandler {
                         (Some(cost), Some(e)) => {
                             e.0 += cost;
                             e.1 += cost;
+                            // A gated scan pays too (RP-2138).
+                            if gated_scan_final {
+                                if let Some(e) = tree.children[0].estimate.as_mut() {
+                                    e.0 += cost;
+                                    e.1 += cost;
+                                }
+                            }
                         }
                         _ => tree.estimate = None,
                     }

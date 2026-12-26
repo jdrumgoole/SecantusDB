@@ -106,6 +106,7 @@ impl PgHandler {
                     dummy_relation: options.dummy_relation,
                     in_lengths: &options.scan_in_lengths,
                     expr_quals: options.scan_expr_quals.as_deref(),
+                    gating_cost: options.gating_qual.as_ref().map(|(_, cost)| *cost),
                 },
                 &ServerCatalog::new(self),
                 // The pattern behind each lowered `$regex`, from this

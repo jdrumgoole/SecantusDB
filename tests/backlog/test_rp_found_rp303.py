@@ -378,7 +378,7 @@ def test_a_function_answered_at_plan_time_draws_its_filter(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2138")
+@pytest.mark.backlog_fixed("RP-2138")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -412,9 +412,10 @@ def test_a_function_answered_at_plan_time_draws_its_filter(
 def test_a_qual_reading_no_column_gates_the_scan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The qual is the scan's `Filter`, or with no FROM is dropped
+    """The qual was the scan's `Filter`, or with no FROM was dropped
     (RP-2138); `create_gating_plan` puts a pseudo-constant qual in a
-    `Result` over the scan, or keeps it as the Result's."""
+    `Result` over the scan, or keeps it as the Result's. Over a table:
+    `tests/backlog/test_rp_gating_qual.py`."""
     assert _plan(rust_pg, query) == expected
 
 

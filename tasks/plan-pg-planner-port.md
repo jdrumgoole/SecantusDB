@@ -1200,6 +1200,44 @@ Param).
   constant-fixed key under a DISTINCT still sorts (PostgreSQL: a Result
   over the Unique, no Sort).
 
+**PR 45 (2026-12-26): a WHERE conjunct that reads no column gates the
+scan.** Closes RP-2138.
+- `split_gating_quals`: before the equivalence classes, a one-relation
+  select's pseudoconstant conjuncts (`correlated::pseudoconstant`) leave
+  the WHERE planned and become `ExplainOptions::gating_qual`, their text
+  (`explain_one_time_qual`) and `cost_qual_eval` (`one_time_qual_cost`,
+  which now prices `now()` and its kin, `CURRENT_USER`-style
+  SQLValueFunctions, an `IS [NOT] NULL` and the operators over an
+  InitPlan's Param). The relation's estimate does not count them.
+- The planner port charges the cost once at a sequential or bitmap heap
+  scan's startup (`seq_scan_path_gated`, `bitmap_heap_gated`), none at an
+  index scan's (`extract_nonindex_conditions`), and `create_plan` gates
+  the scan with a Result (`PlannerInfo::gated`) whose `One-Time Filter`
+  `draw_planned` prints. The old drawing path does the same
+  (`explain::gate_scan_qual`) for a FROM function, whose `cost_functionscan`
+  takes the cost in its startup, and for a statement the port declines.
+- `lift_targets`: over one table, a conjunct whose sublinks lift as
+  InitPlans and that is then pseudoconstant (`1 = (select 1)`, `exists
+  (select 1 from k where ...)`) is lifted, as a FROM-less WHERE's was
+  (RP-2131); the InitPlans are drawn on the gating Result, and charged to
+  the scan too when it is the final path (`SS_charge_for_initplans`).
+- Found by its probes and fixed: a FROM-less WHERE's gating qual over two
+  InitPlans was priced without its operators.
+- A conjunct after one whose sublink RP-440 keeps is not lifted: RP-440's
+  InitPlans are numbered after the lifted ones, where PostgreSQL numbers a
+  WHERE's in its order, so `a < (select 3) and 1 = (select 1)` stays the
+  unpriced Filter it was.
+- Seen by its probes and left: a min/max aggregate's own InitPlan inside
+  an InitPlan is numbered after it (`InitPlan 1` twice; PostgreSQL numbers
+  the inner one first), in the select list too, which is RP-2073; RP-440's
+  InitPlans numbered among the lifted ones, in the WHERE's order; a
+  partitioned table is one
+  Seq Scan, not an Append of gated partitions; a table's `a = (select
+  max(b) from k)` is not an InitPlan (RP-440 lifts only constant
+  subqueries); an OR over a sublink and a column is not an InitPlan;
+  `cpu_operator_cost` and the other cost settings are not read; `explain
+  execute` of a prepared select is refused.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

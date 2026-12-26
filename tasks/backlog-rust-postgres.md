@@ -3273,22 +3273,6 @@ a regression test.
       Verify: tests/backlog/test_rp_found_rp303.py::test_a_function_scan_initplan_under_analyze
       Backlog-ID: RP-2131
 
-- [ ] **EXPLAIN puts a WHERE that reads no column in the scan's Filter,
-      not a gating Result.** `explain (costs off) select * from
-      generate_series(1,3) g where now() is not null` prints `Filter:
-      (now() IS NOT NULL)` on the Function Scan, and `where exists (select
-      1)` `Filter: $0`; PostgreSQL 15.20 draws a `Result` with `One-Time
-      Filter:` over the scan (`create_gating_plan` for a pseudo-constant
-      qual), the InitPlan under the Result. The same holds over a table:
-      `select * from n where now() is not null` is `Result` over `Seq Scan
-      on n` there. With no FROM, `explain select 1 where now() is not null`
-      prints the `Result` with no `One-Time Filter` at all, where
-      PostgreSQL prints `One-Time Filter: (now() IS NOT NULL)`:
-      `one_time_qual_cost` has no price for it, and an unpriced qual is
-      dropped. Found while working RP-2131.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_qual_reading_no_column_gates_the_scan
-      Backlog-ID: RP-2138
-
 - [ ] **EXPLAIN of a plain aggregate under an ORDER BY reads it through a
       Subquery Scan, unpriced.** `explain select count(*) order by 1` (or
       `from n order by 1`) draws the `Sort` over a `Subquery Scan on

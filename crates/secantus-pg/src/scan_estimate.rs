@@ -12160,7 +12160,8 @@ pub(crate) fn series_scan_estimate(series: &secantus_pgplan::Series, columns: us
     let rows = nsteps.max(0.0);
     // clamp_row_est
     let rows = if rows <= 1.0 { 1.0 } else { rows.round() };
-    let startup = CPU_OPERATOR_COST;
+    // A pseudoconstant qual's cost too, once (RP-2138).
+    let startup = CPU_OPERATOR_COST + EXPLAIN_GATING_COST.with(std::cell::Cell::get);
     let width = if series.int8 { 8 } else { 4 } * columns as i64;
     (
         startup,
@@ -13339,6 +13340,29 @@ thread_local! {
     /// length with its NULL elements (RP-349).
     static EXPLAIN_IN_LENGTHS: std::cell::RefCell<Vec<(String, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The EXPLAIN being estimated: its WHERE's pseudoconstant conjuncts'
+    /// `cost_qual_eval` ([`secantus_pgplan::ExplainOptions::gating_qual`],
+    /// RP-2138), which a series' `cost_functionscan` charges at startup.
+    static EXPLAIN_GATING_COST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Holds an EXPLAIN's gating qual cost until it is dropped, then puts back
+/// the cost of the EXPLAIN around it, if any.
+pub(crate) struct GatingCostGuard(f64);
+
+impl Drop for GatingCostGuard {
+    fn drop(&mut self) {
+        EXPLAIN_GATING_COST.with(|c| c.set(self.0));
+    }
+}
+
+/// Make `cost` what this EXPLAIN's series scans charge at startup for the
+/// WHERE's pseudoconstant conjuncts, until the guard is dropped.
+pub(crate) fn explain_gating_cost(cost: f64) -> GatingCostGuard {
+    GatingCostGuard(EXPLAIN_GATING_COST.with(|c| c.replace(cost)))
 }
 
 /// Holds an EXPLAIN's `IN` list lengths until it is dropped.

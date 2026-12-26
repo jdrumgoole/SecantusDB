@@ -677,7 +677,69 @@ fn lift_targets(
             }
         }
     }
+    // Over one table, a WHERE conjunct that reads no column of it is a
+    // pseudoconstant whose sublinks are InitPlans too (RP-2138): `where 1
+    // = (select 1)` gates the scan, `One-Time Filter: (1 = $0)`. A
+    // conjunct that reads the table is RP-440's.
+    let over_table = matches!(
+        s.from_clause.as_slice(),
+        [f] if matches!(f.node, Some(N::RangeVar(_)))
+    );
+    if over_table && !analyze && s.op == pg_query::protobuf::SetOperation::SetopNone as i32 {
+        if let Some(w) = s.where_clause.as_deref_mut() {
+            let mut args = Vec::new();
+            subquery_pullup::and_args(w.clone(), &mut args);
+            let mut changed = false;
+            for a in &mut args {
+                if !has_sublink(a) {
+                    continue;
+                }
+                // A sublink that does not plan as an InitPlan leaves the
+                // conjunct as written: it is RP-440's, or a SubPlan.
+                let mut lifted = a.clone();
+                let mut tried = plans.clone();
+                let before = tried.len();
+                let lifts = lift_sublinks(&mut lifted, lookup, params, analyze, &mut tried).is_ok()
+                    && tried.len() > before
+                    && !has_sublink(&lifted)
+                    && crate::correlated::pseudoconstant(&lifted);
+                if !lifts {
+                    // PostgreSQL numbers a WHERE's InitPlans in its order;
+                    // RP-440's are numbered after these, so none after
+                    // one it keeps is lifted (`a < (select 3) and 1 =
+                    // (select 1)` is InitPlan 1 then 2 there).
+                    break;
+                }
+                tried[before..].iter_mut().for_each(|p| p.in_where = true);
+                *plans = tried;
+                *a = lifted;
+                changed = true;
+            }
+            if changed {
+                *w = match args.len() {
+                    1 => args.pop().expect("one"),
+                    _ => pg_query::protobuf::Node {
+                        node: Some(N::BoolExpr(Box::new(pg_query::protobuf::BoolExpr {
+                            xpr: None,
+                            boolop: pg_query::protobuf::BoolExprType::AndExpr as i32,
+                            args,
+                            location: -1,
+                        }))),
+                    },
+                };
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether `n` holds a sublink anywhere.
+pub(crate) fn has_sublink(n: &pg_query::protobuf::Node) -> bool {
+    n.node.as_ref().is_some_and(|n| {
+        n.nodes()
+            .iter()
+            .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
+    })
 }
 
 /// Whether `n` reads an InitPlan's output parameter anywhere: not a
