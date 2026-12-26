@@ -1267,6 +1267,31 @@ before it.** Closes RP-2073.
   InitPlans; a statement's own `max(a)` beside a select-list InitPlan is
   drawn as an Aggregate.
 
+**PR 47 (2026-12-26): an expression over an InitPlan's Param is drawn,
+and a constant decides before a sublink is planned.** Closes RP-2136.
+- A FROM-less select list is folded to the constants the plan computed
+  (`result_output`); one that reads an InitPlan is printed as written,
+  its sublinks as their Params: `1 + (select 2)` is `Output: (1 + $0)`.
+- `preprocess_expression` runs `eval_const_expressions` before
+  `SS_process_sublinks`, so `simplify_and_arguments` /
+  `simplify_or_arguments` drop an arm a constant cannot decide and make
+  the clause the constant that does, before any sublink is an InitPlan:
+  `(select true) and true` is `$0`, `(select true) and false` is `false`
+  with no InitPlan. EXPLAIN simplifies each target, and a FROM-less
+  WHERE, before its sublinks are lifted (`initplan::simplify_bool_constants`).
+- Found by its probes and fixed: the statement run kept the arm, so its
+  sublink ran: `select (select 1/0) > 0 and false` raised `division by
+  zero` where PostgreSQL answers `false`. A select list, a WHERE, a HAVING
+  and a JOIN's ON that hold a sublink are simplified the same way before
+  the sublinks resolve (`initplan::simplify_statement_bools`), each
+  sublink's query in turn, a target keeping the name it was written with.
+- Seen by its probes and left: `(select 2) between 1 and 3` is two
+  InitPlans in PostgreSQL (`transformAExprBetween` copies the operand),
+  one here; the cost of a second operator or a cast over an InitPlan's
+  Param in a FROM-less select list is not charged (`(select 2)::bigint +
+  1` is `0.01..0.02` where PostgreSQL has `0.01..0.03`); a table's select
+  list `(select true) and a > 1` is drawn priced at zeros.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds

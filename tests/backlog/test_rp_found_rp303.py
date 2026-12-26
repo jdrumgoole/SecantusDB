@@ -833,7 +833,7 @@ def test_an_empty_target_list_prints_no_output(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2136")
+@pytest.mark.backlog_fixed("RP-2136")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -862,7 +862,7 @@ def test_an_empty_target_list_prints_no_output(
 def test_a_select_list_initplan_is_drawn_verbose(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """They print `Output: NULL::integer` / `NULL::boolean`: the select
+    """They printed `Output: NULL::integer` / `NULL::boolean`: the select
     list's constant, folded with the parameter's NULL stand-in, not the
     expression over `$0` (RP-2136)."""
     assert _plan(rust_pg, query) == expected

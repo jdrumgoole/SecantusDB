@@ -621,6 +621,11 @@ fn lift_targets(
         };
         // The column keeps the name the subquery gave it.
         let written = rt.name.is_empty().then(|| expression_column_name(v));
+        // `eval_const_expressions` runs before `SS_process_sublinks`: an
+        // AND / OR arm a constant decides goes with its sublinks, never
+        // planned (`(select true) and false` is `false`, `(select true)
+        // and true` is `$0`; RP-2136).
+        simplify_bool_constants(v, params)?;
         let before = plans.len();
         lift_sublinks(v, lookup, params, analyze, plans)?;
         if let (Some(name), true) = (written, plans.len() > before) {
@@ -671,6 +676,7 @@ fn lift_targets(
                     })),
                 };
             } else {
+                simplify_bool_constants(w, params)?;
                 let before = plans.len();
                 lift_sublinks(w, lookup, params, analyze, plans)?;
                 plans[before..].iter_mut().for_each(|p| p.in_where = true);
@@ -734,6 +740,210 @@ fn lift_targets(
 }
 
 /// Whether `n` holds a sublink anywhere.
+/// A statement's clauses as `eval_const_expressions` leaves them before
+/// its sublinks are planned (`preprocess_expression`, RP-2136): an AND /
+/// OR arm a constant decides takes its sublinks with it, so they never
+/// run (`select (select 1/0) > 0 and false` is `false`, no error). Only a
+/// clause that holds a sublink is touched; a target keeps the name it was
+/// written with.
+pub(crate) fn simplify_statement_bools(
+    node: &mut pg_query::protobuf::Node,
+    params: &[Bson],
+) -> Result<()> {
+    if let Some(N::SelectStmt(s)) = node.node.as_mut() {
+        simplify_select_bools(s, params)?;
+    }
+    Ok(())
+}
+
+fn simplify_select_bools(s: &mut pg_query::protobuf::SelectStmt, params: &[Bson]) -> Result<()> {
+    for arm in [s.larg.as_deref_mut(), s.rarg.as_deref_mut()]
+        .into_iter()
+        .flatten()
+    {
+        simplify_select_bools(arm, params)?;
+    }
+    if let Some(w) = s.with_clause.as_mut() {
+        for c in &mut w.ctes {
+            if let Some(N::CommonTableExpr(c)) = c.node.as_mut() {
+                if let Some(q) = c.ctequery.as_deref_mut() {
+                    simplify_statement_bools(q, params)?;
+                }
+            }
+        }
+    }
+    for f in &mut s.from_clause {
+        simplify_from_bools(f, params)?;
+    }
+    for t in &mut s.target_list {
+        let Some(N::ResTarget(rt)) = t.node.as_mut() else {
+            continue;
+        };
+        let Some(v) = rt.val.as_deref_mut() else {
+            continue;
+        };
+        if has_sublink(v) {
+            let written = rt.name.is_empty().then(|| expression_column_name(v));
+            let before = v.clone();
+            simplify_clause_bools(v, params)?;
+            if let (Some(name), true) = (written, *v != before) {
+                rt.name = name;
+            }
+        }
+    }
+    for c in [
+        s.where_clause.as_deref_mut(),
+        s.having_clause.as_deref_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        simplify_clause_bools(c, params)?;
+    }
+    Ok(())
+}
+
+fn simplify_from_bools(f: &mut pg_query::protobuf::Node, params: &[Bson]) -> Result<()> {
+    match f.node.as_mut() {
+        Some(N::RangeSubselect(r)) => {
+            if let Some(q) = r.subquery.as_deref_mut() {
+                simplify_statement_bools(q, params)?;
+            }
+        }
+        Some(N::JoinExpr(j)) => {
+            for side in [j.larg.as_deref_mut(), j.rarg.as_deref_mut()]
+                .into_iter()
+                .flatten()
+            {
+                simplify_from_bools(side, params)?;
+            }
+            if let Some(q) = j.quals.as_deref_mut() {
+                simplify_clause_bools(q, params)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// One clause: its AND / OR simplified when it holds a sublink, and each
+/// sublink's own query in turn.
+fn simplify_clause_bools(c: &mut pg_query::protobuf::Node, params: &[Bson]) -> Result<()> {
+    if !has_sublink(c) {
+        return Ok(());
+    }
+    simplify_bool_constants(c, params)?;
+    crate::walk_expr(c, &mut |n| {
+        if let Some(N::SubLink(sl)) = n.node.as_mut() {
+            if let Some(q) = sl.subselect.as_deref_mut() {
+                simplify_statement_bools(q, params)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `simplify_and_arguments` / `simplify_or_arguments` over every AND and
+/// OR in `n`: an arm that folds to the constant that decides the clause
+/// is the clause, one that cannot decide it is dropped, and a NULL is
+/// kept once, last; a clause left one arm is that arm, and one left none
+/// is the constant no arm decided.
+fn simplify_bool_constants(n: &mut pg_query::protobuf::Node, params: &[Bson]) -> Result<()> {
+    crate::walk_expr(n, &mut |x| {
+        simplify_bool(x, params);
+        Ok(())
+    })
+}
+
+fn simplify_bool(n: &mut pg_query::protobuf::Node, params: &[Bson]) {
+    let Some(N::BoolExpr(b)) = n.node.as_mut() else {
+        return;
+    };
+    let decides = match pg_query::protobuf::BoolExprType::try_from(b.boolop) {
+        Ok(pg_query::protobuf::BoolExprType::AndExpr) => false,
+        Ok(pg_query::protobuf::BoolExprType::OrExpr) => true,
+        _ => return,
+    };
+    for a in &mut b.args {
+        simplify_bool(a, params);
+    }
+    let mut kept = Vec::with_capacity(b.args.len());
+    let mut null = false;
+    for a in std::mem::take(&mut b.args) {
+        match constant_bool(&a, params) {
+            Some(Some(v)) if v == decides => {
+                *n = bool_constant(Some(v));
+                return;
+            }
+            Some(Some(_)) => {}
+            Some(None) => null = true,
+            None => kept.push(a),
+        }
+    }
+    if null {
+        kept.push(bool_constant(None));
+    }
+    match kept.len() {
+        0 => *n = bool_constant(Some(!decides)),
+        1 => *n = kept.pop().expect("one"),
+        _ => {
+            if let Some(N::BoolExpr(b)) = n.node.as_mut() {
+                b.args = kept;
+            }
+        }
+    }
+}
+
+/// The boolean an arm folds to (`Some(None)` for NULL), or `None` for one
+/// that reads anything but constants.
+fn constant_bool(a: &pg_query::protobuf::Node, params: &[Bson]) -> Option<Option<bool>> {
+    if has_sublink(a) || reads_init_plan(a) || !crate::folds_to_constant(a) {
+        return None;
+    }
+    match crate::const_value(a, params) {
+        Ok(Bson::Boolean(v)) => Some(Some(v)),
+        Ok(Bson::Null) => Some(None),
+        _ => None,
+    }
+}
+
+/// `true`, `false`, or `NULL::boolean`.
+fn bool_constant(v: Option<bool>) -> pg_query::protobuf::Node {
+    let c = pg_query::protobuf::Node {
+        node: Some(N::AConst(pg_query::protobuf::AConst {
+            isnull: v.is_none(),
+            location: -1,
+            val: v.map(|b| {
+                pg_query::protobuf::a_const::Val::Boolval(pg_query::protobuf::Boolean {
+                    boolval: b,
+                })
+            }),
+        })),
+    };
+    if v.is_some() {
+        return c;
+    }
+    pg_query::protobuf::Node {
+        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+            arg: Some(Box::new(c)),
+            type_name: Some(pg_query::protobuf::TypeName {
+                names: ["pg_catalog", "bool"]
+                    .iter()
+                    .map(|s| pg_query::protobuf::Node {
+                        node: Some(N::String(pg_query::protobuf::String {
+                            sval: (*s).to_string(),
+                        })),
+                    })
+                    .collect(),
+                typemod: -1,
+                location: -1,
+                ..Default::default()
+            }),
+            location: -1,
+        }))),
+    }
+}
+
 pub(crate) fn has_sublink(n: &pg_query::protobuf::Node) -> bool {
     n.node.as_ref().is_some_and(|n| {
         n.nodes()

@@ -3302,18 +3302,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a verbose max over an index is its initplan]
       Backlog-ID: RP-2145
 
-- [ ] **EXPLAIN VERBOSE prints a select list's expression over an
-      InitPlan's parameter as a folded NULL.** `explain (verbose, costs
-      off) select 1 + (select 2)` prints `Output: NULL::integer`, and
-      `select not (select true)` `Output: NULL::boolean`; PostgreSQL 15.20
-      prints `Output: (1 + $0)` and `Output: (NOT $0)`. The lifted sublink
-      is a typed NULL marking the parameter (`initplan::lift_targets`),
-      which `ruleutils` prints as `$0` when it is the whole target, but a
-      FROM-less select list is folded to its constant before VERBOSE prints
-      it. Found while working RP-2131.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_a_select_list_initplan_is_drawn_verbose
-      Backlog-ID: RP-2136
-
 - [ ] **EXPLAIN draws a FROM-less subquery alone in FROM as a Subquery
       Scan unless it is a list of named, typed constants.** RP-2132 pulls
       up `(select 1 as a, 2 as b) s`, and a CTE read once that is one, as
