@@ -22989,17 +22989,22 @@ fn plan_series_select(
                 } else {
                     rt.name.clone()
                 };
+                // The `int8` overload's column is `bigint` (RP-2144).
                 let fields = vec![(
                     series.column.clone(),
                     series.column.clone(),
-                    "int4".to_string(),
+                    if series.int8 { "int8" } else { "int4" }.to_string(),
                 )];
                 // The series' first value is a real row to type the
                 // expression from: a scalar call is typed by its result.
                 let mut sample = Document::new();
                 sample.insert(
                     series.column.clone(),
-                    Bson::Int32(i32::try_from(series.start).unwrap_or_default()),
+                    if series.int8 {
+                        Bson::Int64(series.start)
+                    } else {
+                        Bson::Int32(i32::try_from(series.start).unwrap_or_default())
+                    },
                 );
                 let row = row_column_expr(val, &fields, params, &sample)?;
                 columns.push((out, series.column.clone()));
@@ -36923,7 +36928,10 @@ pub fn select_output_def(
     } else if let Some(join) = &sel.join {
         join_output_def(join, lookup)?
     } else if let Some(series) = &sel.series {
-        TableDef::new("", vec![Column::new(&series.column, "int4", false)])
+        // The `int8` overload's column is `bigint` (RP-2144: a bigint
+        // series read as `int4` summed to a wrapped `bigint`).
+        let ty = if series.int8 { "int8" } else { "int4" };
+        TableDef::new("", vec![Column::new(&series.column, ty, false)])
     } else if sel.table.is_empty() {
         TableDef::new("", Vec::new())
     } else {

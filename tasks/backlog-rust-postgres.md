@@ -3329,29 +3329,6 @@ a regression test.
       Verify: tests/backlog/test_rp_explain_costs.py::test_plan[a verbose max over an index is its initplan]
       Backlog-ID: RP-2145
 
-- [ ] **EXPLAIN of an aggregate over a FROM function is unpriced in four
-      shapes.** A plain aggregate over `generate_series` reads its Function
-      Scan since this item's first part, where its WHERE is one
-      `series_qual` prices. Left, against PostgreSQL 15.20:
-      - `explain select count(*) from unnest(array[1,2])`: the Aggregate
-        and `Function Scan on unnest` at zeros; there `(cost=0.03..0.04
-        rows=1 width=8)` over `(cost=0.00..0.02 rows=2 width=0)`
-        (RP-2137's VALUES list of a function answered at plan time);
-      - grouped, `select g, count(*) from generate_series(1,3) g group by
-        g`: a zero `HashAggregate` over `Subquery Scan on g` over
-        `Function Scan on generate_series g_1`; there `HashAggregate
-        (cost=0.05..0.08 rows=3 width=12)` over the Function Scan;
-      - under VERBOSE, which `explain::series_aggregate` declines: there
-        the scan is `Function Scan on pg_catalog.generate_series g` with
-        `Output: g` and `Function Call: generate_series(1, 3)`;
-      - a WHERE `series_qual` does not price (`g % 2 = 0`, `g::text =
-        '3'`), read through two Subquery Scans; there `Aggregate
-        (cost=0.15..0.17 ...)` over the filtered Function Scan.
-      (`where false` there is a `Result` with `One-Time Filter: false`,
-      RP-2138.) Found while working RP-2142.
-      Verify: tests/backlog/test_rp_found_rp303.py::test_an_aggregate_over_a_function_reads_its_scan
-      Backlog-ID: RP-2144
-
 - [ ] **EXPLAIN VERBOSE prints a select list's expression over an
       InitPlan's parameter as a folded NULL.** `explain (verbose, costs
       off) select 1 + (select 2)` prints `Output: NULL::integer`, and

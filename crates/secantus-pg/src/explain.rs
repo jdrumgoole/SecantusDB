@@ -4187,31 +4187,96 @@ pub(crate) fn attach_having_filter(root: &mut PlanNode, filter: &Option<String>)
     agg.details.insert(at, ("Filter".into(), filter.clone()));
 }
 
-/// A plain aggregate over a FROM `generate_series` (RP-2144): the
-/// executor reads the series as a FROM subquery, drawn as a `Subquery Scan
-/// on <alias>` over `Function Scan on generate_series <alias>_1`, both at
-/// zeros; PostgreSQL's Aggregate reads the Function Scan itself. Draws that
-/// scan, named by the alias and keeping its Filter, priced by
-/// `cost_functionscan` (the WHERE's quals and selectivity where
-/// `series_qual` gives them) and as wide as the series' column where an
-/// aggregate reads it, and the Aggregate over it. Leaves the tree as it is
-/// where any of that is not modelled.
-pub(crate) fn series_aggregate(
-    tree: &mut PlanNode,
+/// The series an aggregate reads through its FROM subquery (RP-2144):
+/// `(series, alias, whether a WHERE filters it, the Subquery Scans drawn
+/// over its Function Scan)`. A WHERE the series does not take is the
+/// executor's residual over a subquery that is the series alone, a second
+/// Subquery Scan: PostgreSQL's Function Scan filters by it.
+fn series_source(
     agg: &secantus_pgplan::Aggregate,
-    qual: Option<&secantus_pgplan::SeriesQual>,
-) {
-    use secantus_pgplan::OutputCol;
-    let Some(sub) = agg.sub.as_deref() else {
-        return;
-    };
+) -> Option<(&secantus_pgplan::Series, &str, bool, usize)> {
+    let sub = agg.sub.as_deref()?;
     let Statement::Select(sel) = sub.plan.as_ref() else {
-        return;
+        return None;
     };
-    let Some(series) = &sel.series else {
-        return;
+    if let Some(series) = &sel.series {
+        if !simple_series_sub(sel) {
+            return None;
+        }
+        let filters = !agg.filter.is_empty() || sel.residual.is_some() || !sel.filter.is_empty();
+        return Some((series, &sub.alias, filters, 1));
+    }
+    let inner = sel.sub.as_deref()?;
+    let Statement::Select(i) = inner.plan.as_ref() else {
+        return None;
     };
-    let plain = agg.group_by.is_empty()
+    let series = i.series.as_ref()?;
+    let wrapper_only = sel.join.is_none()
+        && sel.windows.is_empty()
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+        && sel.casts.iter().all(Option::is_none)
+        && sel.residual.is_some()
+        && sel.columns.iter().all(|(a, b)| a == b);
+    // The WHERE may split, the conjuncts that lower a filter beside the
+    // residual: the scan's Filter prints them all, and `series_qual` prices
+    // them.
+    let bare =
+        simple_series_sub(i) && i.sub.is_none() && i.residual.is_none() && agg.filter.is_empty();
+    (wrapper_only && bare).then_some((series, sub.alias.as_str(), true, 2))
+}
+
+/// The Function Scan over a series under `depth` Subquery Scans with
+/// nothing of their own, its details a Filter at most.
+fn series_scan_under(mut n: &PlanNode, depth: usize) -> Option<&PlanNode> {
+    for _ in 0..depth {
+        if !n.name.starts_with("Subquery Scan on ") || !n.details.is_empty() {
+            return None;
+        }
+        let [child] = n.children.as_slice() else {
+            return None;
+        };
+        n = child;
+    }
+    (n.children.is_empty()
+        && n.name.starts_with("Function Scan on generate_series")
+        && n.details.iter().all(|(k, _)| k == "Filter"))
+    .then_some(n)
+}
+
+/// A series' Function Scan as PostgreSQL names it, by its alias.
+fn series_scan_name(alias: &str) -> String {
+    if alias == "generate_series" {
+        "Function Scan on generate_series".to_string()
+    } else {
+        format!(
+            "Function Scan on generate_series {}",
+            secantus_pgplan::scalar::quote_identifier(alias)
+        )
+    }
+}
+
+/// A FROM subquery that is the series alone: no join, window, ordering,
+/// limit, DISTINCT or cast between it and the aggregate over it.
+fn simple_series_sub(sel: &secantus_pgplan::Select) -> bool {
+    sel.sub.is_none()
+        && sel.join.is_none()
+        && sel.windows.is_empty()
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+        && sel.casts.iter().all(Option::is_none)
+}
+
+/// An aggregate with no grouping, ordering, limit or DISTINCT whose
+/// select list is its aggregates in order, each over a column or nothing:
+/// the plain Aggregate `cost_agg`'s AGG_PLAIN prices.
+fn plain_aggregate(agg: &secantus_pgplan::Aggregate) -> bool {
+    use secantus_pgplan::OutputCol;
+    agg.group_by.is_empty()
         && agg.grouping_sets.is_none()
         && agg.groupings.is_empty()
         && agg.having.is_none()
@@ -4227,16 +4292,67 @@ pub(crate) fn series_aggregate(
             .iter()
             .enumerate()
             .all(|(i, (_, c))| *c == OutputCol::Agg(i))
-        && agg.items.iter().all(|it| it.expr.is_none());
-    let simple_sub = sel.sub.is_none()
-        && sel.join.is_none()
-        && sel.windows.is_empty()
-        && sel.order.is_empty()
-        && sel.limit.is_none()
-        && sel.offset == 0
-        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
-        && sel.casts.iter().all(Option::is_none);
-    if !plain || !simple_sub || tree.name != "Aggregate" || !tree.details.is_empty() {
+}
+
+/// A plain aggregate over a built-in FROM function answered at plan time
+/// (RP-2144): its Function Scan, priced (RP-2137), returns its columns only
+/// where an aggregate reads one (`use_physical_tlist` is refused under an
+/// Agg, so the scan's target list is what the aggregates read), and the
+/// Aggregate over it is `cost_agg`'s AGG_PLAIN. Leaves the tree as it is
+/// where the scan is not priced or the aggregates not modelled.
+pub(crate) fn function_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    shown: &str,
+) {
+    if !plain_aggregate(agg) || tree.name != "Aggregate" || !tree.details.is_empty() {
+        return;
+    }
+    let Some(clause) = crate::scan_estimate::agg_clause_costs_of(&agg.items) else {
+        return;
+    };
+    let [scan] = tree.children.as_mut_slice() else {
+        return;
+    };
+    if scan.name != shown || !scan.children.is_empty() {
+        return;
+    }
+    let Some(estimate) = scan.estimate.as_mut() else {
+        return;
+    };
+    if estimate.1 <= 0.0 {
+        return;
+    }
+    if agg
+        .items
+        .iter()
+        .all(|it| it.field.is_none() && it.expr.is_none())
+    {
+        estimate.3 = 0;
+    }
+    let input = *estimate;
+    tree.estimate = Some(crate::scan_estimate::plain_agg_estimate_of(input, &clause));
+}
+
+/// A plain aggregate over a FROM `generate_series` (RP-2144): the
+/// executor reads the series as a FROM subquery, drawn as a `Subquery Scan
+/// on <alias>` over `Function Scan on generate_series <alias>_1`, both at
+/// zeros; PostgreSQL's Aggregate reads the Function Scan itself. Draws that
+/// scan, named by the alias and keeping its Filter, priced by
+/// `cost_functionscan` (the WHERE's quals and selectivity where
+/// `series_qual` gives them) and as wide as the series' column where an
+/// aggregate reads it, and the Aggregate over it. Leaves the tree as it is
+/// where any of that is not modelled.
+pub(crate) fn series_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    qual: Option<&secantus_pgplan::SeriesQual>,
+) {
+    let Some((series, alias, filters, depth)) = series_source(agg) else {
+        return;
+    };
+    let plain = plain_aggregate(agg) && agg.items.iter().all(|it| it.expr.is_none());
+    if !plain || tree.name != "Aggregate" || !tree.details.is_empty() {
         return;
     }
     let Some(clause) = crate::scan_estimate::agg_clause_costs_of(&agg.items) else {
@@ -4245,21 +4361,13 @@ pub(crate) fn series_aggregate(
     let [wrapper] = tree.children.as_slice() else {
         return;
     };
-    let [scan] = wrapper.children.as_slice() else {
+    let Some(scan) = series_scan_under(wrapper, depth) else {
         return;
     };
-    if !wrapper.name.starts_with("Subquery Scan on ")
-        || !wrapper.details.is_empty()
-        || !scan.children.is_empty()
-        || !scan.name.starts_with("Function Scan on generate_series")
-        || scan.details.iter().any(|(k, _)| k != "Filter")
-    {
-        return;
-    }
     // The WHERE is the Aggregate's filter over the subquery's rows, which
     // the scan's Filter prints.
     let filtered = scan.details.iter().any(|(k, _)| k == "Filter");
-    if filtered != (!agg.filter.is_empty() || sel.residual.is_some() || !sel.filter.is_empty()) {
+    if filtered != filters {
         return;
     }
     // The scan returns the series' column only where an aggregate reads it.
@@ -4274,21 +4382,173 @@ pub(crate) fn series_aggregate(
         }
         (true, None) => return,
     };
-    let name = if sub.alias == "generate_series" {
-        "Function Scan on generate_series".to_string()
-    } else {
-        format!(
-            "Function Scan on generate_series {}",
-            secantus_pgplan::scalar::quote_identifier(&sub.alias)
-        )
-    };
-    let mut node = PlanNode::new(name);
+    let mut node = PlanNode::new(series_scan_name(alias));
     node.details = scan.details.clone();
     node.estimate = Some(estimate);
     tree.children = vec![node];
     tree.estimate = Some(crate::scan_estimate::plain_agg_estimate_of(
         estimate, &clause,
     ));
+}
+
+/// `estimate_num_groups` over a FROM function's column with no
+/// statistics: `get_variable_numdistinct` takes the relation's rows where
+/// fewer than `DEFAULT_NUM_DISTINCT`, else 200; a restriction keeping
+/// `rows` of its `tuples` scales that by `1 - ((tuples - rows) / tuples) ^
+/// (tuples / distinct)`, and the groups are at most the input's rows
+/// (PostgreSQL 15.20: `g < 100` over a series of 1,000 keeps 333 rows in
+/// 174 groups).
+fn no_stats_groups(tuples: f64, rows: f64) -> f64 {
+    let clamp = secantus_pgplan::costsize::clamp_row_est;
+    let mut distinct = if tuples < 200.0 { clamp(tuples) } else { 200.0 };
+    if distinct > tuples {
+        distinct = tuples;
+    }
+    if distinct > 0.0 && rows < tuples {
+        distinct *= 1.0 - ((tuples - rows) / tuples).powf(tuples / distinct);
+    }
+    clamp(distinct).ceil().min(rows).max(1.0)
+}
+
+/// A GROUP BY over a FROM `generate_series` (RP-2144): the executor reads
+/// the series as a FROM subquery, drawn as a HashAggregate over a `Subquery
+/// Scan` over `Function Scan on generate_series <alias>_1`, at zeros (a
+/// Sort over it under an ORDER BY of its keys). PostgreSQL's grouping reads
+/// the Function Scan itself, which computes an expression key
+/// (`make_group_input_target`); its groups are `estimate_num_groups`' with
+/// no statistics, and `add_paths_to_grouping_rel` weighs the HashAggregate
+/// (`cost_agg`'s AGG_HASHED) against a GroupAggregate over a Sort by the
+/// keys (`grouping_choice`), under the ORDER BY the hashed path with a Sort
+/// over it. Leaves the tree as it is where any of that is not modelled: a
+/// WHERE `series_qual` does not price, one under an ORDER BY (a constant
+/// may fix a key), a HAVING, grouping sets, a LIMIT.
+pub(crate) fn series_grouped_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    qual: Option<&secantus_pgplan::SeriesQual>,
+    gucs: crate::scan_estimate::SortGucs,
+    sort_texts: Option<&[String]>,
+) {
+    use crate::scan_estimate as se;
+    use secantus_pgplan::costsize::{grouping_choice, presorted_group, AggCosts};
+    let Some((series, alias, filters, depth)) = series_source(agg) else {
+        return;
+    };
+    let keys = &agg.group_by;
+    let ordered = !agg.order.is_empty();
+    if keys.is_empty()
+        || agg.grouping_sets.is_some()
+        || !agg.groupings.is_empty()
+        || agg.having.is_some()
+        || !agg.exprs.is_empty()
+        || agg.limit.is_some()
+        || agg.offset != 0
+        || agg.with_ties
+        || agg.distinct
+        || agg.join.is_some()
+        || !se::grouped_select_is_plain(agg)
+        || (1..keys.len()).any(|i| keys[..i].iter().any(|k| se::same_group_key(k, &keys[i])))
+        || !agg.order.iter().enumerate().all(|(i, o)| {
+            o.group_index < keys.len()
+                && !agg.order[..i]
+                    .iter()
+                    .any(|p| p.group_index == o.group_index)
+        })
+    {
+        return;
+    }
+    let Some((calls, finals, _)) = se::agg_clause_costs(&agg.items) else {
+        return;
+    };
+    let Some(agg_width) = se::output_agg_width(agg) else {
+        return;
+    };
+    let Some(parts) = se::group_key_parts(keys, |f| Some(f.to_string())) else {
+        return;
+    };
+    let hash = if ordered {
+        if tree.name != "Sort" || tree.children.len() != 1 {
+            return;
+        }
+        &tree.children[0]
+    } else {
+        &*tree
+    };
+    if hash.name != "HashAggregate"
+        || hash.details.len() != 1
+        || hash.details[0].0 != "Group Key"
+        || hash.children.len() != 1
+    {
+        return;
+    }
+    let Some(scan) = series_scan_under(&hash.children[0], depth) else {
+        return;
+    };
+    let scan_details = scan.details.clone();
+    let filtered = !scan_details.is_empty();
+    if filtered != filters || (filtered && ordered) {
+        return;
+    }
+    let column_width = if series.int8 { 8 } else { 4 };
+    let all = se::series_scan_estimate(series, 1);
+    let mut scan = match (filtered, qual) {
+        (false, _) => all,
+        (true, Some(q)) => se::filtered_series_scan_estimate(series, q),
+        (true, None) => return,
+    };
+    let reads_column = !parts.plain.is_empty() || agg.items.iter().any(|it| it.field.is_some());
+    scan.3 = if reads_column { column_width } else { 0 } + parts.width;
+    scan.1 += parts.cost * scan.2;
+    let groups = no_stats_groups(all.2, scan.2);
+    if groups > 50_000.0 {
+        return;
+    }
+    let width = if parts.plain.is_empty() {
+        0
+    } else {
+        column_width
+    } + parts.width
+        + agg_width;
+    let (hs, ht, _, _) =
+        se::hashed_count_agg_estimate(scan, keys.len(), (calls, finals, 0), groups, 0);
+    let hashed = (hs, ht + parts.cost * groups, groups, width);
+    let sort = se::sort_estimate(scan, gucs);
+    let (gs, gt) = presorted_group(
+        sort.0,
+        sort.1,
+        scan.2,
+        groups,
+        keys.len(),
+        Some(AggCosts::simple(calls, finals)),
+    );
+    let grouped = (gs, gt + parts.cost * groups, groups, width);
+    let mut scan_node = PlanNode::new(series_scan_name(alias));
+    scan_node.details = scan_details;
+    scan_node.estimate = Some(scan);
+    if grouping_choice(
+        (hashed.0, hashed.1),
+        &[(grouped.0, grouped.1)],
+        groups,
+        ordered,
+    )
+    .is_some()
+    {
+        let mut node = group_aggregate_over_sort(agg, sort_texts, &[], scan_node);
+        node.children[0].estimate = Some(sort);
+        node.estimate = Some(grouped);
+        *tree = node;
+    } else {
+        let hash = if ordered {
+            &mut tree.children[0]
+        } else {
+            &mut *tree
+        };
+        hash.children = vec![scan_node];
+        hash.estimate = Some(hashed);
+        if ordered {
+            tree.estimate = Some(se::sort_estimate(hashed, gucs));
+        }
+    }
 }
 
 /// A FROM function answered at plan time is planned as its rows' VALUES

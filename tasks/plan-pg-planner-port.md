@@ -1125,6 +1125,38 @@ and Function Call.** Closes RP-2064.
   column of a series drawn over a Values Scan; a GROUP BY over a series
   drawn as the executor's subquery.
 
+**PR 43 (2026-12-25): an aggregate over a FROM function is priced; a
+bigint series answers in bigint.** Closes RP-2144 (its VERBOSE shape
+landed with PR 42).
+- `explain::function_aggregate`: a plain aggregate over a built-in
+  answered at plan time is `cost_agg`'s AGG_PLAIN over its Function Scan
+  (priced by PR 41), the scan's width 0 where no aggregate reads its
+  column.
+- `explain::series_grouped_aggregate`: a GROUP BY over a series reads the
+  Function Scan, which computes an expression key
+  (`make_group_input_target`); its groups are `estimate_num_groups`' with
+  no statistics (`no_stats_groups`: the relation's rows under 200, else
+  200, scaled by `1 - ((tuples - rows) / tuples) ^ (tuples / distinct)`
+  under a restriction); `grouping_choice` weighs the HashAggregate against
+  a GroupAggregate over a Sort, under an ORDER BY the hashed path with a
+  Sort over it.
+- `series_source`: a WHERE the series does not take is the executor's
+  residual over a subquery that is the series alone (a lowered filter
+  beside it), drawn as two Subquery Scans; both aggregates read the
+  Function Scan through it.
+- Found by its probes and fixed: a bigint series' values were emitted as
+  `integer` and its column typed `int4` (`select_output_def`, the series
+  select's expression typing), so values past the `int4` range wrapped and
+  `sum` was typed as an `integer`'s. Now `bigint` throughout.
+- Seen by its probes and left (each the same over a table): an aggregate
+  of a cast `jsonb` argument (`sum(value::int)`) unpriced, as
+  `agg_clause_costs_of` refuses the cast; `sum` and `avg` of one `bigint`
+  column charged two transition calls where PostgreSQL shares one state
+  (`find_compatible_trans`). Also left: a HAVING, a LIMIT or a WHERE
+  constant fixing a key over a series' grouping (RP-2139's mechanism),
+  `count(distinct ...)`, a LIKE (`no_stats_qual` does not price it), and a
+  GROUP BY over a built-in other than a series.
+
 **Slice-1 risks:**
 - **Selectivity drift** between lowering each conjunct and lowering the
   whole WHERE (`$ne: null` guards, OR forms, the bpchar-bounds
