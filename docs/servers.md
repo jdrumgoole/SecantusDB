@@ -62,7 +62,7 @@ in [MongoDB server releases](releases.md).
 ### PostgreSQL server
 
 The PostgreSQL server is the `secantus-pg` crate on crates.io (`cargo
-install secantus-pg --version 0.1.0-beta.21`), is in the PyPI wheel, and also ships as a standalone
+install secantus-pg --version 0.1.0-beta.22`), is in the PyPI wheel, and also ships as a standalone
 `secantusd-pg` archive on
 the `secantusd-pg-v*` tags on
 [GitHub Releases](https://github.com/jdrumgoole/SecantusDB/releases):
