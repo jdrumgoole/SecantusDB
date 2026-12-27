@@ -856,7 +856,12 @@ pub(super) fn unsorted(
 /// outer side is the covered projection, whose node is the last of the
 /// plan's. Nothing but the index scan and its projection is measured under
 /// a join: no skip, limit, key filter or computed field.
-pub(super) fn covered_under(uuid: &str, front: &Front, spec: &Document) -> Option<Under> {
+pub(super) fn covered_under(
+    uuid: &str,
+    front: &Front,
+    spec: &Document,
+    nothing: bool,
+) -> Option<Under> {
     let seek = front.seek.as_ref()?;
     if front.skip > 0
         || front.limit > 0
@@ -865,7 +870,7 @@ pub(super) fn covered_under(uuid: &str, front: &Front, spec: &Document) -> Optio
     {
         return None;
     }
-    let plan = build_covered(uuid, front, spec)?;
+    let plan = covered(uuid, front, spec, nothing)?;
     let node = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
     Some(Under {
         plan,
@@ -889,6 +894,14 @@ pub(super) fn covered_under(uuid: &str, front: &Front, spec: &Document) -> Optio
 /// projection's, each the slot of the key field it names (measured
 /// 8.2.11, 2026-12-07).
 pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Option<Plan> {
+    covered(uuid, front, spec, false)
+}
+
+/// [`build_covered`], with `nothing`: a `$group` after a `$lookup` reads a
+/// field the projection drops, which the plan asks of it as its shared
+/// `Nothing` environment slot, taken after the key fields' and before the
+/// projection's own (measured 8.2.11, RM-10085).
+fn covered(uuid: &str, front: &Front, spec: &Document, nothing: bool) -> Option<Plan> {
     let seek = front.seek.as_ref()?;
     if seek.fetched || seek.keys.multikey {
         return None;
@@ -999,6 +1012,9 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
         };
     }
     node += 1;
+    if nothing {
+        env.push((slots.next(), "Nothing (nothing)".to_string()));
+    }
     let result = slots.next();
     let (object, stage) = if plain.is_some() {
         let spec = Expr::AddSpec {
