@@ -2058,15 +2058,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       `tests/mongod_live/test_lookup_pushed_matrix.py`).
       Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_beside_a_lookup_over_an_index_front_is_explained_as_mongod_does
       Backlog-ID: RM-10084
-- [ ] **A `$group` after a `$lookup` on a field a covered `$project` in front
-      drops is explained as a classic stage.** `[$match {a: 3}, $project
-      {a: 1, _id: 0}, $lookup on a, $group {_id: "$k"}]` over an index on `a`
-      is SBE in mongod 8.2.11, whose plan carries a `Nothing` environment
-      slot for the field the projection dropped; this server builds the
-      covered join and the group over fields the projection keeps. Found
-      2026-12-19 working RM-827.
-      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_after_a_lookup_on_a_field_a_covered_projection_drops
-      Backlog-ID: RM-10085
 - [ ] **`currentOp` lists no internal threads, a transaction's `snapshot` read timestamp, or a running `find`'s yields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since

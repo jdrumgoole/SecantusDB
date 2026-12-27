@@ -3552,13 +3552,41 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                                     ) && kept.contains(k.as_str())
                                 }) && kept.iter().all(|k| p.contains_key(*k))
                             });
-                            if !projected {
+                            // A covered projection may drop a field the
+                            // group reads: the plan asks it of the
+                            // projection as a `Nothing` slot (measured
+                            // 8.2.11, RM-10085). The joins' local fields
+                            // are kept all the same, and a group that
+                            // also reads an `as` is not measured.
+                            let covered = on.seek.as_ref().is_some_and(|k| !k.fetched);
+                            // (Over a covered projection a group that reads
+                            // an `as` is the same unmeasured shape as before.)
+                            if covered && asked {
+                                return None;
+                            }
+                            let dropped = covered
+                                && !asked
+                                && !projected
+                                && s.projection.as_ref().is_some_and(|p| {
+                                    p.iter().filter(|(k, _)| *k != "_id").all(|(k, v)| {
+                                        matches!(
+                                            v,
+                                            Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1)
+                                        ) && kept.contains(k.as_str())
+                                    }) && front.lookups.iter().all(|l| {
+                                        l.get_str("localField").is_ok_and(|f| {
+                                            p.contains_key(f.split('.').next().unwrap_or(f))
+                                                || f == "_id"
+                                        })
+                                    })
+                                });
+                            if !projected && !dropped {
                                 return None;
                             }
                             // The joins read them all; the scan only
                             // the ones that are not an `as` (the build
                             // takes those out).
-                            (Some(reads.clone()), asked)
+                            (Some(reads.clone()), asked || dropped)
                         }
                         None => (None, false),
                     };

@@ -281,8 +281,7 @@ pub(super) fn build(
         && projection.is_some()
         && sort.is_none()
         && group.is_none()
-        && collation.is_none()
-        && !nothing;
+        && collation.is_none();
     if joins.is_empty() || (front.seek.as_ref().is_some_and(|s| !s.fetched) && !covered) {
         return None;
     }
@@ -329,7 +328,7 @@ pub(super) fn build(
         collator: under_collator,
     } = match (sort, group) {
         (None, None) if covered => {
-            let under = super::find::covered_under(uuid, front, projection?)?;
+            let under = super::find::covered_under(uuid, front, projection?, nothing)?;
             slots = Slots(
                 under
                     .plan

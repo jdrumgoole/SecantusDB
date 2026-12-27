@@ -128,10 +128,11 @@ GROUP_FRONTS = [
     ),
     *(f"scan__group_{g}_both" for g in ("k", "a", "all")),
 ]
+#: Fixed (RM-10085); kept to name the shape its regression test runs.
 COVERED_DROPPED = ["covered__group_k_after"]
 
 
-OPEN = {*RM_827, *GROUP_FRONTS, *COVERED_DROPPED}
+OPEN = {*RM_827, *GROUP_FRONTS}
 
 
 @pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])

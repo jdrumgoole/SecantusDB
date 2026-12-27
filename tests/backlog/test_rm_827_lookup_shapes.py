@@ -52,7 +52,7 @@ def test_a_group_beside_a_lookup_over_an_index_front_is_explained_as_mongod_does
     assert differing(rust_mongo, mongod_rs_no_yield, GROUP_FRONTS) == []
 
 
-@pytest.mark.backlog("RM-10085")
+@pytest.mark.backlog_fixed("RM-10085")
 def test_a_group_after_a_lookup_on_a_field_a_covered_projection_drops(
     rust_mongo: Any, mongod_rs_no_yield: Any
 ) -> None:
