@@ -136,7 +136,9 @@ pub fn routes_with(
     if select.casts.iter().any(Option::is_some) {
         return Err(NotRouted::ComputedColumn);
     }
-    if select.order.iter().any(|k| k.expr.is_some()) {
+    // A dropped pseudoconstant key is a computed resjunk entry still
+    // (RP-2061), which the path search does not price.
+    if select.order.iter().any(|k| k.expr.is_some()) || !select.junk_keys.is_empty() {
         return Err(NotRouted::ComputedOrder);
     }
     if select.residual.is_some() && !exprs_cover {
@@ -185,6 +187,7 @@ mod tests {
             lock_clauses: vec![],
             sort_input: vec![],
             order_targets: vec![],
+            junk_keys: vec![],
         }
     }
 

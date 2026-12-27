@@ -347,11 +347,16 @@ const PARAM_LOCATION: i32 = -1_332_000;
 /// and never folded, so an operator over it is evaluated for every row.
 pub fn init_plan_param(n: &pg_query::protobuf::Node) -> Option<usize> {
     match n.node.as_ref() {
-        Some(N::TypeCast(t)) if t.location <= PARAM_LOCATION => {
-            usize::try_from(PARAM_LOCATION - t.location).ok()
-        }
+        Some(N::TypeCast(t)) => param_of_location(t.location),
         _ => None,
     }
+}
+
+/// The parameter a marker's TypeCast `location` names, if it is one.
+pub(crate) fn param_of_location(location: i32) -> Option<usize> {
+    (location <= PARAM_LOCATION)
+        .then(|| usize::try_from(PARAM_LOCATION - location).ok())
+        .flatten()
 }
 
 /// A select list's uncorrelated scalar subquery, an InitPlan of the
@@ -612,6 +617,15 @@ fn lift_targets(
     {
         lift_targets(arm, lookup, params, analyze, plans)?;
     }
+    // Each entry as written, for the ORDER BY keys that name one.
+    let written_targets: Vec<Option<pg_query::protobuf::Node>> = s
+        .target_list
+        .iter()
+        .map(|t| match t.node.as_ref() {
+            Some(N::ResTarget(rt)) => rt.val.as_deref().cloned(),
+            _ => None,
+        })
+        .collect();
     for t in &mut s.target_list {
         let Some(N::ResTarget(rt)) = t.node.as_mut() else {
             continue;
@@ -630,6 +644,44 @@ fn lift_targets(
         lift_sublinks(v, lookup, params, analyze, plans)?;
         if let (Some(name), true) = (written, plans.len() > before) {
             rt.name = name;
+        }
+    }
+    // An ORDER BY key that is no select-list entry
+    // (`findTargetlistEntrySQL99`) is a resjunk entry at the end of the
+    // target list, so its sublinks are InitPlans numbered after the select
+    // list's and ahead of the WHERE's (RP-2061): `order by (select 1)` sorts
+    // by `$0`, a pseudoconstant whose pathkey is dropped. A key written as
+    // an entry is that entry, and reads its InitPlan.
+    if s.op == pg_query::protobuf::SetOperation::SetopNone as i32 {
+        for item in &mut s.sort_clause {
+            let Some(N::SortBy(sb)) = item.node.as_mut() else {
+                continue;
+            };
+            let Some(key) = sb.node.as_deref_mut() else {
+                continue;
+            };
+            if !has_sublink(key) {
+                continue;
+            }
+            let entry = written_targets
+                .iter()
+                .position(|w| w.as_ref().is_some_and(|w| crate::same_expression(w, key)));
+            if let Some(i) = entry {
+                if let Some(N::ResTarget(rt)) = s.target_list[i].node.as_ref() {
+                    if let Some(v) = rt.val.as_deref() {
+                        *key = v.clone();
+                    }
+                }
+                continue;
+            }
+            simplify_bool_constants(key, params)?;
+            // The parser read the key as an expression, never as a
+            // literal (an ordinal): one that folds to a constant stays a
+            // typed one.
+            if matches!(key.node.as_ref(), Some(N::AConst(_))) {
+                *key = bool_cast(key.clone());
+            }
+            lift_sublinks(key, lookup, params, analyze, plans)?;
         }
     }
     // A FROM-less statement's WHERE is its Result's gating qual, its
@@ -923,6 +975,11 @@ fn bool_constant(v: Option<bool>) -> pg_query::protobuf::Node {
     if v.is_some() {
         return c;
     }
+    bool_cast(c)
+}
+
+/// `c::pg_catalog.bool`.
+fn bool_cast(c: pg_query::protobuf::Node) -> pg_query::protobuf::Node {
     pg_query::protobuf::Node {
         node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
             arg: Some(Box::new(c)),
@@ -1104,6 +1161,37 @@ mod tests {
             .is_empty());
         let mut q = where_of("select (select 1) union all select (select 2)");
         assert_eq!(target_init_plans(&mut q, &e, &[], false).unwrap().len(), 2);
+    }
+
+    /// An ORDER BY key that is no select-list entry is a resjunk entry, its
+    /// sublinks InitPlans after the select list's; a key written as an entry
+    /// reads that entry's parameter (RP-2061).
+    #[test]
+    fn an_order_by_keys_sublinks_follow_the_select_lists() {
+        let key = |q: &N, i: usize| {
+            let N::SelectStmt(s) = q else { unreachable!() };
+            let Some(N::SortBy(sb)) = s.sort_clause[i].node.as_ref() else {
+                unreachable!()
+            };
+            sb.node.as_deref().unwrap().clone()
+        };
+        let mut q = where_of("select a, (select 2) from e order by (select 1), a");
+        assert_eq!(target_init_plans(&mut q, &e, &[], false).unwrap().len(), 2);
+        assert_eq!(init_plan_param(&key(&q, 0)), Some(1));
+        let mut q = where_of("select a, (select 1) from e order by (select 1)");
+        assert_eq!(target_init_plans(&mut q, &e, &[], false).unwrap().len(), 1);
+        assert_eq!(init_plan_param(&key(&q, 0)), Some(0));
+        // A key a constant decides is a typed constant, not an ordinal.
+        let mut q = where_of("select b from e order by (select true) and false, b");
+        assert!(target_init_plans(&mut q, &e, &[], false)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(key(&q, 0).node.as_ref(), Some(N::TypeCast(_))));
+        // A UNION's ORDER BY is the set operation's: not lifted.
+        let mut q = where_of("select 1 union select 2 order by (select 1)");
+        assert!(target_init_plans(&mut q, &e, &[], false)
+            .unwrap()
+            .is_empty());
     }
 
     /// A subquery that reads a table, or holds one of its own, is an

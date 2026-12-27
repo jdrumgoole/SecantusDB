@@ -1920,6 +1920,12 @@ pub struct Select {
     /// rather than a resjunk one of its own -- so the Sort's tuple carries
     /// no second copy of it. Empty, or `None`, for every other key.
     pub order_targets: Vec<Option<usize>>,
+    /// Each ORDER BY key whose pathkey `make_pathkeys_for_sortclauses`
+    /// dropped as a pseudoconstant (RP-1747) but that is a resjunk entry of
+    /// its own (`findTargetlistEntrySQL99` found no target equal to it):
+    /// the target list still carries it, so the scan computes it and its
+    /// width counts (RP-2061). In ORDER BY order.
+    pub junk_keys: Vec<ColumnExpr>,
 }
 
 /// How a `SELECT ... FOR UPDATE` treats a row another transaction holds.
@@ -23104,6 +23110,7 @@ fn plan_series_select(
         lock_clauses: Vec::new(),
         sort_input,
         order_targets: Vec::new(),
+        junk_keys: Vec::new(),
     }))
 }
 
@@ -27670,7 +27677,22 @@ pub(crate) fn same_expression(a: &pg_query::protobuf::Node, b: &pg_query::protob
     static LOCATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re =
         LOCATION.get_or_init(|| regex::Regex::new(r"location: -?\d+").expect("a fixed pattern"));
+    // An InitPlan's output parameter is marked by its location
+    // ([`initplan::init_plan_param`]): `$0` and `$1` are two Params, not
+    // one expression (RP-2061).
+    let params = |n: &pg_query::protobuf::Node| -> Vec<usize> {
+        n.node.as_ref().map_or_else(Vec::new, |n| {
+            n.nodes()
+                .iter()
+                .filter_map(|(n, _, _, _)| match n {
+                    pg_query::NodeRef::TypeCast(t) => initplan::param_of_location(t.location),
+                    _ => None,
+                })
+                .collect()
+        })
+    };
     re.replace_all(&format!("{a:?}"), "") == re.replace_all(&format!("{b:?}"), "")
+        && params(a) == params(b)
 }
 
 fn aggregate_distinct(s: &pg_query::protobuf::SelectStmt) -> Result<bool> {
@@ -35502,6 +35524,7 @@ fn plan_select_rest(
     // Each computed key's field and the output column it is written as
     // (`Select::order_targets`).
     let mut key_targets: Vec<(String, usize)> = Vec::new();
+    let mut junk_keys: Vec<ColumnExpr> = Vec::new();
     // A key that IS a constant of the select list (`select 1 as x ... order
     // by x`, `order by 2` over `select a, 1`) is a pseudoconstant pathkey,
     // which `make_pathkeys_for_sortclauses` drops (`pathkey_is_redundant`,
@@ -35680,6 +35703,12 @@ fn plan_select_rest(
             .and_then(|n| n.parse::<usize>().ok())
             .map(|i| order_exprs[i].clone());
         if constant && drops_constant_keys {
+            // A resjunk entry of its own still (RP-2061).
+            if let Some(e) = &expr {
+                if !key_targets.iter().any(|(f, _)| *f == field) {
+                    junk_keys.push(e.clone());
+                }
+            }
             continue;
         }
         // Over a set-returning function, a column the WHERE equates with a
@@ -35749,6 +35778,7 @@ fn plan_select_rest(
         lock_clauses,
         sort_input,
         order_targets,
+        junk_keys,
     }))
 }
 
@@ -36303,6 +36333,7 @@ fn plan_join_plain_select(
         lock_clauses: Vec::new(),
         sort_input: Vec::new(),
         order_targets: Vec::new(),
+        junk_keys: Vec::new(),
     }))
 }
 
@@ -40170,6 +40201,7 @@ fn plan_select_srf(
         lock_clauses: Vec::new(),
         sort_input: Vec::new(),
         order_targets: Vec::new(),
+        junk_keys: Vec::new(),
     })))
 }
 
