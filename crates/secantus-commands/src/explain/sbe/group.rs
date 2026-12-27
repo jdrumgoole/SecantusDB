@@ -1149,6 +1149,27 @@ pub(super) fn build(
     front: &Front,
     sort: Option<&[(String, bool)]>,
 ) -> Option<Plan> {
+    build_with(group, uuid, last, front, sort, false, None)
+}
+
+/// [`build`], with `nothing`: a join and a `$group` behind this one read a
+/// field its groups lack, which the plan asks of them as its shared
+/// `Nothing` environment slot, taken just before the groups' object
+/// (measured 8.2.11, RM-10084).
+/// `covering` is a `$project` in front of the group that an index scan
+/// without a fetch covers: the plan is a `PROJECTION_COVERED` of the
+/// projection's fields, every one a slot of the scan, and a field the
+/// group reads that the projection drops is a `Nothing` slot taken after
+/// them (measured 8.2.11, RM-10084).
+pub(super) fn build_with(
+    group: &Document,
+    uuid: &str,
+    last: bool,
+    front: &Front,
+    sort: Option<&[(String, bool)]>,
+    nothing: bool,
+    covering: Option<&Document>,
+) -> Option<Plan> {
     let (id, accs) = parse(group)?;
     let mut args: Vec<&Arg> = match &id {
         Id::One(a) => vec![a],
@@ -1197,8 +1218,42 @@ pub(super) fn build(
     // pushdown puts under the group when it needs a finite set of fields,
     // and a LIMIT. The projection of top-level fields builds no SBE stage.
     let mut slots = Slots(0);
-    let (node, scanned) = match sort {
-        Some(keys) => {
+    let mut dropped: Option<Slot> = None;
+    let (node, scanned) = match (sort, covering) {
+        (None, Some(projection)) => {
+            let seek = front.seek.as_ref().filter(|s| !s.fetched)?;
+            if whole_document
+                || !paths.is_empty()
+                || front.filter.is_some()
+                || front.skip > 0
+                || front.limited()
+            {
+                return None;
+            }
+            let mut kept = BTreeSet::new();
+            for (k, v) in projection {
+                if k == "_id" {
+                    if !matches!(v, Bson::Boolean(false) | Bson::Int32(0) | Bson::Int64(0)) {
+                        return None;
+                    }
+                } else if matches!(v, Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1)) {
+                    kept.insert(k.clone());
+                } else {
+                    return None;
+                }
+            }
+            if kept.is_empty() || fields.contains("_id") {
+                return None;
+            }
+            let mut scanned = covered_scan(seek, uuid, kept.clone(), &mut slots, 0)?;
+            if fields.iter().any(|f| !kept.contains(f)) {
+                let nothing = slots.next();
+                scanned.env.push((nothing, "Nothing (nothing)".to_string()));
+                dropped = Some(nothing);
+            }
+            (front.nodes() + 2, scanned)
+        }
+        (Some(keys), _) => {
             // A sort whose limit or skip pages it keeps no projection of
             // the group's fields (measured 8.2.11, 2026-12-15); the
             // unpaged one has one under the sort, a node and no stage.
@@ -1240,7 +1295,7 @@ pub(super) fn build(
                 },
             )
         }
-        None => {
+        (None, None) => {
             let node: u32 = front.nodes() + 1 + u32::from(projected);
             let scanned = if projected && front.limited() {
                 projected_scan(front, uuid, fields, &mut slots)?
@@ -1254,11 +1309,17 @@ pub(super) fn build(
         mut root,
         record,
         fields: scan_fields,
-        env,
+        mut env,
         query_plan,
         ..
     } = scanned;
-    let field_slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
+    let field_slot = |f: &str| {
+        scan_fields
+            .iter()
+            .find(|(n, _)| n == f)
+            .map(|(_, s)| *s)
+            .or(dropped)
+    };
 
     // The dotted path: `traverseP` over its top-level field, one lambda per
     // level, framed from 1 + (levels - 1) since generating it took those.
@@ -1330,7 +1391,22 @@ pub(super) fn build(
     }
     let lowered = std::cell::Cell::new(taken + 1);
     let gen = |a: &Arg| compile(a, &leaf, &field_expr, &lowered);
-    let (root, result) = finish(&id, &accs, &gen, root, &mut slots, node, last)?;
+    let mut nothing_slot = None;
+    let (root, result) = finish(
+        &id,
+        &accs,
+        &gen,
+        root,
+        &mut slots,
+        node,
+        last,
+        // The plan has one `Nothing` slot: a covered projection that
+        // dropped a field has taken it already.
+        (nothing && dropped.is_none()).then_some(&mut nothing_slot),
+    )?;
+    if let Some(slot) = nothing_slot {
+        env.push((slot, "Nothing (nothing)".to_string()));
+    }
     Some(Plan {
         root,
         result,
@@ -1343,6 +1419,22 @@ pub(super) fn build(
         eof: false,
         collation: None,
     })
+}
+
+/// The frame ids a join behind `group` over `front` finds taken: the ones
+/// the query's filter and the group's expressions took building the plan
+/// (measured 8.2.11, RM-10084).
+pub(super) fn frames_taken(group: &Document, front: &Front) -> Option<u32> {
+    let (id, accs) = parse(group)?;
+    let mut args: Vec<&Arg> = match &id {
+        Id::One(a) => vec![a],
+        Id::Object(children) => children.iter().map(|(_, a)| a).collect(),
+    };
+    args.extend(accs.iter().filter_map(|a| a.arg.as_ref()));
+    let taken: u32 = args.iter().map(|a| builder_frames(a)).sum();
+    // Each `$avg` takes one, for the count it divides by.
+    let avgs = accs.iter().filter(|a| a.op == "$avg").count() as u32;
+    Some(taken + avgs + front.filter.as_ref().map_or(0, Filter::frames))
 }
 
 /// Whether `group` reads each document whole (`$$ROOT` or `$$CURRENT`): the
@@ -1430,7 +1522,7 @@ pub(super) fn after(plan: Plan, group: &Document, last: bool) -> Option<Plan> {
         }
     };
     let node = join + 1;
-    let (root, result) = finish(&id, &accs, &gen, root, &mut slots, node, last)?;
+    let (root, result) = finish(&id, &accs, &gen, root, &mut slots, node, last, None)?;
     Some(Plan {
         root,
         result,
@@ -1559,6 +1651,7 @@ fn compile_test(t: &Test, leaf: &dyn Fn(&Arg) -> Option<Expr>, gen: &Gen) -> Opt
 
 /// The group's accumulators, keys and output object over `root`, each
 /// argument generated by `gen`; the stage and the slot of its result.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     id: &Id,
     accs: &[Acc],
@@ -1567,6 +1660,7 @@ fn finish(
     slots: &mut Slots,
     node: u32,
     last: bool,
+    nothing: Option<&mut Option<Slot>>,
 ) -> Option<(Stage, Slot)> {
     // Spill slots, per accumulator in order ($avg takes two).
     let spills: Vec<Vec<Slot>> = accs
@@ -1821,6 +1915,9 @@ fn finish(
             binds: final_binds,
             input: Box::new(root),
         };
+    }
+    if let Some(n) = nothing {
+        *n = Some(slots.next());
     }
     let result = slots.next();
     let make = if last { "newBsonObj" } else { "newObj" };

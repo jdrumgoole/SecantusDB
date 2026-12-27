@@ -99,6 +99,127 @@ NAMED: dict[str, tuple[list[dict], list]] = {
         [],
     ),
 }
+_G = {"$group": {"_id": "$k", "c": {"$sum": 1}}}
+_IA = [[("a", 1)]]
+#: A `$group` beside the join over an index front, a filtered scan and a
+#: covered projection (RM-10084), each shape measured on 8.2.11.
+GROUPED: dict[str, tuple[list[dict], list]] = {
+    "match_unindexed": ([{"$match": {"k": 1}}, _G, _join(localField="_id")], []),
+    "match_unindexed_both": (
+        [{"$match": {"k": 1}}, _G, _join(localField="_id"), {"$group": {"_id": "$c"}}],
+        [],
+    ),
+    "match_none": ([{"$match": {"a": 99}}, _G, _join(localField="_id")], _IA),
+    "match_none_both": (
+        [
+            {"$match": {"a": 99}},
+            _G,
+            _join(localField="_id"),
+            {"$group": {"_id": None, "n": {"$sum": 1}}},
+        ],
+        _IA,
+    ),
+    "root": (
+        [
+            {"$match": {"a": 3}},
+            {"$group": {"_id": "$k", "d": {"$push": "$$ROOT"}}},
+            _join(localField="_id"),
+        ],
+        _IA,
+    ),
+    "avg": (
+        [
+            {"$match": {"a": {"$gte": 2}}},
+            {"$group": {"_id": "$k", "m": {"$avg": "$a"}}},
+            _join(localField="_id"),
+        ],
+        _IA,
+    ),
+    "avg_scan": (
+        [
+            {"$group": {"_id": "$k", "x": {"$avg": "$a"}, "y": {"$avg": "$k"}}},
+            _join(localField="_id"),
+        ],
+        [],
+    ),
+    "compound": ([{"$match": {"a": 3}}, _G, _join(localField="_id")], [[("a", 1), ("k", 1)]]),
+    "covered_compound": (
+        [
+            {"$match": {"a": 3}},
+            {"$project": {"a": 1, "k": 1, "_id": 0}},
+            _G,
+            _join(localField="_id"),
+        ],
+        [[("a", 1), ("k", 1)]],
+    ),
+    "covered_on_a": (
+        [
+            {"$match": {"a": 3}},
+            {"$project": {"a": 1, "_id": 0}},
+            {"$group": {"_id": "$a", "c": {"$sum": 1}}},
+            _join(),
+        ],
+        _IA,
+    ),
+    "covered_after_c": (
+        [
+            {"$match": {"a": 3}},
+            {"$project": {"a": 1, "_id": 0}},
+            {"$group": {"_id": "$a", "c": {"$sum": 1}}},
+            _join(),
+            {"$group": {"_id": "$c"}},
+        ],
+        _IA,
+    ),
+    "covered_after_as": (
+        [
+            {"$match": {"a": 3}},
+            {"$project": {"a": 1, "_id": 0}},
+            {"$group": {"_id": "$a", "c": {"$sum": 1}}},
+            _join(),
+            {"$group": {"_id": "$z"}},
+        ],
+        _IA,
+    ),
+    "after_reads_id": (
+        [
+            {"$match": {"a": 3}},
+            _G,
+            _join(localField="_id"),
+            {"$group": {"_id": "$_id", "s": {"$sum": "$c"}}},
+        ],
+        _IA,
+    ),
+    "after_limit": ([{"$match": {"a": 3}}, _G, _join(localField="_id"), {"$limit": 1}], _IA),
+}
+for _n, _v in GROUPED.items():
+    CASES[f"grouped__{_n}"] = _v
+
+#: Behind a `$group` and the join, a `$project` in front that no covered
+#: scan serves, and a `$count`: still explained as classic stages.
+STILL_CLASSIC: dict[str, tuple[list[dict], list]] = {
+    "project_over_fetch": (
+        [
+            {"$match": {"a": 3}},
+            {"$project": {"k": 1, "_id": 0}},
+            {"$group": {"_id": "$k"}},
+            _join(localField="_id"),
+        ],
+        _IA,
+    ),
+    "project_over_scan": (
+        [{"$project": {"k": 1}}, {"$group": {"_id": "$k"}}, _join(localField="_id")],
+        [],
+    ),
+    "project_keeps_id": (
+        [{"$match": {"a": 3}}, {"$project": {"a": 1}}, {"$group": {"_id": "$a"}}, _join()],
+        _IA,
+    ),
+    "count_after": ([{"$match": {"a": 3}}, _G, _join(localField="_id"), {"$count": "n"}], _IA),
+}
+for _n, _v in STILL_CLASSIC.items():
+    CASES[f"still__{_n}"] = _v
+
 for _n, _v in NAMED.items():
     CASES[f"named__{_n}"] = _v
 
@@ -118,6 +239,7 @@ RM_827 = [
     "named__group_after_sort_after_join",
     *(f"covered__{s}_{w}" for s in ("limit", "skip") for w in ("before", "after", "both")),
 ]
+#: Fixed (RM-10084); the shapes its gap test ran, kept as regression tests.
 GROUP_FRONTS = [
     "named__group_join_group",
     *(
@@ -128,11 +250,13 @@ GROUP_FRONTS = [
     ),
     *(f"scan__group_{g}_both" for g in ("k", "a", "all")),
 ]
+#: RM-10084's shapes still open.
+GROUP_OPEN = [f"still__{n}" for n in STILL_CLASSIC]
 #: Fixed (RM-10085); kept to name the shape its regression test runs.
 COVERED_DROPPED = ["covered__group_k_after"]
 
 
-OPEN = {*RM_827, *GROUP_FRONTS}
+OPEN = {*RM_827, *GROUP_OPEN}
 
 
 @pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
