@@ -2880,17 +2880,6 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
-- [ ] **A `$group`'s `$firstN` or `$lastN` with `n: 1` takes a literal array
-      mongod refuses.** mongod 8.2.11 rewrites the accumulator to `$first` /
-      `$last` as it optimizes the pipeline, and the rewritten one reads a
-      literal array as an argument list: `{$group: {_id: null, r: {$firstN:
-      {n: 1, input: [3, 1]}}}}` is 40237, "Failed to optimize pipeline ::
-      caused by :: The $first accumulator is a unary operator". This server
-      answers `[[3, 1]]`, and likewise for an array of paths, `["$x"]`. `n: 2` and
-      `{$literal: [3, 1]}` answer on both.
-      Found 2026-12-17 working RM-10047.
-      Verify: tests/backlog/test_rm_tie_order_by_build.py::test_first_n_of_one_refuses_a_literal_array_in_a_group
-      Backlog-ID: RM-10048
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 

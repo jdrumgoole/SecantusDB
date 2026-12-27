@@ -319,19 +319,22 @@ def test_a_window_function_without_its_input_is_named(
     assert [a[1] for a in want] == [5787907, 5787906, 5787907]
 
 
-@pytest.mark.backlog("RM-10048")
+@pytest.mark.backlog_fixed("RM-10048")
 @pytest.mark.parametrize("op", ["$firstN", "$lastN"])
+@pytest.mark.parametrize("n", [1, 1.0, {"$literal": 1}, 2, {"$add": [0, 1]}])
+@pytest.mark.parametrize("input_", [[3, 1], ["$x"], [], {"$literal": [3, 1]}, "$x"])
 def test_first_n_of_one_refuses_a_literal_array_in_a_group(
-    rust_mongo: Any, mongod: Any, op: str
+    rust_mongo: Any, mongod: Any, op: str, n: Any, input_: Any
 ) -> None:
     """mongod 8.2.11 rewrites a `$group`'s `$firstN` / `$lastN` whose `n` is 1
     to `$first` / `$last` as it optimizes the pipeline, and that one refuses
-    a literal array: 40237, "Failed to optimize pipeline". This server
-    answers the array."""
+    a literal array: 40237, "Failed to optimize pipeline". An `n` that only
+    folds to 1 rewrites later, after an array of constants has folded, so only
+    an array that reads a field fails there."""
 
     def answer(client: Any) -> tuple:
         coll = _fill(client, 3)
-        group = {"$group": {"_id": None, "r": {op: {"n": 1, "input": [3, 1]}}}}
+        group = {"$group": {"_id": None, "r": {op: {"n": n, "input": input_}}}}
         return mongo_answer(lambda: list(coll.aggregate([group])))
 
     assert answer(rust_mongo) == answer(mongod)
