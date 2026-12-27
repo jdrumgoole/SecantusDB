@@ -682,8 +682,9 @@ def _arm_crash_faulthandler(config: pytest.Config) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def _hang_watchdog():
-    """Dump every thread's stack and hard-exit if a worker is still alive 25 min
-    into the session — so a wedged run names its culprit instead of dying silent.
+    """Dump every thread's stack and hard-exit a wedged worker -- in CI one still
+    alive 25 min into the session, locally one that has stopped starting tests --
+    so a wedged run names its culprit instead of dying silent.
 
     The per-test ``timeout`` (pytest-timeout, 600s) only covers a test's own body,
     not collection, session-scoped fixture setup, or xdist worker *shutdown*. A
@@ -702,14 +703,22 @@ def _hang_watchdog():
     # INTERNALERROR), with the stderr dumps lost. The watchdog exists to name a
     # WEDGED worker, not to kill a slow-but-progressing one; locally the only
     # hard deadline worth enforcing is "something is truly stuck".
-    _hang_seconds = float(os.environ.get("SECANTUS_HANG_SECONDS", "5400"))
-    # Route the wedge traceback to the per-worker crash FILE when one is armed
-    # (SECANTUS_FAULTHANDLER_DIR): a worker that wedges in shutdown dies with its
-    # stderr unflushed and unforwarded (xdist reports only "node down"), so a
-    # stderr dump is lost in precisely the case this watchdog exists to explain.
-    # The file survives the dead worker.
-    _hang_file = _crash_dump_file if _crash_dump_file is not None else sys.stderr
-    faulthandler.dump_traceback_later(_hang_seconds, file=_hang_file, exit=True)
+    #
+    # That 90-minute default was itself a session-length deadline, and it killed
+    # progressing workers: a targeted run of 13,750 tests on three workers takes
+    # 97 minutes, and in six runs (2026-12-26) every worker still holding the
+    # timer it armed at its first test hard-exited at the 90-minute mark (status
+    # 1, `_exit` from faulthandler's watchdog thread, the dump lost to fd
+    # capture): "node down: Not properly terminated" at 94-98%, two workers at
+    # once. A deadline on the session's age cannot tell slow from stuck. So
+    # unless CI's explicit deadline is set, the timer is re-armed as each test
+    # starts (`pytest_runtest_setup` below) and fires only when a worker has
+    # gone that test's own timeout plus a grace (SECANTUS_HANG_IDLE_SECONDS,
+    # default 10 min) without starting another: a wedge in a session fixture,
+    # between tests or in shutdown, which pytest-timeout cannot see.
+    explicit = os.environ.get("SECANTUS_HANG_SECONDS")
+    if explicit:
+        faulthandler.dump_traceback_later(float(explicit), file=_hang_dump_file(), exit=True)
     try:
         yield
     finally:
@@ -722,6 +731,50 @@ def _hang_watchdog():
         # historical cancel-on-teardown behaviour.
         if _crash_dump_file is None:
             faulthandler.cancel_dump_traceback_later()
+
+
+#: The suite's per-test timeout (pyproject's `timeout`), for a test whose
+#: budget cannot be read.
+_DEFAULT_TEST_BUDGET = 600.0
+
+
+def _hang_dump_file() -> typing.TextIO:
+    """Where a wedge dump goes: the per-worker crash file when one is armed
+    (SECANTUS_FAULTHANDLER_DIR), since a wedged worker's stderr is never
+    forwarded; otherwise the process's real stderr, never the capture object
+    `sys.stderr` is during a test, whose file is closed when the test ends."""
+    return _crash_dump_file if _crash_dump_file is not None else sys.__stderr__
+
+
+def _test_budget(item: pytest.Item) -> float:
+    """The seconds pytest-timeout gives `item`: its `timeout` mark, else the
+    configured timeout. 0 (no per-test timeout) gives no budget of its own."""
+    mark = item.get_closest_marker("timeout")
+    value: object = None
+    if mark is not None:
+        value = mark.kwargs.get("timeout", mark.args[0] if mark.args else None)
+    if value is None:
+        value = item.config.getoption("timeout", None)
+    if value is None:
+        try:
+            value = item.config.getini("timeout")
+        except ValueError:  # pytest-timeout not loaded: no such ini key
+            value = None
+    try:
+        return max(float(value), 0.0) if value not in (None, "") else _DEFAULT_TEST_BUDGET
+    except (TypeError, ValueError):
+        return _DEFAULT_TEST_BUDGET
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Re-arm the local wedge deadline as each test starts (`_hang_watchdog`):
+    this test's own timeout plus SECANTUS_HANG_IDLE_SECONDS of grace. CI's
+    explicit SECANTUS_HANG_SECONDS is a session deadline the fixture arms once."""
+    if os.environ.get("SECANTUS_HANG_SECONDS"):
+        return
+    grace = float(os.environ.get("SECANTUS_HANG_IDLE_SECONDS", "600"))
+    faulthandler.dump_traceback_later(grace + _test_budget(item), file=_hang_dump_file(), exit=True)
 
 
 # --- Session stall detection (controller-side) ------------------------------
