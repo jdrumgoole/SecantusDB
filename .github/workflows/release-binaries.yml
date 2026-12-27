@@ -751,7 +751,7 @@ jobs:
         # would otherwise replace assets a published wheel was built from.
         # On a tag push `inputs` is empty, so this always attaches.
         if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3  # v3.1.0
         with:
           tag_name: ${{ env.TAG }}
           # A SemVer pre-release (the `-beta.N` suffix has a hyphen) ⇒ mark the
@@ -774,7 +774,7 @@ jobs:
       # it. Attach it in a Windows-only step instead.
       - name: Attach the Windows .zip to the GitHub Release
         if: matrix.os == 'windows' && !inputs.dry_run
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3  # v3.1.0
         with:
           tag_name: ${{ env.TAG }}
           prerelease: ${{ contains(env.VERSION, '-') }}
