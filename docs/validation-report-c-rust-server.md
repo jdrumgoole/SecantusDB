@@ -1,6 +1,6 @@
 # mongo-c-driver Validation Report
 
-Measured 2026-10-15 (raw artifact), generated 2026-10-15 — SecantusDB 0.7.0b3 vs mongo-c-driver 57dba9c (`vendor/mongo-c-driver/`).
+Measured 2026-12-21 (raw artifact), generated 2026-12-21 — SecantusDB 0.7.0b3 vs mongo-c-driver 57dba9c (`vendor/mongo-c-driver/`).
 
 Run `uv run python -m invoke validate-c` to refresh. The official MongoDB **C** driver (`libmongoc`) is the lowest-level official client — and (with the Go and PHP-extension gauges) one of the strictest wire-protocol checks.
 
@@ -9,7 +9,7 @@ Run `uv run python -m invoke validate-c` to refresh. The official MongoDB **C** 
 | Suite | Passed | Failed | Skipped | Total | Pass rate |
 |---|---:|---:|---:|---:|---:|
 | `/BulkOperation` | 93 | 0 | 10 | 103 | 100.0% |
-| `/Client` | 102 | 2 | 17 | 121 | 98.0% |
+| `/Client` | 103 | 2 | 16 | 121 | 98.0% |
 | `/Collection` | 145 | 0 | 12 | 157 | 100.0% |
 | `/Cursor` | 70 | 0 | 0 | 70 | 100.0% |
 | `/Database` | 19 | 0 | 0 | 19 | 100.0% |
@@ -17,26 +17,28 @@ Run `uv run python -m invoke validate-c` to refresh. The official MongoDB **C** 
 | `/ReadPrefs` | 16 | 0 | 0 | 16 | 100.0% |
 | `/WriteCommand` | 6 | 0 | 0 | 6 | 100.0% |
 | `/WriteConcern` | 13 | 0 | 0 | 13 | 100.0% |
-| `/bulkwrite` | 12 | 0 | 1 | 13 | 100.0% |
+| `/bulkwrite` | 11 | 1 | 1 | 13 | 91.6% |
 | `/change_stream` | 23 | 0 | 2 | 25 | 100.0% |
 | `/change_streams` | 11 | 0 | 0 | 11 | 100.0% |
 | `/collection-management` | 5 | 0 | 0 | 5 | 100.0% |
-| `/command_monitoring` | 34 | 0 | 1 | 35 | 100.0% |
+| `/command_monitoring` | 33 | 1 | 1 | 35 | 97.0% |
 | `/crud` | 171 | 0 | 1 | 172 | 100.0% |
 | `/find_and_modify` | 9 | 0 | 0 | 9 | 100.0% |
 | `/gridfs` | 10 | 0 | 1 | 11 | 100.0% |
 | `/gridfs_old` | 32 | 0 | 2 | 34 | 100.0% |
 | `/index-management` | 6 | 0 | 0 | 6 | 100.0% |
 | `/long_namespace` | 8 | 0 | 1 | 9 | 100.0% |
-| **Overall** | **791** | **2** | **48** | **841** | **99.7%** |
+| **Overall** | **790** | **4** | **47** | **841** | **99.4%** |
 
-## Failures (2)
+## Failures (4)
 
 First 30 failed tests for triage:
 
 ```
 /Client/ipv6/single
 /Client/ipv6/single
+/command_monitoring/legacy/find
+/bulkwrite/many_namespaces
 ```
 
 ## How this is generated
