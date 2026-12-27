@@ -225,8 +225,8 @@ fn order_limit_and_offset_are_planned() {
 
 /// A key that is a pseudoconstant of the select list has a constant's
 /// pathkey, which PostgreSQL drops (`pathkey_is_redundant`, RP-1747): the
-/// ORDER BY is the other keys. WITH TIES, a DISTINCT and a volatile key
-/// keep it.
+/// ORDER BY is the other keys, under WITH TIES too (RP-2071). A DISTINCT
+/// and a volatile key keep it.
 #[test]
 fn a_constant_order_key_is_dropped() {
     let fields = |sql: &str| match plan_ok(sql) {
@@ -250,8 +250,12 @@ fn a_constant_order_key_is_dropped() {
     );
     assert_eq!(fields("SELECT id, n + 1 AS x FROM t ORDER BY x").len(), 1);
     assert_eq!(
-        fields("SELECT id, 1 AS x FROM t ORDER BY x FETCH FIRST 1 ROWS WITH TIES").len(),
-        1
+        fields("SELECT id, 1 AS x FROM t ORDER BY x FETCH FIRST 1 ROWS WITH TIES"),
+        none
+    );
+    assert_eq!(
+        fields("SELECT id, 1 AS x FROM t ORDER BY x, n FETCH FIRST 1 ROWS WITH TIES"),
+        ["n"]
     );
     assert!(!fields("SELECT DISTINCT id, 1 AS x FROM t ORDER BY x").is_empty());
 }
