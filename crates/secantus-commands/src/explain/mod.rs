@@ -3278,8 +3278,21 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         _ => None,
                     }
                 });
-            let seek = if front.group_first {
+            let seek = if front.group_first && s.filter.is_empty() {
                 None
+            } else if front.group_first {
+                // The group over a query an index serves: the seek is the
+                // group's own (RM-10084).
+                let whole = front.group.as_ref().is_some_and(sbe::group_reads_document);
+                (tried.len() <= 1 && !whole)
+                    .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
+                    .flatten()
+                    .or_else(|| fetch_seek(&plan))
+                    .or_else(|| {
+                        (tried.len() <= 1)
+                            .then(|| group_fetch_seek(&plan).or_else(|| group_covered_seek(&plan)))
+                            .flatten()
+                    })
             } else if group_sort_seek.is_some() {
                 group_sort_seek.clone()
             } else if !front.lookups.is_empty() {
@@ -3384,9 +3397,16 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             if front.group_first {
                 // The groups are what the join reads: a plan of the group
                 // alone, then the join over it.
-                let group_stage = [Bson::Document(doc! {
+                let mut group_stage = vec![];
+                if !s.filter.is_empty() {
+                    group_stage.push(Bson::Document(doc! { "$match": s.filter.clone() }));
+                }
+                if let Some(stage) = &s.projection_stage {
+                    group_stage.push(Bson::Document(stage.clone()));
+                }
+                group_stage.push(Bson::Document(doc! {
                     "$group": front.group.clone().unwrap_or_default()
-                })];
+                }));
                 let groups: Vec<Document> = t
                     .docs(storage)
                     .ok()
@@ -3401,7 +3421,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     })
                     .unwrap_or_default();
                 let disk = !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
-                if forward_scan && filtered && on.seek.is_none() {
+                if (forward_scan && filtered && on.seek.is_none()) || on.seek.is_some() {
                     ctx.storage().ok().and_then(|st| {
                         lookup_joins(st, &db, &front.lookups, &groups, disk, None, None)
                     })
@@ -3409,18 +3429,30 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     None
                 }
                 .and_then(|joins| {
-                    sbe::lookup_plan(
+                    // A group behind the join that reads a field the first
+                    // one's groups lack: the plan asks it of `Nothing`.
+                    let nothing = match (&front.group_after, &front.group) {
+                        (Some(after), Some(first)) => sbe::group_reads(after)?
+                            .iter()
+                            .any(|f| f != "_id" && !first.contains_key(f)),
+                        _ => false,
+                    };
+                    let plan = sbe::lookup_plan(
                         &uuid,
                         &on,
                         &joins,
-                        last,
+                        last && front.group_after.is_none(),
                         None,
                         None,
+                        s.projection_stage.as_ref().and(s.projection.as_ref()),
                         None,
-                        None,
-                        false,
+                        nothing,
                         front.group.as_ref(),
-                    )
+                    )?;
+                    match &front.group_after {
+                        Some(g) => sbe::group_after(plan, g, last),
+                        None => Some(plan),
+                    }
                 })
             } else if front.lookups.is_empty() {
                 front
@@ -4808,6 +4840,8 @@ struct SbeFront {
     /// The `$group` comes first and the one `$lookup` joins its groups
     /// (RM-827).
     group_first: bool,
+    /// A `$group` behind the join of a `group_first` front (RM-10084).
+    group_after: Option<Document>,
 }
 
 /// How many of the stages after the query mongod runs in SBE with it, and
@@ -4835,15 +4869,21 @@ fn sbe_front(
     }
     // A `$group` and the one `$lookup` after it, alone: mongod runs the
     // group in SBE and joins its groups (measured 8.2.11, RM-827).
-    if let ([first, second], 2, true) = (&s.rest[..], pushed, exists) {
+    let behind = match (&s.rest[..], pushed) {
+        ([first, second, third, ..], 3) => third
+            .get_document("$group")
+            .ok()
+            .map(|g| (first, second, Some(g.clone()))),
+        ([first, second, ..], 2) => Some((first, second, None)),
+        _ => None,
+    };
+    if let (Some((first, second, group_after)), true) = (behind, exists) {
         if let (Ok(g), Ok(l)) = (first.get_document("$group"), second.get_document("$lookup")) {
             if collation.is_none()
                 && s.sort.is_none()
-                && s.projection_stage.is_none()
                 && s.hint.is_none()
                 && s.skip == 0
                 && s.limit == 0
-                && s.filter.is_empty()
             {
                 return Some(SbeFront {
                     pushed,
@@ -4851,6 +4891,7 @@ fn sbe_front(
                     lookups: vec![l.clone()],
                     tail: vec![],
                     group_first: true,
+                    group_after,
                 });
             }
         }
@@ -5020,6 +5061,7 @@ fn sbe_front(
         lookups,
         tail,
         group_first: false,
+        group_after: None,
     })
 }
 
