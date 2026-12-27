@@ -620,7 +620,7 @@ def test_verbose_union_all_arms(rust_pg: Any) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-2063")
+@pytest.mark.backlog_fixed("RP-2063")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -632,7 +632,7 @@ def test_verbose_union_all_arms(rust_pg: Any) -> None:
     ],
 )
 def test_a_from_less_limit(query: str, expected: list[str], rust_pg: Any) -> None:
-    """The plan is the `Result` alone, with no `Limit` over it (RP-2063)."""
+    """The plan was the `Result` alone, with no `Limit` over it (RP-2063)."""
     assert _plan(rust_pg, query) == expected
 
 

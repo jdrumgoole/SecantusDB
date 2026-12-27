@@ -552,6 +552,13 @@ A line here is a finding one platform or server session cannot fix itself
   ours or mongod's. Run 51915417937 job 160510071555 (2026-12-26, PR #3979):
   `test_yield_iterations.py::test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for`
   counted 46 interrupt checks on the first command where mongod counted 47.
+  On the 12-core Mac too (2026-12-27, a three-worker targeted run of the
+  PostgreSQL session's RP-2063 branch): RM-355's
+  `test_rm_355_364.py::test_the_first_retryable_write_of_a_session_reads_its_history[insert]`
+  counted 27 interrupt checks where mongod 8.2.11 counted 26 -- the
+  reference's count moved, the one its parked journal flusher is meant to
+  pin (25 when the flusher ran free, CI run 49468422526). Three runs of it
+  alone passed.
 - MongoDB server, Linux CI (`mdb-binary (live)`, 2026-12-24; found by
   the Mac's PostgreSQL session): `tests/mongod_live/test_yield_iterations.py`
   counted one fewer yield or tracker ping than mongod, a different test
