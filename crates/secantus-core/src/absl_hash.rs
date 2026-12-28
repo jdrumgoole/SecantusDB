@@ -547,6 +547,34 @@ pub fn string_data_map_order(keys: &[&str]) -> Vec<usize> {
     table.order()
 }
 
+/// mongod's hash of a `RecordId` that is a number: Boost's `hash_combine` of
+/// it onto 0 (Boost Software License 1.0). absl takes it as it is, with no
+/// seed of the process's.
+fn hash_record_id(id: i64) -> u64 {
+    const M: u64 = 0x0e98_46af_9b1a_615d;
+    let mut x = (id as u64).wrapping_add(0x9e37_79b9);
+    x = (x ^ (x >> 32)).wrapping_mul(M);
+    x = (x ^ (x >> 32)).wrapping_mul(M);
+    x ^ (x >> 28)
+}
+
+/// The order mongod iterates a hash map of `RecordId`s (an absl
+/// `node_hash_map`) after `ids` are inserted in the order given: the order
+/// `TEXT_OR` hands on the documents it scored in. The next per-table seed on
+/// this thread decides between the orders there are. Returns indexes into
+/// `ids`.
+pub fn record_id_map_order(ids: &[i64]) -> Vec<usize> {
+    record_id_table(ids, None).order()
+}
+
+fn record_id_table(ids: &[i64], seed: Option<u16>) -> SwissTable {
+    let mut table = SwissTable::new(EXEMPLAR_GROUP_WIDTH, seed);
+    for (at, id) in ids.iter().enumerate() {
+        table.insert(at, hash_record_id(*id), |other| ids[other] == *id);
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +582,52 @@ mod tests {
     #[test]
     fn empty_string_hashes_to_the_seed_plus_the_length_mix() {
         assert_eq!(hash_string(b"", 1000), 1000 + 0x57);
+    }
+
+    /// Every order mongod 8.2.11 gave the documents 1, 2, ... of a text
+    /// search with a score, twelve connections and 25 searches each
+    /// (2026-12-28; `TEXT_OR` met them in that order), comes out of this
+    /// table under some seed.
+    #[test]
+    fn records_come_out_in_the_orders_mongod_gave() {
+        let measured: Vec<Vec<i64>> = vec![
+            vec![2, 1, 3],
+            vec![3, 1, 2],
+            vec![6, 3, 1, 2, 5, 7, 4, 8],
+            vec![8, 4, 2, 1, 3, 5, 6, 7],
+            vec![
+                3, 1, 2, 4, 18, 12, 11, 10, 17, 8, 6, 16, 20, 5, 7, 15, 9, 19, 13, 14,
+            ],
+            vec![
+                6, 16, 20, 5, 7, 15, 9, 19, 13, 14, 3, 1, 2, 4, 18, 12, 11, 10, 17, 8,
+            ],
+            vec![
+                8, 4, 2, 1, 6, 15, 13, 14, 9, 16, 19, 20, 3, 5, 17, 7, 10, 11, 12, 18,
+            ],
+            vec![
+                8, 17, 15, 19, 5, 6, 7, 9, 13, 14, 16, 20, 18, 4, 2, 1, 3, 10, 11, 12,
+            ],
+            vec![
+                18, 3, 4, 9, 16, 13, 14, 15, 19, 20, 6, 1, 2, 5, 7, 17, 10, 11, 12, 8,
+            ],
+            vec![
+                18, 4, 2, 1, 3, 10, 11, 12, 17, 8, 15, 19, 5, 6, 7, 9, 13, 14, 16, 20,
+            ],
+            vec![
+                19, 6, 20, 1, 2, 5, 7, 17, 10, 11, 12, 8, 18, 3, 4, 9, 16, 13, 14, 15,
+            ],
+            vec![
+                19, 20, 3, 5, 17, 7, 10, 11, 12, 18, 8, 4, 2, 1, 6, 15, 13, 14, 9, 16,
+            ],
+        ];
+        for order in measured {
+            let ids: Vec<i64> = (1..=order.len() as i64).collect();
+            let given = |seed: u16| -> Vec<i64> {
+                let table = record_id_table(&ids, Some(seed));
+                table.order().into_iter().map(|at| ids[at]).collect()
+            };
+            assert!((0..1024).any(|seed| given(seed) == order), "{order:?}");
+        }
     }
 
     /// Four keys inserted a, b, c, d can only come out in four orders, and

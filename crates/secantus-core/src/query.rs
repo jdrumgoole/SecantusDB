@@ -158,9 +158,13 @@ fn match_clause_raw(
         // BadValue, which is our implementation leaking onto the wire.
         "$where" => Err(where_refusal(cond)),
         // A top-level name mongod does not know is its own error (measured
-        // 8.2.11, 2026-10-01); `$text` and the other known ones still defer.
+        // 8.2.11, 2026-10-01); the other known ones still defer.
         _ if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key) => {
             Err(unknown_top_level_operator(key))
+        }
+        "$text" => {
+            let doc = crate::bsondoc::from_bytes(raw.as_bytes()).map_err(|_| Fallback::Defer)?;
+            crate::fts::matches(&doc, cond).ok_or(Fallback::Defer)
         }
         _ if key.starts_with('$') => Err(Fallback::Defer),
         _ if internal_expr_split(cond).is_some() => {
@@ -428,10 +432,12 @@ fn match_clause(
         // BadValue, which is our implementation leaking onto the wire.
         "$where" => Err(where_refusal(cond)),
         // A top-level name mongod does not know is its own error (measured
-        // 8.2.11, 2026-10-01); `$text` and the other known ones still defer.
+        // 8.2.11, 2026-10-01); the other known ones still defer.
         _ if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key) => {
             Err(unknown_top_level_operator(key))
         }
+        // With the collection's text index, which the command layer puts in.
+        "$text" => crate::fts::matches(doc, cond).ok_or(Fallback::Defer),
         _ if key.starts_with('$') => Err(Fallback::Defer),
         _ => match internal_expr_split(cond) {
             Some((internal, rest)) => {

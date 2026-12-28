@@ -46,6 +46,9 @@ secantus-icu = { version = "=0.5.3-beta.200", path = "../secantus-icu" }
 # the negative-lookahead `^(?!system\.)` pymongo emits for listCollections name
 # filters. The standalone server has no Python to defer to, so it evaluates here.
 fancy-regex = "0.20"
+# A text index keys a term longer than 224 bytes by its MD5 (`fts/index_key.rs`),
+# as mongod does. The digest `secantus-auth` already carries.
+md-5 = "0.10"
 # `$rand` — a uniform random double in [0, 1). Inherently non-deterministic, so
 # it's NOT byte-pinned to the Python evaluator (no parity corpus case); both
 # engines independently produce a fresh value in range.

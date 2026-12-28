@@ -41,6 +41,7 @@ use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
 use secantus_core::deadline;
 use secantus_core::diff::compute_update_description_for;
+use secantus_core::fts::TextSpec;
 use secantus_core::keystring;
 use secantus_core::order;
 use secantus_core::order::{with_bindata_order, BinDataOrder};
@@ -2744,6 +2745,8 @@ struct IndexDesc {
     /// `Some` for a wildcard index: its projection and the position of its
     /// `$**` field.
     wildcard: Option<WildcardDesc>,
+    /// `Some` for a text index: what of a document it reads.
+    text: Option<Arc<TextSpec>>,
     /// The collection is clustered (a duplicate key is reported as
     /// mongod reports one on a clustered collection's key).
     clustered: bool,
@@ -2761,13 +2764,18 @@ impl IndexDesc {
     /// The index keys `doc` gives this index, encoded in the index's own
     /// BinData order whichever server is writing.
     fn key_variants(&self, doc: &Document, sparse: bool) -> Result<Vec<Vec<u8>>> {
-        with_bindata_order(self.key_order, || {
-            index_key_variants_c(doc, &self.key_spec, sparse, self.collation.as_ref())
-        })
+        Ok(self
+            .key_values(doc, sparse)?
+            .into_iter()
+            .map(|(kb, _)| kb)
+            .collect())
     }
 
     /// [`Self::key_variants`] with the values each key is made of.
     fn key_values(&self, doc: &Document, sparse: bool) -> Result<Vec<(Vec<u8>, Vec<Bson>)>> {
+        if let Some(text) = &self.text {
+            return text_key_values(doc, text, &self.key_spec);
+        }
         with_bindata_order(self.key_order, || {
             index_key_values_c(doc, &self.key_spec, sparse, self.collation.as_ref())
         })
@@ -2889,6 +2897,10 @@ impl IndexDesc {
     /// document holds an array under it (its own entries say where).
     fn multikey_paths_of(&self, doc: &Document) -> (bool, Vec<Vec<String>>) {
         let mut paths: Vec<Vec<String>> = vec![Vec::new(); self.key_spec.len()];
+        if self.text.is_some() {
+            // Multikey from its creation on, with no paths.
+            return (false, paths);
+        }
         if let Some(g) = &self.geo_2d {
             // Several locations make the index multikey; the trailing fields
             // are kept whole in a key, never expanded.
@@ -2923,6 +2935,36 @@ impl IndexDesc {
             return (paths.iter().any(|p| !p.is_empty()), paths);
         }
         (doc_makes_multikey(doc, &self.key_spec), paths)
+    }
+}
+
+/// The keys `doc` has in a text index, each as its sort-key bytes and its
+/// values: the fields before the text ones, the term, its score, the fields
+/// after.
+fn text_key_values(
+    doc: &Document,
+    text: &TextSpec,
+    key_spec: &Document,
+) -> Result<Vec<(Vec<u8>, Vec<Bson>)>> {
+    let keys = text.keys(doc).map_err(text_fault)?;
+    keys.into_iter()
+        .map(|values| {
+            let parts = values
+                .iter()
+                .zip(key_spec.values())
+                .map(|(v, dir)| enc_dir_c(v, direction_of(dir).unwrap_or(1), None))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((compound_join(&parts), values))
+        })
+        .collect()
+}
+
+/// A document a text index cannot hold, as a write reports it.
+fn text_fault((code, errmsg): (i32, String)) -> StorageError {
+    StorageError::QueryError {
+        code,
+        errmsg,
+        exec: false,
     }
 }
 
@@ -3338,6 +3380,20 @@ impl UniqueConflict {
             collation: coll.map(|c| c.spec().clone()),
             clustered: false,
         }
+    }
+
+    /// The conflict of a text index's key: `values` themselves, which no
+    /// field of the document holds.
+    fn of_text_key(mut self, values: &[Bson]) -> Self {
+        if secantus_core::fts::is_text_key(&self.key_pattern) {
+            self.key_value = self
+                .key_pattern
+                .keys()
+                .cloned()
+                .zip(values.iter().cloned())
+                .collect();
+        }
+        self
     }
 
     /// Mark the conflict as one on a clustered collection's key.
@@ -4636,6 +4692,16 @@ pub(crate) fn unsupported_index_type(
     if parse_geo_2d(key_spec, options).is_some() {
         return None;
     }
+    if let Some(text) = TextSpec::parse(key_spec, options) {
+        // Versions 1 and 2 split and key their terms differently.
+        return (text.version() != 3).then(|| {
+            StorageError::CreateIndexUnsupported(format!(
+                "text indexes of version {} are not supported by the Rust storage engine; \
+                 version 3 is",
+                text.version()
+            ))
+        });
+    }
     for (field, v) in key_spec {
         if direction_of(v).is_none() && !secantus_core::hashed::is_hashed_spec(v) {
             let ty = match v {
@@ -4661,6 +4727,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
     let geo_2d = parse_geo_2d(&key_spec, opts);
     let geo_sphere = parse_geo_sphere(&key_spec, opts);
     let wildcard = WildcardDesc::parse(&key_spec, opts);
+    let text = TextSpec::parse(&key_spec, opts).map(Arc::new);
     IndexDesc {
         name,
         key_spec,
@@ -4673,6 +4740,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         geo_2d,
         geo_sphere,
         wildcard,
+        text,
         clustered: false,
         rid_bytes: false,
         key_order: index_bindata_order(opts),
@@ -4724,6 +4792,9 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
             .then(|| key_walk_problem(doc, &desc.key_spec))
             .flatten()
         {
+            return Some(found);
+        }
+        if let Some(found) = desc.text.as_ref().and_then(|t| t.problem(doc)) {
             return Some(found);
         }
         if let Some(gs) = &desc.geo_sphere {
@@ -5458,6 +5529,7 @@ fn index_key_variants(doc: &Document, key_spec: &Document, sparse: bool) -> Resu
 }
 
 /// [`index_key_variants`] for an index keyed by a collation.
+#[cfg(test)]
 fn index_key_variants_c(
     doc: &Document,
     key_spec: &Document,
@@ -19505,6 +19577,44 @@ impl Storage {
                 stored_options.insert(MULTIKEY_PATHS, recorded);
             }
             out
+        } else if let Some(text) = TextSpec::parse(key_spec, options) {
+            // mongod's catalog calls a text index multikey from its creation
+            // on, with no paths.
+            stored_options.insert("multikey", Bson::Boolean(true));
+            let desc = index_desc_from(name.to_string(), key_spec.clone(), stored_options);
+            let shape = desc.shape();
+            let mut out: Vec<EntryKey> = Vec::new();
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
+            {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                let d = decode_doc(&blob)?;
+                if !doc_in_partial_of(&d, &desc)? {
+                    continue;
+                }
+                if let Some((code, why)) = text.problem(&d) {
+                    return Err(scan_stopped(scanned, code, &why));
+                }
+                for (kb, values) in desc.key_values(&d, desc.sparse)? {
+                    if desc.unique && !seen.insert(kb.clone()) {
+                        return Err(StorageError::DuplicateKey(Box::new(
+                            UniqueConflict::new(
+                                format!("{db}.{coll}"),
+                                name,
+                                key_spec,
+                                &d,
+                                &kb,
+                                None,
+                            )
+                            .of_text_key(&values),
+                        )));
+                    }
+                    out.push(shape.entry(&values, &rid)?);
+                }
+            }
+            out
         } else {
             let sparse = secantus_core::index_keys::spec_flag(options, "sparse");
             let unique = options.get_bool("unique").unwrap_or(false);
@@ -20517,7 +20627,11 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        descs.retain(|d| !d.hidden && d.collation.is_none() && d.key_order == order);
+        // A text index answers `$text` alone, not a filter on its other
+        // fields.
+        descs.retain(|d| {
+            !d.hidden && d.collation.is_none() && d.text.is_none() && d.key_order == order
+        });
         Ok(descs)
     }
 
@@ -21416,6 +21530,7 @@ impl Storage {
                         kb,
                         desc.collation.as_ref(),
                     )
+                    .of_text_key(values)
                 })
                 .on_clustered(desc.clustered),
             ))
@@ -21583,6 +21698,7 @@ impl Storage {
                                 &kb,
                                 desc.collation.as_ref(),
                             )
+                            .of_text_key(&values)
                         })));
                     }
                     more = cur.next()?;
@@ -21597,6 +21713,7 @@ impl Storage {
                             &kb,
                             desc.collation.as_ref(),
                         )
+                        .of_text_key(&values)
                     })));
                 }
             }
@@ -21765,7 +21882,11 @@ impl Storage {
     /// index holds no whole-array key, which is not one of mongod's. A
     /// geo index: its entries.
     fn reference_keys(&self, doc: &Document, desc: &IndexDesc) -> Result<HashSet<Vec<u8>>> {
-        if desc.geo_2d.is_some() || desc.geo_sphere.is_some() || desc.wildcard.is_some() {
+        if desc.geo_2d.is_some()
+            || desc.geo_sphere.is_some()
+            || desc.wildcard.is_some()
+            || desc.text.is_some()
+        {
             // Only the number of keys a write adds or removes is read from
             // this (`keysInserted`, `keysDeleted`), the same RecordId on both
             // sides of the difference: which one is of no account.
@@ -22230,6 +22351,7 @@ impl Storage {
                 geo_2d: None,
                 geo_sphere: None,
                 wildcard: None,
+                text: None,
                 clustered,
                 rid_bytes: clustered,
                 key_order: BinDataOrder::Format4,
@@ -22540,6 +22662,7 @@ impl Storage {
                 let held = if desc.geo_2d.is_some()
                     || desc.geo_sphere.is_some()
                     || desc.wildcard.is_some()
+                    || desc.text.is_some()
                 {
                     packed.iter().filter(|e| !is_metadata_entry(e)).count() as i64
                 } else if packed.is_empty() {
@@ -24731,7 +24854,10 @@ impl Storage {
             && key_spec
                 .values()
                 .all(|kind| matches!(kind.as_str(), Some("2d" | "2dsphere")));
+        // A text index is flagged multikey from its creation on, and mongod
+        // records no paths for it.
         let recorded = geo_alone
+            || secantus_core::fts::is_text_key(key_spec)
             || row_opts
                 .as_ref()
                 .is_some_and(|opts| opts.contains_key(MULTIKEY_PATHS));

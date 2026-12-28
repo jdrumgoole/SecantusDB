@@ -32,6 +32,7 @@ mod elem_match_key;
 pub mod expr_parse;
 pub mod expressions;
 pub mod fallback;
+pub mod fts;
 pub mod geo;
 pub mod geohash2d;
 pub mod geoorder;

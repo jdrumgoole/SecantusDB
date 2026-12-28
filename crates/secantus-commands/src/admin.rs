@@ -2698,6 +2698,18 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 }
             }
         }
+        // A text index is kept in the catalog's own form, with no collation.
+        let mut key = key;
+        if secantus_core::fts::is_text_key(&key) {
+            if let Some(why) = crate::text_index::collation_problem(&spec) {
+                undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
+                return Ok(CommandError::new(67, "CannotCreateIndex", why).into_reply());
+            }
+            if let Ok(kept) = crate::text_index::catalog_spec(&spec) {
+                key = kept.get_document("key").cloned().unwrap_or(key);
+                spec = kept;
+            }
+        }
         if let Some(e) = storage_engine_problem(storage, &spec) {
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
@@ -3686,6 +3698,15 @@ fn request_conflict(built: &[Document], spec: &Document) -> Option<BuildProblem>
     let name = spec.get_str("name").unwrap_or_default();
     let key = spec.get_document("key").ok()?;
     let wanted = index_options(spec);
+    if secantus_core::fts::is_text_key(key) {
+        if let Some((code, why)) =
+            crate::text_index::conflict(built.iter(), spec, index_options, |d| {
+                conflict_spec_text(d)
+            })
+        {
+            return Some(BuildProblem::Refused(code, why));
+        }
+    }
     for idx in built {
         let same_name = idx.get_str("name").is_ok_and(|n| n == name);
         let same_key = idx
@@ -3883,6 +3904,9 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
             return Some(cannot(
                 "Index key contains an illegal field name: field name starts with '$'.",
             ));
+        }
+        if field == secantus_core::fts::TERM_FIELD && value.as_str() != Some("text") {
+            return Some(cannot("Index key contains an illegal field name: '_fts'"));
         }
         match value {
             Bson::Boolean(_) => {
@@ -4782,6 +4806,12 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
              with text indexes"
         )));
     }
+    let is_text = secantus_core::fts::is_text_key(key);
+    if is_text {
+        if let Err(why) = crate::text_index::catalog_spec(spec) {
+            return Some(in_spec(67, "CannotCreateIndex", &versioned_text, &why));
+        }
+    }
     if let Err(e) = argtypes::require_index_spec_ttl(spec, "expireAfterSeconds") {
         return Some(e);
     }
@@ -5008,7 +5038,7 @@ fn index_options(spec: &Document) -> Document {
 /// Two specs' documents compared as mongod compares them: field order matters,
 /// but numbers are equal by VALUE -- a `{filename: 1.0}` index (mongocxx's
 /// GridFS creates them that way) is the same index as `{filename: 1}`.
-fn docs_equal_by_value(a: &Document, b: &Document) -> bool {
+pub(crate) fn docs_equal_by_value(a: &Document, b: &Document) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
@@ -5044,6 +5074,12 @@ fn index_conflict(
     key: &Document,
     spec: &Document,
 ) -> Option<CommandError> {
+    if secantus_core::fts::is_text_key(key) {
+        return crate::text_index::conflict(existing.iter(), spec, index_options, |d| {
+            conflict_spec_text(d)
+        })
+        .map(|(code, why)| CommandError::new(code, crate::util::error_code_name(code), why));
+    }
     let wanted = index_options(spec);
     for idx in existing {
         let same_name = idx.get_str("name").is_ok_and(|n| n == name);
