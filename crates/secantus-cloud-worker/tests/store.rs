@@ -22,7 +22,7 @@ fn open(store: &Arc<dyn ObjectStore>, name: &str, dir: &Path) -> (Storage, Arc<V
         home.to_str().unwrap(),
         &StorageOptions {
             wt_config: Some(wt_config("32M", 100, true, "128MB")),
-            files: Some(Files(Arc::new(VolumeFiles(volume.clone())))),
+            files: Some(Files(Arc::new(VolumeFiles::new(volume.clone())))),
             ..StorageOptions::default()
         },
     )

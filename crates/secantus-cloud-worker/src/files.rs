@@ -1,6 +1,7 @@
 //! A volume as the file system WiredTiger works on.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use secantus_volume::{Error, FileId, Volume};
@@ -12,12 +13,24 @@ use secantus_wt::fs::{File, FileKind, FileSystem};
 /// Nothing is promised by a table's file: what makes its new contents count is
 /// a later write to the log or to WiredTiger's own files, whose sync covers
 /// it. Those wait.
-pub struct VolumeFiles(pub Arc<Volume>);
+pub struct VolumeFiles {
+    volume: Arc<Volume>,
+    /// Bytes of log written since the last checkpoint.
+    logged: Arc<AtomicU64>,
+}
+
+/// A crash, or a branch of a database in use, has this much log read back
+/// before the first answer. More would show in the wake; a much smaller limit
+/// would have a busy database do little but checkpoint.
+const LOG_LIMIT: u64 = 32 << 20;
+/// What WiredTiger replaces to complete a checkpoint.
+const TURTLE: &str = "WiredTiger.turtle";
 
 struct VolumeFile {
     volume: Arc<Volume>,
     file: FileId,
     kind: FileKind,
+    logged: Arc<AtomicU64>,
 }
 
 fn io_error(e: Error) -> io::Error {
@@ -29,6 +42,13 @@ fn io_error(e: Error) -> io::Error {
 }
 
 impl VolumeFiles {
+    pub fn new(volume: Arc<Volume>) -> VolumeFiles {
+        VolumeFiles {
+            volume,
+            logged: Arc::default(),
+        }
+    }
+
     fn find(&self, name: &str) -> io::Result<FileId> {
         self.0
             .find(name)
@@ -43,7 +63,7 @@ impl FileSystem for VolumeFiles {
             d => format!("{d}/"),
         };
         Ok(self
-            .0
+            .volume
             .list(&format!("{directory}{prefix}"))
             .into_iter()
             .map(|name| name[directory.len()..].to_string())
@@ -52,41 +72,49 @@ impl FileSystem for VolumeFiles {
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
-        Ok(self.0.find(name).is_some())
+        Ok(self.volume.find(name).is_some())
     }
 
     fn open(&self, name: &str, kind: FileKind, create: bool) -> io::Result<Box<dyn File>> {
-        let file = match self.0.find(name) {
+        let file = match self.volume.find(name) {
             Some(file) => file,
-            None if create => self.0.create_file(name).map_err(io_error)?,
+            None if create => self.volume.create_file(name).map_err(io_error)?,
             None => return Err(io::Error::new(io::ErrorKind::NotFound, name.to_string())),
         };
         Ok(Box::new(VolumeFile {
-            volume: self.0.clone(),
+            volume: self.volume.clone(),
             file,
             kind,
+            logged: self.logged.clone(),
         }))
     }
 
     fn remove(&self, name: &str, durable: bool) -> io::Result<()> {
-        self.0.remove(name).map_err(io_error)?;
+        self.volume.remove(name).map_err(io_error)?;
         self.settle(durable)
     }
 
     fn rename(&self, from: &str, to: &str, durable: bool) -> io::Result<()> {
-        self.0.rename(from, to).map_err(io_error)?;
+        self.volume.rename(from, to).map_err(io_error)?;
+        if to == TURTLE {
+            self.logged.store(0, Ordering::Relaxed);
+        }
         self.settle(durable)
     }
 
     fn size(&self, name: &str) -> io::Result<u64> {
-        self.0.size(self.find(name)?).map_err(io_error)
+        self.volume.size(self.find(name)?).map_err(io_error)
+    }
+
+    fn wants_checkpoint(&self) -> bool {
+        self.logged.load(Ordering::Relaxed) >= LOG_LIMIT
     }
 }
 
 impl VolumeFiles {
     fn settle(&self, durable: bool) -> io::Result<()> {
         if durable {
-            self.0.sync().map_err(io_error)?;
+            self.volume.sync().map_err(io_error)?;
         }
         Ok(())
     }
@@ -100,6 +128,9 @@ impl File for VolumeFile {
     }
 
     fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if self.kind == FileKind::Log {
+            self.logged.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
         self.volume
             .write_at(self.file, offset, bytes)
             .map_err(io_error)

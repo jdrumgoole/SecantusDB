@@ -12894,6 +12894,7 @@ impl Storage {
         let drop_pending = self.drop_pending.clone();
         let member = self.member.clone();
         let point = self.truncate_point.clone();
+        let files = self.files.clone();
         let handle = thread::Builder::new()
             .name(
                 if stable {
@@ -12937,7 +12938,8 @@ impl Storage {
                             );
                         }
                     }
-                    let demanded = requested.swap(false, Ordering::AcqRel);
+                    let demanded = requested.swap(false, Ordering::AcqRel)
+                        || files.as_ref().is_some_and(|f| f.0.wants_checkpoint());
                     if waited < interval && !demanded {
                         continue;
                     }

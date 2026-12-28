@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Run secantusd-cloud on this machine and use it from the shell.
+
+    ./cloud start [--store s3://bucket/prefix] [any option of secantusd-cloud]
+    ./cloud new mongodb|postgresql [name]
+    ./cloud list
+    ./cloud branch ID [name] [--at 2026-12-28T21:00:00Z]
+    ./cloud sleep ID
+    ./cloud delete ID
+    ./cloud stats
+    ./cloud stop
+
+Everything is kept in ./agent-cloud beside this file. `start` puts the server
+in the background; its log is agent-cloud/log.
+"""
+
+import ctypes
+import http.client
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HOME = HERE / "agent-cloud"
+RUNNING = HOME / "running.json"
+
+
+def fail(message: str) -> None:
+    sys.exit(f"cloud: {message}")
+
+
+def can_confine() -> bool:
+    """Whether this kernel can shut a database's process in (Landlock 3)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    return sys.platform == "linux" and libc.syscall(444, None, 0, 1) >= 3
+
+
+def running() -> dict:
+    try:
+        found = json.loads(RUNNING.read_text())
+        os.kill(found["pid"], 0)
+    except (OSError, ValueError):
+        fail("it is not running; ./cloud start")
+    return found
+
+
+def ask(method: str, path: str, body: dict | None = None) -> dict:
+    host, port = running()["api"].rsplit(":", 1)
+    connection = http.client.HTTPConnection(host, int(port), timeout=120)
+    headers = {"Authorization": f"Bearer {(HOME / 'token').read_text().strip()}"}
+    connection.request(method, path, json.dumps(body) if body is not None else None, headers)
+    response = connection.getresponse()
+    answer = json.loads(response.read() or "{}")
+    if response.status >= 300:
+        fail(answer.get("error", f"HTTP {response.status}"))
+    return answer
+
+
+def start(options: list[str]) -> None:
+    if RUNNING.exists():
+        try:
+            os.kill(json.loads(RUNNING.read_text())["pid"], 0)
+            fail("it is already running")
+        except (OSError, ValueError):
+            pass
+    HOME.mkdir(mode=0o700, exist_ok=True)
+    token = HOME / "token"
+    if not token.exists():
+        token.touch(0o600)
+        token.write_text(secrets.token_hex(24) + "\n")
+    environment = dict(os.environ)
+    if not can_confine():
+        print("This kernel cannot shut each database's process in, so they run without that.")
+        print("Fine on your own machine; not for other people's databases.")
+        environment["SECANTUS_CLOUD_UNCONFINED"] = "1"
+    command = [str(HERE / "secantusd-cloud"), "--data-dir", str(HOME / "data")]
+    command += ["--api-token-file", str(token), "--api-listen", "127.0.0.1:0"]
+    for flag, value in (
+        ("--store", f"file://{HOME / 'store'}"),
+        ("--mongodb-listen", "127.0.0.1:27117"),
+        ("--postgresql-listen", "127.0.0.1:25432"),
+        ("--idle-seconds", "10"),
+    ):
+        if flag not in options:
+            command += [flag, value]
+    with (HOME / "log").open("ab") as log:
+        process = subprocess.Popen(
+            command + options,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            stdin=subprocess.DEVNULL,
+            env=environment,
+            start_new_session=True,
+        )
+    line = process.stdout.readline()
+    if not line:
+        fail("it did not start:\n" + "".join((HOME / "log").read_text().splitlines(True)[-5:]))
+    addresses = json.loads(line)
+    RUNNING.write_text(json.dumps({"pid": process.pid, **addresses}))
+    print(f"MongoDB on {addresses['mongodb']}, PostgreSQL on {addresses['postgresql']}.")
+    print("Next: ./cloud new mongodb shop")
+
+
+def stop() -> None:
+    pid = running()["pid"]
+    os.kill(pid, signal.SIGTERM)
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    RUNNING.unlink()
+    print("Every database is asleep, and the server has stopped.")
+
+
+def show(made: dict) -> None:
+    print(f"{made['id']}  {made['engine']}  {made.get('name') or ''}")
+    print(made["connection_string"])
+
+
+def main(arguments: list[str]) -> None:
+    match arguments:
+        case ["start", *options]:
+            start(options)
+        case ["stop"]:
+            stop()
+        case ["new", ("mongodb" | "postgresql") as engine, *name] if len(name) < 2:
+            show(ask("POST", "/v1/databases", {"engine": engine, **dict(zip(["name"], name))}))
+        case ["branch", database, *rest]:
+            body = {}
+            if "--at" in rest:
+                i = rest.index("--at")
+                body["at"] = rest[i + 1] if i + 1 < len(rest) else fail("--at takes a time")
+                del rest[i : i + 2]
+            body |= dict(zip(["name"], rest))
+            begun = time.perf_counter()
+            made = ask("POST", f"/v1/databases/{database}/branches", body)
+            show(made)
+            print(f"branched in {(time.perf_counter() - begun) * 1000:.0f} ms")
+        case ["list"]:
+            after = ""
+            while True:
+                page = ask("GET", f"/v1/databases?limit=1000{after}")
+                for d in page["databases"]:
+                    wake = d.get("last_wake_ms")
+                    woke = f"last wake {wake:.0f} ms" if wake else ""
+                    print(
+                        f"{d['id']}  {d['engine']:<10}  {d['state']:<7}  {woke:<18} {d['name'] or ''}"
+                    )
+                if not page["next"]:
+                    return
+                after = f"&after={page['next']}"
+        case ["sleep", database]:
+            ask("POST", f"/v1/databases/{database}/sleep")
+        case ["delete", database]:
+            ask("DELETE", f"/v1/databases/{database}")
+        case ["stats"]:
+            print(json.dumps(ask("GET", "/v1/stats"), indent=2))
+        case _:
+            print(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

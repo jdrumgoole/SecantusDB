@@ -82,7 +82,8 @@ fn alone() -> Result<(), String> {
     let mut names = Vec::new();
     for _ in 0..100 {
         names.clear();
-        let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| format!("its threads: {e}"))?;
+        let tasks =
+            std::fs::read_dir("/proc/self/task").map_err(|e| format!("its threads: {e}"))?;
         for task in tasks.flatten() {
             // One that ended since the listing has no name.
             if let Ok(name) = std::fs::read_to_string(task.path().join("comm")) {

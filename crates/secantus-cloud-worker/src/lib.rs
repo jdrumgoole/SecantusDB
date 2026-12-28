@@ -274,7 +274,7 @@ fn open(
     volume.set_lazy(true);
     let server = start(Start {
         home,
-        files: Files(Arc::new(VolumeFiles(volume.clone()))),
+        files: Files(Arc::new(VolumeFiles::new(volume.clone()))),
         listen,
         cache_size: format!("{cache_mb}M"),
     })

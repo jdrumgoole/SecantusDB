@@ -49,6 +49,12 @@ pub trait FileSystem: Send + Sync {
     /// Rename, replacing a file that has the new name.
     fn rename(&self, from: &str, to: &str, durable: bool) -> io::Result<()>;
     fn size(&self, name: &str) -> io::Result<u64>;
+    /// Whether so much log has been written since the last checkpoint that
+    /// the store should take another now, rather than read all of it back
+    /// after a crash. The store asks a few times a second.
+    fn wants_checkpoint(&self) -> bool {
+        false
+    }
 }
 
 /// An open file.

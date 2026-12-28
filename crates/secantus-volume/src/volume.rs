@@ -21,9 +21,11 @@ const WAITING: usize = 4;
 const RETRY_FOR: Duration = Duration::from_secs(30);
 /// Segments read at once when a volume opens without a recent index.
 const READERS: usize = 16;
-/// An index is saved once this many segments follow the last one, so an open
-/// after a crash never reads more than about this many.
+/// An index is saved once this many segments, or this many bytes in them,
+/// follow the last one, so an open after a crash never reads more than about
+/// that.
 const INDEX_EVERY: u64 = 512;
+const INDEX_EVERY_BYTES: u64 = 64 << 20;
 
 pub(crate) fn meta_key(volume: &str) -> String {
     format!("{volume}/meta")
@@ -303,6 +305,8 @@ struct Inner {
     wanted: u64,
     /// The segment the last saved index was taken at.
     indexed: u64,
+    /// Bytes in the segments finished since an index was last taken.
+    unindexed: u64,
     /// An index taken as a segment was finished, saved once that segment is
     /// durable.
     index_ready: Option<(u64, Vec<u8>)>,
@@ -358,6 +362,7 @@ impl Volume {
                 durable: 0,
                 wanted: 0,
                 indexed: 0,
+                unindexed: 0,
                 index_ready: None,
                 failed: None,
                 stop: false,
@@ -731,11 +736,15 @@ impl Inner {
         let next = Builder::new(self.open.seq + 1);
         let full = std::mem::replace(&mut self.open, next);
         let seq = full.seq;
+        self.unindexed += full.data.len() as u64;
         self.sealed
             .push_back((seq, Arc::new(full.finish(now_ms(), writer))));
         // The state is now exactly what the segments up to `seq` say.
         let last = self.index_ready.as_ref().map_or(self.indexed, |(n, _)| *n);
-        if self.index_ready.is_none() && seq - last >= INDEX_EVERY {
+        if self.index_ready.is_none()
+            && (seq - last >= INDEX_EVERY || self.unindexed >= INDEX_EVERY_BYTES)
+        {
+            self.unindexed = 0;
             self.index_ready = Some((seq, self.state.save(seq)?));
         }
         Ok(())

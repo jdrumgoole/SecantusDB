@@ -140,6 +140,15 @@ impl Gateway {
                 .create(dir)
                 .map_err(|e| named("the directory", dir.display(), e))?;
         }
+        // A Unix socket's address has room for 107 bytes.
+        let longest = config.runtime_dir.join("m18446744073709551615/s.sock");
+        if longest.as_os_str().len() > 107 {
+            return Err(named(
+                "the directory",
+                config.runtime_dir.display(),
+                "its path is too long to hold the workers' sockets; --runtime-dir names another",
+            ));
+        }
         // The workers' sockets take anybody who can reach them for the
         // database's owner.
         std::fs::set_permissions(&config.runtime_dir, std::fs::Permissions::from_mode(0o700))
