@@ -240,3 +240,73 @@ fn repair_of_a_missing_directory_is_an_error() {
     let err = repair(home.to_str().unwrap(), &options(false), &mut |_| {}).unwrap_err();
     assert!(format!("{err}").contains("not found"), "{err}");
 }
+
+/// A document a salvage brought back beside the one that replaced it (same
+/// `_id`, a later RecordId) is moved to `local.lost_and_found.<uuid>`, as
+/// mongod's repair moves a record whose keys conflict
+/// (`moveRecordToLostAndFound`, RM-318); the earlier one stays.
+#[test]
+fn repair_moves_a_resurrected_duplicate_to_lost_and_found() {
+    let home = temp_home();
+    seeded(&home, false);
+    let table = table_of(&home, "app", "c", false);
+    let uuid = {
+        let st = Storage::open_with_options(home.to_str().unwrap(), &options(false)).unwrap();
+        let u = st.collection_uuid("app", "c").unwrap();
+        st.close().unwrap();
+        u
+    };
+    {
+        let config = options(false).wt_config.unwrap();
+        let conn = secantus_wt::Connection::open(home.to_str().unwrap(), &config).unwrap();
+        let session = conn.open_session().unwrap();
+        let cur = session.open_cursor(&table, None).unwrap();
+        cur.set_key_q(1_000_000);
+        let back = doc! {"_id": 3_i64, "k": 3_i64, "resurrected": true};
+        cur.set_value_u(&bson::to_vec(&back).unwrap());
+        cur.insert().unwrap();
+        drop(cur);
+        drop(session);
+        drop(conn);
+    }
+    let mut lines = Vec::new();
+    let report = repair(home.to_str().unwrap(), &options(false), &mut |l| {
+        lines.push(l.to_string())
+    })
+    .unwrap();
+    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    let lost = format!(
+        "lost_and_found.{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    assert_eq!(report.duplicate_ids, 1, "{lines:?}");
+    assert_eq!(report.lost_and_found, vec![format!("local.{lost}")]);
+    assert_eq!(report.rebuilt, vec!["app.c".to_string()], "{lines:?}");
+
+    let st = Storage::open_with_options(home.to_str().unwrap(), &options(false)).unwrap();
+    assert_eq!(consistent(&st, "app", "c"), 5_000);
+    let kept = st.find_matching("app", "c", &doc! {"_id": 3_i64}).unwrap();
+    assert_eq!(kept.len(), 1);
+    let kept: Document = bson::from_slice(&kept[0]).unwrap();
+    assert_eq!(kept, document(3));
+    let moved = st.find_matching("local", &lost, &doc! {}).unwrap();
+    assert_eq!(moved.len(), 1);
+    let moved: Document = bson::from_slice(&moved[0]).unwrap();
+    assert_eq!(moved, doc! {"_id": 3_i64, "k": 3_i64, "resurrected": true});
+    assert_eq!(consistent(&st, "local", &lost), 1);
+    // The moved document is in no index of its collection any more.
+    let by_k = st.find_matching("app", "c", &doc! {"k": 3_i64}).unwrap();
+    assert!(by_k.iter().all(|b| {
+        !bson::from_slice::<Document>(b)
+            .unwrap()
+            .contains_key("resurrected")
+    }));
+    st.close().unwrap();
+    // The connection closes as the store drops: before its files go.
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}

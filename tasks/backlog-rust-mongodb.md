@@ -2258,15 +2258,6 @@ inject (a panic, a power loss, a failing checkpoint).
   much they shrank -- mongod's measure, over the files this store keeps the
   collection in. `freeSpaceTargetMB` and `dryRun` are WiredTiger 12's own,
   asked as mongod 8.2 asks them (`crates/secantus-storage/src/compact.rs`).
-- [ ] **`--repair` leaves a resurrected duplicate where mongod moves it
-      aside.** When a salvage brings back a deleted document beside the
-      document that replaced it (same `_id`, another RecordId), the repair
-      keeps the earlier one in the `_id` index and says how many it left
-      out; mongod moves the other into `local.lost_and_found.<uuid>`, which
-      this server does not have, so the extra document stays in its
-      collection, readable by a scan and not by `_id`.
-      Backlog-ID: RM-318
-      Verify: none -- needs a salvage that brings back a deleted document beside its replacement, which no quick test can stage
 
 ### 7.084 What an authenticated user may run -- 2026-10-14
 
