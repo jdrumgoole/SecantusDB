@@ -46,7 +46,7 @@ def test_a_lookup_beside_the_shapes_rm_827_names_is_explained_as_mongod_does(
     assert differing(rust_mongo, mongod_rs_no_yield, RM_827) == []
 
 
-@pytest.mark.backlog("RM-10084")
+@pytest.mark.backlog_fixed("RM-10084")
 def test_a_group_beside_a_lookup_over_an_index_front_is_explained_as_mongod_does(
     rust_mongo: Any, mongod_rs_no_yield: Any
 ) -> None:

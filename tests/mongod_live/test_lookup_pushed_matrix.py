@@ -195,9 +195,20 @@ GROUPED: dict[str, tuple[list[dict], list]] = {
 for _n, _v in GROUPED.items():
     CASES[f"grouped__{_n}"] = _v
 
-#: Behind a `$group` and the join, a `$project` in front that no covered
-#: scan serves, and a `$count`: still explained as classic stages.
+#: Behind a `$group` and the join, a `$project` in front that keeps fields,
+#: and a `$count` behind the join (RM-10084): one SBE plan, the `$project`
+#: no stage of it. A `$project` in front of the `$group` also keeps it from
+#: a DISTINCT_SCAN, whether or not it keeps `_id` (measured 8.2.11).
 STILL_CLASSIC: dict[str, tuple[list[dict], list]] = {
+    "project_covered_no_accumulator": (
+        [
+            {"$match": {"a": 3}},
+            {"$project": {"a": 1, "_id": 0}},
+            {"$group": {"_id": "$a"}},
+            _join(localField="_id"),
+        ],
+        _IA,
+    ),
     "project_over_fetch": (
         [
             {"$match": {"a": 3}},
@@ -250,13 +261,13 @@ GROUP_FRONTS = [
     ),
     *(f"scan__group_{g}_both" for g in ("k", "a", "all")),
 ]
-#: RM-10084's shapes still open.
+#: Fixed (RM-10084): a `$project` in front and a `$count` behind.
 GROUP_OPEN = [f"still__{n}" for n in STILL_CLASSIC]
 #: Fixed (RM-10085); kept to name the shape its regression test runs.
 COVERED_DROPPED = ["covered__group_k_after"]
 
 
-OPEN = {*RM_827, *GROUP_OPEN}
+OPEN = {*RM_827}
 
 
 @pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
