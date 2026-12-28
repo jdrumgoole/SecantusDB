@@ -473,6 +473,9 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // their storage refs (and aren't mid-write) before the server drains and
     // WiredTiger closes.
     shutdown.store(true, Ordering::SeqCst);
+    for w in &workers {
+        w.thread().unpark();
+    }
     for w in workers {
         let _ = w.join();
     }
@@ -575,8 +578,8 @@ fn run_repair(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Spawn a background thread that runs `task` every `period_seconds`, waking
-/// every 200ms to check `shutdown` so teardown is prompt. The first run fires
+/// Spawn a background thread that runs `task` every `period_seconds`, parked in
+/// between, so unpark it after setting `shutdown`. The first run fires
 /// one full period after start (matching the Python daemon's timer). Returns a
 /// `JoinHandle` so `run` can join it on shutdown.
 fn spawn_interval<F>(period_seconds: f64, shutdown: Arc<AtomicBool>, mut task: F) -> JoinHandle<()>
@@ -584,15 +587,17 @@ where
     F: FnMut() + Send + 'static,
 {
     let period = Duration::from_secs_f64(period_seconds);
-    let tick = Duration::from_millis(200);
     thread::spawn(move || {
         let mut next = Instant::now() + period;
         while !shutdown.load(Ordering::SeqCst) {
-            if Instant::now() >= next {
+            let now = Instant::now();
+            if now >= next {
                 task();
                 next = Instant::now() + period;
+            } else {
+                // `shutdown`'s setter unparks.
+                thread::park_timeout(next - now);
             }
-            thread::sleep(tick);
         }
     })
 }
