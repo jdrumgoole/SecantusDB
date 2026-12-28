@@ -2803,7 +2803,9 @@ What is left, all on the RUST MongoDB server:
       fields (a compound index after a range on its first field, a
       `$bucket` over its own indexed field), and under a `FETCH` a dotted
       key (`traverseP` over the field's slot) and a `$$ROOT` key (the
-      group is no `COUNT_SCAN`); a group with no accumulator after an `$in` or
+      group is no `COUNT_SCAN`; since 2026-12-28 a group behind a `$project`
+      that only keeps fields, the query's projection and no stage of the
+      plan: `test_rm_071_group_behind_project.py`); a group with no accumulator after an `$in` or
       on a descending index is planned as mongod plans it since 2026-12-14
       (a `DISTINCT_SCAN` only when every index field before the key is a
       point); the single-interval `FETCH` under one that reads
