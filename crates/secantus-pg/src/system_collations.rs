@@ -350,7 +350,10 @@ pub(crate) fn install(storage: &secantus_storage::Storage) -> secantus_storage::
         v.sort_by_key(|c| c.oid);
         v
     } else {
-        let v = import_from_host();
+        // Asked once a process: one that has confined itself after `prepare`
+        // may run no command.
+        static HOST: std::sync::OnceLock<Vec<LibcCollation>> = std::sync::OnceLock::new();
+        let v = HOST.get_or_init(import_from_host).clone();
         storage.create_collection(NAMESPACE, COLLECTION)?;
         if !v.is_empty() {
             let docs = v
