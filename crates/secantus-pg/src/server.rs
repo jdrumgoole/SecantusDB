@@ -168,12 +168,24 @@ pub fn open_storage(home: &str) -> secantus_storage::Result<Storage> {
 /// WiredTiger's syntax (`"256M"`). The embedded [`crate::PgServer`] uses a
 /// smaller one, because a test suite starts many servers.
 pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage::Result<Storage> {
+    open_storage_on(home, cache_size, None)
+}
+
+/// [`open_storage_with_cache`], the engine's files kept by `files` rather than
+/// in `home` ([`StorageOptions::files`]).
+pub fn open_storage_on(
+    home: &str,
+    cache_size: &str,
+    files: Option<secantus_storage::Files>,
+) -> secantus_storage::Result<Storage> {
     let force = std::env::var("SECANTUS_FORCE_DURABLE").as_deref() == Ok("1");
     let fast = std::env::var("SECANTUS_TEST_FAST_STORAGE").as_deref() == Ok("1");
     // The same engine knobs as `Storage::open`'s default config, with only
     // `transaction_sync` chosen here.
     let synced = sync_on_commit(force, fast);
-    let log_file_max = if synced && ZERO_FILL_SYNCED_LOG {
+    // Filling the log ahead saves a local file system's work, not another's.
+    let filled = synced && files.is_none();
+    let log_file_max = if filled && ZERO_FILL_SYNCED_LOG {
         ZERO_FILLED_LOG_FILE_MAX
     } else {
         "128MB"
@@ -185,7 +197,7 @@ pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage
             synced,
             log_file_max,
         ))),
-        synced,
+        filled,
     );
     // Opening can rebuild an outdated index (`rebuild_outdated_indexes`); one
     // this server rebuilds keeps PostgreSQL's BinData order. Scoped, because
@@ -198,6 +210,7 @@ pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage
                 &StorageOptions {
                     wt_config: Some(config),
                     sql_rows: true,
+                    files,
                     ..StorageOptions::default()
                 },
             )
@@ -511,9 +524,18 @@ pub struct ServerOptions {
     pub hba_file: Option<std::path::PathBuf>,
     /// The `pg_ident.conf` a `map=` in the `pg_hba.conf` is looked up in.
     pub ident_file: Option<std::path::PathBuf>,
+    /// Listen on the Unix socket at this path and nowhere else. Who may
+    /// connect is then whoever may open it.
+    pub socket_only: Option<std::path::PathBuf>,
 }
 
 impl ServerOptions {
+    #[cfg(unix)]
+    pub fn socket_only(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.socket_only = Some(path.into());
+        self
+    }
+
     pub fn tls(mut self, tls: Option<TlsConfig>) -> Self {
         self.tls = tls;
         self
@@ -659,16 +681,28 @@ pub fn bind_with(
         .on_thread_start(mark_bytea_order)
         .enable_all()
         .build()?;
-    let std_listener = std::net::TcpListener::bind(addr)?;
-    std_listener.set_nonblocking(true)?;
-    let listener = {
-        // `from_std` must run inside a runtime to register the socket with its
-        // reactor. Entering one is not blocking on it, so this is safe from
-        // an async context too.
+    let (listener, address) = {
+        // Registering a socket with a runtime's reactor needs one entered.
+        // Entering one is not blocking on it, so this is safe from an async
+        // context too.
         let _entered = runtime.enter();
-        TcpListener::from_std(std_listener)?
+        match &options.socket_only {
+            #[cfg(unix)]
+            Some(path) => (
+                Listener::Unix(tokio::net::UnixListener::bind(path)?),
+                SocketAddr::from(([127, 0, 0, 1], 5432)),
+            ),
+            #[cfg(not(unix))]
+            Some(_) => return Err(io::ErrorKind::Unsupported.into()),
+            None => {
+                let std_listener = std::net::TcpListener::bind(addr)?;
+                std_listener.set_nonblocking(true)?;
+                let listener = TcpListener::from_std(std_listener)?;
+                let address = listener.local_addr()?;
+                (Listener::Tcp(listener), address)
+            }
+        }
     };
-    let address = listener.local_addr()?;
 
     let storage = Arc::new(storage);
     // Transaction ids run on from the store's last reservation.
@@ -775,8 +809,32 @@ struct LoginRules {
     trust_unknown_users: bool,
 }
 
+/// Where clients are accepted.
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+/// A client's connection, not yet on the runtime that will serve it.
+enum Accepted {
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Listener {
+    async fn accept(&self) -> io::Result<Accepted> {
+        match self {
+            Listener::Tcp(l) => Ok(Accepted::Tcp(l.accept().await?.0.into_std()?)),
+            #[cfg(unix)]
+            Listener::Unix(l) => Ok(Accepted::Unix(l.accept().await?.0.into_std()?)),
+        }
+    }
+}
+
 async fn accept_loop(
-    listener: TcpListener,
+    listener: Listener,
     storage: Arc<Storage>,
     databases: Arc<DatabaseRegistry>,
     login: LoginRules,
@@ -789,7 +847,7 @@ async fn accept_loop(
             accepted = listener.accept() => accepted,
             _ = shutdown.changed() => return,
         };
-        let (sock, _) = match accepted {
+        let accepted = match accepted {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -814,13 +872,6 @@ async fn accept_loop(
         // the other connections queued there. A connection that blocks
         // (a lock wait, `pg_sleep`) now blocks only itself.
         let guard = ConnGuard::new(active);
-        let std_sock = match sock.into_std() {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("secantusd-pg: could not take over a connection: {e}");
-                continue;
-            }
-        };
         let spawned = std::thread::Builder::new()
             .name("secantus-pg-conn".into())
             .stack_size(WORKER_STACK_BYTES)
@@ -852,19 +903,23 @@ async fn accept_loop(
                     }
                 };
                 let conn = runtime.spawn(async move {
-                    let sock = match tokio::net::TcpStream::from_std(std_sock) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("secantusd-pg: could not register a connection: {e}");
-                            return;
+                    let factory = Arc::new(HandlerFactory(handler));
+                    let served = async {
+                        match accepted {
+                            Accepted::Tcp(sock) => {
+                                let sock = tokio::net::TcpStream::from_std(sock)?;
+                                pgwire::tokio::process_socket(sock, acceptor, factory).await
+                            }
+                            #[cfg(unix)]
+                            Accepted::Unix(sock) => {
+                                let sock = tokio::net::UnixStream::from_std(sock)?;
+                                pgwire::tokio::process_socket_unix(sock, factory).await
+                            }
                         }
                     };
                     tokio::select! {
-                        _ = pgwire::tokio::process_socket(
-                            sock,
-                            acceptor,
-                            Arc::new(HandlerFactory(handler)),
-                        ) => {}
+                        // Its error is the connection's end, as the client saw.
+                        _ = served => {}
                         // The server is stopping: drop this connection rather
                         // than wait for a client that may never hang up.
                         _ = conn_shutdown.changed() => {}

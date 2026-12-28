@@ -21,12 +21,28 @@ pub(crate) type Writer = [u8; 16];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Op {
-    Create { file: u32, name: String },
-    Remove { file: u32 },
-    Rename { file: u32, name: String },
+    Create {
+        file: u32,
+        name: String,
+    },
+    Remove {
+        file: u32,
+    },
+    Rename {
+        file: u32,
+        name: String,
+    },
     /// Set the size, dropping what lies beyond it.
-    Truncate { file: u32, size: u64 },
-    Write { file: u32, offset: u64, len: u32, at: u32 },
+    Truncate {
+        file: u32,
+        size: u64,
+    },
+    Write {
+        file: u32,
+        offset: u64,
+        len: u32,
+        at: u32,
+    },
 }
 
 pub(crate) struct Header {

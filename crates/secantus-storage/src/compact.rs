@@ -68,16 +68,6 @@ fn table_file(table: &str) -> String {
     format!("{}.wt", table.trim_start_matches("table:"))
 }
 
-/// The whole of a file kept in `files`.
-pub(crate) fn whole_file(files: &secantus_wt::fs::Files, name: &str) -> std::io::Result<Vec<u8>> {
-    let file = files
-        .0
-        .open(name, secantus_wt::fs::FileKind::Other, false)?;
-    let mut out = vec![0; file.size()? as usize];
-    file.read_at(0, &mut out)?;
-    Ok(out)
-}
-
 impl Storage {
     /// The size of a table's file, 0 when it has none (a table nothing has
     /// written to yet).

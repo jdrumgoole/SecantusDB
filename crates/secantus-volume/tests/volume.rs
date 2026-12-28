@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use secantus_volume::{
-    branch, create, head, segment_at_time, Created, DelayedStore, Error, FileStore, ObjectStore,
-    Options, Result, Volume,
+    branch, create, head, segment_at_time, serve, Created, DelayedStore, Error, FileStore,
+    ObjectStore, Options, Result, SocketStore, Volume,
 };
 
 /// A small generator: the seed of a failing run is all it takes to repeat it.
@@ -53,7 +53,10 @@ fn check(v: &Volume, model: &Model, rng: &mut Rng, seed: u64) {
             let len = rng.below((bytes.len() - from) as u64 + 1) as usize;
             let mut out = vec![1; len];
             v.read_at(f, from as u64, &mut out).unwrap();
-            assert!(out == bytes[from..from + len], "seed {seed}: part of {name}");
+            assert!(
+                out == bytes[from..from + len],
+                "seed {seed}: part of {name}"
+            );
         }
     }
 }
@@ -209,9 +212,8 @@ fn the_second_writer_is_fenced_and_acknowledges_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
     create(&*store, "v").unwrap();
-    let open = |c: &str| {
-        Volume::open(store.clone(), "v", &options(&dir.path().join(c), None)).unwrap()
-    };
+    let open =
+        |c: &str| Volume::open(store.clone(), "v", &options(&dir.path().join(c), None)).unwrap();
     let (a, b) = (open("a"), open("b"));
     let fa = a.create_file("x").unwrap();
     a.write_at(fa, 0, b"from a").unwrap();
@@ -264,6 +266,65 @@ fn a_moment_is_found_by_its_time() {
     assert_eq!(segment_at_time(&*store, "w", now()).unwrap(), times[9].1);
 }
 
+/// A process given one volume through a socket opens it, ancestors and all,
+/// and can reach nothing else.
+#[test]
+fn a_served_volume_is_all_its_process_can_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    let write = |name: &str, bytes: &[u8]| {
+        let cache = dir.path().join(format!("w-{name}"));
+        let v = Volume::open(store.clone(), name, &options(&cache, None)).unwrap();
+        let f = v.find("x").map_or_else(|| v.create_file("x"), Ok).unwrap();
+        v.write_at(f, 0, bytes).unwrap();
+        v.close().unwrap()
+    };
+    create(&*store, "other").unwrap();
+    write("other", b"theirs");
+    create(&*store, "a").unwrap();
+    let at = write("a", b"before");
+    branch(&*store, "a", None, "b").unwrap();
+    let later = write("a", b"hidden");
+    branch(&*store, "b", None, "c").unwrap();
+
+    let path = dir.path().join("sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let serving = serve(listener, store.clone(), "c");
+    let through = Arc::new(SocketStore::new(&path));
+    // Before anything has been read, an ancestor is as unknown as a stranger.
+    assert!(through.get("a/meta").is_err());
+    let v = Volume::open(through.clone(), "c", &options(&dir.path().join("c"), None)).unwrap();
+    let mut out = [0; 6];
+    let f = v.find("x").unwrap();
+    v.read_at(f, 0, &mut out).unwrap();
+    assert_eq!(&out, b"before");
+    v.write_at(f, 0, b"mine!!").unwrap();
+    let last = v.close().unwrap();
+    assert_eq!(head(&*store, "c").unwrap(), last);
+
+    assert!(through.get(&format!("a/seg/{at:016x}")).unwrap().is_some());
+    for key in [
+        "other/meta".to_string(),
+        "other/seg/0000000000000001".to_string(),
+        format!("a/seg/{later:016x}"),
+        format!("a/idx/{:016x}", u64::MAX - later),
+        "c/../other/meta".to_string(),
+        "c/seg/../../other/meta".to_string(),
+        "/etc/passwd".to_string(),
+    ] {
+        assert!(through.get(&key).is_err(), "read {key}");
+        assert!(through.get_range(&key, 0, 10).is_err(), "read {key}");
+        assert!(through.put(&key, b"!").is_err(), "wrote {key}");
+        assert!(through.create(&key, b"!").is_err(), "wrote {key}");
+    }
+    assert!(through.list("other/seg/", None, 10).is_err());
+    assert!(through.list("", None, 10).is_err());
+    for key in ["a/seg/ffffffffffffffff", "c/meta", "b/seg/00000000000000ff"] {
+        assert!(through.put(key, b"!").is_err(), "wrote {key}");
+    }
+    drop(serving);
+}
+
 /// A store that loses answers: the put happens, the caller hears of a failure.
 struct Forgetful {
     inner: FileStore,
@@ -277,7 +338,11 @@ impl ObjectStore for Forgetful {
             return Err(Error::Store("down".into()));
         }
         let made = self.inner.create(key, data)?;
-        if self.calls.fetch_add(1, Ordering::SeqCst) % self.every == 0 {
+        if self
+            .calls
+            .fetch_add(1, Ordering::SeqCst)
+            .is_multiple_of(self.every)
+        {
             return Err(Error::Store("the connection was reset".into()));
         }
         Ok(made)

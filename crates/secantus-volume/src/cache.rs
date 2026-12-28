@@ -145,7 +145,13 @@ impl Cache {
     }
 
     /// Keep a whole object.
-    pub(crate) fn put_object(&mut self, kind: Kind, vol: u16, seq: u64, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn put_object(
+        &mut self,
+        kind: Kind,
+        vol: u16,
+        seq: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
         for (piece, chunk) in bytes.chunks(PIECE as usize).enumerate() {
             let key = Key {
                 kind,
@@ -163,7 +169,7 @@ impl Cache {
     pub(crate) fn put_root(&mut self, seq: u64, root: &[u8]) -> Result<()> {
         let vol = crate::volume::ROOT;
         self.put_object(Kind::Index, vol, seq, root)?;
-        if root.len() % PIECE as usize == 0 {
+        if root.len().is_multiple_of(PIECE as usize) {
             let piece = (root.len() / PIECE as usize) as u32;
             let kind = Kind::Index;
             self.put(

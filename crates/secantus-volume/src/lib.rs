@@ -19,12 +19,14 @@ mod cache;
 mod codec;
 mod error;
 mod index;
+mod proxy;
 mod s3;
 mod segment;
 mod store;
 mod volume;
 
 pub use error::{Error, Result};
+pub use proxy::{serve, Serving, SocketStore};
 pub use s3::{S3Config, S3Store};
 pub use store::{Created, DelayedStore, FileStore, ObjectStore};
 pub use volume::{branch, create, head, segment_at_time, FileId, Options, Stats, Volume};

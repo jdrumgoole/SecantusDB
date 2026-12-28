@@ -119,17 +119,12 @@ impl std::fmt::Display for UnixSocketError {
 
 impl std::error::Error for UnixSocketError {}
 
-/// Listen on the Unix socket of the server on `port`, over any file a
-/// killed server left. Call it only once the TCP port is bound: a server
+/// Listen on a Unix socket at `path`, over any file a killed server left. Call it only once the TCP port is bound: a server
 /// that cannot have the port must not remove the socket of the one that
 /// does.
 #[cfg(unix)]
-pub(crate) fn bind_unix(
-    options: &UnixSocketOptions,
-    port: u16,
-) -> io::Result<(Listener, SocketFile)> {
+pub(crate) fn bind_unix(path: PathBuf, permissions: u32) -> io::Result<(Listener, SocketFile)> {
     use std::os::unix::fs::PermissionsExt;
-    let path = options.path(port);
     let named = |error: io::Error| {
         let path = path.clone();
         io::Error::new(error.kind(), UnixSocketError { path, error })
@@ -141,8 +136,7 @@ pub(crate) fn bind_unix(
     let listener = UnixListener::bind(&path).map_err(named)?;
     // From here an early return removes the file.
     let file = SocketFile(path.clone());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(options.permissions))
-        .map_err(named)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(permissions)).map_err(named)?;
     listener.set_nonblocking(true).map_err(named)?;
     Ok((Listener::Unix(listener), file))
 }

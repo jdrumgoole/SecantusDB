@@ -85,12 +85,7 @@ fn make(store: &dyn ObjectStore, volume: &str, meta: &str) -> Result<()> {
 /// Make `child` a branch of `parent` as it was after segment `at`, or as it is
 /// now. Returns the segment. The parent may be open, here or elsewhere; the
 /// branch holds what was durable in it.
-pub fn branch(
-    store: &dyn ObjectStore,
-    parent: &str,
-    at: Option<u64>,
-    child: &str,
-) -> Result<u64> {
+pub fn branch(store: &dyn ObjectStore, parent: &str, at: Option<u64>, child: &str) -> Result<u64> {
     check_name(child)?;
     let newest = head(store, parent)?;
     let at = match at {
@@ -144,7 +139,10 @@ pub fn head(store: &dyn ObjectStore, volume: &str) -> Result<u64> {
         Some(n) => n,
         None => meta.parent.map_or(0, |(_, at)| at),
     };
-    Ok(tail(store, volume, from, u64::MAX)?.last().copied().unwrap_or(from))
+    Ok(tail(store, volume, from, u64::MAX)?
+        .last()
+        .copied()
+        .unwrap_or(from))
 }
 
 /// The last segment of `volume` written no later than `time_ms` (milliseconds
@@ -567,9 +565,7 @@ impl Volume {
         drop(inner);
         self.stop();
         if left.head == left.index {
-            self.shared
-                .cache()
-                .close(&self.shared.name, left)?;
+            self.shared.cache().close(&self.shared.name, left)?;
         }
         Ok(left.head)
     }
@@ -582,10 +578,9 @@ impl Volume {
         self.shared.save_index()?;
         let head = self.shared.lock().durable;
         self.stop();
-        self.shared.cache().close(
-            &self.shared.name,
-            Left { head, index: head },
-        )?;
+        self.shared
+            .cache()
+            .close(&self.shared.name, Left { head, index: head })?;
         Ok(head)
     }
 
@@ -598,11 +593,7 @@ impl Volume {
         drop(inner);
         self.shared.work.notify_all();
         self.shared.done.notify_all();
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let sender = self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(sender) = sender {
             if sender.join().is_err() {
                 eprintln!("secantus-volume: the sending thread panicked");
@@ -835,11 +826,7 @@ impl Shared {
         Ok(())
     }
 
-    fn read_leaf(
-        &self,
-        volumes: &[String],
-        missing: &Missing,
-    ) -> Result<crate::index::Extents> {
+    fn read_leaf(&self, volumes: &[String], missing: &Missing) -> Result<crate::index::Extents> {
         let loc = missing.loc;
         let volume = volumes
             .get(loc.vol as usize)
@@ -892,11 +879,9 @@ impl Shared {
                 piece,
             };
             if !self.cache().read(&key, within, part)? {
-                let bytes = self.store.get_range(
-                    object,
-                    piece as u64 * PIECE as u64,
-                    PIECE as usize,
-                )?;
+                let bytes =
+                    self.store
+                        .get_range(object, piece as u64 * PIECE as u64, PIECE as usize)?;
                 self.count_read(bytes.len());
                 let found = bytes
                     .get(within as usize..within as usize + n)
@@ -938,9 +923,7 @@ impl Shared {
             let sent = self.send_one(seq, &bytes);
             let own = (self.lock().state.volumes.len() - 1) as u16;
             // Into the cache before it can leave memory.
-            let sent = sent.and_then(|()| {
-                self.cache().put_object(Kind::Segment, own, seq, &bytes)
-            });
+            let sent = sent.and_then(|()| self.cache().put_object(Kind::Segment, own, seq, &bytes));
             let mut inner = self.lock();
             let index = match sent {
                 Ok(()) => {

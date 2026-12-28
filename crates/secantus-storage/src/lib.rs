@@ -59,6 +59,7 @@ pub use secantus_core::bsondoc;
 pub use secantus_core::vars;
 
 mod auto_compact;
+mod beside;
 mod catalog_changes;
 pub mod changestreams;
 pub mod compact;
@@ -248,18 +249,16 @@ pub struct StorageOptions {
     /// transaction under a stuck cache, which it now does here too.
     pub txn_dirty_budget: Option<bool>,
     /// Keep WiredTiger's files here rather than in the home directory
-    /// ([`secantus_wt::fs`]). The home still holds what the layout keeps
-    /// beside them (`storage.bson`, the format file) and temporary files;
-    /// the caller sees that the first two are there again at the next open.
-    pub files: Option<secantus_wt::fs::Files>,
+    /// ([`secantus_wt::fs`]). The home then holds only copies of the small
+    /// files the layout keeps beside them, and temporary files: a store
+    /// opens in an empty one.
+    pub files: Option<Files>,
 }
 
+pub use secantus_wt::fs::Files;
+
 /// Open the engine on `files`, or on the home directory's own.
-fn open_engine(
-    home: &str,
-    config: &str,
-    files: &Option<secantus_wt::fs::Files>,
-) -> Result<Connection> {
+fn open_engine(home: &str, config: &str, files: &Option<Files>) -> Result<Connection> {
     Ok(match files {
         Some(files) => Connection::open_on(files.0.clone(), home, config)?,
         None => Connection::open(home, config)?,
@@ -6327,7 +6326,7 @@ pub struct Storage {
     /// can tar the consistent file set the `backup:` cursor enumerates.
     home: String,
     /// Where the engine's files are, if not in `home`.
-    files: Option<secantus_wt::fs::Files>,
+    files: Option<Files>,
     /// The global lock: DDL, admin-table writes (users/roles/profile), oplog
     /// import/replay, checkpoint/archive. Plain CRUD writes do NOT take it —
     /// they serialise per collection via `coll_lock` (writes to *different*
@@ -9398,6 +9397,9 @@ impl Storage {
                     .join(store_format::METADATA_FILE)
                     .exists(),
             };
+        if let Some(files) = &opts.files {
+            beside::restore(files, std::path::Path::new(home))?;
+        }
         // A new store is refused before WiredTiger writes a file of it; an
         // existing one once its recorded mode is read, below (RM-731).
         if new_store && !in_memory && oplog_nonlogged && data_create_mode {
@@ -9413,6 +9415,11 @@ impl Storage {
         let config = store_format::mongod_log_config(config);
         let config = config.as_str();
         let wt_started = Instant::now();
+        if let Some(files) = &opts.files {
+            for name in [store_format::STORAGE_BSON, store_format::FORMAT_FILE] {
+                beside::keep(files, std::path::Path::new(home), name, false)?;
+            }
+        }
         let conn = Arc::new(open_engine(home, config, &opts.files)?);
         let wt_open = wt_started.elapsed();
         let wt_messages = conn.take_messages();
@@ -13075,7 +13082,7 @@ impl Storage {
                 rel = format!("{}/{rel}", store_format::JOURNAL_DIR);
             }
             if let Some(files) = &self.files {
-                let bytes = compact::whole_file(files, &rel)
+                let bytes = beside::whole_file(files, &rel)
                     .map_err(|e| archive_err("create_archive", e))?;
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);

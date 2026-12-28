@@ -171,7 +171,11 @@ impl ObjectStore for FileStore {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry.map_err(|e| store_error(prefix, e))?;
-                    if entry.file_type().map_err(|e| store_error(prefix, e))?.is_file() {
+                    if entry
+                        .file_type()
+                        .map_err(|e| store_error(prefix, e))?
+                        .is_file()
+                    {
                         let key = format!("{dir}/{}", entry.file_name().to_string_lossy());
                         if after.is_none_or(|a| key.as_str() > a) {
                             names.push(key);

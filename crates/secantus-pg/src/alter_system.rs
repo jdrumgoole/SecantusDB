@@ -538,7 +538,9 @@ fn write(storage: &Storage, entries: &[FileEntry]) -> std::io::Result<()> {
     if let Some(dir) = target.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
-    Ok(())
+    storage
+        .home_file_written(AUTO_CONF)
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Is `a` the parameter `b` names (`guc_name_compare`)?

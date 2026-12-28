@@ -2,7 +2,7 @@
 //! `secantus_mdb::Server`.
 //!
 //! It is the assembly a caller of [`bind`] would otherwise write by hand --
-//! create the store's directory, [`open_storage_with_cache`], a
+//! create the store's directory, [`open_storage_on`], a
 //! [`DatabaseRegistry`], [`bind`] -- plus a temporary store that is removed
 //! once the server has stopped and the store is closed.
 
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::server::{bind_with, open_storage_with_cache, RunningPgServer, ServerOptions};
+use crate::server::{bind_with, open_storage_on, RunningPgServer, ServerOptions};
 use crate::{DatabaseRegistry, TlsConfig};
 
 /// The WiredTiger cache cap for an embedded server. Smaller than the daemon's
@@ -195,6 +195,8 @@ pub struct PgBuilder {
     trust_unknown_users: bool,
     hba_file: Option<PathBuf>,
     ident_file: Option<PathBuf>,
+    files: Option<secantus_storage::Files>,
+    socket_only: Option<PathBuf>,
 }
 
 impl Default for PgBuilder {
@@ -209,6 +211,8 @@ impl Default for PgBuilder {
             trust_unknown_users: false,
             hba_file: None,
             ident_file: None,
+            files: None,
+            socket_only: None,
         }
     }
 }
@@ -303,6 +307,20 @@ impl PgBuilder {
         self
     }
 
+    /// Keep the engine's files here rather than in the store's directory
+    /// ([`secantus_storage::StorageOptions::files`]).
+    pub fn files(mut self, files: secantus_storage::Files) -> Self {
+        self.files = Some(files);
+        self
+    }
+
+    /// Listen on the Unix socket at `path` and nowhere else.
+    #[cfg(unix)]
+    pub fn socket_only(mut self, path: impl Into<PathBuf>) -> Self {
+        self.socket_only = Some(path.into());
+        self
+    }
+
     /// Open the store and start serving.
     pub fn start(self) -> Result<PgServer, Error> {
         if self.cache_size.trim().is_empty() || self.cache_size.contains([',', '(', ')', '=']) {
@@ -331,7 +349,7 @@ impl PgBuilder {
         let home = storage_path
             .to_str()
             .ok_or_else(|| Error::Config(format!("{} is not UTF-8", storage_path.display())))?;
-        let storage = open_storage_with_cache(home, &self.cache_size)
+        let storage = open_storage_on(home, &self.cache_size, self.files.clone())
             .map_err(|e| Error::Storage(format!("{e:?}")))?;
         let databases = Arc::new(DatabaseRegistry::new(
             DEFAULT_DATABASE,
@@ -347,6 +365,11 @@ impl PgBuilder {
         };
         let options = match &self.ident_file {
             Some(path) => options.ident_file(path),
+            None => options,
+        };
+        #[cfg(unix)]
+        let options = match &self.socket_only {
+            Some(path) => options.socket_only(path),
             None => options,
         };
         let running =

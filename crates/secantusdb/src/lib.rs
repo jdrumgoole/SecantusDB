@@ -44,7 +44,7 @@ use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 pub use secantus_server::TlsOptions;
 use secantus_server::{bind, RunningServer, ServerConfig};
 use secantus_storage::{
-    mongod_engine_config, mongod_message_config, wt_config, Storage, StorageOptions,
+    mongod_engine_config, mongod_message_config, wt_config, Files, Storage, StorageOptions,
 };
 use secantus_storage_adapter::StorageAdapter;
 
@@ -138,6 +138,13 @@ impl Server {
         self.address.port()
     }
 
+    /// The cursors and transactions clients have open.
+    pub fn open_work(&self) -> (usize, i64) {
+        self.running
+            .as_ref()
+            .map_or((0, 0), |r| (r.open_cursors(), r.open_transactions()))
+    }
+
     /// A connection string for this server. It carries `directConnection=true`,
     /// so a driver talks to this node and never waits to discover the
     /// replica-set members it advertises.
@@ -220,6 +227,9 @@ pub struct Builder {
     test_commands: bool,
     ttl_sweep: Option<Duration>,
     noop_heartbeat: Option<Duration>,
+    sync_on_commit: bool,
+    files: Option<Files>,
+    socket_only: Option<PathBuf>,
 }
 
 impl Default for Builder {
@@ -235,6 +245,9 @@ impl Default for Builder {
             test_commands: true,
             ttl_sweep: Some(DEFAULT_TTL_SWEEP),
             noop_heartbeat: None,
+            sync_on_commit: false,
+            files: None,
+            socket_only: None,
         }
     }
 }
@@ -308,6 +321,27 @@ impl Builder {
         self
     }
 
+    /// Wait for the log to be durable at every commit, whatever the write
+    /// concern, as `secantusd-mdb --sync-on-commit` does. Default off.
+    pub fn sync_on_commit(mut self, on: bool) -> Self {
+        self.sync_on_commit = on;
+        self
+    }
+
+    /// Keep the engine's files here rather than in the store's directory
+    /// ([`StorageOptions::files`]).
+    pub fn files(mut self, files: Files) -> Self {
+        self.files = Some(files);
+        self
+    }
+
+    /// Listen on the Unix socket at `path` and nowhere else.
+    #[cfg(unix)]
+    pub fn socket_only(mut self, path: impl Into<PathBuf>) -> Self {
+        self.socket_only = Some(path.into());
+        self
+    }
+
     /// Open the store and start serving.
     pub fn start(self) -> Result<Server, Error> {
         for (name, every) in [
@@ -352,7 +386,7 @@ impl Builder {
                 // not each carry a large sparse log file.
                 wt_config: Some(format!(
                     "{},{},{}",
-                    wt_config(&self.cache_size, 1000, false, "128MB"),
+                    wt_config(&self.cache_size, 1000, self.sync_on_commit, "128MB"),
                     mongod_engine_config(),
                     mongod_message_config()
                 )),
@@ -364,6 +398,7 @@ impl Builder {
                 // mongod's own end to an oversized transaction: WiredTiger rolls
                 // it back under a stuck cache, with no budget ahead of it.
                 txn_dirty_budget: Some(false),
+                files: self.files.clone(),
                 ..StorageOptions::default()
             },
         )
@@ -381,6 +416,8 @@ impl Builder {
             tls: self.tls.clone(),
             enable_test_commands: self.test_commands,
             db_path: self.storage_path.as_ref().map(|p| p.display().to_string()),
+            #[cfg(unix)]
+            socket_only: self.socket_only.clone(),
             ..ServerConfig::default()
         };
         let addr = format!("{}:{}", self.host, self.port);

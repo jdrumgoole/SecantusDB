@@ -1,0 +1,32 @@
+//! `secantus-cloud-worker-mdb`: one awake MongoDB database.
+
+use std::process::ExitCode;
+
+use secantus_cloud_worker::{run, Server, Start};
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+struct Mdb(secantus_mdb::Server);
+
+impl Server for Mdb {
+    fn open_work(&self) -> (u64, u64) {
+        let (cursors, transactions) = self.0.open_work();
+        (cursors as u64, transactions.max(0) as u64)
+    }
+}
+
+fn main() -> ExitCode {
+    run(|start: Start| {
+        secantus_mdb::Server::builder()
+            .storage_path(start.home)
+            .files(start.files)
+            .socket_only(start.listen)
+            .cache_size(start.cache_size)
+            .sync_on_commit(true)
+            .test_commands(false)
+            .start()
+            .map(|s| Box::new(Mdb(s)) as Box<dyn Server>)
+            .map_err(|e| e.to_string())
+    })
+}

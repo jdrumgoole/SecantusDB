@@ -174,6 +174,10 @@ pub struct ServerConfig {
     /// mongod's is, an embedded server's included (Joe, 2026-12-01).
     /// `None` (`--nounixsocket`) listens on none. Ignored off Unix.
     pub unix_socket: Option<UnixSocketOptions>,
+    /// Listen on the Unix socket at this path and nowhere else. Who may
+    /// connect is then whoever may open it.
+    #[cfg(unix)]
+    pub socket_only: Option<std::path::PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -189,6 +193,8 @@ impl Default for ServerConfig {
             tls: None,
             message_read_timeout: Some(DEFAULT_MESSAGE_READ_TIMEOUT),
             unix_socket: Some(UnixSocketOptions::default()),
+            #[cfg(unix)]
+            socket_only: None,
         }
     }
 }
@@ -340,6 +346,17 @@ impl RunningServer {
         )
     }
 
+    /// The transactions clients have open.
+    pub fn open_transactions(&self) -> i64 {
+        let counts = self.shared.transactions.counts();
+        counts.current_active + counts.current_inactive
+    }
+
+    /// The cursors clients have open.
+    pub fn open_cursors(&self) -> usize {
+        self.shared.cursors.len()
+    }
+
     /// The `mongodb://` URI a driver can connect with.
     pub fn uri(&self) -> String {
         format!("mongodb://{}", self.shared.address)
@@ -446,17 +463,34 @@ pub fn bind(
             }
         }
     }
-    let (tcp_listeners, skipped) = bind_listeners(addr)?;
-    let address = tcp_listeners[0].local_addr()?;
+    #[cfg(unix)]
+    let only = config.socket_only.clone();
+    #[cfg(not(unix))]
+    let only: Option<std::path::PathBuf> = None;
+    let (tcp_listeners, skipped) = match only {
+        Some(_) => (Vec::new(), Vec::new()),
+        None => bind_listeners(addr)?,
+    };
+    let address = match tcp_listeners.first() {
+        Some(first) => first.local_addr()?,
+        // What it names itself by, with no address of its own.
+        None => SocketAddr::from(([127, 0, 0, 1], 27017)),
+    };
     let advertised_host = advertised_host(&address, config.default_bind);
     // Every address listened on, as mongod lists them: the Unix socket
     // first. It is bound after TCP (see `bind_unix`).
     let mut listening: Vec<String> = Vec::new();
     let mut listeners: Vec<Listener> = Vec::new();
     #[cfg(unix)]
-    let socket_file = match &config.unix_socket {
-        Some(options) => {
-            let (listener, file) = transport::bind_unix(options, address.port())?;
+    let socket = match (&config.socket_only, &config.unix_socket) {
+        (Some(path), _) => Some((path.clone(), 0o600)),
+        (None, Some(options)) => Some((options.path(address.port()), options.permissions)),
+        (None, None) => None,
+    };
+    #[cfg(unix)]
+    let socket_file = match socket {
+        Some((path, permissions)) => {
+            let (listener, file) = transport::bind_unix(path, permissions)?;
             listening.push(file.path().display().to_string());
             listeners.push(listener);
             Some(file)
