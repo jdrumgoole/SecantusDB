@@ -1560,6 +1560,15 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         crate::lastop::starting_op(storage, index);
         let _access = crate::topstats::access(&ctx.db_name, &coll, crate::topstats::REMOVE);
         let Bson::Document(spec) = spec else { continue };
+        // The statement runs under a CurOp of its own, as mongod's
+        // `performSingleDeleteOp` pushes one: listed as op `remove`, the
+        // statement as its command (RM-216).
+        let _listed = crate::ops::list_statement_of(
+            "remove",
+            "remove",
+            format!("{}.{coll}", ctx.db_name),
+            crate::ops::listed_delete_statement(spec),
+        );
         let mut refused: Option<(i32, String)> = let_problem.clone();
         if refused.is_none() {
             // `{$natural: 2}`, or `$natural` beside another field.
@@ -2634,6 +2643,15 @@ pub(crate) fn update_in(
         crate::lastop::starting_op(storage, index);
         let _access = crate::topstats::access(db_name, &coll, crate::topstats::UPDATE);
         let Bson::Document(spec) = spec else { continue };
+        // The statement runs under a CurOp of its own, as mongod's
+        // `performSingleUpdateOp` pushes one: listed as op `update`, the
+        // statement as its command (RM-216).
+        let _listed = crate::ops::list_statement_of(
+            "update",
+            "update",
+            format!("{db_name}.{coll}"),
+            crate::ops::listed_update_statement(spec),
+        );
 
         if let Some((code, errmsg)) = &let_problem {
             write_errors.push(Bson::Document(doc! {

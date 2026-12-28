@@ -412,3 +412,57 @@ def test_a_running_writes_row_counts_its_yields_and_delinquency(tmp_path: Any) -
             "maxAcquisitionDelinquencyMillis",
         ]
         assert info["totalDelinquentAcquisitions"] >= 1
+
+
+def _row_while_slow_write(client: Any, write: dict) -> dict:
+    slow = Slow(client)
+    slow.seed(4, per_doc=0.4)
+    thread = threading.Thread(target=lambda: slow.run(write))
+    thread.start()
+    try:
+        time.sleep(0.9)
+        rows = slow.run(
+            {
+                "aggregate": 1,
+                "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
+                "cursor": {},
+            },
+            db="admin",
+        )["cursor"]["firstBatch"]
+    finally:
+        thread.join()
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+@pytest.mark.backlog_fixed("RM-216")
+@pytest.mark.parametrize(
+    "write",
+    [
+        {"update": "c", "updates": [{"q": SLOW, "u": {"$inc": {"n": 1}}, "multi": True}]},
+        {"delete": "c", "deletes": [{"q": SLOW, "limit": 0}]},
+    ],
+    ids=["update", "delete"],
+)
+def test_a_running_writes_row_names_its_plan(tmp_path: Any, write: dict) -> None:
+    """mongod 8.2.11 (measured 2026-12-28, macOS arm64): a running `update`
+    or `delete` statement's row names its plan, `planSummary` right after
+    its `command` (`COLLSCAN` for a scan, `IXSCAN { x: 1 }` for an index),
+    and has no `numInterruptChecks` and no `queryShapeHash`. This server's
+    row had no plan and listed the count."""
+    import contextlib
+
+    from tests.backlog.conftest import _replica_set, rust_mongo_server
+
+    with (
+        contextlib.contextmanager(_replica_set)() as mongod_client,
+        rust_mongo_server(tmp_path / "rs") as rust_client,
+    ):
+        rows = [_row_while_slow_write(c, write) for c in (mongod_client, rust_client)]
+    for row in rows:
+        names = list(row)
+        assert names.index("command") + 1 == names.index("planSummary"), names
+        assert "numInterruptChecks" not in names, names
+        assert "queryShapeHash" not in names, names
+    assert [row["planSummary"] for row in rows] == ["COLLSCAN", "COLLSCAN"]
+    assert rows[0]["command"] == rows[1]["command"]

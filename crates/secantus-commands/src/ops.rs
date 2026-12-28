@@ -424,7 +424,7 @@ impl RunningOp {
         out.insert("secs_running", Bson::Int64(elapsed.as_secs() as i64));
         out.insert("microsecs_running", Bson::Int64(elapsed.as_micros() as i64));
         out.insert("op", op);
-        out.insert("ns", ns);
+        out.insert("ns", ns.clone());
         out.insert("redacted", false);
         // A `getMore` runs its cursor's plan, made for the command that
         // opened it.
@@ -432,11 +432,20 @@ impl RunningOp {
             .and_then(|id| cursors?.listing(id))
             .and_then(|listing| listing.origin);
         let planned = origin.as_ref().unwrap_or(&command);
-        let plan = match storage {
-            Some(storage) => {
+        // An `update` or `delete` statement's row names the plan of its
+        // query and nothing else of it: no engine, no shape hash, no
+        // interrupt checks (measured 8.2.11, 2026-12-28, RM-216).
+        let statement = statement_plan_request(op, &ns, &command);
+        let plan = match (storage, &statement) {
+            (Some(storage), Some(find)) => crate::explain::summary::PlanInfo {
+                summary: crate::explain::summary::plan_info_unhashed(storage, &self.db, find)
+                    .summary,
+                ..Default::default()
+            },
+            (Some(storage), None) => {
                 crate::explain::summary::plan_info_unhashed(storage, &self.db, planned)
             }
-            None => Default::default(),
+            (None, _) => Default::default(),
         };
         out.insert("command", command.clone());
         if let Some(framework) = plan.framework {
@@ -476,7 +485,7 @@ impl RunningOp {
         {
             out.insert("delinquencyInfo", delinquency);
         }
-        if let Some(checks) = &self.checks {
+        if let Some(checks) = self.checks.as_ref().filter(|_| statement.is_none()) {
             out.insert("numInterruptChecks", checks.load(Ordering::Relaxed));
         }
         if let Some((ingress, execution)) = &self.admission {
@@ -486,7 +495,7 @@ impl RunningOp {
         }
         // mongod 8.2.11 lists it after the queues (measured 2026-12-09).
         // (a `getMore`'s row has none: measured 2026-12-13)
-        if cursor_id.is_none() {
+        if cursor_id.is_none() && statement.is_none() {
             if let Some(hash) = crate::query_shape::hash(&self.db, planned) {
                 out.insert("queryShapeHash", hash);
             }
@@ -904,6 +913,58 @@ impl Drop for OpGuard {
     }
 }
 
+/// The `find` an `update` or `delete` statement's row is planned as: its
+/// query, `hint` and `collation` on its collection. `None` for any other
+/// row, and for a whole `update` / `delete` command not yet at a statement.
+fn statement_plan_request(op: &str, ns: &str, statement: &Document) -> Option<Document> {
+    if !matches!(op, "update" | "remove") || !statement.contains_key("q") {
+        return None;
+    }
+    let coll = ns.split_once('.').map_or(ns, |(_, c)| c);
+    let mut find = doc! {
+        "find": coll,
+        "filter": statement.get("q").cloned().unwrap_or_else(|| Bson::Document(Document::new())),
+    };
+    for key in ["hint", "collation"] {
+        if let Some(v) = statement.get(key) {
+            find.insert(key, v.clone());
+        }
+    }
+    Some(find)
+}
+
+/// The statement an `update` command's row lists while it runs, as mongod's
+/// `UpdateOpEntry` serializes it: in its field order, with `multi` and
+/// `upsert` spelled out (measured 8.2.11, 2026-12-28).
+pub(crate) fn listed_update_statement(spec: &Document) -> Document {
+    let mut out = Document::new();
+    for key in ["q", "u", "c", "arrayFilters", "hint"] {
+        if let Some(v) = spec.get(key) {
+            out.insert(key, v.clone());
+        }
+    }
+    out.insert("multi", spec.get_bool("multi").unwrap_or(false));
+    out.insert("upsert", spec.get_bool("upsert").unwrap_or(false));
+    for key in ["upsertSupplied", "collation", "sampleId"] {
+        if let Some(v) = spec.get(key) {
+            out.insert(key, v.clone());
+        }
+    }
+    out
+}
+
+/// The statement a `delete` command's row lists while it runs, as mongod's
+/// `DeleteOpEntry` serializes it (measured 8.2.11, 2026-12-28: `{q, limit}`).
+pub(crate) fn listed_delete_statement(spec: &Document) -> Document {
+    let mut out = Document::new();
+    for key in ["q", "limit", "hint", "collation", "sampleId"] {
+        if let Some(v) = spec.get(key) {
+            out.insert(key, v.clone());
+        }
+    }
+    out
+}
+
 /// mongod's `op` for a command.
 fn op_kind(name: &str) -> &'static str {
     match name {
@@ -1032,6 +1093,27 @@ pub fn list_current_as(op: &'static str, ns: String, command: Document) -> Optio
         );
         Some(ListingGuard { running, previous })
     })
+}
+
+/// [`list_current_as`] for a statement of the command running on this
+/// thread, only when that command's own listing is op `parent`: an `update`
+/// command's statements, not the writes `$merge` makes through the same
+/// code (RM-216).
+pub fn list_statement_of(
+    parent: &str,
+    op: &'static str,
+    ns: String,
+    command: Document,
+) -> Option<ListingGuard> {
+    let current_is_parent = CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|cur| cur.op.listing_lock().op == parent)
+    });
+    if !current_is_parent {
+        return None;
+    }
+    list_current_as(op, ns, command)
 }
 
 /// Puts an operation's own listing back on drop.
