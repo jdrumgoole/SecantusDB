@@ -2038,20 +2038,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         join: not built.
       Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_lookup_beside_the_shapes_rm_827_names_is_explained_as_mongod_does
       Backlog-ID: RM-827
-- [ ] **A `$group` and a `$lookup` behind a `$project` that no covered scan
-      serves, and a `$count` behind the join, are explained as classic
-      stages.** mongod 8.2.11 runs `[$match, $project, $group, $lookup]`
-      in SBE when the `$project` is not one an index covers (a fetch under
-      it, a collection scan, or one that keeps `_id`), and
-      `[$match, $group, $lookup, $count]`, as `GROUP` and `EQ_LOOKUP`; this
-      server builds the group over a covered projection only, and a
-      `$count` after the join is classic. The rest of the shapes (a
-      `$group` over an index scan or range, a covered `$project`, and a
-      `$group` before and after the join, over any front) are built.
-      Found 2026-12-19 working RM-827 (the shapes are the `still__` cases
-      of `tests/mongod_live/test_lookup_pushed_matrix.py`).
-      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_beside_a_lookup_over_an_index_front_is_explained_as_mongod_does
-      Backlog-ID: RM-10084
 - [ ] **`currentOp` lists no internal threads, a transaction's `snapshot` read timestamp, or a running `find`'s yields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
