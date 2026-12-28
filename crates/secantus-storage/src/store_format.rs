@@ -43,6 +43,10 @@ const MONGOD_LOCK: &str = "mongod.lock";
 /// The directory WiredTiger keeps its log in, as mongod's `--dbpath` does.
 pub const JOURNAL_DIR: &str = "journal";
 
+/// WiredTiger's own table of what the store holds: there from the moment the
+/// store is one.
+pub(crate) const METADATA_FILE: &str = "WiredTiger.wt";
+
 /// The last releases that read the earlier layout, named in the refusal.
 const LAST_OLD_LAYOUT_RELEASES: &str = "secantusd-mdb 0.5.3-beta.198 or secantusd-pg 0.1.0-beta.20";
 
@@ -86,7 +90,12 @@ pub enum StoreKind {
 /// at another layout version, and one mongod wrote that holds something
 /// this server cannot serve, named ([`catalog_findings`]).
 pub fn prepare(home: &Path) -> Result<StoreKind> {
-    let has_wt = home.join("WiredTiger.wt").exists();
+    prepare_store(home, home.join(METADATA_FILE).exists())
+}
+
+/// [`prepare`], told whether WiredTiger's files are there: they need not be
+/// in `home` ([`crate::StorageOptions::files`]).
+pub(crate) fn prepare_store(home: &Path, has_wt: bool) -> Result<StoreKind> {
     let has_storage_bson = home.join(STORAGE_BSON).exists();
     let format = home.join(FORMAT_FILE);
 

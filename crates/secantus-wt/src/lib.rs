@@ -222,6 +222,8 @@ fn report(text: &str) {
 /// panic, so a healthy store has none.
 pub const PANIC_FILE: &str = "secantus-panic.log";
 
+pub mod fs;
+
 /// WiredTiger 12's sub-level errors (`WT_SESSION::get_last_error`) that
 /// [`RollbackReason`] carries and its callers test for.
 pub mod sub_level {
@@ -513,6 +515,21 @@ impl Connection {
     /// Open (creating if needed) a WiredTiger database rooted at `home` with the
     /// given config string (e.g. `"create,cache_size=256M,log=(enabled=true)"`).
     pub fn open(home: &str, config: &str) -> Result<Connection> {
+        Self::open_configured(home, config)
+    }
+
+    /// [`open`](Self::open) with the store's files kept by `files` instead of
+    /// the operating system. See [`fs`] for what the executable must export.
+    pub fn open_on(
+        files: std::sync::Arc<dyn fs::FileSystem>,
+        home: &str,
+        config: &str,
+    ) -> Result<Connection> {
+        let config = format!("{config},{}", fs::EXTENSION);
+        fs::opening(files, home, || Self::open_configured(home, &config))
+    }
+
+    fn open_configured(home: &str, config: &str) -> Result<Connection> {
         let home_c = CString::new(home).map_err(nul_err)?;
         let cfg_c = CString::new(config).map_err(nul_err)?;
         let mut ptr: *mut sys::WT_CONNECTION = ptr::null_mut();

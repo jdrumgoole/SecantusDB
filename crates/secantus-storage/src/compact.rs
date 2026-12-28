@@ -63,20 +63,44 @@ pub enum CompactOutcome {
 }
 
 /// The file WiredTiger keeps `table:<name>` in (one column group, the
-/// default): `<home>/<name>.wt`.
-pub(crate) fn table_file(home: &str, table: &str) -> std::path::PathBuf {
-    Path::new(home).join(format!("{}.wt", table.trim_start_matches("table:")))
+/// default): `<name>.wt` in the home.
+fn table_file(table: &str) -> String {
+    format!("{}.wt", table.trim_start_matches("table:"))
 }
 
-/// The size of a table's file, 0 when it has none (a table nothing has
-/// written to yet).
-pub(crate) fn file_size(home: &str, table: &str) -> Result<u64> {
-    match std::fs::metadata(table_file(home, table)) {
-        Ok(m) => Ok(m.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(StorageError::Internal(format!(
-            "could not read the size of {table}'s file: {e}"
-        ))),
+/// The whole of a file kept in `files`.
+pub(crate) fn whole_file(files: &secantus_wt::fs::Files, name: &str) -> std::io::Result<Vec<u8>> {
+    let file = files
+        .0
+        .open(name, secantus_wt::fs::FileKind::Other, false)?;
+    let mut out = vec![0; file.size()? as usize];
+    file.read_at(0, &mut out)?;
+    Ok(out)
+}
+
+impl Storage {
+    /// The size of a table's file, 0 when it has none (a table nothing has
+    /// written to yet).
+    fn file_size(&self, table: &str) -> Result<u64> {
+        let name = table_file(table);
+        let size = match &self.files {
+            Some(files) => files.0.size(&name),
+            None => std::fs::metadata(Path::new(&self.home).join(&name)).map(|m| m.len()),
+        };
+        match size {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            other => other.map_err(|e| {
+                StorageError::Internal(format!("could not read the size of {table}'s file: {e}"))
+            }),
+        }
+    }
+
+    fn has_file(&self, table: &str) -> bool {
+        let name = table_file(table);
+        match &self.files {
+            Some(files) => files.0.exists(&name).unwrap_or(false),
+            None => Path::new(&self.home).join(name).exists(),
+        }
     }
 }
 
@@ -131,8 +155,7 @@ impl Storage {
             CompactTarget::Oplog => vec![self.oplog_uri.clone()],
             CompactTarget::Catalog => vec![COLL_TABLE.to_string()],
         };
-        let home = self.home.clone();
-        tables.retain(|t| table_file(&home, t).exists());
+        tables.retain(|t| self.has_file(t));
         Ok(tables)
     }
 
@@ -165,7 +188,7 @@ impl Storage {
         let tables = self.compact_tables(target)?;
         let mut before = 0u64;
         for t in &tables {
-            before += file_size(&self.home, t)?;
+            before += self.file_size(t)?;
         }
         let session = self.conn.open_session()?;
         let mut estimated = 0i64;
@@ -189,7 +212,7 @@ impl Storage {
         }
         let mut after = 0u64;
         for t in &tables {
-            after += file_size(&self.home, t)?;
+            after += self.file_size(t)?;
         }
         Ok(CompactOutcome::Freed(
             (before as i64).saturating_sub(after as i64).max(0),
@@ -256,7 +279,7 @@ impl Storage {
         if self.in_memory {
             return Ok(AutoCompactOutcome::InMemory);
         }
-        let excluded: Vec<String> = if enable && table_file(&self.home, &self.oplog_uri).exists() {
+        let excluded: Vec<String> = if enable && self.has_file(&self.oplog_uri) {
             vec![self.oplog_uri.clone()]
         } else {
             Vec::new()

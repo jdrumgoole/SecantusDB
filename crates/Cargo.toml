@@ -50,6 +50,9 @@ members = [
     "secantus-auth",
     "secantus-admin",
     "secantus-bench",
+    # Files over object storage, for the cloud service
+    # (tasks/plan-agent-cloud.md). No WiredTiger.
+    "secantus-volume",
 ]
 # secantus-wt (the WiredTiger FFI / storage foundation, Phase 4) is intentionally
 # NOT a workspace member yet: it links the vendored WiredTiger C library, which

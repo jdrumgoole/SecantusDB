@@ -247,6 +247,23 @@ pub struct StorageOptions {
     /// transaction there ends when WiredTiger rolls back the oldest
     /// transaction under a stuck cache, which it now does here too.
     pub txn_dirty_budget: Option<bool>,
+    /// Keep WiredTiger's files here rather than in the home directory
+    /// ([`secantus_wt::fs`]). The home still holds what the layout keeps
+    /// beside them (`storage.bson`, the format file) and temporary files;
+    /// the caller sees that the first two are there again at the next open.
+    pub files: Option<secantus_wt::fs::Files>,
+}
+
+/// Open the engine on `files`, or on the home directory's own.
+fn open_engine(
+    home: &str,
+    config: &str,
+    files: &Option<secantus_wt::fs::Files>,
+) -> Result<Connection> {
+    Ok(match files {
+        Some(files) => Connection::open_on(files.0.clone(), home, config)?,
+        None => Connection::open(home, config)?,
+    })
 }
 
 /// What opening the store did and how long it took, for the startup lines
@@ -6309,6 +6326,8 @@ pub struct Storage {
     /// The WiredTiger home (on-disk data) directory. Kept so `create_archive`
     /// can tar the consistent file set the `backup:` cursor enumerates.
     home: String,
+    /// Where the engine's files are, if not in `home`.
+    files: Option<secantus_wt::fs::Files>,
     /// The global lock: DDL, admin-table writes (users/roles/profile), oplog
     /// import/replay, checkpoint/archive. Plain CRUD writes do NOT take it —
     /// they serialise per collection via `coll_lock` (writes to *different*
@@ -8610,7 +8629,7 @@ fn set_table_logging(home: &str, opts: &StorageOptions, nonlogged: bool) -> Resu
         .clone()
         .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
     let config = store_format::mongod_log_config(&config);
-    let conn = Connection::open(home, &config)?;
+    let conn = open_engine(home, &config, &opts.files)?;
     let session = conn.open_session()?;
     // Tables mongod keeps in the journal in either mode.
     let mut always_logged: std::collections::HashSet<String> = [
@@ -9370,7 +9389,15 @@ impl Storage {
             .or(opts.replica_set)
             .unwrap_or_else(data_tables_nonlogged);
         let in_memory = config.contains("in_memory=true");
-        let new_store = in_memory || !std::path::Path::new(home).join("WiredTiger.wt").exists();
+        let new_store = in_memory
+            || !match &opts.files {
+                Some(files) => files.0.exists(store_format::METADATA_FILE).map_err(|e| {
+                    StorageError::Internal(format!("looking for the store {home}: {e}"))
+                })?,
+                None => std::path::Path::new(home)
+                    .join(store_format::METADATA_FILE)
+                    .exists(),
+            };
         // A new store is refused before WiredTiger writes a file of it; an
         // existing one once its recorded mode is read, below (RM-731).
         if new_store && !in_memory && oplog_nonlogged && data_create_mode {
@@ -9381,12 +9408,12 @@ impl Storage {
         // which would refuse an earlier layout's files with a bare EACCES;
         // and keep the log where mongod does, snappy-compressed.
         let mongod_store = !in_memory
-            && store_format::prepare(std::path::Path::new(home))?
+            && store_format::prepare_store(std::path::Path::new(home), !new_store)?
                 == store_format::StoreKind::Mongod;
         let config = store_format::mongod_log_config(config);
         let config = config.as_str();
         let wt_started = Instant::now();
-        let conn = Arc::new(Connection::open(home, config)?);
+        let conn = Arc::new(open_engine(home, config, &opts.files)?);
         let wt_open = wt_started.elapsed();
         let wt_messages = conn.take_messages();
         // mongod reads the checkpoint's stable timestamp back right after
@@ -9621,6 +9648,7 @@ impl Storage {
         let mut storage = Storage {
             conn,
             home: home.to_string(),
+            files: opts.files.clone(),
             lock: Mutex::new(()),
             txn_session_pool: Mutex::new(Vec::new()),
             op_pool: Mutex::new(Vec::new()),
@@ -13045,6 +13073,18 @@ impl Storage {
             // as mongod's backup does, so a restore puts it back there.
             if rel.starts_with("WiredTigerLog.") {
                 rel = format!("{}/{rel}", store_format::JOURNAL_DIR);
+            }
+            if let Some(files) = &self.files {
+                let bytes = compact::whole_file(files, &rel)
+                    .map_err(|e| archive_err("create_archive", e))?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o600);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &rel, &bytes[..])
+                    .map_err(|e| archive_err("create_archive", e))?;
+                continue;
             }
             let full = std::path::Path::new(&self.home).join(&rel);
             builder
