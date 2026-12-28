@@ -51,7 +51,7 @@ Each phase ends on its exit line.
 
 ### Phase 1 -- mongod's input limits (53 issues) -- start here
 
-One branch, one PR, then a release (Joe's go-ahead).
+One branch, one PR, then a release (decided, section 4).
 
 1. **BSON depth**, checked iteratively on the raw bytes of every incoming
    message before anything decodes it, `OP_MSG` sections and the `OP_QUERY`
@@ -195,12 +195,15 @@ Exit: the MongoDB backlog file holds scope decisions only.
 - Every limit and error is asserted against live mongod in
   `tests/mongod_live/`.
 
-## 4. Decisions needed
+## 4. Decisions (Joe, 2026-12-28)
 
-1. **Release right after Phase 1?** Recommended: beta.200 can be killed
-   before authentication, and the issues describing it are public.
+1. **Release the MongoDB server as soon as Phase 1 lands**, on green CI.
 2. **The 7 issues about the deprecated Python MongoDB server and admin UI**
-   (#977 #1037 #1226 #1744 #1745 #1747 #1748): close as not planned?
-   Recommended, after checking each input against the Rust server.
-3. **May the triage pass close issues itself** when it has a measurement
-   showing the fix? Recommended.
+   (#977 #1037 #1226 #1744 #1745 #1747 #1748): test each against the Rust
+   server, then close as not planned. What the Rust server shares is fixed
+   in Phase 4.
+3. **The triage pass closes an issue itself** when a measurement shows it is
+   fixed, or that mongod does the same. The closing comment gives the
+   measurement, and the fixing commit where there is one.
+4. **This plan is not pushed until the Phase 1 release is out**: the
+   repository is public and section 1 spells out the crash.
