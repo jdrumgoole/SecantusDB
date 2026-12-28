@@ -65,6 +65,11 @@ pub struct WtError {
 }
 
 impl WtError {
+    /// An error of the caller's own, where WiredTiger's are answered.
+    pub fn other(message: String) -> Self {
+        WtError { code: -1, message }
+    }
+
     fn from_code(code: i32) -> Self {
         // wiredtiger_strerror is always safe to call and returns a static string.
         let msg = unsafe { CStr::from_ptr(sys::wiredtiger_strerror(code)) }
@@ -590,6 +595,7 @@ impl Connection {
             flags: self.flags.clone(),
             in_txn: Cell::new(false),
             txn_end: RefCell::new(Vec::new()),
+            txn_commit: RefCell::new(None),
             stats: self.stats,
             stats_cursor: RefCell::new(None),
             txn_taken: Cell::new((0, 0)),
@@ -679,6 +685,9 @@ pub struct Session {
     /// when it committed and `false` when it rolled back. See
     /// [`Session::on_transaction_end`].
     txn_end: RefCell<Vec<TxnEndHook>>,
+    /// What runs in that transaction just before it commits, and what has
+    /// been noted for it. See [`Session::before_commit`].
+    txn_commit: RefCell<Option<(TxnNote, CommitHook)>>,
     /// Its connection keeps statistics.
     stats: bool,
     /// Its `statistics:session` cursor, opened by the first read and kept:
@@ -695,6 +704,9 @@ pub struct Session {
 
 /// A callback run once when a transaction ends: `true` for a commit.
 pub type TxnEndHook = Box<dyn FnOnce(bool) + Send>;
+
+type TxnNote = Box<dyn std::any::Any + Send>;
+type CommitHook = Box<dyn FnOnce(&Session, TxnNote) -> Result<()> + Send>;
 
 // A `Session` can be **moved** between threads (it owns its `WT_SESSION`), but
 // WiredTiger forbids *concurrent* use from two threads. We mark it `Send` (not
@@ -808,6 +820,15 @@ impl Session {
     /// when its commit fails, so the [`Session::on_transaction_end`]
     /// callbacks hear `false` then.
     pub fn commit_transaction(&self, config: Option<&str>) -> Result<()> {
+        let before = self.txn_commit.borrow_mut().take();
+        if let Some((note, hook)) = before {
+            if let Err(mut e) = hook(self, note) {
+                if let Err(also) = self.rollback_transaction(None) {
+                    e.message = format!("{}; and rolling back: {}", e.message, also.message);
+                }
+                return Err(e);
+            }
+        }
         let done = self.txn(unsafe { (*self.ptr).commit_transaction }, config);
         self.end_transaction(done.is_ok());
         done
@@ -840,11 +861,32 @@ impl Session {
         }
     }
 
+    /// Note something for the running transaction to write as its last act:
+    /// `add` puts it into a note that `new` makes the first time, and `write`
+    /// gets the note, in the transaction, when it is asked to commit. If that
+    /// fails, the transaction is rolled back and the commit answers why. A
+    /// session has room for one kind of note: the first `write` is kept.
+    /// Nothing is noted outside a transaction.
+    pub fn before_commit(
+        &self,
+        new: impl FnOnce() -> Box<dyn std::any::Any + Send>,
+        add: impl FnOnce(&mut (dyn std::any::Any + Send)),
+        write: impl FnOnce(&Session, Box<dyn std::any::Any + Send>) -> Result<()> + Send + 'static,
+    ) {
+        if !self.in_txn.get() {
+            return;
+        }
+        let mut held = self.txn_commit.borrow_mut();
+        let (note, _) = held.get_or_insert_with(|| (new(), Box::new(write)));
+        add(note.as_mut());
+    }
+
     /// The running transaction is over: run its callbacks, in the order
     /// they were registered.
     fn end_transaction(&self, committed: bool) {
         self.in_txn.set(false);
         self.txn_taken.set((0, 0));
+        self.txn_commit.borrow_mut().take();
         let hooks = std::mem::take(&mut *self.txn_end.borrow_mut());
         for hook in hooks {
             hook(committed);

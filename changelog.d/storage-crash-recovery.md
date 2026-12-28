@@ -1,0 +1,24 @@
+### Storage: an unclean open no longer reads the whole store, and three recovery fixes
+
+A store opened on files of the caller's own (`StorageOptions::files`, as the
+agent cloud's workers do) keeps each collection's sizes with the transactions
+that move them, so that opening one after a crash, or a branch taken while the
+database was in use, no longer counts every document and index entry again.
+
+#### Added
+
+- `StorageOptions::files` stores keep a `secantus_kept_sizes` table and the
+  oplog's size through a position; both are gone once the store is opened
+  without `files`.
+
+#### Fixed
+
+- A standalone store with unlogged data tables (`replica_set(None)` on the
+  embedded server, or `--data-nonlogged` without `--replSet`), killed while
+  one document was being changed, could abort the process as it opened:
+  recovery replayed an older write over a newer one the checkpoint held.
+- `updateMany` without `upsert` on a collection dropped at that moment
+  answered `WiredTiger error: Invalid argument`; it now matches nothing, and
+  no longer makes the collection.
+- An aborted or interrupted index build left its entries in the collection's
+  `indexSizes`.

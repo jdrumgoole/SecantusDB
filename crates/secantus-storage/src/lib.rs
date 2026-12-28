@@ -75,6 +75,7 @@ mod adopt;
 mod implication;
 mod index_build;
 mod ixkeys;
+mod kept_sizes;
 mod lockfile;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
@@ -2477,16 +2478,113 @@ fn scan_max_oplog_seq(session: &Session, table: &str) -> i64 {
 /// an open reads when the size storer has no trusted count (a crash, a store
 /// that never kept one), as mongod builds its truncate markers by scanning
 /// when it has none to read.
-fn count_oplog_entries(session: &Session, table: &str) -> Result<(i64, i64)> {
+///
+/// Those after the position `after`, through `through`.
+fn count_oplog_entries(
+    session: &Session,
+    table: &str,
+    after: i64,
+    through: i64,
+) -> Result<(i64, i64)> {
     let mut records = 0i64;
     let mut bytes = 0i64;
     let c = session.open_cursor(table, None)?;
-    while c.next()? {
+    c.set_key_q(after + 1);
+    let mut more = match c.search_near() {
+        Ok(at) => at >= 0 || c.next()?,
+        Err(e) if e.is_not_found() => false,
+        Err(e) => return Err(e.into()),
+    };
+    while more && c.get_key_q()? <= through {
         records += 1;
         bytes += c.with_value_u(|v| v.len() as i64)?;
+        more = c.next()?;
     }
     Ok((records, bytes))
 }
+
+/// Move the kept size of the oplog on to the newest position that every
+/// entry below is committed at ([`kept_sizes`]).
+fn advance_kept_oplog_size(ctx: &PruneCtx) -> Result<()> {
+    if ctx.sizes.kept().is_none() {
+        return Ok(());
+    }
+    // Pruning takes away from it.
+    let _sweep = ctx.prune_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let through = {
+        let st = ctx.oplog.lock().unwrap_or_else(|e| e.into_inner());
+        Storage::visible_tail(&st)
+    };
+    let session = ctx.conn.open_session()?;
+    let Some(kept) = kept_sizes::oplog_size(&session)? else {
+        return Ok(());
+    };
+    if through <= kept.through {
+        return Ok(());
+    }
+    let (records, bytes) = count_oplog_entries(&session, &ctx.oplog_uri, kept.through, through)?;
+    kept_sizes::set_oplog_size(
+        &session,
+        Some(kept_sizes::OplogSize {
+            through,
+            records: kept.records + records,
+            bytes: kept.bytes + bytes,
+        }),
+    )
+}
+
+/// Add up the kept sizes' rows, if there are many ([`kept_sizes::Kept`]).
+fn fold_kept_sizes(ctx: &PruneCtx, timestamped: bool, member: bool) -> Result<()> {
+    let Some(kept) = ctx.sizes.kept().filter(|k| k.wants_fold()) else {
+        return Ok(());
+    };
+    let session = ctx.conn.open_session()?;
+    // A member's checkpoint holds what was written through the stable
+    // timestamp, so the sum is written at one it is still behind, from the
+    // rows of that moment. Any other checkpoint holds all that is committed.
+    let at = if timestamped && member {
+        let at = {
+            let st = ctx.oplog.lock().unwrap_or_else(|e| e.into_inner());
+            Storage::all_committed_ts_locked(&st)
+        };
+        let stable = ctx
+            .conn
+            .query_timestamp("get=stable_timestamp")
+            .ok()
+            .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+            .unwrap_or(0);
+        if at <= stable {
+            return Ok(());
+        }
+        Some(at)
+    } else {
+        None
+    };
+    match at {
+        Some(at) => session.begin_transaction(Some(&format!("read_timestamp={at:x}")))?,
+        None => begin_untimestamped(&session, timestamped)?,
+    }
+    let done = kept.fold(&session).and_then(|done| {
+        if let Some(at) = at {
+            session.timestamp_transaction(&format!("commit_timestamp={at:x}"))?;
+        }
+        Ok(done)
+    });
+    match done {
+        Ok(done) => {
+            session.commit_transaction(None)?;
+            kept.folded(&done);
+            Ok(())
+        }
+        Err(e) => {
+            if let Err(rb) = session.rollback_transaction(None) {
+                eprintln!("secantus-storage: rolling back the kept sizes: {rb:?}");
+            }
+            Err(e)
+        }
+    }
+}
+
 /// The collection mongod 8.2.11 keeps change stream pre-images in: a
 /// clustered `config.system.preimages`, one document per pre-image, `{_id:
 /// {nsUUID, ts, applyOpsIndex}, operationTime, preImage}` (RM-366).
@@ -12527,6 +12625,17 @@ impl Storage {
         } else {
             0
         };
+        // A standalone's checkpoint holds every write that was committed as
+        // it was taken, those after the position it is replayed from among
+        // them ([`unstable_checkpoint`]), so an older write is replayed over a
+        // newer one of the same key. WiredTiger takes no write at a timestamp
+        // before the key's last, so all of them commit at the newest entry's.
+        let newest = if self.timestamped && !self.member.load(Ordering::Acquire) {
+            newest_entry_at_or_below(&self.conn.open_session()?, &self.oplog_uri, i64::MAX as u64)?
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let result = loop {
             let rows = match self.read_oplog(next, 2000) {
                 Ok(r) => r,
@@ -12554,7 +12663,7 @@ impl Storage {
                     continue;
                 }
                 // The replayed write commits at its entry's own timestamp.
-                REPLAY_TS.with(|c| c.set(if self.timestamped { ts } else { 0 }));
+                REPLAY_TS.with(|c| c.set(if self.timestamped { ts.max(newest) } else { 0 }));
                 // One operation at a time: an `applyOps` entry (a batch, a
                 // transaction) holds several. Which rows' headers it writes
                 // is the entry's, not one op's (RP-2125).
@@ -12895,6 +13004,7 @@ impl Storage {
         let member = self.member.clone();
         let point = self.truncate_point.clone();
         let files = self.files.clone();
+        let ctx = self.prune_ctx.clone();
         let handle = thread::Builder::new()
             .name(
                 if stable {
@@ -12922,6 +13032,11 @@ impl Storage {
                     }
                     waited += napped.elapsed();
                     reap_drop_pending(&conn, &drop_pending);
+                    if let Err(e) =
+                        fold_kept_sizes(&ctx, timestamped, member.load(Ordering::Acquire))
+                    {
+                        eprintln!("secantus-storage: adding up the kept sizes failed: {e:?}");
+                    }
                     if timestamped {
                         // Whether a configuration came (`replSetInitiate`).
                         refresh_member(&conn, &member, &point);
@@ -12947,6 +13062,9 @@ impl Storage {
                         continue;
                     }
                     waited = std::time::Duration::ZERO;
+                    if let Err(e) = advance_kept_oplog_size(&ctx) {
+                        eprintln!("secantus-storage: keeping the oplog's size failed: {e:?}");
+                    }
                     if !stable {
                         // A logged store: the checkpoint alone.
                         let done = {
@@ -13660,6 +13778,10 @@ impl Storage {
         // `initiating set` no-op and the creation of `config.system.
         // indexBuilds`), dated after everything carried, is not part of it.
         // The oplog then reaches genesis only if what is carried does.
+        if self.sizes.kept().is_some() {
+            // Entries come in below the position it is kept through.
+            kept_sizes::set_oplog_size(&session, None)?;
+        }
         {
             let existing = session.open_cursor(&self.oplog_uri, None)?;
             let mut own: Vec<(i64, i64)> = Vec::new();
@@ -13938,6 +14060,15 @@ fn prune_oplog_rows(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
                     Ok(()) => {}
                     Err(e) if e.is_not_found() => {}
                     Err(e) => return Err(e.into()),
+                }
+            }
+            if ctx.sizes.kept().is_some() {
+                if let Some(mut kept) = kept_sizes::oplog_size(&session)? {
+                    for (_, bytes) in batch.iter().filter(|(pos, _)| *pos <= kept.through) {
+                        kept.records -= 1;
+                        kept.bytes -= bytes;
+                    }
+                    kept_sizes::set_oplog_size(&session, Some(kept))?;
                 }
             }
             Ok(())
@@ -18184,6 +18315,12 @@ impl Storage {
         self.sizes.recounts()
     }
 
+    /// How many rows of the kept sizes wait to be added up, for tests.
+    #[doc(hidden)]
+    pub fn kept_size_rows(&self) -> usize {
+        self.sizes.kept().map_or(0, |k| k.waiting())
+    }
+
     fn walk_sizes(&self, session: &Session, db: &str, coll: &str) -> Result<CollectionSizes> {
         let mut out = CollectionSizes::default();
         self.visit_stored(session, db, coll, |_, blob| {
@@ -18248,7 +18385,26 @@ impl Storage {
         let trusted = self
             .sizes
             .load(&session, fingerprint, &placements, &self.oplog_uri)?;
-        if !trusted {
+        if self.files.is_none() {
+            // Nothing will keep the table in step.
+            match session.open_cursor(kept_sizes::TABLE, None) {
+                Ok(cur) => {
+                    drop(cur);
+                    session.drop_table(kept_sizes::TABLE, None)?;
+                    kept_sizes::set_oplog_size(&session, None)?;
+                }
+                Err(e) if e.is_not_found() || e.is_missing_table() => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut kept_oplog = None;
+        if self.files.is_some() {
+            let cut = self.open_record.oplog_truncation.as_ref();
+            if cut.is_none_or(|t| t.removed == 0) {
+                kept_oplog = kept_sizes::oplog_size(&session)?;
+            }
+            self.open_kept_sizes(&session, trusted, &placements)?;
+        } else if !trusted {
             self.sizes.recount(&session, &placements)?;
         }
         // The oplog's own entries and bytes: the clean close's, else one walk
@@ -18256,11 +18412,105 @@ impl Storage {
         // size storer to read).
         let (records, bytes) = match trusted.then(|| self.sizes.take_oplog_sizes()).flatten() {
             Some(sizes) => sizes,
-            None => count_oplog_entries(&session, &self.oplog_uri)?,
+            None => match kept_oplog {
+                Some(kept) => {
+                    let (records, bytes) =
+                        count_oplog_entries(&session, &self.oplog_uri, kept.through, i64::MAX)?;
+                    (kept.records + records, kept.bytes + bytes)
+                }
+                None => count_oplog_entries(&session, &self.oplog_uri, 0, i64::MAX)?,
+            },
         };
+        if self.files.is_some() && kept_oplog.is_none() {
+            let through = scan_max_oplog_seq(&session, &self.oplog_uri);
+            kept_sizes::set_oplog_size(
+                &session,
+                Some(kept_sizes::OplogSize {
+                    through,
+                    records,
+                    bytes,
+                }),
+            )?;
+        }
         let mut st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
         st.live_count = records;
         st.live_bytes = bytes;
+        Ok(())
+    }
+
+    /// Take the sizes from where they are kept through a crash, unless a
+    /// clean close left them (`trusted`), and keep them there from here on.
+    fn open_kept_sizes(
+        &self,
+        session: &Session,
+        trusted: bool,
+        placements: &[(String, String, mdb_catalog::Placement)],
+    ) -> Result<()> {
+        session.create(
+            kept_sizes::TABLE,
+            &data_table_cfg(kept_sizes::TABLE_CFG, self.data_nonlogged),
+        )?;
+        let mut found = kept_sizes::load(session)?;
+        let mut complete = found.is_some();
+        if let (Some(sizes), false) = (&mut found, trusted) {
+            // An index a crash cut short is not listed, and its table goes.
+            for (db, coll, placement) in placements {
+                if let Some(s) = sizes.get_mut(&(db.clone(), coll.clone())) {
+                    let had = s.index_sizes.len();
+                    s.index_sizes
+                        .retain(|name, _| placement.indexes.contains_key(name));
+                    complete &= s.index_sizes.len() == had;
+                }
+            }
+            let placed: HashSet<(&str, &str)> = placements
+                .iter()
+                .map(|(db, coll, _)| (db.as_str(), coll.as_str()))
+                .collect();
+            if let Some((db, coll)) = sizes
+                .keys()
+                .find(|(db, coll)| !placed.contains(&(db.as_str(), coll.as_str())))
+            {
+                eprintln!(
+                    "secantus-storage: sizes are kept for {db}.{coll}, which is not there; \
+                     counting the store again"
+                );
+                found = None;
+                complete = false;
+            }
+        }
+        if !trusted {
+            match found {
+                Some(sizes) => {
+                    self.sizes.replace_all(sizes);
+                    if self.data_nonlogged {
+                        // Logged where the table of kept sizes is not.
+                        for (db, coll, _) in placements {
+                            if table_logged_by_mongod(db, coll) {
+                                let walked = self.walk_sizes(session, db, coll)?;
+                                self.sizes.correct(session, db, coll, walked);
+                            }
+                        }
+                    }
+                }
+                None => self.sizes.recount(session, placements)?,
+            }
+        }
+        if !complete || self.data_nonlogged && !trusted {
+            begin_untimestamped(session, self.timestamped)?;
+            let sizes = self.sizes.committed_sizes();
+            let sizes = sizes.into_iter().map(|(db, coll, s)| ((db, coll), s));
+            if let Err(e) = kept_sizes::restart(session, sizes) {
+                if let Err(rb) = session.rollback_transaction(None) {
+                    eprintln!("secantus-storage: rolling back the kept sizes: {rb:?}");
+                }
+                return Err(e);
+            }
+            commit_untimestamped(session)?;
+        }
+        self.sizes.keep_in(
+            Arc::new(kept_sizes::Kept::open(session)?),
+            self.timestamped.then_some(NO_TIMESTAMP),
+        );
         Ok(())
     }
 
@@ -22043,7 +22293,7 @@ impl Storage {
             });
         if sound {
             let walked = self.walk_sizes(&session, db, coll)?;
-            self.sizes.correct(db, coll, walked);
+            self.sizes.correct(&session, db, coll, walked);
         }
         Ok(check)
     }
@@ -25044,12 +25294,6 @@ impl Storage {
             // and an updateMany of 200,000 documents out of `maxTimeMS` 5 had
             // updated 1,536 (RM-323).
             let mut scan_error = None;
-            {
-                // An implicit create changes the catalog: `X`, briefly.
-                let _x = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let session = self.op_session()?;
-                self.create_for_write(&session, db, coll)?;
-            }
             *began.borrow_mut() = self.collection_uuid_now(db, coll)?;
             match source {
                 // The plan's read, a pull at a time, each pull written before
@@ -25384,6 +25628,15 @@ impl Storage {
             let _c = self.write_guard(&lock);
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
+                if !upsert && !collection_registered(&session, db, coll)? {
+                    // Only an upsert makes the collection it writes to.
+                    return Ok(UpdateOutcome {
+                        matched: 0,
+                        modified: 0,
+                        upserted_id: None,
+                        post_image: None,
+                    });
+                }
                 self.create_for_write(&session, db, coll)?;
                 let ns = format!("{db}.{coll}");
                 let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;

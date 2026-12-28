@@ -1,0 +1,404 @@
+//! The sizes of a store opened with `files` survive whatever ends it: at any
+//! moment the files are copied while the store is written, a store opened on
+//! the copy knows each collection's sizes without reading its documents.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use bson::{doc, Bson, Document};
+use secantus_core::vars::Vars;
+use secantus_storage::{Files, Storage, StorageOptions};
+use secantus_wt::fs::{File, FileKind, FileSystem};
+
+type Bytes = Arc<RwLock<Vec<u8>>>;
+
+/// Files in memory, every change in one order: a copy is the files at one
+/// moment.
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<BTreeMap<String, Bytes>>>);
+
+struct Open {
+    all: Memory,
+    file: Bytes,
+}
+
+impl Memory {
+    fn copy(&self) -> Memory {
+        let files = self.0.lock().unwrap();
+        let copied = files
+            .iter()
+            .map(|(name, b)| {
+                (
+                    name.clone(),
+                    Arc::new(RwLock::new(b.read().unwrap().clone())),
+                )
+            })
+            .collect();
+        Memory(Arc::new(Mutex::new(copied)))
+    }
+
+    fn get(&self, name: &str) -> io::Result<Bytes> {
+        let files = self.0.lock().unwrap();
+        files
+            .get(name)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_string()))
+    }
+}
+
+impl FileSystem for Memory {
+    fn list(&self, directory: &str, prefix: &str) -> io::Result<Vec<String>> {
+        let directory = match directory {
+            "" => String::new(),
+            d => format!("{d}/"),
+        };
+        let files = self.0.lock().unwrap();
+        Ok(files
+            .keys()
+            .filter_map(|name| name.strip_prefix(&directory))
+            .filter(|name| name.starts_with(prefix) && !name.contains('/'))
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        Ok(self.0.lock().unwrap().contains_key(name))
+    }
+
+    fn open(&self, name: &str, _: FileKind, create: bool) -> io::Result<Box<dyn File>> {
+        if create {
+            self.0.lock().unwrap().entry(name.to_string()).or_default();
+        }
+        Ok(Box::new(Open {
+            all: self.clone(),
+            file: self.get(name)?,
+        }))
+    }
+
+    fn remove(&self, name: &str, _: bool) -> io::Result<()> {
+        self.get(name)?;
+        self.0.lock().unwrap().remove(name);
+        Ok(())
+    }
+
+    fn rename(&self, from: &str, to: &str, _: bool) -> io::Result<()> {
+        let mut files = self.0.lock().unwrap();
+        let file = files
+            .remove(from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, from.to_string()))?;
+        files.insert(to.to_string(), file);
+        Ok(())
+    }
+
+    fn size(&self, name: &str) -> io::Result<u64> {
+        Ok(self.get(name)?.read().unwrap().len() as u64)
+    }
+}
+
+impl File for Open {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let file = self.file.read().unwrap();
+        let from = offset as usize;
+        let held = file
+            .get(from..from + out.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        out.copy_from_slice(held);
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let _order = self.all.0.lock().unwrap();
+        let mut file = self.file.write().unwrap();
+        let end = offset as usize + bytes.len();
+        if file.len() < end {
+            file.resize(end, 0);
+        }
+        file[offset as usize..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.file.read().unwrap().len() as u64)
+    }
+
+    fn truncate(&self, size: u64) -> io::Result<()> {
+        let _order = self.all.0.lock().unwrap();
+        self.file.write().unwrap().resize(size as usize, 0);
+        Ok(())
+    }
+
+    fn sync(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+static HOMES: AtomicU64 = AtomicU64::new(0);
+
+/// The home of one open: it holds nothing the next one needs.
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Home {
+        let n = HOMES.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("secantus-kept-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Home(dir)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mode {
+    data_nonlogged: bool,
+    member: Option<bool>,
+}
+
+const MODES: [Mode; 3] = [
+    Mode {
+        data_nonlogged: false,
+        member: None,
+    },
+    Mode {
+        data_nonlogged: true,
+        member: None,
+    },
+    Mode {
+        data_nonlogged: true,
+        member: Some(true),
+    },
+];
+
+fn open(files: &Memory, mode: Mode) -> (Storage, Home) {
+    let home = Home::new();
+    let storage = Storage::open_with_options(
+        home.0.to_str().unwrap(),
+        &StorageOptions {
+            durable: Some(true),
+            files: Some(Files(Arc::new(files.clone()))),
+            data_nonlogged: Some(mode.data_nonlogged),
+            replica_set: mode.member,
+            checkpoint_seconds: Some(1),
+            oplog_size_bytes: Some(1 << 20),
+            ..StorageOptions::default()
+        },
+    )
+    .unwrap();
+    (storage, home)
+}
+
+/// The kept sizes are the stored ones, for every collection and the oplog.
+#[track_caller]
+fn check(st: &Storage, what: &str) {
+    for db in st.list_databases().unwrap() {
+        for coll in st.list_collections(&db).unwrap() {
+            if (db.as_str(), coll.as_str()) == ("local", "oplog.rs") {
+                continue;
+            }
+            assert_eq!(
+                st.collection_sizes(&db, &coll).unwrap(),
+                st.counted_collection_sizes(&db, &coll).unwrap(),
+                "{what}: {db}.{coll}"
+            );
+        }
+    }
+    let oplog = st.read_oplog(0, usize::MAX).unwrap();
+    let kept = st.collection_sizes("local", "oplog.rs").unwrap();
+    assert_eq!(kept.records, oplog.len() as i64, "{what}: the oplog");
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// One write, of any kind that moves a size. A user's transaction writes `a`
+/// and `b`; what makes, drops or renames goes to the others. The command
+/// layer keeps the two apart, as mongod's collection locks do.
+fn write(st: &Storage, r: &mut Random) {
+    let coll = ["a", "b", "c", "d"][r.below(4) as usize];
+    let id = Bson::Int64(r.below(400) as i64);
+    let new = |r: &mut Random| {
+        let pad = "x".repeat(r.below(900) as usize);
+        bson::to_vec(&doc! {"_id": r.below(400) as i64, "k": r.below(20) as i64, "pad": pad})
+            .unwrap()
+    };
+    // What another writer got to first is refused, and moves nothing.
+    match r.below(100) {
+        0..=39 => drop(st.insert_one("app", coll, &new(r))),
+        40..=54 => {
+            let many = (0..r.below(30)).map(|_| new(r)).collect();
+            drop(st.insert("app", coll, many, false));
+        }
+        55..=69 => drop(st.delete_by_id("app", coll, &id)),
+        70..=84 => drop(st.update_matching(
+            "app",
+            coll,
+            &doc! {"k": r.below(20) as i64},
+            &doc! {"$set": {"pad": "y".repeat(r.below(300) as usize)}, "$inc": {"k": 1}},
+            true,
+            false,
+            &[],
+            &Vars::new(),
+            None,
+            None,
+            false,
+        )),
+        85..=94 => {
+            let mut txn = st.begin_user_transaction().unwrap();
+            let done = st.with_user_transaction(&mut txn, || {
+                for other in ["a", "b"] {
+                    st.insert_one("app", other, &new(r))?;
+                    st.delete_by_id("app", other, &id)?;
+                }
+                Ok::<_, secantus_storage::StorageError>(())
+            });
+            if matches!(done, Ok(Ok(()))) && r.below(3) > 0 {
+                drop(st.commit_user_transaction(&mut txn));
+            } else {
+                drop(st.rollback_user_transaction(&mut txn));
+            }
+        }
+        95 | 96 => drop(st.create_index("app", "c", "k_1", &doc! {"k": 1}, &Document::new())),
+        97 => drop(st.drop_index("app", "c", "k_1")),
+        98 => drop(st.rename_collection("app", "d", "app", "c", true)),
+        _ => drop(st.drop_collection("app", ["c", "d"][r.below(2) as usize])),
+    }
+}
+
+/// Stops the writers however the thread that checks them ends.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_copy_taken_at_any_moment_knows_its_sizes() {
+    // Set to a number for other writes than the ones a plain run makes.
+    let salt = std::env::var("SECANTUS_TEST_SEED").map_or(0, |s| s.parse().unwrap());
+    for mode in MODES {
+        let files = Memory::default();
+        let (st, _home) = open(&files, mode);
+        for coll in ["a", "b"] {
+            st.create_index("app", coll, "k_1", &doc! {"k": 1}, &Document::new())
+                .unwrap();
+        }
+        // Closed and opened again, so that a clean close has left its counts.
+        drop(st);
+        let (st, _home) = open(&files, mode);
+        check(&st, "after a clean close");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for seed in 1..4 {
+                let (st, stop) = (&st, &stop);
+                s.spawn(move || {
+                    let mut r = Random(seed * 0x9e37_79b9 + salt);
+                    while !stop.load(Ordering::Relaxed) {
+                        write(st, &mut r);
+                    }
+                });
+            }
+            let _stop = Stop(&stop);
+            for n in 0..8 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let copy = files.copy();
+                let (copied, _home) = open(&copy, mode);
+                let what = format!("{mode:?}, copy {n}");
+                check(&copied, &what);
+                assert_eq!(copied.size_recounts(), 0, "{what} was counted");
+                // And what is written on goes on from there.
+                let mut r = Random(n + 1);
+                for _ in 0..50 {
+                    write(&copied, &mut r);
+                }
+                check(&copied, &what);
+                let again = copy.copy();
+                drop(copied);
+                let (copied, _home) = open(&again, mode);
+                check(&copied, &format!("{what}, copied again"));
+                assert_eq!(copied.size_recounts(), 0, "{what}, copied again");
+            }
+        });
+        check(&st, "at the end");
+    }
+}
+
+/// Many small transactions are added up as they come, and the sum is right.
+#[test]
+fn many_rows_are_added_up() {
+    for mode in MODES {
+        let files = Memory::default();
+        let (st, _home) = open(&files, mode);
+        for i in 0..9000 {
+            st.insert_one("app", "n", &bson::to_vec(&doc! {"_id": i}).unwrap())
+                .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let copy = files.copy();
+        let (copied, _home) = open(&copy, mode);
+        assert_eq!(copied.collection_sizes("app", "n").unwrap().records, 9000);
+        assert!(
+            copied.kept_size_rows() < 5000,
+            "{}",
+            copied.kept_size_rows()
+        );
+        check(&copied, "added up");
+        assert_eq!(copied.size_recounts(), 0);
+    }
+}
+
+/// A standalone's checkpoint also holds writes made after the position it is
+/// replayed from: replaying an older write over a newer one is not refused.
+#[test]
+fn a_standalone_copied_while_one_document_changes_opens() {
+    let mode = MODES[1];
+    let files = Memory::default();
+    let (st, _home) = open(&files, mode);
+    st.create_index("app", "one", "k_1", &doc! {"k": 1}, &Document::new())
+        .unwrap();
+    st.insert_one(
+        "app",
+        "one",
+        &bson::to_vec(&doc! {"_id": 1, "k": 0}).unwrap(),
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    let doc = bson::to_vec(&doc! {"_id": 1, "k": n % 3}).unwrap();
+                    st.replace_by_id("app", "one", &Bson::Int32(1), &doc)
+                        .unwrap();
+                }
+            });
+        }
+        let _stop = Stop(&stop);
+        for n in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            st.checkpoint_now().unwrap();
+            let (copied, _home) = open(&files.copy(), mode);
+            check(&copied, &format!("copy {n}"));
+            assert_eq!(copied.collection_sizes("app", "one").unwrap().records, 1);
+        }
+    });
+}

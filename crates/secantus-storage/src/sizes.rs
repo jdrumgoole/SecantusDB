@@ -55,10 +55,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bson::Bson;
 use secantus_wt::Session;
+
+use crate::kept_sizes::Kept;
 
 /// mongod's size storer: ident URI -> `{numRecords, dataSize}`.
 pub(crate) const SIZE_STORER_TABLE: &str = "table:sizeStorer";
@@ -132,11 +134,16 @@ impl CollectionSizes {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.records == 0
             && self.data_size == 0
             && self.id_index_size == 0
             && self.index_sizes.is_empty()
+    }
+
+    /// Add `other`, whose sizes may be negative: what something moved.
+    pub(crate) fn add(&mut self, other: &CollectionSizes) {
+        self.apply(&Delta::from_sizes(other), 1);
     }
 
     fn minus(&self, other: &CollectionSizes) -> CollectionSizes {
@@ -249,6 +256,10 @@ pub(crate) struct SizeStorer {
     /// [`Self::load`] when the counts are trusted: mongod's size storer keeps
     /// the oplog's record count and data size beside every collection's.
     oplog: Mutex<Option<(i64, i64)>>,
+    /// Where the sizes are kept through a crash, if they are, and the
+    /// configuration a transaction that commits without a timestamp begins
+    /// with ([`crate::kept_sizes`]).
+    kept: OnceLock<(Arc<Kept>, Option<&'static str>)>,
 }
 
 impl SizeStorer {
@@ -273,6 +284,11 @@ impl SizeStorer {
         }
         let slot = self.slot(db, coll);
         let in_txn = session.in_transaction();
+        if self.kept.get().is_some() {
+            let mut moved = CollectionSizes::default();
+            moved.apply(&delta, 1);
+            self.keep(session, db, coll, moved);
+        }
         {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
             s.live.apply(&delta, 1);
@@ -291,6 +307,26 @@ impl SizeStorer {
         }
     }
 
+    /// Keep the sizes through a crash from here on.
+    pub(crate) fn keep_in(&self, kept: Arc<Kept>, untimestamped: Option<&'static str>) {
+        let _ = self.kept.set((kept, untimestamped));
+    }
+
+    pub(crate) fn kept(&self) -> Option<&Arc<Kept>> {
+        self.kept.get().map(|(kept, _)| kept)
+    }
+
+    fn keep(&self, session: &Session, db: &str, coll: &str, moved: CollectionSizes) {
+        let Some((kept, untimestamped)) = self.kept.get() else {
+            return;
+        };
+        if session.in_transaction() {
+            kept.moved(session, db, coll, moved);
+        } else if let Err(e) = kept.moved_alone(session, db, coll, moved, *untimestamped) {
+            eprintln!("secantus-storage: keeping the size of {db}.{coll}: {e:?}");
+        }
+    }
+
     /// `(db, coll)`'s sizes as readers see them: uncommitted changes
     /// included, as mongod's are.
     pub(crate) fn get(&self, db: &str, coll: &str) -> CollectionSizes {
@@ -305,12 +341,20 @@ impl SizeStorer {
     /// Make `(db, coll)`'s committed sizes `walked` -- what a walk of the
     /// collection found -- keeping the changes transactions still running
     /// have made on top. What `validate` does with what it counted.
-    pub(crate) fn correct(&self, db: &str, coll: &str, walked: CollectionSizes) {
+    pub(crate) fn correct(&self, session: &Session, db: &str, coll: &str, walked: CollectionSizes) {
         let slot = self.slot(db, coll);
-        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let mut live = walked;
-        live.apply(&Delta::from_sizes(&s.pending), 1);
-        s.live = live;
+        let was = {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let was = s.live.minus(&s.pending);
+            let mut live = walked.clone();
+            live.apply(&Delta::from_sizes(&s.pending), 1);
+            s.live = live;
+            was
+        };
+        let moved = walked.minus(&was);
+        if !moved.is_empty() {
+            self.keep(session, db, coll, moved);
+        }
     }
 
     /// `(db, coll)`'s committed sizes.
@@ -344,7 +388,7 @@ impl SizeStorer {
     }
 
     /// Start from `sizes` (what was loaded or walked at open).
-    fn replace_all(&self, sizes: HashMap<(String, String), CollectionSizes>) {
+    pub(crate) fn replace_all(&self, sizes: HashMap<(String, String), CollectionSizes>) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots.clear();
         for ((db, coll), live) in sizes {
