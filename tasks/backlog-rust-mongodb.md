@@ -2089,7 +2089,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       (`test_a_running_writes_row_counts_its_yields_and_delinquency`); and a
       `majority` transaction's `readTimestamp` is `Timestamp(0, 0)` as
       `local`'s (`_setReadSnapshot` reads both at `kNoTimestamp`;
-      `test_a_majority_transactions_read_timestamp_is_zero`). Open:
+      `test_a_majority_transactions_read_timestamp_is_zero`). Since 2026-12-28
+      a running `update` or `delete` statement is listed as mongod's CurOp
+      for it, the statement as its `command` and its plan's `planSummary`
+      after it, with no `numInterruptChecks` and no `queryShapeHash`
+      (`test_a_running_writes_row_names_its_plan`). Open:
       - a running `find` over a slow filter counts its yields after the
         filter work, not as it goes: measured 2026-12-15 with
         `internalQueryExecYieldIterations: 1` and five 0.4 s documents, mongod's
@@ -2099,9 +2103,6 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         command ended (an `update` of the same documents counts live, one
         yield behind mongod's: its first yield is before the first
         document there);
-      - a running `update`'s row has `planSummary` on mongod 8.2.11 and no
-        `numInterruptChecks` (measured 2026-12-15, a four-document
-        collection scan); this server's has the count and no plan;
       - `currentOp` lists no mongod internal threads. DECLINED, measured
         2026-12-15 on a one-member set (macOS arm64): `$currentOp: {}` lists
         four besides the connections, `NoopWriter`, `OplogApplier-0`,
@@ -2123,7 +2124,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         and a clock read beside it would not name the snapshot's contents
         exactly (a write committing between the two).
       Backlog-ID: RM-216
-      Verify: none -- what is left is a running `find`'s yields, which no row-shape test separates from the executor's yield model, a running `update`'s `planSummary`, two measured declines (the internal threads' rows, a `snapshot` transaction's read timestamp)
+      Verify: none -- what is left is a running `find`'s yields, which no row-shape test separates from the executor's yield model, and two measured declines (the internal threads' rows, a `snapshot` transaction's read timestamp)
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
