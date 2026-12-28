@@ -3,6 +3,8 @@
 //! (`tasks/plan-agent-cloud.md`, "Contract between the gateway and a worker").
 
 mod files;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
@@ -91,6 +93,8 @@ impl Awake {
     fn sleep(self) -> Result<u64, Error> {
         let Awake { server, volume } = self;
         drop(server);
+        // Nothing else uses the volume now, and nobody waits for it.
+        volume.rewrite()?;
         volume.close()
     }
 }
@@ -187,6 +191,37 @@ pub fn run(start: impl Fn(Start) -> Result<Box<dyn Server>, String>) -> ExitCode
     }
 }
 
+/// Leave this process nothing but its database.
+#[cfg(target_os = "linux")]
+fn confine(address: &str, own: &Path, cache: &Path) -> Result<(), String> {
+    if std::env::var_os(UNCONFINED).is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    let mut dirs = vec![own, cache];
+    let store = address.strip_prefix("file://").map(Path::new);
+    dirs.extend(store);
+    sandbox::enter(&dirs, address.starts_with("s3://")).map_err(|e| {
+        format!(
+            "this process could not be confined to its own database ({e}). {UNCONFINED}=1 \
+             goes on without, which is safe only if every database here is yours"
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn confine(_: &str, _: &Path, _: &Path) -> Result<(), String> {
+    match std::env::var_os(UNCONFINED) {
+        Some(v) if v == "1" => Ok(()),
+        _ => Err(format!(
+            "a database's process is confined on Linux only. {UNCONFINED}=1 goes on \
+             without, which is safe only if every database here is yours"
+        )),
+    }
+}
+
+/// Set to 1, a worker serves without giving up what it does not need.
+const UNCONFINED: &str = "SECANTUS_CLOUD_UNCONFINED";
+
 fn open(
     address: &str,
     name: &str,
@@ -195,14 +230,20 @@ fn open(
     cache_mb: u32,
     start: impl Fn(Start) -> Result<Box<dyn Server>, String>,
 ) -> Result<Awake, Value> {
+    let own = listen.parent().unwrap_or(Path::new("."));
+    let home = own.join("home");
+    for dir in [&home, &options.cache_dir] {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| refusal(format!("{}: {e}", dir.display()), false))?;
+    }
+    // Where a sort spills. Set while the process has one thread.
+    std::env::set_var("TMPDIR", &home);
+    confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
     let store = store(address).map_err(|e| volume_refusal(&e))?;
     let volume = Arc::new(Volume::open(store, name, options).map_err(|e| volume_refusal(&e))?);
     // Until a client is let in, nothing that is written has been promised to
     // anyone: the first commit that is waits for all of it.
     volume.set_lazy(true);
-    let home = Path::new(&listen).with_file_name("home");
-    std::fs::create_dir_all(&home)
-        .map_err(|e| refusal(format!("{}: {e}", home.display()), false))?;
     let server = start(Start {
         home,
         files: Files(Arc::new(VolumeFiles(volume.clone()))),

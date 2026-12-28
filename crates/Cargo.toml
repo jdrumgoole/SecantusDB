@@ -32,6 +32,10 @@
 #                        No PyO3 / native deps: the client speaks the wire
 #                        protocol through secantus-wire rather than linking the
 #                        official driver, so it builds in the same `rust` CI job.
+#   * secantus-cloud   — the gateway of the many-databases service
+#                        (tasks/plan-agent-cloud.md) and its binary,
+#                        secantusd-cloud. The databases themselves run in
+#                        worker processes, so it links no WiredTiger.
 [workspace]
 resolver = "2"
 members = [
@@ -53,6 +57,7 @@ members = [
     # Files over object storage, for the cloud service
     # (tasks/plan-agent-cloud.md). No WiredTiger.
     "secantus-volume",
+    "secantus-cloud",
 ]
 # secantus-wt (the WiredTiger FFI / storage foundation, Phase 4) is intentionally
 # NOT a workspace member yet: it links the vendored WiredTiger C library, which
