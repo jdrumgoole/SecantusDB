@@ -172,6 +172,13 @@ pub trait ClientInfo {
         None
     }
 
+    /// Whether the client came in over a Unix domain socket, which has no
+    /// address of its own (SecantusDB local patch): `socket_addr` is a
+    /// stand-in then.
+    fn is_unix_socket(&self) -> bool {
+        false
+    }
+
     /// Returns whether the connection is secured (TLS).
     fn is_secure(&self) -> bool;
 
@@ -274,6 +281,8 @@ pub struct DefaultClient<S> {
     pub session_extensions: SessionExtensions,
     /// The server's own address for this connection, when it is TCP.
     pub local_addr: Option<SocketAddr>,
+    /// Whether the client came in over a Unix domain socket.
+    pub unix_socket: bool,
 }
 
 impl<S> ClientInfo for DefaultClient<S> {
@@ -283,6 +292,10 @@ impl<S> ClientInfo for DefaultClient<S> {
 
     fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    fn is_unix_socket(&self) -> bool {
+        self.unix_socket
     }
 
     fn is_secure(&self) -> bool {
@@ -360,6 +373,7 @@ impl<S> DefaultClient<S> {
             portal_store: store::MemPortalStore::new(),
             session_extensions: SessionExtensions::new(),
             local_addr: None,
+            unix_socket: false,
         }
     }
 }

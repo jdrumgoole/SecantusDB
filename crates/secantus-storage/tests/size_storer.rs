@@ -673,3 +673,111 @@ fn a_killed_process_is_recounted_at_open() {
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A clean close's note is found by the next open and by no later one: not
+/// by the open after a close that noted nothing, and not by one after a
+/// kill that kept a write made since, though the killed process had found
+/// the note and had closed nothing.
+#[test]
+fn a_clean_closes_note_is_found_once_and_never_after_a_kill() {
+    const CHILD: &str = "SECANTUS_NOTE_KILL_CHILD";
+    if let Ok(home) = std::env::var(CHILD) {
+        let st = durable(std::path::Path::new(&home));
+        assert_eq!(st.open_record().close_note.as_deref(), Some("all is well"));
+        st.set_close_note("never written");
+        st.insert("app", "c", vec![enc(&doc! {"_id": 2})], true)
+            .unwrap();
+        st.flush_journal().unwrap();
+        self_kill::kill_self();
+    }
+    let note = |st: &Storage| st.open_record().close_note.clone();
+    let home = temp_home();
+    let st = durable(&home);
+    assert_eq!(note(&st), None);
+    st.insert("app", "c", vec![enc(&doc! {"_id": 1})], true)
+        .unwrap();
+    st.set_close_note("all is well");
+    st.close().unwrap();
+    drop(st);
+
+    let st = durable(&home);
+    assert_eq!(note(&st).as_deref(), Some("all is well"));
+    st.close().unwrap();
+    drop(st);
+
+    let st = durable(&home);
+    assert_eq!(note(&st), None, "a close that noted nothing left a note");
+    st.set_close_note("all is well");
+    st.close().unwrap();
+    drop(st);
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_clean_closes_note_is_found_once_and_never_after_a_kill",
+            "--test-threads=1",
+        ])
+        .env(CHILD, home.to_str().unwrap())
+        .status()
+        .unwrap();
+    assert!(
+        self_kill::was_killed(&status),
+        "the child was not killed: {status:?}"
+    );
+    let st = durable(&home);
+    assert_eq!(note(&st), None, "a killed process's store kept the note");
+    assert_eq!(st.size_recounts(), 1);
+    assert_eq!(kept(&st, "app", "c").records, 2);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Opened `log_as_written`, a store has no log file longer than what was
+/// written to it, even one created with a preallocated and zero-filled log
+/// (WiredTiger keeps the configuration a store was created with). Reading
+/// such files back was most of an open.
+#[test]
+fn a_log_as_written_is_not_preallocated() {
+    let home = temp_home();
+    let config = secantus_storage::wt_config("64M", 100, false, "16MB");
+    let open = |config: &str| {
+        Storage::open_with_options(
+            home.to_str().unwrap(),
+            &StorageOptions {
+                durable: Some(true),
+                wt_config: Some(config.to_string()),
+                ..StorageOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let longest = || {
+        let logs = home.join("journal");
+        let longest = std::fs::read_dir(if logs.is_dir() { &logs } else { &home })
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("WiredTigerLog.")
+            })
+            .map(|e| e.metadata().unwrap().len())
+            .max();
+        longest.expect("a log file")
+    };
+    open(&config.replace("prealloc=false)", "prealloc=false,zero_fill=true)"))
+        .close()
+        .unwrap();
+    assert!(longest() >= 16_000_000, "{} bytes", longest());
+    for i in 0..2 {
+        let st = open(&secantus_storage::log_as_written(&config));
+        st.insert("app", "c", vec![enc(&doc! {"_id": i})], true)
+            .unwrap();
+        st.close().unwrap();
+    }
+    assert!(longest() < 1 << 20, "{} bytes", longest());
+    let st = open(&config);
+    assert_eq!(kept(&st, "app", "c").records, 2);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}

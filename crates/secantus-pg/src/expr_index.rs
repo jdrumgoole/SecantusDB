@@ -426,8 +426,10 @@ impl PgHandler {
     /// Recompute every expression index's fields in this database: rows
     /// another writer left carry none, or a stale one. A row whose value
     /// collides (written by a server that does not enforce the index) keeps
-    /// no field and is reported, since the data already violates it.
-    pub(crate) fn refresh_all_expression_indexes(&self) -> PgWireResult<()> {
+    /// no field and is reported, since the data already violates it. False
+    /// when a table's could not be brought up to date.
+    pub(crate) fn refresh_all_expression_indexes(&self) -> PgWireResult<bool> {
+        let mut all = true;
         for def in self.shared_table_defs()?.iter() {
             // A predicate-only index keeps no field to rebuild: its rows
             // were checked as they were written.
@@ -436,13 +438,14 @@ impl PgHandler {
                 continue;
             }
             if let Err(e) = self.refresh_expr_fields(&def.name, &Document::new()) {
+                all = false;
                 eprintln!(
                     "secantusd-pg: could not rebuild the expression indexes of \"{}\": {e}",
                     def.name
                 );
             }
         }
-        Ok(())
+        Ok(all)
     }
 
     /// `def`'s indexes that key an expression, each with its expression

@@ -126,6 +126,7 @@ mod plpgsql_do;
 mod plpgsql_fn;
 mod plpgsql_portals;
 mod portal_stream;
+mod prepare;
 mod procedures;
 mod progress;
 mod renames;
@@ -173,9 +174,10 @@ mod xids;
 
 pub use embedded::{Error, PgBuilder, PgServer, DEFAULT_CACHE_SIZE, DEFAULT_DATABASE};
 pub use live::Reloader;
+pub use prepare::prepare;
 pub use server::{
-    bind, bind_tls, bind_with, open_storage, open_storage_with_cache, sync_on_commit,
-    RunningPgServer, ServerOptions,
+    bind, bind_tls, bind_with, open_storage, open_storage_with, open_storage_with_cache,
+    sync_on_commit, RunningPgServer, ServerOptions, StoreOptions,
 };
 pub use tls::{ClientCert, ClientName, TlsConfig};
 
@@ -32451,7 +32453,8 @@ impl PgHandler {
                     d.insert(field("application_name"), a.application_name);
                     // The client's address and port, as `inet_client_addr()`
                     // reads them; no host name, as with `log_hostname` off.
-                    let (addr, port) = client.map_or((Bson::Null, Bson::Null), |c| {
+                    // A Unix socket's client has no address and port -1.
+                    let (addr, port) = client.map_or((Bson::Null, Bson::Int32(-1)), |c| {
                         (
                             secantus_pgplan::scalar::inet_of(c.ip()),
                             Bson::Int32(i32::from(c.port())),
@@ -35845,6 +35848,16 @@ impl StartupHandler for PgHandler {
     }
 }
 
+/// The client's host as PostgreSQL's login messages name it: its address, or
+/// `[local]` over a Unix domain socket.
+fn client_host<C: ClientInfo>(client: &C) -> String {
+    if client.is_unix_socket() {
+        "[local]".to_string()
+    } else {
+        client.socket_addr().ip().to_canonical().to_string()
+    }
+}
+
 /// How a login was let in, which is what PostgreSQL names when a
 /// `clientcert=verify-full` check then fails it.
 #[derive(Clone, Copy)]
@@ -35954,7 +35967,7 @@ impl PgHandler {
             let database = client.metadata().get("database").unwrap_or(&user);
             return Some(format!(
                 "no pg_hba.conf entry for host \"{}\", user \"{user}\", database \"{database}\", no encryption",
-                client.socket_addr().ip()
+                client_host(client)
             ));
         }
         let has_certificate = self.record_tls_session(client);
@@ -35998,11 +36011,12 @@ impl PgHandler {
         // libpq sends the database; PostgreSQL takes the user name for one
         // that is not sent.
         let database = client.metadata().get("database").unwrap_or(&user).clone();
-        let host = client.socket_addr().ip().to_canonical();
+        let host = client_host(client);
         let member_of = |user: &str, role: &str| self.role_is_member_nosuper(user, role);
         let connection = hba::Connection {
             tls,
-            address: host,
+            local: client.is_unix_socket(),
+            address: client.socket_addr().ip().to_canonical(),
             host: hba::host_addresses(),
             user: &user,
             database: &database,
@@ -36522,7 +36536,11 @@ impl PgHandler {
         let (pid, secret) = _c.pid_and_secret_key();
         self.backend_pid
             .store(pid, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.backend.addrs.set((_c.socket_addr(), _c.local_addr()));
+        // A Unix socket's client has no address: `inet_client_addr()` and
+        // the rest answer NULL for it, as on PostgreSQL.
+        if !_c.is_unix_socket() {
+            let _ = self.backend.addrs.set((_c.socket_addr(), _c.local_addr()));
+        }
         let _ = self.backend.secret.set(secret.to_bytes());
         {
             let mut activity = self

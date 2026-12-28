@@ -32,6 +32,8 @@
 //! Building this crate compiles WiredTiger from bundled source, which needs
 //! CMake and a C compiler.
 
+mod prepare;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -40,11 +42,13 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use prepare::prepare;
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 pub use secantus_server::TlsOptions;
 use secantus_server::{bind, RunningServer, ServerConfig};
 use secantus_storage::{
-    mongod_engine_config, mongod_message_config, wt_config, Files, Storage, StorageOptions,
+    log_as_written, mongod_engine_config, mongod_message_config, wt_config, Files, Storage,
+    StorageOptions,
 };
 use secantus_storage_adapter::StorageAdapter;
 
@@ -72,6 +76,8 @@ pub enum Error {
     Storage(String),
     /// The builder was given an inconsistent configuration.
     Config(String),
+    /// [`Server::close`]: the store did not close cleanly.
+    Close(String),
 }
 
 impl fmt::Display for Error {
@@ -80,6 +86,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Storage(e) => write!(f, "failed to open storage: {e}"),
             Error::Config(e) => write!(f, "invalid server configuration: {e}"),
+            Error::Close(e) => write!(f, "the store did not close cleanly: {e}"),
         }
     }
 }
@@ -161,19 +168,61 @@ impl Server {
     /// the store (WiredTiger's final checkpoint). Called by `Drop`; calling it
     /// first makes the moment explicit. Idempotent.
     pub fn stop(&mut self) {
+        if let Err(e) = self.stop_store() {
+            eprintln!("secantus-mdb: {e}");
+        }
+    }
+
+    /// [`Server::stop`], and whether the store closed cleanly. After `Ok`
+    /// every acknowledged write is in the checkpoint the close took, the
+    /// store's files are no longer in use, and they may be copied or moved.
+    /// After an `Err` the store is as a crash would leave it, and the next
+    /// open recovers it from its log.
+    pub fn close(mut self) -> Result<(), Error> {
+        self.stop_store()
+    }
+
+    fn stop_store(&mut self) -> Result<(), Error> {
         let Some(mut running) = self.running.take() else {
-            return;
+            return Ok(());
         };
         // The sweepers first: joined, they have released the store and are
         // not mid-write when the connections drain and WiredTiger closes.
         self.stop_sweepers.store(true, Ordering::SeqCst);
+        for sweeper in &self.sweepers {
+            sweeper.thread().unpark();
+        }
+        let mut result = Ok(());
         for sweeper in self.sweepers.drain(..) {
-            let _ = sweeper.join();
+            if sweeper.join().is_err() {
+                result = Err(Error::Close("a background sweep panicked".into()));
+            }
         }
         running.stop();
-        // Dropping the server drops its reference to the store; the store
-        // closes when the last reference goes.
+        // Dropping the server drops its reference to the store, which closes
+        // when the last one goes. Holding that one here, it can be asked how
+        // its close went.
+        let storage = self.storage.upgrade();
         drop(running);
+        match storage.map(Arc::try_unwrap) {
+            Some(Ok(storage)) => {
+                if let Err(e) = storage.close() {
+                    result = Err(Error::Close(e.to_string()));
+                }
+            }
+            Some(Err(_)) => {
+                result = Err(Error::Close(
+                    "a connection is still using the store".to_string(),
+                ));
+            }
+            None => {}
+        }
+        self.remove_temporary();
+        result
+    }
+
+    /// Remove a temporary store once nothing has it open.
+    fn remove_temporary(&self) {
         if !self.temporary {
             return;
         }
@@ -229,7 +278,9 @@ pub struct Builder {
     noop_heartbeat: Option<Duration>,
     sync_on_commit: bool,
     files: Option<Files>,
-    socket_only: Option<PathBuf>,
+    preallocate_log: bool,
+    #[cfg(unix)]
+    unix_listener: Option<Arc<std::os::unix::net::UnixListener>>,
 }
 
 impl Default for Builder {
@@ -247,7 +298,9 @@ impl Default for Builder {
             noop_heartbeat: None,
             sync_on_commit: false,
             files: None,
-            socket_only: None,
+            preallocate_log: true,
+            #[cfg(unix)]
+            unix_listener: None,
         }
     }
 }
@@ -335,10 +388,28 @@ impl Builder {
         self
     }
 
-    /// Listen on the Unix socket at `path` and nowhere else.
+    /// Whether each log file is reserved to its full 128 MB as it is made,
+    /// as mongod's is. Default on: a journaled write is somewhat cheaper for
+    /// it, and every open reads the whole file back, 250 ms and more
+    /// however small the store. Turn it off for a store opened and closed
+    /// often; writes are as durable either way.
+    pub fn preallocate_log(mut self, on: bool) -> Self {
+        self.preallocate_log = on;
+        self
+    }
+
+    /// Serve the connections that reach `listener`, a Unix socket the caller
+    /// has bound, instead of a TCP port. Nothing is bound at the host and
+    /// port, which are then only what [`Server::address`] and `hello` answer
+    /// (port 0 as 27017). The server never removes the socket's file, and a
+    /// client that connected before the start waits in the socket's backlog
+    /// and is served.
     #[cfg(unix)]
-    pub fn socket_only(mut self, path: impl Into<PathBuf>) -> Self {
-        self.socket_only = Some(path.into());
+    pub fn unix_listener(
+        mut self,
+        listener: impl Into<Arc<std::os::unix::net::UnixListener>>,
+    ) -> Self {
+        self.unix_listener = Some(listener.into());
         self
     }
 
@@ -379,14 +450,18 @@ impl Builder {
         let home = storage_path
             .to_str()
             .ok_or_else(|| Error::Config(format!("{} is not UTF-8", storage_path.display())))?;
+        // The embedded handle's 128MB log: many short-lived stores must not
+        // each carry a large sparse log file.
+        let mut log = wt_config(&self.cache_size, 1000, self.sync_on_commit, "128MB");
+        if !self.preallocate_log {
+            log = log_as_written(&log);
+        }
         let storage = Storage::open_with_options(
             home,
             &StorageOptions {
-                // The embedded handle's 128MB log: many short-lived stores must
-                // not each carry a large sparse log file.
                 wt_config: Some(format!(
                     "{},{},{}",
-                    wt_config(&self.cache_size, 1000, self.sync_on_commit, "128MB"),
+                    log,
                     mongod_engine_config(),
                     mongod_message_config()
                 )),
@@ -417,7 +492,7 @@ impl Builder {
             enable_test_commands: self.test_commands,
             db_path: self.storage_path.as_ref().map(|p| p.display().to_string()),
             #[cfg(unix)]
-            socket_only: self.socket_only.clone(),
+            unix_listener: self.unix_listener.clone(),
             ..ServerConfig::default()
         };
         let addr = format!("{}:{}", self.host, self.port);
@@ -468,21 +543,22 @@ impl Builder {
     }
 }
 
-/// Run `task` every `every` until `stop` is set, checking the flag at least
-/// every 200 ms so a server stops promptly.
+/// Run `task` every `every` until `stop` is set. The thread is parked in
+/// between: unpark it after setting `stop`.
 fn spawn_sweeper<F>(every: Duration, stop: Arc<AtomicBool>, mut task: F) -> JoinHandle<()>
 where
     F: FnMut() + Send + 'static,
 {
-    let tick = every.min(Duration::from_millis(200));
     thread::spawn(move || {
         let mut next = Instant::now() + every;
         while !stop.load(Ordering::SeqCst) {
-            if Instant::now() >= next {
+            let now = Instant::now();
+            if now >= next {
                 task();
                 next = Instant::now() + every;
+            } else {
+                thread::park_timeout(next - now);
             }
-            thread::sleep(tick);
         }
     })
 }

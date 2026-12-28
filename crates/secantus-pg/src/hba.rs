@@ -45,7 +45,9 @@ enum Transport {
     Tls,
     /// `hostnossl`.
     Plain,
-    /// `local`, `hostgssenc`: nothing this server accepts.
+    /// `local`: a Unix domain socket.
+    Local,
+    /// `hostgssenc`: nothing this server accepts.
     Never,
 }
 
@@ -127,6 +129,9 @@ pub(crate) struct Rule {
 /// A connection, as a line is matched against it.
 pub(crate) struct Connection<'a> {
     pub tls: bool,
+    /// Over a Unix domain socket: only a `local` line matches it, and
+    /// `address` says nothing.
+    pub local: bool,
     pub address: IpAddr,
     /// This host's interfaces, as `(address, netmask)`, for `samehost` and
     /// `samenet`.
@@ -182,9 +187,10 @@ impl Hba {
     ) -> Option<&Rule> {
         self.rules.iter().find(|rule| {
             let transport = match rule.transport {
-                Transport::Any => true,
-                Transport::Tls => connection.tls,
-                Transport::Plain => !connection.tls,
+                Transport::Any => !connection.local,
+                Transport::Tls => !connection.local && connection.tls,
+                Transport::Plain => !connection.local && !connection.tls,
+                Transport::Local => connection.local,
                 Transport::Never => false,
             };
             transport
@@ -534,10 +540,10 @@ fn rule(fields: &[Vec<Token>], line: usize) -> Result<Rule, String> {
         "hostssl" => Transport::Tls,
         "hostnossl" => Transport::Plain,
         "hostgssenc" => Transport::Never,
-        "local" => Transport::Never,
+        "local" => Transport::Local,
         other => return Err(format!("invalid connection type \"{other}\"")),
     };
-    let local = kind.text == "local";
+    let local = transport == Transport::Local;
     let databases = fields
         .get(1)
         .ok_or("end-of-line before database specification")?
@@ -897,6 +903,7 @@ hostssl     all        mapped      all            cert  map=m clientname=DN
         hba.decide(
             &Connection {
                 tls,
+                local: false,
                 address: address.parse().unwrap(),
                 host: Vec::new(),
                 user,
@@ -904,6 +911,47 @@ hostssl     all        mapped      all            cert  map=m clientname=DN
             },
             &member,
         )
+    }
+
+    /// A `local` line decides a Unix socket's connection and nothing else,
+    /// and no `host` line decides one.
+    #[test]
+    fn a_unix_socket_is_matched_by_local_lines_alone() {
+        let hba =
+            Hba::parse("host all all all reject\nlocal db u trust\nlocal all all scram-sha-256\n")
+                .expect("the file parses");
+        let method = |local: bool, user: &str, database: &str| {
+            hba.decide(
+                &Connection {
+                    tls: false,
+                    local,
+                    address: "127.0.0.1".parse().unwrap(),
+                    host: Vec::new(),
+                    user,
+                    database,
+                },
+                &|a, b| a == b,
+            )
+            .map(|r| r.method)
+        };
+        assert_eq!(method(true, "u", "db"), Some(Method::Trust));
+        assert_eq!(method(true, "u", "other"), Some(Method::Scram));
+        assert_eq!(method(false, "u", "db"), Some(Method::Reject));
+        let hosts = Hba::parse("host all all all trust\nhostnossl all all all trust\n")
+            .expect("the file parses");
+        assert!(hosts
+            .decide(
+                &Connection {
+                    tls: false,
+                    local: true,
+                    address: "127.0.0.1".parse().unwrap(),
+                    host: Vec::new(),
+                    user: "u",
+                    database: "db",
+                },
+                &|a, b| a == b,
+            )
+            .is_none());
     }
 
     #[test]
@@ -979,6 +1027,7 @@ hostssl     all        mapped      all            cert  map=m clientname=DN
             hba.decide(
                 &Connection {
                     tls: false,
+                    local: false,
                     address: address.parse().unwrap(),
                     host: host.iter().map(|a| (a.parse().unwrap(), None)).collect(),
                     user: "e",
@@ -997,6 +1046,7 @@ hostssl     all        mapped      all            cert  map=m clientname=DN
             hba.decide(
                 &Connection {
                     tls: false,
+                    local: false,
                     address: address.parse().unwrap(),
                     host: vec![(
                         "192.0.2.7".parse().unwrap(),

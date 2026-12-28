@@ -40,12 +40,12 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-use secantus_storage::{wt_config, Storage, StorageOptions};
-use tokio::net::TcpListener;
+use secantus_storage::{log_as_written, wt_config, Storage, StorageOptions};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -161,44 +161,84 @@ fn large_transactions(config: &str) -> String {
 /// Measured 2026-10-02: without it a `CREATE TABLE` + `INSERT` acknowledged
 /// just before a SIGKILL were gone after restart.
 pub fn open_storage(home: &str) -> secantus_storage::Result<Storage> {
-    open_storage_with_cache(home, "4G")
+    open_storage_with(home, &StoreOptions::default())
 }
 
 /// [`open_storage`] with a WiredTiger cache cap other than the daemon's 4G, in
 /// WiredTiger's syntax (`"256M"`). The embedded [`crate::PgServer`] uses a
 /// smaller one, because a test suite starts many servers.
 pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage::Result<Storage> {
-    open_storage_on(home, cache_size, None)
+    open_storage_with(home, &StoreOptions::default().cache_size(cache_size))
 }
 
-/// [`open_storage_with_cache`], the engine's files kept by `files` rather than
-/// in `home` ([`StorageOptions::files`]).
-pub fn open_storage_on(
-    home: &str,
-    cache_size: &str,
-    files: Option<secantus_storage::Files>,
-) -> secantus_storage::Result<Storage> {
+/// How [`open_storage_with`] opens the store.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StoreOptions {
+    /// The WiredTiger cache cap, in WiredTiger's syntax (`"256M"`).
+    pub cache_size: String,
+    /// Write each 16 MB log file full of zeros before it is used, where
+    /// commits sync ([`zero_filled_log`]): a durable commit is cheaper for
+    /// it, but every open writes and syncs a whole file and every open
+    /// after it reads one, 30 ms and more on a store of a few kilobytes.
+    /// On by default. Off, a log file grows as it is written: for a store
+    /// opened and closed often, or one whose files are not on a local disk.
+    /// Every commit syncs either way, and a crash recovers the same.
+    pub preallocate_log: bool,
+    /// Keep the engine's files here rather than in the store's directory
+    /// ([`StorageOptions::files`]); `preallocate_log` is then off.
+    pub files: Option<secantus_storage::Files>,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        StoreOptions {
+            cache_size: "4G".into(),
+            preallocate_log: true,
+            files: None,
+        }
+    }
+}
+
+impl StoreOptions {
+    /// See the field.
+    pub fn cache_size(mut self, size: impl Into<String>) -> Self {
+        self.cache_size = size.into();
+        self
+    }
+
+    /// See the field.
+    pub fn preallocate_log(mut self, on: bool) -> Self {
+        self.preallocate_log = on;
+        self
+    }
+}
+
+/// [`open_storage`] with everything [`StoreOptions`] can say.
+pub fn open_storage_with(home: &str, options: &StoreOptions) -> secantus_storage::Result<Storage> {
     let force = std::env::var("SECANTUS_FORCE_DURABLE").as_deref() == Ok("1");
     let fast = std::env::var("SECANTUS_TEST_FAST_STORAGE").as_deref() == Ok("1");
     // The same engine knobs as `Storage::open`'s default config, with only
     // `transaction_sync` chosen here.
     let synced = sync_on_commit(force, fast);
     // Filling the log ahead saves a local file system's work, not another's.
-    let filled = synced && files.is_none();
+    let filled = synced && options.preallocate_log && options.files.is_none();
     let log_file_max = if filled && ZERO_FILL_SYNCED_LOG {
         ZERO_FILLED_LOG_FILE_MAX
     } else {
         "128MB"
     };
-    let config = zero_filled_log(
-        &commit_sync_method(&large_transactions(&wt_config(
-            cache_size,
-            1000,
-            synced,
-            log_file_max,
-        ))),
-        filled,
-    );
+    let config = commit_sync_method(&large_transactions(&wt_config(
+        &options.cache_size,
+        1000,
+        synced,
+        log_file_max,
+    )));
+    let config = if options.preallocate_log && options.files.is_none() {
+        zero_filled_log(&config, filled)
+    } else {
+        log_as_written(&config)
+    };
     // Opening can rebuild an outdated index (`rebuild_outdated_indexes`); one
     // this server rebuilds keeps PostgreSQL's BinData order. Scoped, because
     // the opening thread may be a caller's (an embedded server's Python).
@@ -210,7 +250,7 @@ pub fn open_storage_on(
                 &StorageOptions {
                     wt_config: Some(config),
                     sql_rows: true,
-                    files,
+                    files: options.files.clone(),
                     ..StorageOptions::default()
                 },
             )
@@ -226,29 +266,53 @@ pub fn open_storage_on(
 /// on a clean drain and tearing the runtime down anyway. A backstop, not the
 /// expected path: the shutdown watch ends idle connections immediately.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Poll interval for that drain.
-const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// How long the runtime shutdown waits for a worker still inside a synchronous
 /// storage call. Storage calls are sync, so a task is never cancelled mid-write;
 /// this only bounds how long we wait for one to come back.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many connections are live, and a wait for there to be none.
+#[derive(Default)]
+struct Active {
+    count: Mutex<usize>,
+    none: Condvar,
+}
+
+impl Active {
+    fn count(&self) -> usize {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until no connection is live, or `timeout` passes.
+    fn wait_for_none(&self, timeout: Duration) {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .none
+            .wait_timeout_while(count, timeout, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Increments the live-connection count for a connection task's lifetime and
 /// decrements on drop — so a cancelled or panicking task still releases its
 /// slot. The count reaching zero is what tells `stop` that no task holds an
 /// `Arc<Storage>` any more.
-struct ConnGuard(Arc<AtomicUsize>);
+struct ConnGuard(Arc<Active>);
 
 impl ConnGuard {
-    fn new(active: Arc<AtomicUsize>) -> Self {
-        active.fetch_add(1, Ordering::SeqCst);
+    fn new(active: Arc<Active>) -> Self {
+        *active.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         ConnGuard(active)
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut count = self.0.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.0.none.notify_all();
+        }
     }
 }
 
@@ -268,7 +332,7 @@ pub struct RunningPgServer {
     /// Broadcast to the accept loop and every live connection task. Sending
     /// `true` is what makes an idle pooled connection let go promptly.
     shutdown: watch::Sender<bool>,
-    active: Arc<AtomicUsize>,
+    active: Arc<Active>,
     /// The last `Arc` to the store. `stop` drops it — that is the checkpoint.
     storage: Option<Arc<Storage>>,
     /// The autovacuum launcher, joined before the store closes.
@@ -279,6 +343,11 @@ pub struct RunningPgServer {
     /// Set by `stop` once the store is known to be closed (its last reference
     /// dropped, so the close-checkpoint ran).
     store_closed: bool,
+    /// Every expression index's fields are right on every row, as far as
+    /// this server found and wrote them.
+    rows_current: bool,
+    /// What went wrong closing the store, for [`Self::close`].
+    close_error: Option<String>,
     live: Arc<crate::live::Live>,
 }
 
@@ -306,6 +375,14 @@ impl RunningPgServer {
             self.address.ip(),
             self.address.port()
         )
+    }
+
+    /// The store, without keeping it open.
+    pub(crate) fn storage_weak(&self) -> std::sync::Weak<Storage> {
+        self.storage
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default()
     }
 
     /// Whether [`stop`](Self::stop) has run and closed the store. False before
@@ -337,9 +414,10 @@ impl RunningPgServer {
         if let Some(storage) = self.storage.as_ref() {
             crate::background::stop(storage);
         }
-        // The launcher sees the flag within its next 50 ms nap, or once the
-        // table its worker is on is done.
+        // The launcher sees the flag at once, or when the table its worker
+        // is on is done.
         if let Some(launcher) = self.autovacuum.take() {
+            launcher.thread().unpark();
             let _ = launcher.join();
         }
         if let Some(launcher) = self.logical_launcher.take() {
@@ -356,9 +434,10 @@ impl RunningPgServer {
             active: Arc::clone(&self.active),
             runtime: self.runtime.take(),
             storage: self.storage.take(),
+            rows_current: self.rows_current,
         };
         if tokio::runtime::Handle::try_current().is_err() {
-            self.store_closed = teardown.run();
+            self.closed_as(teardown.run());
             return;
         }
         // Inside a runtime: hand the blocking part to a thread that is not.
@@ -370,41 +449,74 @@ impl RunningPgServer {
             .spawn(move || teardown.run())
         {
             Ok(thread) => match thread.join() {
-                Ok(closed) => self.store_closed = closed,
+                Ok(closed) => self.closed_as(closed),
                 Err(panic) => std::panic::resume_unwind(panic),
             },
             // No thread to be had: report it rather than return as if stopped
             // (the teardown was moved into the failed spawn and dropped, which
             // is exactly the runtime drop this path exists to avoid).
-            Err(e) => eprintln!(
-                "secantus-pg: WARNING: could not start the shutdown thread for {}: {e}; \
-                 the store's close-checkpoint may not have run",
-                self.address
-            ),
+            Err(e) => {
+                let e = format!(
+                    "could not start the shutdown thread for {}: {e}; the store's \
+                     close-checkpoint may not have run",
+                    self.address
+                );
+                eprintln!("secantus-pg: WARNING: {e}");
+                self.close_error = Some(e);
+            }
+        }
+    }
+
+    fn closed_as(&mut self, closed: Closed) {
+        self.store_closed = closed.store_closed;
+        self.close_error = closed.error;
+    }
+
+    /// [`stop`](Self::stop), and whether the store closed cleanly: `Err`
+    /// carries the first write or checkpoint of the close that failed, or a
+    /// drain that gave up with the store still open. Each is on stderr too.
+    /// After an `Err` the next open recovers the store from its log, as
+    /// after a crash.
+    pub fn close(mut self) -> Result<(), String> {
+        self.stop();
+        match self.close_error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }
+
+/// How a [`Teardown`] ended.
+struct Closed {
+    /// False only when a reference outlived the drain.
+    store_closed: bool,
+    /// The first thing that failed.
+    error: Option<String>,
+}
+
+/// What this build notes in the store as it closes one cleanly, whose
+/// expression indexes' fields it kept on every row: the next open of this
+/// build, finding the note and nothing written since, need not read every
+/// row of those tables again (`Storage::set_close_note`).
+const CLOSE_NOTE: &str = concat!("secantus-pg ", env!("CARGO_PKG_VERSION"));
 
 /// The blocking half of [`RunningPgServer::stop`]: wait for the connections,
 /// shut the runtime down, and close the store. Owns everything it touches so it
 /// can run on a thread of its own.
 struct Teardown {
     address: SocketAddr,
-    active: Arc<AtomicUsize>,
+    active: Arc<Active>,
     runtime: Option<Runtime>,
     storage: Option<Arc<Storage>>,
+    rows_current: bool,
 }
 
 impl Teardown {
-    /// Returns whether the store was closed (false only when a reference
-    /// outlived the drain, which is reported on stderr).
-    fn run(mut self) -> bool {
+    /// Close the store, and answer how that went.
+    fn run(mut self) -> Closed {
         // Wait for the connections, bounded. Each holds an `Arc<Storage>`
         // clone and the checkpoint below cannot run while one is outstanding.
-        let deadline = Instant::now() + DRAIN_TIMEOUT;
-        while self.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            std::thread::sleep(DRAIN_POLL);
-        }
+        self.active.wait_for_none(DRAIN_TIMEOUT);
         // Dropping the runtime cancels whatever the drain did not catch. A task
         // inside a synchronous storage call is not cancelled mid-write —
         // cancellation only happens at an await point — so this cannot tear a
@@ -412,43 +524,59 @@ impl Teardown {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
-        if let Some(storage) = self.storage.take() {
-            // The heaps' last changes reach the store (RP-193).
-            crate::heap::flush_store(&storage, true);
-            // The oid counter's exact next, as a shutdown checkpoint
-            // records it (RP-1876).
-            if let Err(e) = crate::save_oid_counter(&storage) {
-                eprintln!("secantusd-pg: could not write the oid counter: {e}");
-            }
-            // The cumulative statistics survive a clean shutdown (RP-070).
-            if let Err(e) = crate::pgstat::save_store(&storage) {
-                eprintln!("secantusd-pg: could not write the statistics: {e}");
-            }
-            match Arc::try_unwrap(storage) {
-                // The close-checkpoint runs here, in `Storage::drop`.
-                Ok(storage) => {
-                    drop(storage);
-                    true
-                }
-                Err(still_shared) => {
-                    // Never silent: this is a database, and reaching here means
-                    // the acknowledged writes since the last checkpoint are at
-                    // risk. Report it rather than returning as if stopped.
-                    eprintln!(
-                        "secantus-pg: WARNING: the store behind {} is still \
-                         referenced after the shutdown drain ({} live \
-                         connection(s)); its close-checkpoint has NOT run and \
-                         writes since the last checkpoint may be lost",
-                        self.address,
-                        self.active.load(Ordering::SeqCst),
-                    );
-                    drop(still_shared);
-                    false
-                }
-            }
-        } else {
-            true
+        let mut closed = Closed {
+            store_closed: true,
+            error: None,
+        };
+        let Some(storage) = self.storage.take() else {
+            return closed;
+        };
+        let mut fail = |e: String| {
+            eprintln!("secantusd-pg: {e}");
+            closed.error.get_or_insert(e);
+        };
+        // The heaps' last changes reach the store (RP-193).
+        crate::heap::flush_store(&storage, true);
+        // The oid counter's exact next, as a shutdown checkpoint
+        // records it (RP-1876).
+        if let Err(e) = crate::save_oid_counter(&storage) {
+            fail(format!("could not write the oid counter: {e}"));
         }
+        // The cumulative statistics survive a clean shutdown (RP-070).
+        if let Err(e) = crate::pgstat::save_store(&storage) {
+            fail(format!("could not write the statistics: {e}"));
+        }
+        // What the next open may skip, should nothing else write the store.
+        if self.rows_current {
+            storage.set_close_note(CLOSE_NOTE);
+        }
+        match Arc::try_unwrap(storage) {
+            Ok(storage) => {
+                // The close-checkpoint. `Storage` logs each failure.
+                if let Err(e) = storage.close() {
+                    closed
+                        .error
+                        .get_or_insert(format!("closing the store: {e}"));
+                }
+            }
+            Err(still_shared) => {
+                // Never silent: this is a database, and reaching here means
+                // the acknowledged writes since the last checkpoint are at
+                // risk. Report it rather than returning as if stopped.
+                let e = format!(
+                    "the store behind {} is still referenced after the shutdown \
+                     drain ({} live connection(s)); its close-checkpoint has NOT \
+                     run and writes since the last checkpoint may be lost",
+                    self.address,
+                    self.active.count(),
+                );
+                eprintln!("secantus-pg: WARNING: {e}");
+                closed.error.get_or_insert(e);
+                closed.store_closed = false;
+                drop(still_shared);
+            }
+        }
+        closed
     }
 }
 
@@ -524,18 +652,16 @@ pub struct ServerOptions {
     pub hba_file: Option<std::path::PathBuf>,
     /// The `pg_ident.conf` a `map=` in the `pg_hba.conf` is looked up in.
     pub ident_file: Option<std::path::PathBuf>,
-    /// Listen on the Unix socket at this path and nowhere else. Who may
-    /// connect is then whoever may open it.
-    pub socket_only: Option<std::path::PathBuf>,
+    /// Serve the connections of this Unix socket and listen on no TCP port;
+    /// see [`ServerOptions::unix_listener`].
+    #[cfg(unix)]
+    pub unix_listener: Option<Arc<std::os::unix::net::UnixListener>>,
+    /// This is [`crate::prepare`]'s own server: its start is not the time
+    /// `pg_postmaster_start_time()` reports.
+    pub(crate) preparing: bool,
 }
 
 impl ServerOptions {
-    #[cfg(unix)]
-    pub fn socket_only(mut self, path: impl Into<std::path::PathBuf>) -> Self {
-        self.socket_only = Some(path.into());
-        self
-    }
-
     pub fn tls(mut self, tls: Option<TlsConfig>) -> Self {
         self.tls = tls;
         self
@@ -574,6 +700,22 @@ impl ServerOptions {
     /// The `pg_ident.conf` for a `map=` in the `pg_hba.conf`.
     pub fn ident_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.ident_file = Some(path.into());
+        self
+    }
+
+    /// Serve the connections that reach this Unix socket, bound by the
+    /// caller, INSTEAD of a TCP port: the address given beside it is then
+    /// only the one the server names itself by (port 0 as 5432), and
+    /// nothing is bound there. A connection made before the server started
+    /// waits in the socket's backlog and is served once it has.
+    ///
+    /// The server shares the socket and never removes its file, so the
+    /// caller may hand the same listener to one server after another. It
+    /// is made non-blocking. TLS is not offered over it, as PostgreSQL
+    /// offers none; `local` lines of a `pg_hba.conf` decide its logins.
+    #[cfg(unix)]
+    pub fn unix_listener(mut self, listener: Arc<std::os::unix::net::UnixListener>) -> Self {
+        self.unix_listener = Some(listener);
         self
     }
 
@@ -657,7 +799,9 @@ pub fn bind_with(
     options: &ServerOptions,
 ) -> io::Result<RunningPgServer> {
     // The server's start, as `pg_postmaster_start_time()` reports it.
-    secantus_pgplan::scalar::postmaster_start();
+    if !options.preparing {
+        secantus_pgplan::scalar::postmaster_start();
+    }
     let live = Arc::new(crate::live::Live {
         hba: match options.hba_files(&crate::alter_system::data_directory(&storage))? {
             Some(files) => Some(crate::hba::LiveHba::new(files)?),
@@ -682,26 +826,11 @@ pub fn bind_with(
         .enable_all()
         .build()?;
     let (listener, address) = {
-        // Registering a socket with a runtime's reactor needs one entered.
-        // Entering one is not blocking on it, so this is safe from an async
-        // context too.
+        // Registering a socket with the runtime's reactor must happen inside
+        // the runtime. Entering one is not blocking on it, so this is safe
+        // from an async context too.
         let _entered = runtime.enter();
-        match &options.socket_only {
-            #[cfg(unix)]
-            Some(path) => (
-                Listener::Unix(tokio::net::UnixListener::bind(path)?),
-                SocketAddr::from(([127, 0, 0, 1], 5432)),
-            ),
-            #[cfg(not(unix))]
-            Some(_) => return Err(io::ErrorKind::Unsupported.into()),
-            None => {
-                let std_listener = std::net::TcpListener::bind(addr)?;
-                std_listener.set_nonblocking(true)?;
-                let listener = TcpListener::from_std(std_listener)?;
-                let address = listener.local_addr()?;
-                (Listener::Tcp(listener), address)
-            }
-        }
+        listen(addr, options)?
     };
 
     let storage = Arc::new(storage);
@@ -713,15 +842,31 @@ pub fn bind_with(
     // The cumulative statistics a clean shutdown kept (RP-070).
     crate::pgstat::restore_store(&storage).map_err(std::io::Error::other)?;
     // Expression indexes keep a computed field on every row; rows another
-    // writer left are brought up to date before any client connects.
-    for info in databases.all(&storage).unwrap_or_default() {
+    // writer left are brought up to date before any client connects. After
+    // a clean stop of this build with nothing written since there are none,
+    // and the tables are not read.
+    let refresh = storage.open_record().close_note.as_deref() != Some(CLOSE_NOTE);
+    let every = databases.all(&storage);
+    let mut rows_current = every.is_ok();
+    for info in every.unwrap_or_default() {
         if !info.allow_conn {
+            // Its rows are not read: only an earlier note vouches for them
+            // (template0 has no table of a user's).
+            rows_current &= !refresh || info.name == "template0";
             continue;
         }
         let handler = PgHandler::new(storage.clone(), databases.clone());
-        if handler.select_database(&info.name).is_ok() {
-            if let Err(e) = handler.refresh_all_expression_indexes() {
-                eprintln!("secantusd-pg: could not rebuild the expression indexes: {e}");
+        if handler.select_database(&info.name).is_err() {
+            rows_current = false;
+        } else {
+            if refresh {
+                match handler.refresh_all_expression_indexes() {
+                    Ok(all) => rows_current &= all,
+                    Err(e) => {
+                        rows_current = false;
+                        eprintln!("secantusd-pg: could not rebuild the expression indexes: {e}");
+                    }
+                }
             }
             if let Err(e) = handler.drop_orphan_temp_functions() {
                 eprintln!("secantusd-pg: could not drop orphaned temp functions: {e}");
@@ -749,7 +894,7 @@ pub fn bind_with(
         }
     }
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let active = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(Active::default());
     let (shutdown, shutdown_rx) = watch::channel(false);
 
     // The postmaster's children start before it accepts a client (RP-1141).
@@ -798,8 +943,73 @@ pub fn bind_with(
         active,
         storage: Some(storage),
         store_closed: false,
+        rows_current,
+        close_error: None,
         live,
     })
+}
+
+/// What the server accepts connections from.
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+/// A connection taken from a [`Listener`], for the thread that serves it.
+enum Socket {
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Listener {
+    async fn accept(&self) -> io::Result<Socket> {
+        match self {
+            Listener::Tcp(l) => {
+                let (s, _) = l.accept().await?;
+                s.into_std().map(Socket::Tcp).map_err(not_taken)
+            }
+            #[cfg(unix)]
+            Listener::Unix(l) => {
+                let (s, _) = l.accept().await?;
+                s.into_std().map(Socket::Unix).map_err(not_taken)
+            }
+        }
+    }
+}
+
+fn not_taken(e: io::Error) -> io::Error {
+    eprintln!("secantusd-pg: could not take over a connection: {e}");
+    e
+}
+
+/// The listener `options` ask for, and the address the server goes by.
+/// Called inside the server's runtime.
+fn listen(addr: &str, options: &ServerOptions) -> io::Result<(Listener, SocketAddr)> {
+    #[cfg(unix)]
+    if let Some(shared) = &options.unix_listener {
+        let mut address = std::net::ToSocketAddrs::to_socket_addrs(addr)?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no address in {addr:?}"),
+                )
+            })?;
+        if address.port() == 0 {
+            address.set_port(5432);
+        }
+        let listener = shared.try_clone()?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        return Ok((Listener::Unix(listener), address));
+    }
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
+    let address = listener.local_addr()?;
+    Ok((Listener::Tcp(listener), address))
 }
 
 /// What every connection's login is held to.
@@ -809,37 +1019,13 @@ struct LoginRules {
     trust_unknown_users: bool,
 }
 
-/// Where clients are accepted.
-enum Listener {
-    Tcp(TcpListener),
-    #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
-}
-
-/// A client's connection, not yet on the runtime that will serve it.
-enum Accepted {
-    Tcp(std::net::TcpStream),
-    #[cfg(unix)]
-    Unix(std::os::unix::net::UnixStream),
-}
-
-impl Listener {
-    async fn accept(&self) -> io::Result<Accepted> {
-        match self {
-            Listener::Tcp(l) => Ok(Accepted::Tcp(l.accept().await?.0.into_std()?)),
-            #[cfg(unix)]
-            Listener::Unix(l) => Ok(Accepted::Unix(l.accept().await?.0.into_std()?)),
-        }
-    }
-}
-
 async fn accept_loop(
     listener: Listener,
     storage: Arc<Storage>,
     databases: Arc<DatabaseRegistry>,
     login: LoginRules,
     stop_flag: Arc<AtomicBool>,
-    active: Arc<AtomicUsize>,
+    active: Arc<Active>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     while !stop_flag.load(Ordering::SeqCst) {
@@ -847,7 +1033,7 @@ async fn accept_loop(
             accepted = listener.accept() => accepted,
             _ = shutdown.changed() => return,
         };
-        let accepted = match accepted {
+        let sock = match accepted {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -903,23 +1089,8 @@ async fn accept_loop(
                     }
                 };
                 let conn = runtime.spawn(async move {
-                    let factory = Arc::new(HandlerFactory(handler));
-                    let served = async {
-                        match accepted {
-                            Accepted::Tcp(sock) => {
-                                let sock = tokio::net::TcpStream::from_std(sock)?;
-                                pgwire::tokio::process_socket(sock, acceptor, factory).await
-                            }
-                            #[cfg(unix)]
-                            Accepted::Unix(sock) => {
-                                let sock = tokio::net::UnixStream::from_std(sock)?;
-                                pgwire::tokio::process_socket_unix(sock, factory).await
-                            }
-                        }
-                    };
                     tokio::select! {
-                        // Its error is the connection's end, as the client saw.
-                        _ = served => {}
+                        _ = serve_socket(sock, acceptor, handler) => {}
                         // The server is stopping: drop this connection rather
                         // than wait for a client that may never hang up.
                         _ = conn_shutdown.changed() => {}
@@ -932,6 +1103,37 @@ async fn accept_loop(
             // sees the refusal; never a silent hang.
             eprintln!("secantusd-pg: could not start a connection thread: {e}");
         }
+    }
+}
+
+/// One connection's session, until its client leaves.
+async fn serve_socket(
+    sock: Socket,
+    acceptor: Option<pgwire::tokio::TlsAcceptor>,
+    handler: Arc<PgHandler>,
+) {
+    let handlers = Arc::new(HandlerFactory(handler));
+    // An error here is the client's going away; the statements' own errors
+    // were answered on the connection.
+    let registered = match sock {
+        Socket::Tcp(s) => match TcpStream::from_std(s) {
+            Ok(s) => {
+                let _ = pgwire::tokio::process_socket(s, acceptor, handlers).await;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        #[cfg(unix)]
+        Socket::Unix(s) => match tokio::net::UnixStream::from_std(s) {
+            Ok(s) => {
+                let _ = pgwire::tokio::process_socket_unix(s, handlers).await;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+    };
+    if let Err(e) = registered {
+        eprintln!("secantusd-pg: could not register a connection: {e}");
     }
 }
 

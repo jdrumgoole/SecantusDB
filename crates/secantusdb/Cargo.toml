@@ -59,6 +59,8 @@ env_logger = { version = "0.11", optional = true }
 # to avoid instrumenting mimalloc's internals (see the `#[global_allocator]` note
 # in main.rs).
 mimalloc = { version = "0.1", optional = true }
+# Its own C API, for `mi_collect` (`prepare`).
+libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
 
 # Resetting an inherited SIGTERM mask / disposition at startup (POSIX only).
 [target.'cfg(unix)'.dependencies]
@@ -69,6 +71,7 @@ libc = { version = "0.2", optional = true }
 # drop it (`--no-default-features`) — instrumenting mimalloc's internals crashed
 # the arm64-macOS build; the habit is kept for Linux too, harmlessly.
 default = ["bin", "mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # Builds the `secantusd-mdb` binary. Off, the crate is the library alone.
 bin = ["dep:ctrlc", "dep:log", "dep:env_logger", "dep:libc"]
 # Enabled only for the PGO instrumented stage-1 build: writes the profile to
@@ -86,6 +89,7 @@ mongodb = { version = "3", features = ["sync", "snappy-compression", "zlib-compr
 secantus-wire = { version = "=0.5.3-beta.200", path = "../secantus-wire" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
+tempfile = "3"
 
 # The debug binary the gap and parity tests run: the third-party crates
 # (md-5, bson, serde, ...) at opt-level 2, as `secantus-pg` builds them. An

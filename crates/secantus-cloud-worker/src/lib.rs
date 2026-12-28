@@ -8,7 +8,7 @@ pub mod sandbox;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -34,7 +34,8 @@ pub struct Start {
     /// An empty directory for what is only this process's.
     pub home: PathBuf,
     pub files: Files,
-    pub listen: PathBuf,
+    /// Clients may connect to it already.
+    pub listener: UnixListener,
     /// In WiredTiger's syntax.
     pub cache_size: String,
 }
@@ -100,7 +101,14 @@ impl Awake {
 }
 
 /// Serve the gateway until it says to sleep or goes away.
-pub fn run(start: impl Fn(Start) -> Result<Box<dyn Server>, String>) -> ExitCode {
+///
+/// `prepare` does what a server does once a process, and must leave no thread
+/// behind: this process is told which database it is much later, and
+/// everything it can do before that is not waited for.
+pub fn run(
+    prepare: impl Fn() -> Result<(), String>,
+    start: impl Fn(Start) -> Result<Box<dyn Server>, String>,
+) -> ExitCode {
     // SAFETY: the contract gives this process that descriptor, open and its
     // own; `fcntl` says whether it is there.
     let control = unsafe {
@@ -117,6 +125,19 @@ pub fn run(start: impl Fn(Start) -> Result<Box<dyn Server>, String>) -> ExitCode
             return ExitCode::FAILURE;
         }
     };
+    // The gateway starts it in a directory of its own. Set while the process
+    // has one thread.
+    match std::env::current_dir() {
+        Ok(own) => std::env::set_var("TMPDIR", own),
+        Err(e) => {
+            eprintln!("its own directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // Everything still works without it, only not as fast.
+    if let Err(e) = prepare() {
+        eprintln!("preparing: {e}");
+    }
     let mut awake: Option<Awake> = None;
     let mut lines = BufReader::new(control).lines();
     loop {
@@ -261,8 +282,8 @@ fn open(
         std::fs::create_dir_all(dir)
             .map_err(|e| refusal(format!("{}: {e}", dir.display()), false))?;
     }
-    // Where a sort spills. Set while the process has one thread.
-    std::env::set_var("TMPDIR", &home);
+    let listener = UnixListener::bind(&listen)
+        .map_err(|e| refusal(format!("{}: {e}", listen.display()), false))?;
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
     if address.starts_with("unix://") {
         end_with_the_gateway().map_err(|e| refusal(format!("a thread: {e}"), false))?;
@@ -275,7 +296,7 @@ fn open(
     let server = start(Start {
         home,
         files: Files(Arc::new(VolumeFiles::new(volume.clone()))),
-        listen,
+        listener,
         cache_size: format!("{cache_mb}M"),
     })
     .map_err(|e| refusal(e, false))?;

@@ -28,7 +28,7 @@ pub use config::{ConfigOverrides, ResolvedConfig};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -174,10 +174,14 @@ pub struct ServerConfig {
     /// mongod's is, an embedded server's included (Joe, 2026-12-01).
     /// `None` (`--nounixsocket`) listens on none. Ignored off Unix.
     pub unix_socket: Option<UnixSocketOptions>,
-    /// Listen on the Unix socket at this path and nowhere else. Who may
-    /// connect is then whoever may open it.
+    /// Serve the connections that reach this Unix socket, bound by the
+    /// caller, INSTEAD of any TCP port and of `unix_socket`'s: the address
+    /// `bind` is given is then only the one the server names itself by
+    /// (port 0 as 27017), and nothing is bound there. The server shares the
+    /// socket and never removes its file; a client that connected before
+    /// the server started waits in the socket's backlog and is served.
     #[cfg(unix)]
-    pub socket_only: Option<std::path::PathBuf>,
+    pub unix_listener: Option<Arc<std::os::unix::net::UnixListener>>,
 }
 
 impl Default for ServerConfig {
@@ -194,7 +198,7 @@ impl Default for ServerConfig {
             message_read_timeout: Some(DEFAULT_MESSAGE_READ_TIMEOUT),
             unix_socket: Some(UnixSocketOptions::default()),
             #[cfg(unix)]
-            socket_only: None,
+            unix_listener: None,
         }
     }
 }
@@ -242,7 +246,9 @@ struct Shared {
     /// race a data-dir removal / reopen — see `ConnGuard`). Held behind its own
     /// `Arc` (not via `Shared`) so a connection thread can drop its `Shared`
     /// ref — and thus the storage ref — *before* it decrements the count.
-    active: Arc<AtomicUsize>,
+    active: Arc<Active>,
+    /// Where the periodic jobs and the FTDC collector sleep.
+    naps: Naps,
     /// The built rustls server config when TLS is on (shared across
     /// connections), replaced by `rotateCertificates`.
     tls: Option<Arc<TlsState>>,
@@ -373,6 +379,7 @@ impl RunningServer {
     /// Python server's "drain active connections before storage.close()".
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.naps.end();
         self.shared.accept_wake.wake();
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
@@ -388,16 +395,65 @@ impl RunningServer {
         // A `dbCheck` in progress reads and writes the store: each ends
         // between two documents, and none starts after this.
         self.shared.server_params.db_checks().shutdown();
-        // Connection threads notice the flag within READ_POLL (plain reads) or
-        // wake from a tailable getMore's ~1s oplog wait, then drop their storage
-        // ref. Poll until none remain; bounded so a wedged thread can't hang stop.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.shared.active.load(Ordering::SeqCst) > 0 {
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(READ_POLL);
+        // An idle connection is in a read: ending its read side wakes it now
+        // rather than when READ_POLL lapses. The write side stays open, so a
+        // command still running sends its reply. (A connection already gone
+        // answers an error, which changes nothing.)
+        for conn in self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            let _ = conn.shutdown(Shutdown::Read);
         }
+        // Connection threads notice the flag within READ_POLL at most, or
+        // wake from a tailable getMore's ~1s oplog wait, then drop their storage
+        // ref. Wait until none remain; bounded so a wedged thread can't hang stop.
+        self.shared.active.wait_for_none(Duration::from_secs(10));
+    }
+}
+
+/// How many threads hold the store (connections, the periodic jobs, the
+/// FTDC collector), and a wait for there to be none.
+#[derive(Default)]
+struct Active {
+    count: Mutex<usize>,
+    none: Condvar,
+}
+
+impl Active {
+    fn wait_for_none(&self, timeout: Duration) {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .none
+            .wait_timeout_while(count, timeout, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Where a background thread sleeps between looks at the stop flag, so that
+/// `stop` wakes it at once.
+#[derive(Default)]
+struct Naps {
+    over: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Naps {
+    /// Sleep `time`, or until the server stops.
+    fn nap(&self, time: Duration) {
+        let over = self.over.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .wake
+            .wait_timeout_while(over, time, |over| !*over)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn end(&self) {
+        *self.over.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_all();
     }
 }
 
@@ -407,18 +463,22 @@ impl RunningServer {
 /// *after* the thread already owns its `Shared`/storage ref and dropped *after*
 /// that ref is released: the decrement then signals "this thread holds no
 /// storage", which is exactly the invariant `stop`'s drain relies on.
-struct ConnGuard(Arc<AtomicUsize>);
+struct ConnGuard(Arc<Active>);
 
 impl ConnGuard {
-    fn new(active: Arc<AtomicUsize>) -> Self {
-        active.fetch_add(1, Ordering::SeqCst);
+    fn new(active: Arc<Active>) -> Self {
+        *active.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         ConnGuard(active)
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut count = self.0.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.0.none.notify_all();
+        }
     }
 }
 
@@ -463,58 +523,21 @@ pub fn bind(
             }
         }
     }
-    #[cfg(unix)]
-    let only = config.socket_only.clone();
-    #[cfg(not(unix))]
-    let only: Option<std::path::PathBuf> = None;
-    let (tcp_listeners, skipped) = match only {
-        Some(_) => (Vec::new(), Vec::new()),
-        None => bind_listeners(addr)?,
-    };
-    let address = match tcp_listeners.first() {
-        Some(first) => first.local_addr()?,
-        // What it names itself by, with no address of its own.
-        None => SocketAddr::from(([127, 0, 0, 1], 27017)),
-    };
+    let Listening {
+        listeners,
+        names: listening,
+        address,
+        socket_file,
+        skipped,
+    } = listen(addr, &config)?;
     let advertised_host = advertised_host(&address, config.default_bind);
-    // Every address listened on, as mongod lists them: the Unix socket
-    // first. It is bound after TCP (see `bind_unix`).
-    let mut listening: Vec<String> = Vec::new();
-    let mut listeners: Vec<Listener> = Vec::new();
-    #[cfg(unix)]
-    let socket = match (&config.socket_only, &config.unix_socket) {
-        (Some(path), _) => Some((path.clone(), 0o600)),
-        (None, Some(options)) => Some((options.path(address.port()), options.permissions)),
-        (None, None) => None,
-    };
-    #[cfg(unix)]
-    let socket_file = match socket {
-        Some((path, permissions)) => {
-            let (listener, file) = transport::bind_unix(path, permissions)?;
-            listening.push(file.path().display().to_string());
-            listeners.push(listener);
-            Some(file)
-        }
-        None => None,
-    };
-    #[cfg(not(unix))]
-    let socket_file: Option<SocketFile> = None;
-    for listener in tcp_listeners {
-        // Only now, with the Unix socket in place and its mode set, does a
-        // TCP client get through, as mongod binds every socket before it
-        // listens on any (RM-1094).
-        start_listening(&listener)?;
-        listening.push(listener.local_addr()?.to_string());
-        listeners.push(Listener::Tcp(listener));
-    }
     // How long each step of the start took, for `mongod startup complete`.
     let opening = storage.opening();
-    // mongod opens its spill engine as it creates the storage engine.
-    let step = Instant::now();
-    let spill_opening = storage
-        .open_spill_engine()
-        .map_err(|e| io::Error::other(format!("opening the spill engine: {e}")))?;
-    let spill_took = step.elapsed();
+    // mongod opens its spill engine as it creates the storage engine. It is
+    // a WiredTiger of its own, which shares nothing with the store's: it
+    // opens on a thread of its own, and the start waits for it where it
+    // first needs what the opening did.
+    let spill = SpillOpen::start(&storage)?;
     // mongod then loads its durable catalog: one record per collection.
     let mut catalog_entries = 0i64;
     for db in storage
@@ -535,7 +558,7 @@ pub fn bind(
             .as_ref()
             .and_then(|o| o.lock_file.as_ref())
             .map_or(Duration::ZERO, |(_, _, took)| *took),
-        create_storage_engine: opening.as_ref().map_or(Duration::ZERO, |o| o.open) + spill_took,
+        create_storage_engine: opening.as_ref().map_or(Duration::ZERO, |o| o.open),
         ..Default::default()
     };
     let start_of_start = opening.as_ref().map_or(bind_started, |o| o.started);
@@ -711,6 +734,8 @@ pub fn bind(
             logs.log(entry);
         }
     }
+    let (spill_opening, spill_took) = spill.finish()?;
+    times.create_storage_engine += spill_took;
     if let Some(spill) = &spill_opening {
         for entry in secantus_commands::diagnostics::spill_opening_lines(spill) {
             logs.log(entry);
@@ -828,7 +853,8 @@ pub fn bind(
         next_reply_id: AtomicI64::new(1),
         stop: AtomicBool::new(false),
         accept_wake: transport::Waker::new()?,
-        active: Arc::new(AtomicUsize::new(0)),
+        active: Arc::new(Active::default()),
+        naps: Naps::default(),
         tls,
         alloc_budget: AllocBudget::new(MAX_INFLIGHT_BYTES),
         conns,
@@ -1121,11 +1147,141 @@ fn ftdc_loop(shared: Arc<Shared>) {
         } else {
             // Short enough that a new period or switch is seen well within
             // the shortest period mongod allows (100 ms).
-            thread::sleep(Duration::from_millis((next - now) as u64).min(FTDC_POLL));
+            shared
+                .naps
+                .nap(Duration::from_millis((next - now) as u64).min(FTDC_POLL));
         }
     }
     // mongod writes the chunk in progress to `diagnostic.data` as it stops.
     shared.ftdc.close();
+}
+
+/// The spill engine being opened, by a thread that holds the store: dropped
+/// before [`SpillOpen::finish`], it waits for the thread, so a start that
+/// fails returns with the store let go.
+struct SpillOpen(Option<JoinHandle<SpillOpened>>);
+
+type SpillOpened = (
+    Result<Option<secantus_commands::storage::SpillOpening>, String>,
+    Duration,
+);
+
+impl SpillOpen {
+    fn start(storage: &Arc<dyn Storage>) -> io::Result<SpillOpen> {
+        let storage = storage.clone();
+        let thread = thread::Builder::new()
+            .name("spill-open".into())
+            .spawn(move || {
+                let step = Instant::now();
+                (storage.open_spill_engine(), step.elapsed())
+            })?;
+        Ok(SpillOpen(Some(thread)))
+    }
+
+    /// What opening it did, and how long it took.
+    fn finish(
+        mut self,
+    ) -> io::Result<(Option<secantus_commands::storage::SpillOpening>, Duration)> {
+        let (opened, took) = match self.0.take().map(JoinHandle::join) {
+            Some(Ok(done)) => done,
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            None => (Ok(None), Duration::ZERO),
+        };
+        let opened =
+            opened.map_err(|e| io::Error::other(format!("opening the spill engine: {e}")))?;
+        Ok((opened, took))
+    }
+}
+
+impl Drop for SpillOpen {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// What [`listen`] set up.
+struct Listening {
+    listeners: Vec<Listener>,
+    /// Every address listened on, as mongod lists them: the Unix socket
+    /// first.
+    names: Vec<String>,
+    /// The address the server goes by.
+    address: SocketAddr,
+    socket_file: Option<SocketFile>,
+    /// The hosts of `addr` that were passed over (see [`bind_listeners`]).
+    skipped: Vec<String>,
+}
+
+/// Listen where `addr` and `config` say.
+fn listen(addr: &str, config: &ServerConfig) -> io::Result<Listening> {
+    #[cfg(unix)]
+    if let Some(shared) = &config.unix_listener {
+        let listener = shared.try_clone()?;
+        listener.set_nonblocking(true)?;
+        let name = listener.local_addr()?.as_pathname().map_or_else(
+            || "anonymous unix socket".into(),
+            |p| p.display().to_string(),
+        );
+        return Ok(Listening {
+            listeners: vec![Listener::Unix(listener)],
+            names: vec![name],
+            address: named_address(addr)?,
+            socket_file: None,
+            skipped: Vec::new(),
+        });
+    }
+    let (tcp_listeners, skipped) = bind_listeners(addr)?;
+    let address = tcp_listeners[0].local_addr()?;
+    let mut names: Vec<String> = Vec::new();
+    let mut listeners: Vec<Listener> = Vec::new();
+    // The Unix socket is bound after TCP (see `bind_unix`).
+    #[cfg(unix)]
+    let socket_file = match &config.unix_socket {
+        Some(options) => {
+            let (listener, file) = transport::bind_unix(options, address.port())?;
+            names.push(file.path().display().to_string());
+            listeners.push(listener);
+            Some(file)
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let socket_file: Option<SocketFile> = None;
+    for listener in tcp_listeners {
+        // Only now, with the Unix socket in place and its mode set, does a
+        // TCP client get through, as mongod binds every socket before it
+        // listens on any (RM-1094).
+        start_listening(&listener)?;
+        names.push(listener.local_addr()?.to_string());
+        listeners.push(Listener::Tcp(listener));
+    }
+    Ok(Listening {
+        listeners,
+        names,
+        address,
+        socket_file,
+        skipped,
+    })
+}
+
+/// The address a server that binds none goes by: the first `addr` names,
+/// at mongod's port when it gives 0.
+#[cfg(unix)]
+fn named_address(addr: &str) -> io::Result<SocketAddr> {
+    let mut address = std::net::ToSocketAddrs::to_socket_addrs(addr)?
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no address in {addr:?}"),
+            )
+        })?;
+    if address.port() == 0 {
+        address.set_port(27017);
+    }
+    Ok(address)
 }
 
 /// The host a member bound at `address` names itself by. Bound to every
@@ -1323,7 +1479,7 @@ fn spawn_periodic_job(
             while !shared.stop.load(Ordering::SeqCst) {
                 let now = Instant::now();
                 if now < next {
-                    thread::sleep((next - now).min(JOB_POLL));
+                    shared.naps.nap((next - now).min(JOB_POLL));
                     continue;
                 }
                 run(&shared);
@@ -2629,6 +2785,8 @@ fn stream_awaitable_hello<S: Read + Write>(
             }
             let mut probe = [0u8; 1];
             match stream.read(&mut probe) {
+                // `stop` ends the read side: the clean end, above.
+                Ok(0) if shared.stop.load(Ordering::SeqCst) => {}
                 Ok(0) => return Ok(false), // EOF: client closed / killed
                 Ok(_) => return Ok(false), // unexpected data mid-stream: drop
                 Err(ref e) if is_read_poll(e) => {}

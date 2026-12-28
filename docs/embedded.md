@@ -41,11 +41,40 @@ single-node replica set named `secantus` and enables test commands.
 | `test_commands(bool)` | `true` | Accept test-only commands such as `configureFailPoint`. The daemon's default is off. |
 | `ttl_sweep(Some(duration))` / `ttl_sweep(None)` | 60 seconds | How often TTL-indexed documents are expired; `None` starts the monitor switched off. |
 | `noop_heartbeat(Some(duration))` | `None` | Write a no-op oplog entry this often, which keeps a quiet change stream's resume token advancing. |
+| `unix_listener(listener)` | none | Serve this Unix socket, which the caller has bound, instead of a TCP port. |
+| `preallocate_log(bool)` | `true` | Reserve each log file to its full 128 MB. Off, an existing store opens several times faster and a journaled write costs somewhat more. |
 | `start()` | | Open the store and start serving: `Result<Server, Error>`. |
 
 A running `Server` has `uri()` (`mongodb://host:port/?directConnection=true`),
 `address()`, `port()`, `storage_path()` and `stop()`. Dropping it stops the
-server and, for a temporary store, removes the directory.
+server and, for a temporary store, removes the directory. `close()` stops it
+too, and answers whether the store closed cleanly.
+
+### Starting a store when a client arrives
+
+A program that keeps many stores and runs only the ones in use can have
+processes ready before it knows which store each will serve:
+
+```rust
+// Once per process: everything a start does that depends on no store.
+secantus_mdb::prepare()?;
+
+// The client may connect to this socket already; it waits.
+let listener = std::os::unix::net::UnixListener::bind("/run/app/db.sock")?;
+
+// Later, when there is a store to serve:
+let server = secantus_mdb::Server::builder()
+    .storage_path("/data/customer-42")
+    .preallocate_log(false)
+    .unix_listener(listener)
+    .start()?;
+// ...
+server.close()?; // every acknowledged write is in the store's files
+```
+
+`secantus_pg` has the same `prepare()`, `unix_listener`, `preallocate_log` and
+`close()`. In either crate, `cargo run --release --example wake` times a start,
+the first reply and a close on a store of yours.
 
 ## From Python
 

@@ -17,11 +17,13 @@ impl Server for Mdb {
 }
 
 fn main() -> ExitCode {
-    run(|start: Start| {
+    let prepare = || secantus_mdb::prepare().map_err(|e| e.to_string());
+    run(prepare, |start: Start| {
         secantus_mdb::Server::builder()
             .storage_path(start.home)
             .files(start.files)
-            .socket_only(start.listen)
+            .unix_listener(start.listener)
+            .preallocate_log(false)
             .cache_size(start.cache_size)
             .sync_on_commit(true)
             .test_commands(false)

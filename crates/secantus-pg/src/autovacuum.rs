@@ -22,7 +22,8 @@ use secantus_storage::Storage;
 use crate::background::{self, Kind, Process};
 use crate::{DatabaseRegistry, PgHandler};
 
-/// How often a waiting launcher looks for a signal.
+/// How often a waiting launcher looks for a signal. The server's stop
+/// unparks it, so a close does not wait the nap out.
 const POLL: Duration = Duration::from_millis(50);
 
 thread_local! {
@@ -107,7 +108,7 @@ fn launchers(storage: Weak<Storage>, databases: Arc<DatabaseRegistry>, stop: Arc
         let me = background::current(&store, Kind::AutovacuumLauncher);
         drop(store);
         let Some(me) = me else {
-            std::thread::sleep(POLL);
+            std::thread::park_timeout(POLL);
             continue;
         };
         launcher(&storage, &databases, &stop, &me, &mut shared);
@@ -178,7 +179,7 @@ fn launcher(
                     sleep = Duration::from_secs_f64(n / ndb);
                 }
             }
-            std::thread::sleep(POLL);
+            std::thread::park_timeout(POLL);
         }
         if names.is_empty() {
             continue;

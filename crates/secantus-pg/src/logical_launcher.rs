@@ -77,6 +77,9 @@ impl Latch {
 
     /// Wake a sleeper without setting the latch: it looks at the stop flag.
     fn nudge(&self) {
+        // Under the lock, so a sleeper that has just looked at the flag is
+        // already waiting and hears this.
+        let _set = self.set.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
@@ -117,6 +120,7 @@ impl Launcher {
         self.stop.store(true, Ordering::SeqCst);
         self.latch.nudge();
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -192,7 +196,7 @@ fn launchers(
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            std::thread::sleep(STOP_POLL);
+            std::thread::park_timeout(STOP_POLL);
         }
         let Some(store) = storage.upgrade() else {
             return;

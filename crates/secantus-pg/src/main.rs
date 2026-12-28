@@ -405,7 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => options.ident_file(path),
         None => options,
     };
-    let mut server = bind_with(&addr, storage, databases, &options).map_err(|e| e.to_string())?;
+    let server = bind_with(&addr, storage, databases, &options).map_err(|e| e.to_string())?;
 
     // SIGHUP's reload handler goes in BEFORE the readiness line, for the
     // reason the stop handler does: until it is installed SIGHUP is still
@@ -429,12 +429,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // WITHOUT THIS the process dies with no checkpoint and every acknowledged
     // write since the last one is lost -- measured 2026-08-31: a SIGTERM after
     // CREATE TABLE + INSERT left the catalog document and the rows both gone,
-    // while the client had been told the writes succeeded. `stop` drains the
-    // connections and drops the last `Arc<Storage>`, which is where the
-    // close-checkpoint runs. The handler was installed above, before startup.
+    // while the client had been told the writes succeeded. `close` drains the
+    // connections and closes the store, which is where the close-checkpoint
+    // runs. The handler was installed above, before startup.
     let _ = rx.recv();
 
-    server.stop();
+    // A store that did not close cleanly is the exit status, as it is
+    // `secantusd-mdb`'s (RM-189); what failed is on stderr already.
+    let closed = server.close();
 
     // The instrumented stage of the release build only (the `pgo-instrument`
     // feature; the symbols exist only under `-Cprofile-generate`). On the
@@ -455,5 +457,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    Ok(())
+    closed.map_err(Into::into)
 }

@@ -260,6 +260,8 @@ pub(crate) struct SizeStorer {
     /// configuration a transaction that commits without a timestamp begins
     /// with ([`crate::kept_sizes`]).
     kept: OnceLock<(Arc<Kept>, Option<&'static str>)>,
+    /// The note that close left, likewise ([`crate::Storage::set_close_note`]).
+    note: Mutex<Option<String>>,
 }
 
 impl SizeStorer {
@@ -458,6 +460,7 @@ impl SizeStorer {
     ) -> crate::Result<bool> {
         let private = session.open_cursor(PRIVATE_TABLE, None)?;
         private.set_key_u(MARKER_KEY);
+        let mut note = None;
         let trusted = match private.search() {
             Ok(()) => {
                 let marker = crate::decode_doc(&private.get_value_u()?)?;
@@ -465,6 +468,9 @@ impl SizeStorer {
                     .get_array("oplog")
                     .map(|a| a.iter().filter_map(Bson::as_i64).collect())
                     .unwrap_or_default();
+                if left == fingerprint {
+                    note = marker.get_str("note").ok().map(str::to_string);
+                }
                 left == fingerprint
             }
             Err(e) if e.is_not_found() => false,
@@ -544,6 +550,7 @@ impl SizeStorer {
         session.commit_transaction(None)?;
         self.replace_all(sizes);
         *self.oplog.lock().unwrap_or_else(|e| e.into_inner()) = Some(oplog_sizes);
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = note;
         Ok(true)
     }
 
@@ -590,6 +597,11 @@ impl SizeStorer {
         Ok(())
     }
 
+    /// The note of the clean close [`Self::load`] trusted, once.
+    pub(crate) fn take_note(&self) -> Option<String> {
+        self.note.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// The oplog's `(entries, bytes)` that [`Self::load`] trusted, once.
     pub(crate) fn take_oplog_sizes(&self) -> Option<(i64, i64)> {
         self.oplog.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -611,6 +623,7 @@ impl SizeStorer {
         fingerprint: &[i64],
         placements: &[(String, String, crate::mdb_catalog::Placement)],
         oplog: (&str, i64, i64),
+        note: Option<&str>,
     ) -> crate::Result<()> {
         let catalog = catalog_sizes(session)?;
         let mut unkeyed = Vec::new();
@@ -714,10 +727,13 @@ impl SizeStorer {
                 private.insert()?;
             }
             if unkeyed.is_empty() {
-                let marker = bson::doc! {
+                let mut marker = bson::doc! {
                     "clean": true,
                     "oplog": fingerprint.iter().map(|n| Bson::Int64(*n)).collect::<Vec<_>>(),
                 };
+                if let Some(note) = note {
+                    marker.insert("note", note);
+                }
                 private.reset()?;
                 private.set_key_u(MARKER_KEY);
                 private.set_value_u(&crate::encode_doc(&marker)?);
