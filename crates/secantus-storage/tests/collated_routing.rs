@@ -411,3 +411,71 @@ fn counts_updates_and_deletes_under_a_collation_reach_every_match() {
         assert_eq!(st.count_matching("app", "c", &g, Some(&c)).unwrap(), 0);
     });
 }
+
+#[test]
+fn a_hashed_collated_index_hashes_the_collation_key() {
+    with_db(|st| {
+        st.create_index(
+            "app",
+            "c",
+            "name_hashed",
+            &doc! {"name": "hashed"},
+            &doc! {"collation": {"locale": "en", "strength": 2}},
+        )
+        .unwrap();
+        seed(st);
+        let c = en(2);
+        for f in [
+            doc! {"name": "abc"},
+            doc! {"name": {"$in": ["ABD", "zZ"]}},
+            doc! {"name": {"$eq": "B"}},
+        ] {
+            assert_eq!(ids(st, &f, None, Some(&c)), scanned(st, &f, &c), "{f}");
+        }
+    });
+}
+
+#[test]
+fn an_in_under_a_collation_walks_its_values_in_collation_order() {
+    with_db(|st| {
+        st.create_index(
+            "app",
+            "c",
+            "name_-1",
+            &doc! {"name": -1},
+            &doc! {"collation": {"locale": "en", "strength": 2}},
+        )
+        .unwrap();
+        seed(st);
+        let c = en(2);
+        // Plain order is "B" < "a" < "abc"; the collation's is a < abc < b.
+        let f = doc! {"name": {"$in": ["B", "a", "ABC"]}};
+        let got = st
+            .find_matching_with(
+                "app",
+                "c",
+                &f,
+                Some(&doc! {"name": -1}),
+                None,
+                Some(&c),
+                &Vars::new(),
+            )
+            .unwrap();
+        assert_eq!(got.len(), scanned(st, &f, &c).len());
+        let keys: Vec<Vec<u8>> = got
+            .iter()
+            .map(|b| {
+                collation::sort_key(
+                    bson::from_slice::<Document>(b)
+                        .unwrap()
+                        .get_str("name")
+                        .unwrap(),
+                    &c,
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(keys, sorted);
+    });
+}

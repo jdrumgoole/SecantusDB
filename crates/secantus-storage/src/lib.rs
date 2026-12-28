@@ -4206,21 +4206,18 @@ pub fn format_dup_key_errmsg(namespace: &str, index_name: &str, key_value: &Docu
 fn in_index_order(vals: &[Bson], direction: i32) -> Result<Vec<&Bson>> {
     let mut keyed: Vec<(Vec<u8>, &Bson)> = Vec::with_capacity(vals.len());
     for v in vals {
-        keyed.push((enc_dir(v, direction)?, v));
+        // In the order of the index read, whose keys are under the query's
+        // collation (RM-094).
+        keyed.push((with_query_collation(|c| enc_dir_c(v, direction, c))?, v));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     keyed.dedup_by(|later, first| later.0 == first.0);
     Ok(keyed.into_iter().map(|(_, v)| v).collect())
 }
 
-/// Direction-aware sort-key encoding for one value (defers to Python on the
-/// constructs the Rust encoder can't reproduce).
-fn enc_dir(v: &Bson, direction: i32) -> Result<Vec<u8>> {
-    enc_dir_c(v, direction, None)
-}
-
-/// [`enc_dir`] under an index's collation: every string in the value (at any
-/// depth) is encoded as its collation sort key.
+/// Direction-aware sort-key encoding for one value under an index's
+/// collation: every string in the value (at any depth) is encoded as its
+/// collation sort key.
 fn enc_dir_c(v: &Bson, direction: i32, coll: Option<&Collation>) -> Result<Vec<u8>> {
     sortkey::encode_value_directed(v, direction, coll).map_err(|_| StorageError::UnsupportedValue)
 }
@@ -27381,7 +27378,11 @@ impl Storage {
             let mut rids: Vec<RecordId> = Vec::new();
             let mut got: HashSet<RecordId> = HashSet::new();
             for v in values {
-                let Bson::Int64(h) = secantus_core::hashed::index_key(Some(v), None) else {
+                // The entries hash the value's collation key when the index
+                // has a collation, which is then the query's (RM-094).
+                let Bson::Int64(h) =
+                    secantus_core::hashed::index_key(Some(v), desc.collation.as_ref())
+                else {
                     continue;
                 };
                 if !seen.insert(h) {
