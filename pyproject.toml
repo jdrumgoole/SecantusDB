@@ -46,6 +46,13 @@ dev = [
     # the admin websocket tests. Test-only: nothing under src/secantus imports
     # httpx at runtime, so this does not belong in the admin/opsboard extras.
     "httpx2>=2.12",
+    # The compressors pymongo negotiates: without them pymongo silently
+    # drops snappy / zstd and sends plain OP_MSG, so the
+    # tests/test_wire_compression_vs_mongod.py round trips fail locally
+    # (CI adds pymongo[snappy,zstd] for that lane). pymongo 4.17 reads
+    # zstd from backports.zstd below Python 3.14, not from zstandard.
+    "python-snappy>=0.7",
+    "backports.zstd>=1.0; python_version < '3.14'",
     "trustme>=1.2",  # ephemeral CA + self-signed certs for tests/test_tls.py
     "sqlglot>=25",  # SQL parser for the secantus.sql tests (mirrors the [sql] extra)
     # Mirrors the [fts] extra, so the suite stems every text search language.
