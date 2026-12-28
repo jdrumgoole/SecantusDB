@@ -1458,6 +1458,18 @@ pub fn analyze_select(ctx: &AnalysisContext<'_>, source: &str, stmt_index: usize
     Ok(())
 }
 
+/// The tree of the one SELECT `source` holds, for the objects it names.
+pub fn select_tree(ctx: &AnalysisContext<'_>, source: &str) -> R<String> {
+    let parsed = parse_source(source)?;
+    let Some(query) = parsed.stmts.first().and_then(|r| r.stmt.as_deref()) else {
+        return unsupported("an empty statement");
+    };
+    let mut a = Analyzer::new(ctx);
+    a.levels.push(ParseState::new());
+    let q = a.transform_stmt(query)?;
+    Ok(select_rule_trees(q).ev_action)
+}
+
 /// The stored trees of `CREATE VIEW` (`DefineView`): the analysed query,
 /// with `OLD` and `NEW` placed in front of its range table as
 /// `UpdateRangeTableOfViewParse` places them.

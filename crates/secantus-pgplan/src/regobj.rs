@@ -31,6 +31,52 @@ thread_local! {
     /// `(name, oid, argument types as regprocedure prints them)`.
     static PROCS: std::cell::RefCell<Vec<(String, i64, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static EXTENSION_OPERATORS: std::cell::RefCell<Vec<ExtensionOperator>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An operator an installed extension makes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionOperator {
+    pub oid: i64,
+    pub schema: String,
+    pub name: String,
+    /// Its operands' types; 0 where it has none.
+    pub left: i64,
+    pub right: i64,
+}
+
+impl ExtensionOperator {
+    /// Its name, qualified when the search path does not reach it.
+    fn shown_name(&self) -> String {
+        if self.schema == "pg_catalog" || crate::schemas::search_path().contains(&self.schema) {
+            self.name.clone()
+        } else {
+            let schema = crate::scalar::quote_identifier(&self.schema);
+            format!("{schema}.{}", self.name)
+        }
+    }
+
+    fn operand(oid: i64) -> String {
+        match oid {
+            0 => "NONE".into(),
+            oid => crate::regtype_text(oid),
+        }
+    }
+
+    /// Is it what `name`, qualified or not, finds?
+    fn is_named(&self, name: &str) -> bool {
+        self.shown_name() == name || format!("{}.{}", self.schema, self.name) == name
+    }
+}
+
+/// Install the operators of the database's extensions.
+pub fn set_extension_operators(v: Vec<ExtensionOperator>) {
+    EXTENSION_OPERATORS.with(|t| *t.borrow_mut() = v);
+}
+
+fn extension_operator<T>(f: impl FnMut(&ExtensionOperator) -> Option<T>) -> Option<T> {
+    EXTENSION_OPERATORS.with(|t| t.borrow().iter().find_map(f))
 }
 
 pub fn set_namespaces(v: Vec<(String, i64)>) {
@@ -365,11 +411,20 @@ pub fn text(kind: &str, oid: i64) -> String {
             } else {
                 format!("pg_catalog.{}", o.1)
             }
-        }),
+        })
+        .or_else(|| extension_operator(|o| (o.oid == oid).then(|| o.shown_name()))),
         "regoperator" => builtin_operators()
             .iter()
             .find(|o| o.0 == oid)
-            .map(|o| format!("{}({},{})", o.1, o.2, o.3)),
+            .map(|o| format!("{}({},{})", o.1, o.2, o.3))
+            .or_else(|| {
+                extension_operator(|o| {
+                    (o.oid == oid).then(|| {
+                        let side = ExtensionOperator::operand;
+                        format!("{}({},{})", o.shown_name(), side(o.left), side(o.right))
+                    })
+                })
+            }),
         _ => PROCS
             .with(|t| {
                 t.borrow()
@@ -610,6 +665,13 @@ pub fn resolve(kind: &str, input: &str) -> Result<i64> {
                 .iter()
                 .filter(|o| o.1 == name)
                 .map(|o| o.0)
+                .chain(EXTENSION_OPERATORS.with(|t| {
+                    t.borrow()
+                        .iter()
+                        .filter(|o| o.is_named(name))
+                        .map(|o| o.oid)
+                        .collect::<Vec<_>>()
+                }))
                 .collect();
             match hits.as_slice() {
                 [one] => Ok(*one),
@@ -649,6 +711,13 @@ pub fn resolve(kind: &str, input: &str) -> Result<i64> {
                 .iter()
                 .find(|o| o.1 == name && o.2 == args[0] && o.3 == args[1])
                 .map(|o| o.0)
+                .or_else(|| {
+                    extension_operator(|o| {
+                        let side = ExtensionOperator::operand;
+                        (o.is_named(&name) && side(o.left) == args[0] && side(o.right) == args[1])
+                            .then_some(o.oid)
+                    })
+                })
                 .ok_or_else(|| {
                     Error::UndefinedFunction(format!("operator does not exist: {input}"))
                 })

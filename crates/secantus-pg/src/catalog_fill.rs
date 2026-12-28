@@ -449,6 +449,7 @@ pub(crate) fn extension_description(name: &str) -> Option<&'static str> {
     Some(match name {
         "plpgsql" => "PL/pgSQL procedural language",
         "hstore" => "data type for storing sets of (key, value) pairs",
+        "vector" => "vector data type and ivfflat and hnsw access methods",
         "pg_trgm" => "text similarity measurement and index searching based on trigrams",
         "pgcrypto" => "cryptographic functions",
         "btree_gist" => "support for indexing common datatypes in GiST",

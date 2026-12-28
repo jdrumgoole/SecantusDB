@@ -36,6 +36,27 @@ thread_local! {
     static USER_CASTS: std::cell::RefCell<Vec<UserCast>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The installed extensions' casts: source, target and `castcontext`.
+    static EXTENSION_CASTS: std::cell::RefCell<Vec<(i64, i64, char)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Install the casts of the database's extensions.
+pub fn set_extension_casts(casts: Vec<(i64, i64, char)>) {
+    EXTENSION_CASTS.with(|c| *c.borrow_mut() = casts);
+}
+
+/// The context of an extension's cast between two types, by oid.
+pub(crate) fn extension_cast_context(source: i64, target: i64) -> Option<char> {
+    EXTENSION_CASTS.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(s, t, _)| *s == source && *t == target)
+            .map(|(.., context)| *context)
+    })
+}
+
 /// Install the database's user casts for the statements that follow.
 pub fn set_user_casts(casts: Vec<UserCast>) {
     USER_CASTS.with(|c| *c.borrow_mut() = casts);

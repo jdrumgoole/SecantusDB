@@ -288,7 +288,19 @@ impl Column {
     /// `bpchar`, whose value is not padded back on the way out, whatever
     /// its name (`written_bpchar_field`; RP-1583).
     pub fn takes_written_bpchar_key(&self) -> bool {
-        self.pg_type == "bpchar" && self.typmod <= 4
+        (self.pg_type == "bpchar" && self.typmod <= 4) || self.is_vector()
+    }
+
+    /// Whether this is a column of pgvector's `vector`, whose key holds each
+    /// -0 as 0 (`vector_cmp` calls them equal), its value as written apart.
+    fn is_vector(&self) -> bool {
+        self.pg_type == "vector" || self.pg_type.ends_with(".vector")
+    }
+
+    /// Whether this is a key column whose key is derived from its value
+    /// (`derive_bpchar_keys`).
+    fn is_derived_key(&self) -> bool {
+        self.pk && (self.pg_type == "bpchar" || self.is_vector())
     }
 
     pub fn field(&self) -> String {
@@ -719,11 +731,30 @@ pub fn system_columns() -> Vec<Column> {
         .collect()
 }
 
+/// The key a `bpchar` or `vector` value is compared by: its trailing blanks
+/// dropped, or each -0 of its elements as 0 (BSON's float32 vector: two bytes,
+/// then the elements little-endian).
+pub fn key_of_value(v: &Bson) -> Bson {
+    match v {
+        Bson::String(s) => Bson::String(s.trim_end_matches(' ').to_string()),
+        Bson::Binary(b) if b.subtype == bson::spec::BinarySubtype::Vector => {
+            let mut key = b.clone();
+            for e in key.bytes.get_mut(2..).unwrap_or_default().chunks_exact_mut(4) {
+                if *e == [0, 0, 0, 0x80] {
+                    e.fill(0);
+                }
+            }
+            Bson::Binary(key)
+        }
+        other => other.clone(),
+    }
+}
+
 impl TableDef {
     /// Whether a row of this table needs `derive_bpchar_keys`: it has a
-    /// `bpchar` PRIMARY KEY column.
+    /// `bpchar` or `vector` PRIMARY KEY column.
     pub fn has_bpchar_key(&self) -> bool {
-        self.columns.iter().any(|c| c.pk && c.pg_type == "bpchar")
+        self.columns.iter().any(Column::is_derived_key)
     }
 
     /// Whether `derive_bpchar_keys` may change a row of this table: it has a
@@ -743,15 +774,8 @@ impl TableDef {
     /// alone: an UPDATE's SET list names only what it changes. A composite
     /// key's fields are left in table-column order (`canonical_key_order`).
     pub fn derive_bpchar_keys(&self, d: &mut Document) {
-        let trim = |v: &Bson| match v {
-            Bson::String(s) => Bson::String(s.trim_end_matches(' ').to_string()),
-            other => other.clone(),
-        };
-        for c in self
-            .columns
-            .iter()
-            .filter(|c| c.pk && c.pg_type == "bpchar")
-        {
+        let trim = key_of_value;
+        for c in self.columns.iter().filter(|c| c.is_derived_key()) {
             if c.is_written_bpchar_key() {
                 if let Some(v) = d.get(c.field()) {
                     let key = trim(v);

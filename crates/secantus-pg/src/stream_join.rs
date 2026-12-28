@@ -421,11 +421,11 @@ impl PgHandler {
                 return Err(e);
             }
             let mut sorted =
-                sorted.map_err(|e| Self::user_error("XX000", format!("could not sort: {e}")))?;
+                sorted.map_err(crate::external_sort::error)?;
             loop {
                 let docs = sorted
                     .next_batch()
-                    .map_err(|e| Self::user_error("XX000", e))?;
+                    .map_err(crate::external_sort::error)?;
                 if docs.is_empty() {
                     return Ok(());
                 }
@@ -1471,7 +1471,7 @@ impl PgHandler {
                     None => d,
                 };
                 runs.push(d, bytes)
-                    .map_err(|e| Self::user_error("XX000", format!("could not sort: {e}")))?;
+                    .map_err(crate::external_sort::error)?;
                 pushed += 1;
             }
             // Without an ORDER BY the first OFFSET + LIMIT rows are the
@@ -1486,7 +1486,7 @@ impl PgHandler {
         self.class_join_scanned(sel)?;
         let sorted = runs
             .finish(skip, limit, None)
-            .map_err(|e| Self::user_error("XX000", format!("could not sort: {e}")))?;
+            .map_err(crate::external_sort::error)?;
         let schema = Arc::new(self.row_schema(&def, &sel.columns, &sel.casts));
         let fields: Vec<String> = sel.columns.iter().map(|(_, f)| f.clone()).collect();
         let source = self.sorted_stream(sorted);

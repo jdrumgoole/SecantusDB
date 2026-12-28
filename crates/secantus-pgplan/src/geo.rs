@@ -244,6 +244,20 @@ pub fn float4_text(v: f32) -> String {
     shortest_text(&format!("{:e}", v.abs()), v < 0.0, 6)
 }
 
+/// A finite `f32` as `float_to_shortest_decimal_bufn` writes it, whatever
+/// `extra_float_digits` is.
+pub(crate) fn push_float4_shortest(out: &mut String, v: f32) {
+    use std::fmt::Write;
+    if v == 0.0 {
+        out.push_str(if v.is_sign_negative() { "-0" } else { "0" });
+    } else if (1e-4..1e6).contains(&v.abs()) {
+        // Fixed notation, which is what `Display` writes.
+        let _ = write!(out, "{v}");
+    } else {
+        out.push_str(&shortest_text(&format!("{:e}", v.abs()), v < 0.0, 6));
+    }
+}
+
 /// A shortest-round-trip `{:e}` string in PostgreSQL's layout: fixed notation
 /// for decimal exponents in `-4..fixed_below`, `d.ddde+XX` otherwise.
 fn shortest_text(sci: &str, negative: bool, fixed_below: i32) -> String {

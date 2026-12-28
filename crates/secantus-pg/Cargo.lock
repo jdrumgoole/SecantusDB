@@ -2323,6 +2323,7 @@ dependencies = [
  "rust-stemmers",
  "secantus-pg-query",
  "secantus-pgcatalog",
+ "secantus-vector",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
@@ -2374,6 +2375,10 @@ dependencies = [
  "tar",
  "tempfile",
 ]
+
+[[package]]
+name = "secantus-vector"
+version = "0.5.3-beta.200"
 
 [[package]]
 name = "secantus-wiredtiger-sys"

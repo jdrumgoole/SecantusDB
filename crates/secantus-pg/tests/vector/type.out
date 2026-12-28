@@ -1,0 +1,674 @@
+create extension vector;
+-- The type: input, output, casts, operators and functions.
+select '[1,2],3]'::vector;
+  [1,2]
+select '[,1]'::vector;
+  [1]
+select '[1,2,3]'::vector::float8[];
+  42846: cannot cast type vector to double precision[]
+  position: 25
+select '{1,2}'::int8[]::vector;
+  42846: cannot cast type bigint[] to vector
+  position: 23
+select '{1,2}'::text::vector;
+  22P02: malformed vector literal: "{1,2}"
+  detail: Vector contents must start with "[".
+select '[1,2]'::varchar::vector(3);
+  22000: expected 3 dimensions, not 2
+select '[1]'::vector || 'x';
+  [1]x
+select '[1]'::vector || 'x'::text;
+  [1]x
+select '[1]'::vector <-> '{1}'::real[];
+  42883: operator does not exist: vector <-> real[]
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+  position: 22
+select '[1]'::vector <-> 1;
+  42883: operator does not exist: vector <-> integer
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+  position: 22
+select '[1]'::vector = '{1}'::real[];
+  42883: operator does not exist: vector = real[]
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+  position: 22
+select '[1]'::vector < '[1,2]';
+  22000: different vector dimensions 1 and 2
+select '[1]' <-> '[2]';
+  42725: operator is not unique: unknown <-> unknown
+  hint: Could not choose a best candidate operator. You might need to add explicit type casts.
+  position: 14
+select '[1]'::vector / '[1]';
+  42883: operator does not exist: vector / unknown
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+  position: 22
+select -'[1]'::vector;
+  42883: operator does not exist: - vector
+  hint: No operator matches the given name and argument type. You might need to add an explicit type cast.
+  position: 8
+create temp table t (a vector(0));
+  22023: dimensions for type vector must be at least 1
+  position: 24
+create temp table t (a vector(16001));
+  22023: dimensions for type vector cannot exceed 16000
+  position: 24
+create temp table t (a vector(1,2));
+  22023: invalid type modifier
+  position: 24
+create temp table t (a vector('a'));
+  22P02: invalid input syntax for type integer: "a"
+  position: 24
+create temp table t (a vector(3), b vector, c vector(2)[]);
+insert into t values ('[1,2]');
+  22000: expected 3 dimensions, not 2
+insert into t values (array[1,2]);
+  22000: expected 3 dimensions, not 2
+insert into t values (array[1,2,3]);
+insert into t values (array[1,2,3]::int8[]);
+  42804: column "a" is of type vector but expression is of type bigint[]
+  hint: You will need to rewrite or cast the expression.
+  position: 23
+insert into t values (1);
+  42804: column "a" is of type vector but expression is of type integer
+  hint: You will need to rewrite or cast the expression.
+  position: 23
+insert into t(c) values ('{"[1,2]","[3,4]"}');
+insert into t(c) values ('{"[1,2]","[3,4,5]"}');
+  22000: expected 2 dimensions, not 3
+insert into t(c) values (array['[1,2]','[3,4]']::vector[]);
+select * from t;
+  [1,2,3] | NULL | NULL
+  NULL | NULL | {"[1,2]","[3,4]"}
+  NULL | NULL | {"[1,2]","[3,4]"}
+select c[1] <-> c[2] from t;
+  NULL
+  2.8284271247461903
+  2.8284271247461903
+select sum(a), avg(a), count(a), min(a) from t;
+  42883: function min(vector) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 34
+select sum(a), avg(a), count(a) from t;
+  [1,2,3] | [1,2,3] | 1
+select max(a::text) from t;
+  [1,2,3]
+select '[1e39]'::vector;
+  22000: infinite value not allowed in vector
+  position: 8
+select '{1e39}'::float8[]::vector;
+  22000: infinite value not allowed in vector
+select '{1e39}'::numeric[]::vector;
+  22003: "1000000000000000000000000000000000000000" is out of range for type real
+select '[0x1p3, 1e-50, infinit]'::vector;
+  22000: infinite value not allowed in vector
+  position: 8
+select '[0x1p3, 1e-50, nan]'::vector;
+  22000: NaN not allowed in vector
+  position: 8
+select '[0x1p3, 1e-50, 1e-40]'::vector;
+  [8,0,1e-40]
+select '[1,2'::vector;
+  22P02: malformed vector literal: "[1,2"
+  detail: Unexpected end of input.
+  position: 8
+select ''::vector;
+  22P02: malformed vector literal: ""
+  detail: Vector contents must start with "[".
+  position: 8
+select '[-0]'::vector = '[0]'::vector;
+  t
+select distinct v from (values ('[-0]'::vector),('[0]')) x(v);
+  [-0]
+select v, count(*) from (values ('[-0]'::vector),('[0]')) x(v) group by v;
+  [-0] | 2
+select l2_distance('[1]','[2]'), l2_distance('[1]','[2,3]');
+  22000: different vector dimensions 1 and 2
+select l2_distance('[1]',1);
+  42883: function l2_distance(unknown, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 8
+select l2_distance('[1]');
+  42883: function l2_distance(unknown) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 8
+select vector('[1,2]'), vector('[1,2]'::text);
+  [1,2] | [1,2]
+select vector('[1,2]'::vector, 3, true);
+  22000: expected 3 dimensions, not 2
+select vector_dims('{1,2}');
+  22P02: malformed vector literal: "{1,2}"
+  detail: Vector contents must start with "[".
+  position: 20
+select vector_dims('{1,2}'::real[]);
+  42883: function vector_dims(real[]) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 8
+select array_to_vector(array[1,2],2,false);
+  [1,2]
+select pg_typeof('[1]'::vector), pg_typeof('[1]'::vector <-> '[1]'), pg_typeof('[1]'::vector + '[1]');
+  vector | double precision | vector
+select '[1,2]'::vector::real[], ('[1,2]'::vector::real[])[1], array_length('[1,2]'::vector,1);
+  42883: function array_length(vector, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 63
+select greatest('[1]'::vector,'[2]');
+  [2]
+select '[1]'::vector in ('[1]','[2]'), '[1]'::vector = any(array['[1]'::vector]);
+  t | t
+select '[1]'::vector is distinct from '[1]';
+  f
+select hashtext('[1]'::vector::text), pg_column_size('[1,2,3]'::vector);
+  -200435348 | 20
+select v from (values ('[1]'::vector),('[2,3]')) x(v) order by v;
+  22000: different vector dimensions 1 and 2
+select vector_accum('{0}','[1,2]'), vector_avg('{2,3,4}'), vector_combine('{1,2}','{2,3}'), vector_cmp('[1]','[2]'), vector_norm('[3,4]');
+  {1,1,2} | [1.5,2] | {3,5} | -1 | 5
+select vector_accum('{}','[1,2]');
+  XX000: vector_accum: expected state array
+select vector_accum('{1,2}','[1,2]');
+  22000: expected 1 dimensions, not 2
+select vector_spherical_distance('[1,0]','[0,1]'), vector_negative_inner_product('[1]','[2]'), vector_l2_squared_distance('[1]','[4]');
+  0.5 | -2 | 9
+select '[1]'::vector::vector(2);
+  22000: expected 2 dimensions, not 1
+select null::vector <-> '[1]';
+  NULL
+select null::vector <-> null;
+  NULL
+select '[1,2]'::vector::text, format('%s','[1,2]'::vector), to_json('[1,2]'::vector), row('[1,2]'::vector);
+  [1,2] | [1,2] | "[1,2]" | ("[1,2]")
+select '[1.5,2]'::vector::int[];
+  42846: cannot cast type vector to integer[]
+  position: 25
+select '[1.5,2]'::vector::json;
+  42846: cannot cast type vector to json
+  position: 25
+select vector_in('[1]',0,-1);
+  [1]
+select vector_send('[1,2]'), vector_out('[1]');
+  \x000200003f80000040000000 | [1]
+select sum(v) from (values ('[1]'::vector),('[2,3]')) x(v);
+  22000: different vector dimensions 1 and 2
+select avg(v) from (values ('[1]'::vector),('[2,3]')) x(v);
+  22000: expected 1 dimensions, not 2
+select '[3e38]'::vector + '[3e38]';
+  22003: value out of range: overflow
+select '[1e-30]'::vector * '[1e-30]';
+  22003: value out of range: underflow
+-- A table of vectors: filters, exact search, plans, constraints, types over it.
+create table t2 (id int primary key, v vector(3), w vector);
+insert into t2 select i, ('['||i||','||i%3||',1]')::vector, array[i,1]::vector from generate_series(1,20) i;
+insert into t2 values (21,null,null);
+select id from t2 where v = '[2,2,1]';
+  2
+select id from t2 where v = '[2,2,1]'::vector or v is null order by id;
+  2
+  21
+select id from t2 where v < '[3,0,1]' order by id;
+  1
+  2
+select id from t2 where v in ('[2,2,1]','[3,0,1]') order by id;
+  2
+  3
+select id from t2 where '[2,2,1]' = v;
+  2
+select id from t2 where v = any('{"[2,2,1]"}');
+  2
+select id from t2 where not (v > '[2,2,1]') order by id;
+  1
+  2
+select id from t2 where v is distinct from '[2,2,1]' order by id limit 3;
+  1
+  3
+  4
+select id, v <-> '[3,1,2]' d from t2 order by v <-> '[3,1,2]' limit 5;
+  4 | 1.4142135623730951
+  3 | 1.4142135623730951
+  2 | 1.7320508075688772
+  1 | 2.23606797749979
+  5 | 2.449489742783178
+select id, v <-> '[3,1,2]' d from t2 order by d desc limit 5;
+  21 | NULL
+  20 | 17.05872210923198
+  19 | 16.0312195418814
+  18 | 15.066519173319364
+  17 | 14.071247279470288
+select id, v <=> '[3,1,2]' d from t2 order by d, id limit 5;
+  4 | 0.05508881747693195
+  3 | 0.0703303197986318
+  5 | 0.07289493069889341
+  1 | 0.07417990022744858
+  8 | 0.09911476707709843
+select id, v <#> '[3,1,2]' d from t2 order by 2, id limit 5;
+  20 | -64
+  19 | -60
+  18 | -56
+  17 | -55
+  16 | -51
+select id from t2 order by v desc limit 3;
+  21
+  20
+  19
+select id from t2 order by v desc nulls last limit 3;
+  20
+  19
+  18
+select count(distinct v), count(v) from t2;
+  20 | 20
+select v, count(*) from t2 group by v order by v limit 3;
+  [1,1,1] | 1
+  [2,2,1] | 1
+  [3,0,1] | 1
+create index t2_v on t2 (v);
+create unique index t2_w on t2 (w);
+insert into t2 values (22,null,'[1,1]');
+  23505: duplicate key value violates unique constraint "t2_w"
+  detail: Key (w)=([1,1]) already exists.
+insert into t2 values (22,null,'[1,1,1]');
+  22000: different vector dimensions 2 and 3
+select indexdef from pg_indexes where tablename='t2' order by 1;
+  CREATE INDEX t2_v ON public.t2 USING btree (v)
+  CREATE UNIQUE INDEX t2_pkey ON public.t2 USING btree (id)
+  CREATE UNIQUE INDEX t2_w ON public.t2 USING btree (w)
+set enable_seqscan=off;
+select id from t2 where v = '[2,2,1]';
+  2
+select id from t2 order by v limit 3;
+  1
+  2
+  3
+select id from t2 where v > '[18,0,1]' order by v;
+  19
+  20
+reset enable_seqscan;
+create index on t2 using hash (v);
+  42704: data type vector has no default operator class for access method "hash"
+  hint: You must specify an operator class for the index or define a default operator class for the data type.
+create index on t2 using gin (v);
+  42704: data type vector has no default operator class for access method "gin"
+  hint: You must specify an operator class for the index or define a default operator class for the data type.
+create index on t2 using hnsw (v);
+  42704: data type vector has no default operator class for access method "hnsw"
+  hint: You must specify an operator class for the index or define a default operator class for the data type.
+create index on t2 using btree (v vector_l2_ops);
+  42704: operator class "vector_l2_ops" does not exist for access method "btree"
+create index on t2 using ivfflat (v foo_ops);
+  42704: operator class "foo_ops" does not exist for access method "ivfflat"
+create index on t2 using ivfflat (id);
+  42704: data type integer has no default operator class for access method "ivfflat"
+  hint: You must specify an operator class for the index or define a default operator class for the data type.
+create index on t2 using hnsw (id vector_l2_ops);
+  42804: operator class "vector_l2_ops" does not accept data type integer
+update t2 set v = '[1,2]' where id=1;
+  22000: expected 3 dimensions, not 2
+update t2 set v = array[7,8,9] where id=1 returning v;
+  [7,8,9]
+update t2 set v = v + '[1,1,1]' where id=1 returning v;
+  [8,9,10]
+update t2 set v = 'x' where id=1;
+  22P02: malformed vector literal: "x"
+  detail: Vector contents must start with "[".
+  position: 19
+update t2 set v = 1 where id=1;
+  42804: column "v" is of type vector but expression is of type integer
+  hint: You will need to rewrite or cast the expression.
+  position: 19
+update t2 set v = null where id=1 returning *;
+  1 | NULL | [1,1]
+alter table t2 alter column v type vector(2);
+  22000: expected 2 dimensions, not 3
+alter table t2 alter column w type vector(2);
+alter table t2 add column z vector(2) default '[1,2]';
+alter table t2 add column z2 vector(2) default '[1,2,3]';
+  22000: expected 2 dimensions, not 3
+select z from t2 limit 1;
+  [1,2]
+insert into t2(id) values (50) returning z;
+  [1,2]
+alter table t2 alter column z type real[];
+select z from t2 limit 1;
+  {1,2}
+alter table t2 alter column z type vector using z::vector;
+select z from t2 limit 1;
+  [1,2]
+select a.id, b.id from t2 a join t2 b on a.v = b.v where a.id < 4 order by 1,2;
+  2 | 2
+  3 | 3
+select a.id, b.id, a.v <-> b.v from t2 a, t2 b where a.id=2 and b.id<>2 and b.v is not null order by 3 limit 3;
+  2 | 4 | 2.23606797749979
+  2 | 3 | 2.23606797749979
+  2 | 5 | 3
+select id, row_number() over (order by v <-> '[3,1,2]') from t2 where id < 5 order by id;
+  1 | 4
+  2 | 3
+  3 | 1
+  4 | 2
+select sum(v) over (order by id) from t2 where id < 5 order by id;
+  NULL
+  [2,2,1]
+  [5,2,2]
+  [9,3,3]
+select id % 2, avg(v), sum(v) from t2 group by 1 order by 1;
+  0 | [11,1.1,1] | [110,11,10]
+  1 | [11,1,1] | [99,9,9]
+select avg(v), sum(v) from t2 where false;
+  NULL | NULL
+select id from t2 where v <-> '[3,1,2]' < 2 order by id;
+  2
+  3
+  4
+prepare p(vector) as select id from t2 order by v <-> $1 limit 2;
+execute p('[3,1,2]');
+  3
+  4
+execute p('[3,1]');
+  22000: different vector dimensions 3 and 2
+prepare q(vector(3), int) as select id from t2 where v is not null order by v <=> $1 limit $2;
+execute q('[3,1,2]', 2);
+  4
+  3
+with q as (select '[3,1,2]'::vector as x) select id from t2, q order by v <-> x limit 2;
+  3
+  4
+select id from t2 order by v <-> (select v from t2 where id = 3) limit 2;
+  3
+  4
+create function nearest(q vector, k int) returns setof int language sql as $$ select id from t2 order by v <-> q limit k $$;
+select nearest('[3,1,2]', 2);
+  3
+  4
+create function pf(q vector(3)) returns float8 language plpgsql as $$ declare r vector(3); begin r := q + q; return r <-> q; end $$;
+select pf('[3,4,0]');
+  5
+create view vv as select id, v <-> '[1,1,1]'::vector as d from t2;
+select * from vv order by d limit 2;
+  2 | 1.4142135623730951
+  3 | 2.23606797749979
+select pg_get_viewdef('vv');
+   SELECT id,
+    (v <-> '[1,1,1]'::vector) AS d
+   FROM t2;
+create table t3 as select id, v, v <-> '[1,1,1]' d from t2 where id < 4;
+create domain dv as vector(2) check (vector_dims(value) = 2);
+select '[1,2]'::dv, '[1,2]'::dv <-> '[1,3]';
+  [1,2] | 1
+select '[1,2,3]'::dv;
+  22000: expected 2 dimensions, not 3
+create type cv as (a int, v vector(2));
+select row(1,'[1,2]')::cv, (row(1,'[1,2]')::cv).v <-> '[1,1]';
+  (1,"[1,2]") | 1
+create table t4 (v vector(2) check (v <> '[0,0]'), g float8 generated always as (v <-> '[0,0]') stored);
+insert into t4 values ('[3,4]') returning *;
+  [3,4] | 5
+insert into t4 values ('[0,0]');
+  23514: new row for relation "t4" violates check constraint "t4_v_check"
+  detail: Failing row contains ([0,0], 0).
+explain (costs off) select id from t2 order by v <-> '[3,1,2]' limit 2;
+  Limit
+    ->  Sort
+          Sort Key: ((v <-> '[3,1,2]'::vector))
+          ->  Seq Scan on t2
+explain (costs off) select id from t2 where v = '[3,1,2]';
+  Seq Scan on t2
+    Filter: (v = '[3,1,2]'::vector)
+explain (costs off, verbose) select sum(v), avg(v) from t2;
+  Aggregate
+    Output: sum(v), avg(v)
+    ->  Seq Scan on public.t2
+          Output: id, v, w, z
+select t.typname, t.typlen, t.typbyval, t.typcategory, t.typstorage, t.typalign, t.typinput, t.typsend, t.typmodin, a.typname, a.typlen, a.typstorage from pg_type t join pg_type a on a.oid=t.typarray where t.typname='vector';
+  vector | -1 | f | U | e | i | vector_in | vector_send | vector_typmod_in | _vector | -1 | x
+select extname, extversion, extrelocatable from pg_extension where extname='vector';
+  vector | 0.6.0 | t
+select * from pg_available_extensions where name='vector';
+  vector | 0.6.0 | 0.6.0 | vector data type and ivfflat and hnsw access methods
+select amname, amhandler, amtype from pg_am order by 1;
+  brin | brinhandler | i
+  btree | bthandler | i
+  gin | ginhandler | i
+  gist | gisthandler | i
+  hash | hashhandler | i
+  heap | heap_tableam_handler | t
+  hnsw | hnswhandler | i
+  ivfflat | ivfflathandler | i
+  spgist | spghandler | i
+select opcname, amname, opcdefault, opcintype::regtype from pg_opclass c join pg_am a on a.oid=opcmethod where opcintype='vector'::regtype order by 1,2;
+  vector_cosine_ops | hnsw | f | vector
+  vector_cosine_ops | ivfflat | f | vector
+  vector_ip_ops | hnsw | f | vector
+  vector_ip_ops | ivfflat | f | vector
+  vector_l2_ops | hnsw | f | vector
+  vector_l2_ops | ivfflat | t | vector
+  vector_ops | btree | t | vector
+select oprname, oprleft::regtype, oprright::regtype, oprresult::regtype, oprcode, oprcom::regoperator, oprnegate::regoperator from pg_operator where oprleft='vector'::regtype order by 1;
+  * | vector | vector | vector | vector_mul | *(vector,vector) | 0
+  + | vector | vector | vector | vector_add | +(vector,vector) | 0
+  - | vector | vector | vector | vector_sub | -(vector,vector) | 0
+  < | vector | vector | boolean | vector_lt | >(vector,vector) | >=(vector,vector)
+  <#> | vector | vector | double precision | vector_negative_inner_product | <#>(vector,vector) | 0
+  <-> | vector | vector | double precision | l2_distance | <->(vector,vector) | 0
+  <= | vector | vector | boolean | vector_le | >=(vector,vector) | >(vector,vector)
+  <=> | vector | vector | double precision | cosine_distance | <=>(vector,vector) | 0
+  <> | vector | vector | boolean | vector_ne | <>(vector,vector) | =(vector,vector)
+  = | vector | vector | boolean | vector_eq | =(vector,vector) | <>(vector,vector)
+  > | vector | vector | boolean | vector_gt | <(vector,vector) | <=(vector,vector)
+  >= | vector | vector | boolean | vector_ge | <=(vector,vector) | <(vector,vector)
+select p.oid::regprocedure, prorettype::regtype from pg_proc p join pg_depend d on d.objid=p.oid join pg_extension e on e.oid=d.refobjid where extname='vector' order by p.proname, 1::text;
+  array_to_vector(numeric[],integer,boolean) | vector
+  array_to_vector(integer[],integer,boolean) | vector
+  array_to_vector(double precision[],integer,boolean) | vector
+  array_to_vector(real[],integer,boolean) | vector
+  avg(vector) | vector
+  cosine_distance(vector,vector) | double precision
+  hnswhandler(internal) | index_am_handler
+  inner_product(vector,vector) | double precision
+  ivfflathandler(internal) | index_am_handler
+  l1_distance(vector,vector) | double precision
+  l2_distance(vector,vector) | double precision
+  sum(vector) | vector
+  vector(vector,integer,boolean) | vector
+  vector_accum(double precision[],vector) | double precision[]
+  vector_add(vector,vector) | vector
+  vector_avg(double precision[]) | vector
+  vector_cmp(vector,vector) | integer
+  vector_combine(double precision[],double precision[]) | double precision[]
+  vector_dims(vector) | integer
+  vector_eq(vector,vector) | boolean
+  vector_ge(vector,vector) | boolean
+  vector_gt(vector,vector) | boolean
+  vector_in(cstring,oid,integer) | vector
+  vector_l2_squared_distance(vector,vector) | double precision
+  vector_le(vector,vector) | boolean
+  vector_lt(vector,vector) | boolean
+  vector_mul(vector,vector) | vector
+  vector_ne(vector,vector) | boolean
+  vector_negative_inner_product(vector,vector) | double precision
+  vector_norm(vector) | double precision
+  vector_out(vector) | cstring
+  vector_recv(internal,oid,integer) | vector
+  vector_send(vector) | bytea
+  vector_spherical_distance(vector,vector) | double precision
+  vector_sub(vector,vector) | vector
+  vector_to_float4(vector,integer,boolean) | real[]
+  vector_typmod_in(cstring[]) | integer
+select castsource::regtype, casttarget::regtype, castcontext, castmethod from pg_cast where castsource='vector'::regtype or casttarget='vector'::regtype order by 1,2;
+  integer[] | vector | a | f
+  real[] | vector | a | f
+  double precision[] | vector | a | f
+  numeric[] | vector | a | f
+  vector | real[] | i | f
+  vector | vector | i | f
+select amopstrategy, amoppurpose, amopopr::regoperator from pg_amop where amoplefttype='vector'::regtype order by 1,2,3::text;
+  1 | o | <=>(vector,vector)
+  1 | o | <->(vector,vector)
+  1 | o | <#>(vector,vector)
+  1 | o | <=>(vector,vector)
+  1 | o | <->(vector,vector)
+  1 | o | <#>(vector,vector)
+  1 | s | <(vector,vector)
+  2 | s | <=(vector,vector)
+  3 | s | =(vector,vector)
+  4 | s | >=(vector,vector)
+  5 | s | >(vector,vector)
+-- In functions.
+create or replace function pf2(q vector(3)) returns text language plpgsql as $$ begin return pg_typeof(q); end $$;
+select pf2('[3,4,0]');
+  vector
+create or replace function pf3(q vector(3)) returns float8 language plpgsql as $$ begin return q <-> '[1,1,1]'; end $$;
+select pf3('[3,4,0]');
+  3.7416573867739413
+create or replace function pf4(q vector(3)) returns vector language plpgsql as $$ begin return q + q; end $$;
+select pf4('[3,4,0]');
+  [6,8,0]
+create or replace function pf5(q vector(3)) returns vector language plpgsql as $$ declare r vector(3) := '[1,2,3]'; s vector(2); begin raise notice '% %', r, q <-> r; r := r + '[1,1,1]'; select q into r; perform r - q; s := r; return r; end $$;
+select pf5('[3,4,0]');
+  22000: expected 2 dimensions, not 3
+create or replace function pf6(q vector(3)) returns vector language sql as $$ select q + q $$;
+select pf6('[3,4,0]');
+  [6,8,0]
+create or replace function pf7(q real[]) returns int language plpgsql as $$ declare v vector := q; begin if v = '[1,2]' then return vector_dims(v); end if; return 0; end $$;
+select pf7('{1,2}');
+  2
+do $$ declare v vector; r record; begin for r in select '[1,2]'::vector as x loop v := r.x + r.x; raise notice '%', v; end loop; execute 'select $1 <-> ''[0,0]''' into v using r.x; end $$;
+  22P02: malformed vector literal: "2.23606797749979"
+  detail: Vector contents must start with "[".
+-- As a key.
+drop table if exists m;
+create table m (id int primary key, w vector);
+create unique index m_w on m(w);
+create index m_w2 on m(w desc);
+insert into m values (1,'[1,1]');
+insert into m values (2,'[1,2,3]');
+  22000: different vector dimensions 2 and 3
+insert into m values (2,null);
+insert into m values (3,'[1,2,3]');
+  22000: different vector dimensions 2 and 3
+insert into m values (4,'[1,1]');
+  23505: duplicate key value violates unique constraint "m_w"
+  detail: Key (w)=([1,1]) already exists.
+insert into m values (5,'[1,1.5]') on conflict (w) do nothing;
+insert into m values (5,'[1,1.5]') on conflict (w) do update set id=99;
+update m set w='[1,1,1]' where id=1;
+  22000: different vector dimensions 2 and 3
+update m set w='[1,3]' where id=1;
+select * from m order by 1;
+  1 | [1,3]
+  2 | NULL
+  99 | [1,1.5]
+create index on m(id, w);
+drop table if exists m1;
+create table m1 (w vector);
+insert into m1 values ('[1]'),('[1,2]');
+create index on m1(w);
+  22000: different vector dimensions 1 and 2
+select * from m1 order by w;
+  22000: different vector dimensions 1 and 2
+select distinct w from m1;
+  22000: different vector dimensions 1 and 2
+select w from m1 group by w;
+  22000: different vector dimensions 1 and 2
+select max(w::text) from m1;
+  [1]
+create table m2 (v vector(2) primary key, x int, unique(x, v));
+insert into m2 values ('[1,2]',1),('[1,3]',1);
+insert into m2 values ('[1,2]',5);
+  23505: duplicate key value violates unique constraint "m2_pkey"
+  detail: Key (v)=([1,2]) already exists.
+insert into m2 values ('[-0,2]',5);
+insert into m2 values ('[0,2]',5);
+  23505: duplicate key value violates unique constraint "m2_pkey"
+  detail: Key (v)=([0,2]) already exists.
+insert into m2 values ('[0,2]',5) on conflict (v) do update set x=7 returning *;
+  [-0,2] | 7
+select * from m2 where v='[0,2]';
+  [-0,2] | 7
+select * from m2 order by v;
+  [-0,2] | 7
+  [1,2] | 1
+  [1,3] | 1
+delete from m2 where v='[1,3]';
+update m2 set x=8 where v='[1,2]';
+select * from m2 order by v desc;
+  [1,2] | 8
+  [-0,2] | 7
+-- The extension dropped, and in a schema of its own.
+drop access method hnsw;
+  2BP01: cannot drop access method hnsw because extension vector requires it
+  hint: You can drop extension vector instead.
+drop type vector;
+  2BP01: cannot drop type vector because extension vector requires it
+  hint: You can drop extension vector instead.
+drop extension vector;
+  2BP01: cannot drop extension vector because other objects depend on it
+  detail: column c of table t depends on type vector[]
+  detail: column b of table t depends on type vector
+  detail: column a of table t depends on type vector
+  detail: column z of table t2 depends on type vector
+  detail: column w of table t2 depends on type vector
+  detail: column v of table t2 depends on type vector
+  detail: function nearest(vector,integer) depends on type vector
+  detail: function pf(vector) depends on type vector
+  detail: column v of table t3 depends on type vector
+  detail: column v of composite type cv depends on type vector
+  detail: column v of table t4 depends on type vector
+  detail: function pf2(vector) depends on type vector
+  detail: function pf3(vector) depends on type vector
+  detail: function pf4(vector) depends on type vector
+  detail: function pf5(vector) depends on type vector
+  detail: function pf6(vector) depends on type vector
+  detail: column w of table m depends on type vector
+  detail: column w of table m1 depends on type vector
+  detail: column v of table m2 depends on type vector
+  detail: type dv depends on function vector_send(vector)
+  detail: view vv depends on operator <->(vector,vector)
+  detail: column g of table t4 depends on operator <->(vector,vector)
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+drop function nearest;
+drop function pf;
+drop view vv;
+drop extension vector cascade;
+select '[1]'::vector;
+  42704: type "vector" does not exist
+  position: 15
+select '[1]' <-> '[2]';
+  42725: operator is not unique: unknown <-> unknown
+  hint: Could not choose a best candidate operator. You might need to add explicit type casts.
+  position: 14
+select amname from pg_am order by 1;
+  brin
+  btree
+  gin
+  gist
+  hash
+  heap
+  spgist
+create table t5 (v vector(3));
+  42704: type "vector" does not exist
+  position: 20
+create schema ext;
+create extension vector schema ext;
+select '[1]'::vector;
+  42704: type "vector" does not exist
+  position: 15
+select '[1]'::ext.vector;
+  [1]
+select '[1]'::ext.vector <-> '[2]';
+  42883: operator does not exist: ext.vector <-> unknown
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+  position: 26
+select '[1]'::ext.vector operator(ext.<->) '[2]';
+  1
+create table t5 (v ext.vector(3));
+set search_path=public,ext;
+select '[1]'::vector <-> '[2]';
+  1
+insert into t5 values ('[1,2,3]');
+select v <-> '[1,1,1]' from t5;
+  2.23606797749979
+select avg(v), pg_typeof(avg(v)) from t5;
+  [1,2,3] | vector
+alter extension vector set schema public;
+select v <-> '[1,1,1]' from t5;
+  2.23606797749979
+drop schema ext cascade;
+select v from t5;
+  [1,2,3]

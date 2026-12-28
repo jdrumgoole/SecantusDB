@@ -2663,6 +2663,14 @@ impl<'p, 'a, 'q> Deparser<'p, 'a, 'q> {
             (b, Datum::ByRef(bytes)) if cat.element_type(b) != 0 => {
                 self.array_out(cat.element_type(b), bytes)
             }
+            (b, Datum::ByRef(bytes))
+                if bytes.len() > 8
+                    && cat
+                        .type_row(b)
+                        .is_some_and(|r| crate::vector::is_vector_type(&r.name)) =>
+            {
+                Ok(crate::vector::text(&bytes[8..]))
+            }
             (b, _) => unsupported(format!(
                 "printing a constant of type {}",
                 cat.format_type_be(b)

@@ -25,6 +25,8 @@
 #                        (P1 of tasks/rust-pgserver-plan.md). Pure Rust, no WT:
 #                        the on-disk catalog format is a compatibility contract
 #                        shared with the Python server, pinned by golden vectors.
+#   * secantus-vector  — distance kernels and the HNSW / IVFFlat index algorithms
+#                        over a storage trait, for both servers. Pure Rust.
 #   * secantus-pgplan  — PostgreSQL parse tree (libpg_query) lowered to the MQL
 #                        filters secantus-core already evaluates. Pure Rust.
 #   * secantus-bench   — the three-droplet DigitalOcean benchmark harness
@@ -41,6 +43,8 @@ resolver = "2"
 members = [
     "secantus-core",
     "secantus-icu",
+    # Vector distances and the HNSW / IVFFlat algorithms, for both servers.
+    "secantus-vector",
     # mongo's snappy and zstd, for WiredTiger's builtin compressors.
     "secantus-compressors",
     "secantus-core-py",

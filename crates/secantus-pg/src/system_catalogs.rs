@@ -98,6 +98,7 @@ const EXTENSIONS: &[(&str, bool, bool, bool, Option<&str>)] = &[
     ("pgcrypto", true, true, true, None),
     ("plpgsql", true, true, false, Some("pg_catalog")),
     ("postgis", true, false, false, None),
+    ("vector", true, false, true, None),
 ];
 
 /// PostgreSQL's `LOBLKSIZE`: a large object is stored in pages this long.

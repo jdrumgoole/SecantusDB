@@ -166,6 +166,12 @@ pub(crate) fn type_input(a: &Analyzer<'_>, t: Oid, s: &str, typmod: i32) -> R<Da
                 if row.len == -1 && row.subscript == F_ARRAY_SUBSCRIPT_HANDLER && row.elem != 0 {
                     return array_in(a, s, row.elem);
                 }
+                if crate::vector::is_vector_type(&row.name) {
+                    return match crate::vector::parse(s, typmod) {
+                        Ok(v) => Ok(varlena(&crate::vector::varlena(&v))),
+                        Err(e) => Err(AnalysisError::new(e.to_string())),
+                    };
+                }
             }
             unsupported(format!("a literal of type {t} in a stored rule"))
         }

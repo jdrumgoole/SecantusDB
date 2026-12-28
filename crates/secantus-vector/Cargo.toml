@@ -1,0 +1,16 @@
+[package]
+name = "secantus-vector"
+version = "0.5.3-beta.200"
+edition = "2021"
+description = "Vector distance kernels and the HNSW and IVFFlat index algorithms of SecantusDB's servers, over a storage trait. Internal to SecantusDB: no semver promise."
+license = "Apache-2.0 AND PostgreSQL"
+repository = "https://github.com/jdrumgoole/SecantusDB"
+rust-version = "1.98"
+readme = "README.md"
+keywords = ["vector", "hnsw", "ivfflat", "simd", "search"]
+categories = ["algorithms", "database-implementations"]
+
+[lib]
+name = "secantus_vector"
+
+[dependencies]

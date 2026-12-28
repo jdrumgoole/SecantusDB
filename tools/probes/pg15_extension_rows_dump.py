@@ -15,6 +15,11 @@ moved to one of its own.
         "host=127.0.0.1 port=5499 user=postgres"
 
 Needs a PostgreSQL 15.19 it may create and drop a scratch database on.
+
+``vector`` is no contrib module: its rows come from a server with pgvector
+0.6.0 (its script makes the same rows on 15 and 16), which a second argument
+names. Without it the block already in the file is kept; with ``-`` for the
+first, the others are.
 """
 
 from __future__ import annotations
@@ -27,6 +32,8 @@ import psycopg
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 EXTENSIONS = ["citext", "hstore", "pg_trgm", "pgcrypto", "btree_gin", "btree_gist"]
+
+VECTOR_VERSION = "0.6.0"
 
 # The member rows of each catalog, as the WHERE over it: `members` is the
 # extension's own objects (pg_depend deptype 'e').
@@ -44,25 +51,30 @@ CATALOGS = {
     " where classid = 'pg_opfamily'::regclass)",
 }
 
+# Only `vector` makes access methods.
+ACCESS_METHODS = {
+    "pg_am": "oid in (select objid from members where classid = 'pg_am'::regclass)",
+}
+
 
 def escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
 
 
-def main(dsn: str) -> None:
+def dump(dsn: str, version: str, extensions: list[str], catalogs: dict[str, str]) -> str:
+    out = []
     with psycopg.connect(dsn + " dbname=postgres", autocommit=True) as admin:
-        version = admin.execute("show server_version").fetchone()[0]
-        if version.split()[0] != "15.19":
-            raise SystemExit(f"need PostgreSQL 15.19, connected to {version}")
-        out = []
-        for ext in EXTENSIONS:
+        found = admin.execute("show server_version").fetchone()[0]
+        if version and found.split()[0] != version:
+            raise SystemExit(f"need PostgreSQL {version}, connected to {found}")
+        for ext in extensions:
             admin.execute("drop database if exists rp105_dump")
             admin.execute("create database rp105_dump")
             try:
                 with psycopg.connect(dsn + " dbname=rp105_dump", autocommit=True) as conn:
                     conn.execute(f"create extension {ext}")
                     out.append(f"\\extension {ext}\n")
-                    for catalog, where in CATALOGS.items():
+                    for catalog, where in catalogs.items():
                         columns = conn.execute(
                             "select case when atttypid::regtype::text like 'reg%%'"
                             " then quote_ident(attname) || '::oid'"
@@ -107,8 +119,24 @@ def main(dsn: str) -> None:
                         )
             finally:
                 admin.execute("drop database if exists rp105_dump")
-        (ROOT / "crates/secantus-pg/src/pg15_extension_rows.txt").write_text("".join(out))
+    return "".join(out)
+
+
+def main(dsn: str, vector_dsn: str | None = None) -> None:
+    path = ROOT / "crates/secantus-pg/src/pg15_extension_rows.txt"
+    contrib, mark, vector = path.read_text().partition("\\extension vector\n")
+    if dsn != "-":
+        contrib = dump(dsn, "15.19", EXTENSIONS, CATALOGS)
+    if vector_dsn is not None:
+        with psycopg.connect(vector_dsn + " dbname=postgres") as conn:
+            offered = conn.execute(
+                "select default_version from pg_available_extensions where name = 'vector'"
+            ).fetchone()
+        if offered != (VECTOR_VERSION,):
+            raise SystemExit(f"need pgvector {VECTOR_VERSION}, found {offered}")
+        mark, vector = "", dump(vector_dsn, "", ["vector"], {**CATALOGS, **ACCESS_METHODS})
+    path.write_text(contrib + mark + vector)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

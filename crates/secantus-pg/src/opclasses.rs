@@ -248,7 +248,11 @@ impl PgHandler {
 
     /// The database's classes, as the planner reads them.
     pub(crate) fn user_opclasses(&self) -> Vec<OpClass> {
-        self.opclass_docs().iter().map(class_of_doc).collect()
+        self.opclass_docs()
+            .iter()
+            .map(class_of_doc)
+            .chain(self.extension_opclasses())
+            .collect()
     }
 
     fn publish_opclasses(&self) {

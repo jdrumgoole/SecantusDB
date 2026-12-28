@@ -649,7 +649,7 @@ impl PgHandler {
             return Err(e);
         }
         let sorted =
-            sorted.map_err(|e| PgHandler::user_error("XX000", format!("could not sort: {e}")))?;
+            sorted.map_err(crate::external_sort::error)?;
         Ok(self.sorted_stream(sorted))
     }
 
@@ -673,7 +673,7 @@ impl PgHandler {
                     }
                     sorted
                         .next_batch()
-                        .map_err(|e| PgHandler::user_error("XX000", e))
+                        .map_err(crate::external_sort::error)
                 });
                 match out {
                     Ok(docs) if docs.is_empty() => None,
@@ -1060,7 +1060,7 @@ impl BlockScan {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .next_batch()
-            .map_err(|e| PgHandler::user_error("XX000", e))?;
+            .map_err(crate::external_sort::error)?;
         if ctid_order_only(&self.order) {
             if let Some(n) = self.left.as_mut() {
                 *n = n.saturating_sub(docs.len());
@@ -1125,7 +1125,7 @@ impl BlockScan {
                 return Err(e);
             }
             let sorted = sorted
-                .map_err(|e| PgHandler::user_error("XX000", format!("could not sort: {e}")))?;
+                .map_err(crate::external_sort::error)?;
             self.sorted = Some(Arc::new(Mutex::new(sorted)));
         }
         Ok(())

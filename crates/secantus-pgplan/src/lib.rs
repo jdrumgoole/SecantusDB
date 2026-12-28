@@ -253,6 +253,7 @@ pub mod scalar;
 pub mod snapshots;
 pub mod user_agg;
 pub mod user_ops;
+pub mod vector;
 pub mod view_deps;
 pub mod view_dml;
 pub mod xml;
@@ -5123,6 +5124,8 @@ fn extension_of_function(name: &str) -> Option<&'static str> {
         .any(|(n, _, _)| *n == name)
     {
         Some("citext")
+    } else if vector::FUNCTIONS.contains(&name) {
+        Some("vector")
     } else {
         scalar::extension_of_scalar(name)
     }
@@ -5136,9 +5139,11 @@ fn refuse_invisible_extension_functions(node: &N) -> Result<()> {
     // A walk of the whole statement, so only when an extension that brings
     // functions is installed -- and a cancellation point first, as between
     // every pass (a 200,000-item `IN` list walks for a while).
-    if !["pg_trgm", "pgcrypto", "hstore", "postgis", "citext"]
-        .iter()
-        .any(|e| extension_installed(e))
+    if ![
+        "pg_trgm", "pgcrypto", "hstore", "postgis", "citext", "vector",
+    ]
+    .iter()
+    .any(|e| extension_installed(e))
     {
         return Ok(());
     }
@@ -8148,6 +8153,7 @@ fn plan_node(
                 // `BuildDescForRelation` looks the type up (`typenameTypeIdAndMod`)
                 // and refuses a shell, with no position (RP-1869).
                 refuse_shell_type(tn)?;
+                check_typmod(tn)?;
                 fields.push((cd.colname.clone(), type_name_of(tn)));
                 typmods.push(declared_typmod(tn));
                 // `DefineCompositeType` builds the descriptor with
@@ -10490,10 +10496,30 @@ fn typmod_ival(node: &pg_query::protobuf::Node) -> Option<i32> {
     }
 }
 
+/// The error of a type name's modifier its type refuses (`typmodin`), at
+/// the type name.
+fn check_typmod(tn: &pg_query::protobuf::TypeName) -> Result<()> {
+    match typmod_error(tn) {
+        Some(e) => {
+            set_error_location(tn.location);
+            Err(e)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Why a type name's modifier is refused, when it is.
+pub(crate) fn typmod_error(tn: &pg_query::protobuf::TypeName) -> Option<Error> {
+    if tn.typmods.is_empty() {
+        return None;
+    }
+    numeric_typmod_error(tn).or_else(|| vector::typmod_of(tn).and_then(std::result::Result::err))
+}
+
 /// `numerictypmodin`'s checks on a `numeric(p[,s])` type name, made when the
 /// name is read (`typenameTypeMod`), so a cast refuses before any value is
 /// seen (`null::numeric(0)` too): 22023 at the type name.
-pub(crate) fn numeric_typmod_error(tn: &pg_query::protobuf::TypeName) -> Option<Error> {
+fn numeric_typmod_error(tn: &pg_query::protobuf::TypeName) -> Option<Error> {
     if tn.typmods.is_empty()
         || !matches!(
             type_name(&tn.names).to_ascii_lowercase().as_str(),
@@ -10545,6 +10571,11 @@ fn declared_typmod_uncached(tn: &pg_query::protobuf::TypeName) -> i32 {
     // A modifier we could not read as an integer means no faithful typmod.
     if mods.len() != tn.typmods.len() {
         return -1;
+    }
+    // vector(n): the dimensions. A modifier it refuses is raised where the
+    // type name is looked up (`typmod_error`).
+    if let Some(n) = vector::typmod_of(tn) {
+        return n.unwrap_or(-1);
     }
     match type_name(&tn.names).to_ascii_lowercase().as_str() {
         // numeric(p,s): ((p << 16) | (s & 0x7FF)) + VARHDRSZ; bare precision
@@ -10956,6 +10987,9 @@ fn assignment_pathway(source: &str, target: &str) -> bool {
     if let Some(cast) = user_casts::find(source, target) {
         return matches!(cast.context, 'a' | 'i');
     }
+    if let Some(context) = user_casts::extension_cast_context(s, t) {
+        return matches!(context, 'a' | 'i');
+    }
     if t != OIDVECTOROID && t != INT2VECTOROID {
         if let (Some(te), Some(se)) = (array_element_type(target), array_element_type(source)) {
             if assignment_pathway(se, te) {
@@ -11010,6 +11044,13 @@ pub fn plpgsql_assigns_via_io(source: &str, target: &str) -> bool {
     };
     if s == t {
         return false;
+    }
+    let of_vector = [&s, &t].map(|n| vector::is_vector_type(n.trim_end_matches("[]")));
+    if of_vector != [false, false] {
+        let text = pgtypes::oid_of_name(&s).is_some_and(|o| {
+            matches!(funcsig::category_of_oid(o), Some('S' | 'P' | 'X') | None)
+        });
+        return !text && !assignment_pathway(&s, &t);
     }
     let (Some(so), Some(to)) = (pgtypes::oid_of_name(&s), pgtypes::oid_of_name(&t)) else {
         return false;
@@ -11528,6 +11569,7 @@ fn plan_alter_action(
             // (RP-1869).
             if let Some(tn) = cd.type_name.as_ref() {
                 refuse_shell_type(tn)?;
+                check_typmod(tn)?;
             }
             // `USING <expr>` computes the new value from the row instead of
             // casting the old one, so the automatic-cast rule does not apply.
@@ -12126,6 +12168,9 @@ fn plan_added_column(
         (None, None) => declared.clone(),
     };
     let ty = normalize_serial(&base);
+    if let Some(tn) = cd.type_name.as_ref() {
+        check_typmod(tn)?;
+    }
     let mut column = Column::new(&cd.colname, &ty, false);
     // A serial column draws from `<table>_<column>_seq` (the executor picks
     // a free name if that one is taken) and numbers the existing rows.
@@ -13502,6 +13547,35 @@ fn index_operator_class(
     let ty = pg_type.to_ascii_lowercase();
     let array = ty.ends_with("[]");
     let range = ty.ends_with("range") || ty.ends_with("multirange");
+    // `vector`'s classes are the extension's, as `pg_opclass` lists them,
+    // and its access methods have no others.
+    if vector::is_vector_type(&ty) || matches!(method, "hnsw" | "ivfflat") {
+        let default = misc_alter::extension_default_opclass(method, &ty);
+        return match (explicit, default) {
+            (None, Some(_)) => Ok(String::new()),
+            (None, None) => Err(Error::Sqlstate(
+                "42704",
+                format!(
+                    "data type {} has no default operator class for access method \"{method}\"\n\
+                     Hint: You must specify an operator class for the index or define a default \
+                     operator class for the data type.",
+                    display_type(pg_type)
+                ),
+            )),
+            (Some(_), _) => match misc_alter::explicit_opclass(method, parts, pg_type) {
+                Some(c) if c.default => Ok(String::new()),
+                Some(c) if misc_alter::opclass_visible(&c) => {
+                    Ok(format!(" {}", scalar::quote_identifier(&c.name)))
+                }
+                Some(c) => Ok(format!(
+                    " {}.{}",
+                    scalar::quote_identifier(&c.schema),
+                    scalar::quote_identifier(&c.name)
+                )),
+                None => Err(no_such_opclass(parts, method, pg_type)),
+            },
+        };
+    }
     // The built-in types btree / hash have no default class for (15.19,
     // measured over every `pg_catalog` base type).
     const NO_BTREE: &[&str] = &[
@@ -13948,6 +14022,14 @@ fn plan_create_index(
                 ));
                 any_expression = true;
             }
+            // A `vector`'s bytes order as numbers do only through its key.
+            None if vector::is_vector_type(&column.pg_type) => {
+                expressions.push(format!(
+                    "__vector_sortkey({})",
+                    scalar::quote_identifier(&e.name)
+                ));
+                any_expression = true;
+            }
             // SQL text, planned as an expression: `"Big Y"`, not `Big Y`.
             None => expressions.push(scalar::quote_identifier(&e.name)),
         }
@@ -13998,6 +14080,12 @@ fn plan_create_index(
             (filter, Some(sql))
         }
     };
+    // pgvector's own access methods.
+    if matches!(method.as_str(), "hnsw" | "ivfflat") {
+        return Err(Error::FeatureNotSupported(format!(
+            "indexes of access method \"{method}\" are not supported yet"
+        )));
+    }
     let name = (!i.idxname.is_empty()).then(|| i.idxname.clone());
     Ok(Statement::CreateIndex(CreateIndex {
         name,
@@ -16398,6 +16486,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                 }
                 if let Some(tn) = cd.type_name.as_ref() {
                     refuse_shell_column_type(tn)?;
+                    check_typmod(tn)?;
                 }
                 // Through a domain over a domain to the innermost base and
                 // its modifier (`getBaseTypeAndTypmod`): a `dc3n` over `dc3
@@ -18802,6 +18891,20 @@ fn assignable(column: &Column, from: &str, what: &str) -> Result<()> {
         && !matches!(from.as_str(), "unknown" | "record")
         && !is_string_type(to)
         && !is_string_type(&from);
+    // `pg_cast`: `vector` is assigned from its four arrays, and to `real[]`.
+    if vector::is_vector_type(&from) != vector::is_vector_type(to) {
+        let takes = from == "unknown"
+            || is_string_type(to)
+            || vector::assignable_array(&from)
+            || matches!(to, "float4[]" | "real[]");
+        if takes {
+            return Ok(());
+        }
+        return Err(Error::DatatypeMismatch(format!(
+            "column \"{}\" is of type {to_s} but {what} is of type {from_s}",
+            column.name
+        )));
+    }
     let allowed = !composite_mismatch
         && (from_s == to_s
             || from == "unknown"
@@ -18929,6 +19032,7 @@ pub fn avg_result_type(source: Option<&str>) -> &'static str {
     match source {
         Some("float4" | "real" | "float8" | "double precision") => "float8",
         Some("interval") => "interval",
+        Some(t) if vector::is_vector_type(t) => vector::type_ref(),
         _ => "numeric",
     }
 }
@@ -19063,6 +19167,7 @@ pub fn sum_result_type(source: Option<&str>) -> &'static str {
         Some("numeric" | "decimal" | "int8" | "bigint") => "numeric",
         Some("money") => "money",
         Some("interval") => "interval",
+        Some(t) if vector::is_vector_type(t) => vector::type_ref(),
         _ => "int8",
     }
 }
@@ -23238,6 +23343,10 @@ pub(crate) fn typmod_array_cast(value: Bson, element: &str, typmod: i32) -> Resu
 
 /// [`fit_to_column`] over a bare type and modifier.
 pub(crate) fn fit_length(v: Bson, pg_type: &str, typmod: i32) -> Result<Bson> {
+    if typmod > 0 && vector::is_vector(&v) {
+        vector::check_typmod(&v, typmod)?;
+        return Ok(v);
+    }
     if bits::is_bit_type(pg_type) {
         if let Bson::String(text) = &v {
             let n = usize::try_from(typmod).ok();
@@ -29987,6 +30096,7 @@ fn length_typmods(base: &str, typmod: i32) -> Vec<pg_query::protobuf::Node> {
             vec![packed >> 16, scale]
         }
         "time" | "timetz" | "timestamp" | "timestamptz" if typmod >= 0 => vec![typmod],
+        t if typmod >= 1 && vector::is_vector_type(t) => vec![typmod],
         _ => Vec::new(),
     };
     mods.into_iter()
@@ -37964,6 +38074,12 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
             {
                 return "text".to_string();
             }
+            if vector::in_use() && e.lexpr.is_some() {
+                let (l, r) = (lt().map(String::as_str), rt().map(String::as_str));
+                if let Some(t) = vector::static_operator_type(op, l, r) {
+                    return t.to_string();
+                }
+            }
             if let (Some(lt), Some(rt)) = (lt(), rt()) {
                 if let Some(t) = range_ops::result_type(op, lt, rt) {
                     return t;
@@ -38714,7 +38830,7 @@ fn to_common_type(v: Bson, ty: &str) -> Result<Bson> {
         && !is_string_type(ty)
         && !matches!(ty, "unknown" | "\"char\"")
         && !ty.ends_with("[]")
-        && pgtypes::oid_of_name(ty).is_some()
+        && (pgtypes::oid_of_name(ty).is_some() || vector::is_vector_type(ty))
     {
         return cast_value(v, ty);
     }
@@ -38830,6 +38946,7 @@ pub(crate) fn inferred_type(v: &Bson) -> &'static str {
             Some(Bson::Double(_)) => "float8[]",
             Some(Bson::Decimal128(_)) => "numeric[]",
             Some(Bson::Boolean(_)) => "bool[]",
+            Some(v @ Bson::Binary(_)) if vector::is_vector(v) => vector::array_type_ref(),
             Some(Bson::Binary(_)) => "bytea[]",
             Some(inner @ Bson::Array(_)) => inferred_type(inner),
             Some(other) if geo::is_box(other) => "box[]",
@@ -38850,6 +38967,7 @@ pub(crate) fn inferred_type(v: &Bson) -> &'static str {
         // BINARY-format `set_byte(...)` result hit the text encoder ("cannot
         // send this value as a binary text") while the same query in text
         // format rendered `\x..` under oid 17.
+        v @ Bson::Binary(_) if vector::is_vector(v) => vector::type_ref(),
         Bson::Binary(_) => "bytea",
         other if geo::is_box(other) => "box",
         other if geom::is_geom(other) => geom::from_bson(other).map_or("text", |g| g.type_name()),
@@ -39994,6 +40112,7 @@ fn plan_const_target(
                         || snapshots::result_type(&name).is_some()
                         || geom::result_type(&name).is_some()
                         || pgcrypto::result_type(&name).is_some()
+                        || vector::result_type(&name).is_some()
                         || (trgm::is_function(&name) && trgm::result_type(&name).is_some())
                         || jsonpath::is_function(&name)
                     {
@@ -43768,6 +43887,8 @@ pub enum ExtensionType {
     Hstore,
     /// PostGIS's `geometry`.
     Geometry,
+    /// pgvector's `vector`.
+    Vector,
 }
 
 impl ExtensionType {
@@ -43776,6 +43897,7 @@ impl ExtensionType {
         match self {
             ExtensionType::Hstore => "hstore",
             ExtensionType::Geometry => "geometry",
+            ExtensionType::Vector => "vector",
         }
     }
 
@@ -43783,6 +43905,7 @@ impl ExtensionType {
         match name {
             "hstore" => Some(ExtensionType::Hstore),
             "geometry" => Some(ExtensionType::Geometry),
+            "vector" => Some(ExtensionType::Vector),
             _ => None,
         }
     }
@@ -43856,12 +43979,13 @@ pub fn extension_type(name: &str) -> Option<ExtensionType> {
     ExtensionType::from_name(registered.rsplit('.').next().unwrap_or(&registered))
 }
 
-/// An extension type's input function: any accepted text form to the
-/// canonical text this server stores.
-pub fn extension_canonical(ty: ExtensionType, text: &str) -> Result<String> {
+/// An extension type's input function: any accepted text form to the value
+/// this server stores, which is canonical text or, for `vector`, its floats.
+pub fn extension_canonical(ty: ExtensionType, text: &str) -> Result<Bson> {
     match ty {
-        ExtensionType::Hstore => hstore::canonical(text),
-        ExtensionType::Geometry => geometry::canonical(text),
+        ExtensionType::Hstore => hstore::canonical(text).map(Bson::String),
+        ExtensionType::Geometry => geometry::canonical(text).map(Bson::String),
+        ExtensionType::Vector => vector::parse(text, -1),
     }
 }
 
@@ -45968,6 +46092,7 @@ fn render_array_element(v: &Bson) -> String {
         // The other geometric types' commas ARE the delimiter, so their text
         // is quoted below: `{"(1,2)","(3,4)"}`.
         _ if geom::is_geom(v) => geom::text(&geom::from_bson(v).expect("checked")),
+        _ if vector::is_vector(v) => vector::text(vector::data(v).unwrap_or_default()),
         // A bytea element renders as its `\x…` hex, then the array-quoting
         // below wraps and escapes it (`"\\x01"`), matching PostgreSQL.
         Bson::Binary(b) => bytea::render_hex(&b.bytes),
@@ -46388,9 +46513,17 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
             // An extension's type parses the text and stores its canonical
             // form, which is what its output function prints.
             Bson::String(text) => match extension_type(&name) {
-                Some(ext) => extension_canonical(ext, &text).map(Bson::String),
+                Some(ext) => extension_canonical(ext, &text),
                 None => Ok(Bson::String(text)),
             },
+            v if extension_type(&name) == Some(ExtensionType::Vector) => {
+                if vector::is_vector(&v) {
+                    return Ok(v);
+                }
+                // An array whose elements say what they are; a cast that
+                // knows the array's type is `vector::cast`.
+                vector::from_value(&v)
+            }
             // citext 1.6 casts a boolean through `text(boolean)`.
             Bson::Boolean(b) if collation::is_citext_type(&name) => Ok(Bson::String(b.to_string())),
             other => Err(Error::CannotCoerce(format!(
@@ -46447,6 +46580,16 @@ fn cast_value_inner(value: Bson, target: &str) -> Result<Bson> {
     }
     // A stored `bytea` (Bson::Binary) renders to text as its `\x…` hex form and
     // is a no-op cast to itself; other targets fall through to the usual error.
+    if let Some(d) = vector::data(&value) {
+        return match target {
+            t if is_string_type(t) => Ok(Bson::String(vector::text(d))),
+            "float4[]" | "real[]" => Ok(vector::to_array(d)),
+            _ => Err(Error::CannotCoerce(format!(
+                "cannot cast type vector to {}",
+                display_type(target)
+            ))),
+        };
+    }
     if let Bson::Binary(b) = &value {
         match target {
             "text" | "varchar" | "bpchar" | "name" => {
@@ -47836,6 +47979,9 @@ pub fn catalog_param_types_opt(
                         let known_left = matches!(l, Some(N::ColumnRef(_)));
                         let ty = named_column_type(c).and_then(|t| match op {
                             Some("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") | None => Some(t),
+                            Some(op) if vector::is_vector_type(&t) && vector::has_operator(op) => {
+                                Some(t)
+                            }
                             Some(op) => crate::funcsig::unknown_operand_type(op, &t, known_left),
                         });
                         if let Some(slot @ None) = i.and_then(|i| inferred.get_mut(i)) {
@@ -47876,10 +48022,32 @@ pub fn catalog_param_types_opt(
                             _ => None,
                         };
                         let resolved = other_type.zip(opname).and_then(|(t, op)| {
+                            if vector::is_vector_type(&t) && vector::has_operator(op) {
+                                return Some(t);
+                            }
                             crate::funcsig::unknown_operand_type(op, &t, known_left)
                         });
                         if let (Some(slot @ None), Some(t)) = (inferred.get_mut(i), resolved) {
                             *slot = Some(t);
+                        }
+                    }
+                }
+                // The extension's functions: each has one parameter list, or
+                // none an unknown argument picks out.
+                pg_query::NodeRef::FuncCall(f) => {
+                    let Some(name) = func_name(f).filter(|n| vector::is_function(n)) else {
+                        continue;
+                    };
+                    let Some(([params], _)) = vector::signatures(&name) else {
+                        continue;
+                    };
+                    for (a, ty) in f.args.iter().zip(params.iter()) {
+                        if let Some(slot @ None) = param_index(a).and_then(|i| inferred.get_mut(i))
+                        {
+                            *slot = Some(match *ty {
+                                "vector" => vector::type_ref().to_string(),
+                                ty => ty.to_string(),
+                            });
                         }
                     }
                 }
@@ -50692,6 +50860,7 @@ fn array_cmp(a: &Bson, b: &Bson) -> Option<std::cmp::Ordering> {
 pub(crate) fn compare_constants(a: &Bson, b: &Bson) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Bson::String(x), Bson::String(y)) => Some(x.cmp(y)),
+        (x, y) if vector::is_vector(x) && vector::is_vector(y) => vector::order(x, y),
         // `bytea` orders by UNSIGNED byte value, lexicographically -- exactly
         // what `Vec<u8>` gives -- so `'\\x01' < '\\x02'` and a prefix sorts first.
         (Bson::Binary(x), Bson::Binary(y)) => Some(x.bytes.cmp(&y.bytes)),
@@ -53643,16 +53812,19 @@ fn const_value_inner(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result
                 if is_json_input_error(e) {
                     set_error_location(at);
                 }
+                let target = tc.type_name.as_ref().map(type_name_of).unwrap_or_default();
+                let element = target.trim_end_matches("[]");
+                // `vector_in`'s errors; the modifier's cast comes after.
+                if vector::is_vector_type(element)
+                    && !e.to_string().starts_with("expected ")
+                {
+                    set_error_location(at);
+                }
                 // `jsonpath_in` quotes none of its input either, and every
                 // error a literal read as a jsonpath (or an array of them)
                 // raises is that input function's, at the literal
                 // (`'$ ?? x'::jsonpath` is 42601 at 8 on 15.20, RP-1236).
-                if tc
-                    .type_name
-                    .as_ref()
-                    .map(type_name_of)
-                    .is_some_and(|t| t.trim_end_matches("[]") == "jsonpath")
-                {
+                if element == "jsonpath" {
                     set_error_location(at);
                 }
             }
@@ -53902,6 +54074,13 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     "cannot cast type {source} to {}",
                     display_type(&target)
                 )));
+            }
+        }
+        if vector::in_use() {
+            let untyped = optype::is_untyped_literal(arg);
+            let typmod = tc.type_name.as_ref().map_or(-1, declared_typmod);
+            if let Some(out) = vector::cast(&value, &arg_type, &target, typmod, untyped) {
+                return out;
             }
         }
         // A user cast (`CREATE CAST`) between the operand's type and the
@@ -55871,6 +56050,13 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 _ => return Err(Error::Unsupported(format!("unary {op}"))),
             },
         };
+        // Two vectors, or one beside an untyped literal: the extension's
+        // operators, by the values alone.
+        if vector::in_use() && e.lexpr.is_some() {
+            if let Some(out) = vector::operator(&op, &lhs, &rhs) {
+                return out;
+            }
+        }
         // A user BASE type has no operators unless someone defined them,
         // which this server cannot: `'a'::t = 'a'::t` is 42883 on
         // PostgreSQL, not a comparison of the carried text.
@@ -56819,6 +57005,21 @@ fn array_compare_is_per_row(def: &TableDef, field: &str) -> Result<()> {
     }
 }
 
+/// A `vector` column compared with anything is compared per row: its stored
+/// bytes order neither as its elements do nor a negative zero as a zero.
+fn vector_compare_is_per_row(e: &AExpr, def: &TableDef) -> Result<()> {
+    let vector = |n: Option<&pg_query::protobuf::Node>| {
+        matches!(n.and_then(|n| n.node.as_ref()), Some(N::ColumnRef(c))
+            if column_ref_name(c)
+                .and_then(|name| def.column(&name))
+                .is_some_and(|c| vector::is_vector_type(&c.pg_type)))
+    };
+    if vector::in_use() && (vector(e.lexpr.as_deref()) || vector(e.rexpr.as_deref())) {
+        return Err(Error::Unsupported("a vector comparison".into()));
+    }
+    Ok(())
+}
+
 thread_local! {
     /// Set while EXPLAIN lowers a WHERE for its estimate only: an array
     /// column's comparison with a constant lowers to the filter the
@@ -57571,6 +57772,7 @@ fn lower_aexpr(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
         return Err(err);
     }
     composite_compare_is_per_row(e, def, params)?;
+    vector_compare_is_per_row(e, def)?;
     // Named enum, never the wire integer. Written against the integers first,
     // this had `Op = 0` (it is 1, so every plain `=` was refused) and
     // `Between = 10` (it is 11, so BETWEEN silently ran the NOT BETWEEN arm and

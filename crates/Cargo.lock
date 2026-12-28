@@ -2390,6 +2390,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "secantus-vector"
+version = "0.5.3-beta.200"
+
+[[package]]
 name = "secantus-volume"
 version = "0.1.0-alpha.0"
 dependencies = [
