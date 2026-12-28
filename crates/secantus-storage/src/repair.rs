@@ -263,7 +263,7 @@ impl Storage {
             let cur = open_doc_cursor(&session, db, coll, None)?;
             cur.set_key_ssq(db, coll, recordid);
             cur.search()?;
-            let blob = cur.get_value_u()?.as_slice().to_vec();
+            let blob = cur.get_value_u()?.to_vec();
             cur.remove()?;
             self.sizes
                 .adjust(&session, db, coll, Delta::remove(cur.stored_len(&blob)));
