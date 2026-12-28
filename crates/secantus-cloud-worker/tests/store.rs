@@ -39,7 +39,7 @@ fn insert(storage: &Storage, from: i32, n: i32) {
 
 fn ids(storage: &Storage) -> Vec<i32> {
     let found = storage
-        .find("shop", "orders", &Document::new(), None, None)
+        .find_matching("shop", "orders", &Document::new())
         .unwrap();
     let mut out: Vec<i32> = found
         .iter()
@@ -51,6 +51,9 @@ fn ids(storage: &Storage) -> Vec<i32> {
         })
         .collect();
     out.sort_unstable();
+    // The size kept is the size there is, however the store came to be here.
+    let kept = storage.collection_sizes("shop", "orders").unwrap();
+    assert_eq!(kept.records, out.len() as i64);
     out
 }
 
