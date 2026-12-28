@@ -584,13 +584,21 @@ impl Connection {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Open a new session (thread-affine — open one per thread).
+    /// Open a new session (thread-affine — open one per thread). Inside a
+    /// [`TransactionScope`] it never waits for room in the cache.
     pub fn open_session(&self) -> Result<Session> {
         let open = unsafe { (*self.ptr).open_session }.unwrap();
         let mut sptr: *mut sys::WT_SESSION = ptr::null_mut();
-        check(unsafe { open(self.ptr, ptr::null_mut(), ptr::null(), &mut sptr) })?;
+        let ignores_cache = in_transaction_scope();
+        let config = if ignores_cache {
+            c"ignore_cache_size=true".as_ptr()
+        } else {
+            ptr::null()
+        };
+        check(unsafe { open(self.ptr, ptr::null_mut(), config, &mut sptr) })?;
         Ok(Session {
             ptr: sptr,
+            ignores_cache,
             cursor_config: None,
             flags: self.flags.clone(),
             in_txn: Cell::new(false),
@@ -651,6 +659,45 @@ impl Drop for Connection {
 // Session
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    /// How many [`TransactionScope`]s this thread is in.
+    static TRANSACTION_SCOPES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// This thread has a transaction running until this drops, so every session
+/// opened meanwhile is a second one.
+///
+/// WiredTiger makes a session that has no transaction wait, for as long as it
+/// takes, while the dirty content in the cache is over its trigger (20% of
+/// it). A transaction's own writes are dirty and cannot be written out before
+/// it ends. So a thread that waited on a second session, with its first
+/// transaction's writes over the trigger, waited for itself: a 15 MB insert
+/// never returned with a cache of 128 MB or less. A session opened in this
+/// scope is therefore given `ignore_cache_size`. An operation on mongod works
+/// on one session, which WiredTiger knows to be in a transaction.
+///
+/// It is the caller's to say, not [`Session::begin_transaction`]'s: a
+/// client's transaction is carried from thread to thread between statements.
+pub struct TransactionScope(std::marker::PhantomData<*const ()>);
+
+impl TransactionScope {
+    pub fn enter() -> Self {
+        TRANSACTION_SCOPES.with(|n| n.set(n.get() + 1));
+        TransactionScope(std::marker::PhantomData)
+    }
+}
+
+impl Drop for TransactionScope {
+    fn drop(&mut self) {
+        TRANSACTION_SCOPES.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// Is this thread in a [`TransactionScope`]?
+pub fn in_transaction_scope() -> bool {
+    TRANSACTION_SCOPES.with(|n| n.get() > 0)
+}
+
 /// What `WT_SESSION::get_last_error` reported after a failing call: the
 /// sub-level error (`WT_WRITE_CONFLICT`, `WT_OLDEST_FOR_EVICTION`,
 /// `WT_CACHE_OVERFLOW`, ...) and WiredTiger's message for it.
@@ -672,6 +719,8 @@ impl RollbackReason {
 /// Sessions are not `Sync` — keep one per thread.
 pub struct Session {
     ptr: *mut sys::WT_SESSION,
+    /// Opened inside a [`TransactionScope`].
+    ignores_cache: bool,
     /// Configuration added to every cursor this session opens (see
     /// [`Session::read_checkpoint`]).
     cursor_config: Option<String>,
@@ -1290,6 +1339,12 @@ impl Session {
             stats.txn_updates = 0;
         }
         Ok(Some(stats))
+    }
+
+    /// Whether it was opened inside a [`TransactionScope`], and so never
+    /// waits for room in the cache. Not one to keep for work outside.
+    pub fn ignores_cache(&self) -> bool {
+        self.ignores_cache
     }
 
     /// Whether the session can be handed to another operation as it stands:
