@@ -6429,6 +6429,10 @@ pub struct Storage {
     /// Idle autocommit sessions for [`Storage::op_session`]; see [`OpPool`].
     /// Closed in [`Storage::close`] with `txn_session_pool`, for its reason.
     op_pool: OpPool,
+    /// As `op_pool`, for an operation that has a transaction running on
+    /// another session: these never wait for room in the cache
+    /// ([`secantus_wt::TransactionScope`]).
+    nested_pool: OpPool,
     /// Per-collection write locks: CRUD on `(db, coll)` serialises here so
     /// writes to different collections run in parallel. Created on first
     /// reference; an entry only the map still holds is pruned once the map
@@ -9222,10 +9226,9 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.op_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        for pool in [&self.op_pool, &self.nested_pool] {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         // Stop the background oplog pruner first: it opens WT sessions, so it
         // must be gone before the connection closes below. A parked pruner
         // wakes on the notify; a mid-sweep one finishes its bounded sweep.
@@ -9359,10 +9362,9 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        self.op_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        for pool in [&self.op_pool, &self.nested_pool] {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         match first {
             Some(e) => Err(e),
             None => {
@@ -9729,6 +9731,7 @@ impl Storage {
             lock: Mutex::new(()),
             txn_session_pool: Mutex::new(Vec::new()),
             op_pool: Mutex::new(Vec::new()),
+            nested_pool: Mutex::new(Vec::new()),
             coll_locks: Mutex::new(CollLocks {
                 map: HashMap::new(),
                 prune_at: COLL_LOCKS_PRUNE_FLOOR,
@@ -10333,6 +10336,7 @@ impl Storage {
         );
         let _noted = op_observer::NotedScope::new();
         let begin = self.statement_begin_config();
+        let _in_txn = secantus_wt::TransactionScope::enter();
         session.begin_transaction(begin)?;
         match f() {
             Ok(v) => {
@@ -14245,7 +14249,12 @@ impl Storage {
     /// has installed: a read of the committed catalog.
     fn pooled_session(&self) -> Result<OpSession<'_>> {
         {
-            let idle = self.op_pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let pool = if secantus_wt::in_transaction_scope() {
+                &self.nested_pool
+            } else {
+                &self.op_pool
+            };
+            let idle = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let session = match idle {
                 Some((session, stale)) => {
                     // Counted while no operation was: not this one's.
@@ -14256,7 +14265,7 @@ impl Storage {
                 }
                 None => self.conn.open_session()?,
             };
-            Ok(OpSession::Pooled(Some(session), &self.op_pool))
+            Ok(OpSession::Pooled(Some(session), pool))
         }
     }
 
@@ -14308,11 +14317,16 @@ impl Storage {
     /// Open a dedicated WT session for a new multi-document transaction. The WT
     /// `begin_transaction` is deferred to the first `with_user_transaction`.
     pub fn begin_user_transaction(&self) -> Result<UserTransactionHandle> {
-        let pooled = self
-            .txn_session_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop();
+        // One begun inside another transaction needs a session that does not
+        // wait for that one, and the pool's do.
+        let pooled = if secantus_wt::in_transaction_scope() {
+            None
+        } else {
+            self.txn_session_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+        };
         let session = match pooled {
             Some(s) => s,
             None => {
@@ -14531,6 +14545,7 @@ impl Storage {
             session.begin_transaction(None)?;
             handle.began = true;
         }
+        let _in_txn = secantus_wt::TransactionScope::enter();
         let session_ptr = session as *const Session;
         struct Restore(*const Session, *mut UserTransactionHandle);
         impl Drop for Restore {
@@ -14747,6 +14762,7 @@ impl Storage {
         let wrote_registry = handle.wrote_registry;
         let _registry = RegistryEnd(std::mem::take(&mut handle.wrote_registry));
         if let Some(session) = handle.session.take() {
+            let _in_txn = secantus_wt::TransactionScope::enter();
             // Whatever the outcome, the transaction holds no row after this
             // -- but only AFTER WiredTiger's commit has made its writes
             // visible (`HeldEnd` drops last). Emptied before the commit
@@ -14912,6 +14928,9 @@ impl Storage {
     /// pool is already at its cap. See `txn_session_pool`.
     fn park_txn_session(&self, session: crate::Session) {
         const MAX_IDLE: usize = 64;
+        if session.ignores_cache() {
+            return;
+        }
         let mut pool = self
             .txn_session_pool
             .lock()
@@ -15410,6 +15429,7 @@ impl Storage {
             // PostgreSQL: dropping the handle rolls it back.
             return Err(StorageError::PreparedTransactionExists(gid.to_string()));
         }
+        let _in_txn = secantus_wt::TransactionScope::enter();
         // A prepared transaction's registry rows are part of what it
         // prepares: the collections it holds until commit go in now.
         if !handle.deferred_creates.is_empty() {
@@ -15491,6 +15511,7 @@ impl Storage {
         prepare: bool,
     ) -> Result<i64> {
         let ws = self.conn.open_session()?;
+        let _in_txn = secantus_wt::TransactionScope::enter();
         ws.begin_transaction(None)?;
         let written = self.mint_and_write_ext(&ws, entries, pre_images, true, prepare);
         let ranges = PENDING_MINTED.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -15817,6 +15838,7 @@ impl Storage {
         }
         let entry = Self::prepared_end_entry(row, false)?;
         let ws = self.conn.open_session()?;
+        let _in_txn = secantus_wt::TransactionScope::enter();
         ws.begin_transaction(None)?;
         let written = self.write_prepared_end(&ws, entry, true);
         let ranges = PENDING_MINTED.with(|p| std::mem::take(&mut *p.borrow_mut()));
