@@ -1,6 +1,7 @@
 """Run `secantusd-cloud` in front of real, released database servers.
 
-`cargo test` runs these through `tests/drivers.rs`. By hand:
+Run by hand, not by `cargo test`. The base directory must not be a long
+path: Unix sockets lie below it, and a socket's path has 107 bytes at most.
 
     SECANTUS_CLOUD_BIN=.../secantusd-cloud SECANTUS_STANDIN_WORKER=.../standin-worker \
     SECANTUS_MDB_BIN=.../secantusd-mdb SECANTUS_PG_BIN=.../secantusd-pg \
@@ -136,13 +137,13 @@ def wait_for(what, within: float = 20, why: str = "") -> None:
 
 
 @pytest.fixture
-def start(tmp_path):
+def start(tmp_path_factory):
     """Start a gateway with these flags. It must stop cleanly at the end."""
     started = []
 
     def begin(*flags, **options) -> Gateway:
-        home = tmp_path / str(len(started))
-        home.mkdir()
+        # Not `tmp_path`, whose test's name makes a socket's path too long.
+        home = tmp_path_factory.mktemp("g")
         gateway = Gateway(home, *flags, **options)
         started.append(gateway)
         return gateway

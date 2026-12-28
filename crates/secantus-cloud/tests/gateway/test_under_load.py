@@ -55,6 +55,9 @@ def test_no_acknowledged_mongodb_write_is_lost_or_refused(start):
 
 
 def test_postgresql_sessions_end_only_between_transactions(start):
+    # Fails now and then with a duplicate key: `secantusd-pg`'s `nextval`
+    # gives two sessions one value when they draw at once. It does so with no
+    # gateway too (measured 2026-12-28), and is that server's to fix.
     gateway = start("--idle-seconds", "0.02", "--pool-size", "2")
     databases = [gateway.create("postgresql") for _ in range(2)]
     until = time.monotonic() + 10
