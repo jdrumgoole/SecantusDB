@@ -44,6 +44,7 @@ path = "src/lib.rs"
 # can leave it out (`--no-default-features --features bin`) to compare
 # allocators or to instrument for PGO.
 default = ["bin", "mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # Builds the `secantusd-pg` binary (signal handling). Off, the crate is the
 # library alone -- what a dev-dependency or the Python handle wants.
 bin = ["dep:ctrlc"]
@@ -112,6 +113,8 @@ rand = "0.9"
 ctrlc = { version = "3", features = ["termination"], optional = true }
 # The binary's allocator (see the `#[global_allocator]` note in main.rs).
 mimalloc = { version = "0.1", optional = true }
+# Its own C API, for `mi_collect` (`prepare`).
+libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
 bytes = "1.12.1"
 # The trait pgwire encodes BINARY values through -- same version as its own,
 # or the `ToSql` we implement is a different trait from the one it calls.

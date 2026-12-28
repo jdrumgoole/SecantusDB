@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::server::{bind_with, open_storage_with_cache, RunningPgServer, ServerOptions};
+use crate::server::{bind_with, open_storage_with, RunningPgServer, ServerOptions, StoreOptions};
 use crate::{DatabaseRegistry, TlsConfig};
 
 /// The WiredTiger cache cap for an embedded server. Smaller than the daemon's
@@ -34,6 +34,8 @@ pub enum Error {
     Storage(String),
     /// The builder was given an inconsistent configuration.
     Config(String),
+    /// [`PgServer::close`]: the store did not close cleanly.
+    Close(String),
 }
 
 impl fmt::Display for Error {
@@ -42,6 +44,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Storage(e) => write!(f, "failed to open storage: {e}"),
             Error::Config(e) => write!(f, "invalid server configuration: {e}"),
+            Error::Close(e) => write!(f, "the store did not close cleanly: {e}"),
         }
     }
 }
@@ -137,12 +140,32 @@ impl PgServer {
     /// the store (WiredTiger's final checkpoint). Called by `Drop`; calling it
     /// first makes the moment explicit. Idempotent.
     pub fn stop(&mut self) {
+        // What failed is on stderr already.
+        let _ = self.stop_store();
+    }
+
+    /// [`PgServer::stop`], and whether the store closed cleanly. After `Ok`
+    /// every acknowledged write is in the checkpoint the close took, the
+    /// store's files are no longer in use, and they may be copied or moved.
+    /// After an `Err` the store is as a crash would leave it, and the next
+    /// open recovers it from its log.
+    pub fn close(mut self) -> Result<(), Error> {
+        self.stop_store()
+    }
+
+    fn stop_store(&mut self) -> Result<(), Error> {
         let Some(mut running) = self.running.take() else {
-            return;
+            return Ok(());
         };
         running.stop();
         let closed = running.store_closed();
-        drop(running);
+        let result = running.close().map_err(Error::Close);
+        self.remove_temporary(closed);
+        result
+    }
+
+    /// Remove a temporary store once it is `closed`.
+    fn remove_temporary(&self, closed: bool) {
         if !self.temporary {
             return;
         }
@@ -195,6 +218,9 @@ pub struct PgBuilder {
     trust_unknown_users: bool,
     hba_file: Option<PathBuf>,
     ident_file: Option<PathBuf>,
+    preallocate_log: bool,
+    #[cfg(unix)]
+    unix_listener: Option<Arc<std::os::unix::net::UnixListener>>,
 }
 
 impl Default for PgBuilder {
@@ -209,6 +235,9 @@ impl Default for PgBuilder {
             trust_unknown_users: false,
             hba_file: None,
             ident_file: None,
+            preallocate_log: true,
+            #[cfg(unix)]
+            unix_listener: None,
         }
     }
 }
@@ -303,6 +332,31 @@ impl PgBuilder {
         self
     }
 
+    /// Whether each log file is written full of zeros before it is used,
+    /// which makes a durable commit cheaper and every open some tens of
+    /// milliseconds dearer. Default on. Turn it off for a store opened and
+    /// closed often; commits are as durable either way. See
+    /// [`crate::StoreOptions::preallocate_log`].
+    pub fn preallocate_log(mut self, on: bool) -> Self {
+        self.preallocate_log = on;
+        self
+    }
+
+    /// Serve the connections that reach `listener`, a Unix socket the caller
+    /// has bound, instead of a TCP port. The host and port are then only
+    /// what [`PgServer::address`] answers, and nothing is bound there. The
+    /// server never removes the socket's file, and a client that connected
+    /// before the start waits in the socket's backlog and is served. See
+    /// [`ServerOptions::unix_listener`].
+    #[cfg(unix)]
+    pub fn unix_listener(
+        mut self,
+        listener: impl Into<Arc<std::os::unix::net::UnixListener>>,
+    ) -> Self {
+        self.unix_listener = Some(listener.into());
+        self
+    }
+
     /// Open the store and start serving.
     pub fn start(self) -> Result<PgServer, Error> {
         if self.cache_size.trim().is_empty() || self.cache_size.contains([',', '(', ')', '=']) {
@@ -331,8 +385,11 @@ impl PgBuilder {
         let home = storage_path
             .to_str()
             .ok_or_else(|| Error::Config(format!("{} is not UTF-8", storage_path.display())))?;
-        let storage = open_storage_with_cache(home, &self.cache_size)
-            .map_err(|e| Error::Storage(format!("{e:?}")))?;
+        let options = StoreOptions::default()
+            .cache_size(&self.cache_size)
+            .preallocate_log(self.preallocate_log);
+        let storage =
+            open_storage_with(home, &options).map_err(|e| Error::Storage(format!("{e:?}")))?;
         let databases = Arc::new(DatabaseRegistry::new(
             DEFAULT_DATABASE,
             self.databases.clone(),
@@ -347,6 +404,11 @@ impl PgBuilder {
         };
         let options = match &self.ident_file {
             Some(path) => options.ident_file(path),
+            None => options,
+        };
+        #[cfg(unix)]
+        let options = match &self.unix_listener {
+            Some(listener) => options.unix_listener(listener.clone()),
             None => options,
         };
         let running =
@@ -368,7 +430,7 @@ impl PgBuilder {
 
 /// A new, empty directory under the system temp dir, unique to this process
 /// and call.
-fn temporary_dir() -> std::io::Result<PathBuf> {
+pub(crate) fn temporary_dir() -> std::io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

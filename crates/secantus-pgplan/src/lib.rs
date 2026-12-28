@@ -37729,7 +37729,14 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
         Some(N::FuncCall(f))
             if matches!(
                 func_name(f).as_deref(),
-                Some("now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp")
+                Some(
+                    "now"
+                        | "transaction_timestamp"
+                        | "statement_timestamp"
+                        | "clock_timestamp"
+                        | "pg_postmaster_start_time"
+                        | "pg_conf_load_time"
+                )
             ) =>
         {
             "timestamptz".to_string()

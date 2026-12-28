@@ -3133,9 +3133,12 @@ pub fn static_result_type(name: &str) -> &'static str {
         | "quote_nullable" | "unistr" | "convert_from" | "normalize" => "text",
         "regexp_split_to_array" => "text[]",
         "set_byte" | "decode" => "bytea",
-        "now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp" => {
-            "timestamptz"
-        }
+        "now"
+        | "transaction_timestamp"
+        | "statement_timestamp"
+        | "clock_timestamp"
+        | "pg_postmaster_start_time"
+        | "pg_conf_load_time" => "timestamptz",
         "st_geomfromgeojson" | "st_geomfromtext" | "st_geomfromewkt" => "geometry",
         "st_srid" => "int4",
         "hstore" | "delete" => "hstore",

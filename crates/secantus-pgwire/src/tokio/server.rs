@@ -163,6 +163,10 @@ impl<T: 'static, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
         self.codec().client_info.local_addr
     }
 
+    fn is_unix_socket(&self) -> bool {
+        self.codec().client_info.unix_socket
+    }
+
     fn is_secure(&self) -> bool {
         self.codec().client_info.is_secure
     }
@@ -455,59 +459,71 @@ async fn peek_for_sslrequest<ST>(
     ssl_supported: bool,
 ) -> Result<SslNegotiationType, io::Error> {
     if check_ssl_direct_negotiation(socket.get_ref()).await? {
-        Ok(SslNegotiationType::Direct)
-    } else {
-        let mut ssl_done = false;
-        let mut gss_done = false;
+        return Ok(SslNegotiationType::Direct);
+    }
+    answer_encryption_requests(socket, ssl_supported).await
+}
 
-        loop {
-            match socket.next().await {
-                // postgres ssl
-                Some(Ok(PgWireFrontendMessage::SslNegotiation(
-                    SslNegotiationMetaMessage::PostgresSsl(_),
-                ))) => {
-                    // ssl request
-                    if ssl_supported {
-                        socket
-                            .send(PgWireBackendMessage::SslResponse(SslResponse::Accept))
-                            .await?;
-                        return Ok(SslNegotiationType::Postgres);
-                    } else {
-                        socket
-                            .send(PgWireBackendMessage::SslResponse(SslResponse::Refuse))
-                            .await?;
-                        ssl_done = true;
+/// Answer the client's SSLRequest and GSSENCRequest, over either kind of
+/// socket: a client that asks over a Unix socket, as one behind a proxy may,
+/// is refused as PostgreSQL refuses it (`N`) and goes on in the clear.
+async fn answer_encryption_requests<S, ST>(
+    socket: &mut Framed<S, PgWireMessageServerCodec<ST>>,
+    ssl_supported: bool,
+) -> Result<SslNegotiationType, io::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut ssl_done = false;
+    let mut gss_done = false;
 
-                        if gss_done {
-                            return Ok(SslNegotiationType::None);
-                        } else {
-                            // Continue to check for more requests (e.g., GssEncRequest after SSL refuse)
-                            continue;
-                        }
-                    }
-                }
-
-                // postgres gss
-                Some(Ok(PgWireFrontendMessage::SslNegotiation(
-                    SslNegotiationMetaMessage::PostgresGss(_),
-                ))) => {
+    loop {
+        match socket.next().await {
+            // postgres ssl
+            Some(Ok(PgWireFrontendMessage::SslNegotiation(
+                SslNegotiationMetaMessage::PostgresSsl(_),
+            ))) => {
+                // ssl request
+                if ssl_supported {
                     socket
-                        .send(PgWireBackendMessage::GssEncResponse(GssEncResponse::Refuse))
+                        .send(PgWireBackendMessage::SslResponse(SslResponse::Accept))
                         .await?;
-                    gss_done = true;
+                    return Ok(SslNegotiationType::Postgres);
+                } else {
+                    socket
+                        .send(PgWireBackendMessage::SslResponse(SslResponse::Refuse))
+                        .await?;
+                    ssl_done = true;
 
-                    if ssl_done {
+                    if gss_done {
                         return Ok(SslNegotiationType::None);
                     } else {
-                        // Continue to check for more requests (e.g., SSL request after GSSAPI refuse)
+                        // Continue to check for more requests (e.g., GssEncRequest after SSL refuse)
                         continue;
                     }
                 }
+            }
 
-                // not a handshake request or connection is broken
-                _ => {
+            // postgres gss
+            Some(Ok(PgWireFrontendMessage::SslNegotiation(
+                SslNegotiationMetaMessage::PostgresGss(_),
+            ))) => {
+                socket
+                    .send(PgWireBackendMessage::GssEncResponse(GssEncResponse::Refuse))
+                    .await?;
+                gss_done = true;
+
+                if ssl_done {
                     return Ok(SslNegotiationType::None);
+                } else {
+                    // Continue to check for more requests (e.g., SSL request after GSSAPI refuse)
+                    continue;
                 }
+            }
+
+            // not a handshake request or connection is broken
+            _ => {
+                return Ok(SslNegotiationType::None);
             }
         }
     }
@@ -892,11 +908,16 @@ where
     // This is consistent with how PostgreSQL handles Unix socket connections
     let addr = "127.0.0.1:0".parse().unwrap();
 
-    let client_info = DefaultClient::new(addr, false);
+    let mut client_info = DefaultClient::new(addr, false);
+    client_info.unix_socket = true;
     let mut socket = Framed::new(
         MaybeTls::Unix(unix_socket),
         PgWireMessageServerCodec::new(client_info),
     );
+    tokio::select! {
+        _ = &mut startup_timeout => return Ok(()),
+        asked = answer_encryption_requests(&mut socket, false) => asked?,
+    };
 
     socket.set_state(PgWireConnectionState::AwaitingStartup);
 

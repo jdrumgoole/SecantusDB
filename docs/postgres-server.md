@@ -388,6 +388,7 @@ let one: i32 = client.query_one("SELECT 1", &[]).await?.get(0);
 | `.address()`, `.port()`, `.storage_path()` | Where it is listening and storing. |
 | `.reload()` | Re-read the TLS and login files, as `SIGHUP` does. |
 | `.stop()` | Stop it. Dropping the server does the same, and removes a temporary store. |
+| `.close()` | Stop it, and answer whether the store closed cleanly. |
 
 | `PgBuilder` method | Sets | Default |
 | --- | --- | --- |
@@ -399,7 +400,13 @@ let one: i32 = client.query_one("SELECT 1", &[]).await?.get(0);
 | `.tls_config(TlsConfig)` | client certificates, a revocation list, refusing non-TLS connections | |
 | `.trust_unknown_users(true)` | let a user with no role in without a password | off |
 | `.hba_file(path)`, `.ident_file(path)` | a `pg_hba.conf` and its `pg_ident.conf` | none |
+| `.unix_listener(listener)` | a Unix socket the caller has bound, served instead of a TCP port | none |
+| `.preallocate_log(false)` | log files only as long as what was written, so an existing store opens faster | preallocated |
 | `.start()` | starts the server | |
+
+`secantus_pg::prepare()` does the part of a start that depends on no store,
+once per process, ahead of need: see [Starting a store when a client
+arrives](embedded.md#starting-a-store-when-a-client-arrives).
 
 The Python launcher's `PostgresServer.dsn` is the URL form (what
 `PgServer::url()` returns), not the key/value form. From Python, see the
