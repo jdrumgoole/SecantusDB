@@ -2235,8 +2235,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       exemplar and is not measurable here). For an `aggregate` (RM-542)
       the `$addFields`
       after its query are built when they set new top-level fields to
-      constants or one field path; an `aggregate` whose query is sorted or
-      `$project`ed, or whose `$addFields` compute, is explained classic
+      constants or one field path, and since 2026-12-28 to an `$add` or
+      `$multiply` of fields and numbers (`test_rm_543_computed_addfields.py`;
+      the scan reads the fields in name order); an `aggregate` whose query
+      is sorted or `$project`ed, or whose `$addFields` compute anything
+      else, is explained classic
       (its `queryHash` and `planCacheKey` are mongod's). Found 2026-11-10
       (RM-418).
       Verify: none -- what is left is the platform-numbered skip-with-limit slot order and the items above; each shape is built and compared one at a time against Linux mongod in CI; the shapes this item named are fixed and pinned by `test_rm_found_2026_11_10_rm418.py`
