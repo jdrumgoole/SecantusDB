@@ -2031,8 +2031,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         from this server's on arm64 and on Linux alike;
       - a `$project` of a path behind a `$sort` (a `PROJECTION_DEFAULT` over
         the `SORT` in mongod; `shape.rs` leaves it to the pipeline);
-      - a covered projection in front with a skip, a limit or a `$limit`
-        after the join, and a `$group` after a blocking sort over a
+      - a `$group` after a blocking sort over a
         `FETCH`, a `$group` of expressions in front of the join
         (`{$sum: {$add: ...}}`), and a `$group` after a `$sort` after the
         join: not built.

@@ -863,11 +863,7 @@ pub(super) fn covered_under(
     nothing: bool,
 ) -> Option<Under> {
     let seek = front.seek.as_ref()?;
-    if front.skip > 0
-        || front.limit > 0
-        || seek.fetch_filter.is_some()
-        || projection(spec).is_none()
-    {
+    if seek.fetch_filter.is_some() || projection(spec).is_none() {
         return None;
     }
     let plan = covered(uuid, front, spec, nothing)?;

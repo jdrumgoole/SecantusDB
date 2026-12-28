@@ -243,12 +243,9 @@ RM_827 = [
     "named__sort_behind_front_sort",
     "named__fetch_sort_skip_limit",
     "named__project_path_behind_sort",
-    "named__covered_skip",
-    "named__covered_limit_after",
     "named__group_after_fetch_sort",
     "named__group_of_expressions_in_front",
     "named__group_after_sort_after_join",
-    *(f"covered__{s}_{w}" for s in ("limit", "skip") for w in ("before", "after", "both")),
 ]
 #: Fixed (RM-10084); the shapes its gap test ran, kept as regression tests.
 GROUP_FRONTS = [
