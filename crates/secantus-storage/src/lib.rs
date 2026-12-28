@@ -24892,6 +24892,7 @@ impl Storage {
                     // where it is inserted, which answers 54 for an array.
                     if let Some(problem) = unstorable_pipeline_id(new.get("_id")) {
                         if upserting {
+                            check_made_depth(&new)?;
                             return Ok(new);
                         }
                         return Err(problem);
@@ -24917,6 +24918,7 @@ impl Storage {
                         Some(_) => {}
                     }
                 }
+                check_made_depth(&new)?;
                 Ok(new)
             },
         )
@@ -31125,6 +31127,15 @@ fn dollar_field_in(value: &Bson, path: &str) -> Option<(String, String)> {
             .find_map(|(i, v)| dollar_field_in(v, &format!("{path}.{i}"))),
         _ => None,
     }
+}
+
+/// Refuse a document an update pipeline made too deep: to be BSON at all,
+/// which mongod finds as it reads the pipeline's result, then to be stored.
+fn check_made_depth(new: &Document) -> Result<()> {
+    if secantus_core::depth::exceeds(new, secantus_core::depth::MAX_BSON) {
+        return Err(query_fault(secantus_core::depth::not_bson()));
+    }
+    secantus_core::update::check_stored_depth(new).map_err(query_fault)
 }
 
 /// Whether an upsert's query holds `$expr` anywhere the parser reads it:

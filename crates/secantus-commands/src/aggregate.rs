@@ -287,6 +287,7 @@ pub(crate) fn parse(
     }
     if let Some(Bson::Array(pipeline)) = doc.get("pipeline") {
         lite_parse_pipeline(pipeline, db)?;
+        crate::pipeline_limits::check(pipeline)?;
     }
     Ok(coll)
 }
@@ -1702,6 +1703,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     drop(leading_guard);
     let prefix = format!("Executor error during aggregate command on namespace: {ns}");
     let total = result.len();
+    crate::util::check_results(&result, &ns)?;
     let (first_batch, mut cursor_id) =
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
     let mut sbe_groups = None;
@@ -3287,6 +3289,12 @@ pub(crate) fn validate_parse_in(
             continue;
         };
         let (name, spec) = d.iter().next().expect("one field");
+        if let Err((within, f)) = crate::stage_paths::check(name, spec) {
+            // What is wrong with the stage's fields is reported first, below.
+            if argtypes::stage_spec_error(std::slice::from_ref(stage)).is_none() {
+                return Err(parse_error(within, &f));
+            }
+        }
         let (wrapped, outcome) = match (name.as_str(), spec) {
             ("$addFields" | "$set", Bson::Document(s)) => (true, expr_parse::add_fields_spec(s)),
             ("$project", Bson::Document(s)) => (
@@ -3404,10 +3412,17 @@ fn window_fields_parse(spec: &Document) -> Result<(), Fallback> {
     if let Some(v) = spec.get("partitionBy") {
         operand(v)?;
     }
+    if let Some(Bson::Document(sort)) = spec.get("sortBy") {
+        let refused = sort
+            .keys()
+            .find_map(|by| secantus_core::expr_parse::sort_path_error(by));
+        refused.map_or(Ok(()), Err)?;
+    }
     let Some(Bson::Document(output)) = spec.get("output") else {
         return Ok(());
     };
-    for field in output.values() {
+    for (name, field) in output {
+        secantus_core::expr_parse::field_path_error(name).map_or(Ok(()), Err)?;
         let Bson::Document(f) = field else { continue };
         for (k, arg) in f {
             if !k.starts_with('$') {
@@ -3710,7 +3725,7 @@ fn lookups_lite_parse(pipeline: &[Bson], db: &str) -> Result<(), CommandError> {
 /// each reads a collection: `$facet`'s read the stage's own input (`None`,
 /// whatever the outer pipeline reads); `$lookup`'s and `$unionWith`'s read
 /// `from` / `coll`, or no collection when they name none.
-fn sub_pipelines(stage: &Bson) -> Vec<(&str, &[Bson], Option<bool>)> {
+pub(crate) fn sub_pipelines(stage: &Bson) -> Vec<(&str, &[Bson], Option<bool>)> {
     let Some((name, spec)) = stage.as_document().and_then(|d| d.iter().next()) else {
         return Vec::new();
     };
@@ -4763,6 +4778,7 @@ fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandE
         })?;
     let mut facets = Vec::with_capacity(s.len());
     for (name, sub) in s {
+        crate::stage_paths::facet_name(name).map_err(|f| parse_error(None, &f))?;
         let stages = sub.as_array().ok_or_else(|| {
             CommandError::new(
                 40170,
@@ -5026,6 +5042,31 @@ fn apply_storage_stage(
     collation: Option<&Collation>,
     bypass_validation: bool,
 ) -> Result<Vec<Document>, CommandError> {
+    if let (Some(spec), Some(first)) = (spec, docs.first()) {
+        // `$geoNear` refuses its own once a document is near enough.
+        let paths = (name != "$geoNear")
+            .then(|| secantus_core::aggregate::run_path_refusal(name, spec))
+            .flatten();
+        let refused = paths.or_else(|| {
+            // The join is a filter on the value, which is read as BSON.
+            let local = spec.as_document()?.get_str("localField").ok()?;
+            let deep = |d: &Document| {
+                secantus_core::all_values_at_path(d, local)
+                    .into_iter()
+                    .any(|v| secantus_core::depth::value_exceeds(v, secantus_core::depth::MAX_BSON))
+            };
+            (name == "$lookup" && (deep(first) || docs.iter().any(deep)))
+                .then(secantus_core::depth::not_bson)
+        });
+        if let Some((code, message)) = refused.as_ref().and_then(Fallback::as_mongo) {
+            let ns = format!("{db}.{}", coll.unwrap_or_default());
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                wrap_pipeline_error(message.to_string(), false, Some(&ns)),
+            ));
+        }
+    }
     match name {
         "$lookup" => {
             // The pipeline is optimized for each outer document, so a constant
@@ -5080,7 +5121,7 @@ fn apply_storage_stage(
             apply_out(spec, docs, db, storage, bypass_validation).map_err(|mut e| {
                 if matches!(
                     e.code,
-                    121 | 166 | 7406103 | 7268700 | 11000 | 17152 | 20 | 52 | 53
+                    15 | 121 | 166 | 7406103 | 7268700 | 11000 | 17152 | 20 | 52 | 53
                 ) && !e.errmsg.starts_with("Collection names cannot start")
                     // A measurement with no time field is the executor's
                     // error on mongod 8.2.11 (RM-718).
@@ -6137,6 +6178,7 @@ pub(crate) fn resolve_view(
         }
         coll = view_on.to_string();
     }
+    crate::pipeline_limits::check_parsed(&combined)?;
     Ok((coll, combined))
 }
 
@@ -6710,6 +6752,18 @@ fn near_stage(
     if scored.is_empty() {
         return Ok(Vec::new());
     }
+    let refused =
+        secantus_core::aggregate::run_path_refusal("$geoNear", &Bson::Document(spec.clone()));
+    if let Some((code, message)) = refused.as_ref().and_then(Fallback::as_mongo) {
+        // The outer command's prefix is the caller's to add.
+        let ns = format!("{db}.{coll}");
+        let outer = within.is_some_and(|(_, ns)| ns.is_some());
+        return Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            wrap_pipeline_error(message.to_string(), false, (!outer).then_some(ns.as_str())),
+        ));
+    }
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     // mongod's own order: its ring search over the index, which leaves
     // documents at one distance as its queue does.
@@ -6771,6 +6825,9 @@ pub(crate) fn geo_near_read(
     coll: &str,
     storage: &dyn crate::storage::Storage,
 ) -> Option<GeoNearRead> {
+    if secantus_core::aggregate::run_path_refusal("$geoNear", spec).is_some() {
+        return None;
+    }
     // Every refusal the stage makes before it reads a document.
     near_stage(
         Some(spec),

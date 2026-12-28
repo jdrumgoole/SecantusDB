@@ -898,6 +898,18 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
         // (RM-360).
         ("internalQueryExecYieldPeriodMS", true, Bson::Int32(10)),
         ("internalQueryExecYieldIterations", true, Bson::Int32(-1)),
+        // The bounds on a request's nesting and on a pipeline's length,
+        // both set only at startup.
+        (
+            "maxBSONDepth",
+            false,
+            Bson::Int32(secantus_wire::depth::MAX_BSON_DEPTH as i32),
+        ),
+        (
+            "internalPipelineLengthLimit",
+            false,
+            Bson::Int32(crate::pipeline_limits::MAX_STAGES as i32),
+        ),
         ("internalQueryMaxPushBytes", true, Bson::Int32(104_857_600)),
         (
             "internalQueryMaxSetUnionBytes",

@@ -6529,6 +6529,7 @@ impl AggStream {
             .map(|t| Pull::ticks(*t))
             .collect();
         self.out_calls.extend(pulls);
+        crate::util::check_results(&ran, &self.ns)?;
         self.out.extend(crate::util::encode_docs(ran)?);
         Ok(())
     }
@@ -6749,6 +6750,7 @@ impl StreamCursor for AggStream {
                 let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
                 self.out_calls
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
+                crate::util::check_results(&ran, &self.ns)?;
                 self.out.extend(crate::util::encode_docs(ran)?);
                 continue;
             }
@@ -6770,13 +6772,14 @@ impl StreamCursor for AggStream {
                 let ran = self.run_counted(storage, docs)?;
                 self.out_calls
                     .extend(ran.iter().map(|(_, pull)| pull.clone()));
-                self.out.extend(crate::util::encode_docs(
-                    ran.into_iter().map(|(d, _)| d).collect(),
-                )?);
+                let ran: Vec<Document> = ran.into_iter().map(|(d, _)| d).collect();
+                crate::util::check_results(&ran, &self.ns)?;
+                self.out.extend(crate::util::encode_docs(ran)?);
             } else {
                 let ran = self.run(storage, docs)?;
                 self.out_calls
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
+                crate::util::check_results(&ran, &self.ns)?;
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
         }

@@ -1421,6 +1421,15 @@ fn refused(tried: R) -> Result<(), Fallback> {
     }
 }
 
+/// The most components a filter's path may have: mongod's limit on the depth
+/// of a stored document.
+const MAX_MATCH_PATH_LENGTH: usize = 180;
+
+/// Whether a filter refuses `path` for its length.
+pub fn is_too_long_a_path(path: &str) -> bool {
+    crate::expr_parse::longer_than(path, MAX_MATCH_PATH_LENGTH)
+}
+
 /// [`parse_refusal_with`], as the fault itself.
 pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback> {
     for (key, cond) in filter {
@@ -1439,6 +1448,14 @@ pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback>
             "$where" | "$text" | "$comment" => {}
             k if k.starts_with('$') => {
                 refused(match_clause(&Document::new(), k, cond, &Vars::new(), None))?;
+            }
+            // mongod reads the path before the condition on it (measured
+            // 8.2.11, 2026-12-28).
+            k if is_too_long_a_path(k) => {
+                return Err(Fallback::mongo(
+                    5_729_100,
+                    crate::expr_parse::FIELD_PATH_TOO_LONG,
+                ));
             }
             _ => match internal_expr_split(cond) {
                 Some((_, Some(rest))) => condition_parses(&rest, key)?,
@@ -2353,7 +2370,7 @@ fn op_type(values: &[Cand], spec: &Bson, field: &str, descend: bool) -> R {
 /// a field (`queryOperatorMap` in `expression_parser.cpp`). `$not`, the geo
 /// shape keys (`$geometry`, `$box`, ...) and the top-level operators are not
 /// among them (measured 8.2.11, 2026-11-10).
-const PATH_ACCEPTING_KEYWORDS: &[&str] = &[
+pub(crate) const PATH_ACCEPTING_KEYWORDS: &[&str] = &[
     "$_internalEqHash",
     "$_internalExprEq",
     "$_internalExprGt",

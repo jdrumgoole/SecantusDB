@@ -325,6 +325,10 @@ pub fn array_filters_problem(filters: &[Document]) -> Option<CommandError> {
     let failed = |m: String| CommandError::new(9, "FailedToParse", m);
     let mut seen: Vec<String> = Vec::new();
     for f in filters {
+        if let Some((code @ 5_729_100, why)) = secantus_core::query::parse_refusal(f) {
+            let name = crate::util::error_code_name(code);
+            return Some(CommandError::new(code, name, format!("{PARSE}{why}")));
+        }
         if let Some(op) = secantus_core::query::first_unknown_operator(f) {
             return Some(bad_value(format!("{PARSE}unknown operator: {op}")));
         }
@@ -1121,6 +1125,9 @@ pub(crate) fn sort_spec_problem(sort: &Document) -> Option<(i32, String)> {
         }
         if field.ends_with('.') {
             return Some((40353, "FieldPath must not end with a '.'.".into()));
+        }
+        if secantus_core::expr_parse::field_path_is_too_long(field) {
+            return Some((15, secantus_core::expr_parse::FIELD_PATH_TOO_LONG.into()));
         }
         for part in field.split('.') {
             if part.is_empty() {
@@ -1936,6 +1943,14 @@ pub fn expression_problem_in_pipeline(
                 }
                 _ => None,
             }
+        } else if let Some(operand) = match name.as_str() {
+            "$setWindowFields" | "$fill" => Some("partitionBy"),
+            "$graphLookup" => Some("startWith"),
+            _ => None,
+        } {
+            spec.as_document()
+                .and_then(|d| d.get(operand))
+                .and_then(|v| expression_problem(v, bound))
         } else {
             None // every other stage is left alone on purpose
         };
@@ -2926,7 +2941,7 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
             // unset nothing, reporting success.
             "$unset" if matches!(spec, Bson::String(s) if s.is_empty()) => Some((
                 40352,
-                "FieldPath cannot be constructed with empty string".to_string(),
+                "Invalid $unset :: caused by :: FieldPath cannot be constructed with empty string".to_string(),
             )),
             "$bucketAuto" if !matches!(spec, Bson::Document(_)) => Some((
                 40240,

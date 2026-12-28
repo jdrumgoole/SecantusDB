@@ -130,8 +130,19 @@ fn validator_problem(v: &Document) -> Option<CommandError> {
     if let Some((code, name, msg)) = crate::find::json_schema_error_in_filter(v) {
         return Some(CommandError::new(code, name, msg));
     }
-    secantus_core::query::first_unknown_operator(v)
-        .map(|op| CommandError::new(2, "BadValue", format!("unknown operator: {op}")))
+    if let Some(op) = secantus_core::query::first_unknown_operator(v) {
+        return Some(CommandError::new(
+            2,
+            "BadValue",
+            format!("unknown operator: {op}"),
+        ));
+    }
+    let (code, why) = secantus_core::query::parse_refusal(v)?;
+    Some(CommandError::new(
+        code,
+        crate::util::error_code_name(code),
+        why,
+    ))
 }
 
 /// The operators a validator may not hold, anywhere in it: `$where`, `$text`
@@ -3877,6 +3888,19 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
         if field.is_empty() {
             return Some(cannot("Index keys cannot be an empty field."));
         }
+        // The key's value has been read by then, and nothing else of its path.
+        let refused_value = match value {
+            Bson::Boolean(_) => true,
+            Bson::String(plugin) => !KNOWN_INDEX_PLUGINS.contains(&plugin.as_str()),
+            _ => value.as_f64().or(as_i64(value).map(|n| n as f64)) == Some(0.0),
+        };
+        if !refused_value && secantus_core::update::path_has_too_many_dots(field) {
+            return Some(CommandError::new(
+                10_396_001,
+                "Location10396001",
+                secantus_core::update::TOO_MANY_DOTS,
+            ));
+        }
         if field.starts_with('$')
             && (field != "$**" || secantus_core::hashed::is_hashed_spec(value))
         {
@@ -4761,6 +4785,16 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
                     &text,
                     &format!("{op} is not allowed in this context"),
                 ))
+            }
+            // Parsed whole before what it holds is judged.
+            _ if secantus_core::query::parse_refusal(filter).is_some() => {
+                let (code, why) = secantus_core::query::parse_refusal(filter)?;
+                return Some(in_spec(
+                    code,
+                    &crate::util::error_code_name(code),
+                    &text,
+                    &why,
+                ));
             }
             Some(PartialProblem::Unsupported(tree)) => {
                 return Some(in_spec(

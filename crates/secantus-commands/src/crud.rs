@@ -233,30 +233,21 @@ fn id_dollar_error(index: usize, field: &str) -> Document {
 /// The deepest a stored document may nest, the document itself counting as
 /// one. mongod refuses an insert past it with 15 (measured 8.2.11,
 /// 2026-10-12); these were stored.
-const MAX_NESTING_DEPTH: usize = 180;
+const MAX_NESTING_DEPTH: usize = secantus_core::depth::MAX_STORED;
 
 /// A document nested to the limit holds at least this many bytes: eight for
 /// each level. A shorter one is not walked.
 const DEEP_DOCUMENT_BYTES: usize = MAX_NESTING_DEPTH * 8;
 
-fn too_deep(value: &Bson, above: usize) -> bool {
-    match value {
-        Bson::Document(d) => {
-            above + 1 > MAX_NESTING_DEPTH || d.values().any(|v| too_deep(v, above + 1))
-        }
-        Bson::Array(a) => above + 1 > MAX_NESTING_DEPTH || a.iter().any(|v| too_deep(v, above + 1)),
-        _ => false,
-    }
-}
-
 fn raw_too_deep(value: bson::RawBsonRef<'_>, above: usize) -> bool {
     match value {
         bson::RawBsonRef::Document(d) => {
-            above + 1 > MAX_NESTING_DEPTH
+            // An empty one takes no level (`secantus_core::depth`).
+            (above >= MAX_NESTING_DEPTH && d.iter().next().is_some())
                 || d.iter().flatten().any(|(_, v)| raw_too_deep(v, above + 1))
         }
         bson::RawBsonRef::Array(a) => {
-            above + 1 > MAX_NESTING_DEPTH
+            (above >= MAX_NESTING_DEPTH && a.into_iter().next().is_some())
                 || a.into_iter().flatten().any(|v| raw_too_deep(v, above + 1))
         }
         _ => false,
@@ -284,9 +275,7 @@ pub(crate) fn insert_document_error(d: &Document) -> Option<(i32, String)> {
         }
         _ => {}
     }
-    d.values()
-        .any(|v| too_deep(v, 1))
-        .then(|| text(too_deep_error(0)))
+    secantus_core::depth::exceeds_stored(d).then(|| text(too_deep_error(0)))
 }
 
 fn too_deep_error(index: usize) -> Document {
@@ -1365,7 +1354,7 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
             continue;
         }
-        if d.values().any(|v| too_deep(v, 1)) {
+        if secantus_core::depth::exceeds_stored(d) {
             pre_errors.push(too_deep_error(index));
             if ordered {
                 break;
@@ -3182,6 +3171,11 @@ pub(crate) fn update_in(
             }
             // What a stage holds is checked as `aggregate` checks it, and
             // reported against the statement.
+            if refused.is_none() {
+                refused = crate::pipeline_limits::check(stages)
+                    .err()
+                    .map(|e| (e.code, e.errmsg.clone()));
+            }
             if refused.is_none() {
                 refused = argtypes::stage_spec_error(stages).or_else(|| {
                     crate::aggregate::validate_parse(stages)

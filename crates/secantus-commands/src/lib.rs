@@ -33,6 +33,7 @@
 
 /// The literal BSON decoder, for the crates that depend on this one.
 pub use secantus_core::bsondoc;
+pub use secantus_core::query::bson_value_repr;
 pub use secantus_core::vars;
 
 pub mod accepted;
@@ -98,6 +99,7 @@ mod notablescan;
 pub mod opdebug;
 pub mod ops;
 pub mod params;
+mod pipeline_limits;
 mod privileges;
 mod procstats;
 pub mod profiler;
@@ -115,6 +117,7 @@ pub mod serverinfo;
 mod session;
 pub mod signing_keys;
 pub mod slowop;
+mod stage_paths;
 mod stats_admin;
 pub mod status;
 pub mod stepdown;

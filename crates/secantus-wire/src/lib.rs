@@ -71,6 +71,8 @@ pub const MAX_BSON_OBJECT_SIZE: i32 = 16 * 1024 * 1024;
 const MIN_BSON_DOC_LEN: i32 = 5;
 
 pub mod compression;
+pub mod depth;
+pub mod malformed;
 pub use compression::{
     compress_frame, parse_op_compressed, Compressor, OpCompressed,
     PREFIX_LEN as OP_COMPRESSED_PREFIX_LEN,
@@ -87,13 +89,28 @@ pub enum WireError {
     /// Recoverable — reply `BadValue` and keep the connection (Python's
     /// `MalformedBodyError`, raised from `_BodyBoundsError` / `bson.InvalidBSON`).
     MalformedBody(String),
+    /// Recoverable: a document nested past mongod's limit. An `OP_MSG` is
+    /// answered `Overflow` (15), an `OP_QUERY` `InvalidBSON` (22).
+    TooDeep(Box<depth::TooDeep>),
+    /// Recoverable: a document that is not BSON, answered `InvalidBSON` (22)
+    /// with the fault mongod names.
+    Malformed(Box<malformed::Malformed>),
 }
 
 impl WireError {
     /// `true` for a malformed-body fault the server should answer with a
     /// `BadValue` reply (keeping the socket); `false` for a fatal protocol fault.
     pub fn is_recoverable(&self) -> bool {
-        matches!(self, WireError::MalformedBody(_))
+        !matches!(self, WireError::Protocol(_))
+    }
+
+    /// The error for `doc`, which begins a document whose length is wrong
+    /// (`why`): what mongod finds, when it finds anything.
+    fn unreadable(doc: &[u8], why: impl Into<String>) -> WireError {
+        match malformed::describe(doc, doc.len()) {
+            Some(fault) => WireError::Malformed(Box::new(fault)),
+            None => WireError::MalformedBody(why.into()),
+        }
     }
 }
 
@@ -102,6 +119,8 @@ impl std::fmt::Display for WireError {
         match self {
             WireError::Protocol(m) => write!(f, "wire protocol error: {m}"),
             WireError::MalformedBody(m) => write!(f, "malformed message body: {m}"),
+            WireError::TooDeep(d) => f.write_str(&d.message(None)),
+            WireError::Malformed(m) => f.write_str(&m.message(None)),
         }
     }
 }
@@ -371,7 +390,8 @@ pub fn parse_op_msg(buf: &[u8]) -> Result<OpMsg<'_>, WireError> {
                     ));
                 }
                 let doc_len = rd_i32(buf, offset);
-                check_doc_len(doc_len, offset, end, "OP_MSG kind-0")?;
+                check_doc_len(doc_len, offset, end, "OP_MSG kind-0")
+                    .map_err(|e| WireError::unreadable(&buf[offset..end], e.to_string()))?;
                 if body.is_some() {
                     return Err(WireError::MalformedBody(
                         "OP_MSG has more than one kind-0 section".into(),
@@ -414,7 +434,9 @@ pub fn parse_op_msg(buf: &[u8]) -> Result<OpMsg<'_>, WireError> {
                         ));
                     }
                     let doc_len = rd_i32(buf, offset);
-                    check_doc_len(doc_len, offset, section_end, "OP_MSG kind-1 inner")?;
+                    check_doc_len(doc_len, offset, section_end, "OP_MSG kind-1 inner").map_err(
+                        |e| WireError::unreadable(&buf[offset..section_end], e.to_string()),
+                    )?;
                     let doc = &buf[offset..offset + doc_len as usize];
                     validate_bson(doc, "OP_MSG kind-1 inner")?;
                     docs.push(doc);
@@ -726,13 +748,10 @@ fn check_doc_len(doc_len: i32, at: usize, end: usize, where_: &str) -> Result<()
     Ok(())
 }
 
-/// Validate a BSON document's declared length against its slice — a quick
-/// structural sanity check without a full decode. The caller (`merge_op_msg_body`
-/// in the server) performs the authoritative `Document::from_reader` decode that
-/// catches deeper BSON encoding faults; doing a full decode here too was a
-/// redundant double-parse (the earlier `validate_bson` decoded the doc and
-/// discarded the result). Keeping the length check at the wire layer means
-/// obviously-truncated docs are caught early (recoverable `BadValue`).
+/// Validate a BSON document as mongod does each one of a message: its nesting
+/// against the limit, then its elements. An `insert`'s documents are stored
+/// as these bytes, so this is what keeps malformed ones out of a collection.
+/// The decode into a document is the server's (`merge_op_msg_body`).
 fn validate_bson(slice: &[u8], where_: &str) -> Result<(), WireError> {
     if slice.len() < 5 {
         return Err(WireError::MalformedBody(format!(
@@ -747,7 +766,14 @@ fn validate_bson(slice: &[u8], where_: &str) -> Result<(), WireError> {
             slice.len()
         )));
     }
-    Ok(())
+    // Before anything decodes it: every reader after this one recurses.
+    if let Some(deep) = depth::too_deep(slice) {
+        return Err(WireError::TooDeep(Box::new(deep)));
+    }
+    match malformed::describe(slice, slice.len()) {
+        Some(fault) => Err(WireError::Malformed(Box::new(fault))),
+        None => Ok(()),
+    }
 }
 
 /// Find the next `\x00` in `buf[start..limit]`, returning its absolute index.
@@ -1083,20 +1109,26 @@ mod tests {
         assert!(err.is_recoverable(), "got {err:?}");
     }
 
-    /// A doc whose declared length fits the buffer but whose contents are not
-    /// valid BSON passes the wire layer's structural check (length-only). The
-    /// full BSON decode happens in the server's `merge_op_msg_body`, which
-    /// surfaces the error as a recoverable `BadValue` reply. The wire layer
-    /// intentionally avoids a full decode to eliminate the double-parse overhead.
+    /// A document whose length is right and whose contents are not BSON is
+    /// refused as the message is parsed, in a sequence too: an `insert`'s
+    /// documents are stored as the bytes that arrive.
     #[test]
-    fn invalid_bson_content_passes_wire_layer() {
-        // length=8 (matches the slice, so framing is fine), but element type code
-        // 0x14 is not a valid BSON type. The wire layer accepts it; the server
-        // layer's `merge_op_msg_body` will reject it.
-        let doc_bytes = [8u8, 0, 0, 0, 0x14, b'x', 0x00, 0x00];
-        let frame = op_msg_body(&doc_bytes);
-        let msg = parse_op_msg(&frame).unwrap();
-        assert_eq!(msg.body, doc_bytes.as_slice());
+    fn invalid_bson_content_is_refused() {
+        // 0x14 is no BSON type.
+        let bad = [8u8, 0, 0, 0, 0x14, b'x', 0, 0];
+        let err = parse_op_msg(&op_msg_body(&bad)).unwrap_err();
+        assert!(err.is_recoverable());
+        assert_eq!(
+            err.to_string(),
+            "Unrecognized BSON type 20 in element with field name 'x' in object with unknown _id"
+        );
+        let mut frame = op_msg_body(&enc(&doc! {"insert": "c", "$db": "d"}));
+        frame.push(1);
+        frame.extend_from_slice(&(4 + 10 + bad.len() as i32).to_le_bytes());
+        frame.extend_from_slice(b"documents\0");
+        frame.extend_from_slice(&bad);
+        let err = parse_op_msg(&frame).unwrap_err();
+        assert!(matches!(err, WireError::Malformed(_)), "{err:?}");
     }
 
     #[test]

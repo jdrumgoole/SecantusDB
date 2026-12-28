@@ -1816,13 +1816,7 @@ pub fn apply_update_with(
                 }
             }
         }
-        if nesting_depth(&Bson::Document(result.clone()), 0) > MAX_NESTING_DEPTH {
-            return Err(Fallback::mongo(
-                15,
-                format!("Document exceeds maximum nesting depth of {MAX_NESTING_DEPTH}"),
-            )
-            .exec());
-        }
+        check_stored_depth(&result)?;
         Ok(result)
     } else {
         // A `$`-prefixed TOP-LEVEL key in a replacement is mongod's
@@ -1893,6 +1887,7 @@ pub fn apply_update_with(
             }
             new = ordered;
         }
+        check_stored_depth(&new)?;
         Ok(new)
     }
 }
@@ -1970,32 +1965,19 @@ fn dollar_field_error(
     }
 }
 
-/// The deepest a stored document may nest: documents and arrays inside one
-/// another, the document itself counting as one.
-const MAX_NESTING_DEPTH: usize = 180;
-
-/// How deep `value` nests, giving up once past the limit. A scalar is 0.
-fn nesting_depth(value: &Bson, above: usize) -> usize {
-    if above > MAX_NESTING_DEPTH {
-        return 0;
+/// Refuse an update whose result nests deeper than a stored document may.
+pub fn check_stored_depth(result: &Document) -> R<()> {
+    if crate::depth::exceeds_stored(result) {
+        return Err(Fallback::mongo(
+            15,
+            format!(
+                "Document exceeds maximum nesting depth of {}",
+                crate::depth::MAX_STORED
+            ),
+        )
+        .exec());
     }
-    match value {
-        Bson::Document(d) => {
-            1 + d
-                .values()
-                .map(|v| nesting_depth(v, above + 1))
-                .max()
-                .unwrap_or(0)
-        }
-        Bson::Array(a) => {
-            1 + a
-                .iter()
-                .map(|v| nesting_depth(v, above + 1))
-                .max()
-                .unwrap_or(0)
-        }
-        _ => 0,
-    }
+    Ok(())
 }
 
 /// Did a `$push` with `$sort` run over an array that holds anything?
@@ -2277,6 +2259,16 @@ pub fn update_parse_error(update: &Document, array_filters: &[Document]) -> Opti
     }
 }
 
+/// mongod's message (10396001) for a field path of more than 255 components,
+/// in an update or an index key (measured 8.2.11, 2026-12-28).
+pub const TOO_MANY_DOTS: &str = "Field paths cannot contain more than 255 '.'";
+
+/// Whether mongod's `FieldRef` refuses the path for its length: at 255 dots,
+/// whatever the message says.
+pub fn path_has_too_many_dots(path: &str) -> bool {
+    crate::expr_parse::longer_than(path, 255)
+}
+
 /// The FIRST thing wrong with an update's operator paths, in document order.
 ///
 /// The empty-path and conflict checks share one walk because mongod interleaves
@@ -2324,6 +2316,14 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
             ));
         };
         for (field, value) in fields.iter() {
+            // Before anything the path or the operand is refused for.
+            let renamed = value.as_str().filter(|_| op == "$rename");
+            if path_has_too_many_dots(field) || renamed.is_some_and(path_has_too_many_dots) {
+                return Some(UpdatePathFault::Invalid(
+                    10_396_001,
+                    TOO_MANY_DOTS.to_string(),
+                ));
+            }
             if let Some(problem) = operator_argument_error(op, field, value) {
                 return Some(UpdatePathFault::Invalid(2, problem));
             }
@@ -2370,10 +2370,27 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
                 }
                 claimed.push(parts);
             }
+            if op == "$pull" {
+                if let Some((code, message)) = pull_condition_error(value) {
+                    return Some(UpdatePathFault::Invalid(code, message));
+                }
+            }
             seen.extend(claimed);
         }
     }
     None
+}
+
+/// What mongod refuses about a `$pull`'s condition, which it parses with the
+/// update: a filter over an array's documents, or operators over its values
+/// (measured 8.2.11, 2026-12-28).
+fn pull_condition_error(value: &Bson) -> Option<(i32, String)> {
+    let condition = value.as_document()?;
+    let first = condition.keys().next()?;
+    if query::PATH_ACCEPTING_KEYWORDS.contains(&first.as_str()) || first == "$not" {
+        return None;
+    }
+    query::parse_refusal(condition)
 }
 
 /// What mongod refuses about one `field: value` of an operator when it parses

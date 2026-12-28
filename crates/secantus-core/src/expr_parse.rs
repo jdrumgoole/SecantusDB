@@ -147,8 +147,25 @@ pub fn key_path_error(path: &str) -> Option<Fallback> {
     path_error(path, true)
 }
 
+/// The most components a `FieldPath` may have: mongod's `maxBSONDepth`.
+const MAX_FIELD_PATH_LENGTH: usize = 200;
+/// mongod's message for a longer one (15, `Overflow`; measured 8.2.11,
+/// 2026-12-28).
+pub const FIELD_PATH_TOO_LONG: &str = "FieldPath is too long";
+
+/// Whether mongod's `FieldPath` refuses this path for its length. It asks
+/// after the path's own shape and before any component's name.
+pub fn field_path_is_too_long(path: &str) -> bool {
+    longer_than(path, MAX_FIELD_PATH_LENGTH)
+}
+
+/// Whether a dotted path has more than `most` components.
+pub(crate) fn longer_than(path: &str, most: usize) -> bool {
+    path.split('.').nth(most).is_some()
+}
+
 /// The `FieldPath` constructor over a dotted path: 40352 for an empty path,
-/// 40353 for a trailing dot, then each component's name.
+/// 40353 for a trailing dot, 15 for one too long, then each component's name.
 pub fn field_path_error(path: &str) -> Option<Fallback> {
     path_error(path, false)
 }
@@ -162,7 +179,53 @@ fn path_error(path: &str, key: bool) -> Option<Fallback> {
     if path.ends_with('.') {
         return Some(Fallback::mongo(40353, "FieldPath must not end with a '.'.").bare());
     }
+    if field_path_is_too_long(path) {
+        return Some(Fallback::mongo(15, FIELD_PATH_TOO_LONG).bare());
+    }
     path.split('.').find_map(|name| name_error(name, key))
+}
+
+/// What the `FieldPath` of a `"$a.b"` or `"$$var.b"` operand refuses. The path
+/// is built from its variable, `CURRENT` when it names none, which is a
+/// component of it (measured 8.2.11, 2026-12-28).
+fn operand_path_error(operand: &str) -> Option<Fallback> {
+    let path = operand.strip_prefix('$')?;
+    let Some(of_variable) = path.strip_prefix('$') else {
+        return sort_path_error(path);
+    };
+    // The variable's own name is checked where it is looked up.
+    let (variable, _) = of_variable.split_once('.')?;
+    if variable.is_empty() || variable.starts_with('$') {
+        return None;
+    }
+    path_error(of_variable, false)
+}
+
+/// [`field_path_error`] for a path mongod reads through `CURRENT`, which
+/// leaves it one component fewer: an operand's, and a key a window sorts on.
+pub fn sort_path_error(path: &str) -> Option<Fallback> {
+    match field_path_error(path) {
+        // A trailing dot and an empty path are refused first.
+        Some(e) if !matches!(e.as_mongo(), Some((15998 | 16410, _))) => Some(e),
+        _ if longer_than(path, MAX_FIELD_PATH_LENGTH - 1) => {
+            Some(Fallback::mongo(15, FIELD_PATH_TOO_LONG).bare())
+        }
+        other => other,
+    }
+}
+
+/// The first field path anywhere in `v` that mongod's `FieldPath` refuses,
+/// for a stage whose expressions are otherwise checked as they run.
+pub fn field_paths(v: &Bson) -> R {
+    match v {
+        Bson::String(_) => operand(v),
+        Bson::Array(items) => items.iter().try_for_each(field_paths),
+        Bson::Document(d) if crate::bsondoc::carrier_bytes(d).is_none() => d
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "$literal" | "$const"))
+            .try_for_each(|(_, v)| field_paths(v)),
+        _ => Ok(()),
+    }
 }
 
 /// `Expression::parseOperand`: any value in expression position.
@@ -178,6 +241,7 @@ pub fn operand(v: &Bson) -> R {
         Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") && s.contains('\0') => {
             Err(field_name_error(&s[1..]).unwrap_or(Fallback::Defer))
         }
+        Bson::String(s) => operand_path_error(s).map_or(Ok(()), Err),
         Bson::Document(d) => object(d),
         Bson::Array(items) => items.iter().try_for_each(operand),
         _ => Ok(()),
@@ -306,6 +370,10 @@ fn add_fields_element(value: &Bson, path: &str, seen: &mut PathSet, raw: &str) -
             seen.insert(path, raw)?;
             continue;
         }
+        if name.is_empty() && !matches!(child, Bson::Document(_)) {
+            // The path ends with the dot before it.
+            return Err(key_path_error(&format!("{path}.")).unwrap_or(Fallback::Defer));
+        }
         if name.contains('.') {
             return Err(Fallback::mongo(
                 40183,
@@ -405,6 +473,8 @@ struct ProjectionParse {
     /// `kBanComputedFields`: the policy a wildcard index's projection is
     /// parsed under.
     ban_computed: bool,
+    /// The components of the path the elements being read are under.
+    above: usize,
 }
 
 fn computed_field_banned() -> Fallback {
@@ -438,6 +508,7 @@ fn projection_parse(spec: &Document, kind: ProjectionKind, ban_computed: bool) -
         kind,
         ty: None,
         ban_computed,
+        above: 0,
     };
     let mut root = Node::Inner(Vec::new());
     for (name, value) in spec {
@@ -504,6 +575,10 @@ impl ProjectionParse {
                 .bare());
             }
             return Ok(());
+        }
+        // The whole path is one `FieldPath`, its parents' names included.
+        if self.above > 0 && longer_than(name, MAX_FIELD_PATH_LENGTH.saturating_sub(self.above)) {
+            return Err(Fallback::mongo(15, FIELD_PATH_TOO_LONG).bare());
         }
         match value {
             // A string that is not UTF-8 is an expression, not a sub-object.
@@ -631,9 +706,13 @@ impl ProjectionParse {
             if first.starts_with('$') {
                 match (self.kind, first.as_str()) {
                     (ProjectionKind::Find, "$slice") => return self.find_slice(name, d, parent),
-                    // find's own operator, checked by the find path.
+                    // find's own operator, a filter's in all but its place.
                     (ProjectionKind::Find, "$elemMatch") => {
-                        return add_node(parent, name, Node::Leaf)
+                        if let Some(Bson::Document(inner)) = d.get("$elemMatch") {
+                            let on_field = bson::doc! { name: { "$elemMatch": inner.clone() } };
+                            crate::query::filter_parses(&on_field, &operand)?;
+                        }
+                        return add_node(parent, name, Node::Leaf);
                     }
                     (ProjectionKind::Aggregation, "$elemMatch") => {
                         return Err(
@@ -671,9 +750,12 @@ impl ProjectionParse {
             add_node(parent, name, Node::Inner(Vec::new()))?;
         }
         let node = inner_at(parent, name).expect("added above");
+        let levels = name.split('.').count();
+        self.above += levels;
         for (child, value) in d {
             self.element(child, value, node, false)?;
         }
+        self.above -= levels;
         Ok(())
     }
 }

@@ -26,6 +26,7 @@ pub mod bsoncolumn;
 pub mod bsondoc;
 pub mod collation;
 pub mod deadline;
+pub mod depth;
 pub mod diff;
 pub mod docstore;
 mod elem_match_key;
