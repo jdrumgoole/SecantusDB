@@ -444,6 +444,39 @@ fn db_pointer_value(v: &Bson) -> Option<Vec<u8>> {
     buf.get(7..buf.len().checked_sub(1)?).map(<[u8]>::to_vec)
 }
 
+/// [`bson_lt`] both ways at once. Containers are walked once: asking `<` and
+/// then `>` of each element doubles the work at every level of nesting.
+fn bson_order(a: &Bson, b: &Bson) -> Option<Ordering> {
+    match (a, b) {
+        (Bson::Document(x), Bson::Document(y)) => {
+            // Type rank, then name, then value -- see `doc_cmp`.
+            for ((ak, av), (bk, bv)) in x.iter().zip(y.iter()) {
+                let by_name = lt_rank(av).cmp(&lt_rank(bv)).then_with(|| ak.cmp(bk));
+                if by_name != Ordering::Equal {
+                    return Some(by_name);
+                }
+                match bson_order(av, bv)? {
+                    Ordering::Equal => {}
+                    other => return Some(other),
+                }
+            }
+            Some(x.len().cmp(&y.len()))
+        }
+        (Bson::Array(x), Bson::Array(y)) => {
+            for (av, bv) in x.iter().zip(y.iter()) {
+                match bson_order(av, bv)? {
+                    Ordering::Equal => {}
+                    other => return Some(other),
+                }
+            }
+            Some(x.len().cmp(&y.len()))
+        }
+        _ if bson_lt(a, b)? => Some(Ordering::Less),
+        _ if bson_lt(b, a)? => Some(Ordering::Greater),
+        _ => Some(Ordering::Equal),
+    }
+}
+
 /// Python's `ordering._bson_lt(a, b)` — BSON-order strict-less as a single
 /// relation. Unlike [`cmp`], this needs no transitivity (it backs `$min` /
 /// `$max`, one comparison per write, not a sort), so it covers the types
@@ -502,35 +535,8 @@ pub fn bson_lt(a: &Bson, b: &Bson) -> Option<bool> {
             Some(crate::regexutil::regex_sort_key(x) < crate::regexutil::regex_sort_key(y))
         }
         (Bson::MinKey, Bson::MinKey) | (Bson::MaxKey, Bson::MaxKey) => Some(false),
-        (Bson::Document(x), Bson::Document(y)) => {
-            // Type rank, then name, then value -- see `doc_cmp`.
-            for ((ak, av), (bk, bv)) in x.iter().zip(y.iter()) {
-                let (ra, rb) = (lt_rank(av), lt_rank(bv));
-                if ra != rb {
-                    return Some(ra < rb);
-                }
-                if ak != bk {
-                    return Some(ak < bk);
-                }
-                if bson_lt(av, bv)? {
-                    return Some(true);
-                }
-                if bson_lt(bv, av)? {
-                    return Some(false);
-                }
-            }
-            Some(x.len() < y.len())
-        }
-        (Bson::Array(x), Bson::Array(y)) => {
-            for (av, bv) in x.iter().zip(y.iter()) {
-                if bson_lt(av, bv)? {
-                    return Some(true);
-                }
-                if bson_lt(bv, av)? {
-                    return Some(false);
-                }
-            }
-            Some(x.len() < y.len())
+        (Bson::Document(_), Bson::Document(_)) | (Bson::Array(_), Bson::Array(_)) => {
+            Some(bson_order(a, b)? == Ordering::Less)
         }
         _ => {
             if let (Bson::String(x), Bson::String(y)) = (a, b) {
@@ -572,6 +578,24 @@ mod tests {
 
     fn b(v: bson::Bson) -> Bson {
         v
+    }
+
+    #[test]
+    fn nested_values_are_compared_once_a_level() {
+        let nest = |leaf: i32| (0..150).fold(b(bson!(leaf)), |v, _| b(bson!([{ "a": v }])));
+        assert_eq!(bson_lt(&nest(1), &nest(1)), Some(false));
+        assert_eq!(bson_lt(&nest(1), &nest(2)), Some(true));
+        assert_eq!(bson_lt(&nest(2), &nest(1)), Some(false));
+        let (x, y) = (b(bson!({"a": 1, "b": 2})), b(bson!({"a": 1})));
+        assert_eq!(
+            (bson_lt(&y, &x), bson_lt(&x, &y)),
+            (Some(true), Some(false))
+        );
+        let (x, y) = (b(bson!({"b": 1})), b(bson!({"a": "s"})));
+        assert_eq!(
+            (bson_lt(&x, &y), bson_lt(&y, &x)),
+            (Some(true), Some(false))
+        );
     }
 
     #[test]

@@ -33,6 +33,21 @@ field at fault, and nothing of its batch is stored.
 - **`$unwind`'s `includeArrayIndex`** made one field named `"x.i"` for a dotted
   name, where `mongod` nests it, and returned the index as an int32, where
   `mongod` returns a long.
+- **Partial filters.** At most 4 levels (67 `CannotCreateIndex`), and two
+  filters that parse alike (`{a: 1}`, `{$and: [{a: 1}]}`, an `$or` in another
+  order) are one index, so making it again is no error.
+- **`$min` / `$max` and comparisons of deeply nested values** took twice as
+  long for each level; they take one pass.
+- **`create`'s `idIndex`** was hardly checked: an unknown option, an option an
+  `_id` index does not take, a missing name or a collation other than the
+  collection's was accepted. An index key's value of a wrong type is named as
+  `mongod` names it, and a `Decimal128` direction is accepted.
+- **`$setWindowFields`** ignored an argument it did not know beside a window
+  function, and answered "not supported" for a malformed one.
+- **`$geoNear`** looks for its index before it judges `near`, and `$group` and
+  `$mod` check their arguments in `mongod`'s order.
+- **A value nested over 100 levels in an error message** is printed as
+  `{ ... }`, or refused with 16150, where `mongod` does each.
 - Pinned by `tests/mongod_live/test_input_limits.py`.
 
 #### Known differences
@@ -40,3 +55,6 @@ field at fault, and nothing of its batch is stored.
 - `mongod` counts a stored document read whole (`$$ROOT`, a `$literal`, what a
   `$lookup` returns) as one level of the result it is put in. This server
   counts its real levels, so it refuses a result over 200 levels sooner.
+- A `$project` or `$addFields` 199 or 200 levels deep inside a `$lookup` or
+  `$unionWith` pipeline is refused by `mongod`, which writes the sub-pipeline
+  out again one level down, and answered here.

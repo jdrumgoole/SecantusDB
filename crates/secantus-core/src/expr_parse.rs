@@ -148,7 +148,7 @@ pub fn key_path_error(path: &str) -> Option<Fallback> {
 }
 
 /// The most components a `FieldPath` may have: mongod's `maxBSONDepth`.
-const MAX_FIELD_PATH_LENGTH: usize = 200;
+pub const MAX_FIELD_PATH_LENGTH: usize = 200;
 /// mongod's message for a longer one (15, `Overflow`; measured 8.2.11,
 /// 2026-12-28).
 pub const FIELD_PATH_TOO_LONG: &str = "FieldPath is too long";
@@ -266,7 +266,7 @@ pub fn operator(d: &Document) -> R {
             15983,
             format!(
                 "An object representing an expression must have exactly one field: {}",
-                crate::query::bson_value_repr(&Bson::Document(d.clone()))
+                crate::query::bson_object_repr(d)
             ),
         )
         .bare());
@@ -311,7 +311,7 @@ pub fn object_literal(d: &Document) -> R {
                 16406,
                 format!(
                     "duplicate field name specified in object literal: {}",
-                    crate::query::bson_value_repr(&Bson::Document(d.clone()))
+                    crate::query::bson_object_repr(d)
                 ),
             )
             .bare());
@@ -327,7 +327,7 @@ pub fn object_literal(d: &Document) -> R {
 /// (`AddFieldsProjectionExecutor::parse`). mongod 8.2.11,
 /// `add_fields_projection_executor.cpp`.
 pub fn add_fields_spec(spec: &Document) -> R {
-    let raw = crate::query::bson_value_repr(&Bson::Document(spec.clone()));
+    let raw = crate::query::bson_object_repr(spec);
     let mut seen = PathSet::default();
     for (name, value) in spec {
         if let Some(e) = key_path_error(name) {
@@ -682,7 +682,7 @@ impl ProjectionParse {
                     "Invalid $slice syntax. The given syntax {} did not match the find() \
                      syntax because :: Location{code}: {why} :: The given syntax did not \
                      match the expression $slice syntax. :: caused by :: {message}",
-                    crate::query::bson_value_repr(&Bson::Document(d.clone()))
+                    crate::query::bson_object_repr(d)
                 ),
             )
             .bare());

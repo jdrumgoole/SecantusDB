@@ -65,6 +65,28 @@ pub fn not_bson() -> Fallback {
     Fallback::mongo(15, not_bson_message()).with_folded(false)
 }
 
+/// The levels mongod prints of a value inside a message.
+pub const MAX_PRINTED: usize = 100;
+
+/// What mongod answers in place of a message that quotes `value`, when the
+/// value is too deep for it to print (measured 8.2.11, 2026-12-28).
+pub fn unprintable(value: &Bson) -> Option<(i32, String)> {
+    value_exceeds(value, MAX_PRINTED).then(|| {
+        (
+            16150,
+            format!("Reached maximum recursion depth of {MAX_PRINTED}"),
+        )
+    })
+}
+
+/// The error `code` with `message`, which quotes `value`; or [`unprintable`].
+pub(crate) fn quoting(value: &Bson, code: i32, message: impl FnOnce() -> String) -> Fallback {
+    match unprintable(value) {
+        Some((code, message)) => Fallback::mongo(code, message),
+        None => Fallback::mongo(code, message()),
+    }
+}
+
 /// Refuse a value no stage should be handed.
 pub(crate) fn check_built(value: &Bson) -> Result<(), Fallback> {
     if value_exceeds(value, MAX_BUILT) {

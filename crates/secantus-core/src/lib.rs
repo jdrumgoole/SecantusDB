@@ -68,6 +68,7 @@ pub mod wildcard;
 // `Result<_, ()>` "defer" signals stay internal rather than public API).
 mod decimal;
 pub use decimal::{decimal_as_exact_double, decimal_to_i64_exact, decimal_to_i64_saturating};
+pub use group::accumulator_refusal;
 mod densify;
 mod explain;
 pub mod expr_rewrite;

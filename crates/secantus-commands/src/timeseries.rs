@@ -420,7 +420,7 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
                 format!(
                     "Error in specification {} :: caused by :: Index Key can contain only one \
                      wildcard index field",
-                    secantus_core::query::bson_value_repr(&Bson::Document(shown))
+                    secantus_core::query::bson_object_repr(&shown)
                 ),
             ));
         }
@@ -448,7 +448,7 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
         } else {
             "measurement fields must be ascending or descending (numbers only), or '2dsphere'"
         };
-        let shown = secantus_core::query::bson_value_repr(&Bson::Document(key.clone()));
+        let shown = secantus_core::query::bson_object_repr(key);
         return Some(CommandError::new(
             67,
             "CannotCreateIndex",
@@ -493,7 +493,7 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
 /// first, so this comes before every other check of the spec (code 67).
 pub(crate) fn untranslatable_partial(filter: &Document, fields: &Fields) -> Option<CommandError> {
     let refuse = |what: &str, path: &str, op: &str, value: Bson| {
-        let shown = secantus_core::query::bson_value_repr(&Bson::Document(pred(path, op, value)));
+        let shown = secantus_core::query::bson_object_repr(&pred(path, op, value));
         Some(CommandError::new(
             5916301,
             "Location5916301",
@@ -561,7 +561,7 @@ pub(crate) fn untranslatable_partial(filter: &Document, fields: &Fields) -> Opti
                     }
                     let mut out = Document::new();
                     out.insert(key.clone(), shown);
-                    let text = secantus_core::query::bson_value_repr(&Bson::Document(out));
+                    let text = secantus_core::query::bson_object_repr(&out);
                     return Some(CommandError::new(
                         5916301,
                         "Location5916301",

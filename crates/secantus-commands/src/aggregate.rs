@@ -4241,30 +4241,6 @@ fn validate_set_window_fields(stage: &str, spec: Option<&Bson>) -> Result<(), Co
             format!("BSON field '{stage}.output' is missing but a required field"),
         ));
     }
-    // The same silent acceptance one level down: an unknown key inside `window`
-    // was ignored, so a misspelled `documents` widened the window to the whole
-    // partition without saying so.
-    if let Some(output) = spec.get("output").and_then(Bson::as_document) {
-        for (_field, field_spec) in output.iter() {
-            let Some(fs) = field_spec.as_document() else {
-                continue;
-            };
-            let Some(window) = fs.get("window").and_then(Bson::as_document) else {
-                continue;
-            };
-            if window
-                .keys()
-                .any(|k| !matches!(k.as_str(), "documents" | "range" | "unit"))
-            {
-                return Err(CommandError::new(
-                    9,
-                    "FailedToParse",
-                    "'window' field can only contain 'documents' as the only argument \
-                     or 'range' with an optional 'unit' field",
-                ));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -6568,7 +6544,19 @@ fn geo_near_stage(spec: &Document) -> Result<GeoNearStage<'_>, CommandError> {
             parts.get(1).and_then(|v| bson_f64(v)),
         ) {
             (Some(x), Some(y)) => (x, y),
-            _ => return Err(fail(2, "invalid argument in geo near query: 0".to_string())),
+            _ => {
+                let first = near.as_document().map(|d| d.keys().next());
+                return Err(fail(
+                    2,
+                    match first {
+                        Some(None) => "$geometry is required for geo near query".to_string(),
+                        Some(Some(name)) => {
+                            format!("invalid argument in geo near query: {name}")
+                        }
+                        None => "invalid argument in geo near query: 0".to_string(),
+                    },
+                ));
+            }
         }
     };
     let radians = spherical && !geojson;
@@ -6637,8 +6625,11 @@ fn near_stage(
     let spec = spec
         .and_then(Bson::as_document)
         .ok_or_else(|| bad_value("$geoNear requires a document spec"))?;
-    let stage = geo_near_stage(spec)?;
-    if let Some(c) = coll {
+    let stage = geo_near_stage(spec);
+    // The index is looked for before the point is read.
+    let bad_point = matches!(&stage, Err(e) if e.code == 5_860_401
+        || e.errmsg.contains("geo near query"));
+    if let (Some(c), true) = (coll, stage.is_ok() || bad_point) {
         if !storage.collection_exists(db, c).map_err(command_error)? {
             return Err(CommandError::new(
                 26,
@@ -6646,7 +6637,11 @@ fn near_stage(
                 format!("$geoNear requires a geo index to run, but {db}.{c} does not exist"),
             ));
         }
+        if bad_point && !spec.contains_key("key") {
+            infer_geo_near_key(db, coll, storage)?;
+        }
     }
+    let stage = stage?;
     let key: String = match stage.key {
         Some(k) => k.to_string(),
         None => infer_geo_near_key(db, coll, storage)?,

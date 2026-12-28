@@ -789,6 +789,9 @@ fn push_apply(arr: &mut Vec<Bson>, value: &Bson) -> R<()> {
             return Ok(());
         }
     };
+    if let Some((code, message)) = unprintable_push_modifier(m) {
+        return Err(Fallback::mongo(code, message));
+    }
     if let Some(problem) = push_modifier_error(m) {
         return Err(Fallback::mongo(2, problem));
     }
@@ -838,6 +841,16 @@ fn whole_number(v: &Bson) -> Option<i64> {
         Bson::Double(d) if d.fract() == 0.0 && d.abs() < 9.0e18 => Some(*d as i64),
         _ => None,
     }
+}
+
+/// A `$position` or `$slice` of a `$push` too deep for the message that would
+/// refuse it.
+fn unprintable_push_modifier(m: &Document) -> Option<(i32, String)> {
+    m.contains_key("$each").then_some(())?;
+    ["$position", "$slice"]
+        .iter()
+        .filter_map(|clause| m.get(clause))
+        .find_map(crate::depth::unprintable)
 }
 
 /// What mongod says about a `$push` value written with `$each`, or `None` when
@@ -1188,13 +1201,12 @@ fn apply_op(
                 // the standalone server reads as "$pop is not supported".
                 let dir_int = match crate::query::coerce_int64_argument(dir, path) {
                     None => {
-                        return Err(Fallback::mongo(
-                            9,
+                        return Err(crate::depth::quoting(dir, 9, || {
                             format!(
                                 "Expected a number in: {path}: {}",
                                 crate::query::bson_value_repr(dir)
-                            ),
-                        ));
+                            )
+                        }));
                     }
                     Some(Err(e)) => return Err(e),
                     Some(Ok(n)) => n,
@@ -2324,6 +2336,11 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
                     TOO_MANY_DOTS.to_string(),
                 ));
             }
+            if let ("$push", Bson::Document(m)) = (op.as_str(), value) {
+                if let Some((code, message)) = unprintable_push_modifier(m) {
+                    return Some(UpdatePathFault::Invalid(code, message));
+                }
+            }
             if let Some(problem) = operator_argument_error(op, field, value) {
                 return Some(UpdatePathFault::Invalid(2, problem));
             }
@@ -2650,22 +2667,7 @@ pub fn path_not_viable_error(doc: &Document, update: &Document) -> Option<String
 /// `render_scalar` extended to arrays and sub-documents. mongod spaces the
 /// brackets — `[ 1 ]`, `{ a: 1 }` — in the `PathNotViable` message.
 fn render_value(v: &Bson) -> String {
-    match v {
-        Bson::Document(d) if d.is_empty() => "{}".to_string(),
-        Bson::Document(d) => {
-            let inner: Vec<String> = d
-                .iter()
-                .map(|(k, x)| format!("{k}: {}", render_value(x)))
-                .collect();
-            format!("{{ {} }}", inner.join(", "))
-        }
-        Bson::Array(a) if a.is_empty() => "[]".to_string(),
-        Bson::Array(a) => {
-            let inner: Vec<String> = a.iter().map(render_value).collect();
-            format!("[ {} ]", inner.join(", "))
-        }
-        _ => render_scalar(v),
-    }
+    render_scalar(v)
 }
 
 /// mongod's numeric domain for `$inc` / `$mul`: int32 / int64 / double /

@@ -50,7 +50,7 @@ fn type_name(v: &Bson) -> &'static str {
 }
 
 fn repr(d: &Document) -> String {
-    secantus_core::query::bson_value_repr(&Bson::Document(d.clone()))
+    secantus_core::query::bson_object_repr(d)
 }
 
 // ------------------------------------------------------------- storage --

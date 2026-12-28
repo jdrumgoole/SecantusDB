@@ -14,7 +14,7 @@ import struct
 from typing import Any
 
 import pytest
-from bson import decode, encode
+from bson import Decimal128, MinKey, ObjectId, Timestamp, decode, encode
 from pymongo.errors import OperationFailure
 
 from tests.mongod_live.conftest import same
@@ -375,6 +375,251 @@ def test_a_document_that_cannot_be_read_is_refused_and_none_of_its_batch_stored(
             query = b"\0" * 4 + b"admin.$cmd\0" + struct.pack("<ii", 0, -1) + hello
             out.append(_send(client, 2004, query))
         return out
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def _wrap(n: int, leaf: Any, op: str = "$and") -> Any:
+    for _ in range(n):
+        leaf = {op: [leaf]}
+    return leaf
+
+
+def _array(n: int, leaf: Any = 1) -> Any:
+    for _ in range(n):
+        leaf = [leaf]
+    return leaf
+
+
+def _filter(f: Any) -> dict[str, Any]:
+    return {"find": "c", "filter": f}
+
+
+def _update(u: Any) -> dict[str, Any]:
+    return {"update": "c", "updates": [{"q": {"_id": 1}, "u": u}]}
+
+
+def _index(key: Any, name: str, **options: Any) -> dict[str, Any]:
+    return {"createIndexes": "c", "indexes": [{"key": key, "name": name, **options}]}
+
+
+# Every message that quotes the value it refuses.
+QUOTED: dict[str, Any] = {
+    "size": lambda v: _filter({"a": {"$size": v}}),
+    "bits": lambda v: _filter({"a": {"$bitsAllSet": v}}),
+    "schema": lambda v: _filter({"$jsonSchema": {"maxLength": v}}),
+    "slice": lambda v: _update({"$push": {"n": {"$each": [], "$slice": v}}}),
+    "position": lambda v: _update({"$push": {"n": {"$each": [], "$position": v}}}),
+    "pop": lambda v: _update({"$pop": {"a": v}}),
+    "skip": lambda v: _agg({"$skip": v}),
+    "limit": lambda v: _agg({"$limit": v}),
+    "mod": lambda v: _filter({"a": {"$mod": v}}),
+}
+
+
+@pytest.mark.parametrize("place", QUOTED)
+def test_a_message_quotes_a_value_of_up_to_100_levels(
+    rust_mongo: Any, mongod: Any, place: str
+) -> None:
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        values = [f(n) for n in (1, 99, 100, 101, 102, 150) for f in (_array, _nest)]
+        return [_answer(db, QUOTED[place](v)) for v in values]
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_a_partial_filter_has_4_levels(rust_mongo: Any, mongod: Any) -> None:
+    leaves = [
+        {"a": 1},
+        {"a": 1, "b": 2},
+        {"a": {"$gt": 1, "$lt": 3}},
+        {"a": {"$ne": 1}},
+        {"$nor": [{"a": 1}]},
+        {"$expr": {"$eq": ["$a", 1]}},
+    ]
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        out = []
+        for op in ("$and", "$or"):
+            for n in (0, 2, 3, 4, 5, 90):
+                for leaf in leaves:
+                    name = f"i{len(out)}"
+                    spec = _index({name: 1}, name, partialFilterExpression=_wrap(n, leaf, op))
+                    out.append(_answer(db, spec))
+                    db.c.drop_indexes()
+        return out
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_partial_filters_that_parse_alike_are_one_index(rust_mongo: Any, mongod: Any) -> None:
+    x, y, z = {"a": 1}, {"b": 2}, {"c": {"$gt": 3}}
+    filters = [
+        x,
+        {"a": {"$eq": 1.0}},
+        {"$and": [{"$and": [x]}]},
+        {"$or": [x]},
+        {"$and": [x, x]},
+        {"$and": [x, {"$or": [x, y]}]},
+        {**x, **y},
+        {"$and": [y, x]},
+        {"$or": [y, x, z]},
+        {"$or": [{"$or": [x, y]}, z]},
+        {"$or": [{"a": 1}, {"a": 2}]},
+        {"a": {"$in": [2, 1]}},
+    ]
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        out = []
+        for first in filters:
+            for second in filters:
+                db.c.drop_indexes()
+                out.append(_answer(db, _index({"q": 1}, "one", partialFilterExpression=first)))
+                for name in ("one", "two"):
+                    out.append(_answer(db, _index({"q": 1}, name, partialFilterExpression=second)))
+        return out
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_an_index_key_value_is_a_number_or_a_plugin(rust_mongo: Any, mongod: Any) -> None:
+    values = [None, [1], {"a": 1}, {}, b"x", ObjectId("0" * 24), Timestamp(1, 1), MinKey()]
+    values += [True, 0, "", "x", float("nan"), Decimal128("0"), Decimal128("-1"), -1.5, 1]
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        out = []
+        for i, v in enumerate(values):
+            out.append(_answer(db, _index({f"k{i}": v}, f"k{i}")))
+            made = {"create": f"made{i}", "idIndex": {"key": {"_id": v}, "name": "_id_"}}
+            out.append(_answer(db, made))
+        for key in ({}, {"": 1}, {"$x": 1}, {"a": 1}, {"_id": 1, "a": 1}, {_path(300): 1}):
+            out.append(_answer(db, {"create": "other", "idIndex": {"key": key, "name": "_id_"}}))
+        return out
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_an_id_index_takes_no_option_and_the_collections_collation(
+    rust_mongo: Any, mongod: Any
+) -> None:
+    options: list[dict[str, Any]] = [
+        {"x": 1, "v": 3},
+        {"v": 3},
+        {"v": "x"},
+        {"name": 1},
+        {"name": ""},
+        {"unique": True, "name": ""},
+        {"unique": "x"},
+        {"unique": True, "prepareUnique": True},
+        {"weights": {}, "unique": True},
+        {"expireAfterSeconds": -1},
+        {"collation": {}},
+        {"collation": {"locale": "zz"}},
+        {"collation": {"locale": "en"}},
+        {"collation": {"locale": "en", "strength": 2}},
+        {"collation": {"locale": "simple"}},
+        {"clustered": True},
+    ]
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        out = [
+            _answer(db, {"create": f"m{i}", "idIndex": s}) for i, s in enumerate(({}, {"key": 1}))
+        ]
+        for i, option in enumerate(options):
+            for key in ({"_id": 1}, {"a": 1}):
+                spec = {"key": key, "name": "_id_", **option}
+                for given in ({}, {"collation": {"locale": "en"}}):
+                    db.drop_collection(f"n{i}")
+                    out.append(_answer(db, {"create": f"n{i}", "idIndex": spec, **given}))
+        for option in ({"expireAfterSeconds": -1}, {"collation": {}}, {"weights": {}}):
+            out.append(_answer(db, _index({"_id": 1}, "_id_", **option)))
+        return out
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_a_window_output_takes_one_function_and_a_window(rust_mongo: Any, mongod: Any) -> None:
+    functions: dict[str, Any] = {
+        "$sum": 1,
+        "$rank": {},
+        "$shift": {"output": "$a", "by": 1},
+        "$derivative": {"input": "$a"},
+        "$expMovingAvg": {"input": "$a", "N": 2},
+        "$linearFill": "$a",
+        "$firstN": {"n": 1, "input": "$a"},
+        "$covariancePop": ["$a", "$a"],
+        "$minMaxScaler": {"input": "$a"},
+        "$foo": 1,
+    }
+    whole = {"documents": ["unbounded", "unbounded"]}
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        outputs: list[Any] = [[], "x", None, {}, {"z": 1}, {"window": {}}, {"window": 1, "z": 1}]
+        for op, arg in functions.items():
+            outputs += [{op: arg, "z": 1}, {"z": 1, op: arg}, {op: arg, "$avg": 1}]
+            outputs += [{"$avg": 1, op: arg}, {op: arg, "$zz": 1}, {op: arg, "window": whole}]
+            outputs += [{op: arg, "window": w} for w in (1, None, {}, {"z": 1})]
+            outputs += [{op: arg, "window": 1, "z": 1}, {op: arg, "z": 1, "window": 1}]
+        window = [{"$setWindowFields": {"sortBy": {"a": 1}, "output": {"x": o}}} for o in outputs]
+        return [_answer(db, _agg(stage)) for stage in window]
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_a_stage_refuses_its_arguments_in_order(rust_mongo: Any, mongod: Any) -> None:
+    groups = [{"z": 1}, {"z": {"y": 1}}, {"z": {"$sum": 1}}, {"z": {"$foo": 1}}]
+    groups += [{"z": {}}, {"z.y": {"$sum": 1}}, {}]
+    nears: list[Any] = [[[1]], {"z": 1}, [1], ["x", "y"], "x", {"type": "Point"}, {}]
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        db.plain.insert_one({"a": 1})
+        out = [_answer(db, _agg({"$group": g})) for g in groups]
+        for near in nears:
+            for on in ("c", "plain", "missing"):
+                stage = {"$geoNear": {"near": near, "distanceField": "d"}}
+                out.append(_answer(db, _agg(stage, on=on)))
+        return out
+
+    same(answers(rust_mongo), answers(mongod))
+
+
+def test_a_long_path_is_refused_where_query_settings_apply(rust_mongo: Any) -> None:
+    """The settings are looked up by the query's shape, which is taken before
+    the command is checked. Only a replica set's mongod takes settings."""
+    db = _seed(rust_mongo)
+    query = {"find": "c", "filter": {"a": 1}, "projection": {"b": 1}}
+    settings = {"queryFramework": "sbe"}
+    setting = {"setQuerySettings": {**query, "$db": db.name}, "settings": settings}
+    made = rust_mongo.admin.command(setting)
+    try:
+        for n in (201, 20_000):
+            long = {**query, "projection": {_path(n): 1}}
+            assert _answer(db, long) == [15, "FieldPath is too long"]
+            assert _answer(db, {"explain": long}) == [15, "FieldPath is too long"]
+            refused = _answer(db, _agg({"$project": {_path(n): 1}}))
+            assert refused == [15, "Invalid $project :: caused by :: FieldPath is too long"]
+    finally:
+        rust_mongo.admin.command({"removeQuerySettings": made["queryShapeHash"]})
+
+
+def test_equal_nested_values_are_compared_in_one_pass(rust_mongo: Any, mongod: Any) -> None:
+    """Each level once took twice the time of the one inside it."""
+
+    def answers(client: Any) -> list[Any]:
+        db = _seed(client)
+        db.deep.insert_many([{"_id": i, "a": _nest(170)} for i in range(2)])
+        db.deep.update_one({"_id": 0}, {"$min": {"a": _nest(170)}, "$max": {"b": _nest(170)}})
+        group = {"_id": None, "low": {"$min": "$a"}, "high": {"$max": "$a"}}
+        reply = _answer(db, _agg({"$group": group}, {"$count": "n"}, on="deep"))
+        same_value = {"$expr": {"$lte": ["$a", {"$literal": _nest(170)}]}}
+        return [reply, db.deep.count_documents(same_value, maxTimeMS=20_000)]
 
     same(answers(rust_mongo), answers(mongod))
 

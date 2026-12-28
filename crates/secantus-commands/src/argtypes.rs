@@ -1398,6 +1398,14 @@ pub(crate) fn require_sort_spec(sort: &Document) -> Result<(), CommandError> {
 }
 
 pub(crate) fn render_stage_value(v: &Bson) -> String {
+    // A whole document is no level of its own; an element's value is one.
+    render_at(v, usize::from(!matches!(v, Bson::Document(_))))
+}
+
+/// [`render_stage_value`] for a value `level` containers down: mongod prints
+/// what is over 100 down as `{ ... }` (measured 8.2.11, 2026-12-28).
+fn render_at(v: &Bson, level: usize) -> String {
+    use secantus_core::depth::MAX_PRINTED;
     match v {
         Bson::String(s) => format!("\"{s}\""),
         Bson::Boolean(b) => b.to_string(),
@@ -1415,18 +1423,20 @@ pub(crate) fn render_stage_value(v: &Bson) -> String {
         Bson::ObjectId(oid) => format!("ObjectId('{oid}')"),
         Bson::DateTime(d) => format!("new Date({})", d.timestamp_millis()),
         Bson::Array(a) if a.is_empty() => "[]".to_string(),
+        Bson::Array(_) if level > MAX_PRINTED => "[ ... ]".to_string(),
         Bson::Array(a) => format!(
             "[ {} ]",
             a.iter()
-                .map(render_stage_value)
+                .map(|x| render_at(x, level + 1))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         Bson::Document(d) if d.is_empty() => "{}".to_string(),
+        Bson::Document(_) if level > MAX_PRINTED => "{ ... }".to_string(),
         Bson::Document(d) => format!(
             "{{ {} }}",
             d.iter()
-                .map(|(k, v)| format!("{k}: {}", render_stage_value(v)))
+                .map(|(k, v)| format!("{k}: {}", render_at(v, level + 1)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -2789,6 +2799,9 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
                     Bson::Double(v) => *v,
                     Bson::Decimal128(d) => d.to_string().parse::<f64>().unwrap_or(f64::NAN),
                     _ => {
+                        if let Some(e) = secantus_core::depth::unprintable(spec) {
+                            return Some(e);
+                        }
                         return Some((
                             code,
                             format!(
@@ -3731,10 +3744,15 @@ fn stage_group_problem(spec: &Bson) -> Option<(i32, String)> {
         }
     }
     if !d.contains_key("_id") {
-        return Some((
-            15955,
-            "a group specification must include an _id".to_string(),
-        ));
+        let refused = d
+            .iter()
+            .find_map(|(field, value)| secantus_core::accumulator_refusal(field, value));
+        return refused.or_else(|| {
+            Some((
+                15955,
+                "a group specification must include an _id".to_string(),
+            ))
+        });
     }
     // An `_id` document's own fields are expressions, and a bare number or
     // bool there reads as a projection's `field: 1`. Measured 8.2.11,
