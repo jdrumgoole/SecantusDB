@@ -964,6 +964,10 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int32(3),
         ),
+        // The primary's noop writer (RM-700): how often it looks at the
+        // oplog, startup only and 1 to 10, and whether it writes a
+        // `periodic noop` when nothing else has (mongod 8.2.11).
+        ("periodicNoopIntervalSecs", true, Bson::Int32(10)),
         (
             "timeseriesIdleBucketExpiryMemoryUsageThreshold",
             true,
@@ -972,6 +976,7 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
         ("transactionLifetimeLimitSeconds", true, Bson::Int32(60)),
         ("ttlMonitorEnabled", true, Bson::Boolean(true)),
         ("ttlMonitorSleepSecs", true, Bson::Int32(60)),
+        ("writePeriodicNoops", true, Bson::Boolean(true)),
     ]
 }
 

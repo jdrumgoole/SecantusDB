@@ -1885,6 +1885,13 @@ pub trait Storage: Send + Sync {
         self.flush_journal()
     }
 
+    /// The position of the newest oplog entry written, which a timestamp
+    /// minted without one leaves: mongod's last applied optime, as its
+    /// noop writer compares it (RM-700). 0 with no oplog.
+    fn latest_oplog_entry(&self) -> u64 {
+        0
+    }
+
     /// The newest oplog position minted: where an index build stands when
     /// its interceptors are set (mongod's `getLatestOplogOpTime`; RM-1104).
     fn latest_oplog_point(&self) -> u64 {
