@@ -282,6 +282,11 @@ pub struct OpenRecord {
     /// tables, the recovery and the catalog work (mongod's
     /// `createStorageEngineMillis`).
     pub open: Duration,
+    /// What the server that closed the store cleanly noted as it did
+    /// ([`Storage::set_close_note`]), when nothing has written the store
+    /// since: `None` after a write that a crash or another server left, or a
+    /// close that noted nothing.
+    pub close_note: Option<String>,
 }
 
 /// A block's own rows of one table: see [`Storage::block_overlay`].
@@ -3416,6 +3421,27 @@ pub fn mongod_message_config() -> &'static str {
     "json_output=(error,message),verbose=[recovery_progress:1,checkpoint_progress:1,compact_progress:1,live_restore_progress:1,backup:0,checkpoint:0,compact:0,eviction:0,fileops:0,history_store:0,live_restore:0,recovery:0,rts:0,salvage:0,tiered:0,timestamp:0,transaction:0,verify:0,log:0]"
 }
 
+/// `config` with a log file that grows as it is written, for a store opened
+/// and closed often.
+///
+/// By default a new log file is reserved to its full `file_max` when it is
+/// made, whatever `prealloc` says (that is about making files AHEAD), and
+/// every open reads all of it back: recovery makes two passes over each log
+/// file and, at the end of each, looks twice for a record past a hole, a
+/// megabyte at a time (`__log_has_hole`). At 128 MB that is 1 GB of zeros
+/// read to open a store of a few kilobytes, 260 of its 320 ms (2026-12-28).
+/// What recovery decides, and when a commit syncs, is the same either way;
+/// a journaled commit costs more here, about a tenth to a fifth, as each
+/// also records the file's new length.
+///
+/// `zero_fill=false` is said outright because a store keeps the configuration
+/// it was created with as the default for what a later open leaves out. For
+/// that reason too, a store CREATED with this config keeps to it.
+pub fn log_as_written(config: &str) -> String {
+    let config = config.replace("prealloc=false)", "prealloc=false,zero_fill=false)");
+    format!("{config},file_extend=(log=0)")
+}
+
 pub fn wt_config(
     cache_size: &str,
     session_max: u32,
@@ -6533,6 +6559,8 @@ pub struct Storage {
     journal_join: Mutex<Option<JoinHandle<()>>>,
     /// Set once [`Storage::close`] has run.
     closed: AtomicBool,
+    /// What a clean close notes ([`Storage::set_close_note`]).
+    close_note: Mutex<Option<String>>,
     /// Held while the periodic thread checkpoints, and while a background
     /// `validate` opens its checkpoint cursors
     /// ([`Storage::check_collection_at_checkpoint`]), so the check reads one
@@ -9092,6 +9120,15 @@ impl Storage {
         CatalogChange::begin(self as *const Storage as usize, colls)
     }
 
+    /// Have a clean close leave `note` in the store, for the next open to
+    /// find ([`OpenRecord::close_note`]) if nothing has written the store by
+    /// then. It is kept in the clean-close marker, which the open takes away
+    /// before anything else is written, so a crash that kept anything written
+    /// since kept that too.
+    pub fn set_close_note(&self, note: &str) {
+        *self.close_note.lock().unwrap_or_else(|e| e.into_inner()) = Some(note.to_string());
+    }
+
     /// Close the store: stop the background threads, persist the size
     /// counters and take the final checkpoint. Answers the FIRST failure (each is
     /// also logged): a close-time write error is a durability signal, and a
@@ -9168,6 +9205,7 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
+            h.thread().unpark();
             let _ = h.join();
         }
         if self.data_nonlogged {
@@ -9201,6 +9239,10 @@ impl Storage {
                         &fingerprint,
                         &placements,
                         (&self.oplog_uri, oplog_sizes.0, oplog_sizes.1),
+                        self.close_note
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_deref(),
                     )
                 });
                 if let Err(e) = persisted {
@@ -9672,6 +9714,7 @@ impl Storage {
             checkpoint_join: Mutex::new(None),
             journal_join: Mutex::new(None),
             closed: AtomicBool::new(false),
+            close_note: Mutex::new(None),
             checkpoint_gate: Arc::new(Mutex::new(())),
             compaction: compact::Compaction::default(),
             user_write_block: std::sync::RwLock::new(None),
@@ -9696,6 +9739,7 @@ impl Storage {
                 recovery_timestamp,
                 oplog_truncation: truncation,
                 open: Duration::ZERO,
+                close_note: None,
             },
             lock_file,
         };
@@ -9705,7 +9749,7 @@ impl Storage {
             storage.timestamped && !storage.member.load(Ordering::Acquire),
             Ordering::Release,
         );
-        storage.open_size_storer(&size_fingerprint)?;
+        storage.open_record.close_note = storage.open_size_storer(&size_fingerprint)?;
         // What the store writes as it opens -- its genesis, the catalog and
         // views brought in line, drops a crash interrupted -- logs no
         // entry and is untimestamped, as mongod's startup writes are; a
@@ -11647,8 +11691,20 @@ impl Storage {
             .name("secantus-journal".into())
             .spawn(move || {
                 let interval = std::time::Duration::from_millis(JOURNAL_COMMIT_INTERVAL_MS);
-                while !stop.load(Ordering::Acquire) {
-                    std::thread::sleep(interval);
+                loop {
+                    // Parked, not slept, so `close` need not wait out the
+                    // interval: its checkpoint makes everything durable.
+                    let due = Instant::now() + interval;
+                    while !stop.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        if now >= due {
+                            break;
+                        }
+                        std::thread::park_timeout(due - now);
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     if point.paused.load(Ordering::Acquire) {
                         continue;
                     }
@@ -18188,8 +18244,9 @@ impl Storage {
     }
 
     /// Start the size storer at open: the counts a clean close saved, or
-    /// one walk of the store when there are none to trust.
-    fn open_size_storer(&self, fingerprint: &[i64]) -> Result<()> {
+    /// one walk of the store when there are none to trust. Answers the note
+    /// that close left ([`Self::set_close_note`]), if it is to be trusted.
+    fn open_size_storer(&self, fingerprint: &[i64]) -> Result<Option<String>> {
         let session = self.conn.open_session()?;
         // Logged whatever the data tables are, as mongod's `sizeStorer` is:
         // the clean-close marker must not roll back with them.
@@ -18212,7 +18269,7 @@ impl Storage {
         let mut st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
         st.live_count = records;
         st.live_bytes = bytes;
-        Ok(())
+        Ok(self.sizes.take_note())
     }
 
     /// Sum of BSON-encoded document bytes for the collection (the `size` /
