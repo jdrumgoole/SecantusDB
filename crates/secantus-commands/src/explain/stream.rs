@@ -3171,6 +3171,17 @@ impl Stream {
         };
         let mut out = Vec::new();
         let mut bytes = 0usize;
+        // A write's statement pings as it changes each document.
+        let live = !self.pings_off
+            && !self.write
+            && !self.sbe_pings
+            && !self.sbe_find
+            && self.trial_results.is_none()
+            && secantus_core::deadline::yield_iterations() >= 0
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|p| !matches!(p, Node::Express { .. } | Node::IdHack(_)));
         let result = (|| {
             while !((want > 0 && out.len() >= want) || budget.is_some_and(|b| bytes >= b)) {
                 // A `getMore`'s executor asks whether the plan is at its
@@ -3185,6 +3196,11 @@ impl Stream {
                 if self.boundaries {
                     secantus_core::deadline::yield_point().map_err(|_| out_of_time())?;
                 }
+                // mongod pings before the work, not after it.
+                if live {
+                    self.pinged += 1;
+                    secantus_core::deadline::work_units(1).map_err(|_| out_of_time())?;
+                }
                 let Some(m) = self.root.next(&mut cx)? else {
                     self.done = true;
                     break;
@@ -3196,6 +3212,19 @@ impl Stream {
                     None => continue,
                 };
                 bytes += doc.len() + held;
+                // mongod's executor pings its yield policy at each work, as
+                // the read goes: a running operation's `numYields` counts
+                // live (measured 8.2.11, RM-216). The works the root made
+                // for this document are pinged now, and the batch's end
+                // pings only those after them.
+                if live {
+                    let works = self.root.tally().own;
+                    if works > self.pinged {
+                        let new = works - self.pinged;
+                        self.pinged = works;
+                        secantus_core::deadline::work_units(new).map_err(|_| out_of_time())?;
+                    }
+                }
                 out.push(Found {
                     doc,
                     rid: m.rid,

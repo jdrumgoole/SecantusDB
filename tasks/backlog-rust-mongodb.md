@@ -2071,16 +2071,10 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       a running `update` or `delete` statement is listed as mongod's CurOp
       for it, the statement as its `command` and its plan's `planSummary`
       after it, with no `numInterruptChecks` and no `queryShapeHash`
-      (`test_a_running_writes_row_names_its_plan`). Open:
-      - a running `find` over a slow filter counts its yields after the
-        filter work, not as it goes: measured 2026-12-15 with
-        `internalQueryExecYieldIterations: 1` and five 0.4 s documents, mongod's
-        row went `numYields` 1, 2, 3, 4, 4, 5 with `delinquencyInfo` from
-        the second sample (`totalDelinquentAcquisitions` 1 to 4), this
-        server's stayed `numYields: 0` with no `delinquencyInfo` until the
-        command ended (an `update` of the same documents counts live, one
-        yield behind mongod's: its first yield is before the first
-        document there);
+      (`test_a_running_writes_row_names_its_plan`); since 2026-12-28 a running
+      `find`'s `numYields` counts as it reads, its executor pinging before
+      each work (`test_a_running_finds_row_counts_its_yields_as_it_goes`; an
+      `update`'s row stays one yield behind mongod's). Open:
       - `currentOp` lists no mongod internal threads. DECLINED, measured
         2026-12-15 on a one-member set (macOS arm64): `$currentOp: {}` lists
         four besides the connections, `NoopWriter`, `OplogApplier-0`,
