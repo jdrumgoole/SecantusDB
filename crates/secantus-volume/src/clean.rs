@@ -1,0 +1,233 @@
+//! Giving back what a volume no longer needs.
+//!
+//! Every write adds to a volume and nothing it replaces goes by itself: it is
+//! what makes any moment of the past a branch away. Two things keep that from
+//! growing without end. [`Volume::rewrite`], run by whoever has the volume
+//! open, writes again what is still current in thinly used segments, as
+//! ordinary changes. [`clean`], run by whoever may delete, removes the
+//! segments and indexes that neither a moment worth keeping nor a branch needs.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::error::{Error, Result};
+use crate::index::{decode_leaf, Loc, State};
+use crate::segment::{header, Op, HEADER};
+use crate::store::ObjectStore;
+use crate::volume::{
+    branches, floor, floor_key, index_key, key_number, meta, meta_key, segment_key, Volume,
+    SEGMENT_FULL,
+};
+
+/// A segment with less than this still current is worth writing again.
+const THIN: u64 = SEGMENT_FULL as u64 / 2;
+/// How many of them make it worth the work.
+const ENOUGH: usize = 32;
+
+/// What of a volume one moment needs: numbers of its own objects.
+#[derive(Default)]
+struct Needs {
+    segments: BTreeSet<u64>,
+    indexes: BTreeSet<u64>,
+}
+
+impl Needs {
+    /// Everything the index at `seq` names, and that index.
+    fn index(&mut self, store: &dyn ObjectStore, volume: &str, seq: u64) -> Result<()> {
+        if !self.indexes.insert(seq) {
+            return Ok(());
+        }
+        let mut objects: HashMap<u64, Vec<u8>> = HashMap::new();
+        let bytes = whole_index(store, volume, seq)?;
+        let state = State::load(root(&bytes, volume, seq)?)?.0;
+        objects.insert(seq, bytes);
+        let own = (state.volumes.len() - 1) as u16;
+        for leaf in state.files.values().flat_map(|f| f.leaves.values()) {
+            let Some(loc) = leaf.saved else { continue };
+            let from = if loc.vol == own {
+                self.indexes.insert(loc.seq);
+                volume
+            } else {
+                // A leaf an ancestor saved names nothing of this volume.
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = objects.entry(loc.seq) {
+                e.insert(whole_index(store, from, loc.seq)?);
+            }
+            let object = &objects[&loc.seq];
+            let start = 4 + root(object, from, loc.seq)?.len() + loc.at as usize;
+            let leaf = object.get(start..start + loc.len as usize).ok_or_else(|| {
+                Error::Corrupt(format!("{} ends early", index_key(from, loc.seq)))
+            })?;
+            for extent in decode_leaf(leaf)?.values() {
+                if extent.loc.vol == own {
+                    self.segments.insert(extent.loc.seg);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn whole_index(store: &dyn ObjectStore, volume: &str, seq: u64) -> Result<Vec<u8>> {
+    let key = index_key(volume, seq);
+    store
+        .get(&key)?
+        .ok_or_else(|| Error::Corrupt(format!("{key} is gone")))
+}
+
+fn root<'a>(bytes: &'a [u8], volume: &str, seq: u64) -> Result<&'a [u8]> {
+    let len = crate::codec::Reader::new(bytes, "an index").u32()? as usize;
+    bytes
+        .get(4..4 + len)
+        .ok_or_else(|| Error::Corrupt(format!("{} ends early", index_key(volume, seq))))
+}
+
+/// Every key under `prefix`.
+fn all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    loop {
+        let page = store.list(prefix, out.last().map(String::as_str), 1000)?;
+        let full = page.len() == 1000;
+        out.extend(page);
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
+/// Remove what only moments before `before_ms` (milliseconds since 1970) need
+/// and no branch does. Returns how many objects went.
+///
+/// Safe while the volume is open elsewhere: what is open refers to what the
+/// newest index does and to segments after it. Those moments are then gone:
+/// branching at one is refused.
+pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u64> {
+    let base = meta(store, volume)?.parent.map_or(0, |(_, at)| at);
+    // The last moment to give up is one that has an index: from it on, every
+    // state is what that index names and the segments after it.
+    let mut keep_from = None;
+    let mut indexes = Vec::new();
+    for key in all(store, &format!("{volume}/idx/"))? {
+        let n = u64::MAX - key_number(&key)?;
+        indexes.push(n);
+        if keep_from.is_none() && n > base {
+            let head = store.get_range(&segment_key(volume, n), 0, HEADER)?;
+            if header(&head)?.time_ms <= before_ms {
+                keep_from = Some(n);
+            }
+        }
+    }
+    let Some(keep_from) = keep_from.filter(|n| *n > floor(store, volume).unwrap_or(0)) else {
+        return Ok(0);
+    };
+    // First say that earlier moments are going, then look who still needs
+    // one. A branch being made does it the other way round, so one of the
+    // two sees the other.
+    store.put(&floor_key(volume), keep_from.to_string().as_bytes())?;
+    let mut needs = Needs::default();
+    needs.index(store, volume, keep_from)?;
+    for (at, _) in branches(store, volume)? {
+        if at >= keep_from {
+            continue;
+        }
+        let index = indexes.iter().copied().find(|n| *n <= at && *n >= base);
+        if let Some(n) = index {
+            needs.index(store, volume, n)?;
+        }
+        needs.segments.extend(index.unwrap_or(base) + 1..=at);
+    }
+    let mut gone = 0;
+    for key in all(store, &format!("{volume}/seg/"))? {
+        let n = key_number(&key)?;
+        if n > keep_from {
+            break;
+        }
+        if n < keep_from && !needs.segments.contains(&n) {
+            store.delete(&key)?;
+            gone += 1;
+        }
+    }
+    for n in indexes {
+        if n < keep_from && !needs.indexes.contains(&n) {
+            store.delete(&index_key(volume, n))?;
+            gone += 1;
+        }
+    }
+    Ok(gone)
+}
+
+/// Remove a volume that nobody has open and that has no branches. If it is
+/// interrupted, call it again.
+pub fn delete(store: &dyn ObjectStore, volume: &str) -> Result<()> {
+    let meta = meta(store, volume)?;
+    if let Some((_, child)) = branches(store, volume)?.first() {
+        return Err(Error::Store(format!(
+            "volume {volume} has a branch, {child}, which needs it"
+        )));
+    }
+    for kind in ["seg", "idx"] {
+        for key in all(store, &format!("{volume}/{kind}/"))? {
+            store.delete(&key)?;
+        }
+    }
+    store.delete(&floor_key(volume))?;
+    // The parent's note goes before the last trace of the volume does, so
+    // that no interruption leaves a note about nothing.
+    if let Some((parent, at)) = meta.parent {
+        store.delete(&format!("{parent}/branch/{at:016x}-{volume}"))?;
+    }
+    store.delete(&meta_key(volume))
+}
+
+impl Volume {
+    /// Write again what is current in thinly used segments, if there are many.
+    /// Returns the bytes written. Reads and writes go on meanwhile.
+    pub fn rewrite(&self) -> Result<u64> {
+        let mut live: HashMap<u64, u64> = HashMap::new();
+        let mut places = Vec::new();
+        {
+            let durable = self.durable();
+            for file in self.every_file() {
+                self.each_extent(file, |offset, len, loc, own| {
+                    if own && loc.seg <= durable {
+                        *live.entry(loc.seg).or_default() += len as u64;
+                        places.push((file, offset, len, loc));
+                    }
+                })?;
+            }
+        }
+        live.retain(|_, bytes| *bytes < THIN);
+        if live.len() < ENOUGH {
+            return Ok(0);
+        }
+        let mut written = 0;
+        for (file, offset, len, loc) in places {
+            if live.contains_key(&loc.seg) && self.write_again(file, offset, len, loc)? {
+                written += len as u64;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Write the `len` bytes at `loc` again, if they are still what `file`
+    /// has at `offset`.
+    fn write_again(&self, file: u32, offset: u64, len: u32, loc: Loc) -> Result<bool> {
+        let mut bytes = vec![0; len as usize];
+        self.read_loc(loc, &mut bytes)?;
+        self.change_if(
+            Op::Write {
+                file,
+                offset,
+                len,
+                at: 0,
+            },
+            Some(&bytes),
+            |state| {
+                state.file(file).is_ok_and(|f| {
+                    offset + len as u64 <= f.size
+                        && f.extents(offset, len as usize) == [(len as usize, Some(loc))]
+                })
+            },
+        )
+    }
+}

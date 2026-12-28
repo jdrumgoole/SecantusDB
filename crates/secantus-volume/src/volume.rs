@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cache::{Cache, Key, Kind, Left, PIECE};
 use crate::error::{Error, Result};
-use crate::index::{decode_leaf, Loc, Missing, State};
+use crate::index::{decode_leaf, Loc, Missing, State, LEAF};
 use crate::segment::{self, Builder, Op, Writer, HEADER};
 use crate::store::{Created, ObjectStore};
 
@@ -14,7 +14,7 @@ use crate::store::{Created, ObjectStore};
 pub type FileId = u32;
 
 /// A segment is sent once it holds this much, sync or no sync.
-const SEGMENT_FULL: usize = 8 << 20;
+pub(crate) const SEGMENT_FULL: usize = 8 << 20;
 /// Full segments waiting to be sent before a writer waits.
 const WAITING: usize = 4;
 /// How long a put is retried before the volume gives up on its store.
@@ -25,17 +25,21 @@ const READERS: usize = 16;
 /// after a crash never reads more than about this many.
 const INDEX_EVERY: u64 = 512;
 
-fn meta_key(volume: &str) -> String {
+pub(crate) fn meta_key(volume: &str) -> String {
     format!("{volume}/meta")
 }
-fn segment_key(volume: &str, seq: u64) -> String {
+pub(crate) fn segment_key(volume: &str, seq: u64) -> String {
     format!("{volume}/seg/{seq:016x}")
 }
 /// Newest first: listings go up, so the number is counted down.
-fn index_key(volume: &str, seq: u64) -> String {
+pub(crate) fn index_key(volume: &str, seq: u64) -> String {
     format!("{volume}/idx/{:016x}", u64::MAX - seq)
 }
-fn key_number(key: &str) -> Result<u64> {
+/// Where the first segment is noted from which every moment is still kept.
+pub(crate) fn floor_key(volume: &str) -> String {
+    format!("{volume}/floor")
+}
+pub(crate) fn key_number(key: &str) -> Result<u64> {
     key.rsplit('/')
         .next()
         .and_then(|n| u64::from_str_radix(n, 16).ok())
@@ -50,8 +54,8 @@ fn now_ms() -> u64 {
 }
 
 /// Where a volume came from.
-struct Meta {
-    parent: Option<(String, u64)>,
+pub(crate) struct Meta {
+    pub parent: Option<(String, u64)>,
 }
 
 fn check_name(volume: &str) -> Result<()> {
@@ -98,8 +102,17 @@ pub fn branch(store: &dyn ObjectStore, parent: &str, at: Option<u64>, child: &st
         }
     };
     // First the parent's note that something depends on this segment, so
-    // that whatever cleans the parent up can never miss a branch that exists.
-    store.put(&format!("{parent}/branch/{at:016x}-{child}"), b"")?;
+    // that whatever cleans the parent up can never miss a branch that exists;
+    // then whether the segment is still there to depend on.
+    let note = format!("{parent}/branch/{at:016x}-{child}");
+    store.put(&note, b"")?;
+    let kept = floor(store, parent)?;
+    if at < kept {
+        store.delete(&note)?;
+        return Err(Error::NotFound(format!(
+            "segment {at} of volume {parent}, which keeps none before {kept}"
+        )));
+    }
     make(
         store,
         child,
@@ -108,7 +121,7 @@ pub fn branch(store: &dyn ObjectStore, parent: &str, at: Option<u64>, child: &st
     Ok(at)
 }
 
-fn meta(store: &dyn ObjectStore, volume: &str) -> Result<Meta> {
+pub(crate) fn meta(store: &dyn ObjectStore, volume: &str) -> Result<Meta> {
     let bytes = store
         .get(&meta_key(volume))?
         .ok_or_else(|| Error::NotFound(format!("volume {volume}")))?;
@@ -130,6 +143,39 @@ fn meta(store: &dyn ObjectStore, volume: &str) -> Result<Meta> {
     Ok(Meta {
         parent: parent.zip(at),
     })
+}
+
+/// The first segment from which `volume` keeps every moment.
+pub(crate) fn floor(store: &dyn ObjectStore, volume: &str) -> Result<u64> {
+    let key = floor_key(volume);
+    match store.get(&key)? {
+        None => Ok(0),
+        Some(bytes) => String::from_utf8_lossy(&bytes)
+            .parse()
+            .map_err(|_| Error::Corrupt(format!("{key} is not a number"))),
+    }
+}
+
+/// The branches made of `volume`: the segment each was made at, and its name.
+pub(crate) fn branches(store: &dyn ObjectStore, volume: &str) -> Result<Vec<(u64, String)>> {
+    let prefix = format!("{volume}/branch/");
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = store.list(&prefix, after.as_deref(), 1000)?;
+        for key in &page {
+            let (at, child) = key
+                .strip_prefix(&prefix)
+                .and_then(|k| k.split_once('-'))
+                .and_then(|(at, c)| Some((u64::from_str_radix(at, 16).ok()?, c.to_string())))
+                .ok_or_else(|| Error::Corrupt(format!("{key} does not name a branch")))?;
+            out.push((at, child));
+        }
+        if page.len() < 1000 {
+            return Ok(out);
+        }
+        after = page.last().cloned();
+    }
 }
 
 /// The last durable segment of `volume`: 0 if it has never been written.
@@ -155,7 +201,13 @@ pub fn segment_at_time(store: &dyn ObjectStore, volume: &str, time_ms: u64) -> R
     let parent = meta(store, volume)?.parent;
     let base = parent.as_ref().map_or(0, |(_, at)| *at);
     let newest = head(store, volume)?;
-    if newest == base || time_of(base + 1)? > time_ms {
+    let first = floor(store, volume)?.max(base + 1);
+    if first > base + 1 && time_of(first)? > time_ms {
+        return Err(Error::NotFound(format!(
+            "volume {volume} no longer keeps that moment"
+        )));
+    }
+    if newest == base || time_of(first)? > time_ms {
         return match parent {
             Some((parent, at)) => Ok(segment_at_time(store, &parent, time_ms)?.min(at)),
             None => Err(Error::NotFound(format!(
@@ -164,7 +216,7 @@ pub fn segment_at_time(store: &dyn ObjectStore, volume: &str, time_ms: u64) -> R
         };
     }
     // The first segment is early enough: find the last that is.
-    let (mut good, mut bad) = (base + 1, newest + 1);
+    let (mut good, mut bad) = (first, newest + 1);
     while bad - good > 1 {
         let mid = good + (bad - good) / 2;
         if time_of(mid)? <= time_ms {
@@ -438,7 +490,17 @@ impl Volume {
         Ok(())
     }
 
-    fn change(&self, mut op: Op, data: Option<&[u8]>) -> Result<()> {
+    fn change(&self, op: Op, data: Option<&[u8]>) -> Result<()> {
+        self.change_if(op, data, |_| true).map(|_| ())
+    }
+
+    /// Make a change if, as it is made, the state is one `wanted` takes.
+    pub(crate) fn change_if(
+        &self,
+        mut op: Op,
+        data: Option<&[u8]>,
+        wanted: impl Fn(&State) -> bool,
+    ) -> Result<bool> {
         let mut inner = self.shared.usable()?;
         loop {
             if let Some(missing) = inner.state.missing_for(&op) {
@@ -454,6 +516,9 @@ impl Volume {
                 break;
             }
         }
+        if !wanted(&inner.state) {
+            return Ok(false);
+        }
         if let (Op::Write { at, .. }, Some(data)) = (&mut op, data) {
             *at = inner.open.append(data);
         }
@@ -463,7 +528,46 @@ impl Volume {
             drop(inner);
             self.send()?;
         }
+        Ok(true)
+    }
+
+    pub(crate) fn every_file(&self) -> Vec<FileId> {
+        self.shared.lock().state.files.keys().copied().collect()
+    }
+
+    /// Hand `each` every extent of `file` as it is now: offset, length, where,
+    /// and whether that is in this volume rather than an ancestor.
+    pub(crate) fn each_extent(
+        &self,
+        file: FileId,
+        mut each: impl FnMut(u64, u32, Loc, bool),
+    ) -> Result<()> {
+        let mut inner = self.shared.lock();
+        loop {
+            // The file may have gone meanwhile: then it has no extents.
+            let Some(map) = inner.state.files.get(&file) else {
+                return Ok(());
+            };
+            let Some(missing) = inner.state.missing(file, 0, map.size) else {
+                break;
+            };
+            drop(inner);
+            self.shared.load_leaf(&missing)?;
+            inner = self.shared.lock();
+        }
+        let own = (inner.state.volumes.len() - 1) as u16;
+        for (n, leaf) in &inner.state.file(file)?.leaves {
+            for (start, e) in leaf.extents.iter().flatten() {
+                let offset = *n as u64 * LEAF + *start as u64;
+                each(offset, e.len, e.loc, e.loc.vol == own);
+            }
+        }
         Ok(())
+    }
+
+    /// Fill `out` from a durable place in a segment.
+    pub(crate) fn read_loc(&self, loc: Loc, out: &mut [u8]) -> Result<()> {
+        self.shared.read_object(loc, out)
     }
 
     /// Fill `out` from `offset`. Every byte asked for must be inside the file.

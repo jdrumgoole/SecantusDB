@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use secantus_volume::{
-    branch, create, head, segment_at_time, serve, Created, DelayedStore, Error, FileStore,
-    ObjectStore, Options, Result, SocketStore, Volume,
+    branch, clean, create, delete, head, segment_at_time, serve, Created, DelayedStore, Error,
+    FileStore, ObjectStore, Options, Result, SocketStore, Volume,
 };
 
 /// A small generator: the seed of a failing run is all it takes to repeat it.
@@ -143,6 +143,10 @@ fn holds_what_was_synced_whatever_ends_it() {
                 }
             }
             check(&v, &model, &mut rng, seed);
+            if rng.below(3) == 0 {
+                v.rewrite().unwrap();
+                check(&v, &model, &mut rng, seed);
+            }
             known = match rng.below(3) {
                 0 => {
                     synced = model;
@@ -264,6 +268,105 @@ fn a_moment_is_found_by_its_time() {
         times[4].1
     );
     assert_eq!(segment_at_time(&*store, "w", now()).unwrap(), times[9].1);
+}
+
+/// A volume written over and over holds little more than what is current,
+/// and every branch and every moment kept reads as it did.
+#[test]
+fn cleaning_removes_only_what_nothing_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    create(&*store, "v").unwrap();
+    let mut rng = Rng(7);
+    let mut model = Model::new();
+    let mut kept: Vec<(String, Model)> = Vec::new();
+    let mut moments: Vec<(u64, Model)> = Vec::new();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let count = |v: &str| {
+        store
+            .list(&format!("{v}/seg/"), None, 100_000)
+            .unwrap()
+            .len()
+            + store
+                .list(&format!("{v}/idx/"), None, 100_000)
+                .unwrap()
+                .len()
+    };
+    for life in 0..12 {
+        let cache = dir.path().join(format!("c{}", life % 3));
+        let v = Volume::open(store.clone(), "v", &options(&cache, None)).unwrap();
+        check(&v, &model, &mut rng, 7);
+        for _ in 0..150 {
+            step(&v, &mut model, &mut rng);
+            v.sync().unwrap();
+            if rng.below(40) == 0 {
+                moments.push((v.durable(), model.clone()));
+            }
+        }
+        if rng.below(2) == 0 {
+            v.rewrite().unwrap();
+        }
+        if life % 4 == 1 {
+            let (at, held) = moments.last().unwrap().clone();
+            let name = format!("b{life}");
+            branch(&*store, "v", Some(at), &name).unwrap();
+            kept.push((name, held));
+        }
+        // Now and then while it is open.
+        if life % 3 == 2 {
+            clean(&*store, "v", now()).unwrap();
+            check(&v, &model, &mut rng, 7);
+        }
+        v.close().unwrap();
+    }
+    let before = count("v");
+    let v = Volume::open(store.clone(), "v", &options(&dir.path().join("r"), None)).unwrap();
+    let f = v.create_file("many").unwrap();
+    for i in 0..50 {
+        v.write_at(f, i * 10, &[i as u8; 10]).unwrap();
+        v.sync().unwrap();
+    }
+    model.insert("many".into(), (0..500).map(|i| (i / 10) as u8).collect());
+    assert!(v.rewrite().unwrap() > 0);
+    let last = v.close().unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+    let gone = clean(&*store, "v", now()).unwrap();
+    let after = count("v");
+    // The segments between an index and a branch made after it stay.
+    assert!(
+        gone > 100 && after < before,
+        "{before} objects, then {after}"
+    );
+    assert_eq!(clean(&*store, "v", now()).unwrap(), 0);
+    let mut opened = 0;
+    for (n, (at, held)) in moments.iter().enumerate() {
+        let name = format!("m{n}");
+        match branch(&*store, "v", Some(*at), &name) {
+            Ok(_) => kept.push((name, held.clone())),
+            Err(Error::NotFound(_)) => assert!(*at < last),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    kept.push(("v".into(), model));
+    for (name, held) in &kept {
+        let cache = dir.path().join(format!("k-{name}"));
+        let v = Volume::open(store.clone(), name, &options(&cache, None)).unwrap();
+        check(&v, held, &mut rng, 7);
+        opened += 1;
+    }
+    assert!(opened > 3);
+    assert!(delete(&*store, "v").is_err());
+    for (name, _) in kept.iter().filter(|(n, _)| n != "v") {
+        delete(&*store, name).unwrap();
+    }
+    delete(&*store, "v").unwrap();
+    assert_eq!(count("v"), 0);
+    assert!(head(&*store, "v").is_err());
 }
 
 /// A process given one volume through a socket opens it, ancestors and all,

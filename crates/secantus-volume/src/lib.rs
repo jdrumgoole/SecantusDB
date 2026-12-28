@@ -16,6 +16,7 @@
 //! size, and it needs nothing of a process that has the parent open.
 
 mod cache;
+mod clean;
 mod codec;
 mod error;
 mod index;
@@ -25,6 +26,7 @@ mod segment;
 mod store;
 mod volume;
 
+pub use clean::{clean, delete};
 pub use error::{Error, Result};
 pub use proxy::{serve, Serving, SocketStore};
 pub use s3::{S3Config, S3Store};
