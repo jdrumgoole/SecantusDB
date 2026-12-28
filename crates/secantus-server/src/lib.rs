@@ -1311,6 +1311,42 @@ fn spawn_periodic_job(
 /// `disableLogicalSessionCacheRefresh`. A failure is logged, as mongod logs
 /// it, and the next run tries again.
 fn start_periodic_jobs(shared: &Arc<Shared>) {
+    // A set member's noop writer (mongod's `NoopWriter`, RM-700): every
+    // `periodicNoopIntervalSecs` it writes `{msg: "periodic noop"}` to the
+    // oplog if nothing has moved it since the last look, so the oplog's
+    // newest time keeps up with the clock. Its first look only notes where
+    // the oplog stands (mongod's last known optime starts null), and
+    // `writePeriodicNoops: false` leaves it looking without writing.
+    if shared.config.replica_set_name.is_some() {
+        let known = std::sync::Mutex::new(0_u64);
+        spawn_periodic_job(
+            shared,
+            "NoopWriter",
+            |shared| {
+                let secs = shared
+                    .server_params
+                    .number(secantus_commands::params::PERIODIC_NOOP_INTERVAL, 10);
+                Duration::from_secs(secs.clamp(1, 10) as u64)
+            },
+            move |shared| {
+                let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                let last = shared.storage.latest_oplog_entry();
+                if last == *known
+                    && shared
+                        .server_params
+                        .flag(secantus_commands::params::WRITE_PERIODIC_NOOPS, true)
+                {
+                    if let Err(e) = shared
+                        .storage
+                        .append_oplog_note(bson::doc! { "msg": "periodic noop" })
+                    {
+                        eprintln!("the noop writer could not write a periodic noop: {e:?}");
+                    }
+                }
+                *known = shared.storage.latest_oplog_entry();
+            },
+        );
+    }
     // A transaction nobody ends is aborted when its lifetime runs out,
     // whether or not another request ever touches the registry: a writer
     // blocked on one of its documents is waiting for exactly that.

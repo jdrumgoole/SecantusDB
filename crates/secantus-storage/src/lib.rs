@@ -10422,6 +10422,14 @@ impl Storage {
         }
     }
 
+    /// The position of the newest oplog entry minted so far: what mongod's
+    /// noop writer compares, its last applied optime (RM-700). A timestamp
+    /// minted without an entry (cluster time, a commit stamp) leaves it.
+    pub fn latest_oplog_entry(&self) -> u64 {
+        let st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
+        u64::try_from(st.next_seq - 1).unwrap_or(0)
+    }
+
     /// The newest oplog timestamp minted so far: mongod's
     /// `getLatestOplogOpTime`, which an index build records as the last
     /// optime before its interceptors (RM-1104).

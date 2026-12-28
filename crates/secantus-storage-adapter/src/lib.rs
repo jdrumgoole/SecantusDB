@@ -2147,6 +2147,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.latest_oplog_point()
     }
 
+    fn latest_oplog_entry(&self) -> u64 {
+        self.inner.latest_oplog_entry()
+    }
+
     fn oplog_majority_reached(&self, point: u64) -> bool {
         self.inner.oplog_majority_reached(point)
     }

@@ -2878,14 +2878,6 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **RUST MongoDB server: a change stream's `docsExamined` leaves out
-      mongod's own oplog entries.** mongod 8.2.11's `executionStats` of a
-      change stream counts every oplog entry its scan reads from the start
-      time, its periodic no-ops among them; this server's oplog keeps no
-      no-op entries, so its `docsExamined` counts only the writes (the
-      counts of the entries the stream keeps match since RM-453, 2026-11-15).
-      Verify: none -- mongod writes its no-ops on a timer, so no test can pin how many a scan reads
-      Backlog-ID: RM-700
 
 ### 7.073 The cursor commands -- 2026-10-11
 
