@@ -470,6 +470,29 @@ def test_an_index_is_dropped_behind_its_typed_name(tab: Tab, console: Server) ->
     assert tab.page.evaluate("window.__pwned === undefined")
 
 
+def test_a_refreshed_rows_button_works_the_moment_it_is_there(tab: Tab, console: Server) -> None:
+    """htmx attached the handlers of what it swapped in 20 ms after showing it,
+    and a click between the two did nothing."""
+    made = console.client["shop"]["prompt"]
+    made.create_index([("qty", 1)], name="by qty")
+    open_console(tab, console, "/db/shop/prompt/indexes")
+    index_rows(tab, 2)
+    tab.page.evaluate(
+        """() => {
+          const old = document.querySelector("#indexes-tbody");
+          const seen = new MutationObserver(() => {
+            const now = document.querySelector("#indexes-tbody");
+            if (!now || now === old) return;
+            seen.disconnect();
+            now.querySelector("button").click();
+          });
+          seen.observe(document.body, { childList: true, subtree: true });
+          htmx.trigger(document.body, "indexes-changed");
+        }"""
+    )
+    tab.page.locator("#modal .confirm-input").wait_for()
+
+
 def test_the_explain_page_says_what_the_server_says(tab: Tab, console: Server) -> None:
     made = console.client["shop"]["explained"]
     made.insert_many([{"_id": i, "qty": i % 7} for i in range(70)])
