@@ -50,13 +50,6 @@ These work end-to-end but cut corners.
   `total` for `collMod` but neither `readLock` nor `writeLock`; this server
   counts it under `writeLock`. The shape matters to mongotop and this
   asymmetry does not, so it is not reproduced.
-- [ ] **Index collation `numericOrdering`** falls back to COLLSCAN: index keys
-  cannot encode it (it would need a length-prefixed digit-run encoding to stay
-  byte-sortable; `secantus-core/src/sortkey.rs` says so). Strength 1/2/3 and
-  `caseLevel` work across single-field and compound indexes. See
-  `docs/indexes.md` "Per-index collation".
-  Backlog-ID: RM-003
-  Verify: none -- storage-internal COLLSCAN (performance); results, order and explain executionStats under numericOrdering already match mongod
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
@@ -2963,28 +2956,19 @@ compares through the ICU
 `vendor/icu4c-57.1`), so locales, per-locale defaults, order and sort-key
 bytes are ICU's. What is left, there and beside it:
 
-- [ ] **RUST MongoDB server: a query never uses a collated index.** An index
-      with a collation now holds collation sort keys (catalog marker
-      `collationKeys`), which is what makes its `unique` right, and the
-      planner passes it over: a query with a collation scans. Correct, slow
-      on a large collection. A hint naming such an index is accepted and
-      scans.
-      **Decided 2026-10-16 (Joe):** `explain` reports mongod's plan, as it
-      does; where the router reads differently, as here, the router is
-      brought to the plan. Each such place is a performance bug.
-      (This was RM-119, from the removed "Collation server-wide" record.) Any
-      command `collation` forces a COLLSCAN plus an in-memory collation-aware
-      match / sort: `crates/secantus-storage/src/lib.rs` `find_matching_with`
-      sets `force_collscan = coll_opt.is_some()` ("Per-index-collation IXSCAN
-      is a later optimisation"), even when an index was built with the same
-      collation. Results are correct; the cost is a full scan. The Python
-      server already uses a collated index whose collation matches exactly
-      (`docs/indexes.md` "Per-index collation"; `numericOrdering` still
-      COLLSCANs there). Reproduce: create `{name: 1}` with `collation:
-      {locale: "en", strength: 2}`, then `find({name: "x"}).collation({locale:
-      "en", strength: 2})` and look at how the storage router reads it.
+- [ ] **RUST MongoDB server: a HINTED query under a collation scans.** Since
+      2026-12-28 an unhinted query, count, update or delete under a
+      collation reads an index keyed by exactly that collation, as mongod's
+      planner does (`route_under`, `crates/secantus-storage/tests/collated_routing.rs`).
+      A query that also carries a `hint` is still answered by a collection
+      scan in `find_matching_with` (`force_collscan` when both are given):
+      the hinted walk (`candidates_from_hint`) reorders nested keys with
+      plain sort keys, which a collated index's order is not. Results are
+      right; the cost is a full scan.
+      **Decided 2026-10-16 (Joe):** where the router reads differently from
+      the plan explain reports, the router is brought to the plan.
       Backlog-ID: RM-094
-      Verify: none -- explain already reports IXSCAN (derived from mongod's rules); the gap is the router scanning, a cost no reply shows
+      Verify: none -- explain already reports the hinted IXSCAN; the gap is the router scanning, a cost no reply shows
 
 
 ### 7.069 A WiredTiger panic opening a store, in CI on macOS -- 2026-10-10
