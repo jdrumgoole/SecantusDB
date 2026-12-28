@@ -2,11 +2,13 @@
 //! told what to do over a socket by the gateway that started it
 //! (`tasks/plan-agent-cloud.md`, "Contract between the gateway and a worker").
 
+mod control;
+#[cfg(target_os = "linux")]
+mod copy;
 mod files;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 
-use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ use secantus_volume::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use control::Control;
 pub use files::VolumeFiles;
 
 /// The control socket, as the gateway hands it down.
@@ -63,6 +66,12 @@ enum Request {
     },
     Status,
     Sleep,
+    /// Make another worker, to run in `dir`, out of this one. With it come the
+    /// new worker's control socket and the files it enters its control groups
+    /// by.
+    Copy {
+        dir: PathBuf,
+    },
 }
 
 /// An object store from its address: `unix:///a/socket` the gateway serves
@@ -104,26 +113,21 @@ impl Awake {
 ///
 /// `prepare` does what a server does once a process, and must leave no thread
 /// behind: this process is told which database it is much later, and
-/// everything it can do before that is not waited for.
+/// everything it can do before that is not waited for. `copied` is called in a
+/// copy, to forget what may not be the same in two processes.
 pub fn run(
-    prepare: impl Fn() -> Result<(), String>,
+    prepare: impl Fn() -> Result<(), String> + Sync,
+    copied: impl Fn(),
     start: impl Fn(Start) -> Result<Box<dyn Server>, String>,
 ) -> ExitCode {
     // SAFETY: the contract gives this process that descriptor, open and its
     // own; `fcntl` says whether it is there.
-    let control = unsafe {
+    let mut control = unsafe {
         if libc::fcntl(CONTROL_FD, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
             eprintln!("this program is started by secantusd-cloud, with a socket as descriptor 3");
             return ExitCode::from(2);
         }
-        UnixStream::from_raw_fd(CONTROL_FD)
-    };
-    let mut replies = match control.try_clone() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("the control socket: {e}");
-            return ExitCode::FAILURE;
-        }
+        Control::new(UnixStream::from_raw_fd(CONTROL_FD))
     };
     // The gateway starts it in a directory of its own. Set while the process
     // has one thread.
@@ -135,24 +139,24 @@ pub fn run(
         }
     }
     // Everything still works without it, only not as fast.
-    if let Err(e) = prepare() {
-        eprintln!("preparing: {e}");
-    }
+    //
+    // On a thread that ends: what it leaves in its thread-locals, a random
+    // generator's state above all, would be the same in every copy.
+    std::thread::scope(|s| match s.spawn(&prepare).join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("preparing: {e}"),
+        Err(_) => eprintln!("preparing: it panicked"),
+    });
     let mut awake: Option<Awake> = None;
-    let mut lines = BufReader::new(control).lines();
     loop {
-        let line = match lines.next() {
-            Some(Ok(line)) => line,
-            // The gateway is gone, and with it every client.
-            Some(Err(_)) | None => {
-                return match awake.map(Awake::sleep) {
-                    Some(Err(e)) => {
-                        eprintln!("closing after the gateway went: {e}");
-                        ExitCode::FAILURE
-                    }
-                    _ => ExitCode::SUCCESS,
+        let Some((line, given)) = control.next() else {
+            return match awake.map(Awake::sleep) {
+                Some(Err(e)) => {
+                    eprintln!("closing after the gateway went: {e}");
+                    ExitCode::FAILURE
                 }
-            }
+                _ => ExitCode::SUCCESS,
+            };
         };
         let mut done = false;
         let reply = match serde_json::from_str::<Request>(&line) {
@@ -184,10 +188,31 @@ pub fn run(
                     }
                 }
             }
+            Ok(Request::Copy { .. }) if awake.is_some() => {
+                refusal("a worker with a database is not copied", false)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Ok(Request::Copy { .. }) => refusal("workers are copied on Linux only", false),
+            #[cfg(target_os = "linux")]
+            Ok(Request::Copy { dir }) => match copy::make(&dir, given) {
+                Ok(None) => json!({"ok": true}),
+                Ok(Some(own)) => {
+                    // Its descriptor is `own`'s now, so it is not closed here.
+                    std::mem::forget(std::mem::replace(&mut control, Control::new(own)));
+                    copied();
+                    continue;
+                }
+                Err(e) => refusal(format!("copying: {e}"), false),
+            },
             Ok(Request::Status) => {
                 let (cursors, transactions) =
                     awake.as_ref().map_or((0, 0), |a| a.server.open_work());
-                json!({"ok": true, "cursors": cursors, "transactions": transactions})
+                json!({
+                    "ok": true,
+                    "cursors": cursors,
+                    "transactions": transactions,
+                    "pid": std::process::id(),
+                })
             }
             Ok(Request::Sleep) => {
                 done = true;
@@ -199,7 +224,7 @@ pub fn run(
             }
         };
         let ok = reply["ok"] == true;
-        if let Err(e) = replies.write_all(format!("{reply}\n").as_bytes()) {
+        if let Err(e) = control.answer(&reply) {
             eprintln!("answering the gateway: {e}");
         }
         if done {

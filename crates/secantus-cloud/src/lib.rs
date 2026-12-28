@@ -26,5 +26,6 @@ pub mod mongo;
 pub mod net;
 pub mod pg;
 pub mod pool;
+pub mod process;
 pub mod volumes;
 pub mod worker;

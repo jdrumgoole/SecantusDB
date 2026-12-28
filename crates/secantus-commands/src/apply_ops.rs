@@ -747,7 +747,7 @@ fn rename_moving_target_aside(
     if !storage.collection_exists(to_db, to_coll).unwrap_or(false) {
         return Ok(rename);
     }
-    let suffix: String = bson::oid::ObjectId::new()
+    let suffix: String = secantus_core::oid::new()
         .to_hex()
         .chars()
         .rev()

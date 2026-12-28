@@ -2,8 +2,8 @@
 //!
 //! A tenant's statements run here, so this process is treated as one its
 //! tenant may come to control. Before the store is opened it gives up, for
-//! good: every file but its own directory and cache, every network, running
-//! any program, and the kernel interfaces a server has no use for.
+//! good: every file but its own directory and cache, every network, starting
+//! any process, and the kernel interfaces a server has no use for.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -78,7 +78,7 @@ pub fn enter(own: &[&Path], network: bool) -> Result<(), String> {
 
 /// Whether this is the only thread, given a moment for those of a server that
 /// was just closed to end.
-fn alone() -> Result<(), String> {
+pub(crate) fn alone() -> Result<(), String> {
     let mut names = Vec::new();
     for _ in 0..100 {
         names.clear();
@@ -147,10 +147,35 @@ fn calls(network: bool) -> Result<(), Box<dyn std::error::Error>> {
         rules.insert(call, vec![other.clone()]);
     }
     rules.insert(libc::SYS_tkill, Vec::new());
+    // Another process, which would outlive the database. A thread is made by
+    // the same call.
+    #[cfg(target_arch = "x86_64")]
+    for call in [libc::SYS_fork, libc::SYS_vfork] {
+        rules.insert(call, Vec::new());
+    }
+    rules.insert(
+        libc::SYS_clone,
+        vec![SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+            0,
+        )?])?],
+    );
+    refuse(rules, libc::EPERM)?;
+    // What this one is asked for cannot be seen by a filter. The C library
+    // uses the other where the system does not have it.
+    refuse([(libc::SYS_clone3, Vec::new())].into(), libc::ENOSYS)
+}
+
+fn refuse(
+    calls: BTreeMap<i64, Vec<SeccompRule>>,
+    with: libc::c_int,
+) -> Result<(), Box<dyn std::error::Error>> {
     let filter = SeccompFilter::new(
-        rules,
+        calls,
         SeccompAction::Allow,
-        SeccompAction::Errno(libc::EPERM as u32),
+        SeccompAction::Errno(with as u32),
         std::env::consts::ARCH.try_into()?,
     )?;
     let program: BpfProgram = filter.try_into()?;

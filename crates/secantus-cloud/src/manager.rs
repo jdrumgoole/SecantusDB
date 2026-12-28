@@ -828,7 +828,7 @@ impl Manager {
             });
         }
         for pool in &self.pools {
-            for worker in pool.drain() {
+            for worker in pool.drain().await {
                 closing.spawn(async move {
                     // It has opened nothing.
                     if let Err(e) = worker.kill().await {

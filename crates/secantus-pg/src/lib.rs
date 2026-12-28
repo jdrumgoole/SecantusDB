@@ -174,7 +174,7 @@ mod xids;
 
 pub use embedded::{Error, PgBuilder, PgServer, DEFAULT_CACHE_SIZE, DEFAULT_DATABASE};
 pub use live::Reloader;
-pub use prepare::prepare;
+pub use prepare::{just_forked, prepare};
 pub use server::{
     bind, bind_tls, bind_with, open_storage, open_storage_with, open_storage_with_cache,
     sync_on_commit, RunningPgServer, ServerOptions, StoreOptions,
@@ -41193,7 +41193,14 @@ impl PgHandler {
         // Not a commit a snapshot misses, either: no snapshot reads a
         // sequence's row (`without_commit_count`).
         match secantus_storage::without_commit_count(|| {
-            self.storage.outside_user_transaction(|| f(name))
+            // In a transaction its commit syncs the log for it, and until then
+            // a value is no surer to be kept than PostgreSQL's.
+            let own = || self.storage.outside_user_transaction(|| f(name));
+            if self.storage.in_user_txn() {
+                secantus_storage::without_commit_sync(own)
+            } else {
+                own()
+            }
         }) {
             Err(PgWireError::UserError(info)) if info.code == "42P01" => f(name),
             other => other,

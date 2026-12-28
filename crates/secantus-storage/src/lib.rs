@@ -35,7 +35,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
 use bson::spec::BinarySubtype;
 use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
@@ -432,6 +431,9 @@ pub struct UserTransactionHandle {
     /// (`lock_matching`): a lock with no oplog entry, so a move onto a new
     /// transaction (`rebase_user_transaction`) does not carry it over.
     lock_only: bool,
+    /// A commit made beside it ([`without_commit_sync`]) waits for its own to
+    /// sync the log.
+    owes_sync: bool,
     /// The rows those locks are on, so a move onto a new transaction takes
     /// them again (`rebase_user_transaction_keeping`).
     locked: Vec<WrittenRow>,
@@ -7473,6 +7475,30 @@ pub fn without_commit_count<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    /// Set by [`without_commit_sync`].
+    static UNSYNCED_COMMITS: Cell<bool> = const { Cell::new(false) };
+    /// A commit was made under it by this statement: harvested onto the
+    /// running transaction's handle (`owes_sync`).
+    static LEFT_UNSYNCED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, inside a user transaction, with its own commits (made outside
+/// that transaction) not waiting for the log. The user transaction's commit
+/// comes after them in the log and does, so they are durable by the time it
+/// returns: what a value a sequence hands out needs, for PostgreSQL makes it
+/// durable no sooner (`nextval_internal`).
+pub fn without_commit_sync<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNSYNCED_COMMITS.with(|u| u.set(self.0));
+        }
+    }
+    let _reset = Reset(UNSYNCED_COMMITS.with(|u| u.replace(true)));
+    f()
+}
+
 /// How a statement reads a collection ([`Storage::no_commit_touching_since`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NsRead {
@@ -10428,8 +10454,11 @@ impl Storage {
                             STMT_WRITTEN.with(|w| merge_written(&o.borrow(), &w.borrow()))
                         })
                     });
+                let unsynced = self.syncs_every_commit && UNSYNCED_COMMITS.with(Cell::get);
+                let how = unsynced.then_some("sync=off");
+                LEFT_UNSYNCED.with(|u| u.set(u.get() || unsynced));
                 if let Err(e) =
-                    counted_commit(written.as_deref(), || session.commit_transaction(None))
+                    counted_commit(written.as_deref(), || session.commit_transaction(how))
                 {
                     // Ask WHY before rolling back — the reason buffer belongs
                     // to the failing transaction and does not survive the next
@@ -12307,7 +12336,7 @@ impl Storage {
                 None => None,
             };
             let mut doc = first.unwrap_or_else(|| {
-                bson::doc! {"_id": bson::oid::ObjectId::new(), "candidateIndex": 0_i64}
+                bson::doc! {"_id": secantus_core::oid::new(), "candidateIndex": 0_i64}
             });
             let mut out = Document::new();
             if let Some(id) = doc.remove("_id") {
@@ -12377,7 +12406,7 @@ impl Storage {
         self.put_local_singleton(
             "replset.minvalid",
             bson::doc! {
-                "_id": bson::oid::ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "t": -1_i64,
                 "ts": Bson::Timestamp(bson::Timestamp { time: 0, increment: 0 }),
             },
@@ -12396,7 +12425,7 @@ impl Storage {
         self.put_local_singleton(
             "replset.election",
             bson::doc! {
-                "_id": bson::oid::ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "term": 1_i64,
                 "candidateIndex": 0_i64,
             },
@@ -14433,6 +14462,7 @@ impl Storage {
             held,
             epoch: None,
             lock_only: false,
+            owes_sync: false,
             locked: Vec::new(),
             doomed: false,
             rolled_back: None,
@@ -14715,6 +14745,14 @@ impl Storage {
             }
         }
         let _lock_harvest = LockHarvest(hp, LOCKED_ONLY.with(|l| l.replace(false)));
+        struct SyncHarvest(*mut UserTransactionHandle, bool);
+        impl Drop for SyncHarvest {
+            fn drop(&mut self) {
+                // SAFETY: as `Harvest`.
+                unsafe { &mut *self.0 }.owes_sync |= LEFT_UNSYNCED.with(|u| u.replace(self.1));
+            }
+        }
+        let _sync_harvest = SyncHarvest(hp, LEFT_UNSYNCED.with(|u| u.replace(false)));
         struct LockedHarvest(*mut UserTransactionHandle, Vec<WrittenRow>);
         impl Drop for LockedHarvest {
             fn drop(&mut self) {
@@ -14844,6 +14882,7 @@ impl Storage {
         let _planner = PlannerScope::ending(handle);
         let wrote_registry = handle.wrote_registry;
         let _registry = RegistryEnd(std::mem::take(&mut handle.wrote_registry));
+        let mut logged = false;
         if let Some(session) = handle.session.take() {
             let _in_txn = secantus_wt::TransactionScope::enter();
             // Whatever the outcome, the transaction holds no row after this
@@ -14977,6 +15016,7 @@ impl Storage {
                     return Err(e.into());
                 }
                 LAST_COMMIT_TS.with(|t| t.set(first_ts.map(u64_ts)));
+                logged = first_ts.is_some();
                 // What it wrote of the catalog, logged before the commit
                 // returns to anything that could read past it (RP-911).
                 {
@@ -15003,6 +15043,10 @@ impl Storage {
             // SUCCESSFUL commit -- every failure path above returns early, so
             // a session with a dead transaction on it still drops and closes.
             self.park_txn_session(session);
+        }
+        // An oplog entry is logged, and its commit synced the log up to it.
+        if std::mem::take(&mut handle.owes_sync) && !logged {
+            self.conn.open_session()?.log_flush(Some("sync=on"))?;
         }
         Ok(())
     }
@@ -15367,6 +15411,7 @@ impl Storage {
                 }
             }
         }
+        fresh.owes_sync = handle.owes_sync;
         *handle = fresh;
         Ok(true)
     }
@@ -31261,8 +31306,8 @@ fn namespace_in_use(db: &str, coll: &str) -> StorageError {
 /// `getrandom` + a per-process counter) supply the entropy; the version / variant
 /// nibbles are set cosmetically (the `ui` field is opaque to drivers).
 fn new_uuid_bytes() -> [u8; 16] {
-    let a = ObjectId::new();
-    let b = ObjectId::new();
+    let a = secantus_core::oid::new();
+    let b = secantus_core::oid::new();
     let mut out = [0u8; 16];
     out[..12].copy_from_slice(&a.bytes());
     out[12..16].copy_from_slice(&b.bytes()[..4]);

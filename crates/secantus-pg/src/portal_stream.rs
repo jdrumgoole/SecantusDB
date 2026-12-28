@@ -55,13 +55,27 @@ pub(crate) const STREAM_ANY: u8 = 2;
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// A reader thread's way to be given its next job, or `None` to end.
+type Reader = std::sync::mpsc::Sender<Option<Job>>;
+
 /// Idle reader threads, each waiting on its own job channel: a portal reuses
 /// one rather than paying a thread start for every streamed SELECT (a small
 /// result's whole cost is otherwise mostly the spawn).
-fn idle_readers() -> &'static std::sync::Mutex<Vec<std::sync::mpsc::Sender<Job>>> {
-    static IDLE: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Job>>>> =
-        std::sync::OnceLock::new();
+fn idle_readers() -> &'static std::sync::Mutex<Vec<Reader>> {
+    static IDLE: std::sync::OnceLock<std::sync::Mutex<Vec<Reader>>> = std::sync::OnceLock::new();
     IDLE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// End the reader threads that are idle now.
+pub(crate) fn end_idle_readers() {
+    for reader in idle_readers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+    {
+        // One already gone needs no telling.
+        let _ = reader.send(None);
+    }
 }
 
 /// At most this many reader threads wait idle; more are let go.
@@ -77,14 +91,14 @@ fn run_on_reader(job: Job) -> std::io::Result<()> {
             .unwrap_or_else(|e| e.into_inner())
             .pop();
         let Some(worker) = idle else { break };
-        match worker.send(job.take().expect("unsent")) {
+        match worker.send(job.take()) {
             Ok(()) => return Ok(()),
             // That worker is gone: take the job back and try another.
-            Err(std::sync::mpsc::SendError(back)) => job = Some(back),
+            Err(std::sync::mpsc::SendError(back)) => job = back,
         }
     }
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    tx.send(job.take().expect("unsent"))
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Job>>();
+    tx.send(job.take())
         .map_err(|_| std::io::Error::other("reader channel closed"))?;
     // The reader compares and keys values for the connection that starts it,
     // so it takes that thread's BinData order (`server::mark_bytea_order`).
@@ -93,7 +107,7 @@ fn run_on_reader(job: Job) -> std::io::Result<()> {
         .name("secantusd-pg-portal".into())
         .spawn(move || {
             secantus_core::order::set_thread_bindata_order(order);
-            while let Ok(job) = rx.recv() {
+            while let Ok(Some(job)) = rx.recv() {
                 job();
                 let mut idle = idle_readers().lock().unwrap_or_else(|e| e.into_inner());
                 if idle.len() >= MAX_IDLE_READERS {

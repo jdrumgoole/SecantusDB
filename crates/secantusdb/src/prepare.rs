@@ -16,8 +16,8 @@ use crate::{temporary_dir, Error, Server};
 /// to serve. It serves a small temporary store, sends it the commands
 /// drivers open with, and removes it. That takes some hundreds of
 /// milliseconds, once: later calls return at once, and a call made while
-/// another runs waits for it. It changes nothing a client can see and is
-/// never required.
+/// another runs waits for it. It leaves no thread running that it started.
+/// It changes nothing a client can see and is never required.
 ///
 /// ```no_run
 /// secantus_mdb::prepare()?;
@@ -31,7 +31,10 @@ pub fn prepare() -> Result<(), Error> {
     static DONE: Mutex<bool> = Mutex::new(false);
     let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
     if !*done {
-        prepare_now()?;
+        let before = threads();
+        let prepared = prepare_now();
+        wait_for_threads(before);
+        prepared?;
         // An allocator gives memory back as it is next used, and this process
         // may now sit idle.
         #[cfg(feature = "mimalloc")]
@@ -43,6 +46,33 @@ pub fn prepare() -> Result<(), Error> {
         *done = true;
     }
     Ok(())
+}
+
+/// Call it first in a process made by `fork` from one that is
+/// [`prepare`]d and serves nothing: what identifies a process, and the
+/// ids it is about to mint, are then this one's own. Do not serve in both
+/// without it.
+pub fn just_forked() {
+    secantus_commands::handshake::just_forked();
+}
+
+/// The process's threads, where the system lists them.
+fn threads() -> Option<usize> {
+    cfg!(target_os = "linux")
+        .then(|| std::fs::read_dir("/proc/self/task").ok())
+        .flatten()
+        .map(|tasks| tasks.count())
+}
+
+/// Wait for the threads started here to end, so that a process with one
+/// thread before [`prepare`] has one after it: some are not joined and end
+/// a moment after the server they belong to. Bounded, since the caller may
+/// have started threads of its own meanwhile.
+fn wait_for_threads(before: Option<usize>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while threads() > before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 fn prepare_now() -> Result<(), Error> {

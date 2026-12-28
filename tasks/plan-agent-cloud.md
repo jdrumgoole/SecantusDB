@@ -68,12 +68,17 @@ per line:
     <- {"ok":false,"error":"...","fenced":bool}
 
 `status` is also asked once before `open`, to learn that a worker has finished
-starting: any answer will do, `ok: false` too. A database sleeps only when a
+starting: any answer will do, `ok: false` too. A worker answers it only once it
+has done everything that does not depend on which database it will be given
+(`secantus_mdb::prepare`, `secantus_pg::prepare`): it has served a small store of
+its own and removed it, and learned from the host what it will not be able to
+ask once confined, such as the host's locales. It must come out of that with one
+thread, or it refuses to confine itself. It binds `listen` before it opens the
+store, so a client connected early waits instead of being refused. A database sleeps only when a
 `status` says 0 cursors and 0 transactions and nothing has arrived since, so
 both counts must include whatever a client could come back for on another
-connection. `cache_mb` is a ceiling: with 128 or less, the released
-`secantusd-mdb` stalled for good on one 15 MB insert (measured 2026-12-28; 192
-did not), so the gateway's default is mongod's own least, 256.
+connection. `cache_mb` is a ceiling, by default mongod's own least, 256. A single
+transaction that does not fit in it is refused; PostgreSQL would take it.
 
 EOF on the control socket means the gateway died, and the store it served with
 it: the worker exits at once, having acknowledged nothing that is not durable.
@@ -133,7 +138,10 @@ a 1 GB database with nothing cached: 11.5 s before this, 0.64 s after, on a busy
 A worker opens WiredTiger with `transaction_sync=(enabled=true,method=fsync)`,
 so every commit waits for its log record's `sync`, and `sync` returns once the
 segment is in the store. The sync of a table's file at a checkpoint returns at
-once: the stream's order already puts it before whatever refers to it. Concurrent commits share one segment. Object storage
+once: the stream's order already puts it before whatever refers to it. A value
+taken from a sequence inside a transaction does not wait on its own: the
+transaction's commit comes after it in the log, so an insert into a table with a
+`serial` key waits once. Concurrent commits share one segment. Object storage
 takes tens of milliseconds a put, so commits per second on one connection are
 bounded by it; the second durability mode (a quorum of log keepers that answer
 in about a millisecond and upload behind) comes after the first is measured.
