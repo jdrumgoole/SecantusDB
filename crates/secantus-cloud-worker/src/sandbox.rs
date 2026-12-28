@@ -68,11 +68,33 @@ const REFUSED: &[libc::c_long] = &[
 /// Give up everything but reading and writing beneath `own`. `network` leaves
 /// the network, for a worker that talks to the object store itself.
 ///
-/// Call it while the process has one thread: the files are given up by the
-/// thread that asks, and by those it starts.
+/// It is refused while the process has another thread, since the files are
+/// given up by the thread that asks and those it starts, and by no other.
 pub fn enter(own: &[&Path], network: bool) -> Result<(), String> {
+    alone()?;
     files(own).map_err(|e| format!("landlock: {e}"))?;
     calls(network).map_err(|e| format!("seccomp: {e}"))
+}
+
+/// Whether this is the only thread, given a moment for those of a server that
+/// was just closed to end.
+fn alone() -> Result<(), String> {
+    let mut names = Vec::new();
+    for _ in 0..100 {
+        names.clear();
+        let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| format!("its threads: {e}"))?;
+        for task in tasks.flatten() {
+            // One that ended since the listing has no name.
+            if let Ok(name) = std::fs::read_to_string(task.path().join("comm")) {
+                names.push(name.trim().to_string());
+            }
+        }
+        if names.len() <= 1 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Err(format!("it has other threads: {}", names.join(", ")))
 }
 
 fn files(own: &[&Path]) -> Result<(), Box<dyn std::error::Error>> {

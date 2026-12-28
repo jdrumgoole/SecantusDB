@@ -15,7 +15,6 @@ const CHILD: &str = "SECANTUS_TEST_CONFINED_IN";
 #[test]
 fn nothing_but_its_own_directory_is_left() {
     if let Some(dir) = std::env::var_os(CHILD) {
-        // Another thread than the harness's: what it gives up is its own.
         attempts(PathBuf::from(dir));
         return;
     }
@@ -27,7 +26,8 @@ fn nothing_but_its_own_directory_is_left() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "nothing_but_its_own_directory_is_left"])
-        .arg("--nocapture")
+        // On its one thread, which is what `enter` asks for.
+        .args(["--nocapture", "--test-threads=1"])
         .env(CHILD, &mine)
         .env("PORT", port.local_addr().unwrap().port().to_string())
         .output()

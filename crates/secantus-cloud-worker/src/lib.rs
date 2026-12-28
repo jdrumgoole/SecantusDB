@@ -219,6 +219,31 @@ fn confine(_: &str, _: &Path, _: &Path) -> Result<(), String> {
     }
 }
 
+/// End this process when the gateway goes. The store went with it, so nothing
+/// can be made durable any more, and nothing that was not has been
+/// acknowledged. A thread watches, since every other may be waiting on the
+/// store.
+fn end_with_the_gateway() -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("gateway-watch".into())
+        .stack_size(64 << 10)
+        .spawn(|| {
+            let mut control = libc::pollfd {
+                fd: CONTROL_FD,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `poll` is given one descriptor it may write to, and
+            // `_exit` runs nothing.
+            unsafe {
+                while libc::poll(&mut control, 1, -1) <= 0 || control.revents & libc::POLLHUP == 0 {
+                }
+                libc::_exit(1)
+            }
+        })
+        .map(|_| ())
+}
+
 /// Set to 1, a worker serves without giving up what it does not need.
 const UNCONFINED: &str = "SECANTUS_CLOUD_UNCONFINED";
 
@@ -239,6 +264,9 @@ fn open(
     // Where a sort spills. Set while the process has one thread.
     std::env::set_var("TMPDIR", &home);
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
+    if address.starts_with("unix://") {
+        end_with_the_gateway().map_err(|e| refusal(format!("a thread: {e}"), false))?;
+    }
     let store = store(address).map_err(|e| volume_refusal(&e))?;
     let volume = Arc::new(Volume::open(store, name, options).map_err(|e| volume_refusal(&e))?);
     // Until a client is let in, nothing that is written has been promised to
