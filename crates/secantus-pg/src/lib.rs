@@ -5333,19 +5333,14 @@ pub struct PgHandler {
     /// tables, types and sequences. Cleared when the transaction ends,
     /// whichever way.
     pending: txn_state::PendingCatalog,
-    /// What this SESSION last drew from each sequence, for `currval`.
-    /// PostgreSQL keys it per session rather than per sequence, so a
-    /// `currval` before any `nextval` in this session is 55000 even when
-    /// another session has advanced it.
-    session_currval: Mutex<HashMap<String, i64>>,
-    /// The values this session has fetched from each sequence and not yet
-    /// handed out (`seqhashtab`), by its relation.
-    session_seqs: Mutex<HashMap<String, sequences::SessionSeq>>,
-    /// The value this session's most recent `nextval` / `setval` produced,
-    /// whichever sequence it was, for `lastval()`.
-    session_lastval: Mutex<Option<i64>>,
-    /// The sequence `session_lastval` came from, for `lastval()`'s privilege check.
-    session_lastval_seq: Mutex<Option<String>>,
+    /// What this session has drawn from each sequence (`seqhashtab`), by its
+    /// oid, for `currval` and for the values it fetched and has not handed
+    /// out. It is the session's: a `currval` before any `nextval` here is
+    /// 55000 even when another session has advanced the sequence.
+    session_seqs: Mutex<HashMap<i64, sequences::SessionSeq>>,
+    /// The oid of the sequence of this session's most recent `nextval`
+    /// (`last_used_seq`), for `lastval()`. A `setval` does not count.
+    last_used_seq: Mutex<Option<i64>>,
     /// Described result columns by statement text and parameter types, so a
     /// statement described before each Execute (psycopg describes every
     /// portal) is planned once rather than twice. Valid while the catalog
@@ -6214,10 +6209,8 @@ impl PgHandler {
             cursors: Mutex::new(HashMap::new()),
             prepared: Mutex::new(Vec::new()),
             pending: txn_state::PendingCatalog::default(),
-            session_currval: Mutex::new(HashMap::new()),
             session_seqs: Mutex::new(HashMap::new()),
-            session_lastval: Mutex::new(None),
-            session_lastval_seq: Mutex::new(None),
+            last_used_seq: Mutex::new(None),
             describe_cache: Mutex::new(HashMap::new()),
             describe_last: Mutex::new(None),
             plan_cache: Mutex::new(HashMap::new()),
@@ -20648,7 +20641,7 @@ impl PgHandler {
         for (table, mode) in locks {
             self.log_access_exclusive_lock(&table, mode);
             table_locks::acquire(
-                &table,
+                &self.lock_tag(&table),
                 pid,
                 mode,
                 true,
@@ -20660,7 +20653,7 @@ impl PgHandler {
             // AccessExclusiveLock (RP-047's measured shape).
             if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == &table) {
                 table_locks::acquire(
-                    &table,
+                    &self.lock_tag(&table),
                     pid,
                     table_locks::SHARE,
                     true,
@@ -20773,12 +20766,12 @@ impl PgHandler {
             return Ok(());
         }
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
-        if table_locks::holds(table, pid, mode) {
+        if table_locks::holds(&self.lock_tag(table), pid, mode) {
             return Ok(());
         }
         self.log_access_exclusive_lock(table, mode);
         if table_locks::acquire(
-            table,
+            &self.lock_tag(table),
             pid,
             mode,
             true,
@@ -20789,7 +20782,7 @@ impl PgHandler {
             return Ok(());
         }
         table_locks::acquire(
-            table,
+            &self.lock_tag(table),
             pid,
             mode,
             true,
@@ -20836,7 +20829,7 @@ impl PgHandler {
     fn log_access_exclusive_lock(&self, table: &str, mode: i32) {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         if mode == table_locks::ACCESS_EXCLUSIVE
-            && !table_locks::holds(table, pid, mode)
+            && !table_locks::holds(&self.lock_tag(table), pid, mode)
             && self.lookup(table).is_some()
         {
             xids::assign_current(&self.storage, pid);
@@ -20852,6 +20845,15 @@ impl PgHandler {
             &self.storage,
             self.backend_pid.load(std::sync::atomic::Ordering::Relaxed),
         );
+    }
+
+    /// The lock tag of the relation `name` of this session's database.
+    pub(crate) fn lock_tag(&self, name: &str) -> table_locks::Tag {
+        table_locks::Tag {
+            store: Arc::as_ptr(&self.storage) as usize,
+            db: self.db().to_string(),
+            table: name.to_string(),
+        }
     }
 
     /// PostgreSQL's answer to a lock wait that closes a cycle.
@@ -32239,8 +32241,21 @@ impl PgHandler {
                     .into_iter()
                     .map(|h| (h, true))
                     .chain(table_locks::waiting().into_iter().map(|w| (w, false)));
-                for ((table, pid, mode), granted) in relations {
-                    let Some(oid) = self.relation_oid(&table) else {
+                for ((tag, pid, mode), granted) in relations {
+                    let table = tag.table.clone();
+                    // Only this database's catalog can say what its oid is.
+                    if tag != self.lock_tag(&table) {
+                        continue;
+                    }
+                    let sequence_oid = || {
+                        self.read_sequences(|| {
+                            self.sequence_catalog_row(&bson::doc! { "_id": &table })
+                        })
+                        .ok()??
+                        .get("oid")
+                        .and_then(bson_i64)
+                    };
+                    let Some(oid) = self.relation_oid(&table).or_else(sequence_oid) else {
                         continue;
                     };
                     let mut d = blank("relation", pid, table_locks::mode_name(mode), granted);
@@ -40442,6 +40457,17 @@ impl PgHandler {
         }
     }
 
+    /// The catalog row of the sequence `filter` finds, without its state.
+    fn sequence_catalog_row(&self, filter: &Document) -> PgWireResult<Option<Document>> {
+        self.storage
+            .find_matching(self.db(), SEQUENCE_COLLECTION, filter)
+            .map_err(|e| Self::storage_err("could not read the sequence", e))?
+            .first()
+            .map(|b| decode_doc(b))
+            .transpose()
+            .map_err(|e| Self::storage_err("could not decode the sequence", e))
+    }
+
     /// The fields of a sequence's own relation: the one row PostgreSQL's
     /// sequence file holds (`FormData_pg_sequence_data`). Everything else
     /// about a sequence is its catalog row in [`SEQUENCE_COLLECTION`]
@@ -40451,11 +40477,20 @@ impl PgHandler {
     /// The prefix of a sequence's own relation, `__sql_seq_<oid>__`.
     const SEQUENCE_RELATION_PREFIX: &'static str = "__sql_seq_";
 
-    /// The collection holding a sequence's state, named by the oid its
-    /// CREATE drew, so a rename leaves it where it is, as a rename keeps a
-    /// PostgreSQL relation's file (RP-1076).
-    pub(crate) fn sequence_relation(oid: i64) -> String {
-        format!("{}{oid}__", Self::SEQUENCE_RELATION_PREFIX)
+    /// The collection holding a sequence's state, named by its relfilenode,
+    /// so a rename leaves it where it is, as a rename keeps a PostgreSQL
+    /// relation's file (RP-1076).
+    fn sequence_relation(filenode: i64) -> String {
+        format!("{}{filenode}__", Self::SEQUENCE_RELATION_PREFIX)
+    }
+
+    /// A sequence's relfilenode: the oid its CREATE drew, until a rewriting
+    /// ALTER SEQUENCE or a TRUNCATE ... RESTART IDENTITY gives it another
+    /// ([`Self::rewrite_sequence`]).
+    fn sequence_filenode(doc: &Document) -> Option<i64> {
+        doc.get("filenode")
+            .or_else(|| doc.get("oid"))
+            .and_then(bson_i64)
     }
 
     /// Is `coll` a sequence's own relation?
@@ -40473,8 +40508,7 @@ impl PgHandler {
 
     /// The relation of a sequence's catalog row.
     fn sequence_relation_of(doc: &Document) -> PgWireResult<String> {
-        doc.get("oid")
-            .and_then(bson_i64)
+        Self::sequence_filenode(doc)
             .map(Self::sequence_relation)
             .ok_or_else(|| {
                 Self::storage_err(
@@ -40490,22 +40524,36 @@ impl PgHandler {
     /// A sequence's catalog row with its state, read from its own relation,
     /// merged in: the whole sequence as one document, as callers read it.
     fn with_sequence_state(&self, mut doc: Document) -> PgWireResult<Document> {
-        let rel = Self::sequence_relation_of(&doc)?;
-        let raw = self
-            .storage
-            .find_matching(self.db(), &rel, &Document::new())
-            .map_err(|e| Self::storage_err("could not read the sequence", e))?;
-        let Some(bytes) = raw.first() else {
-            return Err(Self::storage_err(
-                "could not read the sequence",
-                format!(
-                    "the relation of sequence \"{}\" holds no row",
-                    doc.get_str("_id").unwrap_or_default()
-                ),
-            ));
+        let bytes = loop {
+            let rel = Self::sequence_relation_of(&doc)?;
+            let raw = self
+                .storage
+                .find_matching(self.db(), &rel, &Document::new())
+                .map_err(|e| Self::storage_err("could not read the sequence", e))?;
+            if let Some(bytes) = raw.into_iter().next() {
+                break bytes;
+            }
+            // An ALTER SEQUENCE committed since the catalog row was read, and
+            // took that relation with it: read the one it made. (A reader
+            // does not hold one up, on PostgreSQL either.)
+            let now = self.sequence_catalog_row(&bson::doc! { "oid": doc.get("oid") })?;
+            match now {
+                Some(now) if Self::sequence_filenode(&now) != Self::sequence_filenode(&doc) => {
+                    doc = now;
+                }
+                _ => {
+                    return Err(Self::storage_err(
+                        "could not read the sequence",
+                        format!(
+                            "the relation of sequence \"{}\" holds no row",
+                            doc.get_str("_id").unwrap_or_default()
+                        ),
+                    ))
+                }
+            }
         };
-        let state =
-            decode_doc(bytes).map_err(|e| Self::storage_err("could not decode the sequence", e))?;
+        let state = decode_doc(&bytes)
+            .map_err(|e| Self::storage_err("could not decode the sequence", e))?;
         for k in Self::SEQUENCE_STATE_FIELDS {
             if let Some(v) = state.get(k) {
                 doc.insert(k, v.clone());
@@ -40535,8 +40583,14 @@ impl PgHandler {
         if doc.get("oid").and_then(bson_i64).is_none() {
             doc.insert("oid", self.mint_global_oids(1)?);
         }
-        let rel = Self::sequence_relation_of(&doc)?;
         self.insert_sequence_catalog(&doc, context)?;
+        self.create_sequence_relation(&doc, context)?;
+        Ok(doc)
+    }
+
+    /// Create the relation of the sequence `doc`, holding its state.
+    fn create_sequence_relation(&self, doc: &Document, context: &str) -> PgWireResult<()> {
+        let rel = Self::sequence_relation_of(doc)?;
         self.storage
             .create_collection(self.db(), &rel)
             .map_err(|e| Self::storage_err(context, e))?;
@@ -40548,6 +40602,27 @@ impl PgHandler {
         };
         let bytes = encode_doc(&state).map_err(|e| Self::storage_err(context, e))?;
         self.insert_checked(&rel, vec![bytes], context)?;
+        Ok(())
+    }
+
+    /// Give the sequence `doc` a new relfilenode holding its state, as a
+    /// rewriting ALTER SEQUENCE and `ResetSequence` do
+    /// (`RelationSetNewRelfilenode`), and return the document with it, whose
+    /// catalog row the caller writes.
+    ///
+    /// The values sessions have cached were fetched under the old one and
+    /// are gone (`init_sequence`), and the change commits or rolls back with
+    /// its transaction. A new relation, as PostgreSQL makes, and not a write
+    /// to the old one, whose row a `nextval` may have moved since this
+    /// transaction's snapshot: `nextval` commits at once.
+    fn rewrite_sequence(&self, mut doc: Document, context: &str) -> PgWireResult<Document> {
+        let old = Self::sequence_relation_of(&doc)?;
+        doc.insert("filenode", self.mint_global_oids(1)?);
+        self.create_sequence_relation(&doc, context)?;
+        self.note_sequence_logged(&doc)?;
+        self.storage
+            .drop_collection(self.db(), &old)
+            .map_err(|e| Self::storage_err(context, e))?;
         Ok(doc)
     }
 
@@ -40902,25 +40977,116 @@ impl PgHandler {
         Ok(())
     }
 
-    /// `setval(seq, value [, is_called])`.
-    /// `setval`, like `nextval`, is not undone by a rollback.
-    fn setval(&self, name: &str, value: i64, called: bool) -> PgWireResult<i64> {
-        if !self.transaction_handle_open() {
-            return self.setval_in_scope(name, value, called);
-        }
-        match self
-            .storage
-            .outside_user_transaction(|| self.setval_in_scope(name, value, called))
+    /// `lock_and_open_sequence` (sequence.c): every sequence function takes
+    /// ROW EXCLUSIVE on its sequence, held to the transaction's end, before
+    /// it looks at it. That does not hold up another session's `nextval`, but
+    /// it does an ALTER, DROP or TRUNCATE ... RESTART IDENTITY, and they hold
+    /// up this. Without it a `nextval` beside an uncommitted RESTART wrote its
+    /// own next value over the restarted one.
+    ///
+    /// The name the sequence has once it is locked. PostgreSQL has resolved
+    /// the name to an oid before the wait, so a sequence renamed meanwhile is
+    /// still the one meant, and one dropped is XX000 `could not open relation
+    /// with OID n`, even with another of its name in its place.
+    fn lock_and_open_sequence(&self, name: &str) -> PgWireResult<String> {
+        const MODE: i32 = table_locks::ROW_EXCLUSIVE;
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        if table_locks::holds(&self.lock_tag(name), pid, MODE)
+            || table_locks::acquire(
+                &self.lock_tag(name),
+                pid,
+                MODE,
+                true,
+                true,
+                || Ok(()),
+                Self::deadlock_error,
+            )?
         {
-            Err(PgWireError::UserError(info)) if info.code == "42P01" => {
-                self.setval_in_scope(name, value, called)
-            }
+            return Ok(name.to_string());
+        }
+        let oid_of = |d: &Document| d.get("oid").and_then(bson_i64);
+        let committed = || {
+            self.storage
+                .outside_user_transaction(|| self.sequence_catalog_row(&bson::doc! { "_id": name }))
+        };
+        let oid = committed()?.as_ref().and_then(oid_of);
+        table_locks::acquire(
+            &self.lock_tag(name),
+            pid,
+            MODE,
+            true,
+            false,
+            self.lock_wait_poll(),
+            Self::deadlock_error,
+        )?;
+        let Some(oid) = oid else {
+            return Ok(name.to_string());
+        };
+        if committed()?.as_ref().and_then(oid_of) == Some(oid) {
+            return Ok(name.to_string());
+        }
+        let renamed = self
+            .storage
+            .outside_user_transaction(|| self.sequence_catalog_row(&bson::doc! { "oid": oid }))?;
+        match renamed.as_ref().map(|d| d.get_str("_id")) {
+            Some(Ok(now)) => self.lock_and_open_sequence(now),
+            _ => Err(Self::user_error(
+                "XX000",
+                format!("could not open relation with OID {oid}"),
+            )),
+        }
+    }
+
+    /// Lock the sequences a table's columns own, as DROP TABLE and TRUNCATE
+    /// ... RESTART IDENTITY do before they change anything: ACCESS EXCLUSIVE.
+    fn lock_owned_sequences(&self, def: &TableDef) -> PgWireResult<()> {
+        for seq in def.columns.iter().filter_map(|c| c.sequence.as_deref()) {
+            self.lock_reached_relation(seq, table_locks::ACCESS_EXCLUSIVE)?;
+        }
+        Ok(())
+    }
+
+    /// Advance or set the sequence `name`, `f` given its name once locked
+    /// ([`Self::lock_and_open_sequence`]).
+    ///
+    /// Neither is transactional in PostgreSQL: a value handed out is never
+    /// handed out again, whether the transaction commits or rolls back, and a
+    /// `setval` is not undone. So `f` runs OUTSIDE any open transaction, a
+    /// failed autocommit statement's own included: a duplicate-key INSERT
+    /// consumes its serial value.
+    ///
+    /// The exception is a sequence the open transaction created, altered or
+    /// replaced. A new one is invisible outside and rolls back with the block
+    /// anyway. For an altered one -- as `drop table t; create table t (k
+    /// serial)` in one block leaves it -- the old committed row is what is
+    /// visible outside, and writing that was a write conflict with this
+    /// session's own transaction, retried forever (pgjdbc's BatchExecuteTest
+    /// hung on it). The block holds a lock no other session's `nextval`
+    /// passes, so its row is the only one that can advance.
+    fn with_sequence<T>(&self, name: &str, f: impl Fn(&str) -> PgWireResult<T>) -> PgWireResult<T> {
+        let name = &self.lock_and_open_sequence(name)?;
+        if self.pending.sequences().contains(name) {
+            return f(name);
+        }
+        // Not a commit a snapshot misses, either: no snapshot reads a
+        // sequence's row (`without_commit_count`).
+        match secantus_storage::without_commit_count(|| {
+            self.storage.outside_user_transaction(|| f(name))
+        }) {
+            Err(PgWireError::UserError(info)) if info.code == "42P01" => f(name),
             other => other,
         }
     }
 
+    /// `setval(seq, value [, is_called])`.
+    fn setval(&self, name: &str, value: i64, called: bool) -> PgWireResult<i64> {
+        self.with_sequence(name, |name| self.setval_in_scope(name, value, called))
+    }
+
     fn setval_in_scope(&self, name: &str, value: i64, called: bool) -> PgWireResult<i64> {
-        let Some(doc) = self.sequence_doc(name)? else {
+        let row = sequences::row_lock(Arc::as_ptr(&self.storage) as usize, self.db(), name);
+        let _row = row.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(doc) = self.sequence_doc_here(name)? else {
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42P01".into(),
@@ -40938,34 +41104,32 @@ impl PgHandler {
                 ),
             ))));
         }
-        self.note_txn_sequence(name);
         self.write_sequence_state(&doc, value, called, "could not set the sequence")?;
-        // This session's cached values are thrown away (`do_setval`);
-        // another session's are not.
-        self.forget_session_sequence(&doc)?;
+        // `do_setval`: this session's `currval` is the value when it counts
+        // as handed out, and what it has cached is thrown away; another
+        // session's is not.
+        if let Some(oid) = doc.get("oid").and_then(bson_i64) {
+            self.session_seqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(oid)
+                .or_default()
+                .set(called.then_some(value));
+        }
         Ok(value)
     }
 
     /// Throw away what this session has cached of the sequence `doc`
     /// (`elm->cached = elm->last`).
-    fn forget_session_sequence(&self, doc: &Document) -> PgWireResult<()> {
-        let relation = Self::sequence_relation_of(doc)?;
-        self.session_seqs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&relation);
-        Ok(())
-    }
-
-    /// The sequence `doc` takes a new relfilenode: every session's cached
-    /// values of it are gone.
-    fn new_sequence_filenode(&self, doc: &Document) -> PgWireResult<()> {
-        sequences::new_filenode(
-            Arc::as_ptr(&self.storage) as usize,
-            self.db(),
-            &Self::sequence_relation_of(doc)?,
-        );
-        Ok(())
+    fn forget_session_sequence(&self, doc: &Document) {
+        let mut seqs = self.session_seqs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = doc
+            .get("oid")
+            .and_then(bson_i64)
+            .and_then(|oid| seqs.get_mut(&oid))
+        {
+            e.set(None);
+        }
     }
 
     /// `currval(seq)`: the value this SESSION last drew from it.
@@ -40974,18 +41138,23 @@ impl PgHandler {
     /// `nextval` in it, rather than reading the sequence's stored value --
     /// which would hand one session another's number.
     fn currval(&self, name: &str) -> PgWireResult<i64> {
-        if self.sequence_doc(name)?.is_none() {
+        let name = &self.lock_and_open_sequence(name)?;
+        let Some(doc) = self.sequence_doc(name)? else {
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
                 "42P01".into(),
                 format!("relation \"{name}\" does not exist"),
             ))));
-        }
-        self.session_currval
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .copied()
+        };
+        doc.get("oid")
+            .and_then(bson_i64)
+            .and_then(|oid| {
+                self.session_seqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&oid)
+                    .and_then(sequences::SessionSeq::currval)
+            })
             .ok_or_else(|| {
                 PgWireError::UserError(Box::new(ErrorInfo::new(
                     "ERROR".into(),
@@ -40995,20 +41164,30 @@ impl PgHandler {
             })
     }
 
-    /// Remember what this session last drew, for `currval` / `lastval`.
-    fn note_currval(&self, name: &str, value: i64) {
-        self.session_currval
+    /// `lastval()`: the value this session last drew from any sequence.
+    /// 55000 when it has drawn none, or the sequence is gone since.
+    fn lastval(&self) -> PgWireResult<Bson> {
+        let undefined = || {
+            Self::user_error(
+                "55000", // object_not_in_prerequisite_state
+                "lastval is not yet defined in this session".into(),
+            )
+        };
+        let last = *self.last_used_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let oid = last.ok_or_else(undefined)?;
+        let row = self.read_sequences(|| self.sequence_catalog_row(&bson::doc! { "oid": oid }))?;
+        let row = row.ok_or_else(undefined)?;
+        let name = self.lock_and_open_sequence(row.get_str("_id").unwrap_or_default())?;
+        // PostgreSQL checks USAGE or SELECT on the sequence the value came
+        // from.
+        self.check_sequence_privilege(&name, &["USAGE", "SELECT"])?;
+        self.session_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), value);
-        *self
-            .session_lastval
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(value);
-        *self
-            .session_lastval_seq
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+            .get(&oid)
+            .and_then(sequences::SessionSeq::currval)
+            .map(Bson::Int64)
+            .ok_or_else(undefined)
     }
 
     /// A sequence function reached inside an EXPRESSION (`values
@@ -41224,7 +41403,6 @@ impl PgHandler {
                     .nextval(&seq, 1)?
                     .first()
                     .expect("nextval returns one value for count 1");
-                self.note_currval(&seq, value);
                 Ok(Bson::Int64(value))
             }
             "currval" => match seq(0)? {
@@ -41244,22 +41422,9 @@ impl PgHandler {
                 };
                 let called = args.get(2) != Some(&Bson::Boolean(false));
                 let set = self.setval(&seq, value, called)?;
-                self.note_currval(&seq, set);
                 Ok(Bson::Int64(set))
             }
-            "lastval" => {
-                // PostgreSQL checks USAGE or SELECT on the sequence the
-                // value came from.
-                let last_seq = self
-                    .session_lastval_seq
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(last_seq) = last_seq {
-                    self.check_sequence_privilege(&last_seq, &["USAGE", "SELECT"])?;
-                }
-                self.lastval_value()
-            }
+            "lastval" => self.lastval(),
             other => Err(Self::err(&PlanError::Unsupported(format!(
                 "function {other}()"
             )))),
@@ -41306,20 +41471,6 @@ impl PgHandler {
             "42809",
             format!("\"{relname}\" is not a sequence"),
         ))
-    }
-
-    fn lastval_value(&self) -> PgWireResult<Bson> {
-        self.session_lastval
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(Bson::Int64)
-            .ok_or_else(|| {
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".into(),
-                    "55000".into(), // object_not_in_prerequisite_state
-                    "lastval is not yet defined in this session".into(),
-                )))
-            })
     }
 
     /// A wire error as a planner error, keeping its SQLSTATE, for a callback
@@ -44354,7 +44505,6 @@ impl PgHandler {
                     .nextval(&name, 1)?
                     .first()
                     .expect("nextval returns one value for count 1");
-                self.note_currval(&name, value);
                 Ok(Bson::Int64(value))
             }
             ConstCol::CurrVal(seq) => match self.sequence_relation_arg(seq)? {
@@ -44397,9 +44547,6 @@ impl PgHandler {
                 };
                 let called = self.resolve_const_col(is_called)? != Bson::Boolean(false);
                 let set = self.setval(&name, value, called)?;
-                // `setval` also defines this session's `currval`, as
-                // PostgreSQL has it.
-                self.note_currval(&name, set);
                 Ok(Bson::Int64(set))
             }
             ConstCol::SerialSequence { table, column } => {
@@ -46958,46 +47105,18 @@ impl PgHandler {
     ///
     /// The first draw returns `last_value` as it stands (`is_called` false);
     /// every later one adds the increment. Exhausting `max_value` is 2200H,
-    /// as PostgreSQL's `nextval` reports it. The move is a storage write, so
-    /// it rolls back with the transaction -- PostgreSQL never re-issues a
-    /// value; this server can.
-    /// `nextval` is NOT transactional in PostgreSQL: a value handed out is
-    /// never handed out again, whether the transaction commits or rolls back.
-    /// So the sequence advances OUTSIDE any open transaction. Every advance
-    /// goes that way, which is also why it cannot conflict with the block's
-    /// own earlier ones. The exception is a sequence the open transaction
-    /// created: it is invisible outside, and rolls back with the block anyway.
+    /// as PostgreSQL's `nextval` reports it. How it is run, and why a value is
+    /// never handed out twice: [`Self::with_sequence`].
     fn nextval(&self, name: &str, count: usize) -> PgWireResult<Vec<i64>> {
-        // A sequence advance is never rolled back -- not with a block, and
-        // not with a failed autocommit statement, whose own transaction (not
-        // the session's handle) would otherwise take the advance with it: a
-        // duplicate-key INSERT consumes its serial value on PostgreSQL. A
-        // sequence created in the open transaction is invisible outside it,
-        // so it advances inside.
-        //
-        // So does one the open transaction REPLACED or changed -- `drop table
-        // t; create table t (k serial)` in one block leaves the OLD committed
-        // sequence visible outside, and advancing that wrote to a row the
-        // block had already rewritten: a write conflict with this session's
-        // own transaction, retried forever (pgjdbc's BatchExecuteTest hung
-        // on it). The block's row is the only one this session may advance.
-        if self.pending.sequences().contains(name) {
-            return self.nextval_in_scope(name, count);
-        }
-        // Not a commit a snapshot misses, either: no snapshot reads a
-        // sequence's advance (`without_commit_count`).
-        match secantus_storage::without_commit_count(|| {
-            self.storage
-                .outside_user_transaction(|| self.nextval_in_scope(name, count))
-        }) {
-            Err(PgWireError::UserError(info)) if info.code == "42P01" => {
-                self.nextval_in_scope(name, count)
-            }
-            other => other,
-        }
+        self.with_sequence(name, |name| self.nextval_in_scope(name, count))
     }
 
     fn nextval_in_scope(&self, name: &str, count: usize) -> PgWireResult<Vec<i64>> {
+        // From the read of the row to its write, as `nextval_internal` keeps
+        // the sequence's buffer locked: two sessions that read one row handed
+        // out one value twice.
+        let row = sequences::row_lock(Arc::as_ptr(&self.storage) as usize, self.db(), name);
+        let _row = row.lock().unwrap_or_else(|e| e.into_inner());
         let Some(seq) = self.sequence_doc_here(name)? else {
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 "ERROR".into(),
@@ -47024,7 +47143,8 @@ impl PgHandler {
         let needs_wal = self.sequence_needs_wal(&seq);
         let mut checkpointed = !needs_wal || sequences::checkpointed(store, self.db(), &relation);
         let cache = int("cache").unwrap_or(1);
-        let filenode = sequences::filenode(store, self.db(), &relation);
+        let oid = int("oid").unwrap_or(0);
+        let filenode = Self::sequence_filenode(&seq).unwrap_or(0);
         let mut logged = false;
         let mut fetched = false;
         let mut values = Vec::with_capacity(count);
@@ -47035,7 +47155,7 @@ impl PgHandler {
                 .session_seqs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get_mut(&relation)
+                .get_mut(&oid)
                 .and_then(|e| e.take(filenode));
             if let Some(v) = cached {
                 values.push(v);
@@ -47051,13 +47171,8 @@ impl PgHandler {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(
-                            relation.clone(),
-                            sequences::SessionSeq {
-                                last: f.first,
-                                cached: f.last,
-                                increment: range.increment,
-                                filenode,
-                            },
+                            oid,
+                            sequences::SessionSeq::fetched(&f, range.increment, filenode),
                         );
                     values.push(f.first);
                 }
@@ -47083,6 +47198,7 @@ impl PgHandler {
         if fetched {
             self.write_sequence_row(&seq, state, "could not advance the sequence")?;
         }
+        *self.last_used_seq.lock().unwrap_or_else(|e| e.into_inner()) = Some(oid);
         Ok(values)
     }
 
@@ -47330,17 +47446,13 @@ impl PgHandler {
             // A SERIAL default is an ordinary `nextval` call, so PostgreSQL
             // checks the inserting role's USAGE / UPDATE on its sequence; an
             // IDENTITY column's sequence is the table's own and is not.
-            if !missing.is_empty() && column.identity.is_none() {
+            if missing.is_empty() {
+                continue;
+            }
+            if column.identity.is_none() {
                 self.check_sequence_privilege(sequence, &["USAGE", "UPDATE"])?;
             }
             let values = self.nextval(sequence, missing.len())?;
-            // A serial INSERT defines this session's `currval` for the
-            // column's sequence, exactly as an explicit `nextval` would --
-            // `currval('t_id_seq')` after an insert is how a client reads
-            // back the id it was given.
-            if let Some(last) = values.last() {
-                self.note_currval(sequence, *last);
-            }
             for (i, v) in missing.into_iter().zip(values) {
                 let value = match column.pg_type.as_str() {
                     "int8" => Bson::Int64(v),
@@ -50433,7 +50545,7 @@ impl PgHandler {
         };
         if let Some(table) = target {
             let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
-            if !table_locks::holds(table, pid, table_locks::ROW_EXCLUSIVE)
+            if !table_locks::holds(&self.lock_tag(table), pid, table_locks::ROW_EXCLUSIVE)
                 && !self
                     .lookup(table)
                     .is_some_and(|d| partition::is_partitioned(&d))
@@ -53543,6 +53655,12 @@ impl PgHandler {
                 to,
                 missing_ok,
             } => {
+                // ALTER TABLE renames a sequence too. (`lookup` answers for
+                // one with the table it reads as.)
+                if self.sequence_doc(&table)?.is_some() {
+                    self.rename_sequence(&table, &to, missing_ok)?;
+                    return Ok(vec![Response::Execution(Tag::new("ALTER TABLE"))]);
+                }
                 let Some(def) = self.lookup(&table) else {
                     // `RangeVarCallbackForAlterRelation`: a composite type
                     // is renamed by ALTER TYPE.
@@ -53801,7 +53919,18 @@ impl PgHandler {
                 missing_ok,
             } => {
                 self.ensure_collection(SEQUENCE_COLLECTION)?;
-                let Some(mut doc) = self.sequence_doc(&name)? else {
+                // As it stands now, and not in the transaction's snapshot: a
+                // `nextval` may have moved it since. The lock keeps it there.
+                let read = || self.sequence_doc_here(&name);
+                let found = if self.pending.sequences().contains(&name) {
+                    read()?
+                } else {
+                    match self.storage.outside_user_transaction(read)? {
+                        None => read()?,
+                        found => found,
+                    }
+                };
+                let Some(mut doc) = found else {
                     // `AlterSequence`'s `init_sequence` opens what the name
                     // finds: a relation of another kind is no sequence.
                     if self.relation_kind(&name)?.is_some() {
@@ -53844,6 +53973,13 @@ impl PgHandler {
                     || options.restart.is_some();
                 self.check_sequence_owned_by(&options)?;
                 Self::apply_sequence_options(&mut doc, &options)?;
+                // The altering session's cache goes whatever changed; a
+                // rewrite (`need_seq_rewrite`) gives the sequence a new
+                // relfilenode, which every other session's cache sees.
+                self.forget_session_sequence(&doc);
+                if reallocates {
+                    doc = self.rewrite_sequence(doc, "could not alter the sequence")?;
+                }
                 self.storage
                     .delete_matching(
                         self.db(),
@@ -53856,21 +53992,6 @@ impl PgHandler {
                     .map_err(|e| Self::storage_err("could not alter the sequence", e))?;
                 self.note_txn_sequence(&name);
                 self.insert_sequence_catalog(&doc, "could not alter the sequence")?;
-                // The state, in the sequence's own relation: a RESTART
-                // moves it.
-                // The altering session's cache goes whatever changed; a
-                // rewrite (`need_seq_rewrite`) gives the sequence a new
-                // relfilenode, which every other session's cache sees.
-                self.forget_session_sequence(&doc)?;
-                if reallocates {
-                    self.new_sequence_filenode(&doc)?;
-                    self.write_sequence_state(
-                        &doc,
-                        doc.get("last_value").and_then(bson_i64).unwrap_or(1),
-                        doc.get_bool("is_called").unwrap_or(false),
-                        "could not alter the sequence",
-                    )?;
-                }
                 Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))])
             }
 
@@ -58092,6 +58213,7 @@ impl PgHandler {
                             format!("table \"{table}\" does not exist"),
                         ))));
                     };
+                    self.lock_owned_sequences(&def)?;
                     self.drop_table_steps(&def)?;
                     // Its triggers go with it, and its statistics objects and
                     // publication memberships.
@@ -59204,18 +59326,7 @@ impl PgHandler {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clear();
-                    self.session_currval
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear();
-                    *self
-                        .session_lastval
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                    *self
-                        .session_lastval_seq
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    *self.last_used_seq.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 Ok(vec![Response::Execution(Tag::new(&format!(
                     "DISCARD {what}"
@@ -59547,7 +59658,7 @@ impl PgHandler {
                     }
                     self.log_access_exclusive_lock(t, mode);
                     let got = table_locks::acquire(
-                        t,
+                        &self.lock_tag(t),
                         pid,
                         mode,
                         true,
@@ -60843,6 +60954,11 @@ impl PgHandler {
                 cascade,
             } => {
                 let tables = self.truncate_set(&tables, cascade)?;
+                if restart_identity {
+                    for def in tables.iter().filter_map(|t| self.lookup(t)) {
+                        self.lock_owned_sequences(&def)?;
+                    }
+                }
                 // Which of them this subtransaction made or truncated
                 // already: those are emptied in place.
                 let in_place: Vec<bool> = tables.iter().map(|t| self.fresh_in_block(t)).collect();
@@ -60981,14 +61097,31 @@ impl PgHandler {
                 let Some(seq) = col.sequence.as_deref() else {
                     continue;
                 };
-                let Some(doc) = self.sequence_doc_here(seq)? else {
+                let Some(mut doc) = self.sequence_doc_here(seq)? else {
                     continue;
                 };
                 let start = doc.get("start").and_then(bson_i64).unwrap_or(1);
                 self.note_txn_sequence(seq);
-                self.write_sequence_state(&doc, start, false, "could not restart the sequence")?;
-                // `ResetSequence` gives it a new relfilenode.
-                self.new_sequence_filenode(&doc)?;
+                doc.insert("last_value", start);
+                doc.insert("is_called", false);
+                let doc = self.rewrite_sequence(doc, "could not restart the sequence")?;
+                self.storage
+                    .update_matching(
+                        self.db(),
+                        SEQUENCE_COLLECTION,
+                        &bson::doc! { "_id": seq },
+                        &bson::doc! { "$set": {
+                            "filenode": doc.get("filenode"),
+                        } },
+                        false,
+                        false,
+                        &[],
+                        &secantus_core::vars::Vars::new(),
+                        None,
+                        None,
+                        false,
+                    )
+                    .map_err(|e| Self::storage_err("could not restart the sequence", e))?;
                 self.catalog_steps(1);
             }
         }
