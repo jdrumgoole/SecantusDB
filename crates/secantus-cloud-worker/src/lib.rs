@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use secantus_storage::Files;
-use secantus_volume::{Error, FileStore, ObjectStore, Options, S3Config, S3Store, SocketStore, Volume};
+use secantus_volume::{
+    Error, FileStore, ObjectStore, Options, S3Config, S3Store, SocketStore, Volume,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

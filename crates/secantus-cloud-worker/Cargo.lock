@@ -2166,6 +2166,7 @@ dependencies = [
 name = "secantus-cloud-worker"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "bson",
  "libc",
  "mimalloc",
  "secantus-mdb",
@@ -2175,6 +2176,7 @@ dependencies = [
  "secantus-wt",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
