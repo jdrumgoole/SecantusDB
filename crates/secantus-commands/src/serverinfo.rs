@@ -285,7 +285,7 @@ pub fn record_replset_config(
                     .get_document("settings")
                     .ok()
                     .and_then(|s| s.get_object_id("replicaSetId").ok())
-                    .unwrap_or_else(bson::oid::ObjectId::new);
+                    .unwrap_or_else(secantus_core::oid::new);
                 config = replset_config(set_name, &host_port, id);
             }
             if let Ok(members) = config.get_array_mut("members") {
@@ -310,7 +310,7 @@ pub fn record_replset_config(
             }
         }
         None => {
-            let mut config = replset_config(set_name, &host_port, bson::oid::ObjectId::new());
+            let mut config = replset_config(set_name, &host_port, secantus_core::oid::new());
             config.insert("term", storage.current_term() as i32);
             let bytes = crate::bsondoc::to_vec(&config)
                 .map_err(|e| crate::storage::StorageError::Internal(e.to_string()))?;

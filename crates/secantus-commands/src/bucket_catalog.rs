@@ -450,7 +450,7 @@ impl Default for BucketCatalog {
 impl BucketCatalog {
     pub fn new() -> Self {
         let mut seed = [0u8; 8];
-        seed.copy_from_slice(&ObjectId::new().bytes()[4..12]);
+        seed.copy_from_slice(&secantus_core::oid::new().bytes()[4..12]);
         BucketCatalog {
             inner: Mutex::new(Inner {
                 id_counter: u64::from_le_bytes(seed) ^ std::process::id() as u64,

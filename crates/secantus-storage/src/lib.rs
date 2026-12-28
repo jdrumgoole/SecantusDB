@@ -35,7 +35,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
 use bson::spec::BinarySubtype;
 use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
@@ -12337,7 +12336,7 @@ impl Storage {
                 None => None,
             };
             let mut doc = first.unwrap_or_else(|| {
-                bson::doc! {"_id": bson::oid::ObjectId::new(), "candidateIndex": 0_i64}
+                bson::doc! {"_id": secantus_core::oid::new(), "candidateIndex": 0_i64}
             });
             let mut out = Document::new();
             if let Some(id) = doc.remove("_id") {
@@ -12407,7 +12406,7 @@ impl Storage {
         self.put_local_singleton(
             "replset.minvalid",
             bson::doc! {
-                "_id": bson::oid::ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "t": -1_i64,
                 "ts": Bson::Timestamp(bson::Timestamp { time: 0, increment: 0 }),
             },
@@ -12426,7 +12425,7 @@ impl Storage {
         self.put_local_singleton(
             "replset.election",
             bson::doc! {
-                "_id": bson::oid::ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "term": 1_i64,
                 "candidateIndex": 0_i64,
             },
@@ -31307,8 +31306,8 @@ fn namespace_in_use(db: &str, coll: &str) -> StorageError {
 /// `getrandom` + a per-process counter) supply the entropy; the version / variant
 /// nibbles are set cosmetically (the `ui` field is opaque to drivers).
 fn new_uuid_bytes() -> [u8; 16] {
-    let a = ObjectId::new();
-    let b = ObjectId::new();
+    let a = secantus_core::oid::new();
+    let b = secantus_core::oid::new();
     let mut out = [0u8; 16];
     out[..12].copy_from_slice(&a.bytes());
     out[12..16].copy_from_slice(&b.bytes()[..4]);

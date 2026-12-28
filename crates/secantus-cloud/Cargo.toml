@@ -17,13 +17,6 @@ crate-type = ["rlib"]
 name = "secantusd-cloud"
 path = "src/main.rs"
 
-# The worker the integration tests run: the control protocol in front of a
-# released `secantusd-mdb` / `secantusd-pg`. An example, so that `cargo test`
-# builds it and `cargo install` does not.
-[[example]]
-name = "standin-worker"
-path = "tests/standin/worker.rs"
-
 [dependencies]
 bson = { workspace = true }
 secantus-wire = { version = "=0.5.3-beta.200", path = "../secantus-wire" }

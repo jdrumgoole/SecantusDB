@@ -1,10 +1,11 @@
-"""Run `secantusd-cloud` in front of real, released database servers.
+"""Run `secantusd-cloud` with its two workers.
 
 Run by hand, not by `cargo test`. The base directory must not be a long
 path: Unix sockets lie below it, and a socket's path has 107 bytes at most.
 
-    SECANTUS_CLOUD_BIN=.../secantusd-cloud SECANTUS_STANDIN_WORKER=.../standin-worker \
-    SECANTUS_MDB_BIN=.../secantusd-mdb SECANTUS_PG_BIN=.../secantusd-pg \
+    SECANTUS_CLOUD_BIN=.../secantusd-cloud \
+    SECANTUS_CLOUD_WORKER_MDB=.../secantus-cloud-worker-mdb \
+    SECANTUS_CLOUD_WORKER_PG=.../secantus-cloud-worker-pg \
     python -m pytest -c crates/secantus-cloud/tests/gateway/pytest.ini
 """
 
@@ -38,20 +39,11 @@ class Answer:
 
 
 class Gateway:
-    def __init__(self, home: Path, *flags: str, env: dict | None = None, engines=None):
+    def __init__(self, home: Path, *flags: str):
         self.home = home
         self.flags = flags
-        self.env = env or {}
         self.log = home / "gateway.log"
         (home / "token").write_text(TOKEN + "\n")
-        for engine, variable in (("mongodb", "SECANTUS_MDB_BIN"), ("postgresql", "SECANTUS_PG_BIN")):
-            script = home / f"worker-{engine}"
-            script.write_text(
-                "#!/bin/sh\n"
-                f"export STANDIN_ENGINE={engine} STANDIN_SERVER='{program(variable)}'\n"
-                f"exec '{program('SECANTUS_STANDIN_WORKER')}'\n"
-            )
-            script.chmod(0o755)
         self.start()
 
     def start(self) -> None:
@@ -63,15 +55,13 @@ class Gateway:
             *("--mongodb-listen", "127.0.0.1:0"),
             *("--postgresql-listen", "127.0.0.1:0"),
             *("--api-listen", "127.0.0.1:0"),
-            *("--mongodb-worker", str(self.home / "worker-mongodb")),
-            *("--postgresql-worker", str(self.home / "worker-postgresql")),
+            *("--mongodb-worker", program("SECANTUS_CLOUD_WORKER_MDB")),
+            *("--postgresql-worker", program("SECANTUS_CLOUD_WORKER_PG")),
             *("--pool-size", "1"),
             *self.flags,
         ]
         with self.log.open("ab") as log:
-            self.process = subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=log, env={**os.environ, **self.env}
-            )
+            self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log)
         line = self.process.stdout.readline()
         assert line, self.log.read_text()
         addresses = json.loads(line)
@@ -117,15 +107,14 @@ class Gateway:
         return psycopg.connect(database["connection_string"], **{"autocommit": True, **options})
 
     def worker_pid(self, database: dict) -> int:
-        """The database server behind an awake database, by its store."""
-        needle = str(self.home / "store" / database["id"]).encode()
-        for proc in Path("/proc").iterdir():
-            if proc.name.isdigit():
-                try:
-                    if needle in (proc / "cmdline").read_bytes().split(b"\0"):
-                        return int(proc.name)
-                except OSError:
-                    continue
+        """The database server behind an awake database, by its cached files."""
+        needle = f"/cache/{database['id']}/"
+        for link in Path("/proc").glob("[0-9]*/fd/*"):
+            try:
+                if needle in os.readlink(link):
+                    return int(link.parts[2])
+            except OSError:
+                continue
         raise AssertionError(f"{database['id']} has no process")
 
 
@@ -141,10 +130,10 @@ def start(tmp_path_factory):
     """Start a gateway with these flags. It must stop cleanly at the end."""
     started = []
 
-    def begin(*flags, **options) -> Gateway:
+    def begin(*flags) -> Gateway:
         # Not `tmp_path`, whose test's name makes a socket's path too long.
         home = tmp_path_factory.mktemp("g")
-        gateway = Gateway(home, *flags, **options)
+        gateway = Gateway(home, *flags)
         started.append(gateway)
         return gateway
 

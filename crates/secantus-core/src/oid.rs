@@ -34,6 +34,13 @@ pub fn new() -> ObjectId {
     ObjectId::from_bytes(bytes)
 }
 
+/// Forget the process value and the count, in a process made by `fork`: ids
+/// its maker mints would be this one's too (mongod's `OID::justForked`).
+pub fn just_forked() {
+    *PROCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    COUNTER.store(rand::random::<u32>() & 0x00ff_ffff, Ordering::Relaxed);
+}
+
 /// The first four bytes of the process value, read little-endian: what
 /// mongod reports as `oidMachine` (measured 8.2.11).
 pub fn machine() -> u32 {
@@ -64,5 +71,7 @@ mod tests {
         assert_eq!(old, u32::from_le_bytes([a[4], a[5], a[6], a[7]]));
         assert_eq!(now, machine());
         assert_eq!(new().bytes()[4..8], now.to_le_bytes());
+        just_forked();
+        assert_ne!(machine(), now);
     }
 }

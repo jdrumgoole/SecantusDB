@@ -21,7 +21,7 @@ impl Server for Pg {
 
 fn main() -> ExitCode {
     let prepare = || secantus_pg::prepare().map_err(|e| e.to_string());
-    run(prepare, |start: Start| {
+    run(prepare, secantus_pg::just_forked, |start: Start| {
         secantus_pg::PgServer::builder()
             .storage_path(start.home)
             .files(start.files)

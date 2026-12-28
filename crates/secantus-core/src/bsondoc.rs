@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn typed_values_round_trip() {
         let stored = doc! {
-            "_id": bson::oid::ObjectId::new(),
+            "_id": crate::oid::new(),
             "i": 1_i32,
             "l": 1_i64,
             "d": 1.5,

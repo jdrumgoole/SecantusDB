@@ -70,6 +70,10 @@ fn attempts(mine: PathBuf) {
             assert_eq!(libc::kill(parent as i32, 0), -1);
             assert_eq!(libc::kill(std::process::id() as i32, 0), 0);
             assert_eq!(libc::ptrace(libc::PTRACE_ATTACH, parent, 0, 0), -1);
+            match libc::fork() {
+                0 => libc::_exit(0),
+                made => assert_eq!(made, -1),
+            }
         }
     });
     tried.join().unwrap();

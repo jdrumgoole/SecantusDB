@@ -99,6 +99,14 @@ pub fn prepare() -> Result<(), Error> {
     Ok(())
 }
 
+/// Call it first in a process made by `fork` from one that is
+/// [`prepare`]d and serves nothing: what identifies a process, and the
+/// ids it is about to mint, are then this one's own. Do not serve in both
+/// without it.
+pub fn just_forked() {
+    secantus_core::oid::just_forked();
+}
+
 /// The process's threads, where the system lists them.
 fn threads() -> Option<usize> {
     cfg!(target_os = "linux")

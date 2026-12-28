@@ -10,7 +10,7 @@
 //! logged as mongod logs it. The non-auth handshake path — the default, and
 //! what most conformance suites exercise — is complete here.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use bson::{doc, oid::ObjectId, Bson, DateTime, Document};
 
@@ -26,15 +26,29 @@ use crate::{
 /// hello therefore triggered a spurious pool-clear on nearly every monitoring
 /// heartbeat — so pin it once per process. (Java-gauge finding)
 pub(crate) fn hello_process_id() -> ObjectId {
-    static PROCESS_ID: OnceLock<ObjectId> = OnceLock::new();
-    *PROCESS_ID.get_or_init(ObjectId::new)
+    process().0
+}
+
+/// The process's id, and when it first answered anything that asks.
+static PROCESS: Mutex<Option<(ObjectId, DateTime)>> = Mutex::new(None);
+
+fn process() -> (ObjectId, DateTime) {
+    *PROCESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| (secantus_core::oid::new(), DateTime::now()))
+}
+
+/// Forget what tells this process from its maker, just after `fork`.
+pub fn just_forked() {
+    secantus_core::oid::just_forked();
+    *PROCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// When this process first answered anything that asks: the start of the
 /// counts it keeps.
 pub(crate) fn process_started() -> DateTime {
-    static STARTED: OnceLock<DateTime> = OnceLock::new();
-    *STARTED.get_or_init(DateTime::now)
+    process().1
 }
 
 /// `hello` / `isMaster` / `ismaster`. Advertises a single-node `secantus`

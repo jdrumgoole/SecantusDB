@@ -18,7 +18,7 @@ impl Server for Mdb {
 
 fn main() -> ExitCode {
     let prepare = || secantus_mdb::prepare().map_err(|e| e.to_string());
-    run(prepare, |start: Start| {
+    run(prepare, secantus_mdb::just_forked, |start: Start| {
         secantus_mdb::Server::builder()
             .storage_path(start.home)
             .files(start.files)

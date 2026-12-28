@@ -7578,7 +7578,7 @@ fn apply_out(
     // document or index build it refuses (a duplicate `_id`, a unique index
     // the output breaks) leaves the target as it was. It used to be dropped
     // first, and a failed `$out` destroyed what it was meant to replace.
-    let tmp = format!("tmp.agg_out.{}", bson::oid::ObjectId::new().to_hex());
+    let tmp = format!("tmp.agg_out.{}", secantus_core::oid::new().to_hex());
     let build = (|| {
         storage
             .create_collection_with_options(&out_db, &tmp, &options)
