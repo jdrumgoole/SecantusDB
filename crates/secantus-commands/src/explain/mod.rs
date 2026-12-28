@@ -3183,7 +3183,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     let s = match &pushed_down {
         // One an index covers stays the plan's projection stage.
         Some(front)
-            if front.group_first
+            if (front.group_first || (front.lookups.is_empty() && front.pushed == 1))
                 && kept_for_group(s, front)
                 && !front_is_covered(
                     s,
@@ -4891,9 +4891,15 @@ fn front_is_covered(
 /// Whether the `$project` in front of a `group_first` front only keeps
 /// fields, among them every field its `$group` reads.
 fn kept_for_group(s: &Shape, front: &SbeFront) -> bool {
-    let (Some(stage), Some(group)) = (s.projection_stage.as_ref(), front.group.as_ref()) else {
-        return false;
-    };
+    match (s.projection_stage.as_ref(), front.group.as_ref()) {
+        (Some(stage), Some(group)) => project_keeps_for_group(stage, group),
+        _ => false,
+    }
+}
+
+/// Whether `stage`, a `$project`, only keeps fields, among them every field
+/// `group` reads (RM-10084, RM-071).
+fn project_keeps_for_group(stage: &Document, group: &Document) -> bool {
     let Some(spec) = stage.get_document("$project").ok() else {
         return false;
     };
@@ -5152,7 +5158,14 @@ fn sbe_front(
     // A `$lookup` sorts under it as a `find` does (RM-827).
     // It is built over a `$project` too (RM-827).
     let plain =
-        ((group.is_some() && pushed == 1 && collation.is_none() && s.projection_stage.is_none())
+        // A `$project` in front that only keeps fields is the query's
+        // projection, no stage of the plan (measured 8.2.11, RM-071).
+        ((group.is_some()
+            && pushed == 1
+            && collation.is_none()
+            && s.projection_stage
+                .as_ref()
+                .is_none_or(|st| group.as_ref().is_some_and(|g| project_keeps_for_group(st, g))))
             || !lookups.is_empty())
             && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
