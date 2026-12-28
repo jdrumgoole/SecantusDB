@@ -50,7 +50,7 @@ impl VolumeFiles {
     }
 
     fn find(&self, name: &str) -> io::Result<FileId> {
-        self.0
+        self.volume
             .find(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_string()))
     }

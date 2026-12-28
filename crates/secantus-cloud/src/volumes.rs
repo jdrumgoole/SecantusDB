@@ -9,9 +9,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use secantus_volume as volume;
-use volume::{Created, Error, FileStore, ObjectStore, S3Config, S3Store};
+use volume::{Created, DelayedStore, Error, FileStore, ObjectStore, S3Config, S3Store};
 
 use crate::catalogue::{At, Catalogue, CatalogueError, DbId, Record};
 
@@ -60,6 +61,28 @@ pub struct Volumes {
     store: Arc<dyn ObjectStore>,
 }
 
+/// With this set to two numbers of milliseconds, `write,read`, the store
+/// answers no sooner: how a database behaves over a store that is far away,
+/// measured on one machine.
+const DELAY: &str = "SECANTUS_CLOUD_STORE_DELAY_MS";
+
+fn delayed(store: Arc<dyn ObjectStore>) -> std::result::Result<Arc<dyn ObjectStore>, String> {
+    let Ok(delay) = std::env::var(DELAY) else {
+        return Ok(store);
+    };
+    let ms = |s: &str| s.trim().parse().map(Duration::from_millis).ok();
+    let (write, read) = delay
+        .split_once(',')
+        .and_then(|(w, r)| Some((ms(w)?, ms(r)?)))
+        .ok_or_else(|| format!("{DELAY} is two numbers, as in 30,15, not {delay:?}"))?;
+    log::warn!("{DELAY}: every request to the store takes at least {write:?} or {read:?}");
+    Ok(Arc::new(DelayedStore {
+        inner: store,
+        write,
+        read,
+    }))
+}
+
 fn record_key(id: &DbId) -> String {
     format!("{RECORDS}{id}")
 }
@@ -77,7 +100,9 @@ impl Volumes {
             let config = S3Config::from_url(url).map_err(|e| format!("--store {url}: {e}"))?;
             Arc::new(S3Store::new(config).map_err(|e| format!("--store {url}: {e}"))?)
         };
-        Ok(Volumes { store })
+        Ok(Volumes {
+            store: delayed(store)?,
+        })
     }
 
     /// Serve one volume, and nothing else of the store, on a socket at `path`.

@@ -199,6 +199,27 @@ impl ObjectStore for FileStore {
     }
 }
 
+impl ObjectStore for std::sync::Arc<dyn ObjectStore> {
+    fn create(&self, key: &str, data: &[u8]) -> Result<Created> {
+        (**self).create(key, data)
+    }
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        (**self).put(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        (**self).get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        (**self).get_range(key, offset, len)
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        (**self).list(prefix, after, limit)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        (**self).delete(key)
+    }
+}
+
 /// Another store, answering each request no sooner than a set time: what a
 /// volume does over a store as slow as a remote one, measured on one machine.
 pub struct DelayedStore<S> {
