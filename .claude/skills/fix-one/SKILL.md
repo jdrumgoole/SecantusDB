@@ -95,8 +95,8 @@ item touches the planner or explain.
   push runs it (Joe, 2026-11-25: no Windows build for debug builds), so
   the weekly run is where a regression shows:
   `gh run list --workflow psycopg-windows.yml --branch main --event schedule --limit 1 --json conclusion,headSha,url`.
-  If it is `failure`, that regression is the item: reproduce it, fix it,
-  file it if it is not one PR.
+  If it is `failure`, that regression is the item: reproduce it and fix it;
+  if it is not one PR, stop and report it.
 - An ID was given: take it.
 - Otherwise list the open items (`grep -n '^- \[ \] \*\*' <file>`), read
   the candidates, and pick by the rule given (default: the most
@@ -209,19 +209,7 @@ and take a minute or two; still run both, as the branch moved.
   on a new ID). A fix that must happen on another platform or the other
   server is a hand-off line in section 6 of the plan, nothing else. If a
   find is too big for this PR, stop and say so in the report rather than
-  landing the item with the find open. The paragraph below is the
-  pre-freeze rule, kept for its history.
-- **(Before the freeze) Anything else you find: fix it here when it is small, file it when it
-  is not** (Joe, 2026-11-28; `backlog`, "Found while working"). Small
-  means in the code this fix already touches or beside it, no design
-  question, and about 30 minutes or less. A small find gets a reserved ID (add it to
-  the backlog file without an ID line, run `tools/backlog.py ids`, then
-  delete its lines again) and a gap test marked `backlog_fixed` in the
-  same commit, and the changelog fragment names it (`Fixes RP-nnn
-  (<test>)`) beside the item's own line. A larger find is filed with its
-  gap test and left open, as before. In batch 4 (2026-11-26..28) fixes
-  filed 65 items while closing 37; most finds were small and had their
-  gap test written already.
+  landing the item with the find open.
 
 ## 5. Close the item in the same change (`backlog`, "Working an item")
 
@@ -401,7 +389,7 @@ cluster you started, and remove `.scratch/gate` and your probe stores.
 Leave `target/` and `.venv`: the lane's next item builds on them. Delete what you
 put in `.scratch/`, and stop every background task of yours that is still
 running (see "Headless", above). Report: the item, what was wrong, the fix, the test that
-pins it, the PR number, and anything filed along the way.
+pins it, the PR number, and any hand-off line added to the plan.
 
 ## Stop and report instead of merging when
 

@@ -62,7 +62,10 @@ gh pr list --state open --author '@me' --json number,title,headRefName,mergeStat
 The backlog is the only honest record of where behaviour diverges. Vague entries
 cost the next session more than no entry.
 
-- **File what you measured, not what you concluded.** "`$addToSet` reports the
+- **The backlog is frozen** (`backlog` skill): no new item is filed. The only
+  written-down finding is a hand-off line in section 6 of
+  `tasks/plan-final.md`.
+- **Record what you measured, not what you concluded.** "`$addToSet` reports the
   whole array on 6.0.16 and `arr.5` on 8.2.11" survives; "array diffs are
   version-dependent" does not.
 - **Delete the line when you fix it.** An entry that outlives its bug describes
@@ -193,7 +196,7 @@ produces when wedged, and what it produces while working.
 **Blocked is different, and is the only thing you may close over**: it needs
 someone who is not you, or a decision that is the user's. Another session's
 branch, a gauge needing credentials you do not have, a question you raised that
-they have not answered. Name it, file it, close.
+they have not answered. Name it in the report, close.
 
 **"I'll note it as left open" is not a substitute for finishing it.** On
 2026-09-28 a session ran all four passes, wrote an accurate handover, and
@@ -294,7 +297,7 @@ Close with what the repo now says, each line backed by a command you just ran:
 
 - what landed (PR numbers, and the verification behind each — gate counts, gauge
   numbers, differential results);
-- what is left, and where it is filed;
+- what is left, and where it is recorded;
 - anything you deliberately did **not** do, and why — a leftover reported is
   finished work, a leftover unmentioned is a trap;
 - anything that outlives the session and would surprise someone: a changed
