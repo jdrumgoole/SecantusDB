@@ -160,7 +160,11 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u6
 /// interrupted, call it again.
 pub fn delete(store: &dyn ObjectStore, volume: &str) -> Result<()> {
     let meta = meta(store, volume)?;
+    // Say that nothing is kept and then look for branches, as `clean` does.
+    let kept = floor(store, volume)?;
+    store.put(&floor_key(volume), u64::MAX.to_string().as_bytes())?;
     if let Some((_, child)) = branches(store, volume)?.first() {
+        store.put(&floor_key(volume), kept.to_string().as_bytes())?;
         return Err(Error::Store(format!(
             "volume {volume} has a branch, {child}, which needs it"
         )));

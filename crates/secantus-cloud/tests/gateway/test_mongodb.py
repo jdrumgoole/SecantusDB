@@ -384,25 +384,18 @@ def test_a_crashed_database_is_reported_and_woken_again(gateway):
         # The client was idle, so its connection never knew.
         assert client.t.c.find_one() == {"_id": 1}
 
-        # One with a request in flight loses its connection, as with mongod.
+        # One with a request in flight loses its connection, as with mongod,
+        # and pymongo resumes its change stream on another.
         listener = Events()
-        with gateway.mongo(database, retryReads=False, event_listeners=[listener]) as other:
-            ended = []
-            waiting = threading.Thread(target=lambda: ended.append(interrupted(other)))
-            waiting.start()
-            time.sleep(0.5)
-            os.kill(gateway.worker_pid(database), signal.SIGKILL)
-            waiting.join()
-            assert any("socket error" in str(e) for e in listener.seen), (ended, listener.seen)
+        with gateway.mongo(database, event_listeners=[listener]) as other:
+            with other.t.c.watch(max_await_time_ms=3000) as stream:
+                waiting = threading.Thread(target=stream.try_next)
+                waiting.start()
+                time.sleep(0.5)
+                os.kill(gateway.worker_pid(database), signal.SIGKILL)
+                waiting.join()
+            assert any(isinstance(e, monitoring.PoolClearedEvent) for e in listener.seen)
         assert client.t.c.find_one() == {"_id": 1}
-
-
-def interrupted(client):
-    try:
-        with client.t.c.watch(max_await_time_ms=5000) as stream:
-            return stream.try_next()
-    except Exception as e:
-        return e
 
 
 def test_the_least_recently_used_makes_room(start):

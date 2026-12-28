@@ -15,9 +15,9 @@ use tokio_rustls::TlsAcceptor;
 use crate::catalogue::DbId;
 use crate::config::TlsFiles;
 
-/// The first byte of a TLS record that opens a handshake, which neither
-/// wire's own first byte can be: a MongoDB message of 22 bytes is too short
-/// to be one, and a PostgreSQL startup packet begins with a zero.
+/// The first byte of a TLS record that opens a handshake. A PostgreSQL startup
+/// packet begins with a zero, but a MongoDB message may begin with this byte
+/// (its length's lowest), so that wire looks at the byte after it as well.
 pub const TLS_HANDSHAKE: u8 = 0x16;
 
 /// The ALPN name of a client that opens TLS at once, with no `SSLRequest`.

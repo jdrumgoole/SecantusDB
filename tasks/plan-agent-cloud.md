@@ -67,8 +67,17 @@ per line:
     <- {"ok":true,"head":n}             store closed cleanly, all of it durable; exits 0
     <- {"ok":false,"error":"...","fenced":bool}
 
-EOF on the control socket means the gateway died: the worker closes cleanly and
-exits. The worker accepts every connection on its Unix socket as the database's
+`status` is also asked once before `open`, to learn that a worker has finished
+starting: any answer will do, `ok: false` too. A database sleeps only when a
+`status` says 0 cursors and 0 transactions and nothing has arrived since, so
+both counts must include whatever a client could come back for on another
+connection. `cache_mb` is a ceiling: with 128 or less, the released
+`secantusd-mdb` stalled for good on one 15 MB insert (measured 2026-12-28; 192
+did not), so the gateway's default is mongod's own least, 256.
+
+EOF on the control socket means the gateway died, and the store it served with
+it: the worker exits at once, having acknowledged nothing that is not durable.
+The worker accepts every connection on its Unix socket as the database's
 owner; the gateway has already authenticated it.
 
 **A worker is treated as code its tenant may control.** It never sees the object
@@ -99,6 +108,9 @@ only moments older than `--keep-history-days` and no branch need.
 
 In order: the TLS server name (`<database>.<domain>`); then the user name
 `<user>.<database>`; then, for PostgreSQL, a startup option `database=<id>`.
+A user name that names another database than the host does is refused as a
+wrong password is. The gateway knows one user of each database, its owner
+`app`; a role or user made inside a database cannot log in.
 
 ## Durability
 
