@@ -1,0 +1,211 @@
+//! What the gateway is told at its start: its flags.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const USAGE: &str = "\
+secantusd-cloud: serve very many MongoDB and PostgreSQL databases from one host
+
+USAGE:
+    secantusd-cloud --data-dir DIR --store URL --api-token-file FILE [OPTIONS]
+
+    A database nobody is using has no process. A connection to it, from an
+    ordinary driver, wakes it.
+
+OPTIONS:
+    --data-dir DIR           The catalogue of databases (created if missing)
+    --store URL              Where the volumes are: file:///path, s3://bucket/prefix
+    --api-token-file FILE    The bearer token of the control API
+    --mongodb-listen ADDR    Default 127.0.0.1:27017; port 0 picks one
+    --postgresql-listen ADDR Default 127.0.0.1:5432
+    --api-listen ADDR        The HTTP control API. Default 127.0.0.1:8080
+    --public-host HOST       The name clients reach this host by, for connection
+                             strings and for `hello` (default: the address the
+                             client connected to)
+    --domain DOMAIN          With TLS, <database>.DOMAIN names a database
+    --tls-cert-file PEM      The certificate chain, for *.DOMAIN; with
+    --tls-key-file PEM       its key, both wires speak TLS to a client that asks
+    --tls-require            Refuse a client that does not
+    --runtime-dir DIR        The workers' sockets (default: DATA-DIR/run)
+    --cache-dir DIR          The workers' cached files (default: DATA-DIR/cache)
+    --mongodb-worker PATH    Default: secantus-cloud-worker-mdb beside this program
+    --postgresql-worker PATH Default: secantus-cloud-worker-pg beside this program
+    --pool-size N            Idle workers kept ready, per engine (default 4)
+    --max-awake N            Databases awake at once (default 256)
+    --idle-seconds S         Sleep after this long without a request (default 60)
+    --cache-mb N             Storage engine cache per awake database (default 64)
+    --open-timeout-seconds S How long a store may take to open (default 60)
+    --shutdown-grace-seconds S  How long requests in flight have at shutdown
+                             (default 5)
+    -h, --help               Print this
+    --version                Print the version
+";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub store: String,
+    pub api_token: String,
+    pub mongodb_listen: SocketAddr,
+    pub postgresql_listen: SocketAddr,
+    pub api_listen: SocketAddr,
+    pub public_host: Option<String>,
+    pub domain: Option<String>,
+    pub tls: Option<TlsFiles>,
+    pub tls_require: bool,
+    pub runtime_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub mongodb_worker: PathBuf,
+    pub postgresql_worker: PathBuf,
+    pub pool_size: usize,
+    pub max_awake: usize,
+    pub idle: Duration,
+    pub cache_mb: u32,
+    pub open_timeout: Duration,
+    pub sleep_timeout: Duration,
+    pub shutdown_grace: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum Parsed {
+    Run(Box<Config>),
+    Print(String),
+}
+
+pub fn now_ms() -> i64 {
+    bson::DateTime::now().timestamp_millis()
+}
+
+fn seconds(name: &str, s: &str) -> Result<Duration, String> {
+    s.parse()
+        .ok()
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| format!("{name} takes a number of seconds above 0, not {s:?}"))
+}
+
+fn number<T: std::str::FromStr>(name: &str, s: &str) -> Result<T, String> {
+    s.parse()
+        .map_err(|_| format!("{name} takes a whole number, not {s:?}"))
+}
+
+fn address(name: &str, s: &str) -> Result<SocketAddr, String> {
+    s.parse()
+        .map_err(|_| format!("{name} takes an address and port such as 127.0.0.1:0, not {s:?}"))
+}
+
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
+    let mut args = args.into_iter();
+    let mut data_dir = None;
+    let mut store = None;
+    let mut token_file = None;
+    let mut mongodb_listen = address("", "127.0.0.1:27017")?;
+    let mut postgresql_listen = address("", "127.0.0.1:5432")?;
+    let mut api_listen = address("", "127.0.0.1:8080")?;
+    let (mut public_host, mut domain, mut cert, mut key) = (None, None, None, None);
+    let mut tls_require = false;
+    let (mut runtime_dir, mut cache_dir) = (None, None);
+    let (mut mongodb_worker, mut postgresql_worker) = (None, None);
+    let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 64);
+    let mut idle = Duration::from_secs(60);
+    let mut open_timeout = Duration::from_secs(60);
+    let mut shutdown_grace = Duration::from_secs(5);
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Parsed::Print(USAGE.into())),
+            "--version" => {
+                return Ok(Parsed::Print(format!(
+                    "secantusd-cloud {}\n",
+                    env!("CARGO_PKG_VERSION")
+                )))
+            }
+            "--tls-require" => tls_require = true,
+            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
+            "--store" => store = Some(value()?),
+            "--api-token-file" => token_file = Some(PathBuf::from(value()?)),
+            "--mongodb-listen" => mongodb_listen = address(&flag, &value()?)?,
+            "--postgresql-listen" => postgresql_listen = address(&flag, &value()?)?,
+            "--api-listen" => api_listen = address(&flag, &value()?)?,
+            "--public-host" => public_host = Some(value()?),
+            "--domain" => domain = Some(value()?.trim_matches('.').to_ascii_lowercase()),
+            "--tls-cert-file" => cert = Some(PathBuf::from(value()?)),
+            "--tls-key-file" => key = Some(PathBuf::from(value()?)),
+            "--runtime-dir" => runtime_dir = Some(PathBuf::from(value()?)),
+            "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--mongodb-worker" => mongodb_worker = Some(PathBuf::from(value()?)),
+            "--postgresql-worker" => postgresql_worker = Some(PathBuf::from(value()?)),
+            "--pool-size" => pool_size = number(&flag, &value()?)?,
+            "--max-awake" => max_awake = number(&flag, &value()?)?,
+            "--cache-mb" => cache_mb = number(&flag, &value()?)?,
+            "--idle-seconds" => idle = seconds(&flag, &value()?)?,
+            "--open-timeout-seconds" => open_timeout = seconds(&flag, &value()?)?,
+            "--shutdown-grace-seconds" => shutdown_grace = seconds(&flag, &value()?)?,
+            _ => return Err(format!("unknown option {flag:?}")),
+        }
+    }
+    let data_dir = data_dir.ok_or("--data-dir is required")?;
+    let store = store.ok_or("--store is required")?;
+    let token_file = token_file.ok_or("--api-token-file is required")?;
+    let api_token = std::fs::read_to_string(&token_file)
+        .map_err(|e| format!("--api-token-file {}: {e}", token_file.display()))?
+        .trim()
+        .to_owned();
+    if api_token.is_empty() {
+        return Err(format!(
+            "--api-token-file {} is empty",
+            token_file.display()
+        ));
+    }
+    let tls = match (cert, key) {
+        (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
+        (None, None) => None,
+        _ => return Err("--tls-cert-file and --tls-key-file go together".into()),
+    };
+    if tls.is_none() && (tls_require || domain.is_some()) {
+        return Err("--tls-require and --domain need --tls-cert-file and --tls-key-file".into());
+    }
+    if max_awake == 0 {
+        return Err("--max-awake must be at least 1".into());
+    }
+    let beside = |name: &str| -> Result<PathBuf, String> {
+        let me = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
+        Ok(me.with_file_name(name))
+    };
+    Ok(Parsed::Run(Box::new(Config {
+        runtime_dir: runtime_dir.unwrap_or_else(|| data_dir.join("run")),
+        cache_dir: cache_dir.unwrap_or_else(|| data_dir.join("cache")),
+        mongodb_worker: match mongodb_worker {
+            Some(path) => path,
+            None => beside("secantus-cloud-worker-mdb")?,
+        },
+        postgresql_worker: match postgresql_worker {
+            Some(path) => path,
+            None => beside("secantus-cloud-worker-pg")?,
+        },
+        data_dir,
+        store,
+        api_token,
+        mongodb_listen,
+        postgresql_listen,
+        api_listen,
+        public_host,
+        domain,
+        tls,
+        tls_require,
+        pool_size,
+        max_awake,
+        idle,
+        cache_mb,
+        open_timeout,
+        sleep_timeout: Duration::from_secs(60),
+        shutdown_grace,
+    })))
+}
