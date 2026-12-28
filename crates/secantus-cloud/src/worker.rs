@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
+use crate::limits::{Entry, Limits, Member};
 use crate::volumes::Volumes;
 
 /// The worker's end of the control socket.
@@ -93,6 +95,8 @@ pub struct Worker {
     dir: PathBuf,
     /// Its volume, once it has one: all of the store it can reach.
     volume: Option<secantus_volume::Serving>,
+    /// Its share of the host, kept until it has gone.
+    _member: Member,
 }
 
 /// Dropping a worker closes its control socket, on which it closes its store
@@ -108,15 +112,22 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub fn spawn(program: &Path, dir: PathBuf) -> Result<Worker, WorkerError> {
+    pub fn spawn(
+        program: &Path,
+        dir: PathBuf,
+        limits: &Arc<Limits>,
+    ) -> Result<Worker, WorkerError> {
         let failed = |e: io::Error| WorkerError::Spawn(format!("{}: {e}", program.display()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
             .map_err(failed)?;
-        let made = Self::spawn_in(program, &dir);
+        let made = limits.admit().and_then(|(entry, member)| {
+            let (child, control) = Self::spawn_in(program, &dir, entry)?;
+            Ok((child, control, member))
+        });
         match made {
-            Ok((child, control)) => {
+            Ok((child, control, member)) => {
                 let (reader, writer) = control.into_split();
                 Ok(Worker {
                     child,
@@ -124,6 +135,7 @@ impl Worker {
                     writer,
                     dir,
                     volume: None,
+                    _member: member,
                 })
             }
             Err(e) => {
@@ -134,7 +146,7 @@ impl Worker {
         }
     }
 
-    fn spawn_in(program: &Path, dir: &Path) -> io::Result<(Child, UnixStream)> {
+    fn spawn_in(program: &Path, dir: &Path, entry: Entry) -> io::Result<(Child, UnixStream)> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
         ours.set_nonblocking(true)?;
         let ours = UnixStream::from_std(ours)?;
@@ -149,7 +161,7 @@ impl Worker {
             .stderr(Stdio::inherit())
             // A Ctrl-C at the gateway's terminal is the gateway's to act on.
             .process_group(0);
-        // SAFETY: `dup2` and `fcntl` are async-signal-safe, and `fd` is open
+        // SAFETY: `dup2`, `fcntl` and what `enter` calls are async-signal-safe, and `fd` is open
         // until after the spawn.
         unsafe {
             command.pre_exec(move || {
@@ -162,7 +174,7 @@ impl Worker {
                 if r < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(())
+                entry.enter()
             });
         }
         let child = command.spawn()?;

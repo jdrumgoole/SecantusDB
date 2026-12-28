@@ -11,6 +11,7 @@
 //! - `catalogue`: the databases that exist, on disk; nothing is held in
 //!   memory for one that is asleep.
 //! - `manager`: the ones that are awake: waking, sleeping, the cap on them.
+//! - `limits`: what one of them may take of the host.
 //! - `mongo`, `pg`: the two wires. `api`: the HTTP control API.
 
 pub mod api;
@@ -19,6 +20,7 @@ pub mod catalogue;
 pub mod config;
 pub mod gate;
 pub mod gateway;
+pub mod limits;
 pub mod manager;
 pub mod mongo;
 pub mod net;

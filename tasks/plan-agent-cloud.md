@@ -85,8 +85,13 @@ store's credentials: `store` is a socket on which the gateway serves that one
 volume (append its own segments and indexes, read itself and what it branched
 from, delete nothing). Before opening it the worker gives up every other file
 (Landlock), every network, starting programs, and signalling or tracing other
-processes (seccomp): `crates/secantus-cloud-worker/src/sandbox.rs`. Not done
-yet: a user per worker, and limits on its memory and processor.
+processes (seccomp): `crates/secantus-cloud-worker/src/sandbox.rs`. Each runs in
+a control group of its own (`crates/secantus-cloud/src/limits.rs`): at most
+`--worker-memory-mb`, one database's share of the processor however many
+threads it runs, and at most `--worker-processors` if that is given. The gateway needs
+control groups given to it (root, or `Delegate=yes`); without them memory alone
+is bounded. Not done yet: a user per worker, and limits on what it writes and on
+its connections.
 
 ## One gateway to a store
 
@@ -111,6 +116,17 @@ In order: the TLS server name (`<database>.<domain>`); then the user name
 A user name that names another database than the host does is refused as a
 wrong password is. The gateway knows one user of each database, its owner
 `app`; a role or user made inside a database cannot log in.
+
+## Opening after a crash, and opening a branch
+
+A branch of a database in use, and one whose host was lost, open as after a
+crash. Nothing of that may grow with the database. The log to replay is bounded:
+a checkpoint is asked for after 32 MB of it. A collection's sizes are not
+counted again: each transaction writes what it moved as a row of its own in
+`secantus_kept_sizes`, in the same commit, and a thread adds the rows up
+(`crates/secantus-storage/src/kept_sizes.rs`). First answer from a new branch of
+a 1 GB database with nothing cached: 11.5 s before this, 0.64 s after, on a busy
+4-core machine with a directory as the store.
 
 ## Durability
 

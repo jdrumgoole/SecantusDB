@@ -37,6 +37,12 @@ OPTIONS:
     --cache-mb N             The most storage engine cache an awake database may
                              use (default 256, mongod's least; with 128 or less a
                              single 15 MB insert has stalled the server)
+    --worker-memory-mb N     The most memory an awake database may use, its cache
+                             included; one that asks for more is stopped, and its
+                             next connection wakes it (default 1024)
+    --worker-processors N    The most processors it may use, such as 0.5 or 2
+                             (default: no more than its share when others want
+                             them)
     --keep-history-days N    How far back a database can be branched
                              (default 7)
     --open-timeout-seconds S How long a store may take to open (default 60)
@@ -66,6 +72,8 @@ pub struct Config {
     pub max_awake: usize,
     pub idle: Duration,
     pub cache_mb: u32,
+    pub worker_memory_mb: u32,
+    pub worker_processors: Option<f64>,
     pub keep_history: Duration,
     pub open_timeout: Duration,
     pub sleep_timeout: Duration,
@@ -118,7 +126,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut tls_require = false;
     let (mut runtime_dir, mut cache_dir) = (None, None);
     let (mut mongodb_worker, mut postgresql_worker) = (None, None);
-    let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 256);
+    let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 256_u32);
+    let (mut worker_memory_mb, mut worker_processors) = (1024, None);
     let mut keep_days: u32 = 7;
     let mut idle = Duration::from_secs(60);
     let mut open_timeout = Duration::from_secs(60);
@@ -151,6 +160,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--pool-size" => pool_size = number(&flag, &value()?)?,
             "--max-awake" => max_awake = number(&flag, &value()?)?,
             "--cache-mb" => cache_mb = number(&flag, &value()?)?,
+            "--worker-memory-mb" => worker_memory_mb = number(&flag, &value()?)?,
+            "--worker-processors" => {
+                let s = value()?;
+                worker_processors = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|n: &f64| (0.01..=1024.0).contains(n))
+                        .ok_or_else(|| format!("{flag} takes a number such as 0.5, not {s:?}"))?,
+                );
+            }
             "--keep-history-days" => keep_days = number(&flag, &value()?)?,
             "--idle-seconds" => idle = seconds(&flag, &value()?)?,
             "--open-timeout-seconds" => open_timeout = seconds(&flag, &value()?)?,
@@ -182,6 +201,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     if max_awake == 0 {
         return Err("--max-awake must be at least 1".into());
     }
+    if worker_memory_mb < cache_mb.saturating_add(128) {
+        return Err(format!(
+            "--worker-memory-mb must leave 128 above --cache-mb: at least {}",
+            cache_mb.saturating_add(128)
+        ));
+    }
     let beside = |name: &str| -> Result<PathBuf, String> {
         let me = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
         Ok(me.with_file_name(name))
@@ -211,6 +236,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         max_awake,
         idle,
         cache_mb,
+        worker_memory_mb,
+        worker_processors,
         keep_history: Duration::from_secs(86_400 * u64::from(keep_days)),
         open_timeout,
         sleep_timeout: Duration::from_secs(60),

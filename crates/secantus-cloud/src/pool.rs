@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::catalogue::Engine;
+use crate::limits::Limits;
 use crate::worker::{Request, Worker, WorkerError};
 
 /// How long a new worker has to answer its first `status`.
@@ -23,6 +24,7 @@ pub struct Pool {
     program: PathBuf,
     runtime_dir: PathBuf,
     size: usize,
+    limits: Arc<Limits>,
     idle: Mutex<VecDeque<Worker>>,
     refill: Notify,
     made: AtomicU64,
@@ -35,12 +37,19 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Pool {
-    pub fn new(engine: Engine, program: PathBuf, runtime_dir: PathBuf, size: usize) -> Arc<Pool> {
+    pub fn new(
+        engine: Engine,
+        program: PathBuf,
+        runtime_dir: PathBuf,
+        size: usize,
+        limits: Arc<Limits>,
+    ) -> Arc<Pool> {
         Arc::new(Pool {
             engine,
             program,
             runtime_dir,
             size,
+            limits,
             idle: Mutex::default(),
             refill: Notify::new(),
             made: AtomicU64::new(0),
@@ -89,7 +98,7 @@ impl Pool {
         let dir = self
             .runtime_dir
             .join(format!("{}{n}", &self.engine.name()[..1]));
-        let mut worker = Worker::spawn(&self.program, dir)?;
+        let mut worker = Worker::spawn(&self.program, dir, &self.limits)?;
         match worker.call(&Request::Status, START_TIMEOUT).await {
             Ok(_) | Err(WorkerError::Refused { .. }) => Ok(worker),
             Err(e) => Err(e),

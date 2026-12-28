@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use crate::catalogue::{Catalogue, DbId, Engine};
 use crate::config::Config;
 use crate::gate::Gate;
+use crate::limits::Limits;
 use crate::pool::Pool;
 use crate::volumes::Volumes;
 use crate::worker::{Request, Worker, WorkerError};
@@ -223,12 +224,17 @@ enum Closing {
 
 impl Manager {
     pub fn new(config: Arc<Config>, catalogue: Catalogue, volumes: Volumes) -> Arc<Manager> {
+        let limits = Limits::new(
+            u64::from(config.worker_memory_mb) << 20,
+            config.worker_processors,
+        );
         let pool = |engine, program: &std::path::Path| {
             Pool::new(
                 engine,
                 program.to_owned(),
                 config.runtime_dir.clone(),
                 config.pool_size,
+                limits.clone(),
             )
         };
         Arc::new(Manager {
