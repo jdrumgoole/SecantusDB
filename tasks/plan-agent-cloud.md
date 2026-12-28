@@ -1,0 +1,93 @@
+# Plan: a cloud that gives every app or agent its own database
+
+Started 2026-12-28 on `claude/big-bets-wjtskl`. One host serves very many
+MongoDB and PostgreSQL databases. A database nobody is using has no process and
+holds nothing on the host's disk that cannot be evicted; its cost is its bytes
+in object storage. A normal client with a normal connection string wakes it.
+Any database branches at its current or a past moment without copying data. A
+lost host loses no acknowledged write.
+
+## What it has to measure up to
+
+| measure | target |
+| --- | --- |
+| first packet to first correct answer, database asleep, files cached on the host | under 50 ms at the median, 99th percentile reported beside it |
+| the same with nothing cached (object storage only) | reported separately |
+| memory and storage for 1,000 sleeping databases | no memory per database; storage in proportion to bytes written |
+| branch time at 1 MB, 1 GB, 1 TB | does not grow with size |
+| acknowledged writes lost when hosts are killed at random | 0 |
+| one database reading, slowing or stopping another | does not happen |
+
+Compared with one `secantusd-*` process per database, and with a real `mongod`
+and PostgreSQL started on demand.
+
+## The parts
+
+1. **`crates/secantus-volume`**: a log-structured volume over object storage
+   (the design is LSVD's, FAST '22). Every file write WiredTiger makes is a
+   record in one ordered stream. `sync` makes the stream so far durable as one
+   immutable segment object, `<volume>/seg/<n>`, created with a conditional put
+   (`If-None-Match: *`), so two writers can never both own segment `n`: the
+   loser is fenced and stops. A crash therefore always leaves a prefix of the
+   writes, which is stronger than what WiredTiger asks of a disk. An index
+   (file, range -> segment, offset) is saved every so often as a small root
+   object plus fixed-range leaves that load on demand, so opening a volume does
+   not read an amount that grows with its size. **A branch is a new volume whose
+   first record names a parent and a segment number**; it copies nothing and
+   needs nothing from the parent's server.
+2. **`secantus-wt`** gains `Connection::open_on(fs, ..)`: WiredTiger's own
+   `WT_FILE_SYSTEM` interface, set through an early-load extension. The vendored
+   WiredTiger is not touched. `secantus-storage` takes the file system in
+   `StorageOptions`. Both servers sit on this one layer, so both get it.
+3. **Workers**: one process per awake database, holding one volume. Spawned
+   ahead of need and idle until told which database to be, so a wake pays for
+   opening a store and not for starting a program. Process isolation is the
+   tenant boundary: own uid, memory and CPU limits, no network.
+4. **`crates/secantus-cloud`** (`secantusd-cloud`): the gateway. Speaks both
+   wire protocols far enough to know which database a connection wants and to
+   authenticate it, wakes that database, then relays. Answers MongoDB monitoring
+   (`hello`, `ping`) itself, and keeps idle MongoDB client connections open while
+   the database behind them sleeps, so a connected but idle driver neither keeps
+   a database awake nor sees an error. An HTTP control API creates, lists,
+   branches and deletes databases.
+
+## Contract between the gateway and a worker
+
+The gateway starts `secantus-cloud-worker-mdb` / `-pg` with a Unix stream socket
+as fd 3 and exchanges one JSON object per line:
+
+    -> {"op":"open","database":"<id>","store":"file:///..." | "s3://bucket/prefix",
+        "volume":"<id>","cache_dir":"/...","listen":"/.../w.sock","cache_mb":64}
+    <- {"ok":true,"ms":12.3}            the socket is listening
+    -> {"op":"status"}
+    <- {"ok":true,"connections":n,"cursors":n,"transactions":n,"idle_ms":n}
+    -> {"op":"sleep"}
+    <- {"ok":true,"head":n}             store closed cleanly, all of it durable; exits 0
+    <- {"ok":false,"error":"...","fenced":bool}
+
+EOF on the control socket means the gateway died: the worker closes cleanly and
+exits. The worker accepts every connection on its Unix socket as the database's
+owner; the gateway has already authenticated it, and the socket's directory is
+readable by nobody else.
+
+## Naming a database in a connection
+
+In order: the TLS server name (`<database>.<domain>`); then the user name
+`<user>.<database>`; then, for PostgreSQL, a startup option `database=<id>`.
+
+## Durability
+
+A worker opens WiredTiger with `transaction_sync=(enabled=true,method=fsync)`,
+so every commit waits for its log record's `sync`, and `sync` returns once the
+segment is in the store. Concurrent commits share one segment. Object storage
+takes tens of milliseconds a put, so commits per second on one connection are
+bounded by it; the second durability mode (a quorum of log keepers that answer
+in about a millisecond and upload behind) comes after the first is measured.
+
+## Decisions for Joe
+
+- CLAUDE.md says one session works on one Rust server. This plan touches both
+  through the shared storage layer; the servers' own crates change only where
+  they open a store.
+- A cloud account with a spending limit: real object-storage latency and cost
+  have to be measured on it.
