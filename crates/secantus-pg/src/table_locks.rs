@@ -20,8 +20,19 @@ pub const SHARE_UPDATE_EXCLUSIVE: i32 = 4;
 pub const SHARE: i32 = 5;
 pub const ACCESS_EXCLUSIVE: i32 = 8;
 
+/// What a relation lock is on (`LOCKTAG_RELATION`, whose first field is the
+/// database's oid): a relation of one database of one store. Two databases,
+/// or two servers in one process, can have relations of one name, and a lock
+/// on one is nothing to the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    pub store: usize,
+    pub db: String,
+    pub table: String,
+}
+
 struct Hold {
-    table: String,
+    table: Tag,
     pid: i32,
     mode: i32,
 }
@@ -29,7 +40,7 @@ struct Hold {
 struct Table {
     holds: Mutex<Vec<Hold>>,
     /// The sessions waiting, and on what: `(pid, table, mode)`.
-    waiting: Mutex<Vec<(i32, String, i32)>>,
+    waiting: Mutex<Vec<(i32, Tag, i32)>>,
     released: Condvar,
 }
 
@@ -61,18 +72,18 @@ fn modes_conflict(a: i32, b: i32) -> bool {
         .is_some_and(|row| row.contains(&b))
 }
 
-fn conflicts(holds: &[Hold], table: &str, pid: i32, mode: i32) -> bool {
+fn conflicts(holds: &[Hold], table: &Tag, pid: i32, mode: i32) -> bool {
     holds
         .iter()
-        .any(|h| h.table == table && h.pid != pid && modes_conflict(mode, h.mode))
+        .any(|h| h.table == *table && h.pid != pid && modes_conflict(mode, h.mode))
 }
 
 /// The holders of `table` (other than `pid`) that a lock of `mode` on it
 /// conflicts with — whom a waiter for that lock really waits on.
-fn blockers(holds: &[Hold], table: &str, pid: i32, mode: i32) -> Vec<i32> {
+fn blockers(holds: &[Hold], table: &Tag, pid: i32, mode: i32) -> Vec<i32> {
     let mut out: Vec<i32> = holds
         .iter()
-        .filter(|h| h.table == table && h.pid != pid && modes_conflict(mode, h.mode))
+        .filter(|h| h.table == *table && h.pid != pid && modes_conflict(mode, h.mode))
         .map(|h| h.pid)
         .collect();
     out.sort_unstable();
@@ -81,7 +92,7 @@ fn blockers(holds: &[Hold], table: &str, pid: i32, mode: i32) -> Vec<i32> {
 }
 
 /// Every hold: `(table, pid, mode)`, for `pg_locks`.
-pub fn snapshot() -> Vec<(String, i32, i32)> {
+pub fn snapshot() -> Vec<(Tag, i32, i32)> {
     table()
         .holds
         .lock()
@@ -92,7 +103,7 @@ pub fn snapshot() -> Vec<(String, i32, i32)> {
 }
 
 /// Every session waiting: `(table, pid, mode)`.
-pub fn waiting() -> Vec<(String, i32, i32)> {
+pub fn waiting() -> Vec<(Tag, i32, i32)> {
     table()
         .waiting
         .lock()
@@ -117,13 +128,13 @@ pub fn mode_name(mode: i32) -> &'static str {
 }
 
 /// Does `pid` hold `mode` on `table`?
-pub fn holds(table_name: &str, pid: i32, mode: i32) -> bool {
+pub fn holds(table_name: &Tag, pid: i32, mode: i32) -> bool {
     table()
         .holds
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|h| h.table == table_name && h.pid == pid && h.mode == mode)
+        .any(|h| h.table == *table_name && h.pid == pid && h.mode == mode)
 }
 
 /// Wait until `mode` on `table` would not conflict with another session's
@@ -131,7 +142,7 @@ pub fn holds(table_name: &str, pid: i32, mode: i32) -> bool {
 /// at once rather than a wait. `cancelled` is polled while waiting.
 #[allow(clippy::too_many_arguments)]
 pub fn acquire<E>(
-    table_name: &str,
+    table_name: &Tag,
     pid: i32,
     mode: i32,
     take: bool,
@@ -158,7 +169,7 @@ pub fn acquire<E>(
             };
             t.waiting.lock().unwrap_or_else(|e| e.into_inner()).push((
                 pid,
-                table_name.to_string(),
+                table_name.clone(),
                 mode,
             ));
             // The wait's edges register in the shared wait-for graph
@@ -206,10 +217,10 @@ pub fn acquire<E>(
     if take
         && !holds
             .iter()
-            .any(|h| h.table == table_name && h.pid == pid && h.mode == mode)
+            .any(|h| h.table == *table_name && h.pid == pid && h.mode == mode)
     {
         holds.push(Hold {
-            table: table_name.to_string(),
+            table: table_name.clone(),
             pid,
             mode,
         });
@@ -240,6 +251,23 @@ pub fn release(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_is_on_a_relation_of_one_database() {
+        let tag = |store: usize, db: &str| Tag {
+            store,
+            db: db.into(),
+            table: "a_lock_is_on".into(),
+        };
+        let nowait = |t: &Tag, pid| acquire::<()>(t, pid, 8, true, true, || Ok(()), || ());
+        assert_eq!(nowait(&tag(1, "a"), -71), Ok(true));
+        assert_eq!(nowait(&tag(1, "a"), -72), Ok(false));
+        assert_eq!(nowait(&tag(1, "b"), -72), Ok(true));
+        assert_eq!(nowait(&tag(2, "a"), -73), Ok(true));
+        for pid in [-71, -72, -73] {
+            release(pid);
+        }
+    }
 
     #[test]
     fn the_conflict_table_is_postgresqls() {
