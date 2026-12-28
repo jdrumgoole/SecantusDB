@@ -333,7 +333,7 @@ it; `tests/test_backlog_markers.py` fails on an ID above RM-10085 / RP-2145
 or on a growing open count. The only written-down finding is a hand-off
 line in the plan's section 6, for a fix on another platform or server.
 
-**Before the freeze: update the right file whenever you stub something, defer a slice, or discover a limitation; an item about more than one server goes in each file it concerns** (do not add new items to the two deprecated Python files). When you fix an item, delete its lines** — the files hold open work only, and git history and `changelog.d/` hold what is finished (`tests/test_backlog_markers.py` fails on a ticked `- [x]` item). Future sessions should treat these files as load-bearing — they are the only honest record of where SecantusDB's behaviour diverges from the real products. A section number (`7.077`, `§3.1`) means the same section it did in the single file.
+**When you fix an item, delete its lines** — the files hold open work only, and git history and `changelog.d/` hold what is finished (`tests/test_backlog_markers.py` fails on a ticked `- [x]` item). Future sessions should treat these files as load-bearing — they are the only honest record of where SecantusDB's behaviour diverges from the real products. A section number (`7.077`, `§3.1`) means the same section it did in the single file.
 
 **Working items unattended: `scripts/fix_one.sh -p postgres [RP-nnn]`** runs one
 `/fix-one` in a fresh headless session; `scripts/fix_many.sh -j 2 -i pg-batch
@@ -365,8 +365,8 @@ decodes in the Rust servers, missing conflated with null). Cite the exact
 `mongod --version` you measured: a patch bump has changed an error message.
 
 A probe that finds something belongs in a test, or the next session re-finds
-it. For the Rust servers that is a regression test beside their own tests (or
-a `tests/backlog/` gap test while it is open; for the MongoDB server, a
+it. For the Rust servers that is a regression test beside their own tests
+(for the MongoDB server, a
 comparison no backlog item asked for goes in `tests/mongod_live/`, which CI
 runs against mongod), not `tests/test_mongod_differential.py`, which targets
 the deprecated Python server.
