@@ -257,6 +257,8 @@ async fn open(shared: &Shared, tcp: TcpStream) -> io::Result<Option<(Client, Vec
                     .cancels
                     .cancel(word(&body[4..]), word(&body[8..]))
                     .await?;
+                // libpq takes a TLS connection that just ends for a failure.
+                client.shutdown().await?;
                 return Ok(None);
             }
             CANCEL_REQUEST => return Err(invalid("a cancel request of another length")),
@@ -633,9 +635,10 @@ impl Activity {
                 self.owed.push_back(b'S');
                 self.unsynced = false;
             }
-            b'P' | b'B' | b'E' | b'D' | b'C' | b'H' => self.unsynced = true,
+            b'P' | b'B' | b'E' | b'D' | b'C' => self.unsynced = true,
             // CopyData, CopyDone and CopyFail belong to a request that is
-            // already counted. Terminate asks for nothing.
+            // already counted. Terminate asks for nothing, and so does Flush,
+            // which libpq also sends after its last Sync.
             _ => {}
         }
     }
@@ -680,8 +683,14 @@ impl Pipe {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.from == self.to
+    /// Nothing is left to write or to flush.
+    fn is_done(&self) -> bool {
+        self.from == self.to && !self.unflushed
+    }
+
+    fn discard(&mut self) {
+        self.from = self.to;
+        self.unflushed = false;
     }
 
     /// Read into the empty buffer: how many bytes, 0 at the end.
@@ -779,16 +788,19 @@ impl<'a> Relay<'a> {
             // then the connection just breaks, as when a backend dies.
             _ => self.busy.is_none(),
         };
-        if asleep && self.down.is_empty() && self.down_walker.at_boundary() {
+        if asleep && self.down.is_done() && self.down_walker.at_boundary() {
             self.client.write_all(&Fatal::asleep().packet()).await?;
         }
         self.client.shutdown().await
     }
 
+    /// Move what can be moved. Pending only when every step waits on a socket
+    /// that will wake this task: a step that finishes makes room for the one
+    /// before it, so all are tried again until none does anything.
     fn poll_relay(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<End>> {
         loop {
             let mut moved = false;
-            if self.up.is_empty() {
+            if self.up.is_done() {
                 if let Poll::Ready(n) = self.up.poll_fill(cx, Pin::new(&mut *self.client)) {
                     let n = n?;
                     if n == 0 {
@@ -806,14 +818,17 @@ impl<'a> Relay<'a> {
                     }
                 }
             }
-            if let Poll::Ready(done) = self.up.poll_drain(cx, Pin::new(&mut self.worker)) {
-                // A worker that has closed may have said why: read on.
-                if done.is_err() {
-                    self.up.from = self.up.to;
-                    self.up.unflushed = false;
+            if !self.up.is_done() {
+                if let Poll::Ready(done) = self.up.poll_drain(cx, Pin::new(&mut self.worker)) {
+                    if done.is_err() {
+                        // A worker that has closed may have said why: drop
+                        // what it will not take, and read on.
+                        self.up.discard();
+                    }
+                    moved = true;
                 }
             }
-            if self.down.is_empty() && !self.down.unflushed {
+            if self.down.is_done() {
                 if let Poll::Ready(n) = self.down.poll_fill(cx, Pin::new(&mut self.worker)) {
                     // A reset is an end like another.
                     let n = n.unwrap_or(0);
@@ -828,11 +843,14 @@ impl<'a> Relay<'a> {
                         })?;
                 }
             }
-            if let Poll::Ready(done) = self.down.poll_drain(cx, Pin::new(&mut *self.client)) {
-                done?;
-                if self.activity.is_idle() {
-                    self.busy = None;
+            if !self.down.is_done() {
+                if let Poll::Ready(done) = self.down.poll_drain(cx, Pin::new(&mut *self.client)) {
+                    done?;
+                    moved = true;
                 }
+            }
+            if self.busy.is_some() && self.down.is_done() && self.activity.is_idle() {
+                self.busy = None;
             }
             if !moved {
                 return Poll::Pending;
@@ -937,6 +955,7 @@ mod tests {
         assert!(!idle_after(&[("client", b"Q"), ("ready", b"E")]));
         assert!(!idle_after(&[("client", b"QQ"), ("ready", b"I")]));
         assert!(!idle_after(&[("client", b"PBEH")]));
+        assert!(idle_after(&[("client", b"PBESH"), ("ready", b"I")]));
         assert!(!idle_after(&[("client", b"PBESPBE"), ("ready", b"I")]));
         assert!(idle_after(&[("client", b"PBESPBES"), ("ready", b"II")]));
         // COPY FROM STDIN, simple and extended.

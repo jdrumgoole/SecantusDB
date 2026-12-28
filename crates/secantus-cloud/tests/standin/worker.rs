@@ -15,8 +15,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bson::{doc, Document};
@@ -26,6 +29,8 @@ use serde_json::{json, Value};
 struct Open {
     child: Child,
     socket: PathBuf,
+    /// Set before the server is asked to stop: its exit is then no crash.
+    stopping: Arc<AtomicBool>,
 }
 
 fn main() {
@@ -103,6 +108,16 @@ fn start(request: &Value, mongodb: bool) -> io::Result<Open> {
             .arg(&home)
             .args(["127.0.0.1:0", "--trust-unknown-users"]);
     }
+    // SAFETY: `prctl` is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // Killing the worker kills the store with it.
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -120,8 +135,17 @@ fn start(request: &Value, mongodb: bool) -> io::Result<Open> {
             break port;
         }
     };
-    // Whatever else it prints is dropped, and the pipe never fills.
-    std::thread::spawn(move || for _ in lines {});
+    // Whatever else it prints is dropped, and the pipe never fills. The end of
+    // it is the server's end: unasked, that is the worker's too, as it would
+    // be with the store in this process.
+    let stopping = Arc::new(AtomicBool::new(false));
+    let asked = stopping.clone();
+    std::thread::spawn(move || {
+        for _ in lines {}
+        if !asked.load(Ordering::SeqCst) {
+            std::process::exit(3);
+        }
+    });
     if mongodb {
         let own = sockets.join(format!("mongodb-{port}.sock"));
         std::os::unix::fs::symlink(own, listen)?;
@@ -141,6 +165,7 @@ fn start(request: &Value, mongodb: bool) -> io::Result<Open> {
     Ok(Open {
         child,
         socket: listen.to_owned(),
+        stopping,
     })
 }
 
@@ -208,6 +233,7 @@ fn server_status(socket: &Path) -> io::Result<Document> {
 }
 
 fn stop(mut open: Open) -> io::Result<()> {
+    open.stopping.store(true, Ordering::SeqCst);
     let pid = open.child.id().to_string();
     let killed = Command::new("kill").arg(&pid).status()?;
     if !killed.success() {

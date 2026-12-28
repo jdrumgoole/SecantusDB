@@ -220,7 +220,11 @@ pub async fn serve(shared: Arc<Shared>, id: i64, tcp: TcpStream) -> io::Result<(
         link: None,
         shared,
     };
-    connection.run().await
+    let served = connection.run().await;
+    // A TLS client is told that this is the end, and no accident, if it is
+    // still there to be told.
+    let _ = connection.client.shutdown().await;
+    served
 }
 
 /// Tell a TLS client from a plain one by its first bytes, and accept it.
@@ -615,7 +619,14 @@ impl Connection {
             "saslStart" => self.sasl_start(request, db),
             "saslContinue" => self.sasl_continue(request),
             _ => match &self.login {
-                None => return secantus_commands::dispatch(request, &mut self.context(db)),
+                None => {
+                    let mut reply = secantus_commands::dispatch(request, &mut self.context(db));
+                    // Cluster times are the database's to give out: a driver
+                    // sends back the latest it has seen.
+                    reply.remove("$clusterTime");
+                    reply.remove("operationTime");
+                    return reply;
+                }
                 Some(login) => match name {
                     "ping" | "endSessions" => Ok(doc! {"ok": 1.0}),
                     "buildInfo" | "buildinfo" => {

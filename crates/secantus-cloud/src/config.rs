@@ -34,7 +34,9 @@ OPTIONS:
     --pool-size N            Idle workers kept ready, per engine (default 4)
     --max-awake N            Databases awake at once (default 256)
     --idle-seconds S         Sleep after this long without a request (default 60)
-    --cache-mb N             Storage engine cache per awake database (default 64)
+    --cache-mb N             The most storage engine cache an awake database may
+                             use (default 256, mongod's least; with 128 or less a
+                             single 15 MB insert has stalled the server)
     --open-timeout-seconds S How long a store may take to open (default 60)
     --shutdown-grace-seconds S  How long requests in flight have at shutdown
                              (default 5)
@@ -113,7 +115,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut tls_require = false;
     let (mut runtime_dir, mut cache_dir) = (None, None);
     let (mut mongodb_worker, mut postgresql_worker) = (None, None);
-    let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 64);
+    let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 256);
     let mut idle = Duration::from_secs(60);
     let mut open_timeout = Duration::from_secs(60);
     let mut shutdown_grace = Duration::from_secs(5);
