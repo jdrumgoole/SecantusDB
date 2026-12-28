@@ -27,10 +27,12 @@
 //!    its documents.
 //!
 //! Two documents a salvage brought back with the same `_id` (a deleted one
-//! resurrected beside its replacement) keep the earlier one in the `_id`
-//! index; mongod moves the other to `local.lost_and_found`, which this
-//! server does not have, so here it stays where it was and the repair says
-//! how many there were.
+//! resurrected beside its replacement) keep the earlier one, in RecordId
+//! order; the other is moved to `local.lost_and_found.<collection UUID>`,
+//! as mongod's repair moves a record whose keys conflict
+//! (`moveRecordToLostAndFound`, RM-318). It is copied there before it is
+//! removed from its collection, so a crash between the two leaves it in
+//! both, never in neither.
 
 use super::*;
 
@@ -45,9 +47,11 @@ pub struct RepairReport {
     pub metadata_salvaged: bool,
     /// Collections whose indexes were rebuilt, as `db.coll`.
     pub rebuilt: Vec<String>,
-    /// Documents left out of the `_id` index for sharing an `_id` with an
-    /// earlier one.
+    /// Documents moved to `local.lost_and_found.<uuid>` for sharing an `_id`
+    /// with an earlier one.
     pub duplicate_ids: u64,
+    /// The `lost_and_found` collections they were moved to, as `local.coll`.
+    pub lost_and_found: Vec<String>,
 }
 
 /// Repair the store at `home`, opened with `opts` (as the server would open
@@ -88,6 +92,25 @@ pub fn repair(
                     .iter()
                     .any(|t| salvaged(t));
             if shared_index_salvaged || table_salvaged || inconsistent {
+                let moved = storage.duplicate_id_records(&db, &coll)?;
+                if !moved.is_empty() {
+                    let uuid: [u8; 16] = storage
+                        .collection_uuid(&db, &coll)?
+                        .try_into()
+                        .map_err(|_| StorageError::Internal(format!("{ns} has no UUID")))?;
+                    let lost = format!("lost_and_found.{}", mdb_catalog::uuid_string(&uuid));
+                    for (recordid, blob) in &moved {
+                        storage.insert_one("local", &lost, blob)?;
+                        storage.remove_record_for_repair(&db, &coll, recordid)?;
+                    }
+                    log(&format!(
+                        "Moved {} documents of {ns} that share an _id with an earlier one to \
+                         local.{lost}",
+                        moved.len()
+                    ));
+                    duplicates += moved.len() as u64;
+                    report.lost_and_found.push(format!("local.{lost}"));
+                }
                 duplicates += storage.rebuild_indexes(&db, &coll)?;
                 log(&format!("Rebuilt the indexes of {ns}"));
                 rebuilt.push(ns);
@@ -95,12 +118,6 @@ pub fn repair(
                 log(&format!("Validate did not make any repairs: {ns}"));
             }
         }
-    }
-    if duplicates > 0 {
-        log(&format!(
-            "{duplicates} documents share an _id with an earlier document and are not in the \
-             _id index"
-        ));
     }
     storage.close()?;
     drop(storage);
@@ -199,6 +216,68 @@ fn verify_and_salvage(
 
 impl Storage {
     /// Rebuild `db.coll`'s `_id` index and its other indexes from its
+    /// The records of `db.coll` whose `_id` an earlier record (in RecordId
+    /// order) already has, under the collection's collation: the ones a
+    /// repair moves to `lost_and_found`, with their documents (RM-318).
+    pub fn duplicate_id_records(&self, db: &str, coll: &str) -> Result<Vec<(RecordId, Vec<u8>)>> {
+        let session = self.conn.open_session()?;
+        if index_table_of(&session, db, coll, ID_INDEX_NAME)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let shape = self.id_shape(&session, db, coll)?;
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut out = Vec::new();
+        self.visit_docs(&session, db, coll, |recordid, blob| {
+            let Some(long) = recordid.as_long() else {
+                return Ok(());
+            };
+            let doc = decode_doc(blob)?;
+            let id = doc.get("_id").unwrap_or(&Bson::Null);
+            let entry = shape
+                .id_entry(id, long)
+                .map_err(|_| StorageError::UnsupportedId)?;
+            if !seen.insert(entry.key) {
+                out.push((recordid.clone(), blob.to_vec()));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Remove the record `recordid` of `db.coll` from its documents table
+    /// alone, logging no entry: a repair's move of a duplicate, whose index
+    /// entries the rebuild that follows makes again (RM-318).
+    pub fn remove_record_for_repair(
+        &self,
+        db: &str,
+        coll: &str,
+        recordid: &RecordId,
+    ) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ns_lock = self.coll_lock(db, coll);
+        let _c = ns_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _untimestamped = untimestamped();
+        let session = self.conn.open_session()?;
+        begin_untimestamped(&session, self.timestamped)?;
+        let removed = (|| -> Result<()> {
+            let cur = open_doc_cursor(&session, db, coll, None)?;
+            cur.set_key_ssq(db, coll, recordid);
+            cur.search()?;
+            let blob = cur.get_value_u()?.as_slice().to_vec();
+            cur.remove()?;
+            self.sizes
+                .adjust(&session, db, coll, Delta::remove(cur.stored_len(&blob)));
+            Ok(())
+        })();
+        match removed {
+            Ok(()) => commit_untimestamped(&session),
+            Err(e) => {
+                session.rollback_transaction(None)?;
+                Err(e)
+            }
+        }
+    }
+
     /// documents, as a repair does. Answers how many documents were left out
     /// of the `_id` index for sharing an `_id` with an earlier one (lowest
     /// RecordId first). Not oplogged: nothing a change stream should see.
