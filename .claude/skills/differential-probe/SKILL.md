@@ -1,6 +1,6 @@
 ---
 name: differential-probe
-description: Find real bugs in SecantusDB by running operations against a live mongod (or PostgreSQL) and diffing the answers, instead of reading code or the backlog. Fires when the user asks to find bugs, check conformance/fidelity for a command or stage, work a backlog item, extend tests/test_mongod_differential.py, or asks "does X match mongod?". Holds the reference servers installed on this box (mongod builds by Cellar path, PostgreSQL 14/15), the probe recipe, the ways a probe lies (vacuous both-sides errors, normalising casts, state bleed, the probe's own SQL), the normalisation rules that stop false positives, the mongod-version hazards that only CI reveals, and the recurring bug shapes worth grepping for.
+description: Find real bugs in SecantusDB by running operations against a live mongod (or PostgreSQL) and diffing the answers, instead of reading code or the backlog. Fires when the user asks to find bugs, check conformance/fidelity for a command or stage, work a backlog item, add a live comparison to tests/mongod_live/, or asks "does X match mongod?". Holds the reference servers installed on this box (mongod builds by Cellar path, PostgreSQL 14/15), the probe recipe, the ways a probe lies (vacuous both-sides errors, normalising casts, state bleed, the probe's own SQL), the normalisation rules that stop false positives, the mongod-version hazards that only CI reveals, and the recurring bug shapes worth grepping for.
 ---
 
 # Probe against the oracle; don't reason about the source
@@ -13,21 +13,19 @@ for *finding* and not for *sizing*.
 
 Two oracles live on this box and both are cheap to start:
 
-- `mongod` on `PATH` (Homebrew `mongodb-community`, reported **8.2.1** on
-  2026-08-31 — this line said 6.0.16 until then, so check rather than trust it).
-  **8.2.11 is installed separately** at
-  `/opt/homebrew/opt/mongodb-community@8.2.11/bin/mongod`; put it first on
-  `PATH` to probe against it. Change streams need a replica set — spawn with
+- `mongod` on `PATH` (8.2.11; "The reference servers on this box", below, has
+  the other builds). Change streams need a replica set — spawn with
   `--replSet rs0` and `replSetInitiate`.
 - PostgreSQL 14 at `host=127.0.0.1 port=5432 dbname=postgres user=jdrumgoole`
   for anything SQL-side.
 
-The standing gate is `tests/test_mongod_differential.py` (`pytest -m
-differential`). A probe that finds something belongs there, or the next session
-re-finds it.
+A probe that finds something belongs in a regression test beside the Rust
+server's own tests or, for the MongoDB server, in `tests/mongod_live/`, which
+CI runs against mongod; otherwise the next session re-finds it.
+`tests/test_mongod_differential.py` targets the deprecated Python server.
 
 **An area can look covered and never have been probed at all**, because the
-harness cannot reach it. That gate spawns a **standalone** mongod, and mongod
+harness cannot reach it. `tests/test_mongod_differential.py` spawns a **standalone** mongod, and mongod
 refuses `$changeStream` on a standalone — so change streams sat outside every
 differential run until a probe stood up a replica set, and then 14 of 41 cases
 diverged on the first try. Before believing a surface is clean, check the
@@ -103,9 +101,7 @@ supplies 8.2.11 as `@8.2`'s stable — earlier advice to fetch a tarball from
 `https://fastdl.mongodb.org/osx/mongodb-macos-arm64-<version>.tgz` is only
 needed for a build the tap does not carry.
 
-The standing gate is
-`tests/test_mongod_differential.py` (`pytest -m differential`) — a probe that
-finds something belongs there, or the next session re-finds it.
+Where a finding's test belongs is at the top of this file.
 
 ## The recipe
 
@@ -256,10 +252,6 @@ prefix first on `PATH` for the probe. `PROBED_MONGOD_MAJOR` is 8, so on a box
 whose `mongod` is 6.0 the whole of `tests/test_mongod_differential.py`
 **silently skips** — a green local run of that file means it did not run.
 
-**As of 2026-08-31 no 6.0 or 8.3 build is installed**, so the cross-version
-probing older entries here describe cannot be reproduced without fetching one
-by the recipe above.
-
 **Patch releases differ, so do not pin a rendering that is really a set.**
 8.2.1 and 8.2.11 disagree on the ORDER of a wrong-type error's expected-type
 list (`[long, int, double, bool, decimal]` versus
@@ -275,7 +267,7 @@ Before asserting anything version-shaped — a `codeName` above 10000, BSON fiel
 order, whether an option exists at all (`distinct.hint` was added after 6.0) —
 either probe an always-stable variant instead, or don't assert that part.
 
-**Ship the probed version's form — which is now 8.2.1, not 6.0.** #1106
+**Ship the probed version's form — 8.2.11, not 6.0.** #1106
 retargeted the error surface and `PROBED_MONGOD_VERSION` with it. Source
 comments across ~11 files still cite 6.0.16 and were explicitly not
 re-verified, so a citation is evidence of when it was measured, not of what the
