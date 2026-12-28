@@ -2602,9 +2602,13 @@ struct IndexDesc {
     /// Hidden from the query planner; maintained like any other index.
     hidden: bool,
     /// The collation the entries are keyed by (see [`COLLATION_KEYS`]). Such
-    /// an index enforces uniqueness by the collation and is passed over by
-    /// the planner, whose bounds are plain value keys.
+    /// an index enforces uniqueness by the collation, and the planner reads
+    /// it only for a query under that same collation (RM-094).
     collation: Option<Collation>,
+    /// The catalog marks the entries as collation keys ([`COLLATION_KEYS`]),
+    /// whether or not `collation` could be parsed: such an index is never
+    /// read as one of plain value keys.
+    collation_keyed: bool,
     unique: bool,
     /// `prepareUnique` (set via `collMod`): enforce uniqueness on *new* writes
     /// (block dup inserts with 11000) while pre-existing duplicates are tolerated
@@ -4202,21 +4206,18 @@ pub fn format_dup_key_errmsg(namespace: &str, index_name: &str, key_value: &Docu
 fn in_index_order(vals: &[Bson], direction: i32) -> Result<Vec<&Bson>> {
     let mut keyed: Vec<(Vec<u8>, &Bson)> = Vec::with_capacity(vals.len());
     for v in vals {
-        keyed.push((enc_dir(v, direction)?, v));
+        // In the order of the index read, whose keys are under the query's
+        // collation (RM-094).
+        keyed.push((with_query_collation(|c| enc_dir_c(v, direction, c))?, v));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     keyed.dedup_by(|later, first| later.0 == first.0);
     Ok(keyed.into_iter().map(|(_, v)| v).collect())
 }
 
-/// Direction-aware sort-key encoding for one value (defers to Python on the
-/// constructs the Rust encoder can't reproduce).
-fn enc_dir(v: &Bson, direction: i32) -> Result<Vec<u8>> {
-    enc_dir_c(v, direction, None)
-}
-
-/// [`enc_dir`] under an index's collation: every string in the value (at any
-/// depth) is encoded as its collation sort key.
+/// Direction-aware sort-key encoding for one value under an index's
+/// collation: every string in the value (at any depth) is encoded as its
+/// collation sort key.
 fn enc_dir_c(v: &Bson, direction: i32, coll: Option<&Collation>) -> Result<Vec<u8>> {
     sortkey::encode_value_directed(v, direction, coll).map_err(|_| StorageError::UnsupportedValue)
 }
@@ -4524,6 +4525,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         sparse: secantus_core::index_keys::spec_flag(opts, "sparse"),
         hidden: opts.get_bool("hidden").unwrap_or(false),
         collation: index_key_collation(opts),
+        collation_keyed: opts.contains_key(COLLATION_KEYS),
         unique: opts.get_bool("unique").unwrap_or(false),
         prepare_unique: opts.get_bool("prepareUnique").unwrap_or(false),
         partial,
@@ -4748,6 +4750,54 @@ enum Routed {
 
 thread_local! {
     static ROUTED: RefCell<Routed> = const { RefCell::new(Routed::Nothing) };
+}
+
+thread_local! {
+    /// The collation of the query the router is reading for (`None`: the
+    /// simple one). The planner reads only the indexes whose entries are
+    /// keyed by exactly it, as mongod's planner uses an index for string
+    /// bounds only when the index's collation is the query's (RM-094).
+    static QUERY_COLLATION: RefCell<Option<Collation>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous [`QUERY_COLLATION`] when dropped.
+struct QueryCollationGuard(Option<Collation>);
+
+impl Drop for QueryCollationGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        QUERY_COLLATION.with(|q| *q.borrow_mut() = prev);
+    }
+}
+
+/// Route the query in hand under collation `coll` until the guard drops.
+fn route_under(coll: Option<&Collation>) -> QueryCollationGuard {
+    QueryCollationGuard(QUERY_COLLATION.with(|q| q.replace(coll.cloned())))
+}
+
+/// `f` over the collation of the query in hand.
+pub(crate) fn with_query_collation<R>(f: impl FnOnce(Option<&Collation>) -> R) -> R {
+    QUERY_COLLATION.with(|q| f(q.borrow().as_ref()))
+}
+
+/// Whether the query in hand runs under a collation.
+pub(crate) fn query_collated() -> bool {
+    QUERY_COLLATION.with(|q| q.borrow().is_some())
+}
+
+/// Whether the query in hand may read an index whose entries are keyed by
+/// `index` (`keyed`: the catalog says they are collation keys at all). A
+/// collation-keyed index whose collation cannot be parsed is read by no
+/// query.
+fn query_reads_keys_of(index: Option<&Collation>, keyed: bool) -> bool {
+    if keyed && index.is_none() {
+        return false;
+    }
+    QUERY_COLLATION.with(|q| match (&*q.borrow(), index) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    })
 }
 
 /// An entry scan of index `name` ran on this thread.
@@ -5519,6 +5569,11 @@ fn conflict_key_value(
 /// COLLSCAN — and `_id_` is virtual (no entries table). `$in` keys come back
 /// deduplicated in ascending byte order. Mirrors `storage._id_point_lookup_keys`.
 fn id_point_lookup_keys(spec: &Bson) -> Result<Option<Vec<Bson>>> {
+    // Under a collation an `_id` string equals the ones the collation calls
+    // equal, which the documents table's exact keys do not find (RM-094).
+    if query_collated() {
+        return Ok(None);
+    }
     match spec {
         Bson::Document(d) => {
             let keys: Vec<&String> = d.keys().collect();
@@ -20043,7 +20098,14 @@ impl Storage {
         indexes.retain(|(_, _, opts)| {
             !opts.get_bool("hidden").unwrap_or(false)
                 && index_ready(opts)
-                && !opts.contains_key(COLLATION_KEYS)
+                && query_reads_keys_of(
+                    index_key_collation(opts).as_ref(),
+                    opts.contains_key(COLLATION_KEYS),
+                )
+                && !(query_collated()
+                    && opts
+                        .get_document("partialFilterExpression")
+                        .is_ok_and(|d| !d.is_empty()))
                 && index_serves_this_thread(opts)
         });
         Ok(indexes)
@@ -20093,7 +20155,14 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        descs.retain(|d| !d.hidden && d.collation.is_none() && d.key_order == order);
+        descs.retain(|d| {
+            !d.hidden
+                && query_reads_keys_of(d.collation.as_ref(), d.collation_keyed)
+                // Whether a query implies a partial filter is decided by plain
+                // value order, which is not a collation's.
+                && !(query_collated() && d.partial.is_some())
+                && d.key_order == order
+        });
         Ok(descs)
     }
 
@@ -21800,6 +21869,7 @@ impl Storage {
                 sparse: false,
                 hidden: false,
                 collation: Some(collation),
+                collation_keyed: true,
                 unique: false,
                 prepare_unique: false,
                 partial: None,
@@ -22972,11 +23042,13 @@ impl Storage {
         let session = self.op_session()?;
         let (sort_field, sort_dir) = single_sort_spec(sort);
         let mut in_sort_order = false;
-        // A collation makes the byte-sortable indexes (collation-naive) unsafe for
-        // both filtering and sort-order, so force a collection scan + in-memory
-        // collation-aware match/sort. (Per-index-collation IXSCAN is a later
-        // optimisation.)
-        let force_collscan = coll_opt.is_some();
+        // Under a collation the router reads only the indexes keyed by exactly
+        // that collation (`route_under`, RM-094): their bounds and their order
+        // are the collation's. Every candidate is still matched below with the
+        // collation, so a read wider than the predicate stays right. A hint
+        // under a collation is still answered by a scan.
+        let _routing = route_under(coll_opt);
+        let force_collscan = coll_opt.is_some() && hint.is_some();
 
         // A block's own rows laid over this snapshot (`with_read_overlay`):
         // no index can be trusted for them, so the overlaid table is scanned
@@ -23738,6 +23810,19 @@ impl Storage {
     /// collation: the collection, or which index. Not on the wire; for tests
     /// of the router.
     pub fn router_access(&self, db: &str, coll: &str, filter: &Document) -> Result<RouterAccess> {
+        self.router_access_collated(db, coll, filter, None)
+    }
+
+    /// [`Self::router_access`] for a query under `collation`, as
+    /// [`Self::find_matching_with`] routes one (RM-094).
+    pub fn router_access_collated(
+        &self,
+        db: &str,
+        coll: &str,
+        filter: &Document,
+        collation: Option<&Collation>,
+    ) -> Result<RouterAccess> {
+        let _routing = route_under(collation);
         let session = self.op_session()?;
         if filter.is_empty() {
             return Ok(RouterAccess::Collection);
@@ -23843,7 +23928,10 @@ impl Storage {
             Ok(true)
         };
         let mut via: Option<String> = None;
-        let routable = !(filter.is_empty() || coll_opt.is_some() || hint.is_some());
+        // Under a collation only the indexes keyed by it are read, as in
+        // `find_matching_with` (RM-094); `keep` matches with the collation.
+        let _routing = route_under(coll_opt);
+        let routable = !(filter.is_empty() || hint.is_some());
         let routed = if !routable {
             None
         } else {
@@ -24405,6 +24493,9 @@ impl Storage {
         filter: &Document,
         coll_opt: Option<&Collation>,
     ) -> Result<usize> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -24434,9 +24525,7 @@ impl Storage {
             }
             let vars = Vars::new();
             let mut n = 0usize;
-            for (_rid, blob) in
-                self.candidate_docs(&session, db, coll, filter, coll_opt.is_some())?
-            {
+            for (_rid, blob) in self.candidate_docs(&session, db, coll, filter, false)? {
                 if deadline::check().is_err() {
                     return Err(StorageError::MaxTimeExpired);
                 }
@@ -24930,6 +25019,9 @@ impl Storage {
         validator_moderate: bool,
         transform: &dyn Fn(&Document, bool) -> Result<Document>,
     ) -> Result<UpdateOutcome> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -25037,7 +25129,7 @@ impl Storage {
                 None => {
                     let mut pages = {
                         let session = self.op_session()?;
-                        self.candidate_pages(&session, db, coll, filter, coll_opt.is_some())?
+                        self.candidate_pages(&session, db, coll, filter, false)?
                     };
                     loop {
                         let page = match self.next_candidate_page(
@@ -25327,6 +25419,9 @@ impl Storage {
         want_post_image: bool,
         transform: &dyn Fn(&Document, bool) -> Result<Document>,
     ) -> Result<UpdateOutcome> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -25352,8 +25447,7 @@ impl Storage {
                 let mut oplog_entries: Vec<OplogEntry> = Vec::new();
                 let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
 
-                let candidates =
-                    self.candidate_docs(&session, db, coll, filter, coll_opt.is_some())?;
+                let candidates = self.candidate_docs(&session, db, coll, filter, false)?;
                 for (recordid, blob) in candidates {
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full document decode. A
@@ -25843,6 +25937,9 @@ impl Storage {
         coll_opt: Option<&Collation>,
         hint: Option<&Hint>,
     ) -> Result<usize> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -25998,14 +26095,7 @@ impl Storage {
             None => {
                 let mut pages = {
                     let session = self.op_session()?;
-                    self.delete_candidate_pages(
-                        &session,
-                        db,
-                        coll,
-                        filter,
-                        coll_opt.is_some(),
-                        hint,
-                    )?
+                    self.delete_candidate_pages(&session, db, coll, filter, false, hint)?
                 };
                 let mut staged: Vec<(RecordId, Vec<u8>, i64)> = Vec::new();
                 let mut staged_bytes = 0usize;
@@ -26253,6 +26343,9 @@ impl Storage {
         coll_opt: Option<&Collation>,
         hint: Option<&Hint>,
     ) -> Result<usize> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -26278,8 +26371,7 @@ impl Storage {
                 let mut deleted = 0usize;
                 let mut oplog_entries: Vec<OplogEntry> = Vec::new();
                 let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
-                let candidates =
-                    self.delete_candidates(&session, db, coll, filter, coll_opt.is_some(), hint)?;
+                let candidates = self.delete_candidates(&session, db, coll, filter, false, hint)?;
                 for (recordid, blob) in candidates {
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full decode. A matched
@@ -26505,6 +26597,9 @@ impl Storage {
         coll: &str,
         hint: &Hint,
     ) -> Result<ResolvedHint> {
+        // A hint names any index the collection has, whatever the query's
+        // collation: it is resolved as it was before collated routing (RM-094).
+        let _plain = route_under(None);
         // A hint is validated during query PLANNING, and there is nothing to
         // plan against when the collection does not exist -- so mongod accepts
         // any hint there and returns an empty result. Measured 8.2.11
@@ -27150,8 +27245,9 @@ impl Storage {
         // `_id` equality is a primary-key point lookup on the documents table —
         // EXCEPT in a timeseries collection, whose measurements repeat an `_id`
         // and which has no `_id_` table to look it up in. There, fall through
-        // to a collection scan.
-        if filter.len() == 1 && !self.is_timeseries(session, db, coll)? {
+        // to a collection scan. Nor under a collation: the documents table is
+        // keyed by the exact `_id` (RM-094).
+        if filter.len() == 1 && !query_collated() && !self.is_timeseries(session, db, coll)? {
             if let Some(spec) = filter.get("_id") {
                 if let Some(ids) = id_point_lookup_keys(spec)? {
                     // Callers want RecordIds. For an `_id` lookup the `_id` index IS
@@ -27282,7 +27378,11 @@ impl Storage {
             let mut rids: Vec<RecordId> = Vec::new();
             let mut got: HashSet<RecordId> = HashSet::new();
             for v in values {
-                let Bson::Int64(h) = secantus_core::hashed::index_key(Some(v), None) else {
+                // The entries hash the value's collation key when the index
+                // has a collation, which is then the query's (RM-094).
+                let Bson::Int64(h) =
+                    secantus_core::hashed::index_key(Some(v), desc.collation.as_ref())
+                else {
                     continue;
                 };
                 if !seen.insert(h) {
