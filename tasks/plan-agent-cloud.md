@@ -54,21 +54,46 @@ and PostgreSQL started on demand.
 ## Contract between the gateway and a worker
 
 The gateway starts `secantus-cloud-worker-mdb` / `-pg` with a Unix stream socket
-as fd 3 and exchanges one JSON object per line:
+as fd 3, in a directory only the two can read, and exchanges one JSON object
+per line:
 
-    -> {"op":"open","database":"<id>","store":"file:///..." | "s3://bucket/prefix",
-        "volume":"<id>","cache_dir":"/...","listen":"/.../w.sock","cache_mb":64}
+    -> {"op":"open","database":"<id>","store":"unix:///.../s.sock",
+        "volume":"<id>","cache_dir":"/...","listen":"/.../w.sock","cache_mb":256,
+        "head":n}                       head: where the volume ends, if known
     <- {"ok":true,"ms":12.3}            the socket is listening
     -> {"op":"status"}
-    <- {"ok":true,"connections":n,"cursors":n,"transactions":n,"idle_ms":n}
+    <- {"ok":true,"cursors":n,"transactions":n}
     -> {"op":"sleep"}
     <- {"ok":true,"head":n}             store closed cleanly, all of it durable; exits 0
     <- {"ok":false,"error":"...","fenced":bool}
 
 EOF on the control socket means the gateway died: the worker closes cleanly and
 exits. The worker accepts every connection on its Unix socket as the database's
-owner; the gateway has already authenticated it, and the socket's directory is
-readable by nobody else.
+owner; the gateway has already authenticated it.
+
+**A worker is treated as code its tenant may control.** It never sees the object
+store's credentials: `store` is a socket on which the gateway serves that one
+volume (append its own segments and indexes, read itself and what it branched
+from, delete nothing). Before opening it the worker gives up every other file
+(Landlock), every network, starting programs, and signalling or tracing other
+processes (seccomp): `crates/secantus-cloud-worker/src/sandbox.rs`. Not done
+yet: a user per worker, and limits on its memory and processor.
+
+## One gateway to a store
+
+The store holds the authoritative copy of every database's record, so a gateway
+that starts with an empty catalogue learns them all from it: that is how a lost
+host is replaced. Two at once cannot lose or mix writes, because a volume's
+segments are created and never replaced, so the second writer is fenced. The
+gateway that is replaced sees it within 5 seconds and stops; until then it may
+answer reads of what was asleep there from before the move.
+
+## History
+
+A branch can be made at any moment kept. `Volume::rewrite` copies what is still
+current out of thinly used segments as the database goes to sleep;
+`secantus_volume::clean`, run by the gateway every 512 segments, deletes what
+only moments older than `--keep-history-days` and no branch need.
 
 ## Naming a database in a connection
 
@@ -79,7 +104,8 @@ In order: the TLS server name (`<database>.<domain>`); then the user name
 
 A worker opens WiredTiger with `transaction_sync=(enabled=true,method=fsync)`,
 so every commit waits for its log record's `sync`, and `sync` returns once the
-segment is in the store. Concurrent commits share one segment. Object storage
+segment is in the store. The sync of a table's file at a checkpoint returns at
+once: the stream's order already puts it before whatever refers to it. Concurrent commits share one segment. Object storage
 takes tens of milliseconds a put, so commits per second on one connection are
 bounded by it; the second durability mode (a quorum of log keepers that answer
 in about a millisecond and upload behind) comes after the first is measured.

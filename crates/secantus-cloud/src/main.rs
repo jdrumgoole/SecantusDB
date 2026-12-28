@@ -98,6 +98,7 @@ async fn run(config: config::Config) -> std::io::Result<()> {
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
+        () = gateway.taken_over() => log::error!("another gateway has taken over the store"),
     }
     log::info!("shutting down: every database goes to sleep");
     gateway.shutdown().await;

@@ -24,6 +24,9 @@ use crate::{api, mongo, pg};
 /// PostgreSQL's `authentication_timeout`.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How often the gateway looks whether another has taken its store.
+const CLAIM_EVERY: Duration = Duration::from_secs(5);
+
 pub struct Shared {
     pub config: Arc<Config>,
     pub manager: Arc<Manager>,
@@ -119,6 +122,8 @@ pub struct Gateway {
     shared: Arc<Shared>,
     stop: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// This run's claim to the store.
+    claim: String,
 }
 
 fn named(what: &str, at: impl std::fmt::Display, e: impl std::fmt::Display) -> io::Error {
@@ -149,6 +154,10 @@ impl Gateway {
         let volumes = Volumes::open(&config.store).map_err(io::Error::other)?;
         volumes
             .check()
+            .await
+            .map_err(|e| named("the store", &config.store, e))?;
+        let claim = volumes
+            .claim()
             .await
             .map_err(|e| named("the store", &config.store, e))?;
         if catalogue.is_empty().map_err(io::Error::other)? {
@@ -210,11 +219,25 @@ impl Gateway {
             shared,
             stop,
             tasks,
+            claim,
         })
     }
 
     pub fn addresses(&self) -> Addresses {
         self.shared.addresses
+    }
+
+    /// Wait until another gateway has taken over the store. What is asleep
+    /// here may since have been written there, so this one must stop.
+    pub async fn taken_over(&self) {
+        loop {
+            tokio::time::sleep(CLAIM_EVERY).await;
+            match self.shared.manager.volumes.lost(&self.claim).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => log::error!("whether this host still has the store: {e}"),
+            }
+        }
     }
 
     /// Stop taking connections, put every database to sleep, stop every

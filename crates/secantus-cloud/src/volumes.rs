@@ -2,6 +2,7 @@
 //! them, the authoritative copy of every database's record.
 //!
 //! ```text
+//! host             which gateway serves this store
 //! databases/<id>   the record, as JSON
 //! <volume>/...     the volume
 //! ```
@@ -14,6 +15,7 @@ use volume::{Created, Error, FileStore, ObjectStore, S3Config, S3Store};
 
 use crate::catalogue::{At, Catalogue, CatalogueError, DbId, Record};
 
+const HOST: &str = "host";
 const RECORDS: &str = "databases/";
 /// Records read at once when a new host learns what exists.
 const READERS: usize = 64;
@@ -162,6 +164,23 @@ impl Volumes {
             catalogue.put_all(records).await?;
             after = Some(last);
         }
+    }
+
+    /// Take the store over from whichever gateway had it, which stops when it
+    /// next looks ([`Volumes::lost`]). Until then no write of it can be lost
+    /// or mixed with this one's, since a volume has one writer.
+    pub async fn claim(&self) -> Result<String> {
+        let me = DbId::random().to_string();
+        let bytes = me.clone().into_bytes();
+        self.blocking(move |s| Ok(s.put(HOST, &bytes)?)).await?;
+        Ok(me)
+    }
+
+    /// Whether another gateway has taken the store since `me` was claimed.
+    pub async fn lost(&self, me: &str) -> Result<bool> {
+        let me = me.to_owned();
+        self.blocking(move |s| Ok(s.get(HOST)?.as_deref() != Some(me.as_bytes())))
+            .await
     }
 
     /// Whether the store takes, gives back and forgets an object, and says
