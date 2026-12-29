@@ -56,6 +56,10 @@ pub const VECTOR_OPT: &str = "vectorIndex";
 /// padding.
 const FLOAT32: [u8; 2] = [0x27, 0x00];
 
+/// How many nodes a build lays together (`Builder::near_order`): about a
+/// page of short vectors. Measured from 1 to 64, it matters little.
+const NEAR_GROUP: usize = 16;
+
 const META: u8 = 0;
 const NODE: u8 = 1;
 const LIST: u8 = 2;
@@ -1167,14 +1171,10 @@ impl Storage {
 
     /// Write a graph built in memory into its empty table, in key order.
     fn write_built(&self, builder: &Builder, ident: &str) -> Result<()> {
-        let per_page = 16;
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16);
         let mut next = [0, BASE];
         let mut ids = vec![0; builder.len()];
         let mut order: [Vec<NodeId>; 2] = Default::default();
-        for n in builder.near_order(per_page) {
+        for n in builder.near_order(NEAR_GROUP) {
             let kind = usize::from(builder.level(n) > 0) ^ 1;
             ids[n as usize] = next[kind];
             next[kind] += 1;
