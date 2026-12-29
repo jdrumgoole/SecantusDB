@@ -13,7 +13,7 @@ use secantus_pgcatalog::TableDef;
 use secantus_pgplan::costsize::index_pages_fetched;
 use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
 use secantus_pgplan::vector::{
-    normalised, row_expression_sql, Distance, IndexParameters, NearestOrder,
+    normalised, residual_quals, row_expression_sql, Distance, IndexParameters, NearestOrder,
 };
 use secantus_pgplan::{Distinct, Nulls, OrderKey, Select, Statement};
 use secantus_storage::vector_index::{
@@ -429,15 +429,17 @@ impl PgHandler {
         let (rel, other) = self.sorted_scan(sel, order.field.as_deref())?;
         let (pages, tuples) = rel;
         let rows = other.2;
+        let residual = sel.residual.as_ref().map_or(0, |r| {
+            residual_quals(r, &def).map_or(1, |q| q.iter().map(|q| q.operators).sum())
+        });
+        let quals = sel.filter.len() as f64 + f64::from(residual);
         let scan = |name: &str, ix: &VectorIndex| -> Estimate {
             let of_index = self
                 .vector_pages(&sel.table, name, ix)
                 .unwrap_or_else(|_| index_pages(tuples, ix.dimensions, ix.m));
             let search = search_cost(ix.m, tuples, of_index);
-            let quals = sel.filter.len() + usize::from(sel.residual.is_some());
             let mut startup = search;
-            let run =
-                index_pages_fetched(tuples, pages) * 4.0 + (0.01 + 0.0025 * quals as f64) * tuples;
+            let run = index_pages_fetched(tuples, pages) * 4.0 + (0.01 + 0.0025 * quals) * tuples;
             if self.setting_is("enable_indexscan", "off") {
                 startup += DISABLE_COST;
             }
@@ -647,11 +649,12 @@ impl PgHandler {
             order: Vec::new(),
             floor: false,
         };
-        let priced = sel
-            .residual
-            .is_none()
-            .then(|| self.upper_scan_beside(&sel.table, &sel.filter, &[], &read, &want))
-            .flatten();
+        let exprs = match &sel.residual {
+            None => Some(Vec::new()),
+            Some(r) => residual_quals(r, &pt.def),
+        };
+        let priced =
+            exprs.and_then(|e| self.upper_scan_beside(&sel.table, &sel.filter, &e, &read, &want));
         let off = if self.setting_is("enable_seqscan", "off") {
             DISABLE_COST
         } else {

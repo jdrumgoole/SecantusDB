@@ -1,6 +1,6 @@
 //! `CREATE EXTENSION vector`: pgvector's type, operators and exact search.
 //!
-//! `vector/type.sql` and `vector/hnsw.sql` hold one statement a line and the
+//! `vector/type.sql`, `hnsw.sql` and `plans.sql` hold one statement a line and the
 //! `.out` beside each what PostgreSQL 16 with pgvector 0.6.0 answers each, rows, SQLSTATE, message,
 //! detail, hint and position. To record it again, name that server:
 //! `VECTOR_REFERENCE="host=127.0.0.1 port=5416 user=postgres dbname=empty"
@@ -74,6 +74,15 @@ fn an_hnsw_index_answers_as_pgvectors_does() {
         "hnsw",
         include_str!("vector/hnsw.sql"),
         include_str!("vector/hnsw.out"),
+    );
+}
+
+#[test]
+fn searches_are_planned_as_postgresql_plans_them() {
+    compare(
+        "plans",
+        include_str!("vector/plans.sql"),
+        include_str!("vector/plans.out"),
     );
 }
 
@@ -437,6 +446,165 @@ fn a_prepared_search_answers_for_each_vector() {
                 .await
                 .expect_err("refused");
             assert_eq!(e.code().map(|c| c.code()), Some(state));
+        }
+    });
+}
+
+/// The distances of `t`'s rows nearest `q`, by the index and without it.
+async fn nearest(c: &Client, q: &str) -> [Vec<String>; 2] {
+    let column = async |sql: &str| -> Vec<String> {
+        let messages = c.simple_query(sql).await.expect(sql);
+        let rows = messages.iter().filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r.get(0).expect("a value").to_string()),
+            _ => None,
+        });
+        rows.collect()
+    };
+    let mut found = [Vec::new(), Vec::new()];
+    for (i, order) in ["", " + 0"].iter().enumerate() {
+        let sql = format!("select v <-> '{q}' from t order by (v <-> '{q}'){order} limit 20");
+        let plan = column(&format!("explain {sql}")).await.join("\n");
+        assert_eq!(plan.contains("Index Scan using tv"), i == 0, "{plan}");
+        found[i] = column(&sql).await;
+    }
+    found
+}
+
+/// A process killed with SIGKILL while rows come and go: the index opened
+/// again finds what the table holds, unbuilt and unread.
+#[test]
+fn an_index_agrees_with_its_table_after_a_kill() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "SECANTUS_PG_VECTOR_KILL_CHILD";
+    let start = |store: &std::path::Path| {
+        PgServer::builder()
+            .storage_path(store)
+            .preallocate_log(false)
+            .start()
+            .expect("start")
+    };
+    if let Ok(store) = std::env::var(CHILD) {
+        let server = start(store.as_ref());
+        println!("\nserving {}", server.dsn());
+        loop {
+            std::thread::park();
+        }
+    }
+    let rt = Runtime::new().expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    for round in 0..3 {
+        let mut child = Command::new(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "an_index_agrees_with_its_table_after_a_kill",
+                "--nocapture",
+            ])
+            .env(CHILD, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("a child");
+        let dsn = std::io::BufReader::new(child.stdout.take().expect("its output"))
+            .lines()
+            .find_map(|l| {
+                l.expect("a line")
+                    .strip_prefix("serving ")
+                    .map(str::to_string)
+            })
+            .expect("the child serves");
+        rt.block_on(async {
+            let c = connect(&dsn).await;
+            if round == 0 {
+                c.batch_execute(
+                    "create extension vector; create table t (id int primary key, v vector(2)); \
+                     create index tv on t using hnsw (v vector_l2_ops)",
+                )
+                .await
+                .expect("create");
+            }
+            c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 200")
+                .await
+                .expect("set");
+            for q in ["[7,9]", "[500,500]"] {
+                let [found, exact] = nearest(&c, q).await;
+                assert_eq!(found, exact, "round {round}");
+                assert_eq!(found.len(), if round == 0 { 0 } else { 20 });
+            }
+            c.batch_execute(&format!(
+                "insert into t select {round}000 + i, \
+                     array[i * 7919 % 1013 + {round} * 0.25, i * 104729 % 1031]::vector \
+                 from generate_series(1, 400) i; \
+                 delete from t where id % 7 = {round}; \
+                 update t set v = v + '[0.125,3]' where id % 5 = {round}"
+            ))
+            .await
+            .expect("changes");
+            c.batch_execute(
+                "begin; \
+                 insert into t values (-1, '[7,9]'); \
+                 update t set v = '[500,500]' where id % 3 = 0; \
+                 delete from t where id % 3 = 1",
+            )
+            .await
+            .expect("changes left open");
+            // SIGKILL: no destructor, no close, no flush.
+            child.kill().expect("kill");
+            child.wait().expect("wait");
+        });
+    }
+    let server = start(dir.path());
+    rt.block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 200")
+            .await
+            .expect("set");
+        for i in 0..40 {
+            let q = format!("[{},{}]", i * 211 % 1013, i * 37 % 1031);
+            let [found, exact] = nearest(&c, &q).await;
+            assert_eq!(found.len(), 20);
+            assert_eq!(found, exact, "{q}");
+        }
+    });
+}
+
+/// `CREATE DATABASE ... TEMPLATE` gives the copy indexes of its own.
+#[test]
+fn a_database_made_from_a_template_has_its_indexes() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let dsn = |db: &str| format!("{} dbname={db}", server.dsn());
+        connect(&server.dsn())
+            .await
+            .batch_execute("create database a")
+            .await
+            .expect("create a");
+        connect(&dsn("a"))
+            .await
+            .batch_execute(
+                "create extension vector; create table t (id int primary key, v vector(2)); \
+                 insert into t select i, array[i, i]::vector from generate_series(1, 200) i; \
+                 create index tv on t using hnsw (v vector_l2_ops)",
+            )
+            .await
+            .expect("fill a");
+        connect(&server.dsn())
+            .await
+            .batch_execute("create database b template a")
+            .await
+            .expect("create b");
+        let (a, b) = (connect(&dsn("a")).await, connect(&dsn("b")).await);
+        for c in [&a, &b] {
+            c.batch_execute("set enable_seqscan = off")
+                .await
+                .expect("set");
+        }
+        b.batch_execute("insert into t values (1000, '[3.1,3.1]')")
+            .await
+            .expect("insert");
+        for (c, is_there) in [(&a, false), (&b, true)] {
+            let [found, exact] = nearest(c, "[3.1,3.1]").await;
+            assert_eq!(found[0] == "0", is_there);
+            assert_eq!(found, exact);
         }
     });
 }

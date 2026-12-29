@@ -4665,6 +4665,13 @@ fn call_procost(f: &pg_query::protobuf::FuncCall, volatile: bool) -> Option<f64>
         return None;
     }
     let name = crate::func_name(f)?;
+    // pgvector's functions have no COST of their own.
+    if crate::vector::in_use()
+        && crate::vector::signatures(&name).is_some()
+        && crate::correlated::user_function_for(&name, &f.args).is_none()
+    {
+        return Some(1.0);
+    }
     if !crate::funcsig::is_builtin_function_name(&name)
         || crate::correlated::user_function_for(&name, &f.args).is_some()
         || (!volatile && crate::correlated::volatile_builtin(&name, f.args.len()))

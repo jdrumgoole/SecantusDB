@@ -60468,6 +60468,15 @@ fn anynonarray_concat(l: &ExprSide, r: &ExprSide) -> Option<Option<ExprSide>> {
 
 fn expr_side(n: &pg_query::protobuf::Node, def: &TableDef) -> Option<ExprSide> {
     use pg_query::protobuf::a_const::Val;
+    if let Some((text, ty, operators, fields)) = vector::measure(n, def) {
+        return Some(ExprSide {
+            text,
+            operators,
+            ty: ty.to_string(),
+            fields,
+            var: false,
+        });
+    }
     Some(match n.node.as_ref()? {
         N::ColumnRef(c) => {
             if c.fields.len() > 2 {
