@@ -170,11 +170,12 @@ fn doc_size(doc: &Document, sizing: &Sizing) -> usize {
     } else if sizing.fields.is_none() && sizing.added.is_none() {
         memlimit::bson_len(doc)
     } else {
-        let mut kept_doc = Document::new();
-        for (k, v) in doc.iter().filter(|(k, _)| kept(k)) {
-            kept_doc.insert(k.clone(), v.clone());
-        }
-        memlimit::bson_len(&kept_doc)
+        // An empty document's five bytes, and each field's.
+        5 + doc
+            .iter()
+            .filter(|(k, _)| kept(k))
+            .map(|(k, v)| memlimit::element_len(k, v))
+            .sum::<usize>()
     };
     body + sizing.source.overhead()
 }
@@ -187,21 +188,46 @@ fn sized_key(keys: &[Bson], source: SortSource) -> usize {
     }
 }
 
-fn refused(budget: usize) -> Fallback {
+/// A sort past its budget that may not spill. mongod's sorter with a limit
+/// has words of its own after the ones they share (measured 8.2.11,
+/// 2026-12-29).
+fn refused(budget: usize, limited: bool) -> Fallback {
+    let more = if limited {
+        " Aborting operation. Pass allowDiskUse:true to opt in."
+    } else {
+        ""
+    };
     Fallback::mongo(
         292,
         format!(
             "Sort exceeded memory limit of {budget} bytes, but did not opt in to external \
-             sorting."
+             sorting.{more}"
         ),
     )
 }
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
+/// What a sorter holds of one document.
+#[derive(Debug)]
+pub enum Body {
+    Doc(Document),
+    /// The document's BSON as it was read (the query layer's sort), or a
+    /// working-set member's bytes ([`SortSource::Member`]).
+    Raw(Vec<u8>),
+    /// What a run's record holds of the document after its key, for a sort
+    /// that keeps to its budget in this process's memory too
+    /// ([`Sorter::packing`]); and, of an SBE row of kept values, the
+    /// document's fields as places in the row's slots.
+    Packed(Vec<u8>, Option<Fields>),
+}
+
+/// Fields as places in an SBE row's slots, in a document's order.
+type Fields = std::sync::Arc<[usize]>;
+
 /// A key and its document as the sorter holds them, with the document's
 /// position in the input (`$bucketAuto` writes it into each record).
-type Held = (Vec<Bson>, Document, i64);
+type Held = (Vec<Bson>, Body, i64);
 
 fn io_error(path: &std::path::Path, e: spill_file::Error) -> Fallback {
     Fallback::mongo(
@@ -224,14 +250,16 @@ struct Run {
     arity: usize,
     /// Each record's place in the sort's input, in the order written: not
     /// in the file, which holds what mongod's does, but kept so a caller
-    /// can carry what it keeps beside each document through the sort.
-    positions: Vec<i64>,
-    /// An SBE sort's row slots ([`sbe_slots`]), and each record's kept
-    /// fields as places in them, in the order its document held them: the
-    /// row holds the values in its slots' order, and the document comes
-    /// back as it went in.
+    /// can carry what it keeps beside each document through the sort. Not
+    /// kept by a sort that packs what it holds.
+    positions: Option<Vec<i64>>,
+    /// An SBE sort's row slots ([`sbe_slots`]), and the records' kept
+    /// fields as places in them, in the order their documents held them,
+    /// each with how many records in a row have it: the row holds the
+    /// values in its slots' order, and the document comes back as it went
+    /// in.
     slots: Option<Vec<String>>,
-    orders: Vec<Vec<usize>>,
+    orders: Vec<(usize, Fields)>,
 }
 
 impl Drop for Run {
@@ -249,17 +277,19 @@ impl Drop for Run {
 
 /// The document as the sort keeps it: only the fields mongod's dependency
 /// analysis leaves it, and those a stage before it added.
-fn kept(doc: &Document, sizing: &Sizing) -> Document {
+fn kept<'d>(doc: &'d Document, sizing: &Sizing) -> std::borrow::Cow<'d, Document> {
     if sizing.fields.is_none() {
-        return doc.clone();
+        return std::borrow::Cow::Borrowed(doc);
     }
-    doc.iter()
-        .filter(|(k, _)| {
-            sizing.fields.is_none_or(|f| f.contains(k.as_str()))
-                || sizing.added.is_some_and(|a| a.contains(k.as_str()))
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+    std::borrow::Cow::Owned(
+        doc.iter()
+            .filter(|(k, _)| {
+                sizing.fields.is_none_or(|f| f.contains(k.as_str()))
+                    || sizing.added.is_some_and(|a| a.contains(k.as_str()))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    )
 }
 
 /// The values of the named slots an SBE sort's whole-document row holds
@@ -292,19 +322,44 @@ fn sbe_slots(sizing: &Sizing) -> Option<Vec<String>> {
 
 /// One record as this sorter's mongod counterpart serializes it: the key
 /// as a `Value` (an array of them for a compound sort), then the document
-/// as that sorter keeps it -- the query layer's as BSON, a pipeline
-/// `$sort`'s as a `Document`, `$bucketAuto`'s inside the `{output,
-/// generatedSortKey}` document it sorts. SBE's sorter sorts rows: the key's
-/// values, then the kept fields' in `slots` (RM-506).
+/// as that sorter keeps it ([`write_body`]).
 fn write_record(
-    (keys, d, pos): &Held,
+    (keys, body, pos): &Held,
     sizing: &Sizing,
     slots: Option<&[String]>,
     out: &mut Vec<u8>,
 ) -> Result<(), spill_file::Error> {
     if sizing.source == SortSource::Sbe {
         spill_file::write_sbe_row(&keys.iter().map(Some).collect::<Vec<_>>(), out)?;
-        return match slots {
+    } else {
+        match keys.as_slice() {
+            [one] => spill_file::write_value(one, out)?,
+            many => spill_file::write_value(&Bson::Array(many.to_vec()), out)?,
+        }
+    }
+    write_body(body, *pos, sizing, slots, out)
+}
+
+/// The document of a record -- the query layer's as BSON, a pipeline
+/// `$sort`'s as a `Document`, `$bucketAuto`'s inside the `{output,
+/// generatedSortKey}` document it sorts. SBE's sorter sorts rows: the key's
+/// values, then the kept fields' in `slots` (RM-506).
+fn write_body(
+    body: &Body,
+    pos: i64,
+    sizing: &Sizing,
+    slots: Option<&[String]>,
+    out: &mut Vec<u8>,
+) -> Result<(), spill_file::Error> {
+    let d = match body {
+        Body::Raw(bytes) | Body::Packed(bytes, _) => {
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        Body::Doc(d) => d,
+    };
+    match sizing.source {
+        SortSource::Sbe => match slots {
             Some(names) => {
                 spill_file::write_sbe_row(&names.iter().map(|n| d.get(n)).collect::<Vec<_>>(), out)
             }
@@ -316,17 +371,10 @@ fn write_record(
                 row.extend(sizing.beside.into_iter().flatten().map(|n| d.get(n)));
                 spill_file::write_sbe_row(&row, out)
             }
-        };
-    }
-    match keys.as_slice() {
-        [one] => spill_file::write_value(one, out)?,
-        many => spill_file::write_value(&Bson::Array(many.to_vec()), out)?,
-    }
-    match sizing.source {
+        },
         SortSource::QueryLayer => spill_file::write_bson(d, out),
-        SortSource::Sbe => unreachable!("an SBE row is written above"),
         SortSource::BucketAuto => spill_file::write_document(
-            &doc! { "output": kept(d, sizing), "generatedSortKey": *pos },
+            &doc! { "output": kept(d, sizing).into_owned(), "generatedSortKey": pos },
             out,
         ),
         SortSource::Stored | SortSource::Modified | SortSource::Unwound => {
@@ -345,68 +393,67 @@ fn write_record(
     }
 }
 
+/// A record [`write_record`] wrote. `sbe`: an SBE row's slots, and this
+/// record's fields as places in them, in its order. `raw`: a query layer's
+/// document, or a working-set member, is wanted as its bytes.
 fn read_record(
     at: &mut spill_file::Cursor,
     arity: usize,
     source: SortSource,
     sbe: Option<(&[String], &[usize])>,
-) -> Result<Held, spill_file::Error> {
-    if source == SortSource::Sbe {
-        return read_sbe_record(at, arity, sbe);
-    }
-    let key = spill_file::read_value(at)?;
-    let keys = match (arity, key) {
-        (1, k) => vec![k],
-        (_, Bson::Array(k)) if k.len() == arity => k,
-        _ => {
-            return Err(spill_file::Error {
-                what: "read",
-                detail: "a record whose key is not the sort's".into(),
-            })
-        }
-    };
-    let (d, pos) = match source {
-        SortSource::QueryLayer => (spill_file::read_bson(at)?, 0),
-        SortSource::Sbe => unreachable!("an SBE row is read above"),
-        SortSource::BucketAuto => {
-            let mut w = spill_file::read_document(at)?;
-            match (w.remove("output"), w.remove("generatedSortKey")) {
-                (Some(Bson::Document(d)), Some(Bson::Int64(pos))) => (d, pos),
-                _ => {
-                    return Err(spill_file::Error {
-                        what: "read",
-                        detail: "a $bucketAuto record without its document".into(),
-                    })
-                }
-            }
-        }
-        SortSource::Stored | SortSource::Modified | SortSource::Unwound => {
-            (spill_file::read_document(at)?, 0)
-        }
-        SortSource::Member => (member_doc(spill_file::read_member(at)?), 0),
-    };
-    Ok((keys, d, pos))
-}
-
-/// The record a [`write_record`] wrote for an SBE sort: `sbe` holds the
-/// row's slots and this record's fields as places in them, in its order.
-fn read_sbe_record(
-    at: &mut spill_file::Cursor,
-    arity: usize,
-    sbe: Option<(&[String], &[usize])>,
-) -> Result<Held, spill_file::Error> {
+    raw: bool,
+) -> Result<(Vec<Bson>, Body), spill_file::Error> {
     let bad = |detail: &str| spill_file::Error {
         what: "read",
         detail: detail.into(),
     };
-    let keys = spill_file::read_sbe_row(at)?
-        .into_iter()
-        .collect::<Option<Vec<Bson>>>()
-        .filter(|k| k.len() == arity)
-        .ok_or_else(|| bad("a record whose key is not the sort's"))?;
-    let mut values = spill_file::read_sbe_row(at)?;
-    let d = match sbe {
-        Some((names, order)) => {
+    let keys = if source == SortSource::Sbe {
+        spill_file::read_sbe_row(at)?
+            .into_iter()
+            .collect::<Option<Vec<Bson>>>()
+            .filter(|k| k.len() == arity)
+    } else {
+        match (arity, spill_file::read_value(at)?) {
+            (1, k) => Some(vec![k]),
+            (_, Bson::Array(k)) if k.len() == arity => Some(k),
+            _ => None,
+        }
+    }
+    .ok_or_else(|| bad("a record whose key is not the sort's"))?;
+    if raw {
+        match source {
+            SortSource::QueryLayer => {
+                return Ok((keys, Body::Raw(spill_file::read_bson_bytes(at)?)));
+            }
+            SortSource::Member => return Ok((keys, Body::Raw(spill_file::read_member(at)?))),
+            _ => {}
+        }
+    }
+    Ok((keys, Body::Doc(read_body(at, source, sbe)?)))
+}
+
+/// The document a [`write_body`] wrote.
+fn read_body(
+    at: &mut spill_file::Cursor,
+    source: SortSource,
+    sbe: Option<(&[String], &[usize])>,
+) -> Result<Document, spill_file::Error> {
+    let bad = |detail: &str| spill_file::Error {
+        what: "read",
+        detail: detail.into(),
+    };
+    match source {
+        SortSource::QueryLayer => spill_file::read_bson(at),
+        SortSource::Sbe => {
+            let mut values = spill_file::read_sbe_row(at)?;
+            let Some((names, order)) = sbe else {
+                // The document's slot comes first; the named slots beside it
+                // hold copies of its own fields.
+                return match values.into_iter().next() {
+                    Some(Some(Bson::Document(d))) => Ok(d),
+                    _ => Err(bad("a row without its document")),
+                };
+            };
             if values.len() != names.len() {
                 return Err(bad("a row that is not the sort's"));
             }
@@ -416,16 +463,24 @@ fn read_sbe_record(
                     d.insert(names[i].clone(), v);
                 }
             }
-            d
+            Ok(d)
         }
-        // The document's slot comes first; the named slots beside it hold
-        // copies of its own fields.
-        None => match values.into_iter().next() {
-            Some(Some(Bson::Document(d))) => d,
-            _ => return Err(bad("a row without its document")),
+        SortSource::BucketAuto => match spill_file::read_document(at)?.remove("output") {
+            Some(Bson::Document(d)) => Ok(d),
+            _ => Err(bad("a $bucketAuto record without its document")),
         },
-    };
-    Ok((keys, d, 0))
+        SortSource::Stored | SortSource::Modified | SortSource::Unwound => {
+            spill_file::read_document(at)
+        }
+        SortSource::Member => Ok(member_doc(spill_file::read_member(at)?)),
+    }
+}
+
+/// The fields of `d` as places in an SBE row's `names`, in its order.
+fn fields_of(d: &Document, names: &[String]) -> Vec<usize> {
+    d.keys()
+        .filter_map(|k| names.binary_search(k).ok())
+        .collect()
 }
 
 /// `NoLimitSorter::sort`: what the sorter holds, in the order it came,
@@ -513,8 +568,8 @@ pub fn top_k_order(n: usize, k: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -
     data
 }
 
-/// Write sorted `items` as a run, counted as one spill.
-fn write_run(items: impl Iterator<Item = Held>, sizing: &Sizing) -> R<Run> {
+/// Write what `next` gives, sorted, as a run, counted as one spill.
+fn write_run(mut next: impl FnMut() -> R<Option<Held>>, sizing: &Sizing, pack: bool) -> R<Run> {
     let bucket_auto = sizing.source == SortSource::BucketAuto;
     let dir = memlimit::spill_dir();
     std::fs::create_dir_all(&dir).map_err(|e| {
@@ -537,22 +592,27 @@ fn write_run(items: impl Iterator<Item = Held>, sizing: &Sizing) -> R<Run> {
         path: path.clone(),
         records: 0,
         arity: 1,
-        positions: Vec::new(),
+        positions: (!pack).then(Vec::new),
         slots: (sizing.source == SortSource::Sbe)
             .then(|| sbe_slots(sizing))
             .flatten(),
         orders: Vec::new(),
     };
-    for item in items {
+    while let Some(item) = next()? {
         run.arity = item.0.len();
-        run.positions.push(item.2);
+        if let Some(positions) = &mut run.positions {
+            positions.push(item.2);
+        }
         if let Some(names) = &run.slots {
-            run.orders.push(
-                item.1
-                    .keys()
-                    .filter_map(|k| names.binary_search(k).ok())
-                    .collect(),
-            );
+            let order = match &item.1 {
+                Body::Packed(_, Some(order)) => order.clone(),
+                Body::Doc(d) => fields_of(d, names).into(),
+                Body::Raw(_) | Body::Packed(_, None) => Fields::from([]),
+            };
+            match run.orders.last_mut() {
+                Some((n, last)) if *last == order => *n += 1,
+                _ => run.orders.push((1, order)),
+            }
         }
         write_record(&item, sizing, run.slots.as_deref(), out.buffer())
             .map_err(|e| io_error(&path, e))?;
@@ -578,92 +638,110 @@ fn write_run(items: impl Iterator<Item = Held>, sizing: &Sizing) -> R<Run> {
     Ok(run)
 }
 
-/// A run being read back.
-struct Reader<'a> {
+/// A run being read back; its file goes with it.
+struct Reader {
     input: spill_file::Reader,
-    path: PathBuf,
-    positions: std::slice::Iter<'a, i64>,
-    slots: Option<&'a [String]>,
-    orders: std::slice::Iter<'a, Vec<usize>>,
-    arity: usize,
+    run: Run,
+    read: usize,
+    /// Where the records are in the run's `orders`: the entry, and how many
+    /// of its records were read.
+    order: (usize, usize),
     source: SortSource,
 }
 
-impl<'a> Reader<'a> {
-    fn open(run: &'a Run, source: SortSource) -> R<Reader<'a>> {
+impl Reader {
+    fn open(run: Run, source: SortSource) -> R<Reader> {
         Ok(Reader {
             input: spill_file::Reader::open(&run.path).map_err(|e| io_error(&run.path, e))?,
-            path: run.path.clone(),
-            positions: run.positions.iter(),
-            slots: run.slots.as_deref(),
-            orders: run.orders.iter(),
-            arity: run.arity,
+            run,
+            read: 0,
+            order: (0, 0),
             source,
         })
     }
 
     fn next(&mut self) -> R<Option<Held>> {
-        let Some(&pos) = self.positions.next() else {
+        if self.read == self.run.records {
             return Ok(None);
-        };
-        let (arity, source) = (self.arity, self.source);
-        let sbe = match self.slots {
+        }
+        let pos = self.run.positions.as_ref().map_or(0, |p| p[self.read]);
+        self.read += 1;
+        let sbe = match &self.run.slots {
             Some(names) => {
-                let order = self.orders.next().ok_or_else(|| {
+                let (n, order) = self.run.orders.get(self.order.0).ok_or_else(|| {
                     io_error(
-                        &self.path,
+                        &self.run.path,
                         spill_file::Error {
                             what: "read",
                             detail: "a record without its fields' order".into(),
                         },
                     )
                 })?;
-                Some((names, order.as_slice()))
+                self.order.1 += 1;
+                if self.order.1 == *n {
+                    self.order = (self.order.0 + 1, 0);
+                }
+                Some((names.as_slice(), &order[..]))
             }
             None => None,
         };
-        let (keys, d, _) = self
+        let (arity, source) = (self.run.arity, self.source);
+        let raw = self.run.positions.is_none();
+        let (keys, body) = self
             .input
-            .record(|at| read_record(at, arity, source, sbe))
-            .map_err(|e| io_error(&self.path, e))?;
-        Ok(Some((keys, d, pos)))
+            .record(|at| read_record(at, arity, source, sbe, raw))
+            .map_err(|e| io_error(&self.run.path, e))?;
+        Ok(Some((keys, body, pos)))
     }
 }
 
-/// Merge `runs` (in order) into one stream, equal keys in run order.
-fn merge_runs(
-    runs: &[Run],
-    source: SortSource,
-    cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering,
-    mut emit: impl FnMut(Held) -> R<()>,
-) -> R<()> {
-    let mut readers = runs
-        .iter()
-        .map(|r| Reader::open(r, source))
-        .collect::<R<Vec<_>>>()?;
-    let mut heads = Vec::with_capacity(readers.len());
-    for r in readers.iter_mut() {
-        heads.push(r.next()?);
+/// Runs (in order) merged into one stream, equal keys in run order.
+struct Merge {
+    readers: Vec<Reader>,
+    heads: Vec<Option<Held>>,
+    /// How many are still to come out of it, for a sort with a limit, whose
+    /// merge iterator stops there.
+    left: Option<usize>,
+}
+
+impl Merge {
+    fn of(runs: Vec<Run>, source: SortSource, limit: Option<usize>) -> R<Merge> {
+        let mut readers = runs
+            .into_iter()
+            .map(|r| Reader::open(r, source))
+            .collect::<R<Vec<_>>>()?;
+        let mut heads = Vec::with_capacity(readers.len());
+        for r in readers.iter_mut() {
+            heads.push(r.next()?);
+        }
+        Ok(Merge {
+            readers,
+            heads,
+            left: limit,
+        })
     }
-    loop {
+
+    fn next(&mut self, cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering) -> R<Option<Held>> {
         crate::deadline::check()?;
-        let mut least: Option<usize> = None;
-        for (i, h) in heads.iter().enumerate() {
+        if self.left == Some(0) {
+            return Ok(None);
+        }
+        let mut least: Option<(usize, &[Bson])> = None;
+        for (i, h) in self.heads.iter().enumerate() {
             let Some((k, _, _)) = h else { continue };
-            match least {
-                None => least = Some(i),
-                Some(l) => {
-                    let (lk, _, _) = heads[l].as_ref().expect("a head");
-                    if cmp(k, lk) == Ordering::Less {
-                        least = Some(i);
-                    }
-                }
+            if least.is_none_or(|(_, lk)| cmp(k, lk) == Ordering::Less) {
+                least = Some((i, k));
             }
         }
-        let Some(i) = least else { return Ok(()) };
-        let item = heads[i].take().expect("a head");
-        heads[i] = readers[i].next()?;
-        emit(item)?;
+        let Some((i, _)) = least else {
+            return Ok(None);
+        };
+        let item = self.heads[i].take();
+        self.heads[i] = self.readers[i].next()?;
+        if let Some(left) = &mut self.left {
+            *left -= 1;
+        }
+        Ok(item)
     }
 }
 
@@ -680,23 +758,22 @@ fn merge_spills(
     cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering,
     sizing: &Sizing,
     limit: Option<usize>,
+    pack: bool,
 ) -> R<Vec<Run>> {
     let target = target.max(1);
     let mut runs = runs;
     while runs.len() > target {
+        let mut left = runs.into_iter();
         let mut next = Vec::new();
-        for chunk in runs.chunks(parallel) {
-            let mut merged: Vec<Held> = Vec::new();
+        loop {
+            let chunk: Vec<Run> = left.by_ref().take(parallel).collect();
+            if chunk.is_empty() {
+                break;
+            }
             // Read the chunk through a writer of its own: mongod writes each
             // merged chunk as a run, a single run included.
-            merge_runs(chunk, sizing.source, cmp, |item| {
-                merged.push(item);
-                Ok(())
-            })?;
-            if let Some(k) = limit {
-                merged.truncate(k);
-            }
-            next.push(write_run(merged.into_iter(), sizing)?);
+            let mut merge = Merge::of(chunk, sizing.source, limit)?;
+            next.push(write_run(|| merge.next(cmp), sizing, pack)?);
         }
         runs = next;
     }
@@ -745,6 +822,7 @@ struct TopK<'a> {
     sorted: usize,
     /// What it held at each spill while taking its input (SBE's count).
     spilled: usize,
+    pack: bool,
 }
 
 impl<'a> TopK<'a> {
@@ -755,6 +833,7 @@ impl<'a> TopK<'a> {
         effective: usize,
         iterators: usize,
         parallel: usize,
+        pack: bool,
     ) -> Self {
         TopK {
             k,
@@ -774,6 +853,7 @@ impl<'a> TopK<'a> {
             median_count: 0,
             sorted: 0,
             spilled: 0,
+            pack,
         }
     }
 
@@ -793,7 +873,7 @@ impl<'a> TopK<'a> {
             if self.cutoff.as_ref().is_some_and(|c| !self.less(&item.0, c)) {
                 return Ok(());
             }
-            self.data.push((item, size));
+            self.data.push((self.held(item)?, size));
             self.used += size;
             self.sorted += size;
             if self.data.len() == self.k {
@@ -817,7 +897,7 @@ impl<'a> TopK<'a> {
             let worst = self.data[slot].1;
             self.used = self.used + size - worst;
             self.sorted = self.sorted + size - worst;
-            self.data[slot] = (item, size);
+            self.data[slot] = (self.held(item)?, size);
             let data = &self.data;
             heap::push(&mut self.heap, &|a: &usize, b: &usize| {
                 cmp(&data[*a].0 .0, &data[*b].0 .0) == Ordering::Less
@@ -828,6 +908,15 @@ impl<'a> TopK<'a> {
             self.spill()?;
         }
         Ok(())
+    }
+
+    /// `item` as this holds it.
+    fn held(&self, item: Held) -> R<Held> {
+        if self.pack {
+            packed(item, self.sizing, None)
+        } else {
+            Ok(item)
+        }
     }
 
     /// `TopKSorter::sort`: `std::sort_heap` over a heap of `k`, and
@@ -898,13 +987,16 @@ impl<'a> TopK<'a> {
             return Ok(());
         }
         if !memlimit::disk_allowed() {
-            return Err(refused(self.sizing.budget));
+            return Err(refused(self.sizing.budget, true));
         }
         self.sort();
         self.update_cutoff();
-        let held = std::mem::take(&mut self.data);
-        self.runs
-            .push(write_run(held.into_iter().map(|(h, _)| h), self.sizing)?);
+        let mut held = std::mem::take(&mut self.data).into_iter();
+        self.runs.push(write_run(
+            || Ok(held.next().map(|(h, _)| h)),
+            self.sizing,
+            self.pack,
+        )?);
         self.used = 0;
         if self.runs.len() >= self.iterators {
             let all = std::mem::take(&mut self.runs);
@@ -915,15 +1007,17 @@ impl<'a> TopK<'a> {
                 self.cmp,
                 self.sizing,
                 Some(self.k),
+                self.pack,
             )?;
         }
         Ok(())
     }
 
-    fn done(mut self) -> R<Vec<Held>> {
+    fn done(mut self) -> R<Out> {
         if self.runs.is_empty() {
             self.sort();
-            return Ok(self.data.into_iter().map(|(h, _)| h).collect());
+            let held: Vec<Held> = self.data.into_iter().map(|(h, _)| h).collect();
+            return Ok(Out::Held(held.into_iter()));
         }
         self.spill()?;
         let runs = std::mem::take(&mut self.runs);
@@ -934,15 +1028,301 @@ impl<'a> TopK<'a> {
             self.cmp,
             self.sizing,
             Some(self.k),
+            self.pack,
         )?;
-        let mut out = Vec::with_capacity(self.k);
-        merge_runs(&runs, self.sizing.source, self.cmp, |item| {
-            if out.len() < self.k {
-                out.push(item);
-            }
-            Ok(())
+        Merge::of(runs, self.sizing.source, Some(self.k)).map(Out::Merged)
+    }
+}
+
+/// `item` with its document as a record holds it. `last`: the fields of the
+/// item before it, which most share.
+fn packed(item: Held, sizing: &Sizing, last: Option<&mut Option<Fields>>) -> R<Held> {
+    let (keys, body, pos) = item;
+    let Body::Doc(d) = &body else {
+        return Ok((keys, body, pos));
+    };
+    let slots = (sizing.source == SortSource::Sbe)
+        .then(|| sbe_slots(sizing))
+        .flatten();
+    let mut bytes = Vec::new();
+    write_body(&body, pos, sizing, slots.as_deref(), &mut bytes)
+        .map_err(|e| Fallback::mongo(1, format!("the sort could not {}: {}", e.what, e.detail)))?;
+    bytes.shrink_to_fit();
+    if matches!(sizing.source, SortSource::QueryLayer | SortSource::Member) {
+        return Ok((keys, Body::Raw(bytes), pos));
+    }
+    let order = slots.map(|names| {
+        let order = fields_of(d, &names);
+        match last {
+            Some(Some(l)) if l[..] == order[..] => l.clone(),
+            Some(l) => l.insert(order.into()).clone(),
+            None => order.into(),
+        }
+    });
+    Ok((keys, Body::Packed(bytes, order), pos))
+}
+
+/// A sort's documents in their order: held, or merged from its runs as they
+/// are asked for. What it left on disk goes with it.
+enum Out {
+    Held(std::vec::IntoIter<Held>),
+    Merged(Merge),
+}
+
+/// What a [`Sorter`] sorted, handed out one at a time.
+pub struct Sorted {
+    out: Out,
+    source: SortSource,
+    slots: Option<Vec<String>>,
+}
+
+impl Sorted {
+    /// The next document, its key and its place in the sort's input (0 of a
+    /// sort that packs). `cmp`: the sort's own.
+    pub fn next(
+        &mut self,
+        cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering,
+    ) -> R<Option<(Vec<Bson>, Body, i64)>> {
+        let item = match &mut self.out {
+            Out::Held(held) => held.next(),
+            Out::Merged(merge) => merge.next(cmp)?,
+        };
+        let Some((keys, Body::Packed(bytes, order), pos)) = item else {
+            return Ok(item);
+        };
+        let sbe = self.slots.as_deref().zip(order.as_deref());
+        let d = read_body(&mut spill_file::Cursor::new(&bytes), self.source, sbe).map_err(|e| {
+            Fallback::mongo(1, format!("the sort could not {}: {}", e.what, e.detail))
         })?;
-        Ok(out)
+        Ok(Some((keys, Body::Doc(d), pos)))
+    }
+}
+
+/// What a sorter holds until its input ends.
+enum Hold<'a> {
+    /// A limit of one never goes near its budget. Its sorter (sorter.cpp's
+    /// `LimitOneSorter`) counts the keys it saw but no bytes: mongod 8.2.11
+    /// reports `totalDataSizeSorted: 0` for it (RM-374).
+    One(usize, Option<Held>),
+    Top(Box<TopK<'a>>),
+    All {
+        held: Vec<Held>,
+        runs: Vec<Run>,
+        used: usize,
+        total: usize,
+        spilled: usize,
+        last: Option<Fields>,
+    },
+}
+
+/// A blocking sort that takes its documents one at a time, held to
+/// `sizing.budget`: spilled to disk when the command allows it, refused
+/// (292) when it does not. `limit`: a `$limit` mongod folds into the sort,
+/// which then keeps only that many, as its top-k sorter ([`TopK`]) does.
+pub struct Sorter<'a> {
+    cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
+    sizing: &'a Sizing<'a>,
+    effective: usize,
+    iterators: usize,
+    parallel: usize,
+    pack: bool,
+    n: i64,
+    hold: Hold<'a>,
+}
+
+/// How much a sort or a `$group` holds, by its own count, before it gives
+/// what it holds to the disk because the process is short of memory.
+pub(crate) const WORTH_SPILLING: usize = 4 << 20;
+
+impl<'a> Sorter<'a> {
+    pub fn new(
+        cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
+        sizing: &'a Sizing<'a>,
+        limit: Option<usize>,
+    ) -> Self {
+        Self::with(cmp, sizing, limit, false)
+    }
+
+    /// A sorter for an input that may be of any size: it holds each document
+    /// as its run would, so that what it counts is near what it takes, and
+    /// keeps nothing of a document it has written.
+    pub fn packing(
+        cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
+        sizing: &'a Sizing<'a>,
+        limit: Option<usize>,
+    ) -> Self {
+        Self::with(cmp, sizing, limit, true)
+    }
+
+    fn with(
+        cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
+        sizing: &'a Sizing<'a>,
+        limit: Option<usize>,
+        pack: bool,
+    ) -> Self {
+        let iterator = sizing.source.file_iterator();
+        let reserve = reserved(sizing.budget, iterator);
+        let effective = sizing.budget.saturating_sub(reserve);
+        let iterators = (reserve / iterator).max(1);
+        let parallel = (sizing.budget / SORTED_FILE_BUFFER).max(2);
+        Sorter {
+            cmp,
+            sizing,
+            effective,
+            iterators,
+            parallel,
+            pack,
+            n: 0,
+            hold: match limit {
+                Some(k) if k <= 1 => Hold::One(k, None),
+                Some(k) => Hold::Top(Box::new(TopK::new(
+                    k, cmp, sizing, effective, iterators, parallel, pack,
+                ))),
+                None => Hold::All {
+                    held: Vec::new(),
+                    runs: Vec::new(),
+                    used: 0,
+                    total: 0,
+                    spilled: 0,
+                    last: None,
+                },
+            },
+        }
+    }
+
+    /// Take the next document. `size`: what it counts, its key aside, when
+    /// that is not read off it.
+    pub fn add(&mut self, key: Vec<Bson>, body: Body, size: Option<usize>) -> R<()> {
+        let item = (key, body, self.n);
+        self.n += 1;
+        if let Hold::One(k, best) = &mut self.hold {
+            let better = best
+                .as_ref()
+                .is_none_or(|b| (self.cmp)(&item.0, &b.0) == Ordering::Less);
+            if *k == 1 && better {
+                *best = Some(item);
+            }
+            return Ok(());
+        }
+        crate::deadline::check()?;
+        let size = sized_key(&item.0, self.sizing.source)
+            + size.unwrap_or_else(|| match &item.1 {
+                Body::Doc(d) => doc_size(d, self.sizing),
+                Body::Raw(b) | Body::Packed(b, _) => b.len() + self.sizing.source.overhead(),
+            });
+        let sizing = self.sizing;
+        match &mut self.hold {
+            Hold::One(..) => Ok(()),
+            Hold::Top(top) => {
+                top.add(item, size)?;
+                if self.pack && memlimit::spill_for_memory(top.used, size) {
+                    top.spill()?;
+                }
+                Ok(())
+            }
+            Hold::All {
+                held,
+                used,
+                total,
+                spilled,
+                last,
+                ..
+            } => {
+                *used += size;
+                *total += size;
+                held.push(if self.pack {
+                    packed(item, sizing, Some(last))?
+                } else {
+                    item
+                });
+                if *used > self.effective || (self.pack && memlimit::spill_for_memory(*used, size))
+                {
+                    *spilled += *used;
+                    *used = 0;
+                    self.spill()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Write what an unlimited sort holds as a run.
+    fn spill(&mut self) -> R<()> {
+        let Hold::All { held, runs, .. } = &mut self.hold else {
+            return Ok(());
+        };
+        if held.is_empty() {
+            return Ok(());
+        }
+        if !memlimit::disk_allowed() {
+            return Err(refused(self.sizing.budget, false));
+        }
+        sort_held(held, self.cmp);
+        let mut taken = std::mem::take(held).into_iter();
+        runs.push(write_run(|| Ok(taken.next()), self.sizing, self.pack)?);
+        if runs.len() >= self.iterators {
+            *runs = merge_spills(
+                std::mem::take(runs),
+                self.iterators / 2,
+                self.parallel,
+                self.cmp,
+                self.sizing,
+                None,
+                self.pack,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The end of the input: what was counted is recorded, and the documents
+    /// come out of what this returns.
+    pub fn finish(mut self) -> R<Sorted> {
+        // mongod 8.2.11's slot-based sort adds its bytes to the counters only
+        // as it spills while taking its input: what it held at each such
+        // spill. Its last run, written when the input ends, and a sort that
+        // never spills, add none (RM-398).
+        let sbe = self.sizing.source == SortSource::Sbe;
+        let bytes = match &self.hold {
+            Hold::One(..) => 0,
+            Hold::Top(top) if sbe => top.spilled,
+            Hold::Top(top) => top.sorted,
+            Hold::All { spilled, .. } if sbe => *spilled,
+            Hold::All { total, .. } => *total,
+        };
+        if self.sizing.source != SortSource::BucketAuto {
+            memlimit::record_sort(self.n, bytes as i64);
+        }
+        if matches!(&self.hold, Hold::All { runs, .. } if !runs.is_empty()) {
+            self.spill()?;
+        }
+        let source = self.sizing.source;
+        let out = match self.hold {
+            Hold::One(_, best) => Out::Held(best.into_iter().collect::<Vec<_>>().into_iter()),
+            Hold::Top(top) => top.done()?,
+            Hold::All { mut held, runs, .. } if runs.is_empty() => {
+                sort_held(&mut held, self.cmp);
+                Out::Held(held.into_iter())
+            }
+            Hold::All { runs, .. } => {
+                let runs = merge_spills(
+                    runs,
+                    self.parallel,
+                    self.parallel,
+                    self.cmp,
+                    self.sizing,
+                    None,
+                    self.pack,
+                )?;
+                Out::Merged(Merge::of(runs, source, None)?)
+            }
+        };
+        Ok(Sorted {
+            out,
+            source,
+            slots: (source == SortSource::Sbe)
+                .then(|| sbe_slots(self.sizing))
+                .flatten(),
+        })
     }
 }
 
@@ -981,106 +1361,20 @@ fn sort_items(
     cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering,
     sizing: &Sizing,
     limit: Option<usize>,
-) -> R<Vec<Held>> {
-    let budget = sizing.budget;
-    let reserve = reserved(budget, sizing.source.file_iterator());
-    let effective = budget.saturating_sub(reserve);
-    let size = |(k, d, pos): &Held| {
-        sized_key(k, sizing.source)
-            + match sizing.sizes {
-                Some(sizes) => sizes[*pos as usize],
-                None => doc_size(d, sizing),
-            }
-    };
-    let items = items
-        .into_iter()
-        .enumerate()
-        .map(|(i, (k, d))| (k, d, i as i64));
-    let n = items.len() as i64;
-    let bucket_auto = sizing.source == SortSource::BucketAuto;
-    // mongod 8.2.11's slot-based sort adds its bytes to the counters only
-    // as it spills while taking its input: what it held at each such spill.
-    // Its last run, written when the input ends, and a sort that never
-    // spills, add none (RM-398).
-    let sbe = sizing.source == SortSource::Sbe;
-    let record = |bytes: usize| {
-        if !bucket_auto {
-            memlimit::record_sort(n, bytes as i64);
-        }
-    };
-
-    let iterators = (reserve / sizing.source.file_iterator()).max(1);
-    let parallel = (budget / SORTED_FILE_BUFFER).max(2);
-
-    match limit {
-        Some(k) if k <= 1 => {
-            // A limit of one never goes near its budget. Its sorter
-            // (sorter.cpp's `LimitOneSorter`) counts the keys it saw but no
-            // bytes: mongod 8.2.11 reports `totalDataSizeSorted: 0` for it
-            // (RM-374).
-            let mut items: Vec<Held> = items.collect();
-            items.sort_by(|a, b| cmp(&a.0, &b.0));
-            items.truncate(k);
-            record(0);
-            return Ok(items);
-        }
-        Some(k) => {
-            let mut top = TopK::new(k, cmp, sizing, effective, iterators, parallel);
-            for item in items {
-                crate::deadline::check()?;
-                let s = size(&item);
-                top.add(item, s)?;
-            }
-            record(if sbe { top.spilled } else { top.sorted });
-            return top.done();
-        }
-        None => {}
+) -> R<Vec<(Vec<Bson>, Document, i64)>> {
+    let mut sorter = Sorter::new(cmp, sizing, limit);
+    for (at, (key, doc)) in items.into_iter().enumerate() {
+        let size = sizing.sizes.map(|sizes| sizes[at]);
+        sorter.add(key, Body::Doc(doc), size)?;
     }
-
-    let mut held: Vec<Held> = Vec::new();
-    let mut runs: Vec<Run> = Vec::new();
-    let mut used = 0usize;
-    let mut total = 0usize;
-    let mut spilled = 0usize;
-    let spill = |held: &mut Vec<Held>, runs: &mut Vec<Run>| -> R<()> {
-        if held.is_empty() {
-            return Ok(());
-        }
-        if !memlimit::disk_allowed() {
-            return Err(refused(budget));
-        }
-        sort_held(held, cmp);
-        runs.push(write_run(std::mem::take(held).into_iter(), sizing)?);
-        if runs.len() >= iterators {
-            let all = std::mem::take(runs);
-            *runs = merge_spills(all, iterators / 2, parallel, cmp, sizing, None)?;
-        }
-        Ok(())
-    };
-    for item in items {
-        crate::deadline::check()?;
-        let s = size(&item);
-        used += s;
-        total += s;
-        held.push(item);
-        if used > effective {
-            spill(&mut held, &mut runs)?;
-            spilled += used;
-            used = 0;
+    let mut sorted = sorter.finish()?;
+    let mut out = Vec::new();
+    while let Some((key, body, pos)) = sorted.next(cmp)? {
+        // One that does not pack hands out the documents it was given.
+        if let Body::Doc(d) = body {
+            out.push((key, d, pos));
         }
     }
-    record(if sbe { spilled } else { total });
-    if runs.is_empty() {
-        sort_held(&mut held, cmp);
-        return Ok(held);
-    }
-    spill(&mut held, &mut runs)?;
-    let runs = merge_spills(runs, parallel, parallel, cmp, sizing, None)?;
-    let mut out = Vec::with_capacity(n as usize);
-    merge_runs(&runs, sizing.source, cmp, |item| {
-        out.push(item);
-        Ok(())
-    })?;
     Ok(out)
 }
 

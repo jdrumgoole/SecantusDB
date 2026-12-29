@@ -25,7 +25,7 @@ pub trait SpillTables: Send + Sync {
 }
 
 /// One spill table, dropped when the value is.
-pub trait SpillTable {
+pub trait SpillTable: Send {
     /// Write `records`, each its record id and its bytes, in one
     /// transaction.
     fn insert(&mut self, records: &[(i64, Vec<u8>)]) -> Result<(), String>;

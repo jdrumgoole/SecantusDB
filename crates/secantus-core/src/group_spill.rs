@@ -656,47 +656,79 @@ impl ClassicReader {
     }
 }
 
+/// An accumulator of the `$group` whose runs are merged: its output field,
+/// its operator and its argument.
+pub(crate) type Field = (String, String, Bson);
+
+/// The groups of a `$group` that spilled, merged from its runs in key order
+/// as they are asked for. The runs go with this value.
+pub(crate) enum Merged {
+    Classic(Box<ClassicMerge>),
+    Sbe(Box<SbeMerge>),
+}
+
 /// `getNextSpilled`: the runs merged key by key, each key's states merged
 /// into fresh accumulators in run order.
-fn merge_classic(
-    mut spills: Spills,
-    accs: &[(&str, &str, &Bson)],
-    shape: &IdShape,
-    vars: &Vars,
-) -> R<Vec<Document>> {
-    let mut readers = Vec::with_capacity(spills.runs.len());
-    for run in &spills.runs {
-        let input = spill_file::Reader::open(&run.path)
-            .map_err(|e| io_error(e.what, &run.path, e.detail))?;
-        let mut reader = ClassicReader {
-            path: run.path.clone(),
-            input,
-            left: run.groups,
-            head: None,
-        };
-        reader.advance(shape, accs.len())?;
-        readers.push(reader);
+pub(crate) struct ClassicMerge {
+    readers: Vec<ClassicReader>,
+    /// The runs' files, removed when the last group came out, or when this
+    /// is dropped.
+    spills: Spills,
+    accs: Vec<Field>,
+    shape: IdShape,
+    vars: Vars,
+}
+
+impl ClassicMerge {
+    fn of(spills: Spills, accs: Vec<Field>, shape: IdShape, vars: &Vars) -> R<ClassicMerge> {
+        let mut readers = Vec::with_capacity(spills.runs.len());
+        for run in &spills.runs {
+            let input = spill_file::Reader::open(&run.path)
+                .map_err(|e| io_error(e.what, &run.path, e.detail))?;
+            let mut reader = ClassicReader {
+                path: run.path.clone(),
+                input,
+                left: run.groups,
+                head: None,
+            };
+            reader.advance(&shape, accs.len())?;
+            readers.push(reader);
+        }
+        Ok(ClassicMerge {
+            readers,
+            spills,
+            accs,
+            shape,
+            vars: vars.clone(),
+        })
     }
-    let mut out = Vec::new();
-    loop {
+
+    fn next(&mut self) -> R<Option<Document>> {
         crate::deadline::check()?;
         let mut least: Option<usize> = None;
-        for (i, r) in readers.iter().enumerate() {
+        for (i, r) in self.readers.iter().enumerate() {
             let Some((key, _)) = &r.head else { continue };
             if least.is_none_or(|l| {
-                let (lk, _) = readers[l].head.as_ref().expect("a head");
+                let (lk, _) = self.readers[l].head.as_ref().expect("a head");
                 key_cmp(key, lk).is_lt()
             }) {
                 least = Some(i);
             }
         }
-        let Some(first) = least else { break };
-        let mut merging = accs
+        let Some(first) = least else {
+            self.readers.clear();
+            for run in std::mem::take(&mut self.spills.runs) {
+                std::fs::remove_file(&run.path).map_err(|e| io_error("remove", &run.path, e))?;
+            }
+            return Ok(None);
+        };
+        let mut merging = self
+            .accs
             .iter()
-            .map(|(_, op, arg)| Merging::new(op, arg, vars))
+            .map(|(_, op, arg)| Merging::new(op, arg, &self.vars))
             .collect::<R<Vec<_>>>()?;
         let mut key: Option<Key> = None;
-        for reader in readers.iter_mut().skip(first) {
+        for reader in self.readers.iter_mut().skip(first) {
             // The least key is the first run's head; equal keys follow it in
             // run order.
             let same = match (&reader.head, &key) {
@@ -713,45 +745,47 @@ fn merge_classic(
                 crate::deadline::check_memory()?;
                 m.merge(s)?;
             }
-            reader.advance(shape, accs.len())?;
+            reader.advance(&self.shape, self.accs.len())?;
         }
-        let id = key.expect("the least head").expand(shape);
+        let id = key.expect("the least head").expand(&self.shape);
         let mut answers = Vec::new();
-        let mut paired = Vec::with_capacity(accs.len());
-        for ((field, _, _), m) in accs.iter().zip(merging) {
+        let mut paired = Vec::with_capacity(self.accs.len());
+        for ((field, _, _), m) in self.accs.iter().zip(merging) {
             let (acc, answer) = m.finish();
             if let Some(a) = answer {
-                answers.push((*field, a));
+                answers.push((field.as_str(), a));
             }
-            paired.push((*field, acc));
+            paired.push((field.as_str(), acc));
         }
         let mut d = finalize(id, paired)?;
         for (field, a) in answers {
             d.insert(field, a);
         }
-        out.push(d);
+        Ok(Some(d))
     }
-    drop(readers);
-    for run in std::mem::take(&mut spills.runs) {
-        std::fs::remove_file(&run.path).map_err(|e| io_error("remove", &run.path, e))?;
-    }
-    Ok(out)
 }
 
-/// Merge the runs into the finished groups, in key order. `accs` names each
-/// accumulator's output field, operator and argument.
-pub(crate) fn merge(
-    spills: Spills,
-    accs: &[(&str, &str, &Bson)],
-    shape: &IdShape,
-    vars: &Vars,
-) -> R<Vec<Document>> {
-    if spills.sbe {
-        let fields: Vec<&str> = accs.iter().map(|(f, _, _)| *f).collect();
-        return merge_sbe(spills, &fields);
+impl Merged {
+    /// Merge the runs into the finished groups, in key order.
+    pub(crate) fn of(spills: Spills, accs: Vec<Field>, shape: IdShape, vars: &Vars) -> R<Merged> {
+        if spills.sbe {
+            let fields = accs.into_iter().map(|(f, _, _)| f).collect();
+            return SbeMerge::of(spills, fields).map(|m| Merged::Sbe(Box::new(m)));
+        }
+        ClassicMerge::of(spills, accs, shape, vars).map(|m| Merged::Classic(Box::new(m)))
     }
-    merge_classic(spills, accs, shape, vars)
+
+    /// The next group; `None` after the last, with the runs removed.
+    pub(crate) fn next(&mut self) -> R<Option<Document>> {
+        match self {
+            Merged::Classic(m) => m.next(),
+            Merged::Sbe(m) => m.next(),
+        }
+    }
 }
+
+/// How many bytes of spilled groups one write to the spill table holds.
+const WRITTEN_AT_ONCE: usize = 4 << 20;
 
 /// SBE: write the groups as this server's own BSON records.
 fn spill_sbe(ids: Vec<Bson>, states: Vec<Vec<Acc>>, spills: &mut Spills, held: usize) -> R<()> {
@@ -765,15 +799,28 @@ fn spill_sbe(ids: Vec<Bson>, states: Vec<Vec<Acc>>, spills: &mut Spills, held: u
     }
     if let Some(table) = spills.table.as_mut() {
         let first = spills.table_runs.last().map_or(1, |(f, n)| f + *n as i64);
-        let mut records = Vec::with_capacity(order.len());
-        for i in order {
+        let count = order.len();
+        // Written as they are encoded, so the groups' memory is given back as
+        // they go and no write is larger than the engine's cache takes.
+        let (mut records, mut bytes) = (Vec::new(), 0);
+        for (at, i) in order.into_iter().enumerate() {
             let (id, accs) = groups[i].take().expect("each group is written once");
-            records.push((first + records.len() as i64, sbe_record(id, accs)?));
+            let record = sbe_record(id, accs)?;
+            bytes += record.len();
+            records.push((first + at as i64, record));
+            if bytes >= WRITTEN_AT_ONCE {
+                table
+                    .insert(&records)
+                    .map_err(|e| table_error("write", e))?;
+                records.clear();
+                bytes = 0;
+            }
         }
-        let count = records.len();
-        table
-            .insert(&records)
-            .map_err(|e| table_error("write", e))?;
+        if !records.is_empty() {
+            table
+                .insert(&records)
+                .map_err(|e| table_error("write", e))?;
+        }
         let stored = table
             .storage_size()
             .map_err(|e| table_error("measure", e))?;
@@ -928,63 +975,75 @@ impl Reader {
     }
 }
 
-/// SBE: merge its runs, each key's states folded into the first's.
-fn merge_sbe(mut spills: Spills, fields: &[&str]) -> R<Vec<Document>> {
-    let runs = std::mem::take(&mut spills.runs);
-    let mut readers = Vec::with_capacity(runs.len());
-    // Hand the paths back so the files are removed if opening one fails.
-    spills.runs = runs
-        .iter()
-        .map(|r| Run {
-            path: r.path.clone(),
-            groups: r.groups,
+/// SBE: its runs merged, each key's states folded into the first's.
+pub(crate) struct SbeMerge {
+    readers: Vec<Reader>,
+    spills: Spills,
+    fields: Vec<String>,
+}
+
+impl SbeMerge {
+    fn of(spills: Spills, fields: Vec<String>) -> R<SbeMerge> {
+        let table = spills.table.as_deref();
+        let mut readers = Vec::with_capacity(spills.runs.len() + spills.table_runs.len());
+        for run in &spills.runs {
+            let file = File::open(&run.path).map_err(|e| io_error("open", &run.path, e))?;
+            let mut reader = Reader {
+                path: run.path.clone(),
+                input: Source::File(BufReader::new(file)),
+                left: run.groups,
+                head: None,
+            };
+            reader.advance(table)?;
+            readers.push(reader);
+        }
+        for &(first, groups) in &spills.table_runs {
+            let mut reader = Reader {
+                path: PathBuf::from("the spill table"),
+                input: Source::Table(first, std::collections::VecDeque::new()),
+                left: groups,
+                head: None,
+            };
+            reader.advance(table)?;
+            readers.push(reader);
+        }
+        Ok(SbeMerge {
+            readers,
+            spills,
+            fields,
         })
-        .collect();
-    let table = spills.table.take();
-    let table_ref = table.as_deref();
-    for run in &runs {
-        let file = File::open(&run.path).map_err(|e| io_error("open", &run.path, e))?;
-        let mut reader = Reader {
-            path: run.path.clone(),
-            input: Source::File(BufReader::new(file)),
-            left: run.groups,
-            head: None,
-        };
-        reader.advance(table_ref)?;
-        readers.push(reader);
     }
-    for &(first, groups) in &spills.table_runs {
-        let mut reader = Reader {
-            path: PathBuf::from("the spill table"),
-            input: Source::Table(first, std::collections::VecDeque::new()),
-            left: groups,
-            head: None,
-        };
-        reader.advance(table_ref)?;
-        readers.push(reader);
-    }
-    let mut out = Vec::new();
-    loop {
+
+    fn next(&mut self) -> R<Option<Document>> {
         crate::deadline::check()?;
         // The least key at any head; equal keys merge in run order, which
         // is the order their documents arrived in.
         let mut least: Option<usize> = None;
-        for (i, r) in readers.iter().enumerate() {
+        for (i, r) in self.readers.iter().enumerate() {
             let Some((id, _)) = &r.head else { continue };
             match least {
                 None => least = Some(i),
                 Some(l) => {
-                    let (lid, _) = readers[l].head.as_ref().expect("a head");
+                    let (lid, _) = self.readers[l].head.as_ref().expect("a head");
                     if order::cmp(id, lid) == std::cmp::Ordering::Less {
                         least = Some(i);
                     }
                 }
             }
         }
-        let Some(first) = least else { break };
-        let key = gkey(&readers[first].head.as_ref().expect("a head").0)?;
+        let Some(first) = least else {
+            self.readers.clear();
+            if let Some(table) = self.spills.table.take() {
+                table.drop_table().map_err(|e| table_error("drop", e))?;
+            }
+            for run in std::mem::take(&mut self.spills.runs) {
+                std::fs::remove_file(&run.path).map_err(|e| io_error("remove", &run.path, e))?;
+            }
+            return Ok(None);
+        };
+        let key = gkey(&self.readers[first].head.as_ref().expect("a head").0)?;
         let mut merged: Option<(Bson, Vec<Acc>)> = None;
-        for r in readers.iter_mut() {
+        for r in self.readers.iter_mut() {
             let same = match &r.head {
                 Some((id, _)) => gkey(id)? == key,
                 None => false,
@@ -1003,19 +1062,15 @@ fn merge_sbe(mut spills: Spills, fields: &[&str]) -> R<Vec<Document>> {
                     (kept, into)
                 }
             });
-            r.advance(table_ref)?;
+            r.advance(self.spills.table.as_deref())?;
         }
         let (id, accs) = merged.expect("the least head merged");
-        out.push(finalize(id, fields.iter().copied().zip(accs).collect())?);
+        finalize(
+            id,
+            self.fields.iter().map(String::as_str).zip(accs).collect(),
+        )
+        .map(Some)
     }
-    drop(readers);
-    if let Some(table) = table {
-        table.drop_table().map_err(|e| table_error("drop", e))?;
-    }
-    for run in std::mem::take(&mut spills.runs) {
-        std::fs::remove_file(&run.path).map_err(|e| io_error("remove", &run.path, e))?;
-    }
-    Ok(out)
 }
 
 fn width_code(w: Width) -> i32 {
@@ -1539,7 +1594,7 @@ mod tests {
     /// of a missing field the missing value.
     #[test]
     fn a_classic_spill_writes_mongods_sorter_records_and_merges_them() {
-        use super::{merge, spill, IdShape, Spills};
+        use super::{spill, IdShape, Merged, Spills};
         use crate::group::{Acc, Capped, Num};
         use crate::spill_file;
 
@@ -1584,11 +1639,17 @@ mod tests {
 
         let (sum, push, first) = (bson!("$a"), bson!("$s"), bson!("$zz"));
         let accs = [
-            ("t", "$sum", &sum),
-            ("p", "$push", &push),
-            ("f", "$first", &first),
-        ];
-        let out = merge(spills, &accs, &shape, &crate::vars::Vars::new()).unwrap();
+            ("t", "$sum", sum),
+            ("p", "$push", push),
+            ("f", "$first", first),
+        ]
+        .map(|(field, op, arg)| (field.to_string(), op.to_string(), arg))
+        .to_vec();
+        let mut merged = Merged::of(spills, accs, shape, &crate::vars::Vars::new()).unwrap();
+        let mut out = Vec::new();
+        while let Some(d) = merged.next().unwrap() {
+            out.push(d);
+        }
         assert_eq!(
             out,
             vec![doc! {"_id": {"b": 2}, "t": 8, "p": ["x", "y"], "f": null}]

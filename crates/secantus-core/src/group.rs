@@ -2646,124 +2646,210 @@ fn group_memory_error(sbe: bool) -> Fallback {
     Fallback::mongo(292, msg)
 }
 
-/// Compile the accumulator specs (each must be a single-op doc) and run the
-/// group. Shared by `$group` and `$sortByCount`.
-fn run_group(
-    id_expr: &Bson,
-    accumulators: &[(String, Bson)],
-    docs: &[Document],
-    vars: &Vars,
-) -> R<Vec<Document>> {
-    // Every accumulator is parsed before any document is read.
-    expression_object_check(id_expr)?;
-    let mut compiled: Vec<Compiled> = Vec::with_capacity(accumulators.len());
-    for (field, spec) in accumulators {
-        let c = parse_accumulator(field, spec)?;
-        new_acc(c.op)?;
-        compiled.push(c);
-    }
+/// A `$group` that takes its documents one at a time.
+pub struct Grouping<'a> {
+    id_expr: &'a Bson,
+    compiled: Vec<Compiled<'a>>,
+    vars: &'a Vars,
+    index: HashMap<GKey, usize>,
+    ids: Vec<Bson>,
+    states: Vec<Vec<Acc>>,
+    /// The paths the key and the accumulators read of each document: a read
+    /// inside a document a field holds is made on the storage it shares.
+    read_paths: Vec<String>,
+    /// The input document each group began with.
+    first_of: Vec<usize>,
+    taken: usize,
+    sbe: bool,
+    budgeted: bool,
+    mem: usize,
+    /// Each accumulator's memory over every group, and its largest
+    /// (`maxAccumulatorMemoryUsageBytes`, RM-328).
+    acc_mem: Vec<usize>,
+    acc_max: Vec<usize>,
+    spills: crate::group_spill::Spills,
+    shape: crate::group_spill::IdShape,
+    sbe_check: crate::sbe_hashagg::MemoryCheck,
+    /// Its input may be of any size: it spills when the process is short of
+    /// memory too ([`memlimit::spill_for_memory`]).
+    large: bool,
+}
 
-    let mut index: HashMap<GKey, usize> = HashMap::new();
-    let mut ids: Vec<Bson> = Vec::new();
-    let mut states: Vec<Vec<Acc>> = Vec::new();
-    let mut input_stores = INPUT_STORES
-        .with(|s| s.borrow_mut().take())
-        .filter(|st| st.len() == docs.len());
-    // The paths the key and the accumulators read of each document: a read
-    // inside a document a field holds is made on the storage it shares.
-    let read_paths: Vec<String> = {
-        let mut paths = Vec::new();
-        crate::docstore::paths_read(id_expr, &mut paths);
-        for c in &compiled {
-            crate::docstore::paths_read(c.arg, &mut paths);
-        }
-        paths.retain(|p| p.contains('.'));
-        paths
-    };
-    // The input document each group began with.
-    let mut first_of: Vec<usize> = Vec::new();
-    OUTPUT_SHARED.with(|o| o.borrow_mut().clear());
-
-    // mongod's estimate of the groups held in memory: each key and each
-    // accumulator's state (RM-211). SBE never spills a group whose key is a
-    // constant -- there is only ever the one -- and checks no budget for it.
-    let sbe = crate::sbe::active();
-    let budgeted = !(sbe && crate::aggregate::is_constant_expression(id_expr, &[]));
-    let mut mem: usize = 0;
-    // Each accumulator's memory over every group, and its largest
-    // (`maxAccumulatorMemoryUsageBytes`, RM-328).
-    let mut acc_mem: Vec<usize> = vec![0; compiled.len()];
-    let mut acc_max: Vec<usize> = vec![0; compiled.len()];
-    let mut spills = crate::group_spill::Spills::default();
-    let shape = crate::group_spill::IdShape::of(id_expr);
-    // SBE checks its table as mongod's `HashAggStage` does (RM-612).
-    let specs: Vec<crate::sbe_hashagg::AccSpec> = compiled
+/// What an accumulator is to [`crate::sbe_hashagg`].
+fn sbe_specs<'a>(compiled: &[Compiled<'a>]) -> Vec<crate::sbe_hashagg::AccSpec<'a>> {
+    compiled
         .iter()
         .map(|c| crate::sbe_hashagg::AccSpec {
             op: c.op,
             arg: c.arg,
         })
-        .collect();
-    let mut sbe_check = crate::sbe_hashagg::MemoryCheck::default();
-    let sbe_spilled = |ids: &[Bson], states: &[Vec<Acc>]| -> usize {
-        ids.iter()
-            .zip(states)
-            .map(|(id, accs)| crate::sbe_hashagg::spilled_bytes(id_expr, id, &specs, accs))
-            .sum()
-    };
+        .collect()
+}
 
-    for (at, d) in docs.iter().enumerate() {
+/// A `$group` stage's `_id` and accumulators.
+fn group_parts(spec: &Bson) -> R<(&Bson, Vec<(&str, &Bson)>)> {
+    let Bson::Document(s) = spec else {
+        return Err(Fallback::Defer);
+    };
+    let Some(id_expr) = s.get("_id") else {
+        return Err(Fallback::Defer); // Python raises "requires an _id expression"
+    };
+    let accumulators = s
+        .iter()
+        .filter(|(k, _)| *k != "_id")
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    Ok((id_expr, accumulators))
+}
+
+impl<'a> Grouping<'a> {
+    /// The `$group` `spec` describes, over an input of any size: it holds no
+    /// more than its budget, and no more than the process can give it.
+    pub fn large(spec: &'a Bson, vars: &'a Vars) -> R<Self> {
+        let (id_expr, accumulators) = group_parts(spec)?;
+        let mut grouping = Self::new(id_expr, &accumulators, vars)?;
+        grouping.large = true;
+        Ok(grouping)
+    }
+
+    /// Compile the accumulator specs (each must be a single-op doc).
+    fn new(id_expr: &'a Bson, accumulators: &[(&'a str, &'a Bson)], vars: &'a Vars) -> R<Self> {
+        // Every accumulator is parsed before any document is read.
+        expression_object_check(id_expr)?;
+        let mut compiled: Vec<Compiled> = Vec::with_capacity(accumulators.len());
+        for (field, spec) in accumulators {
+            let c = parse_accumulator(field, spec)?;
+            new_acc(c.op)?;
+            compiled.push(c);
+        }
+        let read_paths: Vec<String> = {
+            let mut paths = Vec::new();
+            crate::docstore::paths_read(id_expr, &mut paths);
+            for c in &compiled {
+                crate::docstore::paths_read(c.arg, &mut paths);
+            }
+            paths.retain(|p| p.contains('.'));
+            paths
+        };
+        OUTPUT_SHARED.with(|o| o.borrow_mut().clear());
+        // mongod's estimate of the groups held in memory: each key and each
+        // accumulator's state (RM-211). SBE never spills a group whose key is
+        // a constant -- there is only ever the one -- and checks no budget
+        // for it.
+        let sbe = crate::sbe::active();
+        let budgeted = !(sbe && crate::aggregate::is_constant_expression(id_expr, &[]));
+        Ok(Grouping {
+            id_expr,
+            vars,
+            index: HashMap::new(),
+            ids: Vec::new(),
+            states: Vec::new(),
+            read_paths,
+            first_of: Vec::new(),
+            taken: 0,
+            sbe,
+            budgeted,
+            mem: 0,
+            acc_mem: vec![0; compiled.len()],
+            acc_max: vec![0; compiled.len()],
+            spills: crate::group_spill::Spills::default(),
+            shape: crate::group_spill::IdShape::of(id_expr),
+            // SBE checks its table as mongod's `HashAggStage` does (RM-612).
+            sbe_check: crate::sbe_hashagg::MemoryCheck::default(),
+            large: false,
+            compiled,
+        })
+    }
+
+    /// What a spill of the groups held now counts: SBE the records it
+    /// writes, the classic engine its memory estimate.
+    fn held(&self) -> usize {
+        if !self.sbe {
+            return self.mem;
+        }
+        let specs = sbe_specs(&self.compiled);
+        self.ids
+            .iter()
+            .zip(&self.states)
+            .map(|(id, accs)| crate::sbe_hashagg::spilled_bytes(self.id_expr, id, &specs, accs))
+            .sum()
+    }
+
+    fn spill(&mut self) -> R<()> {
+        let held = self.held();
+        crate::group_spill::spill(
+            std::mem::take(&mut self.ids),
+            std::mem::take(&mut self.states),
+            &mut self.spills,
+            held,
+            &self.shape,
+        )
+    }
+
+    /// Take the next document, stored as `store` says when the stages ahead
+    /// kept that.
+    pub fn add(&mut self, d: &Document, mut store: Option<&mut crate::docstore::Stored>) -> R<()> {
         crate::deadline::check()?;
+        let (id_expr, vars, sbe) = (self.id_expr, self.vars, self.sbe);
+        let at = self.taken;
+        self.taken += 1;
+        let before = self.mem;
         let key_val = group_key(id_expr, d, vars)?;
-        if let Some(st) = input_stores.as_mut() {
-            for path in &read_paths {
-                st[at].read_path(d, path);
+        if let Some(st) = store.as_deref_mut() {
+            for path in &self.read_paths {
+                st.read_path(d, path);
             }
         }
+        let store = store.as_deref();
         let gk = gkey(&key_val)?;
         let mut began = false;
-        let idx = match index.get(&gk) {
+        let idx = match self.index.get(&gk) {
             Some(i) => *i,
             None => {
                 began = true;
-                let i = ids.len();
-                index.insert(gk, i);
-                mem += if sbe {
+                let i = self.ids.len();
+                self.index.insert(gk, i);
+                self.mem += if sbe {
                     memlimit::sbe_size(&key_val)
                 } else {
                     classic_key_size(id_expr, &key_val)
                 };
-                ids.push(key_val);
-                first_of.push(at);
-                let mut accs = Vec::with_capacity(compiled.len());
-                for (j, c) in compiled.iter().enumerate() {
+                self.ids.push(key_val);
+                self.first_of.push(at);
+                let mut accs = Vec::with_capacity(self.compiled.len());
+                for (j, c) in self.compiled.iter().enumerate() {
                     let acc = new_acc(c.op)?;
-                    mem += acc_memory(&acc);
-                    acc_mem[j] += acc_memory(&acc);
+                    self.mem += acc_memory(&acc);
+                    self.acc_mem[j] += acc_memory(&acc);
                     accs.push(acc);
                 }
-                states.push(accs);
+                self.states.push(accs);
                 i
             }
         };
-        ROW_STORE.with(|r| *r.borrow_mut() = input_stores.as_ref().map(|st| st[at].clone()));
-        for (j, (c, acc)) in compiled.iter().zip(states[idx].iter_mut()).enumerate() {
+        ROW_STORE.with(|r| *r.borrow_mut() = store.cloned());
+        for (j, (c, acc)) in self
+            .compiled
+            .iter()
+            .zip(self.states[idx].iter_mut())
+            .enumerate()
+        {
             let before = acc_memory(acc);
             apply_acc(acc, c.arg, d, vars)?;
             // The `$first` of a whole field holds the `Value` the document
             // kept it in, which shares its storage (RM-1100).
-            let shared = match (&input_stores, began, c.op, c.arg.as_str()) {
+            let shared = match (store, began, c.op, c.arg.as_str()) {
                 (Some(st), true, "$first", _) if crate::docstore::is_root(c.arg) => {
-                    st[at].root_value().0
+                    st.root_value().0
                 }
                 (Some(st), true, "$first", Some(f)) if !f.contains('.') => {
-                    f.strip_prefix('$').map_or(0, |f| st[at].held_extra(f))
+                    f.strip_prefix('$').map_or(0, |f| st.held_extra(f))
                 }
                 _ => 0,
             };
-            mem = mem - before + acc_memory(acc) + shared;
-            acc_mem[j] = acc_mem[j] - before + acc_memory(acc) + shared;
-            acc_max[j] = acc_max[j].max(acc_mem[j]);
+            self.mem = self.mem - before + acc_memory(acc) + shared;
+            self.acc_mem[j] = self.acc_mem[j] - before + acc_memory(acc) + shared;
+            self.acc_max[j] = self.acc_max[j].max(self.acc_mem[j]);
         }
         // SBE holds its hash table to its own budget
         // (`internalQuerySlotBasedExecutionHashAggApproxMemoryUseInBytesBeforeSpill`,
@@ -2780,74 +2866,139 @@ fn run_group(
         // checkpoints it paces (`checkMemoryUsageAndSpillIfNecessary`), and
         // spills when the estimate reaches the budget.
         let over = if sbe {
-            budgeted
-                && sbe_check.should_spill(
+            let (ids, states, compiled) = (&self.ids, &self.states, &self.compiled);
+            self.budgeted
+                && self.sbe_check.should_spill(
                     ids.len(),
-                    || crate::sbe_hashagg::row_size(id_expr, &ids[idx], &specs, &states[idx]),
+                    || {
+                        crate::sbe_hashagg::row_size(
+                            id_expr,
+                            &ids[idx],
+                            &sbe_specs(compiled),
+                            &states[idx],
+                        )
+                    },
                     limit,
                 )
         } else {
-            budgeted && mem > limit
+            self.budgeted && self.mem > limit
         };
-        if over {
-            if !memlimit::disk_allowed() {
-                return Err(group_memory_error(sbe));
-            }
-            index.clear();
-            // SBE counts the records it writes; the classic engine its
-            // memory estimate.
-            let held = if sbe { sbe_spilled(&ids, &states) } else { mem };
-            crate::group_spill::spill(
-                std::mem::take(&mut ids),
-                std::mem::take(&mut states),
-                &mut spills,
-                held,
-                &shape,
-            )?;
-            mem = 0;
-            acc_mem.iter_mut().for_each(|m| *m = 0);
-            first_of.clear();
+        if over && !memlimit::disk_allowed() {
+            return Err(group_memory_error(sbe));
         }
+        let short = || {
+            self.large
+                && self.budgeted
+                && memlimit::spill_for_memory(self.mem, self.mem.saturating_sub(before))
+        };
+        if over || short() {
+            self.index.clear();
+            self.spill()?;
+            self.mem = 0;
+            self.acc_mem.iter_mut().for_each(|m| *m = 0);
+            self.first_of.clear();
+        }
+        Ok(())
     }
 
-    ROW_STORE.with(|r| *r.borrow_mut() = None);
+    /// The end of the input: the groups come out of what this returns.
+    pub fn finish(mut self) -> R<Groups> {
+        ROW_STORE.with(|r| *r.borrow_mut() = None);
+        let fields: Vec<String> = self.compiled.iter().map(|c| c.field.to_string()).collect();
+        if self.spills.is_empty() {
+            return Ok(Groups::Held {
+                groups: self.ids.into_iter().zip(self.states),
+                fields,
+            });
+        }
+        // What is still in memory is spilled too, and every group comes out
+        // of the merge, in key order.
+        self.spill()?;
+        let accs = self
+            .compiled
+            .iter()
+            .map(|c| (c.field.to_string(), c.op.to_string(), c.arg.clone()))
+            .collect();
+        crate::group_spill::Merged::of(self.spills, accs, self.shape, self.vars).map(Groups::Merged)
+    }
+}
+
+/// The groups a [`Grouping`] made, handed out one at a time.
+pub enum Groups {
+    #[doc(hidden)]
+    Held {
+        groups: std::iter::Zip<std::vec::IntoIter<Bson>, std::vec::IntoIter<Vec<Acc>>>,
+        fields: Vec<String>,
+    },
+    #[doc(hidden)]
+    Merged(crate::group_spill::Merged),
+}
+
+impl Groups {
+    /// The next group; `None` after the last. The engine the `$group` ran in
+    /// is the one it is asked in.
+    pub fn next(&mut self) -> R<Option<Document>> {
+        match self {
+            Groups::Held { groups, fields } => groups
+                .next()
+                .map(|(id, accs)| {
+                    finalize(id, fields.iter().map(String::as_str).zip(accs).collect())
+                })
+                .transpose(),
+            Groups::Merged(merged) => merged.next(),
+        }
+    }
+}
+
+/// Run a `$group` over documents that are all at hand. Shared by `$group`
+/// and `$sortByCount`.
+fn run_group(
+    id_expr: &Bson,
+    accumulators: &[(&str, &Bson)],
+    docs: &[Document],
+    vars: &Vars,
+) -> R<Vec<Document>> {
+    let mut grouping = Grouping::new(id_expr, accumulators, vars)?;
+    let mut input_stores = INPUT_STORES
+        .with(|s| s.borrow_mut().take())
+        .filter(|st| st.len() == docs.len());
+    for (at, d) in docs.iter().enumerate() {
+        grouping.add(d, input_stores.as_mut().map(|st| &mut st[at]))?;
+    }
+    let spilled = !grouping.spills.is_empty();
+    let first_of = std::mem::take(&mut grouping.first_of);
+    let acc_max = std::mem::take(&mut grouping.acc_max);
     // What each group's `$push` counted its array at, with the input's
     // storage behind it.
     let mut pushed: Vec<Vec<(String, usize)>> = Vec::new();
-    let spilled = !spills.is_empty();
-    let out = if spilled {
-        // What is still in memory is spilled too, and every group comes out
-        // of the merge, in key order.
-        let held = if sbe { sbe_spilled(&ids, &states) } else { mem };
-        crate::group_spill::spill(ids, states, &mut spills, held, &shape)?;
-        let accs: Vec<(&str, &str, &Bson)> =
-            compiled.iter().map(|c| (c.field, c.op, c.arg)).collect();
-        crate::group_spill::merge(spills, &accs, &shape, vars)?
-    } else {
-        let mut out = Vec::with_capacity(ids.len());
-        if input_stores.is_some() && !sbe {
-            pushed = states
-                .iter()
-                .map(|accs| {
-                    compiled
-                        .iter()
-                        .zip(accs)
-                        .filter_map(|(c, acc)| match acc {
-                            Acc::Push(list) => {
-                                Some((c.field.to_string(), memlimit::RC_VECTOR + list.mem))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                })
-                .collect();
-        }
-        for (id, accs) in ids.into_iter().zip(states) {
-            let paired: Vec<(&str, Acc)> = compiled.iter().map(|c| c.field).zip(accs).collect();
-            out.push(finalize(id, paired)?);
-        }
-        out
-    };
+    if !spilled && input_stores.is_some() && !grouping.sbe {
+        pushed = grouping
+            .states
+            .iter()
+            .map(|accs| {
+                grouping
+                    .compiled
+                    .iter()
+                    .zip(accs)
+                    .filter_map(|(c, acc)| match acc {
+                        Acc::Push(list) => {
+                            Some((c.field.to_string(), memlimit::RC_VECTOR + list.mem))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+    let compiled = accumulators
+        .iter()
+        .map(|(field, spec)| parse_accumulator(field, spec))
+        .collect::<R<Vec<Compiled>>>()?;
+    let mut groups = grouping.finish()?;
+    let mut out = Vec::new();
+    while let Some(d) = groups.next()? {
+        out.push(d);
+    }
     let mut shared = match &input_stores {
         Some(st) if !spilled && first_of.len() == out.len() => {
             shared_metadata(st, &first_of, &compiled)
@@ -3112,17 +3263,7 @@ pub(crate) fn output_stores(spec: &Bson, out: &[Document]) -> Vec<crate::docstor
 
 /// `$group` stage entry point.
 pub fn group_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Document>> {
-    let Bson::Document(s) = spec else {
-        return Err(Fallback::Defer);
-    };
-    let Some(id_expr) = s.get("_id") else {
-        return Err(Fallback::Defer); // Python raises "requires an _id expression"
-    };
-    let accumulators: Vec<(String, Bson)> = s
-        .iter()
-        .filter(|(k, _)| *k != "_id")
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let (id_expr, accumulators) = group_parts(spec)?;
     run_group(id_expr, &accumulators, docs, vars)
 }
 
@@ -3140,9 +3281,8 @@ pub fn sort_by_count_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec
         }
         _ => return Err(Fallback::Defer),
     }
-    let count_acc = bson::doc! {"$sum": 1i32};
-    let accumulators = vec![("count".to_string(), Bson::Document(count_acc))];
-    let mut grouped = run_group(spec, &accumulators, docs, vars)?;
+    let count_acc = Bson::Document(bson::doc! {"$sum": 1i32});
+    let mut grouped = run_group(spec, &[("count", &count_acc)], docs, vars)?;
     grouped.sort_by(|a, b| {
         let ca = a.get("count").and_then(as_int_like).unwrap_or(0);
         let cb = b.get("count").and_then(as_int_like).unwrap_or(0);

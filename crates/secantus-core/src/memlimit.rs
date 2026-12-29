@@ -657,6 +657,21 @@ pub fn allow_disk_use(allow: bool) -> DiskUse {
     DiskUse(ALLOW_DISK_USE.with(|a| a.replace(allow)))
 }
 
+/// Whether a stage that holds `held` bytes by its own count, `added` of them
+/// just now, should write them out before its budget says so: the process
+/// has a limit of its own and nears it, which the other operations it serves
+/// share. mongod keeps to its stages' budgets alone and is stopped by its
+/// host there; with enough operations at once those come to more than any
+/// host has.
+pub(crate) fn spill_for_memory(held: usize, added: usize) -> bool {
+    /// How much is taken between two looks.
+    const EVERY: usize = 1 << 20;
+    held > crate::sorter::WORTH_SPILLING
+        && held / EVERY != held.saturating_sub(added) / EVERY
+        && disk_allowed()
+        && crate::process_memory::short()
+}
+
 /// Whether a stage over its budget may spill.
 pub fn disk_allowed() -> bool {
     ALLOW_DISK_USE.with(Cell::get)

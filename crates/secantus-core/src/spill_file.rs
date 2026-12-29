@@ -270,12 +270,17 @@ pub(crate) fn read_document(at: &mut Cursor) -> R<Document> {
 
 /// The document a [`write_bson`] wrote.
 pub(crate) fn read_bson(at: &mut Cursor) -> R<Document> {
+    crate::bsondoc::from_bytes(&read_bson_bytes(at)?).map_err(corrupt)
+}
+
+/// [`read_bson`], the document as its bytes.
+pub(crate) fn read_bson_bytes(at: &mut Cursor) -> R<Vec<u8>> {
     let len = at.peek_i32()?;
     let len = usize::try_from(len)
         .ok()
         .filter(|n| *n >= 5)
         .ok_or_else(|| corrupt("a document with a bad length"))?;
-    crate::bsondoc::from_bytes(at.take(len)?).map_err(corrupt)
+    Ok(at.take(len)?.to_vec())
 }
 
 /// `Value::serializeForSorter` of `v`, where `None` is the missing value:
