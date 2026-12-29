@@ -1614,7 +1614,7 @@ mod tests {
         let ops = std::sync::Arc::new(crate::ops::OpRegistry::new());
         let command = doc! {"bulkWrite": 1, "ops": [], "nsInfo": []};
         let running = crate::ops::begin(&ops, &command, &ctx());
-        let row = |ops: &crate::ops::OpRegistry| ops.snapshot()[0].describe("h", None, None);
+        let row = |ops: &crate::ops::OpRegistry| ops.snapshot()[0].describe("h", None);
         let before = row(&ops);
         assert_eq!(before.get_str("op").unwrap(), "command");
         assert_eq!(before.get_str("ns").unwrap(), "admin.$cmd");
@@ -1635,6 +1635,52 @@ mod tests {
         assert!(after.get_i64("microsecs_running").unwrap() >= 20_000);
         drop(running);
         assert!(crate::ops::list_current_as("bulkWrite", "d.c".into(), doc! {}).is_none());
+    }
+
+    /// A running `getMore`'s row keeps the whole of its cursor once its last
+    /// batch has closed the cursor, as mongod 8.2.11's does, and lists none
+    /// before it has taken it (RM-216: the row's `cursor` was cut to its id
+    /// for the end of the operation).
+    #[test]
+    fn a_get_mores_row_keeps_the_cursor_it_drained() {
+        let ops = std::sync::Arc::new(crate::ops::OpRegistry::new());
+        let cursors = std::sync::Arc::new(crate::cursors::CursorRegistry::new());
+        let id = cursors
+            .register("test.c", vec![bson::to_vec(&doc! {"_id": 1}).unwrap()])
+            .unwrap();
+        cursors.note_returned(id, 1, Some((doc! {"find": "c"}, None)));
+        let mut c = ctx().with_ops(ops.clone()).with_cursors(cursors.clone());
+        c.db_name = "test".into();
+        let command = doc! {"getMore": id, "collection": "c"};
+        let running = crate::ops::begin(&ops, &command, &c);
+        let row = || ops.snapshot()[0].describe("h", None);
+        assert!(!row().contains_key("cursor"));
+        let reply = crate::cursors::get_more(&command, &mut c).unwrap();
+        assert_eq!(
+            reply.get_document("cursor").unwrap().get_i64("id").unwrap(),
+            0
+        );
+        assert!(cursors.is_empty());
+        let row = row();
+        let cursor = row.get_document("cursor").unwrap();
+        assert_eq!(
+            cursor.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "cursorId",
+                "createdDate",
+                "lastAccessDate",
+                "nDocsReturned",
+                "nBatchesReturned",
+                "noCursorTimeout",
+                "tailable",
+                "awaitData",
+                "originatingCommand",
+                "operationUsingCursorId",
+            ]
+        );
+        assert_eq!(cursor.get_i64("cursorId").unwrap(), id);
+        assert_eq!(cursor.get_i64("nBatchesReturned").unwrap(), 1);
+        drop(running);
     }
 
     /// The kill-session commands interrupt the operations running on the

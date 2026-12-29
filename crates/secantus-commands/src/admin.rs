@@ -6333,7 +6333,7 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .iter()
                 .filter(|op| !own || op.coauthorized_with(&caller))
                 .filter(|op| all || op.active())
-                .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
+                .map(|op| op.describe(&host, ctx.storage().ok()))
                 .collect();
             // `$all` lists a connection between its commands too; with
             // access control on, not beside `$ownOps` (measured 8.2.11,

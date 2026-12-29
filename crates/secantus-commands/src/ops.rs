@@ -89,6 +89,9 @@ pub struct RunningOp {
     /// The write conflicts it has met, which its row lists once there are
     /// any.
     conflicts: Option<Arc<AtomicI64>>,
+    /// The cursor its `getMore` reads, as it was when the `getMore` took it
+    /// ([`note_cursor`]).
+    cursor: Mutex<Option<crate::cursors::CursorSnapshot>>,
 }
 
 /// What a command's row reports of its locks: the lock manager its
@@ -357,13 +360,8 @@ impl RunningOp {
 
     /// The operation as `currentOp` lists it, in mongod 8.2.11's field
     /// order. Its plan is made in `storage`, a `getMore`'s for the command
-    /// that opened its cursor in `cursors`.
-    pub fn describe(
-        &self,
-        host: &str,
-        storage: Option<&dyn crate::storage::Storage>,
-        cursors: Option<&crate::cursors::CursorRegistry>,
-    ) -> Document {
+    /// that opened its cursor.
+    pub fn describe(&self, host: &str, storage: Option<&dyn crate::storage::Storage>) -> Document {
         if let (Some(check), Some(state)) = (&self.check, self.check_state()) {
             return self.describe_check(host, check, &state);
         }
@@ -444,9 +442,13 @@ impl RunningOp {
         out.insert("redacted", false);
         // A `getMore` runs its cursor's plan, made for the command that
         // opened it.
-        let origin = cursor_id
-            .and_then(|id| cursors?.listing(id))
-            .and_then(|listing| listing.origin);
+        let pinned = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|snap| Some(snap.cursor_id) == cursor_id);
+        let origin = pinned.as_ref().and_then(|snap| snap.listing.origin.clone());
         let planned = origin.as_ref().unwrap_or(&command);
         // An `update` or `delete` statement's row names the plan of its
         // query and nothing else of it: no engine, no shape hash, no
@@ -476,12 +478,12 @@ impl RunningOp {
         }
         // A running `getMore` lists its cursor after the plan: the cursor's
         // dates, counts and the command that opened it, then the operation
-        // using it (measured 8.2.11, 2026-12-13).
-        if let Some(id) = cursor_id {
-            let mut block = cursors
-                .and_then(|c| c.snapshot_of(id))
-                .map(|snap| cursor_block(&snap))
-                .unwrap_or_else(|| doc! {"cursorId": Bson::Int64(id)});
+        // using it (measured 8.2.11, 2026-12-13). It is the cursor as the
+        // `getMore` took it, so it stays whole once the last batch has closed
+        // the cursor, and a `getMore` that has taken none yet lists none: of
+        // 12,338 rows of mongod's, none had a part of it (2026-12-29).
+        if let Some(snap) = &pinned {
+            let mut block = cursor_block(snap);
             block.insert("operationUsingCursorId", Bson::Int64(self.opid));
             out.insert("cursor", block);
         }
@@ -784,6 +786,7 @@ impl OpRegistry {
             checks: None,
             yields: None,
             conflicts: None,
+            cursor: Mutex::default(),
         });
         self.ops
             .lock()
@@ -837,6 +840,7 @@ impl OpRegistry {
             checks: None,
             yields: None,
             conflicts: None,
+            cursor: Mutex::default(),
         });
         self.ops
             .lock()
@@ -1063,6 +1067,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         checks: Some(secantus_core::deadline::interrupt_check_counter()),
         yields: Some(secantus_core::deadline::yield_counter()),
         conflicts: Some(secantus_core::deadline::conflict_counter()),
+        cursor: Mutex::default(),
     });
     let killed = running.killed.clone();
     registry
@@ -1199,6 +1204,15 @@ pub(crate) fn note_lock_owner(locks: &LockManager, owner: Owner) {
     });
 }
 
+/// The `getMore` running on this thread took its cursor: its row lists the
+/// cursor as it is now until the operation ends, as mongod's `CurOp` keeps
+/// the `GenericCursor` it is given once the cursor is pinned.
+pub(crate) fn note_cursor(cursor: Option<crate::cursors::CursorSnapshot>) {
+    if let Some(op) = current_op() {
+        *op.cursor.lock().unwrap_or_else(|e| e.into_inner()) = cursor;
+    }
+}
+
 /// The operation running on this thread took a lock: its row's
 /// `lockStats` count it.
 pub(crate) fn note_locks_taken() {
@@ -1267,7 +1281,7 @@ pub fn current_op_rows(
             .iter()
             .filter(|op| all_users || op.coauthorized_with(&cur.op.users))
             .filter(|op| idle_connections || op.active())
-            .map(|op| op.describe(&cur.host, storage, cur.cursors.as_deref()))
+            .map(|op| op.describe(&cur.host, storage))
             .collect();
         // With auth on and not every user's operations asked for, an idle
         // cursor is listed to the user who opened it, and an idle session to

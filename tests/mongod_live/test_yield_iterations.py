@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+from pymongo import WriteConcern
 
 from tests.backlog import opdebug
 
@@ -56,8 +57,8 @@ _NEVER = 86_400_000
 
 def logged(client: Any, is_mongod: bool, *args: Any, **kwargs: Any) -> Any:
     """`opdebug.logged`, printing what a failure of a yield-count comparison
-    needs (RM-10082: mongod counted one yield more than this server on Linux
-    CI, twice, and what moved it is not known): each `Slow query` line of the
+    needs (RM-10082, whose cause `KEEP_DROPPED_TABLES` in
+    `tests/backlog/conftest.py` keeps away): each `Slow query` line of the
     operation whole (`writeConflicts`, `storage`, `durationMillis`), every
     other line mongod logged meanwhile (a background DDL moves the catalog
     under a lock-free reader's snapshot, which `SnapshotAttempt` counts as a
@@ -89,7 +90,11 @@ def logged(client: Any, is_mongod: bool, *args: Any, **kwargs: Any) -> Any:
             warnings.warn(f"RM-10082 mongod retried a write conflict: {keep}", stacklevel=2)
     if is_mongod:
         after = client.admin.command("getLog", "global")["log"]
-        window = after[len(before) :] if after[: len(before)] == before else after
+        # The log is a ring: once it is full its first lines go as new ones
+        # come, so the window starts after the last line seen before.
+        last = before[-1] if before else None
+        start = next((i + 1 for i in range(len(after) - 1, -1, -1) if after[i] == last), 0)
+        window = after[start:]
         for raw in window:
             entry = json.loads(raw)
             attr = entry.get("attr") or {}
@@ -317,7 +322,19 @@ def test_a_find_and_modify_yield_takes_one_admission_as_an_updates_does(
 
 
 def _checks(client: Any, is_mongod: bool, n: int, op: Callable[[Any], Any]) -> list:
-    lines, _ = logged(client, is_mongod, lambda db: _seed(db, n, False), op, prefix="yieldchecks")
+    """`(type, numInterruptChecks, numYields)` of each of `op`'s lines, the
+    write acknowledged at `w: 1`. Under the default majority the line counts
+    the waits of the write concern too, up to three checks that mongod makes
+    only for a wait not over yet: held back until it was, a `findAndModify`
+    counted 28 and not 31 (mongod 8.2.11, 2026-12-29; at `w: 1`, 24 both
+    ways). `test_interrupt_checks.py` compares those waits."""
+    lines, _ = logged(
+        client,
+        is_mongod,
+        lambda db: _seed(db, n, False),
+        lambda db: op(db.with_options(write_concern=WriteConcern(w=1))),
+        prefix="yieldchecks",
+    )
     return [(a.get("type"), a.get("numInterruptChecks"), a.get("numYields")) for _, a in lines]
 
 

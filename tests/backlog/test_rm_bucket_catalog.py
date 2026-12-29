@@ -410,9 +410,9 @@ def test_idle_buckets_expire_past_the_memory_threshold(tmp_path: pathlib.Path) -
     """mongod 8.2.11: once the catalog's memory passes
     `timeseriesIdleBucketExpiryMemoryUsageThreshold` (set to 30000 bytes after
     the first write), opening a bucket for a new metadata value closes idle
-    ones: of 21 buckets opened for 21 metadata values the catalog holds fewer
-    (14 to 17 across runs: which ones expire depends on the stripe each lands
-    in), `numBucketsClosedDueToMemoryThreshold` is at least 1 and no more than
+    ones: of 61 buckets opened for 61 metadata values the catalog holds fewer
+    (which ones expire depends on the stripe each lands in),
+    `numBucketsClosedDueToMemoryThreshold` is at least 1 and no more than
     `numBucketsArchivedDueToMemoryThreshold`, and every bucket document stays
     stored. Asserted as those facts, not the counts. The accounting (RM-710)
     decides when the threshold is passed.
@@ -425,6 +425,13 @@ def test_idle_buckets_expire_past_the_memory_threshold(tmp_path: pathlib.Path) -
     written; later expiries find the memory far over the threshold and close
     what they archive. The four runs measured on 2026-11-26 all happened to
     be equal; a closed bucket is always one that was archived first.
+
+    61 values, not 21: an opened bucket expires only its own stripe's idle
+    ones, and a series' stripe, one of 32, is drawn at random by each process
+    on both servers. Of 21 buckets, the dozen opened past the threshold can
+    all land in empty stripes, about once in a thousand runs, and none then
+    expires (CI, 2026-12-07 and 2026-12-20). 53 opened past it cannot: there
+    are 32 stripes.
     """
     t = dt.datetime(2026, 1, 1)
 
@@ -435,19 +442,19 @@ def test_idle_buckets_expire_past_the_memory_threshold(tmp_path: pathlib.Path) -
             client.admin.command("setParameter", 1, **{IDLE_THRESHOLD: 30000})
         except pymongo.errors.OperationFailure as e:
             return {"setParameter": ("err", e.code)}
-        for i in range(20):
+        for i in range(60):
             coll.insert_one({"t": t, "m": i})
         s = _section(client)
         closed = s.get("numBucketsClosedDueToMemoryThreshold", 0)
         archived = s.get("numBucketsArchivedDueToMemoryThreshold", 0)
         return {
-            "fewer_buckets_than_opened": s.get("numBuckets", 21) < 21,
+            "fewer_buckets_than_opened": s.get("numBuckets", 61) < 61,
             "expired": closed >= 1,
             "closed_follows_archived": closed <= archived,
             "all_documents_stored": client["rm_bucket_catalog"][
                 "system.buckets.ts"
             ].count_documents({})
-            == 21,
+            == 61,
         }
 
     with _fresh_pair(tmp_path) as (rust, ref):
