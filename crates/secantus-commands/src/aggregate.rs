@@ -2718,8 +2718,89 @@ fn source_stage_problem(
                 ));
             }
         }
+        if name != "$currentOp" {
+            check_session_spec(name, options)?;
+        }
     }
     Ok(())
+}
+
+/// `$listSessions` and `$listLocalSessions` take `{allUsers: bool, users:
+/// [{user, db}]}`, one or the other (measured 8.2.12, 2026-12-29). A list of
+/// the wrong shape was read as naming nobody.
+fn check_session_spec(stage: &str, spec: &Document) -> Result<(), CommandError> {
+    let missing = |field: &str| {
+        CommandError::new(
+            40414,
+            "IDLFailedToParse",
+            format!("BSON field '{stage}.users.{field}' is missing but a required field"),
+        )
+    };
+    let wrong = |field: &str, value: &Bson, expected: &str| {
+        crate::umc::wrong_type(
+            &format!("{stage}.{field}"),
+            value,
+            &format!("type '{expected}'"),
+        )
+    };
+    for (field, value) in spec {
+        match (field.as_str(), value) {
+            (_, Bson::Null) => {}
+            ("allUsers", Bson::Boolean(_)) => {}
+            ("allUsers", v) => return Err(wrong(field, v, "bool")),
+            ("users", Bson::Array(users)) => {
+                for (i, user) in users.iter().enumerate() {
+                    if matches!(user, Bson::Null) {
+                        continue;
+                    }
+                    let Bson::Document(user) = user else {
+                        return Err(wrong(&format!("users.{i}"), user, "object"));
+                    };
+                    for (key, value) in user {
+                        match (key.as_str(), value) {
+                            ("user" | "db", Bson::String(_) | Bson::Null) => {}
+                            ("user" | "db", v) => {
+                                return Err(wrong(&format!("users.{key}"), v, "string"))
+                            }
+                            _ => {
+                                return Err(CommandError::new(
+                                    40415,
+                                    "IDLUnknownField",
+                                    format!(
+                                        "BSON field '{stage}.users.{key}' is an unknown field."
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                    for required in ["db", "user"] {
+                        if user.get_str(required).is_err() {
+                            return Err(missing(required));
+                        }
+                    }
+                }
+            }
+            ("users", v) => return Err(wrong(field, v, "array")),
+            (_, Bson::Document(_)) => {}
+            (_, v) => return Err(wrong(field, v, "object")),
+        }
+    }
+    let users = spec.get_array("users").map_or(&[][..], Vec::as_slice);
+    if spec.get_bool("allUsers") == Ok(true) && !users.is_empty() {
+        return Err(CommandError::new(
+            12,
+            "UnsupportedFormat",
+            format!(
+                "{stage} may not specify {{allUsers:true}} and {{users:[...]}} at the same time"
+            ),
+        ));
+    }
+    users
+        .iter()
+        .filter_map(Bson::as_document)
+        .try_for_each(|u| {
+            crate::ddl_checks::check_principal_db(u.get_str("db").unwrap_or_default())
+        })
 }
 
 /// The sessions the server has seen (id, last use, whose), and the

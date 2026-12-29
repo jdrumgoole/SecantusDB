@@ -666,8 +666,8 @@ pub(crate) fn write_parse_problem(
         Some(raw) if command == "insert" => raw.len(),
         _ => write_statements(doc, array).len(),
     };
-    if count == 0 {
-        return Some(empty_batch_error());
+    if let Some(e) = batch_size_problem(count) {
+        return Some(e);
     }
     statement_id_problem(command, doc, count, || match sequence {
         Some(raw) if command == "insert" => raw
@@ -702,12 +702,21 @@ pub(crate) fn write_statements<'a>(doc: &'a Document, field: &str) -> Vec<&'a Bs
     }
 }
 
-fn empty_batch_error() -> CommandError {
-    CommandError::new(
-        16,
-        "InvalidLength",
-        "Write batch sizes must be between 1 and 100000. Got 0 operations.",
-    )
+/// The most statements one write command may hold.
+pub(crate) const MAX_WRITE_BATCH: usize = 100_000;
+
+/// Why a write command of `count` statements is refused, if it is.
+pub(crate) fn batch_size_problem(count: usize) -> Option<CommandError> {
+    (count == 0 || count > MAX_WRITE_BATCH).then(|| {
+        CommandError::new(
+            16,
+            "InvalidLength",
+            format!(
+                "Write batch sizes must be between 1 and {MAX_WRITE_BATCH}. Got {count} \
+                 operations."
+            ),
+        )
+    })
 }
 
 /// Raw-BSON write path: store the client's insert documents verbatim (the byte
@@ -762,13 +771,8 @@ fn insert_raw_path(
     fill_timestamps: bool,
     storage: &dyn crate::Storage,
 ) -> HandlerResult {
-    if raw_docs.is_empty() {
-        return Ok(doc! {
-            "ok": 0.0,
-            "errmsg": "Write batch sizes must be between 1 and 100000. Got 0 operations.",
-            "code": 16,
-            "codeName": "InvalidLength",
-        });
+    if let Some(e) = batch_size_problem(raw_docs.len()) {
+        return Ok(e.into_reply());
     }
     let mut pre_errors: Vec<Document> = Vec::new();
     let mut surviving: Vec<Vec<u8>> = Vec::new();
@@ -1201,8 +1205,8 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Some(raw) => raw.len(),
             None => write_statements(doc, "documents").len(),
         };
-        if count == 0 {
-            return Err(empty_batch_error());
+        if let Some(e) = batch_size_problem(count) {
+            return Err(e);
         }
         let refused: Vec<Bson> = (0..if ordered { 1 } else { count })
             .map(|index| {
@@ -1304,8 +1308,8 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // gate on "this exact code/codeName combo". They gate on the codeName; the
     // code was simply wrong, and `bulkWrite` in this same crate already
     // answered 16. Probed on mongod 8.2.11.
-    if documents.is_empty() {
-        return Ok(empty_batch_error().into_reply());
+    if let Some(e) = batch_size_problem(documents.len()) {
+        return Ok(e.into_reply());
     }
 
     // Per-doc pre-checks (no storage): an `_id` may not carry top-level

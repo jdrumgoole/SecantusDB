@@ -1228,6 +1228,10 @@ fn named_users(
             },
             _ => continue,
         };
+        // No user's name holds a NUL, and asking for one is no error.
+        if user.contains('\0') {
+            continue;
+        }
         if let Some(bytes) = storage
             .get_user(db, user)
             .map_err(crate::util::command_error)?

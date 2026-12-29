@@ -12,8 +12,10 @@
 //! | `{replSetStepDown: N, force: true}` on a primary | `{ok: 1}`, then SECONDARY for N seconds |
 //! | ... during that window | `hello` reports `isWritablePrimary: false, secondary: true`; WRITES fail `10107 "not primary"`; READS still work |
 //! | ... after it | primary again |
-//! | `{replSetStepDown: N}` with `N <= secondaryCatchUpPeriodSecs` (default 10) | 2 `BadValue` "stepdown period must be longer than secondaryCatchUpPeriodSecs" |
-//! | `{replSetStepDown: N}` otherwise | 262 "No electable secondaries caught up as of \<ts\>" |
+//! | `{replSetStepDown: N}` with `N < secondaryCatchUpPeriodSecs` (default 10, or 0 with `force`) | 2 `BadValue` "stepdown period must be longer than secondaryCatchUpPeriodSecs" |
+//! | `{replSetStepDown: N}` otherwise | 262 "No electable secondaries caught up as of \<ts\>...", once the catch-up period is over |
+//! | a period whose end is past the last date | 159 `DurationOverflow` |
+//! | `{replSetFreeze: N}` during the window | a secondary for at least N seconds more; 0 ends the window |
 //! | a negative period | 2 `BadValue` "stepdown period must be a positive integer" |
 //! | when already a secondary | 10107 "not primary so can't step down" |
 //!
@@ -39,10 +41,10 @@
 //! step is election bookkeeping.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use bson::{DateTime, Document};
+use bson::{Bson, DateTime, Document};
 
 use crate::{CommandContext, CommandError, HandlerResult};
 
@@ -91,20 +93,11 @@ impl StepDownState {
     /// whichever caller first sees it elapsed performs the bump; the hello
     /// stream polls this every 20ms.
     fn settle(&self) -> bool {
-        let mut guard = match self.until.lock() {
-            Ok(guard) => guard,
-            // A poisoned lock must not silently promote a secondary back to
-            // primary: report the safe answer and let the write be refused.
-            Err(poisoned) => {
-                return poisoned
-                    .into_inner()
-                    .is_some_and(|deadline| Instant::now() < deadline)
-            }
-        };
-        match *guard {
+        let mut until = self.window();
+        match *until {
             Some(deadline) if Instant::now() < deadline => true,
             Some(_) => {
-                *guard = None;
+                *until = None;
                 self.counter.fetch_add(1, Ordering::SeqCst);
                 false
             }
@@ -112,12 +105,38 @@ impl StepDownState {
         }
     }
 
+    /// The window, whatever a thread that panicked holding it left: every
+    /// write to it is a single store.
+    fn window(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn step_down_for(&self, period: Duration) {
-        if let Ok(mut guard) = self.until.lock() {
-            *guard = Some(Instant::now() + period);
-        }
+        *self.window() = Some(after(period));
         self.counter.fetch_add(1, Ordering::SeqCst);
     }
+
+    /// Stay a secondary for `period` from now, or for as long as was asked
+    /// before when that is longer.
+    fn freeze_for(&self, period: Duration) {
+        let mut until = self.window();
+        *until = (*until).max(Some(after(period)));
+    }
+
+    /// End the window: a node that is the whole set elects itself at once.
+    fn unfreeze(&self) {
+        if self.window().take().is_some() {
+            self.counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// `period` from now. One too long for the clock is a century, which no
+/// process outlives.
+fn after(period: Duration) -> Instant {
+    const CENTURY: Duration = Duration::from_secs(100 * 366 * 24 * 60 * 60);
+    let now = Instant::now();
+    now + period.min(CENTURY)
 }
 
 /// The error a write gets while this node is stepped down.
@@ -138,17 +157,116 @@ pub fn not_primary_error(state: Option<&StepDownState>) -> CommandError {
     })
 }
 
-/// `replSetStepDown`.
-pub fn replset_step_down(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    // A server that is NOT advertising a replica set is a standalone, and
-    // mongod answers exactly this there.
-    if ctx.replica_set_name.is_none() {
-        return Err(CommandError::new(
-            76,
-            "NoReplicationEnabled",
-            "not running with --replSet",
+/// mongod's `BSONElement::numberLong`: a double truncated and saturated, a
+/// decimal rounded half to even (one the int64 range cannot hold is the
+/// least int64), anything that is not a number 0.
+fn number_long(v: &Bson) -> i64 {
+    match v {
+        Bson::Int32(n) => i64::from(*n),
+        Bson::Int64(n) => *n,
+        Bson::Double(d) => *d as i64,
+        Bson::Decimal128(d) if d.to_string() == "NaN" => i64::MIN,
+        Bson::Decimal128(_) => match secantus_core::decimal_to_i64_saturating(v) {
+            Some(i64::MAX) | None => i64::MIN,
+            Some(n) => n,
+        },
+        _ => 0,
+    }
+}
+
+fn bad_value(message: impl Into<String>) -> CommandError {
+    CommandError::new(2, "BadValue", message)
+}
+
+/// `secondaryCatchUpPeriodSecs`, when it is there: a whole number.
+fn catch_up_period(doc: &Document) -> Result<Option<i64>, CommandError> {
+    const FIELD: &str = "secondaryCatchUpPeriodSecs";
+    let secs = match doc.get(FIELD) {
+        None => return Ok(None),
+        Some(Bson::Int32(n)) => i64::from(*n),
+        Some(Bson::Int64(n)) => *n,
+        Some(Bson::Double(d))
+            if d.fract() == 0.0 && (-(2f64.powi(63))..2f64.powi(63)).contains(d) =>
+        {
+            *d as i64
+        }
+        Some(v @ (Bson::Double(_) | Bson::Decimal128(_))) => {
+            match secantus_core::decimal_to_i64_exact(v) {
+                Some(n) => n,
+                None => {
+                    return Err(bad_value(format!(
+                        "Expected field \"{FIELD}\" to have a value exactly representable as a \
+                         64-bit integer, but found {FIELD}: {}",
+                        crate::argtypes::render_stage_value(v)
+                    )))
+                }
+            }
+        }
+        Some(other) => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "Expected field \"{FIELD}\" to have numeric type, but found {}",
+                    secantus_core::query::bson_type_name(other)
+                ),
+            ))
+        }
+    };
+    if secs < 0 {
+        return Err(bad_value(
+            "secondaryCatchUpPeriodSecs period must be a positive or absent",
         ));
     }
+    Ok(Some(secs))
+}
+
+/// mongod's `Date_t + Seconds`: refuse a sum that milliseconds cannot hold.
+/// The message shows the wrapped sum, which mongod has stored by then.
+fn check_deadline(now: i64, secs: i64) -> Result<(), CommandError> {
+    let overflow = |message: String| CommandError::new(159, "DurationOverflow", message);
+    let Some(millis) = secs.checked_mul(1000) else {
+        return Err(overflow(
+            "Overflow casting from a lower-precision duration to a higher-precision duration"
+                .to_string(),
+        ));
+    };
+    match now.checked_add(millis) {
+        Some(_) => Ok(()),
+        None => Err(overflow(format!(
+            "Overflow while adding {millis}ms to {}ms",
+            now.wrapping_add(millis)
+        ))),
+    }
+}
+
+/// A server that is NOT advertising a replica set is a standalone, and mongod
+/// answers exactly this there.
+fn not_a_replica_set() -> CommandError {
+    CommandError::new(76, "NoReplicationEnabled", "not running with --replSet")
+}
+
+/// `replSetStepDown`. The arguments are read, and the two deadlines made,
+/// before it matters which state the node is in (measured 8.2.12, 2026-12-29).
+pub fn replset_step_down(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    if ctx.replica_set_name.is_none() {
+        return Err(not_a_replica_set());
+    }
+    let forced = doc.get("force").is_some_and(crate::util::true_value);
+    let period = doc.get("replSetStepDown").map_or(0, number_long);
+    if period < 0 {
+        return Err(bad_value("stepdown period must be a positive integer"));
+    }
+    let catch_up = catch_up_period(doc)?.unwrap_or(if forced { 0 } else { DEFAULT_CATCH_UP_SECS });
+    if period < catch_up {
+        return Err(bad_value(
+            "stepdown period must be longer than secondaryCatchUpPeriodSecs",
+        ));
+    }
+    let now = DateTime::now().timestamp_millis();
+    check_deadline(now, period)?;
+    check_deadline(now, catch_up)?;
+
     let state = ctx.step_down.clone();
     if state.as_ref().is_some_and(|s| s.is_stepped_down()) {
         return Err(CommandError::new(
@@ -157,48 +275,63 @@ pub fn replset_step_down(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
             "not primary so can't step down",
         ));
     }
-
-    // mongod accepts a non-numeric or missing period under `force` (measured:
-    // a string, a null and a double are all OK), so only a value that reads as
-    // a NEGATIVE number is refused.
-    let period_secs = crate::util::as_i64(doc.get("replSetStepDown").unwrap_or(&bson::Bson::Null));
-    if period_secs.is_some_and(|n| n < 0) {
-        return Err(CommandError::new(
-            2,
-            "BadValue",
-            "stepdown period must be a positive integer",
-        ));
-    }
-    let period = period_secs.unwrap_or(0).max(0);
-
-    let forced = doc.get_bool("force").unwrap_or(false);
-    if !forced {
-        let catch_up = doc
-            .get("secondaryCatchUpPeriodSecs")
-            .and_then(crate::util::as_i64)
-            .unwrap_or(DEFAULT_CATCH_UP_SECS);
-        if period <= catch_up {
-            return Err(CommandError::new(
-                2,
-                "BadValue",
-                "stepdown period must be longer than secondaryCatchUpPeriodSecs",
-            ));
-        }
+    // The step-down's own end has passed once the catch-up period has.
+    let too_late = period == catch_up && period > 0;
+    if !forced || too_late {
         // Past validation, a non-forced step-down needs a secondary to hand
         // over to. A single-node set has none -- and neither do we, so this is
-        // mongod's own answer rather than a stand-in for one.
-        let now = DateTime::now().try_to_rfc3339_string().unwrap_or_default();
-        return Err(CommandError::new(
-            262,
-            "Location262",
-            format!("No electable secondaries caught up as of {now}"),
-        ));
+        // mongod's own answer rather than a stand-in for one. It gives it when
+        // the catch-up period is over; here the wait could change nothing.
+        let message = if too_late {
+            "By the time we were ready to step down, we were already past the time we were \
+             supposed to step down until"
+                .to_string()
+        } else {
+            format!(
+                "No electable secondaries caught up as of {}. Please use the replSetStepDown \
+                 command with the argument {{force: true}} to force node to step down.",
+                secantus_core::logtime::log_timestamp(now)
+            )
+        };
+        return Err(CommandError::new(262, "ExceededTimeLimit", message));
     }
 
     if let Some(s) = state.as_ref() {
-        s.step_down_for(Duration::from_secs(period as u64));
+        s.step_down_for(Duration::from_secs(period.unsigned_abs()));
     }
     Ok(bson::doc! { "ok": 1.0 })
+}
+
+/// `replSetFreeze`: hold a node that has stepped down a secondary for longer,
+/// or with 0 let it be primary again. A primary cannot be frozen.
+pub fn replset_freeze(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    if ctx.replica_set_name.is_none() {
+        return Err(not_a_replica_set());
+    }
+    let Some(state) = ctx.step_down.clone().filter(|s| s.is_stepped_down()) else {
+        return Err(CommandError::new(
+            95,
+            "NotSecondary",
+            "Cannot freeze node when primary or running for election, state: Primary",
+        ));
+    };
+    let secs = doc
+        .get("replSetFreeze")
+        .map_or(0, crate::misc_admin::number_int);
+    let mut reply = Document::new();
+    if secs == 0 {
+        reply.insert("info", "unfreezing");
+        state.unfreeze();
+    } else {
+        if secs == 1 {
+            reply.insert("warning", "you really want to freeze for only 1 second?");
+        }
+        if let Ok(secs) = u64::try_from(secs) {
+            state.freeze_for(Duration::from_secs(secs));
+        }
+    }
+    reply.insert("ok", 1.0);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -283,7 +416,7 @@ mod tests {
 
     #[test]
     fn unforced_step_down_shorter_than_the_catch_up_period_is_bad_value() {
-        let e = replset_step_down(&doc! {"replSetStepDown": 5_i32}, &mut ctx(true)).unwrap_err();
+        let e = replset_step_down(&doc! {"replSetStepDown": 9_i32}, &mut ctx(true)).unwrap_err();
         assert_eq!(e.code, 2);
         assert_eq!(
             e.errmsg,
@@ -301,6 +434,51 @@ mod tests {
             "{}",
             e.errmsg
         );
+    }
+
+    /// Measured on mongod 8.2.12 (2026-12-29).
+    #[test]
+    fn a_period_no_date_can_hold_is_refused_and_changes_nothing() {
+        for (secs, message) in [
+            (i64::MAX, "Overflow casting"),
+            (9_223_372_036_854_776, "Overflow casting"),
+            (
+                9_223_372_036_854_775,
+                "Overflow while adding 9223372036854775000ms to -",
+            ),
+        ] {
+            let mut c = ctx(true);
+            let asked = doc! {"replSetStepDown": secs, "force": true};
+            let e = replset_step_down(&asked, &mut c).unwrap_err();
+            assert_eq!(e.code, 159);
+            assert!(e.errmsg.starts_with(message), "{}", e.errmsg);
+            assert!(!c.step_down.as_ref().unwrap().is_stepped_down());
+        }
+        let mut c = ctx(true);
+        replset_step_down(
+            &doc! {"replSetStepDown": 1_i64 << 40, "force": true},
+            &mut c,
+        )
+        .unwrap();
+        assert!(c.step_down.as_ref().unwrap().is_stepped_down());
+    }
+
+    #[test]
+    fn freezing_holds_a_secondary_and_zero_lets_it_go() {
+        let mut c = ctx(true);
+        let state = c.step_down.clone().unwrap();
+        let e = replset_freeze(&doc! {"replSetFreeze": 0}, &mut c).unwrap_err();
+        assert_eq!(e.code, 95);
+        state.step_down_for(Duration::from_millis(20));
+        replset_freeze(&doc! {"replSetFreeze": 60}, &mut c).unwrap();
+        replset_freeze(&doc! {"replSetFreeze": -5}, &mut c).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(state.is_stepped_down());
+        let before = state.topology_counter();
+        let reply = replset_freeze(&doc! {"replSetFreeze": 0}, &mut c).unwrap();
+        assert_eq!(reply, doc! {"info": "unfreezing", "ok": 1.0});
+        assert!(!state.is_stepped_down());
+        assert_eq!(state.topology_counter(), before + 1);
     }
 
     #[test]

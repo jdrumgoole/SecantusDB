@@ -11,6 +11,35 @@ fn invalid_namespace(message: String) -> CommandError {
     CommandError::new(73, "InvalidNamespace", message)
 }
 
+/// The database a role or user name is of, as mongod reads it: a namespace
+/// cut at its first `.`, which may then hold no `.` (measured 8.2.12,
+/// 2026-12-29). A name no database can have is not refused here: no role of
+/// such a one exists.
+pub(crate) fn check_principal_db(db: &str) -> Result<(), CommandError> {
+    let (name, rest) = db.split_once('.').unwrap_or((db, ""));
+    check_db_length_and_nul(name)?;
+    if let Some(e) = crate::nul_in_namespace("collection name", rest) {
+        return Err(e);
+    }
+    if db.contains('.') {
+        return Err(invalid_namespace(format!(
+            "'.' is an invalid character in a db name: {db}"
+        )));
+    }
+    Ok(())
+}
+
+/// The two things mongod asks of any string it takes for a database's name.
+pub(crate) fn check_db_length_and_nul(db: &str) -> Result<(), CommandError> {
+    let len = crate::bsondoc::key_bytes(db).map_or(db.len(), |b| b.len());
+    if len > 63 {
+        return Err(invalid_namespace(format!(
+            "db name must be at most 63 characters, found: {len}"
+        )));
+    }
+    crate::nul_in_namespace("database name", db).map_or(Ok(()), Err)
+}
+
 /// mongod's refusal of a database name, for the command being run.
 ///
 /// Every one of these was accepted, and a write created the database: `a.b`,

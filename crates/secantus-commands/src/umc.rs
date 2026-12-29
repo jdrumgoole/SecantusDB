@@ -231,6 +231,7 @@ pub(crate) fn parse_role_names(
                         }
                     }
                 }
+                crate::ddl_checks::check_principal_db(&parts[1])?;
                 (parts.remove(0), parts.remove(0))
             }
             _ => return Err(bad_value("Role name must be either a document or string")),
