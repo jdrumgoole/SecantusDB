@@ -690,6 +690,24 @@ mod tests {
         assert_eq!(simplify(&d), None);
     }
 
+    #[test]
+    fn a_text_is_not_repeated() {
+        // Measured 8.2.11, 2026-12-29: with `k` for the `$text` it is
+        // distributed over the `$or`.
+        let of = |last: Document| {
+            doc! { "$or": [
+                { "$and": [
+                    { "$or": [{ "m": { "$eq": 1 } }, { "n": { "$not": { "$eq": 1 } } }] },
+                    last,
+                ] },
+                { "$and": [{ "n": { "$exists": true } }, { "n": { "$exists": true } }] },
+                { "m": { "$eq": 2 } },
+            ] }
+        };
+        assert!(simplify(&of(doc! { "k": { "$eq": 5 } })).is_some());
+        assert_eq!(simplify(&of(doc! { "$text": { "$search": "x" } })), None);
+    }
+
     /// Terms over `a`, `b`, `c` as bits 0, 1 and 2: `(mask, vals)`.
     fn terms(of: &[(u64, u64)]) -> Vec<Term> {
         of.iter().map(|&(mask, vals)| Term { mask, vals }).collect()

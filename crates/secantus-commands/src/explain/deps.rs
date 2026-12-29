@@ -519,6 +519,33 @@ mod tests {
         projection(&stages)
     }
 
+    #[test]
+    fn the_score_is_asked_for_ahead_of_a_group_only() {
+        let score = || doc! { "$meta": "textScore" };
+        let of = |v: Vec<Document>| v.into_iter().map(Bson::Document).collect::<Vec<_>>();
+        let project = doc! { "$project": { "s": score() } };
+        assert!(reads_text_score(&of(vec![
+            doc! { "$unwind": "$a" },
+            project.clone()
+        ])));
+        assert!(reads_text_score(&of(vec![
+            doc! { "$group": { "_id": null, "s": { "$sum": score() } } }
+        ])));
+        assert!(!reads_text_score(&of(vec![
+            doc! { "$group": { "_id": "$a" } },
+            project.clone()
+        ])));
+        assert!(!reads_text_score(&of(vec![doc! { "$redact": score() }])));
+        assert!(!reads_text_score(&of(vec![doc! { "$project": {
+            "s": { "$literal": score() }
+        } }])));
+        // A sort key is not metadata a held document carries.
+        let key = of(vec![doc! { "$project": { "s": { "$meta": "sortKey" } } }]);
+        assert!(reads_metadata(&key));
+        assert!(!reads_held_metadata(&key));
+        assert!(reads_held_metadata(&of(vec![project])));
+    }
+
     // Every expectation is mongod 8.2.11's `PROJECTION_*` `transformBy`.
     #[test]
     fn reads_what_the_stages_need() {

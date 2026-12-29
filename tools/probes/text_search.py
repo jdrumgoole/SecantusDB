@@ -1,6 +1,6 @@
 """Differential-probe `$text` and text indexes against a real mongod.
 
-Three sweeps, each over both servers with the same random (seeded) input:
+Four sweeps, each over both servers with the same random (seeded) input:
 
 - `scores`: text indexes of random specs (weights, languages, wildcard,
   prefix and suffix fields) over random documents, and random searches of
@@ -13,6 +13,8 @@ Three sweeps, each over both servers with the same random (seeded) input:
   refusal, and the documents found.
 - `code-points`: what a search makes of each code point between two letters,
   which is how the tables of `secantus_core::fts` were measured. Slow.
+- `stop-words`: every word of every language's list, searched for in one
+  language a round.
 
     python tools/probes/text_search.py scores --seed 1 --rounds 20 \
         --mongod mongodb://127.0.0.1:27017 --server mongodb://127.0.0.1:27018
@@ -27,24 +29,115 @@ import argparse
 import random
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 import pymongo
 from bson import json_util
 from pymongo.errors import OperationFailure
 
-WORDS = (
-    "the a fox foxes Fox FOX jumping jumps Jump don't can't été Été ete ETE élève élèves running "
-    "runs I i İstanbul ISTANBUL ıspanak œuvre Straße STRASSE straße 日本語 über ÜBER uber naïve "
-    "co-op a_b x1 X1 1.5 e.g. \ufeffcat ca\ufefft cafe\u0301 café Привет привет ёлка книги Ελλάδα "
-    "ΕΛΛΆΔΑ σοφός quick brown quick-brown \"quoted\" hello,world hello.World y' 'tis l'eau d'un q\0z"
-).split(" ")
+WORDS = [
+    "the",
+    "a",
+    "fox",
+    "foxes",
+    "Fox",
+    "FOX",
+    "jumping",
+    "jumps",
+    "Jump",
+    "don't",
+    "can't",
+    "été",
+    "Été",
+    "ete",
+    "ETE",
+    "élève",
+    "élèves",
+    "running",
+    "runs",
+    "I",
+    "i",
+    "İstanbul",
+    "ISTANBUL",
+    "ıspanak",
+    "œuvre",
+    "Straße",
+    "STRASSE",
+    "straße",
+    "日本語",
+    "über",
+    "ÜBER",
+    "uber",
+    "naïve",
+    "co-op",
+    "a_b",
+    "x1",
+    "X1",
+    "1.5",
+    "e.g.",
+    "\ufeffcat",
+    "ca\ufefft",
+    "café",
+    "café",
+    "Привет",
+    "привет",
+    "ёлка",
+    "книги",
+    "Ελλάδα",
+    "ΕΛΛΆΔΑ",
+    "σοφός",
+    "quick",
+    "brown",
+    "quick-brown",
+    '"quoted"',
+    "hello,world",
+    "hello.World",
+    "y'",
+    "'tis",
+    "l'eau",
+    "d'un",
+    "q\x00z",
+]
 SEPARATORS = [" "] * 5 + list(",.\n\t-_\u00a0—\r'\0\u3000") + [" -", ' "', '" ', " - ", '"']
-LANGUAGES = (
-    "none danish dutch english finnish french german hungarian italian norwegian portuguese "
-    "romanian russian spanish swedish turkish en fr"
-).split()
-FIELDS = "a b c a.b a.b.c b.c 0 a.0 a.language b.0.a aa language _id a._id c.aa $**".split()
+LANGUAGES = [
+    "none",
+    "danish",
+    "dutch",
+    "english",
+    "finnish",
+    "french",
+    "german",
+    "hungarian",
+    "italian",
+    "norwegian",
+    "portuguese",
+    "romanian",
+    "russian",
+    "spanish",
+    "swedish",
+    "turkish",
+    "en",
+    "fr",
+]
+FIELDS = [
+    "a",
+    "b",
+    "c",
+    "a.b",
+    "a.b.c",
+    "b.c",
+    "0",
+    "a.0",
+    "a.language",
+    "b.0.a",
+    "aa",
+    "language",
+    "_id",
+    "a._id",
+    "c.aa",
+    "$**",
+]
 
 
 class Random(random.Random):
@@ -257,7 +350,32 @@ def code_points(db: Any, seed: int) -> list[tuple[str, str]]:
     return out
 
 
-SWEEPS = {"scores": scores, "filters": filters, "code-points": code_points}
+def stop_words(db: Any, seed: int) -> list[tuple[str, str]]:
+    """Every word of every list, searched for in one language."""
+    source = Path(__file__).parents[2] / "crates/secantus-core/src/fts/stop_words.rs"
+    words = sorted(set(re.findall(r'"([^"]+)"', source.read_text(encoding="utf-8"))))
+    language = LANGUAGES[seed % len(LANGUAGES)]
+    db.drop_collection("t")
+    db.create_collection("t")
+    db.t.create_index([("a", "text")])
+    out = []
+    # One at a time says which word it is; a chunk is quicker, and enough.
+    for at in range(0, len(words), 40):
+        text = {"$search": " ".join(words[at : at + 40]), "$language": language}
+        said = db.command(
+            {"explain": {"find": "t", "filter": {"$text": text}}, "verbosity": "queryPlanner"}
+        )
+        parsed = searched(said["queryPlanner"]["winningPlan"])
+        out.append((f"{language}: {text['$search']}", show(sorted(parsed["terms"]))))
+    return out
+
+
+SWEEPS = {
+    "scores": scores,
+    "filters": filters,
+    "code-points": code_points,
+    "stop-words": stop_words,
+}
 
 
 def main() -> int:
@@ -279,7 +397,7 @@ def main() -> int:
         if len(theirs) != len(ours):
             print(f"seed {seed}: {len(theirs)} answers of mongod's, {len(ours)} of ours")
             different += 1
-        for (name, a), (_, b) in zip(theirs, ours):
+        for (name, a), (_, b) in zip(theirs, ours, strict=False):
             compared += 1
             if a != b:
                 different += 1

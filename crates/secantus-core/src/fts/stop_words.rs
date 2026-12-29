@@ -1,6 +1,6 @@
 //! The stop words mongod 8.2.11 leaves out of a text index, per language: each
 //! word was indexed on the server and is here because it made no key
-//! (`tools/probes/text_stop_words.py`). The lists are Snowball's, with
+//! (`tools/probes/text_search.py stop-words`). The lists are Snowball's, with
 //! mongod's own misreadings of them (`el\u{f5}` for `el\u{151}`, the Russian
 //! words without their `\u{43f}` and `\u{447}`), sorted by their bytes.
 

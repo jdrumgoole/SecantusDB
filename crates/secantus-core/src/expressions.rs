@@ -11031,6 +11031,21 @@ pub fn py_eq(a: &Bson, b: &Bson) -> Result<bool, Fallback> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_updates_pipeline_reads_no_metadata() {
+        // Measured 8.2.11, 2026-12-29.
+        let read = || {
+            evaluate(
+                &doc! {},
+                &bson::bson!({"$ifNull": [{"$meta": "textScore"}, 7]}),
+                &Vars::new(),
+            )
+        };
+        assert!(read().is_err());
+        assert_eq!(super::with_metadata_missing(read).unwrap(), Bson::Int32(7));
+        assert!(read().is_err());
+    }
+
+    #[test]
     fn date_arithmetic_rounds_as_mongod_does() {
         // Measured on mongod 8.2.11, 2026-10-20 (RM-212).
         let base = bson::DateTime::from_millis(1_577_836_800_000);

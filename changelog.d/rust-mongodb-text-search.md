@@ -37,3 +37,7 @@ either server. Nothing else to install or run beside the database.
 - `explain` counts only the keys between `min` and `max`, and no longer prints
   the predicates derived from an `$expr` inside an `$or`.
 - A `2d` index with a collation is refused (67).
+- A `$sort` by `randVal`, `searchScore` or `vectorSearchScore` behind a
+  `$group` runs, ordering by a value no document has.
+- The profile entry of an `update` or `findAndModify` that sorts says
+  `hasSortStage`, and a `findAndModify` with `fields` lists its stages.

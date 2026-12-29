@@ -1362,3 +1362,25 @@ mod not_of_a_negation {
         }
     }
 }
+
+#[cfg(test)]
+mod residual_cmp_tests {
+    use super::residual_cmp;
+    use bson::doc;
+
+    /// Clauses of one kind go by what they hold, the shorter first
+    /// (measured 8.2.11, 2026-12-29).
+    #[test]
+    fn nested_clauses_go_by_what_they_hold() {
+        let not = |field: &str| doc! { field: { "$not": { "$eq": 1 } } };
+        let and = |fields: &[&str]| {
+            doc! { "$and": fields.iter().map(|f| doc! { *f: { "$eq": 1 } }).collect::<Vec<_>>() }
+        };
+        assert!(residual_cmp(&not("a"), &not("b")).is_lt());
+        assert!(residual_cmp(&and(&["a", "c"]), &and(&["b", "c"])).is_lt());
+        assert!(residual_cmp(&and(&["a", "b"]), &and(&["a", "b", "c"])).is_lt());
+        // A value decides nothing.
+        let eq = |n: i32| doc! { "a": { "$eq": n } };
+        assert!(residual_cmp(&eq(2), &eq(1)).is_eq());
+    }
+}

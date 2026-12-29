@@ -491,8 +491,8 @@ _SCORED = {"a": [{"$score": {"score": "$x"}}], "b": [{"$score": {"score": {"$add
 #: `document_source_score_fusion.cpp`), each with the collection it runs
 #: against. Pinned instead against mongod's hashes in `secantus-commands`'
 #: `query_shape.rs`, as this server cannot explain them yet: an input of
-#: `$text` (no text index), of `$geoNear` (RM-552) and a
-#: `combination.method` of `"avg"` (RM-553).
+#: `$geoNear` (RM-552) and a `combination.method` of `"avg"` (RM-553). An
+#: input of `$text`, which needs an index, is in `test_text_search.py`.
 HYBRID: list[tuple[str, list]] = [
     ("c", [_rank_fusion(_RANKED)]),
     ("c", [_rank_fusion(_RANKED, scoreDetails=True)]),

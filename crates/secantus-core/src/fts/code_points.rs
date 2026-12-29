@@ -1,5 +1,5 @@
 //! What mongod 8.2.11's text index (version 3) does to each code point, read
-//! off the server by `tools/probes/text_code_points.py`: which end a token,
+//! off the server by `tools/probes/text_search.py code-points`: which end a token,
 //! what each folds to, and what is left of each without its diacritics.
 
 /// Code points that end a token, in every language. English keeps the

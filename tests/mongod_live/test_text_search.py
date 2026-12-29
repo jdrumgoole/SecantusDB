@@ -7,13 +7,25 @@ plans and counts `explain` gives."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import pymongo
 import pytest
-
-from tests.backlog.conftest import mongo_answer
-from tests.mongod_live.conftest import same
 from tools.probes import text_search
+
+from tests.backlog.conftest import mongo_answer, rust_mongo_server
+from tests.backlog.test_rm_storage_model import (
+    _assert_no_findings,
+    _mongod_answers,
+    _mongod_on,
+    _mongod_on_secantus_store,
+    _mongod_store_at,
+    _stop_mongod,
+    _until_primary,
+    _validation_findings,
+)
+from tests.mongod_live.conftest import same
 
 SCORE = {"$meta": "textScore"}
 COFFEE = {"$text": {"$search": "coffee"}}
@@ -89,9 +101,7 @@ def _seed(client: Any) -> Any:
     db.c.insert_many([{"_id": i, "a": a, "n": i % 3} for i, a in enumerate(words)])
     db.c.create_index([("a", "text")])
     db.c.create_index("n")
-    db.p.insert_many(
-        [{"_id": i, "p": i % 2, "a": a, "s": -i} for i, a in enumerate(words)]
-    )
+    db.p.insert_many([{"_id": i, "p": i % 2, "a": a, "s": -i} for i, a in enumerate(words)])
     db.p.create_index([("p", 1), ("a", "text"), ("s", 1)])
     db.plain.insert_one({"_id": 1, "a": "coffee"})
     return db
@@ -196,6 +206,46 @@ COMMANDS: list[dict[str, Any]] = [
     _explain({"delete": "c", "deletes": [{"q": COFFEE, "limit": 0}]}),
     _explain({"findAndModify": "c", "query": COFFEE, "remove": True}),
     _explain(_pipeline({"$match": COFFEE}, {"$project": {"s": SCORE}})),
+    # A search in an `$or`: what each branch reads, in what order.
+    _explain(_find({"$or": [COFFEE, {"n": 2}]}, projection={"s": SCORE})),
+    _explain(_find({"$or": [COFFEE, {"n": 2, "_id": {"$gt": 1}}]}, projection={"_id": 1})),
+    _explain(_find({"$or": [{"$and": [COFFEE, {"n": 1}]}, {"n": 2}], "a": {"$exists": True}})),
+    _find({"$or": [{"$or": [{"n": 1}, {"_id": 2}], **COFFEE}, {"n": 5}, {"b": 1}]}),
+    _find({"$or": [COFFEE, {"n": 1}], "n": 1}, sort={"_id": 1}),
+    # A collection there is none of.
+    {"count": "missing", "query": COFFEE},
+    {"count": "missing", "query": {"$nor": [COFFEE]}},
+    {"count": "missing", "query": {"$and": [COFFEE, COFFEE]}},
+    {"update": "missing", "updates": [{"q": COFFEE, "u": {"$set": {"z": 1}}}]},
+    {"update": "missing", "updates": [{"q": COFFEE, "u": {"$set": {"z": 1}}, "upsert": True}]},
+    {"findAndModify": "missing", "query": COFFEE, "update": {"$set": {"z": 1}}, "upsert": True},
+    # The score where no stage, or another one, has it.
+    {"update": "c", "updates": [{"q": COFFEE, "u": [{"$set": {"z": SCORE, "y": 1}}]}]},
+    _pipeline({"$match": COFFEE}, {"$group": {"_id": "$n"}}, {"$sort": {"_id": 1, "s": SCORE}}),
+    _pipeline({"$match": COFFEE}, {"$redact": {"$cond": [SCORE, "$$KEEP", "$$PRUNE"]}}),
+    _pipeline({"$group": {"_id": "$n"}}, {"$sort": {"_id": 1, "s": {"$meta": "randVal"}}}),
+    _explain(
+        _pipeline({"$match": COFFEE}, {"$sort": {"n": 1}}, {"$project": {"s": SCORE}}),
+        "queryPlanner",
+    ),
+    _explain(
+        _pipeline({"$match": COFFEE}, {"$group": {"_id": "$n"}}, {"$sort": {"s": SCORE}}),
+        "queryPlanner",
+    ),
+    _pipeline(
+        {
+            "$rankFusion": {
+                "input": {
+                    "pipelines": {
+                        "words": [{"$match": COFFEE}, {"$sort": BY_SCORE}],
+                        "newest": [{"$sort": {"_id": -1}}, {"$limit": 2}],
+                    }
+                }
+            }
+        },
+        {"$project": {"s": {"$meta": "score"}}},
+        {"$sort": {"_id": 1}},
+    ),
 ]
 
 #: A reply's fields of one run, or of one build.
@@ -219,6 +269,25 @@ def _stable(value: Any) -> Any:
     return [_stable(v) for v in value] if isinstance(value, list) else value
 
 
+@pytest.mark.parametrize(
+    "stages",
+    [
+        [{"$project": {"s": SCORE}}, {"$sort": {"_id": 1}}],
+        [{"$sort": BY_SCORE}, {"$project": {"a": 1}}],
+        [{"$match": COFFEE}],
+    ],
+    ids=repr,
+)
+def test_a_view_that_searches(rust_mongo: Any, mongod: Any, stages: Any) -> None:
+    def answer(client: Any) -> Any:
+        db = _seed(client)
+        db.drop_collection("found")
+        db.command("create", "found", viewOn="c", pipeline=[{"$match": COFFEE}])
+        return mongo_answer(lambda: db.command(_pipeline(*stages, coll="found")))
+
+    same(answer(rust_mongo), answer(mongod))
+
+
 @pytest.mark.parametrize("command", COMMANDS, ids=repr)
 def test_a_command(rust_mongo: Any, mongod: Any, command: Any) -> None:
     def answer(client: Any) -> Any:
@@ -229,3 +298,103 @@ def test_a_command(rust_mongo: Any, mongod: Any, command: Any) -> None:
         return [_stable(list(said)), left, checked["valid"], checked["keysPerIndex"]]
 
     same(answer(rust_mongo), answer(mongod))
+
+
+def _write_searchable(client: pymongo.MongoClient) -> None:
+    """Each kind of text index, over documents written before and after it."""
+    db = client["app"]
+    specs: dict[str, tuple[list, dict]] = {
+        "plain": ([("a", "text")], {}),
+        "weighed": ([("a", "text"), ("b", "text")], {"weights": {"a": 10, "b.c": 3}}),
+        "wild": ([("$**", "text")], {"default_language": "french"}),
+        "compound": ([("p", 1), ("a", "text"), ("s", -1)], {}),
+        "partial": ([("a", "text")], {"partialFilterExpression": {"p": {"$gt": 0}}}),
+    }
+    long = "coffee" * 60
+    for name, (key, options) in specs.items():
+        docs = [
+            {"_id": 1, "p": 1, "s": 1, "a": "Coffee shops, coffee"},
+            {"_id": 2, "p": 0, "s": 2.5, "a": ["tea", "a café"], "b": {"c": "coffee"}},
+            {"_id": 3, "p": 1, "s": None, "a": long},
+            {"_id": 4, "p": 1, "a": "les cafés", "language": "french"},
+            {"_id": 5, "p": 2, "a": "coffee\0tea"},
+        ]
+        db[name].insert_many(docs[:3])
+        db[name].create_index(key, name="words", **options)
+        db[name].insert_many(docs[3:])
+        db[name].update_one({"_id": 1}, {"$set": {"b": {"c": "running shops"}}})
+
+
+def _searched(client: pymongo.MongoClient) -> dict[str, Any]:
+    db = client["app"]
+    out: dict[str, Any] = {}
+    for name in sorted(db.list_collection_names()):
+        out[f"{name} index"] = [dict(ix) for ix in db[name].list_indexes()]
+        for search in ("coffee", "shop -tea", '"a café"', "cafés", "run", "coffee" * 60):
+            for prefix in (0, 1, 2):
+                read = {
+                    "find": name,
+                    "filter": {"p": prefix, "$text": {"$search": search}},
+                    "projection": {"s": SCORE, "_id": 1},
+                    "sort": {"_id": 1},
+                }
+                # The partial index does not hold what has `p` 0: refused.
+                out[f"{name} {search} {prefix}"] = mongo_answer(
+                    lambda read=read: db.command(read)["cursor"]["firstBatch"]
+                )
+    return out
+
+
+def test_mongod_searches_a_store_secantus_wrote(tmp_path: Path) -> None:
+    """mongod finds its own text indexes in the store: every key validates,
+    and each search finds the same documents with the same scores."""
+    ours: dict[str, Any] = {}
+
+    def setup(client: pymongo.MongoClient) -> None:
+        _write_searchable(client)
+        ours.update(_searched(client))
+
+    with _mongod_on_secantus_store(tmp_path, setup) as mongod:
+        names = mongod["app"].list_collection_names()
+        _assert_no_findings({n: _validation_findings(mongod, "app", n) for n in names})
+        found = _searched(mongod)
+        same(ours, found)
+        assert found["plain coffee 1"][1][0]["s"] > 1, "the searches find something"
+        # Its writes find the keys ours made.
+        for name in names:
+            mongod["app"][name].update_many({}, {"$set": {"a": "tea"}})
+            mongod["app"][name].delete_many({"_id": {"$lt": 3}})
+        _assert_no_findings({n: _validation_findings(mongod, "app", n) for n in names})
+
+
+@pytest.mark.parametrize("kill", [False, True], ids=["stopped", "killed"])
+def test_secantus_searches_a_store_mongod_wrote(tmp_path: Path, kill: bool) -> None:
+    """The other way, and back: our writes to mongod's text index leave the
+    keys mongod's `validate` expects."""
+    theirs: dict[str, Any] = {}
+
+    def setup(client: pymongo.MongoClient) -> None:
+        _write_searchable(client)
+        theirs.update(_searched(client))
+
+    store, _ = _mongod_store_at(tmp_path, setup, kill=kill)
+    with rust_mongo_server(store) as rust:
+        same(_searched(rust), theirs)
+        names = rust["app"].list_collection_names()
+        for name in names:
+            checked = rust["app"].command("validate", name, full=True)
+            assert checked["valid"], checked
+            rust["app"][name].update_one({"_id": 1}, {"$set": {"a": "tea shops"}})
+            rust["app"][name].insert_one({"_id": 9, "p": 1, "a": "more coffee"})
+            rust["app"][name].delete_one({"_id": 3})
+        left = _searched(rust)
+        port = (rust.address or ("", 0))[1]
+    proc, mongod = _mongod_on(store, port, "rs0")
+    try:
+        assert mongod is not None, "mongod refused the store (see its log beside the store)"
+        with _mongod_answers(store):
+            _until_primary(mongod)
+            _assert_no_findings({n: _validation_findings(mongod, "app", n) for n in names})
+            same(left, _searched(mongod))
+    finally:
+        _stop_mongod(proc, mongod)

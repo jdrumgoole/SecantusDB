@@ -1226,6 +1226,41 @@ mod tests {
     }
 
     #[test]
+    fn a_read_of_metadata_no_stage_sets_is_refused() {
+        let score = || doc! { "$meta": "textScore" };
+        let search = doc! { "$match": { "$text": { "$search": "x" } } };
+        let project = doc! { "$project": { "s": score() } };
+        assert_eq!(
+            unavailable_read(&stages(vec![search, project.clone()])),
+            None
+        );
+        let (code, message) = unavailable_read(&stages(vec![project])).unwrap_or_default();
+        assert_eq!(code, 40218);
+        assert!(message.starts_with("query requires text score metadata"));
+        // From the query system, where the sort is the query's.
+        let sort = doc! { "$sort": { "s": score() } };
+        let (code, message) = unavailable_read(&stages(vec![sort])).unwrap_or_default();
+        assert_eq!(code, 40218);
+        assert!(message.starts_with("Failed to determine"));
+    }
+
+    #[test]
+    fn a_sort_by_a_random_value_behind_a_group_reads_none() {
+        let sort = doc! { "$sort": { "_id": 1, "r": { "$meta": "randVal" } } };
+        let mut alone = stages(vec![sort.clone()]);
+        let whole = alone.clone();
+        settle_missing(&mut alone, &whole);
+        assert_eq!(alone, whole);
+        let mut grouped = stages(vec![doc! { "$group": { "_id": "$a" } }, sort]);
+        let whole = grouped.clone();
+        settle_missing(&mut grouped, &whole);
+        assert_eq!(
+            grouped[1],
+            Bson::Document(doc! { "$sort": { "_id": 1, UNSET: 1 } })
+        );
+    }
+
+    #[test]
     fn a_project_behind_matches_reads_the_record_id() {
         let pipeline = stages(vec![
             doc! { "$match": { "a": 1 } },
