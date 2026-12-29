@@ -1248,8 +1248,10 @@ pub struct VectorCheck {
     pub entries: u64,
     /// Rows with a vector the index should hold and does not.
     pub missing: Vec<i64>,
-    /// What is wrong with the graph itself.
+    /// What is wrong with the graph itself, or with what is kept of it.
     pub faults: Vec<String>,
+    /// Neighbour lists kept in memory.
+    pub kept: u64,
 }
 
 /// Rows a vacuum looks at in one go.
@@ -1293,11 +1295,12 @@ impl Storage {
 
     /// The definition and table of the vector index `name`, as `session` sees
     /// them. Kept while no catalog change is made or under way anywhere, and
-    /// only where the session sees what every other does
-    /// ([`Storage::planner_shared_gen`]).
+    /// only where the session sees what every other does: `gen` is what
+    /// [`Storage::planner_shared_gen`] said before its snapshot was taken.
     fn named_vector_index(
         &self,
         session: &Session,
+        gen: Option<u64>,
         (db, coll, name): (&str, &str, &str),
     ) -> Result<Arc<NamedIndex>> {
         let read = || -> Result<NamedIndex> {
@@ -1314,7 +1317,7 @@ impl Storage {
                 rows: placement_ident(session, db, coll)?.ok_or_else(no_collection_table)?,
             })
         };
-        let Some(gen) = self.planner_shared_gen(session) else {
+        let Some(gen) = gen else {
             return read().map(Arc::new);
         };
         let key = format!("{db}\0{coll}\0{name}");
@@ -1489,17 +1492,22 @@ impl Storage {
         name: &str,
         query: &[u8],
         ef_search: usize,
-        each: &mut dyn FnMut(&[u8]) -> bool,
+        each: &mut dyn FnMut(Cow<'_, [u8]>) -> bool,
     ) -> Result<()> {
         // The snapshot the rows are read in comes before the index's, which
         // then holds an entry for every row it sees.
         let _noted = self.snapshots.note();
         let session = self.op_session()?;
         let own = matches!(session, OpSession::Pooled(..));
+        // Loaded before the snapshot of the catalog that is kept under it.
+        let gen = self.planner_shared_gen(&session);
         if own {
             session.begin_transaction(None)?;
         }
-        let out = self.vector_search_in(&session, (db, coll, name), query, ef_search, each);
+        let named = self.named_vector_index(&session, gen, (db, coll, name));
+        let out = named.and_then(|named| {
+            self.vector_search_in(&session, (db, coll, name), &named, query, ef_search, each)
+        });
         if own {
             let ended = session.rollback_transaction(None);
             out?;
@@ -1513,12 +1521,11 @@ impl Storage {
         &self,
         session: &Session,
         (db, coll, name): (&str, &str, &str),
+        NamedIndex { index, ident, rows }: &NamedIndex,
         query: &[u8],
         ef_search: usize,
-        each: &mut dyn FnMut(&[u8]) -> bool,
+        each: &mut dyn FnMut(Cow<'_, [u8]>) -> bool,
     ) -> Result<()> {
-        let named = self.named_vector_index(session, (db, coll, name))?;
-        let NamedIndex { index, ident, rows } = &*named;
         index.check(query)?;
         let state = self.vector_state(ident);
         if state.unfinished.load(Ordering::SeqCst) {
@@ -1554,7 +1561,7 @@ impl Storage {
                     }))
             };
             if let Some(blob) = own.get(&row) {
-                return Ok(!(current(blob)? && seen.insert(row)) || each(blob));
+                return Ok(!(current(blob)? && seen.insert(row)) || each(Cow::Borrowed(blob)));
             }
             cur.reset()?;
             cur.set_key_ssq(db, coll, &RecordId::Long(row));
@@ -1563,14 +1570,13 @@ impl Storage {
                 Err(e) if e.is_not_found() => return Ok(true),
                 Err(e) => return Err(e.into()),
             }
-            let value = cur.get_value_u()?;
-            let blob = value.as_slice();
+            let blob = cur.get_value_u()?;
             if let Some(o) = &overlay {
-                if o.rows.contains_key(&id_key_of_blob(blob)?) {
+                if o.rows.contains_key(&id_key_of_blob(&blob)?) {
                     return Ok(true);
                 }
             }
-            Ok(!(current(blob)? && seen.insert(row)) || each(blob))
+            Ok(!(current(&blob)? && seen.insert(row)) || each(Cow::Owned(blob)))
         };
         thread_local! {
             static SCRATCH: RefCell<Scratch> = RefCell::default();
@@ -1817,8 +1823,12 @@ impl Storage {
         let session = self.pooled_session()?;
         let (desc, index, ident) = self.vector_index_of(&session, db, coll, name)?;
         let table = Table::open(&session, &ident, index.width())?;
+        let kept = &self.vector_state(&ident).kept;
+        let (since, nodes) = (kept.since(), kept.nodes());
         reading(&session, || {
             let mut check = VectorCheck::default();
+            // What is kept in memory of it and is not what the table has.
+            let mut stale = Vec::new();
             let mut entries: HashMap<i64, Vec<u64>> = HashMap::new();
             let mut levels: HashMap<NodeId, usize> = HashMap::new();
             let mut at = None;
@@ -1830,6 +1840,16 @@ impl Storage {
                     check.nodes += 1;
                     check.entries += n.rows.len() as u64;
                     levels.insert(n.id, n.level);
+                    nodes.each_node(&[n.id], |_, node| {
+                        let kept = node.and_then(|k| k.split_first());
+                        if kept.is_some_and(|(l, v)| usize::from(*l) != n.level || v != n.vector) {
+                            stale.push(format!("another node {} is kept", n.id));
+                        }
+                    });
+                    let mut rows = Vec::new();
+                    if nodes.rows(n.id, &mut rows) && rows != n.rows {
+                        stale.push(format!("node {} is kept with rows {rows:?}", n.id));
+                    }
                     for r in n.rows {
                         entries.entry(r).or_default().push(hash_of(&n.vector));
                     }
@@ -1838,6 +1858,13 @@ impl Storage {
             for (id, level) in &levels {
                 for layer in 0..=*level {
                     let list = table.list(*id, layer)?;
+                    let mut was = Vec::new();
+                    if nodes.list(*id, layer, &mut was) {
+                        check.kept += 1;
+                        if was != list {
+                            stale.push(format!("node {id} is kept with {was:?} at {layer}"));
+                        }
+                    }
                     if list.len() > layer_m(index.m, layer) {
                         check
                             .faults
@@ -1858,6 +1885,10 @@ impl Storage {
                 }
                 None if !levels.is_empty() => check.faults.push("no entry point".into()),
                 _ => {}
+            }
+            // It is newer than this snapshot once there is a change.
+            if since.is_some() && kept.since() == since {
+                check.faults.append(&mut stale);
             }
             let cur = open_doc_cursor(&session, db, coll, None)?;
             let mut more = cur.first()?;

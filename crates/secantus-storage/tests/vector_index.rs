@@ -126,7 +126,7 @@ fn read_row(blob: &[u8]) -> (i64, Vec<f32>) {
 fn found(st: &Storage, q: &[f32], ef: usize) -> Vec<(i64, Vec<f32>)> {
     let mut out = Vec::new();
     st.vector_search("d", "c", "v_ix", &bytes(q), ef, &mut |b| {
-        out.push(read_row(b));
+        out.push(read_row(&b));
         true
     })
     .unwrap();
@@ -233,13 +233,25 @@ fn rows_of_one_vector_share_nodes() {
     let (home, st) = scratch_store();
     create(&st, doc! {});
     let v = vector(1, 1);
-    let docs = (0..35i64)
-        .map(|i| enc(&doc! {"_id": i, "v": bson_of(&v)}))
-        .collect();
-    st.insert("d", "c", docs, true).unwrap();
+    for ids in [0..3i64, 3..4, 4..12, 12..35] {
+        let n = ids.end as usize;
+        let docs = ids
+            .map(|i| enc(&doc! {"_id": i, "v": bson_of(&v)}))
+            .collect();
+        st.insert("d", "c", docs, true).unwrap();
+        // Each search after the first has the nodes of the one before kept.
+        assert_eq!(found(&st, &v, 40).len(), n);
+        assert_eq!(agrees(&st), n as u64);
+    }
     let check = st.check_vector_index("d", "c", "v_ix").unwrap();
     assert_eq!((check.nodes, check.entries), (4, 35));
     assert_eq!(found(&st, &v, 40).len(), 35);
+    // A vacuum that removes no node leaves what is kept, but for its rows.
+    for i in [2i64, 11, 34] {
+        assert!(st.delete_by_id("d", "c", &Bson::Int64(i)).unwrap());
+    }
+    assert_eq!((vacuum(&st).removed, agrees(&st)), (3, 32));
+    assert_eq!(found(&st, &v, 40).len(), 32);
     drop(st);
     std::fs::remove_dir_all(&home).unwrap();
 }
@@ -408,6 +420,62 @@ fn writers_vacuums_and_searches_run_together() {
     assert_eq!(done.entries, rows.len() as u64);
     assert_eq!(agrees(&st), rows.len() as u64);
     answers(&st, &rows);
+    drop(st);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_search_finds_every_row_committed_before_it() {
+    let (home, st) = scratch_store();
+    let mut rows = Rows::new();
+    insert(&st, &mut rows, 0..400);
+    create(&st, doc! {});
+    // Moved to `vector(id, version)`, both known once they are committed.
+    let (last, stop) = (AtomicU64::new(399), AtomicBool::new(false));
+    let find = |n: u64| {
+        let (id, version) = ((n % 400) as i64, (n / 400) as i64);
+        let got = found(&st, &vector(id, version), 60);
+        // It may be on its way to where it goes next.
+        if last.load(Ordering::SeqCst) + 1 < n + 400 {
+            assert_eq!(got[0], (id, vector(id, version)), "write {n}");
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    find(last.load(Ordering::SeqCst));
+                }
+            });
+        }
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                vacuum(&st);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        // Whatever fails, the others are told to stop.
+        let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for n in 400..2000u64 {
+                let (id, version) = ((n % 400) as i64, (n / 400) as i64);
+                assert!(update(&st, id, &vector(id, version)).unwrap());
+                last.store(n, Ordering::SeqCst);
+                find(n);
+            }
+        }));
+        stop.store(true, Ordering::SeqCst);
+        wrote.unwrap();
+    });
+    for id in 0..400 {
+        rows.insert(id, vector(id, 4));
+    }
+    answers(&st, &rows);
+    agrees(&st);
+    vacuum(&st);
+    answers(&st, &rows);
+    let check = st.check_vector_index("d", "c", "v_ix").unwrap();
+    assert!(check.kept > 100, "{check:?}");
+    assert_eq!(agrees(&st), 400);
     drop(st);
     std::fs::remove_dir_all(&home).unwrap();
 }

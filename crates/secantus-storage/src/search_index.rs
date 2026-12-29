@@ -852,13 +852,13 @@ impl Storage {
                 let mut failed = None;
                 self.vector_search(db, coll, &name, query.vector, ef, &mut |blob| {
                     let met = (|| {
-                        let raw = bson::RawDocument::from_bytes(blob)
+                        let raw = bson::RawDocument::from_bytes(&blob)
                             .map_err(|_| StorageError::QueryUnsupported)?;
                         let pass = query.filter.is_empty()
                             || secantus_core::query::matches_raw(raw, query.filter, &vars, None)
                                 .map_err(query_fault)?;
                         if pass {
-                            near.meet(blob)?;
+                            near.meet(&blob)?;
                         }
                         Ok(())
                     })();
