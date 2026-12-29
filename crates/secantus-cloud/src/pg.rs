@@ -408,6 +408,9 @@ async fn session(shared: &Shared, client: &mut Client, startup: Vec<u8>) -> Resu
     }
     let (id, user, verified) = in_time_or(login(shared, client, &startup)).await?;
 
+    let Some(_seat) = shared.manager.seat(&id) else {
+        return Err(Fatal::new("53300", "sorry, too many clients already").into());
+    };
     let attached = shared
         .manager
         .attach(&id, Engine::Postgresql)

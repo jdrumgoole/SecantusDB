@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use crate::auth;
 use crate::catalogue::{DbId, Engine};
 use crate::gateway::Shared;
-use crate::manager::{Instance, Phase, WakeError};
+use crate::manager::{Instance, Phase, Seat, WakeError};
 use crate::net::{read_some, Client, TLS_HANDSHAKE};
 
 /// The set name the server advertises, which its change streams need.
@@ -90,6 +90,8 @@ struct Login {
     user: String,
     /// The database the driver authenticated against, `admin` by default.
     source: String,
+    /// Taken once it is proved.
+    seat: Option<Seat>,
 }
 
 /// A login under way.
@@ -811,6 +813,7 @@ impl Connection {
                 database,
                 user: name,
                 source: source.to_owned(),
+                seat: None,
             }),
             skip_empty_exchange: request
                 .get_document("options")
@@ -853,10 +856,25 @@ impl Connection {
             (last, conversation.skip_empty_exchange)
         };
         if done {
-            let login = conversation.login.ok_or_else(authentication_failed)?;
-            if self.login.as_ref().map(|l| &l.database) != Some(&login.database) {
-                self.link = None;
-            }
+            let mut login = conversation.login.ok_or_else(authentication_failed)?;
+            login.seat = match self.login.take() {
+                Some(before) if before.database == login.database => before.seat,
+                before => {
+                    drop(before);
+                    self.link = None;
+                    let seat = self.shared.manager.seat(&login.database);
+                    Some(seat.ok_or_else(|| {
+                        CommandError::new(
+                            462,
+                            "IngressRequestRateLimitExceeded",
+                            format!(
+                                "this database has as many connections as it may, {}",
+                                self.shared.config.max_connections
+                            ),
+                        )
+                    })?)
+                }
+            };
             self.login = Some(login);
         } else {
             self.conversation = Some(conversation);

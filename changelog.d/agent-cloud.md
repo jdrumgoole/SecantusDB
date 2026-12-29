@@ -21,3 +21,4 @@ copying anything. The design is in `tasks/plan-agent-cloud.md`.
 - `secantus-wt`: WiredTiger can run on any file system given to it
   (`Connection::open_on`), and `secantus-storage`, `secantus-mdb` and
   `secantus-pg` can open a store on one and serve on a Unix socket alone.
+- `docs/cloud.md`: how to run it.

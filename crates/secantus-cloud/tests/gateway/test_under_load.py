@@ -1,11 +1,16 @@
 """Databases put to sleep again and again under clients that keep working."""
 
+import os
 import random
 import threading
 import time
+from pathlib import Path
 
 import psycopg
 import pymongo
+import pytest
+from conftest import wait_for
+from pymongo.errors import OperationFailure
 
 
 def together(works) -> list[Exception]:
@@ -109,3 +114,57 @@ def test_clients_that_vanish_leave_nothing_behind(start):
         assert time.monotonic() - began < 5, left
         time.sleep(0.05)
     gateway.wait_until(database, "asleep")
+
+
+def test_a_database_has_only_so_many_connections(start):
+    gateway = start("--max-connections", "3")
+    shop, books = gateway.create("mongodb"), gateway.create("postgresql")
+    others = gateway.create("postgresql")
+
+    def held(database):
+        return gateway.ask("GET", f"/v1/databases/{database['id']}").body["connections"]
+
+    open_ones = [gateway.pg(books) for _ in range(3)]
+    with pytest.raises(psycopg.OperationalError, match="sorry, too many clients already"):
+        gateway.pg(books)
+    assert held(books) == 3
+    # Nobody else's are taken, and one that ends makes room.
+    gateway.pg(others).close()
+    open_ones.pop().close()
+    wait_for(lambda: held(books) == 2)
+    open_ones.append(gateway.pg(books))
+    for connection in open_ones:
+        assert connection.execute("select 1").fetchone() == (1,)
+        connection.close()
+
+    clients = [gateway.mongo(shop) for _ in range(3)]
+    for client in clients:
+        client.t.c.insert_one({})
+    with gateway.mongo(shop) as one_more:
+        with pytest.raises(OperationFailure, match="as many connections as it may, 3") as refused:
+            one_more.t.c.find_one()
+        assert refused.value.code == 462
+    # They are its connections still when it sleeps.
+    assert gateway.sleep(shop).status == 200
+    assert held(shop) == 3
+    clients.pop().close()
+    wait_for(lambda: held(shop) == 2)
+    with gateway.mongo(shop) as one_more:
+        assert one_more.t.c.count_documents({}) == 3
+    for client in clients:
+        client.close()
+    wait_for(lambda: held(shop) == 0)
+
+
+def test_a_stop_leaves_no_process(start):
+    gateway = start("--pool-size", "2")
+    # While the first workers are being made ready.
+    assert gateway.stop() == 0
+    left = []
+    for link in Path("/proc").glob("[0-9]*/cwd"):
+        try:
+            if str(gateway.home) in os.readlink(link):
+                left.append(int(link.parts[2]))
+        except OSError:
+            continue
+    assert left == []

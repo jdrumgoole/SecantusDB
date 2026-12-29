@@ -1,0 +1,93 @@
+# A database for every application
+
+`secantusd-cloud` serves very many databases from one host. Each application,
+customer or AI agent gets a MongoDB or PostgreSQL database of its own. One that
+nobody is using has no process and takes no memory of its own: it is bytes in
+object storage. An ordinary driver with an ordinary connection string wakes it.
+
+It is not released yet: build it from source on Linux. It is newer than the two
+servers it runs, so keep other copies of what you put in it.
+
+## Start it
+
+```sh
+cd crates
+cargo build --release -p secantus-cloud
+for engine in mdb pg; do
+  (cd secantus-cloud-worker &&
+   cargo build --release --no-default-features --features $engine)
+done
+cp secantus-cloud-worker/target/release/secantus-cloud-worker-* target/release/
+
+openssl rand -hex 32 > api-token
+target/release/secantusd-cloud --data-dir data \
+    --store file:///srv/databases --api-token-file api-token
+```
+
+`--store` names where the databases live. `s3://bucket/prefix` is Amazon S3 or
+a service that speaks its protocol, with the address and the keys taken from
+the variables every S3 tool reads (`AWS_ENDPOINT_URL`, `AWS_REGION`,
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). The service must support
+`If-None-Match` on a `PUT`: it is what stops a second writer.
+
+`secantusd-cloud --help` lists every option.
+
+## Create, branch and delete
+
+Everything is one HTTP API, with the token as its bearer:
+
+| request | what it does |
+| --- | --- |
+| `POST /v1/databases` `{"engine": "mongodb", "name": "shop"}` | creates a database (`mongodb` or `postgresql`), and answers its connection string once |
+| `GET /v1/databases` | lists them, in pages (`limit`, `after`) |
+| `GET /v1/databases/{id}` | what it is doing, its connections and its last error |
+| `POST /v1/databases/{id}/branches` `{"at": "2026-12-28T21:00:00Z"}` | a new database that starts as this one is, or as it was then |
+| `POST /v1/databases/{id}/sleep` | puts it to sleep now |
+| `DELETE /v1/databases/{id}` | deletes it; its branches go first |
+| `GET /v1/stats` | how many are awake, how long wakes take, what failed |
+
+A branch copies nothing, so it takes as long for a large database as for a
+small one. It can start at any moment of the last seven days
+(`--keep-history-days`).
+
+## Sleeping and waking
+
+A database sleeps after a minute without a request (`--idle-seconds`), unless a
+cursor or a transaction is open in it. A MongoDB client stays connected while
+its database sleeps, and its next operation wakes it. A PostgreSQL connection
+belongs to one server process, so it is closed when the database sleeps, as
+any PostgreSQL server closes one at a shutdown; a connection pool opens
+another. An `idle in transaction` connection keeps its database awake.
+
+At most `--max-awake` databases are awake at once. When one more is wanted, the
+one used longest ago is put to sleep.
+
+## What is kept when something fails
+
+A write is acknowledged once it is in the store. Killing a database's process,
+the server or the whole host loses none that was. To replace a host, start
+`secantusd-cloud` on another with the same `--store` and an empty `--data-dir`:
+it finds every database there. The one it replaces notices and stops.
+
+With object storage that means tens of milliseconds for each commit on one
+connection. Concurrent commits share a wait.
+
+## Neighbours
+
+Each awake database is a process that can reach its own data and nothing else:
+no other file, no network, no program. It never sees the store's keys. What one
+may take of the host is bounded:
+
+| option | default |
+| --- | --- |
+| `--worker-memory-mb` | 1024; one that asks for more is stopped, and its next connection wakes it |
+| `--worker-processors` | as many as are free, and its share when others want them |
+| `--max-connections` | 500 logged in at once |
+| `--cache-mb` | 256 of storage engine cache |
+
+The memory and processor bounds need Linux control groups that the server may
+write to: run it as root, or under systemd with `Delegate=yes`. Without them
+only memory is bounded.
+
+There is one user of each database, its owner. Users and roles made inside a
+database do not log in through `secantusd-cloud`.
