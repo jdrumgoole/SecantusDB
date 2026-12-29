@@ -1021,10 +1021,22 @@ fn open_doc_cursor(
     coll: &str,
     config: Option<&str>,
 ) -> std::result::Result<DocCursor, WtError> {
-    let Some((ident, clustered)) = placement_ident(session, db, coll)? else {
+    let Some(placement) = placement_ident(session, db, coll)? else {
         return Err(no_collection_table());
     };
-    let cur = match session.open_cursor(&mdb_catalog::table_uri(&ident), config) {
+    open_placed_cursor(session, db, coll, &placement, config)
+}
+
+/// [`open_doc_cursor`] where [`placement_ident`] says the documents are.
+fn open_placed_cursor(
+    session: &Session,
+    db: &str,
+    coll: &str,
+    (ident, clustered): &(String, bool),
+    config: Option<&str>,
+) -> std::result::Result<DocCursor, WtError> {
+    let clustered = *clustered;
+    let cur = match session.open_cursor(&mdb_catalog::table_uri(ident), config) {
         Ok(c) => c,
         // The placement is in this reader's snapshot but its table is gone:
         // the collection was dropped after the snapshot was taken. Reading
@@ -1046,7 +1058,7 @@ fn open_doc_cursor(
         db: db.to_string(),
         coll: coll.to_string(),
         clustered,
-        headers: tuple_headers::Headers::open(session, coll, &ident, clustered)?,
+        headers: tuple_headers::Headers::open(session, coll, ident, clustered)?,
     })
 }
 

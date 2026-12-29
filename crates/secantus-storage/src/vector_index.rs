@@ -674,7 +674,7 @@ struct Walk<'a> {
     nodes: &'a Nodes,
     /// [`Kept::since`], from before the table's snapshot.
     since: Option<u64>,
-    found: Vec<(usize, usize, &'a [u8])>,
+    found: Vec<(usize, &'a [u8])>,
     missing: Vec<usize>,
 }
 
@@ -716,27 +716,21 @@ impl Graph for Walk<'_> {
     ) -> Result<()> {
         self.found.clear();
         self.missing.clear();
-        // Every vector is asked for before the first is waited for.
-        for (i, id) in nodes.iter().enumerate() {
-            match self.nodes.node(*id) {
-                Some((level, vector)) => {
-                    prefetch(vector);
-                    self.found.push((i, level, vector));
-                }
-                None => self.missing.push(i),
-            }
-        }
-        for (i, level, vector) in &self.found {
+        let (found, missing) = (&mut self.found, &mut self.missing);
+        self.nodes.each_node(nodes, |i, node| match node {
+            Some(node) => found.push((i, node)),
+            None => missing.push(i),
+        });
+        for (i, node) in found {
+            let [level, vector @ ..] = node else { continue };
             // Whether it stands for a row still is asked of the table, for
             // the nodes a search ends with.
-            visit(
-                *i,
-                Neighbour {
-                    level: *level,
-                    live: true,
-                    vector,
-                },
-            );
+            let node = Neighbour {
+                level: usize::from(*level),
+                live: true,
+                vector,
+            };
+            visit(*i, node);
         }
         if self.missing.is_empty() {
             return Ok(());
@@ -796,8 +790,18 @@ fn writing<T>(session: &Session, mut f: impl FnMut() -> Result<T>) -> Result<T> 
 const VECTOR_NAMES_MAX: usize = 1024;
 
 /// By database, collection and name, the catalog generation a definition was
-/// read in, and it with its table's ident.
-pub(crate) type VectorNames = Mutex<HashMap<String, (u64, Arc<(VectorIndex, String)>)>>;
+/// read in, and it.
+pub(crate) type VectorNames = Mutex<HashMap<String, (u64, Arc<NamedIndex>)>>;
+
+/// What a search asks of the catalog.
+#[derive(Debug, PartialEq)]
+pub(crate) struct NamedIndex {
+    index: VectorIndex,
+    /// Of the index's table.
+    ident: String,
+    /// Where the collection's rows are ([`placement_ident`]).
+    rows: (String, bool),
+}
 
 /// The definition and table of the vector index `name`, from its own rows of
 /// the catalog as `session` sees them: a search reads no other index's.
@@ -835,19 +839,6 @@ fn named_index(
         return Ok(None);
     };
     Ok(index_ident(session, db, coll, name)?.map(|ident| (index, ident)))
-}
-
-/// Ask for `vector`'s bytes to be brought near.
-#[inline]
-fn prefetch(vector: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
-    for line in vector.chunks(64).take(4) {
-        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-        // SAFETY: a prefetch reads nothing, and SSE is part of x86-64.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = vector;
 }
 
 /// Forget what every store of this process keeps of its vector indexes, for
@@ -1308,13 +1299,20 @@ impl Storage {
         &self,
         session: &Session,
         (db, coll, name): (&str, &str, &str),
-    ) -> Result<Arc<(VectorIndex, String)>> {
-        let read = || -> Result<(VectorIndex, String)> {
-            if let Some(found) = named_index(session, db, coll, name)? {
-                return Ok(found);
-            }
-            let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
-            Ok((index, ident))
+    ) -> Result<Arc<NamedIndex>> {
+        let read = || -> Result<NamedIndex> {
+            let (index, ident) = match named_index(session, db, coll, name)? {
+                Some(found) => found,
+                None => {
+                    let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
+                    (index, ident)
+                }
+            };
+            Ok(NamedIndex {
+                index,
+                ident,
+                rows: placement_ident(session, db, coll)?.ok_or_else(no_collection_table)?,
+            })
         };
         let Some(gen) = self.planner_shared_gen(session) else {
             return read().map(Arc::new);
@@ -1519,7 +1517,8 @@ impl Storage {
         ef_search: usize,
         each: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<()> {
-        let (index, ident) = &*self.named_vector_index(session, (db, coll, name))?;
+        let named = self.named_vector_index(session, (db, coll, name))?;
+        let NamedIndex { index, ident, rows } = &*named;
         index.check(query)?;
         let state = self.vector_state(ident);
         if state.unfinished.load(Ordering::SeqCst) {
@@ -1529,7 +1528,7 @@ impl Storage {
         }
         let params = index.params();
         let query = index.metric.query(query);
-        let cur = open_doc_cursor(session, db, coll, None)?;
+        let cur = open_placed_cursor(session, db, coll, rows, None)?;
         let overlay = overlay_for(db, coll);
         let own: HashMap<i64, &Vec<u8>> = overlay
             .iter()

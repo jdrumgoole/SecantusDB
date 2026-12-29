@@ -48932,11 +48932,9 @@ impl PgHandler {
             && presorted < sel.order.len()
             && !(!sel.windows.is_empty() && window_order::presorted(&sel.order, &window_sorted))
         {
-            // Without a Sort only what is computed below one is wanted: the
-            // index has compared the distances.
-            if !by_distance || sel.sort_input.contains(&true) {
-                self.materialise_sort_input(&mut docs, sel, &def)?;
-            }
+            // The index has compared the distances: no Sort, and no keys.
+            let keys = if by_distance { &[] } else { &*sel.order };
+            self.materialise_sort_input(&mut docs, sel, keys, &def)?;
             if by_distance {
                 // In order as they were read.
             } else
@@ -49180,6 +49178,7 @@ impl PgHandler {
         &self,
         docs: &mut [Document],
         sel: &secantus_pgplan::Select,
+        order: &[secantus_pgplan::OrderKey],
         def: &TableDef,
     ) -> PgWireResult<()> {
         let cols: Vec<usize> = (0..sel.columns.len())
@@ -49189,7 +49188,7 @@ impl PgHandler {
             })
             .collect();
         if cols.is_empty() {
-            return materialise_order_exprs(docs, &sel.order).map_err(|e| Self::err(&e));
+            return materialise_order_exprs(docs, order).map_err(|e| Self::err(&e));
         }
         let schema = self.row_schema(def, &sel.columns, &sel.casts);
         let tz = self.session_timezone();
@@ -49212,7 +49211,7 @@ impl PgHandler {
                     )?;
                     values.push((key.clone(), v.unwrap_or(Bson::Null)));
                 }
-                for k in &sel.order {
+                for k in order {
                     if let Some(expr) = k.expr.as_ref() {
                         let v =
                             secantus_pgplan::sort_key_value(expr, d).map_err(|e| Self::err(&e))?;

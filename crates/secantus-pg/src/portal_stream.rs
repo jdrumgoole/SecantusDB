@@ -343,7 +343,7 @@ impl PgHandler {
             && !sel.with_ties
             && !sel.table.is_empty()
             && Self::virtual_table(&sel.table).is_none();
-        if !plain {
+        if !plain || self.choose_nearest(sel) {
             return None;
         }
         let def = self.lookup(&sel.table)?;
@@ -358,9 +358,6 @@ impl PgHandler {
             return None;
         }
         self.stream_order(sel, &def)?;
-        if self.choose_nearest(sel) {
-            return None;
-        }
         Some(def)
     }
 

@@ -28,6 +28,23 @@ const OVERHEAD: usize = 16;
 /// How much is kept between two looks at the process's own limit.
 const LOOK: usize = 1 << 20;
 
+/// How many cache lines of a vector are asked for ahead. The processor asks
+/// for the rest of a long one as it is read.
+const PREFETCHED: usize = 8;
+
+/// Ask for what is at `address` to be brought near.
+#[inline]
+fn prefetch<T>(address: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: a prefetch reads nothing, and SSE is part of x86-64.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(address.cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = address;
+}
+
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -146,6 +163,16 @@ impl<T> Dense<T> {
         leaf[(at % LEAF) as usize].get()
     }
 
+    /// Ask for the slot [`Self::get`] reads to be brought near.
+    #[inline]
+    fn prefetch(&self, at: u64) {
+        let middle = self.top.get((at / (LEAF * MIDDLE)) as usize);
+        let leaf = middle.and_then(|m| m.get()?[(at / LEAF % MIDDLE) as usize].get());
+        if let Some(leaf) = leaf {
+            prefetch(&raw const leaf[(at % LEAF) as usize]);
+        }
+    }
+
     /// The slot of `at`, `None` past the last; `made` counts what it took.
     fn slot(&self, at: u64, made: &mut usize) -> Option<&OnceLock<T>> {
         let middle = self
@@ -241,11 +268,35 @@ impl Nodes {
             .fetch_add(usize::from(asked > 0), Ordering::Relaxed);
     }
 
-    /// A node's level and vector.
-    #[inline]
-    pub(crate) fn node(&self, id: NodeId) -> Option<(usize, &[u8])> {
-        let (kind, at) = place(id, self.base);
-        let (level, vector) = self.nodes[kind].get(at)?.split_first()?;
+    /// A node's level, in a byte, and vector. Every one of `nodes` is asked
+    /// for before the first is waited for, by whoever reads what `each` is
+    /// given.
+    pub(crate) fn each_node<'a>(
+        &'a self,
+        nodes: &[NodeId],
+        mut each: impl FnMut(usize, Option<&'a [u8]>),
+    ) {
+        for id in nodes {
+            let (kind, at) = place(*id, self.base);
+            self.nodes[kind].prefetch(at);
+        }
+        for (i, id) in nodes.iter().enumerate() {
+            let (kind, at) = place(*id, self.base);
+            let node = self.nodes[kind].get(at).map(|n| &**n);
+            if let Some(node) = node {
+                for line in node.chunks(64).take(PREFETCHED) {
+                    prefetch(line.as_ptr());
+                }
+            }
+            each(i, node);
+        }
+    }
+
+    #[cfg(test)]
+    fn node(&self, id: NodeId) -> Option<(usize, &[u8])> {
+        let mut found = None;
+        self.each_node(&[id], |_, n| found = n);
+        let (level, vector) = found?.split_first()?;
         Some((usize::from(*level), vector))
     }
 

@@ -239,7 +239,15 @@ pub fn release(pid: i32) {
     let before = holds.len();
     holds.retain(|h| h.pid != pid);
     let changed = holds.len() != before;
-    if changed {
+    // A session is listed before it takes `holds` to wait, and waking none
+    // is a system call too.
+    if changed
+        && !t
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    {
         t.released.notify_all();
     }
     drop(holds);
