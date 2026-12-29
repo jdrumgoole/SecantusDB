@@ -29,3 +29,8 @@ own, for reasons the tests can control. Nothing in the server changed.
   (`test_idle_buckets_expire_past_the_memory_threshold`).
 - `tests/backlog/test_rm_216_current_op_fields.py`: a running operation's
   row is looked for while it runs, not once at a fixed time.
+- `crates/secantus-storage/tests/txn_budget.rs`: the test of an oversized
+  transaction's rollback has a 512 MB cache. In 128 MB, the few 1 MB pages
+  eviction was rebuilding, which count twice, could take the transaction's
+  share of the dirty bytes under mongod's 0.75 threshold, and the answer was
+  then a `WriteConflict`, by the same rule.

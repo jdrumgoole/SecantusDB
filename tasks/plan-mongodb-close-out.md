@@ -131,6 +131,12 @@ a yield.
 5. #3994: the admin-console browser timeouts under load. #3625: close if the
    weekly run is green, else fix what it names.
 
+**Causes found and fixed, 2026-12-29** (`changelog.d/mongod-live-counts-hold-still.md`).
+Not concurrent DDL itself but what follows it: mongod removes a dropped table
+five minutes later, and a reader that meets the catalog change counts a yield.
+None of the reds was this server's. All five items are closed, with #3625 and
+#3994; what is left is the exit.
+
 Exit: 50 consecutive `main` runs with no MongoDB failure.
 
 ### Phase 4 -- the other security issues (71)
