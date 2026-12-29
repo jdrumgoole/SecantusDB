@@ -989,7 +989,13 @@ pub(crate) fn count_text_problem(
         return crate::aggregate::text_match_problem(storage, db, coll, &pipeline);
     }
     if !exists {
-        return Ok(None);
+        // No index is looked for, nor the language in it.
+        return Ok(crate::text::holds(filter)
+            .then(|| {
+                crate::text::placed_problem(filter)
+                    .or_else(|| crate::text::read_problem(filter, None, None, false))
+            })
+            .flatten());
     }
     Ok(text_query_problem(storage, db, coll, filter))
 }
@@ -2043,6 +2049,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::util::error_code_name(code),
             msg,
         ));
+    }
+    // A search of no documents, which there is no index to plan.
+    if !exists && crate::text::holds(&filter) {
+        filter = Document::new();
     }
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());

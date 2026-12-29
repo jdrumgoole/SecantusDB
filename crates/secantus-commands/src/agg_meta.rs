@@ -246,18 +246,32 @@ pub(crate) fn unavailable_read(pipeline: &[Bson]) -> Option<(i32, String)> {
 }
 
 /// The reads [`unavailable_read`] leaves, made reads of nothing: those of a
-/// `$redact`, and a `$setWindowFields`'s order by metadata only a search
-/// service sets.
-pub(crate) fn settle_missing(pipeline: &mut [Bson]) {
-    let searches = crate::text_pipeline::leads(pipeline);
-    let near = pipeline.first().is_some_and(|s| name(s) == "$geoNear");
+/// `$redact`, an order by metadata only a search service sets, and one by a
+/// `randVal` behind a stage that hands on no metadata. `whole` is the
+/// pipeline with the stages of the view it reads in front.
+pub(crate) fn settle_missing(pipeline: &mut [Bson], whole: &[Bson]) {
+    let searches = crate::text_pipeline::leads(whole);
+    let near = whole.first().is_some_and(|s| name(s) == "$geoNear");
     settle_missing_in(pipeline, searches, near);
 }
 
 fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
+    let mut dropped = false;
     for stage in pipeline {
         let name = name(stage).to_string();
         match name.as_str() {
+            "$group" | "$bucket" | "$bucketAuto" | "$sortByCount" | "$count" => dropped = true,
+            "$sort" => {
+                if let Some(Bson::Document(by)) =
+                    stage.as_document_mut().and_then(|d| d.get_mut("$sort"))
+                {
+                    for kind in ["searchScore", "vectorSearchScore", "randVal"] {
+                        if dropped || kind != "randVal" {
+                            sort_by_field(by, kind, UNSET, 1);
+                        }
+                    }
+                }
+            }
             "$redact" => {
                 for (kind, _) in REQUIRED {
                     let set = match kind {
@@ -282,7 +296,8 @@ fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
                     .and_then(Bson::as_document_mut)
                     .and_then(|d| d.get_mut("pipeline"))
                 {
-                    settle_missing(inner);
+                    let whole = inner.clone();
+                    settle_missing(inner, &whole);
                 }
             }
             "$facet" => {

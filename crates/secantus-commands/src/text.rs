@@ -21,6 +21,10 @@ pub(crate) const NOT_SATISFIED: &str = "failed to use text index to satisfy $tex
     index is compound, are equality predicates given for all prefix fields?)";
 /// The answer where the collection's text index is hidden.
 pub(crate) const NEEDS_ONE: &str = "need exactly one text index for $text query";
+/// What mongod says of a search in an `$and` below an `$or` with a branch no
+/// index answers (measured 8.2.11, 2026-12-29).
+pub(crate) const NO_SOLUTIONS: &str = "No query solutions";
+
 /// The answer for a `$text` beside a clause of an `$or` that no index reads.
 pub(crate) const OR_NOT_INDEXED: &str = "Failed to produce a solution for TEXT under OR - other \
     non-TEXT clauses under OR have to be indexed as well.";
@@ -83,6 +87,13 @@ pub(crate) fn indexes(
 fn mark() -> i64 {
     static MARK: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *MARK.get_or_init(rand::random)
+}
+
+/// Whether the score of `filter`'s `$text` is read.
+pub(crate) fn is_scored(filter: &Document) -> bool {
+    argument(filter)
+        .and_then(bound_index)
+        .is_some_and(|index| index.get_bool("scored").unwrap_or(false))
 }
 
 /// The index [`bind`] put into a `$text`'s argument.
@@ -469,6 +480,19 @@ pub(crate) fn score(
 }
 
 /// Whether the `$text` stands inside an `$or`.
+/// Whether a `$text` is the whole of an `$or`'s branch.
+pub(crate) fn is_or_branch(filter: &Document) -> bool {
+    filter.iter().any(|(key, value)| match value {
+        Bson::Array(entries) if matches!(key.as_str(), "$and" | "$or" | "$nor") => {
+            entries.iter().filter_map(Bson::as_document).any(|entry| {
+                (key == "$or" && entry.contains_key("$text") && entry.len() == 1)
+                    || is_or_branch(entry)
+            })
+        }
+        _ => false,
+    })
+}
+
 fn argument_in_or(filter: &Document) -> bool {
     filter
         .iter()

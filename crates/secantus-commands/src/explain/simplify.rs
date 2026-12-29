@@ -632,7 +632,26 @@ pub(crate) fn simplify(parsed: &Document) -> Option<Document> {
     if reader.size <= result.size() {
         return None;
     }
-    Some(write(&result, &reader.leaves))
+    let written = write(&result, &reader.leaves);
+    // A query has one `$text`, so a form that repeats it is not taken
+    // (measured 8.2.11, 2026-12-29).
+    (searches(&written) < 2).then_some(written)
+}
+
+/// How many `$text`s `filter` holds.
+fn searches(filter: &Document) -> usize {
+    filter
+        .iter()
+        .map(|(key, value)| match value {
+            _ if key == "$text" => 1,
+            Bson::Array(entries) if matches!(key.as_str(), "$and" | "$or" | "$nor") => entries
+                .iter()
+                .filter_map(Bson::as_document)
+                .map(searches)
+                .sum(),
+            _ => 0,
+        })
+        .sum()
 }
 
 #[cfg(test)]

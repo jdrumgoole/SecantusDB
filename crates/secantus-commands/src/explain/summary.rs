@@ -584,6 +584,8 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         batch_size: s.batch_size.is_some(),
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: &implies,

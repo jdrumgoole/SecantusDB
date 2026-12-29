@@ -46,6 +46,8 @@ pub(crate) fn planned(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: &implied,

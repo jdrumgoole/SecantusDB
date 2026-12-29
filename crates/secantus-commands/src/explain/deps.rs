@@ -416,6 +416,11 @@ pub(crate) fn reads_metadata(rest: &[Bson]) -> bool {
     needs(rest, &reads_meta)
 }
 
+/// [`reads_metadata`], of any kind but the sort key.
+pub(crate) fn reads_held_metadata(rest: &[Bson]) -> bool {
+    needs(rest, &|v| reads_kind(v, &|kind| kind != "sortKey"))
+}
+
 /// Whether `rest` reads the score of the query's `$text`.
 pub(crate) fn reads_text_score(rest: &[Bson]) -> bool {
     needs(rest, &crate::text::reads_score)
@@ -466,15 +471,20 @@ fn needs(rest: &[Bson], reads: &dyn Fn(&Bson) -> bool) -> bool {
 
 /// Whether an expression reads any metadata.
 fn reads_meta(v: &Bson) -> bool {
+    reads_kind(v, &|_| true)
+}
+
+/// Whether an expression reads metadata of a kind `wanted` takes.
+fn reads_kind(v: &Bson, wanted: &dyn Fn(&str) -> bool) -> bool {
     match v {
-        Bson::Document(d) if d.len() == 1 && matches!(d.get("$meta"), Some(Bson::String(_))) => {
-            true
-        }
-        Bson::Document(d) => {
-            !(d.len() == 1 && (d.contains_key("$literal") || d.contains_key("$const")))
-                && d.values().any(reads_meta)
-        }
-        Bson::Array(items) => items.iter().any(reads_meta),
+        Bson::Document(d) => match (d.len(), d.get("$meta")) {
+            (1, Some(Bson::String(kind))) => wanted(kind),
+            _ => {
+                !(d.len() == 1 && (d.contains_key("$literal") || d.contains_key("$const")))
+                    && d.values().any(|v| reads_kind(v, wanted))
+            }
+        },
+        Bson::Array(items) => items.iter().any(|v| reads_kind(v, wanted)),
         _ => false,
     }
 }

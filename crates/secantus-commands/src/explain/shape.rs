@@ -97,6 +97,19 @@ impl Shape {
             )
     }
 
+    /// Whether a stage behind the read reads metadata a document it holds
+    /// carries (its sort key is not of them).
+    pub(crate) fn metadata_read_behind(&self) -> bool {
+        super::deps::reads_held_metadata(
+            &self
+                .rest
+                .iter()
+                .cloned()
+                .map(Bson::Document)
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// The skip a read of the query takes, which does not know a limit of 0:
     /// past every document when the limit is spent.
     pub(crate) fn read_skip(&self) -> i64 {
@@ -1153,7 +1166,9 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
     };
     match (name.as_str(), arg) {
         ("$unwind", Bson::String(path)) => one(doc! { "$unwind": { "path": path.clone() } }),
-        ("$sort", Bson::Document(spec)) => one(doc! { "$sort": { "sortKey": spec.clone() } }),
+        ("$sort", Bson::Document(spec)) => {
+            one(doc! { "$sort": { "sortKey": super::plan::sort_pattern(spec) } })
+        }
         (WINDOW_SORT, Bson::Document(spec)) => one(doc! { "$sort": {
             "sortKey": spec.clone(),
             "outputSortKeyMetadata": true,

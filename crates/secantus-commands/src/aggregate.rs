@@ -496,14 +496,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // A read of metadata no stage sets is refused when mongod has parsed the
     // pipeline, before a document is read and when explained too (40218;
     // measured 8.2.11, RM-1072).
-    if let Some((code, message)) = crate::agg_meta::unavailable_read(&pipeline) {
+    let whole = match (ctx.storage(), coll.as_deref()) {
+        (Ok(storage), Some(c)) if crate::views::is_view(storage, &ctx.db_name, c) => {
+            resolve_view(storage, &ctx.db_name, c, pipeline.clone())?.1
+        }
+        _ => pipeline.clone(),
+    };
+    if let Some((code, message)) = crate::agg_meta::unavailable_read(&whole) {
         return Err(CommandError::new(
             code,
             crate::util::error_code_name(code),
             message,
         ));
     }
-    crate::agg_meta::settle_missing(&mut pipeline);
+    crate::agg_meta::settle_missing(&mut pipeline, &whole);
     // The command's `let`, which mongod substitutes before it folds.
     let fold_vars = crate::util::command_let_vars(doc.get("let"), ctx);
     for stage in pipeline.iter().filter_map(Bson::as_document) {
