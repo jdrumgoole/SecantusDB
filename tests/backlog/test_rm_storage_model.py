@@ -423,12 +423,9 @@ def test_mongod_opens_the_phase_0b_store(tmp_path: Path) -> None:
     store = tmp_path / "store"
     with rust_mongo_server(store) as client:
         steps = run_scenario(client, strict=False)
-        # Refused by name when created (phase 4), so the store has none:
-        # the text index (the hashed index is built, RM-732, and mongod
-        # validates its keys below).
-        assert [s.split(":")[0] for s in steps if s.startswith("FAILED")] == [
-            "FAILED kinds",
-        ], steps
+        # Every kind is built: the hashed index since RM-732, the text one
+        # since 2026-12-29. mongod validates their keys below.
+        assert not [s for s in steps if s.startswith("FAILED")], steps
         for name in _KINDS_NOT_MONGODS:
             client["app"]["kinds"].drop_index(name)
         with client["app"]["c"].watch() as stream:
