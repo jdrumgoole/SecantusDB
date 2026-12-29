@@ -3744,8 +3744,8 @@ pub(crate) fn stored_expressions(d: &Document) -> Vec<String> {
 /// The column an index keys when its one key is that column's sort key
 /// under its own declared, nondeterministic collation (`__coll_key('c',
 /// col)`, as CREATE INDEX stores it): PostgreSQL's index over the column
-/// itself, compared under the collation (RP-1838). `None` for any other
-/// key.
+/// itself, compared under the collation (RP-1838). An interval's sort key
+/// (`column_key`) is its column's in the same way. `None` for any other key.
 pub(crate) fn collated_key_column<'a>(
     def: &'a TableDef,
     expressions: &[String],
@@ -3753,6 +3753,16 @@ pub(crate) fn collated_key_column<'a>(
     let [e] = expressions else {
         return None;
     };
+    let unquoted = |col: &str| match col.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => col.to_string(),
+    };
+    if let Some(col) = e
+        .strip_prefix("__interval_key(")
+        .and_then(|c| c.strip_suffix(')'))
+    {
+        return def.column(&unquoted(col));
+    }
     let (coll, col) = e
         .strip_prefix("__coll_key(")?
         .strip_suffix(')')?
@@ -3761,11 +3771,7 @@ pub(crate) fn collated_key_column<'a>(
         .strip_prefix('\'')?
         .strip_suffix('\'')?
         .replace("''", "'");
-    let name = match col.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
-        Some(quoted) => quoted.replace("\"\"", "\""),
-        None => col.to_string(),
-    };
-    let column = def.column(&name)?;
+    let column = def.column(&unquoted(col))?;
     let declared = secantus_pgplan::collation::column_collation(column)?;
     (declared.trim_matches('"') == coll
         && secantus_pgplan::collation::resolve(&coll).is_ok_and(|r| !r.deterministic()))
@@ -17031,7 +17037,7 @@ impl PgHandler {
     ) -> Option<String> {
         let ix = relations
             .iter()
-            .find(|ix| ix.name == name && ix.keys.as_slice() == [0])?;
+            .find(|ix| ix.name == name && ix.keys.len() == 1)?;
         let stored = self.storage.list_indexes(self.db(), &ix.table.name).ok()?;
         let d = stored.iter().find(|d| d.get_str("name") == Ok(name))?;
         collated_key_column(&ix.table, &stored_expressions(d)).map(|c| c.name.clone())

@@ -156,10 +156,17 @@ def _setup(conn: Any) -> None:
     )
 
 
+# What the server said of each statement it last refused: the recorded answers
+# hold the SQLSTATE alone, which does not say which check refused it.
+_REFUSALS: dict[str, str] = {}
+
+
 def _answer(conn: Any, sql: str) -> list[Any]:
+    _REFUSALS.pop(sql, None)
     try:
         cur = conn.execute(sql)
     except psycopg.Error as e:
+        _REFUSALS[sql] = str(e)
         return [e.sqlstate]
     # A user's type has a number of its own on each server.
     kinds = [d.type_code if d.type_code < 16384 else "user" for d in cur.description]
@@ -190,6 +197,11 @@ def _answers(conn: Any, type_name: str) -> dict[str, list[Any]]:
 def conn(tmp_path_factory: pytest.TempPathFactory) -> Any:
     with _Server(tmp_path_factory.mktemp("aggregates")) as server, server.connect() as c:
         c.autocommit = True
+        # The same statements are asked of a table made anew with each type. A
+        # statement psycopg has prepared by its fifth run is then refused, here
+        # as by PostgreSQL ("cached plan must not change result type"):
+        # psycopg 3.3.4 keeps what it prepared across the DROP.
+        c.prepare_threshold = None
         _setup(c)
         yield c
 
@@ -199,12 +211,15 @@ def test_an_expression_over_aggregates_answers_as_postgresql_does(
     conn: Any, type_name: str
 ) -> None:
     recorded = json.loads(RECORDED.read_text())["types"][type_name]
-    assert _answers(conn, type_name) == recorded
+    found = _answers(conn, type_name)
+    wrong = {k: (v, recorded[k]) for k, v in found.items() if v != recorded[k]}
+    assert not wrong, _REFUSALS
+    assert found == recorded
 
 
 @pytest.mark.parametrize("sql", SUMS)
 def test_a_sum_of_a_bigint_is_a_numeric_wherever_it_is_used(conn: Any, sql: str) -> None:
-    assert _answer(conn, sql) == json.loads(RECORDED.read_text())["sums"][sql]
+    assert _answer(conn, sql) == json.loads(RECORDED.read_text())["sums"][sql], _REFUSALS.get(sql)
 
 
 def _record(dsn: str) -> None:

@@ -91,6 +91,19 @@ create view vv as select 'a'::en x
 create materialized view mm as select 'a'::en x
 create table pt(a int, b en) partition by list ((b = 'a'::en))
 select conname, pg_get_constraintdef(oid) from pg_constraint where (contype='c') and connamespace::regnamespace::text ~ '^nas3' order by 1
+set search_path = nas3_s, nas3
+create table t9(a int, b en)
+create index t9_1 on t9 ((b = 'a'::en))
+create index t9_2 on t9 (a) where b = 'a'::en
+create index t9_3 on t9 (upper((a)::text) desc, a, (a+1))
+create unique index t9_4 on t9 (a, (b::text)) include (b)
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid,0,true), pg_get_indexdef(indexrelid,1,true) from pg_index where indrelid = 't9'::regclass order by 1
+select indexdef from pg_indexes where tablename = 't9' order by 1
+create table t10 as select 'a'::en x, array['b'::en] y
+select attname, atttypid::regtype from pg_attribute where attrelid = 't10'::regclass and attnum > 0 order by attnum
+select * from t10
+set search_path = nas3
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid,0,true), pg_get_indexdef(indexrelid,1,true) from pg_index where indrelid = 'nas3_s.t9'::regclass order by 1
 set search_path = nas4
 create schema nas4_s
 create type nas4_s.en as enum ('a','b')

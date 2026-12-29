@@ -20,6 +20,7 @@ fn open(home: &std::path::Path) -> Storage {
         &StorageOptions {
             wt_config: Some(secantus_storage::wt_config("64M", 1000, false, "128MB")),
             replica_set: Some(true),
+            oplog_nonlogged: Some(false),
             txn_dirty_budget: Some(false),
             ..Default::default()
         },

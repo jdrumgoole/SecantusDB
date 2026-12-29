@@ -24,6 +24,7 @@ another.
 - `DROP SEQUENCE` refuses while a default depends on it, and `CASCADE` drops
   the default.
 - Arrays of an enum and domains of another schema can be read and written.
+- `CREATE TABLE AS` and `CREATE MATERIALIZED VIEW` take a column of an enum.
 
 #### Changed
 

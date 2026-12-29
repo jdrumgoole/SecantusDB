@@ -7,6 +7,6 @@
 - A condition comparing a `regclass`, `regtype` or another `reg*` column with a
   name (`where conrelid = 't'::regclass` in a join) found nothing in some
   queries. Such columns compare as the numbers they are.
-- A unique index or primary key on an `interval` took `24 hours` beside `1 day`,
+- A unique index made on an `interval` column took `24 hours` beside `1 day`,
   which are equal.
 - `- '5'` and `~ '5'` are refused as ambiguous, as in PostgreSQL.
