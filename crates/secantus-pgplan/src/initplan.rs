@@ -627,6 +627,15 @@ fn lift_targets(
             rt.name = name;
         }
     }
+    // An ORDER BY expression is a resjunk entry of the target list, after
+    // the others.
+    for key in &mut s.sort_clause {
+        if let Some(N::SortBy(by)) = key.node.as_mut() {
+            if let Some(v) = by.node.as_deref_mut() {
+                lift_sublinks(v, lookup, params, analyze, plans)?;
+            }
+        }
+    }
     // A FROM-less statement's WHERE is its Result's gating qual, its
     // sublinks InitPlans numbered after the select list's (RP-2131):
     // `select 1 where 1 = (select 1)` is `One-Time Filter: (1 = $0)`. Over

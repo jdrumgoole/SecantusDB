@@ -319,8 +319,34 @@ impl PlanNode {
     }
 }
 
-/// How a table scan will run: `Some((index, key))` for an index scan.
-pub(crate) type ScanChooser<'a> = dyn Fn(&str, &Document) -> Option<String> + 'a;
+/// How a statement's scans will run.
+pub(crate) trait ChooseScan {
+    /// The index a scan of `table` by `filter` reads.
+    fn index(&self, table: &str, filter: &Document) -> Option<String>;
+
+    /// The scan that gives a nested SELECT's rows in its ORDER BY's order,
+    /// in place of a Sort over `scan`.
+    fn ordered(&self, _: &secantus_pgplan::Select, _: &PlanNode) -> Option<PlanNode> {
+        None
+    }
+
+    /// A computed ORDER BY key, as its Sort prints it.
+    fn computed_key(
+        &self,
+        _: &secantus_pgplan::Select,
+        _: &secantus_pgplan::OrderKey,
+    ) -> Option<String> {
+        None
+    }
+}
+
+impl<F: Fn(&str, &Document) -> Option<String>> ChooseScan for F {
+    fn index(&self, table: &str, filter: &Document) -> Option<String> {
+        self(table, filter)
+    }
+}
+
+pub(crate) type ScanChooser<'a> = dyn ChooseScan + 'a;
 
 /// The plan tree of a planned statement.
 /// `tuplesort_method_name` of a Sort's method.
@@ -339,11 +365,17 @@ pub(crate) fn order_key_text(
     sel: &secantus_pgplan::Select,
     k: &secantus_pgplan::OrderKey,
 ) -> String {
-    let name = sel
-        .columns
+    directed(k, order_key_name(sel, k))
+}
+
+fn order_key_name(sel: &secantus_pgplan::Select, k: &secantus_pgplan::OrderKey) -> String {
+    sel.columns
         .iter()
         .find(|(_, f)| *f == k.field)
-        .map_or_else(|| display_alias(&k.field), |(o, _)| o.clone());
+        .map_or_else(|| display_alias(&k.field), |(o, _)| o.clone())
+}
+
+fn directed(k: &secantus_pgplan::OrderKey, name: String) -> String {
     match (k.ascending, &k.nulls) {
         (true, secantus_pgplan::Nulls::First) => format!("{name} NULLS FIRST"),
         (true, _) => name,
@@ -420,8 +452,19 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
                     None => node = PlanNode::over("WindowAgg", node),
                 }
             }
-            if !sel.order.is_empty() {
-                let keys: Vec<String> = sel.order.iter().map(|k| order_key_text(sel, k)).collect();
+            let ordered = scan.ordered(sel, &node);
+            if let Some(ordered) = ordered {
+                node = ordered;
+            } else if !sel.order.is_empty() {
+                let keys: Vec<String> = sel
+                    .order
+                    .iter()
+                    .map(|k| {
+                        let computed = k.expr.as_ref().and_then(|_| scan.computed_key(sel, k));
+                        let name = computed.unwrap_or_else(|| order_key_name(sel, k));
+                        directed(k, name)
+                    })
+                    .collect();
                 // A sort that reads no set-returning call's output runs
                 // below the ProjectSet, which keeps its order
                 // (`make_sort_input_target` postpones the calls, RP-1777).
@@ -1371,7 +1414,7 @@ pub(crate) fn display_alias(name: &str) -> String {
 }
 
 fn table_scan(table: &str, filter: &Document, scan: &ScanChooser<'_>) -> PlanNode {
-    let mut n = match scan(table, filter) {
+    let mut n = match scan.index(table, filter) {
         Some(index) => {
             let mut n = PlanNode::new(format!("Index Scan using {index} on {table}"));
             n.props.push(("Index Name".into(), index));
@@ -4527,6 +4570,19 @@ pub(crate) fn attach_sort_keys(root: &mut PlanNode, keys: &Option<Vec<String>>) 
     let mut n = root;
     while matches!(n.name.as_str(), "Limit" | "Unique") && n.children.len() == 1 {
         n = &mut n.children[0];
+    }
+    // An index scan's ORDER BY operator: an expression in its own
+    // parentheses alone, where a Sort's key has a pair around it.
+    if let Some(d) = n.details.iter_mut().find(|(k, _)| k == "Order By") {
+        if let ([key], true) = (keys.as_slice(), d.1.starts_with("__order")) {
+            d.1 = key
+                .strip_prefix('(')
+                .and_then(|k| k.strip_suffix(')'))
+                .filter(|k| k.starts_with('('))
+                .unwrap_or(key)
+                .to_string();
+        }
+        return;
     }
     if n.name != "Sort" {
         return;

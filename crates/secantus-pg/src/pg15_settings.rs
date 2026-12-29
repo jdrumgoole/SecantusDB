@@ -29,6 +29,15 @@ pub(crate) struct Pg15Setting {
     pub enumvals: &'static str,
 }
 
+/// What an extension's setting says further of itself.
+pub(crate) fn extra_desc(name: &str) -> Option<&'static str> {
+    match name {
+        "hnsw.ef_search" => Some("Valid range is 1..1000."),
+        "ivfflat.probes" => Some("Valid range is 1..lists."),
+        _ => None,
+    }
+}
+
 const TSV: &str = include_str!("pg15_settings.tsv");
 
 /// Every row of the dump, parsed once.

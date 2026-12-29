@@ -79,6 +79,11 @@ pub(crate) fn operators(pg_type: &str) -> Option<(i64, i64, i64)> {
         "bpchar" | "character" => (1054, 1058, DEFAULT_COLLATION),
         "name" => (93, 660, C_COLLATION),
         secantus_pgplan::QUOTED_CHAR => (92, 631, 0),
+        t if secantus_pgplan::vector::is_vector_type(t) => {
+            let oid = secantus_pgplan::user_casts::type_oid(t)?;
+            let of = |op| secantus_pgplan::regobj::extension_operator_oid(op, oid, oid);
+            (of("=")?, of("<")?, 0)
+        }
         _ => return None,
     })
 }
@@ -505,6 +510,9 @@ pub(crate) fn value_of(key: &[u8], c: &secantus_pgcatalog::Column) -> Option<Bso
             };
             let pad = width.saturating_sub(text.chars().count());
             Bson::String(format!("{text}{}", " ".repeat(pad)))
+        }
+        t if secantus_pgplan::vector::is_vector_type(t) => {
+            Bson::String(secantus_pgplan::vector::text_of_sort_key(key))
         }
         _ => return None,
     })

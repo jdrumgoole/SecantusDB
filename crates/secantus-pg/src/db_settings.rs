@@ -404,6 +404,9 @@ impl PgHandler {
                         d.insert(field("unit"), opt(p.unit));
                         d.insert(field("category"), p.category);
                         d.insert(field("short_desc"), p.short_desc);
+                        if let Some(extra) = crate::pg15_settings::extra_desc(p.name) {
+                            d.insert(field("extra_desc"), extra);
+                        }
                         d.insert(field("context"), p.context);
                         d.insert(field("vartype"), p.vartype);
                         d.insert(field("min_val"), opt(p.min_val));

@@ -1539,6 +1539,19 @@ impl PlannerTable {
     pub(crate) fn size(&self) -> (f64, f64) {
         (self.pages, self.tuples)
     }
+
+    /// The width of these stored columns together (`set_rel_width`).
+    pub(crate) fn width_of(&self, fields: &[String]) -> i64 {
+        self.def
+            .columns
+            .iter()
+            .filter(|c| fields.contains(&c.field()))
+            .map(|c| {
+                let measured = self.analyzed.as_ref().and_then(|a| a.get(&c.field()));
+                PgHandler::column_avg_width(c, measured.and_then(Option::as_ref))
+            })
+            .sum()
+    }
 }
 
 /// A column's `pg_statistic` row: its scalars, and its most common values,
@@ -10390,7 +10403,10 @@ impl PgHandler {
     /// A column's average width (`get_attavgwidth`): the `stawidth`
     /// ANALYZE stored where it is positive, otherwise `get_typavgwidth` of
     /// its type and typmod.
-    fn column_avg_width(c: &secantus_pgcatalog::Column, analyzed: Option<&AnalyzedColumn>) -> i64 {
+    pub(crate) fn column_avg_width(
+        c: &secantus_pgcatalog::Column,
+        analyzed: Option<&AnalyzedColumn>,
+    ) -> i64 {
         let stawidth = analyzed.map_or(0, |a| a.stats.width);
         if stawidth > 0 {
             return i64::from(stawidth);
@@ -11649,6 +11665,13 @@ impl PgHandler {
         def.columns
             .iter()
             .map(|c| {
+                if secantus_pgplan::vector::is_vector_type(&c.pg_type) {
+                    return Some(ColumnLayout {
+                        typlen: -1,
+                        align: 4,
+                        can_short: true,
+                    });
+                }
                 // An array of an element type whose storage is modelled
                 // (`heap::array_datum_len`): a varlena aligned as its
                 // elements, which may take the 1-byte header.
@@ -16572,6 +16595,10 @@ impl PgHandler {
             .iter()
             .find(|ix| ix.name == name)
             .map(|ix| {
+                // `hnsw` has no search operators: no qual is its condition.
+                if ix.vector {
+                    return Vec::new();
+                }
                 // Keyed on one expression: its hidden field, which a qual
                 // over the expression names.
                 if ix.keys.as_slice() == [0] {
@@ -23944,11 +23971,21 @@ impl PgHandler {
                 _ => None,
             })
             .unwrap_or(-1);
+        let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
+        if let Some((null_frac, width)) = heap::too_wide_vectors(c, values) {
+            // "We found some non-null values, but they were all too wide":
+            // each is taken to be distinct.
+            entry.insert("null_frac", f64::from(null_frac));
+            entry.insert("distinct", f64::from(-(1.0 - null_frac)));
+            entry.insert("width", width);
+            entry.insert("mcv", Vec::<Bson>::new());
+            entry.insert("mcv_complete", false);
+            return entry;
+        }
         let values: Option<Vec<hashagg::Sampled>> = values
             .iter()
             .map(|v| Self::analyze_sample(c, *v, computed))
             .collect();
-        let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
         match values {
             Some(values) => {
                 let s = hashagg::analyze_column_of(&values, typlen, totalrows);
@@ -24295,6 +24332,11 @@ impl PgHandler {
                     0
                 };
                 varlena(trimmed.as_bytes(), s.len() + pad)
+            }
+            (t, v) if secantus_pgplan::vector::is_vector_type(t) => {
+                let key = secantus_pgplan::vector::statistics_key(v)?;
+                let len = key.len() + 4;
+                varlena(&key, len)
             }
             _ => None,
         }
@@ -27383,9 +27425,16 @@ impl PgHandler {
             }
             let pages = match self.btree_size(&ix.table.name, &ix.name)? {
                 Some((p, _, _)) => Some(p),
-                None => self
-                    .am_pages(&ix.table.name, &ix.name)
-                    .or_else(|| self.hash_pages(&ix.table.name, &ix.name)),
+                None => match self
+                    .vector_indexes(&ix.table.name)
+                    .into_iter()
+                    .find(|(n, _)| *n == ix.name)
+                {
+                    Some((n, of)) => Some(self.vector_pages(&ix.table.name, &n, &of)? as u32),
+                    None => self
+                        .am_pages(&ix.table.name, &ix.name)
+                        .or_else(|| self.hash_pages(&ix.table.name, &ix.name)),
+                },
             };
             let bytes = pages.map_or(0, |p| i64::from(p) * PAGE);
             return Ok(Bson::Int64(match name {
@@ -27454,6 +27503,9 @@ impl PgHandler {
                 if let Some(p) = self.hash_pages(&rel, &shape.name) {
                     out.push(i64::from(p) * PAGE);
                 }
+            }
+            for (name, index) in self.vector_indexes(&rel) {
+                out.push(self.vector_pages(&rel, &name, &index)? as i64 * PAGE);
             }
             out
         } else {
@@ -47844,6 +47896,8 @@ impl PgHandler {
         // The join source's plan already returns its rows in the ORDER BY's
         // order (RP-028): no Sort over it.
         let mut presorted = 0usize;
+        // The rows came from a vector index, in the ORDER BY's order.
+        let mut by_distance = false;
         let (mut docs, mut def): (Vec<Document>, TableDef) = match (&sel.series, &sel.join) {
             // `LIMIT 0`: PostgreSQL's Limit node returns before it asks its
             // subplan for a row (`ExecLimit`, a count of zero), so nothing
@@ -48030,6 +48084,7 @@ impl PgHandler {
                 let nearest = self.nearest_scan(sel);
                 let raw = if let Some(scan) = &nearest {
                     self.ssi_scan(&sel.table, &sel.filter)?;
+                    by_distance = true;
                     self.nearest_rows(sel, scan)?
                 } else if limit_stops_scan {
                     let (raw, held) = self.deferring_seq_scan(|| {
@@ -48255,6 +48310,9 @@ impl PgHandler {
             && !(!sel.windows.is_empty() && window_order::presorted(&sel.order, &window_sorted))
         {
             self.materialise_sort_input(&mut docs, sel, &def)?;
+            if by_distance {
+                // No Sort: the keys alone.
+            } else
             // A LIMIT directly over the Sort bounds it (`ExecSetTupleBound`,
             // OFFSET + LIMIT), which changes where ties land; a Unique (any
             // DISTINCT) or a LockRows between them passes no bound down.
@@ -54434,7 +54492,7 @@ impl PgHandler {
                 });
                 let _removed = scan_estimate::explain_removed_reads(&options.removed_reads, single);
                 let db = self.db().to_string();
-                let chooser = |table: &str, filter: &Document| -> Option<String> {
+                let index_of = |table: &str, filter: &Document| -> Option<String> {
                     match self.storage.explain_plan(&db, table, filter).ok()? {
                         secantus_storage::ExplainPlan::IxScan { index_name, .. } => {
                             if index_name != "_id_" {
@@ -54456,6 +54514,11 @@ impl PgHandler {
                         secantus_storage::ExplainPlan::CollScan
                         | secantus_storage::ExplainPlan::Or { .. } => None,
                     }
+                };
+                let chooser = vector_index::NestedScans {
+                    of: self,
+                    top: inner.as_ref(),
+                    index: &index_of,
                 };
                 // The tree of the order the search keeps (RP-919); its
                 // estimates come from the written one below.
@@ -56274,7 +56337,7 @@ impl PgHandler {
                     Statement::Select(sel) if sort_node.name == "Sort" => self.nearest_scan(sel),
                     _ => None,
                 };
-                if let (Some(scan), Statement::Select(sel)) = (nearest, inner.as_ref()) {
+                if let (Some(scan), Statement::Select(sel)) = (&nearest, inner.as_ref()) {
                     // The vector index's scan in the Sort's place, in the
                     // order of the distance.
                     let sort = if sort_limited {
@@ -56282,25 +56345,14 @@ impl PgHandler {
                     } else {
                         &mut tree
                     };
-                    let table = sort
-                        .children
-                        .first()
-                        .and_then(|c| c.name.split_once(" on "))
-                        .map_or_else(|| sel.table.clone(), |(_, t)| t.to_string());
-                    sort.name = format!("Index Scan using {} on {table}", scan.index);
-                    sort.props = std::mem::take(&mut sort.children)
-                        .into_iter()
-                        .next()
-                        .map(|c| c.props)
-                        .unwrap_or_default();
-                    sort.props.retain(|(k, _)| k != "Index Name");
-                    sort.props.insert(0, ("Index Name".into(), scan.index));
-                    for (label, _) in &mut sort.details {
-                        if label == "Sort Key" {
-                            *label = "Order By".into();
-                        }
+                    if let Some(under) = sort.children.pop() {
+                        // Under VERBOSE the key is qualified as the Sort's
+                        // would be.
+                        let key = (!options.verbose)
+                            .then(|| self.computed_order_key(sel))
+                            .flatten();
+                        *sort = scan.node(sel, &under, key);
                     }
-                    sort.estimate = scan.estimate;
                     presorted_drawn = true;
                     if sort_limited {
                         tree.estimate = scan.estimate.map(|e| {
@@ -56403,6 +56455,12 @@ impl PgHandler {
                                     &want,
                                 ),
                             ) {
+                                // A column only a computed key reads is the
+                                // heap's to give.
+                                let index = index.map(|mut ix| {
+                                    ix.only &= !scan_estimate::keys_read_beside(sel, &fields);
+                                    ix
+                                });
                                 let (startup, total, rows, width) = estimate;
                                 let estimate = (
                                     startup,
@@ -57910,6 +57968,23 @@ impl PgHandler {
                 } else {
                     None
                 };
+                if let (Some(rows), Statement::Select(sel), Some(scan)) =
+                    (actual, inner.as_ref(), &nearest)
+                {
+                    let limited = tree.name == "Limit";
+                    let node = if limited {
+                        &mut tree.children[0]
+                    } else {
+                        &mut tree
+                    };
+                    let (returned, removed) = self.nearest_counts(sel, scan, rows)?;
+                    if limited {
+                        node.actual_rows = Some(returned);
+                    }
+                    if node.details.iter().any(|(k, _)| k == "Filter") {
+                        node.removed_by_filter = removed;
+                    }
+                }
                 if let (Some(rows), Statement::Select(sel)) = (actual, inner.as_ref()) {
                     if let Some(index) = ios_index {
                         tree.heap_fetches = match ios_tids {

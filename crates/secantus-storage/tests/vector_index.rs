@@ -123,11 +123,13 @@ fn read_row(blob: &[u8]) -> (i64, Vec<f32>) {
 }
 
 fn found(st: &Storage, q: &[f32], ef: usize) -> Vec<(i64, Vec<f32>)> {
-    st.vector_search("d", "c", "v_ix", &bytes(q), ef)
-        .unwrap()
-        .iter()
-        .map(|b| read_row(b))
-        .collect()
+    let mut out = Vec::new();
+    st.vector_search("d", "c", "v_ix", &bytes(q), ef, &mut |b| {
+        out.push(read_row(b));
+        true
+    })
+    .unwrap();
+    out
 }
 
 fn distance(a: &[f32], b: &[f32]) -> f32 {
@@ -438,7 +440,7 @@ fn a_graph_larger_than_its_memory_is_finished_on_disk() {
     });
     assert!(stopped.is_err());
     assert!(st
-        .vector_search("d", "c", "v_ix", &bytes(&vector(0, 0)), 40)
+        .vector_search("d", "c", "v_ix", &bytes(&vector(0, 0)), 40, &mut |_| true)
         .is_err());
     create(&st, doc! {});
     assert_eq!(agrees(&st), 3000);

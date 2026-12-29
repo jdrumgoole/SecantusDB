@@ -770,6 +770,31 @@ pub fn identity(data: &[u8]) -> Bson {
     from_elements(&x)
 }
 
+/// A stored vector's key in its column's statistics: its [`sort_key`].
+pub fn statistics_key(v: &Bson) -> Option<Vec<u8>> {
+    match sort_key(data(v)?) {
+        Bson::Binary(b) => Some(b.bytes),
+        _ => None,
+    }
+}
+
+/// The text of the vector whose [`sort_key`] is `key`.
+pub fn text_of_sort_key(key: &[u8]) -> String {
+    let (words, _) = key.as_chunks::<4>();
+    let x: Vec<f32> = words
+        .iter()
+        .map(|w| {
+            let bits = u32::from_be_bytes(*w);
+            f32::from_bits(if bits >> 31 == 1 {
+                bits & !(1 << 31)
+            } else {
+                !bits
+            })
+        })
+        .collect();
+    value_text(&from_elements(&x))
+}
+
 /// `__vector_sortkey`: bytes that compare as `vector_cmp` compares, for a
 /// btree's keys.
 pub(crate) fn sort_key(data: &[u8]) -> Bson {
@@ -856,6 +881,8 @@ pub struct NearestOrder {
     pub field: Option<String>,
     /// The vector as an expression over the table's columns.
     pub expression: String,
+    /// The constant is a subquery's value, known only as the plan runs.
+    pub from_subquery: bool,
 }
 
 impl NearestOrder {
@@ -864,6 +891,7 @@ impl NearestOrder {
             expr,
             fields,
             params,
+            own_params,
             ..
         } = expr
         else {
@@ -872,12 +900,7 @@ impl NearestOrder {
         let Some(N::AExpr(e)) = expr.node.as_ref() else {
             return None;
         };
-        let [N::String(op)] = e
-            .name
-            .iter()
-            .filter_map(|n| n.node.as_ref())
-            .collect::<Vec<_>>()[..]
-        else {
+        let Some(N::String(op)) = e.name.last()?.node.as_ref() else {
             return None;
         };
         let distance = Distance::of_operator(&op.sval)?;
@@ -886,11 +909,16 @@ impl NearestOrder {
         }
         let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
         // The distances are symmetric.
-        let (vector, query) = match (fixed_value(l, params), fixed_value(r, params)) {
-            (None, Some(q)) => (l, q),
-            (Some(q), None) => (r, q),
+        let (vector, constant, query) = match (fixed_value(l, params), fixed_value(r, params)) {
+            (None, Some(q)) => (l, r, q),
+            (Some(q), None) => (r, l, q),
             _ => return None,
         };
+        let from_subquery = expr_any(constant, &|n| {
+            initplan::init_plan_param(n).is_some()
+                || matches!(n.node.as_ref(), Some(N::ParamRef(p))
+                    if p.number as usize > *own_params && p.number as usize <= params.len())
+        });
         let query = match query {
             Bson::Null => None,
             Bson::String(s) => Some(data(&parse(&s, -1).ok()?)?.to_vec()),
@@ -905,6 +933,7 @@ impl NearestOrder {
             query,
             field: column.map(|(_, f, _)| f.clone()),
             expression: with_names(vector, fields, params)?,
+            from_subquery,
         })
     }
 }
@@ -928,6 +957,15 @@ fn with_names(
     fields: &[RowField],
     params: &[Bson],
 ) -> Option<String> {
+    deparse_expr(&named(n, fields, params)?).ok()
+}
+
+/// Part of a row expression, each field it reads as its column.
+fn named(
+    n: &pg_query::protobuf::Node,
+    fields: &[RowField],
+    params: &[Bson],
+) -> Option<pg_query::protobuf::Node> {
     let mut named = n.clone();
     walk_expr(&mut named, &mut |n| {
         if let Some((name, ..)) = field_of(n, fields, params) {
@@ -941,18 +979,12 @@ fn with_names(
         Ok(())
     })
     .ok()?;
-    deparse_expr(&named).ok()
+    Some(named)
 }
 
 /// An expression written in SQL as [`NearestOrder::expression`] writes one.
 pub fn normalised(sql: &str) -> Option<String> {
-    let N::SelectStmt(s) = parse_one(&format!("SELECT {sql}")).ok()? else {
-        return None;
-    };
-    match s.target_list.first()?.node.as_ref()? {
-        N::ResTarget(t) => deparse_expr(t.val.as_deref()?).ok(),
-        _ => None,
-    }
+    deparse_expr(&parse_expression(sql)?).ok()
 }
 
 /// A planned row expression as SQL, to tell whether two are the same.
@@ -964,6 +996,50 @@ pub fn row_expression_sql(expr: &ColumnExpr) -> Option<String> {
             params,
             ..
         } => with_names(expr, fields, params),
+        _ => None,
+    }
+}
+
+/// A computed ORDER BY key as EXPLAIN prints it: a distance to a vector, or
+/// an expression with no parameter.
+/// `by_index` is an index scan's, whose operand is the left one.
+pub fn explain_key(expr: &ColumnExpr, def: &TableDef, by_index: bool) -> Option<String> {
+    let ColumnExpr::Row {
+        expr,
+        fields,
+        params,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let mut shown = (**expr).clone();
+    if let Some(N::AExpr(e)) = shown.node.as_mut() {
+        let fixed = |side: &Option<Box<pg_query::protobuf::Node>>| {
+            side.as_deref()
+                .is_some_and(|n| fixed_value(n, params).is_some())
+        };
+        if by_index && fixed(&e.lexpr) {
+            std::mem::swap(&mut e.lexpr, &mut e.rexpr);
+        }
+        for side in [&mut e.lexpr, &mut e.rexpr].into_iter().flatten() {
+            if initplan::init_plan_param(side).is_some() {
+                continue;
+            }
+            if let Some(q) = fixed_value(side, params).as_ref().and_then(data) {
+                **side = parse_expression(&format!("'{}'::vector", text(q)))?;
+            }
+        }
+    }
+    ruleutils::explain_expr(&named(&shown, fields, params)?, def)
+}
+
+fn parse_expression(sql: &str) -> Option<pg_query::protobuf::Node> {
+    let N::SelectStmt(s) = parse_one(&format!("SELECT {sql}")).ok()? else {
+        return None;
+    };
+    match s.target_list.into_iter().next()?.node? {
+        N::ResTarget(t) => t.val.map(|v| *v),
         _ => None,
     }
 }

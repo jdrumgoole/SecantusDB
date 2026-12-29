@@ -3919,6 +3919,9 @@ pub enum ColumnExpr {
         expr: Box<pg_query::protobuf::Node>,
         fields: Vec<RowField>,
         params: Vec<Bson>,
+        /// How many of `params` are the statement's own; the rest are the
+        /// values of its subqueries.
+        own_params: usize,
         /// The type each of `params` was declared as while the expression
         /// was planned. A scalar subquery folded into a parameter declares
         /// its column's type then (`declare_sublink_param`), and the
@@ -23703,6 +23706,7 @@ fn row_column_expr(
         expr: Box::new(expr.clone()),
         fields: fields.to_vec(),
         params: params_read_by(&expr, params),
+        own_params: PLAN_OWN_PARAMS.with(std::cell::Cell::get),
         param_types,
         result_type: String::new(),
         widths,
@@ -23823,6 +23827,7 @@ pub fn and_row_exprs(a: &ColumnExpr, b: &ColumnExpr) -> Option<ColumnExpr> {
             expr: ea,
             fields: fa,
             params: pa,
+            own_params,
             param_types,
             widths: wa,
             ..
@@ -23876,6 +23881,7 @@ pub fn and_row_exprs(a: &ColumnExpr, b: &ColumnExpr) -> Option<ColumnExpr> {
         expr: Box::new(expr),
         fields: fa.iter().chain(fb).cloned().collect(),
         params,
+        own_params: *own_params,
         param_types: param_types.clone(),
         result_type: "bool".to_string(),
         widths: wa.iter().chain(wb).cloned().collect(),
@@ -43480,16 +43486,21 @@ pub fn plan_with_session_types_and_subqueries(
 ) -> Result<Statement> {
     let previous = PLAN_TIMEZONE.with(|t| t.replace(timezone.clone()));
     let previous_types = PLAN_PARAM_TYPES.with(|t| t.replace(param_types.to_vec()));
+    let previous_own = PLAN_OWN_PARAMS.with(|n| n.replace(params.len()));
     let out = match run {
         Some(run) => plan_with_subqueries(sql, lookup, params, run),
         None => plan_with_params(sql, lookup, params),
     };
     PLAN_TIMEZONE.with(|t| *t.borrow_mut() = previous);
     PLAN_PARAM_TYPES.with(|t| *t.borrow_mut() = previous_types);
+    PLAN_OWN_PARAMS.with(|n| n.set(previous_own));
     out
 }
 
 thread_local! {
+    /// How many parameters the statement being planned was given; a
+    /// subquery's value is planned as one more.
+    static PLAN_OWN_PARAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// The session user, installed per statement by the wire layer: the one
     /// role this server can vouch for (an `aclitem` grantee / grantor).
     static PLAN_SESSION_USER: std::cell::RefCell<Option<String>> =

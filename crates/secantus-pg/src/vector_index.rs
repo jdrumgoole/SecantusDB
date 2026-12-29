@@ -13,12 +13,13 @@ use secantus_pgplan::costsize::index_pages_fetched;
 use secantus_pgplan::vector::{
     normalised, row_expression_sql, Distance, IndexParameters, NearestOrder,
 };
-use secantus_pgplan::{Distinct, Nulls, Select};
+use secantus_pgplan::{Distinct, Nulls, OrderKey, Select, Statement};
 use secantus_storage::vector_index::{
     with_vector_build, Metric, VectorBuild, VectorIndex, DEFAULT_EF_SEARCH, VECTOR_OPT,
 };
 use secantus_storage::StorageError;
 
+use crate::explain::{ChooseScan, PlanNode};
 use crate::scan_estimate::{
     bounded_sort_estimate, limit_estimate, presorted_wins, sort_key_cost, target_cost, Estimate,
     PathWant, DISABLE_COST,
@@ -57,9 +58,59 @@ pub(crate) struct NearestScan {
     pub index: String,
     oid: i64,
     query: Vec<u8>,
+    dimensions: usize,
     ef_search: usize,
     /// The scan's estimate, and its width where the table's is modelled.
     pub estimate: Option<Estimate>,
+}
+
+impl NearestScan {
+    /// Its node, for `scan`, the scan of the table a Sort would read.
+    pub(crate) fn node(&self, sel: &Select, scan: &PlanNode, key: Option<String>) -> PlanNode {
+        let table = scan
+            .name
+            .split_once(" on ")
+            .map_or_else(|| sel.table.clone(), |(_, t)| t.to_string());
+        let mut node = PlanNode::new(&format!("Index Scan using {} on {table}", self.index));
+        node.props = scan.props.clone();
+        node.props.retain(|(k, _)| k != "Index Name");
+        node.props
+            .insert(0, ("Index Name".into(), self.index.clone()));
+        let key = key.unwrap_or_else(|| sel.order[0].field.clone());
+        node.details.push(("Order By".into(), key));
+        node.details
+            .extend(scan.details.iter().filter(|(k, _)| k == "Filter").cloned());
+        node.estimate = self.estimate;
+        node
+    }
+}
+
+/// How EXPLAIN's statement scans its tables, those of the statements inside
+/// it by a vector index where that is their order.
+pub(crate) struct NestedScans<'a> {
+    pub of: &'a PgHandler,
+    /// The statement itself, which EXPLAIN prices and draws apart.
+    pub top: &'a Statement,
+    pub index: &'a dyn Fn(&str, &Document) -> Option<String>,
+}
+
+impl ChooseScan for NestedScans<'_> {
+    fn index(&self, table: &str, filter: &Document) -> Option<String> {
+        (self.index)(table, filter)
+    }
+
+    fn ordered(&self, sel: &Select, scan: &PlanNode) -> Option<PlanNode> {
+        if matches!(self.top, Statement::Select(top) if std::ptr::eq(top, sel)) {
+            return None;
+        }
+        let nearest = self.of.nearest_scan(sel)?;
+        Some(nearest.node(sel, scan, self.of.computed_order_key(sel)))
+    }
+
+    fn computed_key(&self, sel: &Select, key: &OrderKey) -> Option<String> {
+        let def = self.of.lookup(&sel.table)?;
+        secantus_pgplan::vector::explain_key(key.expr.as_ref()?, &def, false)
+    }
 }
 
 /// `hnswcostestimate`: the cost of a search in an index of `pages` pages and
@@ -80,9 +131,9 @@ fn search_cost(m: usize, tuples: f64, pages: f64) -> f64 {
     read_pages * RANDOM_PAGE_COST + read * (CPU_INDEX_TUPLE_COST + CPU_OPERATOR_COST)
 }
 
-/// The pages pgvector's own layout takes for `tuples` vectors: each an
+/// The pages pgvector's own layout takes for `nodes` vectors: each an
 /// element tuple and a neighbour tuple, on one page where both fit.
-fn index_pages(tuples: f64, dimensions: usize, m: usize) -> f64 {
+fn index_pages(nodes: f64, dimensions: usize, m: usize) -> f64 {
     let maxalign = |n: usize| n.div_ceil(8) * 8;
     // `HNSW_MAX_SIZE`, and a line pointer for each tuple.
     const USABLE: usize = 8192 - 24 - 8;
@@ -92,13 +143,19 @@ fn index_pages(tuples: f64, dimensions: usize, m: usize) -> f64 {
     let neighbours = maxalign(4 + (links * m as f64 * 6.0) as usize) + 4;
     let per_page = USABLE / (element + neighbours);
     1.0 + if per_page > 0 {
-        (tuples / per_page as f64).ceil()
+        (nodes / per_page as f64).ceil()
     } else {
-        tuples + (tuples / (USABLE / neighbours).max(1) as f64).ceil()
+        nodes + (nodes / (USABLE / neighbours).max(1) as f64).ceil()
     }
 }
 
 impl PgHandler {
+    /// The first ORDER BY key of `sel`, a computed one, as EXPLAIN prints it.
+    pub(crate) fn computed_order_key(&self, sel: &Select) -> Option<String> {
+        let def = self.lookup(&sel.table)?;
+        secantus_pgplan::vector::explain_key(sel.order.first()?.expr.as_ref()?, &def, true)
+    }
+
     /// The index scan PostgreSQL's planner takes for `sel`: over one table,
     /// ordered by the distance to a constant vector alone, where that is
     /// cheaper than sorting the rows of the cheapest other scan.
@@ -119,6 +176,11 @@ impl PgHandler {
             return None;
         }
         let order = NearestOrder::of(key.expr.as_ref()?)?;
+        // A distance to a NULL written out is folded to one, which orders
+        // nothing.
+        if order.query.is_none() && !order.from_subquery {
+            return None;
+        }
         let stored = self
             .storage
             .list_indexes_shared(self.db(), &sel.table)
@@ -137,8 +199,10 @@ impl PgHandler {
         let (rel, other) = self.sorted_scan(sel, order.field.as_deref())?;
         let (pages, tuples) = rel;
         let rows = other.2;
-        let scan = |ix: &VectorIndex| -> Estimate {
-            let of_index = index_pages(tuples, ix.dimensions, ix.m);
+        let scan = |name: &str, ix: &VectorIndex| -> Estimate {
+            let of_index = self
+                .vector_pages(&sel.table, name, ix)
+                .unwrap_or_else(|_| index_pages(tuples, ix.dimensions, ix.m));
             let search = search_cost(ix.m, tuples, of_index);
             let quals = sel.filter.len() + usize::from(sel.residual.is_some());
             let mut startup = search;
@@ -155,7 +219,7 @@ impl PgHandler {
         };
         let (name, oid, ix, estimate) = candidates
             .map(|(name, oid, ix)| {
-                let e = scan(&ix);
+                let e = scan(&name, &ix);
                 (name, oid, ix, e)
             })
             .min_by(|a, b| a.3 .1.total_cmp(&b.3 .1))?;
@@ -169,6 +233,7 @@ impl PgHandler {
             index: name,
             oid,
             // `GetScanValue`: NULL is searched for as the zero vector.
+            dimensions: ix.dimensions,
             query: order.query.unwrap_or_else(|| vec![0; ix.dimensions * 4]),
             ef_search: self
                 .setting_value("hnsw.ef_search")
@@ -190,13 +255,7 @@ impl PgHandler {
             return None;
         }
         let index = VectorIndex::parse(ix.get_document("key").ok()?, ix)?;
-        // A query of other dimensions is the error a comparison raises.
-        if index.metric != metric(order.distance)
-            || order
-                .query
-                .as_ref()
-                .is_some_and(|q| q.len() != index.dimensions * 4)
-        {
+        if index.metric != metric(order.distance) {
             return None;
         }
         let of_key = match ix.get_array("sqlExpressions") {
@@ -239,37 +298,137 @@ impl PgHandler {
         let pt = self.scan_planner_table(&sel.table, &count)?;
         let rel = pt.size();
         let (pages, tuples) = rel;
-        let (target, target_width, mut fields) = target_cost(sel).unwrap_or_default();
-        fields.extend(vector.map(str::to_string));
-        let priced = (!sel.filter.is_empty() && sel.residual.is_none())
-            .then(|| {
-                let want = PathWant {
-                    limit: None,
-                    order: Vec::new(),
-                    floor: false,
-                };
-                self.upper_scan_beside(&sel.table, &sel.filter, &[], &fields, &want)
-            })
+        let (target, target_width, returned) = target_cost(sel).unwrap_or_default();
+        let read: Vec<String> = returned
+            .iter()
+            .cloned()
+            .chain(vector.map(str::to_string))
+            .collect();
+        let want = PathWant {
+            limit: None,
+            order: Vec::new(),
+            floor: false,
+        };
+        let priced = sel
+            .residual
+            .is_none()
+            .then(|| self.upper_scan_beside(&sel.table, &sel.filter, &[], &read, &want))
             .flatten();
-        let (startup, total, rows, width) = match priced {
-            Some((estimate, ..)) => estimate,
+        let off = if self.setting_is("enable_seqscan", "off") {
+            DISABLE_COST
+        } else {
+            0.0
+        };
+        let (startup, total, rows) = match priced {
+            Some(((startup, total, rows, _), None, _)) if startup < DISABLE_COST => {
+                (off + startup, off + total, rows)
+            }
+            Some(((startup, total, rows, _), ..)) => (startup, total, rows),
             None => {
                 let quals = sel.filter.len() + usize::from(sel.residual.is_some());
-                let off = if self.setting_is("enable_seqscan", "off") {
-                    DISABLE_COST
-                } else {
-                    0.0
-                };
                 let cpu = (0.01 + 0.0025 * quals as f64) * tuples;
-                (off, off + pages + cpu, tuples, 8)
+                (off, off + pages + cpu, tuples)
             }
         };
         // The distance itself is computed below the Sort.
-        let per_row = target + sort_key_cost(sel).map_or(0.0025, |(cost, _)| cost);
-        Some((
-            rel,
-            (startup, total + per_row * rows, rows, width + target_width),
-        ))
+        let (key, key_width) = sort_key_cost(sel).unwrap_or((0.0025, 8));
+        let width = target_width + key_width + pt.width_of(&returned);
+        Some((rel, (startup, total + (target + key) * rows, rows, width)))
+    }
+
+    /// Give `each` the rows of `scan`, nearest first, until it says stop.
+    fn search(
+        &self,
+        sel: &Select,
+        scan: &NearestScan,
+        mut each: impl FnMut(&[u8]) -> PgWireResult<bool>,
+    ) -> PgWireResult<()> {
+        let given = scan.query.len() / 4;
+        if given != scan.dimensions {
+            // The first distance refuses it; an empty index takes none.
+            let nodes = self
+                .storage
+                .vector_index_nodes(self.db(), &sel.table, &scan.index)
+                .map_err(|e| Self::storage_err("could not read an index", e))?;
+            return if nodes == 0 {
+                Ok(())
+            } else {
+                Err(Self::user_error(
+                    "22000",
+                    format!(
+                        "different vector dimensions {given} and {}",
+                        scan.dimensions
+                    ),
+                ))
+            };
+        }
+        let mut failed = None;
+        self.storage
+            .vector_search(
+                self.db(),
+                &sel.table,
+                &scan.index,
+                &scan.query,
+                scan.ef_search,
+                &mut |row| {
+                    each(row).unwrap_or_else(|e| {
+                        failed = Some(e);
+                        false
+                    })
+                },
+            )
+            .map_err(|e| Self::storage_err("could not read an index", e))?;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The rows the Limit over `sel`'s scan reads before it is done, where
+    /// nothing but the storage's filter comes between.
+    fn wanted_rows(sel: &Select) -> Option<usize> {
+        let plain = sel.residual.is_none() && sel.lock.is_none();
+        let limit = sel.limit.filter(|_| plain)?;
+        usize::try_from(limit.max(0) + sel.offset).ok()
+    }
+
+    /// Under ANALYZE, the rows `scan` returned to a Limit that let `rows`
+    /// through, and those its Filter removed before the Limit had enough
+    /// (`None` where the WHERE is not the storage's to test).
+    pub(crate) fn nearest_counts(
+        &self,
+        sel: &Select,
+        scan: &NearestScan,
+        rows: usize,
+    ) -> PgWireResult<(usize, Option<usize>)> {
+        let (mut read, mut returned) = (0, 0);
+        if sel.residual.is_some() {
+            self.search(sel, scan, |_| {
+                read += 1;
+                Ok(true)
+            })?;
+            returned = rows + if rows == 0 { 0 } else { sel.offset as usize };
+            let all = sel.limit.is_none_or(|n| (returned as i64) < n + sel.offset);
+            return Ok((returned, all.then(|| read - returned.min(read))));
+        }
+        let wanted = Self::wanted_rows(sel);
+        if wanted == Some(0) {
+            return Ok((0, Some(0)));
+        }
+        self.search(sel, scan, |row| {
+            read += 1;
+            returned += usize::from(Self::row_kept(sel, row)?);
+            Ok(wanted != Some(returned))
+        })?;
+        Ok((returned, Some(read - returned)))
+    }
+
+    fn row_kept(sel: &Select, row: &[u8]) -> PgWireResult<bool> {
+        if sel.filter.is_empty() {
+            return Ok(true);
+        }
+        let raw = bson::RawDocument::from_bytes(row)
+            .map_err(|e| Self::storage_err("could not decode a row", e))?;
+        let none = secantus_core::vars::Vars::new();
+        secantus_core::query::matches_raw(raw, &sel.filter, &none, None)
+            .map_err(|e| Self::storage_err("could not filter a row", format!("{e:?}")))
     }
 
     /// The rows of `scan` that `sel`'s WHERE may keep, nearest first.
@@ -278,33 +437,18 @@ impl PgHandler {
         sel: &Select,
         scan: &NearestScan,
     ) -> PgWireResult<Vec<Vec<u8>>> {
-        let failed = |e| Self::storage_err("could not read an index", e);
-        let found = self
-            .storage
-            .vector_search(
-                self.db(),
-                &sel.table,
-                &scan.index,
-                &scan.query,
-                scan.ef_search,
-            )
-            .map_err(failed)?;
-        let ctids: Vec<i64> = found.iter().filter_map(|r| stored_ctid(r)).collect();
-        self.stat_index_scan(&sel.table, scan.oid, &ctids);
-        if sel.filter.is_empty() {
-            return Ok(found);
+        let wanted = Self::wanted_rows(sel);
+        let (mut kept, mut read) = (Vec::new(), Vec::new());
+        if wanted != Some(0) {
+            self.search(sel, scan, |row| {
+                read.extend(stored_ctid(row));
+                if Self::row_kept(sel, row)? {
+                    kept.push(row.to_vec());
+                }
+                Ok(wanted != Some(kept.len()))
+            })?;
         }
-        let none = secantus_core::vars::Vars::new();
-        let mut kept = Vec::with_capacity(found.len());
-        for row in found {
-            let raw = bson::RawDocument::from_bytes(&row)
-                .map_err(|e| Self::storage_err("could not decode a row", e))?;
-            if secantus_core::query::matches_raw(raw, &sel.filter, &none, None)
-                .map_err(|e| Self::storage_err("could not filter a row", format!("{e:?}")))?
-            {
-                kept.push(row);
-            }
-        }
+        self.stat_index_scan(&sel.table, scan.oid, &read);
         Ok(kept)
     }
 
@@ -618,17 +762,61 @@ impl PgHandler {
         Ok(())
     }
 
+    /// `table`'s vector indexes that are ready, by name.
+    pub(crate) fn vector_indexes(&self, table: &str) -> Vec<(String, VectorIndex)> {
+        self.storage
+            .list_indexes_shared(self.db(), table)
+            .into_iter()
+            .flat_map(|all| {
+                all.iter()
+                    .filter(|ix| ix.contains_key(VECTOR_OPT) && secantus_storage::index_ready(ix))
+                    .filter_map(|ix| {
+                        let index = VectorIndex::parse(ix.get_document("key").ok()?, ix)?;
+                        Some((ix.get_str("name").ok()?.to_string(), index))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The pages pgvector's layout would take for the index as it stands.
+    pub(crate) fn vector_pages(
+        &self,
+        table: &str,
+        name: &str,
+        index: &VectorIndex,
+    ) -> PgWireResult<f64> {
+        let nodes = self
+            .storage
+            .vector_index_nodes(self.db(), table, name)
+            .map_err(|e| Self::storage_err("could not read an index", e))?;
+        Ok(index_pages(nodes as f64, index.dimensions, index.m))
+    }
+
+    /// Record an index's pages and the rows it covers, as a build, VACUUM
+    /// and ANALYZE do.
+    pub(crate) fn record_vector_size(
+        &self,
+        table: &str,
+        name: &str,
+        index: &VectorIndex,
+    ) -> PgWireResult<()> {
+        let pages = self.vector_pages(table, name, index)?;
+        let rows = self
+            .storage
+            .count_matching(
+                self.db(),
+                table,
+                &bson::doc! { index.field.clone(): { "$ne": null } },
+                None,
+            )
+            .map_err(|e| Self::storage_err("could not count the rows", e))?;
+        self.record_index_size(table, name, pages as u32, rows as f64)
+    }
+
     /// VACUUM of `table`'s vector indexes (`hnswbulkdelete`).
     pub(crate) fn vacuum_vectors(&self, table: &str) -> PgWireResult<()> {
-        let names: Vec<String> = self
-            .storage
-            .list_indexes_shared(self.db(), table)
-            .map_err(|e| Self::storage_err("could not read the indexes", e))?
-            .iter()
-            .filter(|ix| ix.contains_key(VECTOR_OPT) && secantus_storage::index_ready(ix))
-            .filter_map(|ix| ix.get_str("name").ok().map(str::to_string))
-            .collect();
-        for name in names {
+        for (name, index) in self.vector_indexes(table) {
             let stopped = RefCell::new(None);
             let go_on = || match self.check_cancel() {
                 Ok(()) => true,
@@ -644,6 +832,7 @@ impl PgHandler {
                 (StorageError::MaxTimeExpired, Some(stopped)) => stopped,
                 (e, _) => Self::storage_err("could not vacuum an index", e),
             })?;
+            self.record_vector_size(table, &name, &index)?;
         }
         Ok(())
     }

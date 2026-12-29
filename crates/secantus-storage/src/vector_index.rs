@@ -917,9 +917,10 @@ impl Storage {
         Ok(())
     }
 
-    /// The rows nearest to `query` (`float32` elements) by the vector index
-    /// `name`, nearest first, as this read's snapshot has them: `ef_search`
-    /// nodes' worth, so fewer than asked for when many are dead.
+    /// Give `each` the rows nearest to `query` (`float32` elements) by the
+    /// vector index `name`, nearest first, as this read's snapshot has them,
+    /// until it answers `false`: `ef_search` nodes' worth, so fewer than
+    /// asked for when many are dead.
     pub fn vector_search(
         &self,
         db: &str,
@@ -927,7 +928,8 @@ impl Storage {
         name: &str,
         query: &[u8],
         ef_search: usize,
-    ) -> Result<Vec<Vec<u8>>> {
+        each: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<()> {
         // The snapshot the rows are read in comes before the index's, which
         // then holds an entry for every row it sees.
         let _noted = self.snapshots.note();
@@ -936,12 +938,12 @@ impl Storage {
         if own {
             session.begin_transaction(None)?;
         }
-        let out = self.vector_search_in(&session, (db, coll, name), query, ef_search);
+        let out = self.vector_search_in(&session, (db, coll, name), query, ef_search, each);
         if own {
             let ended = session.rollback_transaction(None);
-            let out = out?;
+            out?;
             ended?;
-            return Ok(out);
+            return Ok(());
         }
         out
     }
@@ -952,7 +954,8 @@ impl Storage {
         (db, coll, name): (&str, &str, &str),
         query: &[u8],
         ef_search: usize,
-    ) -> Result<Vec<Vec<u8>>> {
+        each: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<()> {
         let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
         index.check(query)?;
         let params = index.params();
@@ -990,7 +993,6 @@ impl Storage {
             .filter_map(|(r, blob)| Some((r.as_long()?, blob)))
             .collect();
         let mut seen = HashSet::with_capacity(found.len());
-        let mut out = Vec::with_capacity(found.len());
         for (distance, row) in found {
             // The entry is this version of the row's when its distance is.
             let current = |blob: &[u8]| -> Result<bool> {
@@ -1006,8 +1008,8 @@ impl Storage {
                     }))
             };
             if let Some(blob) = own.get(&row) {
-                if current(blob)? && seen.insert(row) {
-                    out.push(blob.to_vec());
+                if current(blob)? && seen.insert(row) && !each(blob) {
+                    return Ok(());
                 }
                 continue;
             }
@@ -1025,11 +1027,11 @@ impl Storage {
                     continue;
                 }
             }
-            if current(blob)? && seen.insert(row) {
-                out.push(blob.to_vec());
+            if current(blob)? && seen.insert(row) && !each(blob) {
+                return Ok(());
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Build the vector index `index` of `(db, coll)` into the empty table
@@ -1218,6 +1220,16 @@ impl Storage {
         v.repair(&mut table)?;
         v.remove_nodes(&mut table)?;
         Ok(v.done)
+    }
+
+    /// About how many nodes the vector index `name` has, from their highest
+    /// ids alone: those a vacuum removed below them count too.
+    pub fn vector_index_nodes(&self, db: &str, coll: &str, name: &str) -> Result<u64> {
+        let session = self.op_session()?;
+        let (_, index, ident) = self.vector_index_of(&session, db, coll, name)?;
+        let table = Table::open(&session, &ident, index.dimensions * 4)?;
+        let of = |kind| Ok::<u64, StorageError>(table.last_id(kind)?.map_or(0, |id| id - kind + 1));
+        Ok(of(0)? + of(BASE)?)
     }
 
     /// Read the whole of a vector index and the rows it is over, and say
