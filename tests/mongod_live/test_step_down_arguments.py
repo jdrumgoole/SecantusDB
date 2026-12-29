@@ -17,6 +17,7 @@ from bson import Int64
 from bson.decimal128 import Decimal128
 from pymongo import ReadPreference
 
+from tests.backlog.conftest import only_on
 from tests.mongod_live.conftest import same
 
 _ISO = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)")
@@ -57,11 +58,8 @@ _PERIODS: dict[str, dict] = {
             Int64(2**62),
             Int64(_LONGEST),
             Int64(_LONGEST + 1),
-            Int64(2**40),
-            1e300,
+            Int64(2**32),
             -1e300,
-            float("inf"),
-            float("nan"),
             -1.0,
             Int64(-1),
             60.9,
@@ -90,19 +88,36 @@ _PERIODS: dict[str, dict] = {
 }
 
 
-def test_step_down_reads_its_arguments_as_mongod_does(rust_mongo: Any, mongod_rs: Any) -> None:
-    def run(client: Any) -> dict:
-        out: dict[str, Any] = {}
-        for name, command in _PERIODS.items():
-            answer = _answer(client, command)
-            primary = _primary(client)
-            # No time at all: whether the election is over yet is chance.
-            out[name] = (answer, None if name == "nan" else primary)
-            if not primary:
-                _until_primary(client)
-        return out
+def _periods(client: Any, periods: dict[str, dict]) -> dict:
+    out: dict[str, Any] = {}
+    for name, command in periods.items():
+        answer = _answer(client, command)
+        primary = _primary(client)
+        out[name] = (answer, primary)
+        if not primary:
+            _until_primary(client)
+    return out
 
-    same(run(rust_mongo), run(mongod_rs))
+
+def test_step_down_reads_its_arguments_as_mongod_does(rust_mongo: Any, mongod_rs: Any) -> None:
+    same(_periods(rust_mongo, _PERIODS), _periods(mongod_rs, _PERIODS))
+
+
+def test_step_down_past_what_the_clock_or_the_cast_holds(rust_mongo: Any, mongod_rs: Any) -> None:
+    """The end is a date on the system clock, and a double is cast to an int64:
+    both differ between mongod's builds. This server answers as the Linux one."""
+    only_on("linux", why="mongod's macOS clock counts microseconds, and its cast saturates")
+    only_on("x86_64", why="a double past the int64 limits is cast as the processor does")
+    last = (2**63 - 1) // 10**9 - int(time.time())
+    values = (
+        Int64(2**33), Int64(2**40), Int64(last + 1), Int64(last + 10**6),
+        1e300, float("inf"), float("nan"),
+    )  # fmt: skip
+    periods = {repr(v): {"replSetStepDown": v, "force": True} for v in values}
+    # Far enough from the end that the run's own time does not matter.
+    periods["it fits"] = {"replSetStepDown": Int64(last - 600), "force": True}
+    periods["not forced"] = {"replSetStepDown": Int64(2**40)}
+    same(_periods(rust_mongo, periods), _periods(mongod_rs, periods))
 
 
 @pytest.mark.parametrize(

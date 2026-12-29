@@ -164,7 +164,10 @@ fn number_long(v: &Bson) -> i64 {
     match v {
         Bson::Int32(n) => i64::from(*n),
         Bson::Int64(n) => *n,
-        Bson::Double(d) => *d as i64,
+        // x86-64's cast, as mongod's Linux build has it: what an int64 cannot
+        // hold, NaN included, is the least int64.
+        Bson::Double(d) if (-(2f64.powi(63))..2f64.powi(63)).contains(d) => *d as i64,
+        Bson::Double(_) => i64::MIN,
         Bson::Decimal128(d) if d.to_string() == "NaN" => i64::MIN,
         Bson::Decimal128(_) => match secantus_core::decimal_to_i64_saturating(v) {
             Some(i64::MAX) | None => i64::MIN,
@@ -224,20 +227,26 @@ fn catch_up_period(doc: &Document) -> Result<Option<i64>, CommandError> {
 /// mongod's `Date_t + Seconds`: refuse a sum that milliseconds cannot hold.
 /// The message shows the wrapped sum, which mongod has stored by then.
 fn check_deadline(now: i64, secs: i64) -> Result<(), CommandError> {
-    let overflow = |message: String| CommandError::new(159, "DurationOverflow", message);
-    let Some(millis) = secs.checked_mul(1000) else {
-        return Err(overflow(
-            "Overflow casting from a lower-precision duration to a higher-precision duration"
-                .to_string(),
-        ));
-    };
+    let millis = secs.checked_mul(1000).ok_or_else(cast_overflow)?;
     match now.checked_add(millis) {
         Some(_) => Ok(()),
-        None => Err(overflow(format!(
-            "Overflow while adding {millis}ms to {}ms",
-            now.wrapping_add(millis)
-        ))),
+        None => Err(CommandError::new(
+            159,
+            "DurationOverflow",
+            format!(
+                "Overflow while adding {millis}ms to {}ms",
+                now.wrapping_add(millis)
+            ),
+        )),
     }
+}
+
+fn cast_overflow() -> CommandError {
+    CommandError::new(
+        159,
+        "DurationOverflow",
+        "Overflow casting from a lower-precision duration to a higher-precision duration",
+    )
 }
 
 /// A server that is NOT advertising a replica set is a standalone, and mongod
@@ -299,6 +308,12 @@ pub fn replset_step_down(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
     if let Some(s) = state.as_ref() {
         s.step_down_for(Duration::from_secs(period.unsigned_abs()));
     }
+    // mongod then sets a timer for the end, on a clock that counts nanoseconds
+    // on Linux (microseconds on macOS). An end past its last date, in 2262, is
+    // an error from a node that has stepped down (measured 8.2.12, 2026-12-29).
+    now.saturating_add(period.saturating_mul(1000))
+        .checked_mul(1_000_000)
+        .ok_or_else(cast_overflow)?;
     Ok(bson::doc! { "ok": 1.0 })
 }
 
@@ -454,13 +469,30 @@ mod tests {
             assert!(e.errmsg.starts_with(message), "{}", e.errmsg);
             assert!(!c.step_down.as_ref().unwrap().is_stepped_down());
         }
-        let mut c = ctx(true);
-        replset_step_down(
-            &doc! {"replSetStepDown": 1_i64 << 40, "force": true},
-            &mut c,
-        )
-        .unwrap();
-        assert!(c.step_down.as_ref().unwrap().is_stepped_down());
+        for secs in [f64::NAN, 1e300, f64::INFINITY, -1.0] {
+            let asked = doc! {"replSetStepDown": secs, "force": true};
+            let e = replset_step_down(&asked, &mut ctx(true)).unwrap_err();
+            assert_eq!(
+                (e.code, e.errmsg.as_str()),
+                (2, "stepdown period must be a positive integer")
+            );
+        }
+    }
+
+    /// 2262 is the last year of mongod's Linux clock.
+    #[test]
+    fn a_step_down_that_ends_after_2262_is_made_and_is_an_error() {
+        for (secs, code) in [
+            (1_i64 << 32, None),
+            (1 << 33, Some(159)),
+            (1 << 40, Some(159)),
+        ] {
+            let mut c = ctx(true);
+            let asked = doc! {"replSetStepDown": secs, "force": true};
+            let answer = replset_step_down(&asked, &mut c);
+            assert_eq!(answer.err().map(|e| e.code), code, "{secs}");
+            assert!(c.step_down.as_ref().unwrap().is_stepped_down());
+        }
     }
 
     #[test]
