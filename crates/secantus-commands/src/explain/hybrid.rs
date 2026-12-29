@@ -313,9 +313,12 @@ pub(crate) fn rank_prep(spec: &Document) -> Vec<Document> {
         ] } } },
     ];
     if flag(spec, "details") {
-        out.push(doc! { "$addFields": {
-            format!("{name}_scoreDetails"): { "details": constant(Bson::Array(Vec::new())) },
-        } });
+        let mut details = Document::new();
+        if spec.contains_key("search") {
+            details.insert("value", meta("score"));
+        }
+        details.insert("details", constant(Bson::Array(Vec::new())));
+        out.push(doc! { "$addFields": { format!("{name}_scoreDetails"): details } });
     }
     out
 }

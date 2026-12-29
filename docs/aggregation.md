@@ -54,6 +54,12 @@ print(list(orders.aggregate(pipeline)))   # [{'_id': 'ann', 'spent': 42}]
 | `$collStats`, `$indexStats` | Real counts and sizes. |
 | `$changeStream` | See [Change streams](change-streams.md). |
 
+`$vectorSearch` finds the documents whose vectors are nearest a query vector,
+in a [vector search index](indexes.md#vector-search-indexes). It is the first
+stage of its pipeline, and later stages read each document's score with
+`{$meta: "vectorSearchScore"}`. `$rankFusion` and `$scoreFusion` take it as an
+input, beside a `$text` search or any other.
+
 ## `$group` accumulators
 
 All of `mongod` 8.2's accumulators except `$accumulator` (JavaScript); the
@@ -106,7 +112,7 @@ and error 168 (`Unrecognized expression '<name>'`) in a query `$expr`.
 | `$function` | Error 31325, `Unknown expression $function` |
 | `$accumulator`, `mapReduce` with JavaScript functions | Error 31264, `Cannot run server-side javascript without the javascript engine enabled` |
 | `$where` | Error 6108304, `no globalScriptEngine in $where parsing` |
-| `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` | Error 31082 (Atlas only) |
+| `$search`, `$searchMeta` | Error 31082 (Atlas only) |
 | An unknown stage | Error 40324, `Unrecognized pipeline stage name: '<name>'` |
 
 There is no JavaScript engine in the server; the JavaScript answers are those

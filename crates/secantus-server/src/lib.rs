@@ -234,7 +234,7 @@ struct Shared {
     socket_file: Mutex<Option<SocketFile>>,
     next_conn_id: AtomicI64,
     next_reply_id: AtomicI64,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     /// Wakes the accept loop from its wait in the listeners when `stop` is
     /// set: a byte written to one end makes the other readable.
     accept_wake: transport::Waker,
@@ -850,7 +850,7 @@ pub fn bind(
         socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
         next_reply_id: AtomicI64::new(1),
-        stop: AtomicBool::new(false),
+        stop: Arc::new(AtomicBool::new(false)),
         accept_wake: transport::Waker::new()?,
         active: Arc::new(Active::default()),
         naps: Naps::default(),
@@ -1492,6 +1492,9 @@ fn spawn_periodic_job(
     }
 }
 
+/// The log id of a search index job that failed; mongod has no such job.
+const SEARCH_INDEX_LOG_ID: i32 = 1_000_100;
+
 /// mongod's periodic jobs, each on its own thread as `PeriodicRunner` runs
 /// them: `abortExpiredTransactions` (every `transactionLifetimeLimitSeconds`
 /// / 2, between 1 and 60 seconds), and the logical session cache's
@@ -1511,6 +1514,38 @@ fn start_periodic_jobs(shared: &Arc<Shared>) {
             half.clamp(Duration::from_secs(1), Duration::from_secs(60))
         },
         |shared| shared.transactions.reap(),
+    );
+    // What `mongot` does beside mongod: builds the search indexes a command
+    // left to it, and rids them of the entries of documents that are gone.
+    // One that fails is not tried again at once: it may read a whole
+    // collection.
+    let first = AtomicBool::new(true);
+    let failed = Arc::new(AtomicBool::new(false));
+    let slow = failed.clone();
+    spawn_periodic_job(
+        shared,
+        "SearchIndexes",
+        move |_| match slow.load(Ordering::SeqCst) {
+            true => Duration::from_secs(60),
+            false => Duration::from_millis(500),
+        },
+        move |shared| {
+            let first = first.swap(false, Ordering::SeqCst);
+            let done = shared.storage.tend_search_indexes(first, &shared.stop);
+            failed.store(done.is_err(), Ordering::SeqCst);
+            if let Err(e) = done {
+                shared.logs.log(
+                    LogEntry::new(
+                        "E",
+                        "INDEX",
+                        SEARCH_INDEX_LOG_ID,
+                        "SearchIndexes",
+                        "Failed to build or tend a search index, will try again",
+                    )
+                    .attr(doc! {"error": format!("{e:?}")}),
+                );
+            }
+        },
     );
     let refresh_period = |shared: &Shared| {
         let every = shared

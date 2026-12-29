@@ -497,7 +497,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // pipeline, before a document is read and when explained too (40218;
     // measured 8.2.11, RM-1072).
     let whole = match (ctx.storage(), coll.as_deref()) {
-        (Ok(storage), Some(c)) if crate::views::is_view(storage, &ctx.db_name, c) => {
+        (Ok(storage), Some(c))
+            if crate::views::is_view(storage, &ctx.db_name, c)
+                && !crate::vector_pipeline::searches(&pipeline) =>
+        {
             resolve_view(storage, &ctx.db_name, c, pipeline.clone())?.1
         }
         _ => pipeline.clone(),
@@ -628,6 +631,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     }
 
+    if let Some(problem) = crate::vector_pipeline::read_concern_problem(doc, &pipeline) {
+        return Err(problem);
+    }
+
     // `$changeStream` anywhere but first, and the split stage without it.
     for (i, stage) in pipeline.iter().enumerate() {
         let Some(d) = stage.as_document() else {
@@ -638,7 +645,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 return Ok(e.into_reply());
             }
         }
-        if let Some(first_only) = ["$collStats", "$indexStats", "$planCacheStats"]
+        const FIRST_ONLY: [&str; 5] = [
+            "$collStats",
+            "$indexStats",
+            "$planCacheStats",
+            crate::vector_pipeline::STAGE,
+            crate::vector_pipeline::LIST_STAGE,
+        ];
+        if let Some(first_only) = FIRST_ONLY
             .iter()
             .find(|name| i > 0 && d.contains_key(**name))
         {
@@ -803,7 +817,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // keeps, not read as the view it is here.
             // A `$collStats` of a view reports the view's own namespace, never
             // resolved to the collection beneath it (RM-590, measured 8.2.11).
+            // A search reads the indexes of the name it is given.
             let derived = first_stage_has(&pipeline, "$collStats")
+                || crate::vector_pipeline::searches(&pipeline)
                 || first_stage_has(&pipeline, crate::list_catalog::STAGE)
                     && (c == "system.views"
                         || crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_some());
@@ -2966,16 +2982,12 @@ fn apply_source_stage(
     vec![row]
 }
 
-/// Atlas-only aggregation stages SecantusDB can't provide. mongod 8.2.11 with
+/// The aggregation stages of `mongot`'s text search, which SecantusDB does
+/// not have. mongod 8.2.11 with
 /// no `mongot` parses the whole pipeline (a later unknown stage is still
 /// 40324) and then refuses these as they run with 31082 (SearchNotEnabled),
-/// in the message `atlas_stage_error` picks (RM-605).
-const ATLAS_STAGES: &[&str] = &[
-    "$listSearchIndexes",
-    "$search",
-    "$searchMeta",
-    "$vectorSearch",
-];
+/// (RM-605).
+const ATLAS_STAGES: &[&str] = &["$search", "$searchMeta"];
 
 /// mongod's error when a `pipeline` element is not a BSON document. Code 14
 /// (TypeMismatch); libmongoc's `/change_stream/accepts_array` asserts on the
@@ -2988,16 +3000,15 @@ pub const PIPELINE_ELEMENT_MSG: &str = "Each element of the 'pipeline' array mus
 pub const STAGE_ARITY_MSG: &str =
     "A pipeline stage specification object must contain exactly one field.";
 
-/// mongod 8.2.11's refusal of the search-index commands and the
-/// `$listSearchIndexes` stage without `mongot` (code 31082).
+/// mongod 8.2.11's refusal of the search-index commands without `mongot`
+/// (code 31082), which an index of the type `search` still gets.
 pub const SEARCH_INDEX_ATLAS_MSG: &str = "Using Atlas Search Database Commands and the \
 $listSearchIndexes aggregation stage requires additional configuration. Please connect to Atlas \
 or an AtlasCLI local deployment to enable. For more information on how to connect, see \
 https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs.";
 
-/// mongod 8.2.11's refusal of `$search`, `$searchMeta` and `$vectorSearch`
-/// without `mongot` (code 31082). The missing space after "enable." is
-/// mongod's own.
+/// mongod 8.2.11's refusal of `$search` and `$searchMeta` without `mongot`
+/// (code 31082). The missing space after "enable." is mongod's own.
 pub const SEARCH_STAGE_ATLAS_MSG: &str = "Using $search and $vectorSearch aggregation stages \
 requires additional configuration. Please connect to Atlas or an AtlasCLI local deployment to \
 enable.For more information on how to connect, see \
@@ -3006,14 +3017,6 @@ https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs.";
 /// The SearchNotEnabled (31082) refusal of a search-index command or stage.
 pub fn search_not_enabled(msg: &str) -> CommandError {
     CommandError::new(31082, "SearchNotEnabled", msg)
-}
-
-fn atlas_stage_error(name: &str) -> CommandError {
-    search_not_enabled(if name == "$listSearchIndexes" {
-        SEARCH_INDEX_ATLAS_MSG
-    } else {
-        SEARCH_STAGE_ATLAS_MSG
-    })
 }
 
 /// Whether `name` is a recognised aggregation stage (the set the Python
@@ -3067,6 +3070,8 @@ pub(crate) fn recognized_stage(name: &str) -> bool {
             | "$unionWith"
             | "$unset"
             | "$unwind"
+            | crate::vector_pipeline::STAGE
+            | crate::vector_pipeline::LIST_STAGE
     )
 }
 
@@ -3697,10 +3702,11 @@ pub(crate) fn validate_stage_names(pipeline: &[Bson], db: &str) -> Result<(), Co
             _ => {}
         }
         lookups_lite_parse(std::slice::from_ref(stage), db)?;
+        crate::vector_pipeline::problems(std::slice::from_ref(stage))?;
         nested_query_stats_specs(stage)?;
     }
     match atlas {
-        Some(name) => Err(atlas_stage_error(name)),
+        Some(_) => Err(search_not_enabled(SEARCH_STAGE_ATLAS_MSG)),
         None => Ok(()),
     }
 }
@@ -4803,7 +4809,11 @@ fn nested_stage_problem(pipeline: &[Bson]) -> Option<CommandError> {
                 if let Some(problem) = nested_stage_problem(stages) {
                     return Some(problem);
                 }
-                if let Some(found) = writer(stages) {
+                let search = stages
+                    .iter()
+                    .map(stage_name)
+                    .find(|s| name == "$lookup" && *s == crate::vector_pipeline::STAGE);
+                if let Some(found) = search.or_else(|| writer(stages)) {
                     let (code, errmsg) = if name == "$lookup" {
                         (
                             51047,
@@ -4890,7 +4900,8 @@ fn facet_pipeline_problem(stages: &[Bson]) -> Option<CommandError> {
     stages.iter().find_map(|stage| {
         let name = stage_name(stage);
         let found = match name {
-            "$out" | "$merge" | "$geoNear" | "$facet" | "$documents" => name.to_string(),
+            "$out" | "$merge" | "$geoNear" | "$facet" | "$documents" | "$vectorSearch"
+            | "$listSearchIndexes" => name.to_string(),
             crate::list_catalog::STAGE => name.to_string(),
             _ => format!("$documents inside of {}", documents_holder(stage)?),
         };

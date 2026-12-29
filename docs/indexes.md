@@ -298,10 +298,52 @@ and stemmed as `mongod` 8.2 does it, for the fifteen languages it has and for
 `$caseSensitive` and `$diacriticSensitive`. The index is stored as `mongod`
 stores it, so either server opens a store the other wrote.
 
+## Vector search indexes
+
+`$vectorSearch` and its indexes work as MongoDB Atlas documents them. (A
+self-managed `mongod` hands them to a second process, `mongot`; here the
+server does the work itself.)
+
+```python
+from pymongo.operations import SearchIndexModel
+
+docs.create_search_index(SearchIndexModel(
+    name="by_meaning",
+    type="vectorSearch",
+    definition={"fields": [
+        {"type": "vector", "path": "embedding", "numDimensions": 384,
+         "similarity": "cosine"},
+        {"type": "filter", "path": "team"},
+    ]},
+))
+docs.aggregate([
+    {"$vectorSearch": {
+        "index": "by_meaning", "path": "embedding",
+        "queryVector": question, "filter": {"team": "support"},
+        "numCandidates": 200, "limit": 10,
+    }},
+    {"$project": {"title": 1, "score": {"$meta": "vectorSearchScore"}}},
+])
+```
+
+- `similarity` is `cosine`, `euclidean` or `dotProduct`. A vector is an array
+  of numbers or a BSON binary vector of `float32`, `int8` or packed bits
+  (packed bits with `euclidean` alone), of up to 8,192 dimensions.
+- `numCandidates` searches an HNSW graph and `exact: true` compares every
+  vector. The graph takes `hnswOptions` (`maxEdges`, `numEdgeCandidates`);
+  `quantization` is accepted and listed, and the vectors are kept whole.
+- `filter` takes the fields the index names with `"type": "filter"`.
+- An index is maintained by the writes themselves, so a search sees every
+  write that came before it. On a collection of more than 2,000 documents a new
+  index is built in the background: `list_search_indexes()` shows it as
+  `BUILDING`, then `READY`.
+- Refused by name: an index on a view or a clustered collection, `autoEmbed`
+  fields, and nested vectors.
+
 ## Not supported
 
 - **Text indexes of version 1 or 2.** `createIndexes` with
   `textIndexVersion: 1` or `2` is error 67. Version 3, the default, is the one
   `mongod` has made since 3.2.
-- **Atlas Search and Vector Search indexes.** The search-index commands
-  answer as a `mongod` without Atlas does.
+- **Atlas Search indexes.** `createSearchIndexes` of the type `search`, the
+  default, answers as a `mongod` without Atlas does.

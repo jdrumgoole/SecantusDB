@@ -15,8 +15,12 @@
 //! from a snapshot, takes what was noted, and is marked as built. One that a
 //! crash or another server left unbuilt starts again when the store opens.
 
+use std::borrow::Cow;
+
 use super::*;
-use crate::vector_index::{VectorBuild, VectorIndex, VECTOR_OPT};
+use crate::vector_index::{self, Element, VectorBuild, VectorIndex, VECTOR_OPT};
+use secantus_vector::distance::{kernels, Kernels};
+use secantus_vector::hnsw::Metric;
 
 /// What the name of a search index's registry row starts with.
 const PREFIX: &str = "\u{1}search\u{1}";
@@ -30,6 +34,9 @@ const BUILD_MEMORY: usize = index_build::DEFAULT_BUILD_MEMORY_BYTES;
 /// The dead entries a graph may have before it is vacuumed, beside a fifth
 /// of its nodes (PostgreSQL's autovacuum defaults).
 const VACUUM_DEAD: u64 = 50;
+
+/// The most candidates a search looks at in a graph.
+const MOST_CANDIDATES: usize = 10_000;
 
 pub(crate) fn is_search_row(name: &str) -> bool {
     name.starts_with(PREFIX)
@@ -74,6 +81,7 @@ pub struct SearchIndex {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchVersion {
     pub number: i64,
+    pub created: bson::DateTime,
     pub definition: Document,
     pub graphs: Vec<SearchGraph>,
 }
@@ -85,6 +93,130 @@ pub struct SearchGraph {
     pub name: String,
     pub index: VectorIndex,
     pub built: bool,
+}
+
+/// How a search index compares the vectors of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Similarity {
+    Cosine,
+    DotProduct,
+    Euclidean,
+}
+
+impl Similarity {
+    /// The metric that orders vectors of `element` by it. Bits have only
+    /// the one distance.
+    fn metric(self, element: Element) -> Option<Metric> {
+        Some(match (element, self) {
+            (Element::Float32, Similarity::Cosine) => Metric::Cosine,
+            (Element::Float32, Similarity::DotProduct) => Metric::InnerProduct,
+            (Element::Float32, Similarity::Euclidean) => Metric::L2,
+            (Element::Int8, Similarity::Cosine) => Metric::CosineInt8,
+            (Element::Int8, Similarity::DotProduct) => Metric::InnerProductInt8,
+            (Element::Int8, Similarity::Euclidean) => Metric::L2Int8,
+            (Element::Bit, Similarity::Euclidean) => Metric::Hamming,
+            (Element::Bit, _) => return None,
+        })
+    }
+}
+
+/// The score of two vectors `metric` finds `distance` apart: MongoDB's
+/// documented `(1 + cosine) / 2`, `(1 + dotProduct) / 2` and
+/// `1 / (1 + euclidean)`. The dot product of `int8` vectors is brought into
+/// the documented range of 0 to 1 by its largest value, as Lucene does.
+fn score(metric: Metric, distance: f32, dimensions: usize) -> f64 {
+    let d = f64::from(distance);
+    let score = match metric {
+        Metric::Cosine | Metric::InnerProduct => (1.0 - d) / 2.0,
+        Metric::CosineInt8 => 1.0 - d / 2.0,
+        Metric::InnerProductInt8 => 0.5 - d / (dimensions as f64 * 32768.0),
+        Metric::L2 | Metric::L2Int8 | Metric::Hamming => 1.0 / (1.0 + d.max(0.0).sqrt()),
+    };
+    f64::from(score.max(0.0) as f32)
+}
+
+/// A field of `vector`s a search index's definition names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorField {
+    pub path: String,
+    pub similarity: Similarity,
+    pub dimensions: usize,
+    /// The graph's `m` and `ef_construction`; `None` for a field that is
+    /// searched without one.
+    pub graph: Option<(usize, usize)>,
+}
+
+impl VectorField {
+    /// The graphs that serve it: one for each kind of vector its documents
+    /// may hold.
+    pub fn graphs(&self) -> Vec<VectorIndex> {
+        let Some((m, ef_construction)) = self.graph else {
+            return Vec::new();
+        };
+        [Element::Float32, Element::Int8, Element::Bit]
+            .into_iter()
+            .filter(|e| *e != Element::Bit || self.dimensions % 8 == 0)
+            .filter_map(|e| {
+                Some(VectorIndex {
+                    field: self.path.clone(),
+                    search: true,
+                    metric: self.similarity.metric(e)?,
+                    dimensions: self.dimensions,
+                    m,
+                    ef_construction,
+                })
+            })
+            .collect()
+    }
+}
+
+/// A search for the documents nearest to a vector.
+pub struct VectorQuery<'a> {
+    /// The search index's id.
+    pub index: &'a str,
+    pub field: &'a VectorField,
+    pub element: Element,
+    pub vector: &'a [u8],
+    /// The candidates a search of the graph considers; `None` reads every
+    /// document.
+    pub candidates: Option<usize>,
+    pub limit: usize,
+    pub filter: &'a Document,
+}
+
+/// The nearest documents a search has met.
+struct Nearest<'a> {
+    query: &'a VectorQuery<'a>,
+    metric: Metric,
+    vector: Cow<'a, [u8]>,
+    kernels: Kernels,
+    /// Nearest first; of two as near, the one met first.
+    found: Vec<(f32, Vec<u8>)>,
+}
+
+impl Nearest<'_> {
+    fn meet(&mut self, blob: &[u8]) -> Result<()> {
+        let raw =
+            bson::RawDocument::from_bytes(blob).map_err(|_| StorageError::QueryUnsupported)?;
+        let Some((element, v)) = vector_index::vector_at(raw, &self.query.field.path) else {
+            return Ok(());
+        };
+        if element != self.query.element || v.len() != self.query.vector.len() {
+            return Ok(());
+        }
+        let Some(v) = self.metric.stored(&v) else {
+            return Ok(());
+        };
+        let d = self.metric.distance(&self.kernels, &self.vector, &v);
+        let at = self
+            .found
+            .partition_point(|(have, _)| have.total_cmp(&d).is_le());
+        if at < self.query.limit {
+            self.found.truncate(self.query.limit - 1);
+            self.found.insert(at, (d, blob.to_vec()));
+        }
+        Ok(())
+    }
 }
 
 impl SearchVersion {
@@ -107,7 +239,14 @@ impl SearchIndex {
         let versions: Vec<Bson> = self
             .versions
             .iter()
-            .map(|v| bson::doc! {"version": v.number, "definition": v.definition.clone()}.into())
+            .map(|v| {
+                bson::doc! {
+                    "version": v.number,
+                    "createdAt": v.created,
+                    "definition": v.definition.clone(),
+                }
+                .into()
+            })
             .collect();
         bson::doc! {
             "key": {}, "options": {},
@@ -124,6 +263,7 @@ impl SearchIndex {
             let v = v.as_document()?;
             Some(SearchVersion {
                 number: v.get_i64("version").ok()?,
+                created: *v.get_datetime("createdAt").ok()?,
                 definition: v.get_document("definition").ok()?.clone(),
                 graphs: Vec::new(),
             })
@@ -382,6 +522,7 @@ impl Storage {
                     kind: n.kind.clone(),
                     versions: vec![SearchVersion {
                         number: 0,
+                        created: bson::DateTime::now(),
                         definition: n.definition.clone(),
                         graphs: Vec::new(),
                     }],
@@ -421,6 +562,7 @@ impl Storage {
             ix.versions.retain(|v| Some(v.number) == serving);
             ix.versions.push(SearchVersion {
                 number,
+                created: bson::DateTime::now(),
                 definition: definition.clone(),
                 graphs: Vec::new(),
             });
@@ -501,10 +643,21 @@ impl Storage {
     }
 
     /// Build the graphs that are not, one after another; with `only`, those
-    /// of that search index. `stop` ends it early, and what is left waits
+    /// of that search index, unless a build is running. `stop` ends it early, and what is left waits
     /// for the next call.
     pub fn build_search_graphs(&self, only: Option<&str>, stop: &Arc<AtomicBool>) -> Result<()> {
-        let _one = self.search_build.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = match self.search_build.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // A command does not wait for the build of another index.
+            Err(std::sync::TryLockError::WouldBlock) if only.is_some() => {
+                self.search_unbuilt.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.search_build.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         if only.is_none() && !self.search_unbuilt.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
@@ -627,6 +780,94 @@ impl Storage {
                 None => Ok(()),
             }
         })
+    }
+
+    /// The documents of `(db, coll)` nearest to a vector, nearest first,
+    /// each with its score.
+    pub fn search_vectors(
+        &self,
+        db: &str,
+        coll: &str,
+        query: &VectorQuery,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        let Some(metric) = query.field.similarity.metric(query.element) else {
+            return Ok(Vec::new());
+        };
+        let nearest = || Nearest {
+            query,
+            metric,
+            vector: metric.query(query.vector),
+            kernels: kernels(),
+            found: Vec::new(),
+        };
+        let done = |n: Nearest| {
+            let scored = |(d, blob)| (blob, score(metric, d, query.field.dimensions));
+            Ok(n.found.into_iter().map(scored).collect())
+        };
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let graph = match query.candidates {
+            None => None,
+            Some(candidates) => self
+                .search_indexes(db, coll)?
+                .iter()
+                .find(|i| i.id == query.index)
+                .and_then(SearchIndex::serving)
+                .and_then(|v| {
+                    let mut graphs = v.graphs.iter();
+                    graphs.find(|g| g.index.field == query.field.path && g.index.metric == metric)
+                })
+                .map(|g| (g.name.clone(), candidates)),
+        };
+        if let Some((name, candidates)) = graph {
+            let vars = Vars::new();
+            // A filter leaves fewer than asked for of the nearest: look
+            // further, and then at every document that passes it.
+            let mut ef = candidates.max(query.limit);
+            for _ in 0..3 {
+                let mut near = nearest();
+                let mut failed = None;
+                self.vector_search(db, coll, &name, query.vector, ef, &mut |blob| {
+                    let met = (|| {
+                        let raw = bson::RawDocument::from_bytes(blob)
+                            .map_err(|_| StorageError::QueryUnsupported)?;
+                        let pass = query.filter.is_empty()
+                            || secantus_core::query::matches_raw(raw, query.filter, &vars, None)
+                                .map_err(query_fault)?;
+                        if pass {
+                            near.meet(blob)?;
+                        }
+                        Ok(())
+                    })();
+                    failed = met.err();
+                    // They come nearest first.
+                    failed.is_none() && near.found.len() < query.limit
+                })?;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                if near.found.len() >= query.limit
+                    || ef as u64 >= self.vector_index_nodes(db, coll, &name)?
+                {
+                    return done(near);
+                }
+                if ef >= MOST_CANDIDATES {
+                    break;
+                }
+                ef = (ef * 8).min(MOST_CANDIDATES);
+            }
+        }
+        let mut near = nearest();
+        let mut failed = None;
+        self.scan_routed_batches(db, coll, query.filter, 64, |blobs| {
+            failed = blobs.iter().try_for_each(|b| near.meet(b)).err();
+            failed.is_none()
+        })?;
+        match failed {
+            Some(e) => Err(e),
+            None => done(near),
+        }
     }
 
     /// Whether a graph waits to be built.

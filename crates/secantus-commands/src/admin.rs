@@ -6873,22 +6873,6 @@ fn split_ns(ns: &str) -> (String, String) {
     }
 }
 
-/// `createSearchIndexes` / `updateSearchIndex` / `dropSearchIndex` — Atlas Search
-/// index management, an Atlas-only feature.
-///
-/// A real non-Atlas mongod *registers* these commands and fails them at
-/// execution with a message naming Atlas; the driver index-management spec
-/// tests assert only that the error mentions Atlas. Leaving them unregistered
-/// returns `CommandNotFound` (59) instead, which is what
-/// mongo-c-driver's `/index-management/{update,drop}SearchIndex` caught. The
-/// message is shared with the `$listSearchIndexes` stage so the two stay in
-/// lockstep. Mirrors `commands._search_index_not_supported`.
-/// mongod 8.2.11 refuses each, `listSearchIndexes` too, with 31082
-/// (SearchNotEnabled) when it has no `mongot` (RM-605).
-pub fn search_index_not_supported(_doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
-    Ok(crate::aggregate::search_not_enabled(crate::aggregate::SEARCH_INDEX_ATLAS_MSG).into_reply())
-}
-
 #[cfg(test)]
 mod parity_tests {
     use super::*;
@@ -6906,31 +6890,6 @@ mod parity_tests {
             reply.get_str("codeName").unwrap_or_default().to_string(),
             reply.get_str("errmsg").unwrap_or_default().to_string(),
         )
-    }
-
-    /// mongo-c-driver's `/index-management/{update,drop}SearchIndex` assert the
-    /// error names Atlas. Leaving the commands unregistered returned
-    /// `CommandNotFound` (59) instead.
-    #[test]
-    fn search_index_commands_report_atlas_not_command_not_found() {
-        for name in [
-            "createSearchIndexes",
-            "updateSearchIndex",
-            "dropSearchIndex",
-            "listSearchIndexes",
-        ] {
-            assert!(
-                crate::lookup_for_test(name).is_some(),
-                "{name} must be registered, not CommandNotFound"
-            );
-        }
-        let reply = search_index_not_supported(&doc! {"dropSearchIndex": "c"}, &mut ctx()).unwrap();
-        let (code, name, msg) = err_of(&reply);
-        assert_eq!((code, name.as_str()), (31082, "SearchNotEnabled"));
-        assert!(
-            msg.contains("Atlas"),
-            "the driver specs assert on 'Atlas': {msg}"
-        );
     }
 
     /// mongo-ruby-driver's "a failed operation using a session" shared specs

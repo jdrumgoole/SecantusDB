@@ -200,34 +200,24 @@ def _atlas_stages(client: Any) -> dict:
     db.c.insert_one({"_id": 1})
     return {
         name: mongo_answer(lambda name=name: list(db.c.aggregate([{name: {}}])))
-        for name in ("$search", "$vectorSearch", "$listSearchIndexes")
+        for name in ("$search", "$searchMeta")
     }
 
 
 @pytest.mark.backlog_fixed("RM-605")
 def test_an_atlas_stage_is_refused_as_mongod_refuses_it(rust_mongo: Any, mongod_rs: Any) -> None:
-    """mongod 8.2.11 with no `mongot` refuses `$search`, `$vectorSearch` and
-    `$listSearchIndexes` as they run with 31082 (SearchNotEnabled), in two
-    messages of its own; this server answered 115 (CommandNotSupported) with
-    one message, the wording of `$listSearchIndexes`'s from an older
-    mongod."""
+    """mongod 8.2.11 with no `mongot` refuses `$search` and `$searchMeta` as
+    they run with 31082 (SearchNotEnabled); this server answered 115
+    (CommandNotSupported) with the wording of an older mongod. It runs
+    `$vectorSearch` and `$listSearchIndexes` itself since 2026-12-29
+    (`tests/mongod_live/test_vector_search.py`)."""
     search = (
         "Using $search and $vectorSearch aggregation stages requires additional "
         "configuration. Please connect to Atlas or an AtlasCLI local deployment to "
         "enable.For more information on how to connect, see "
         "https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs."
     )
-    indexes = (
-        "Using Atlas Search Database Commands and the $listSearchIndexes aggregation "
-        "stage requires additional configuration. Please connect to Atlas or an "
-        "AtlasCLI local deployment to enable. For more information on how to connect, "
-        "see https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs."
-    )
-    expected = {
-        "$search": ("err", 31082, search),
-        "$vectorSearch": ("err", 31082, search),
-        "$listSearchIndexes": ("err", 31082, indexes),
-    }
+    expected = {name: ("err", 31082, search) for name in ("$search", "$searchMeta")}
     assert _atlas_stages(mongod_rs) == expected
     assert _atlas_stages(rust_mongo) == expected
 

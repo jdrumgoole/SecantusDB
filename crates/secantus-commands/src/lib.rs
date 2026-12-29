@@ -111,6 +111,7 @@ mod request_dump;
 mod resume_keystring;
 pub mod roles;
 mod rwconcern;
+mod search_index;
 pub mod serverinfo;
 mod session;
 pub mod signing_keys;
@@ -137,6 +138,7 @@ pub mod transactions;
 mod umc;
 mod util;
 mod validation_errors;
+mod vector_pipeline;
 mod views;
 
 use crate::util::ReplyOk;
@@ -831,9 +833,10 @@ fn lookup(name: &str) -> Option<Handler> {
         "listDatabases" => stats_admin::list_databases,
         "listIndexes" => admin::list_indexes,
         "createIndexes" => admin::create_indexes,
-        "createSearchIndexes" | "updateSearchIndex" | "dropSearchIndex" | "listSearchIndexes" => {
-            admin::search_index_not_supported
-        }
+        "createSearchIndexes" => search_index::create,
+        "updateSearchIndex" => search_index::update,
+        "dropSearchIndex" => search_index::drop_one,
+        "listSearchIndexes" => search_index::list,
         "dropIndexes" | "deleteIndexes" => admin::drop_indexes,
         "dropDatabase" => admin::drop_database,
         "renameCollection" => admin::rename_collection,
@@ -1934,6 +1937,10 @@ fn collection_name_problem(name: &str, doc: &Document, db: &str) -> Option<Comma
             | "planCacheClearFilters"
             | "planCacheListFilters"
             | "planCacheSetFilter"
+            | "createSearchIndexes"
+            | "updateSearchIndex"
+            | "dropSearchIndex"
+            | "listSearchIndexes"
     ) {
         return None;
     }
@@ -1985,6 +1992,9 @@ fn parse_before_locks(
         "create" => admin::create_parse(doc),
         "findAndModify" | "findandmodify" => findandmodify::parse(doc),
         "createIndexes" => argtypes::require_index_specs(doc),
+        "createSearchIndexes" | "updateSearchIndex" | "dropSearchIndex" | "listSearchIndexes" => {
+            search_index::parse(name, doc)
+        }
         "dropIndexes" | "deleteIndexes" => admin::drop_indexes_parse(doc).map(drop),
         "dbStats" | "dbstats" => stats_admin::parse_db_stats(doc).map(drop),
         "listDatabases" => stats_admin::parse_list_databases(doc).map(drop),

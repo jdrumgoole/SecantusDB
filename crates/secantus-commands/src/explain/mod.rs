@@ -2819,7 +2819,7 @@ pub(super) fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlim
 
 /// A namespace that does not exist: a command is run against it for its
 /// argument checks, so nothing in the real collection can fail the run.
-const DRY: &str = "explain.dry.run";
+pub(crate) const DRY: &str = "explain.dry.run";
 
 /// How many documents come out of `pipeline` over `target` (the
 /// `aggregate` argument: a collection's name, or `1`).
@@ -6239,6 +6239,23 @@ fn aggregate(
     {
         return change_stream::reply(inner, &pipeline, echo, verbosity, ctx);
     }
+    let storage = ctx.storage()?;
+    // `$score`, `$rankFusion` and `$scoreFusion` as the stages that run
+    // them, which `explain` lists as the stages mongod desugars them into
+    // (RM-200).
+    let mut pipeline = pipeline;
+    if let Some(coll) = &target_coll {
+        let staged: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+        if crate::hybrid::mentions_hybrid(&staged) && !crate::views::is_view(storage, &db, coll) {
+            pipeline = crate::hybrid::prepare_for_explain(staged, Some(coll))?
+                .into_iter()
+                .filter_map(|s| match s {
+                    Bson::Document(d) => Some(d),
+                    _ => None,
+                })
+                .collect();
+        }
+    }
     // `$planCacheStats` reads the collection's plan cache, not its
     // documents, through no view (measured 8.2.11).
     let own_source = plan_cache_stats || pipeline.first().is_some_and(shape::own_source);
@@ -6254,18 +6271,18 @@ fn aggregate(
     if let Some(vars) = inner.get("let") {
         s.options.insert("let", vars.clone());
     }
-    let storage = ctx.storage()?;
     let request = if crate::views::is_view(storage, &db, &coll) {
-        through_view(&s, pipeline, false, ctx)?
+        let request = through_view(&s, pipeline, false, ctx)?;
+        // A view a search defines.
+        if request.pipeline.first().is_some_and(shape::own_source) {
+            let target = Bson::String(request.shape.coll);
+            return own_source_reply(&target, &request.pipeline, request.echo, verbosity, ctx);
+        }
+        request
     } else {
         // The pipeline as mongod reorders it, which the per-stage counts
-        // run a prefix of: `$score`, `$rankFusion` and `$scoreFusion` as the
-        // stages that run them, which `explain` lists as the stages mongod
-        // desugars them into (RM-200).
-        let mut staged: Vec<Bson> = pipeline.into_iter().map(Bson::Document).collect();
-        if crate::hybrid::mentions_hybrid(&staged) {
-            staged = crate::hybrid::prepare_for_explain(staged, Some(&coll))?;
-        }
+        // run a prefix of.
+        let staged: Vec<Bson> = pipeline.into_iter().map(Bson::Document).collect();
         let pipeline: Vec<Document> = hoist::hoist_matches(&shape::desugared(&staged))
             .into_iter()
             .filter_map(|b| match b {
@@ -6376,6 +6393,12 @@ fn own_source_reply(
                 }
                 after = taken.rest;
             }
+            if let (Ok(spec), Bson::String(coll)) =
+                (source.get_document(crate::vector_pipeline::STAGE), target)
+            {
+                after = crate::vector_pipeline::without_own_sorts(&after).to_vec();
+                head = crate::vector_pipeline::explained(ctx.storage()?, &db, coll, spec, &after)?;
+            }
             if source.contains_key("$listLocalSessions") {
                 let caller = crate::session::authenticated(ctx);
                 for stage in &mut head {
@@ -6438,6 +6461,12 @@ fn own_source_reply(
                 _ => first,
             };
             if let Some(n) = n {
+                if let Ok(read) = listed.get_document_mut(crate::vector_pipeline::ID_LOOKUP) {
+                    read.insert("totalDocsExamined", n);
+                    read.insert("totalKeysExamined", n);
+                    // The search reads the documents it names as they are.
+                    read.insert("numDocsFilteredByIdLookup", 0_i64);
+                }
                 counted(&mut listed, n);
             }
         }

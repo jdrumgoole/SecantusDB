@@ -1679,7 +1679,15 @@ pub(crate) fn ends_in_sort(stage: &Document) -> bool {
 pub(crate) fn own_source(stage: &Document) -> bool {
     matches!(
         stage.keys().next().map(String::as_str),
-        Some("$collStats" | "$indexStats" | "$documents" | "$currentOp" | "$listSessions")
+        Some(
+            "$collStats"
+                | "$indexStats"
+                | "$documents"
+                | "$currentOp"
+                | "$listSessions"
+                | crate::vector_pipeline::STAGE
+                | crate::vector_pipeline::LIST_STAGE
+        )
     )
 }
 

@@ -18,6 +18,7 @@
 
 use secantus_commands::vars::Vars;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use bson::{Bson, Document};
@@ -26,8 +27,12 @@ use secantus_commands::storage::{
     ChangeStreamBatch, ChangeStreamOptions, ChangeStreamScope, Collation, DuplicateKey, IdKeyRows,
     MatchedRows, RawHint, ResumeTokenInfo, Storage as CmdStorage, StorageError, UpdateOutcome,
 };
+use secantus_commands::storage::{
+    NewSearchIndex, SearchIndex, SearchIndexVersion, VectorField, VectorQuery, VectorSimilarity,
+};
 use secantus_storage::changestreams::{self, Scope as WtScope};
 use secantus_storage::oplog_entry as wt_oplog_entry;
+use secantus_storage::search_index as wt_search;
 use secantus_storage::{
     ExplainPlan, Hint, Storage as WtStorage, StorageError as WtError, UserTransactionHandle,
 };
@@ -1380,6 +1385,104 @@ impl CmdStorage for StorageAdapter {
         Ok(created)
     }
 
+    fn search_indexes(&self, db: &str, coll: &str) -> Result<Vec<SearchIndex>, StorageError> {
+        let all = self.inner.search_indexes(db, coll).map_err(map_err)?;
+        let version = |v: wt_search::SearchVersion| SearchIndexVersion {
+            built: v.built(),
+            number: v.number,
+            created: v.created,
+            definition: v.definition,
+        };
+        Ok(all
+            .into_iter()
+            .map(|i| SearchIndex {
+                id: i.id,
+                name: i.name,
+                kind: i.kind,
+                versions: i.versions.into_iter().map(version).collect(),
+            })
+            .collect())
+    }
+
+    fn create_search_indexes(
+        &self,
+        db: &str,
+        coll: &str,
+        new: &[NewSearchIndex],
+    ) -> Result<Option<String>, StorageError> {
+        let new: Vec<_> = new
+            .iter()
+            .map(|n| wt_search::NewSearchIndex {
+                id: n.id.clone(),
+                name: n.name.clone(),
+                kind: n.kind.clone(),
+                definition: n.definition.clone(),
+                graphs: search_graphs(&n.fields),
+            })
+            .collect();
+        self.inner
+            .create_search_indexes(db, coll, &new)
+            .map_err(map_err)
+    }
+
+    fn update_search_index(
+        &self,
+        db: &str,
+        coll: &str,
+        id: &str,
+        definition: &Document,
+        fields: &[VectorField],
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .update_search_index(db, coll, id, definition, &search_graphs(fields))
+            .map_err(map_err)
+    }
+
+    fn drop_search_index(&self, db: &str, coll: &str, id: &str) -> Result<bool, StorageError> {
+        self.inner.drop_search_index(db, coll, id).map_err(map_err)
+    }
+
+    fn build_search_indexes(
+        &self,
+        id: Option<&str>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), StorageError> {
+        self.inner.build_search_graphs(id, stop).map_err(map_err)
+    }
+
+    fn tend_search_indexes(&self, first: bool, stop: &Arc<AtomicBool>) -> Result<(), StorageError> {
+        if self.inner.search_graphs_wait() {
+            self.inner
+                .build_search_graphs(None, stop)
+                .map_err(map_err)?;
+        }
+        self.inner
+            .vacuum_search_graphs(first, stop)
+            .map_err(map_err)
+    }
+
+    fn search_vectors(
+        &self,
+        db: &str,
+        coll: &str,
+        query: &VectorQuery,
+    ) -> Result<Vec<(Vec<u8>, f64)>, StorageError> {
+        let Some((element, vector)) = secantus_storage::vector_index::element_bytes(query.vector)
+        else {
+            return Ok(Vec::new());
+        };
+        let query = wt_search::VectorQuery {
+            index: query.index,
+            field: &search_field(query.field),
+            element,
+            vector: &vector,
+            candidates: query.candidates,
+            limit: query.limit,
+            filter: query.filter,
+        };
+        self.inner.search_vectors(db, coll, &query).map_err(map_err)
+    }
+
     fn drop_index(&self, db: &str, coll: &str, name: &str) -> Result<bool, StorageError> {
         let change = self.inner.catalog_change(&[(db, coll)]);
         let dropped = self.inner.drop_index(db, coll, name).map_err(map_err)?;
@@ -2321,6 +2424,26 @@ fn wt_abort(
         errmsg: cause.errmsg.clone(),
         extra: cause.extra.clone(),
     }
+}
+
+fn search_field(f: &VectorField) -> wt_search::VectorField {
+    wt_search::VectorField {
+        path: f.path.clone(),
+        similarity: match f.similarity {
+            VectorSimilarity::Cosine => wt_search::Similarity::Cosine,
+            VectorSimilarity::DotProduct => wt_search::Similarity::DotProduct,
+            VectorSimilarity::Euclidean => wt_search::Similarity::Euclidean,
+        },
+        dimensions: f.dimensions,
+        graph: f.graph,
+    }
+}
+
+fn search_graphs(fields: &[VectorField]) -> Vec<secantus_storage::vector_index::VectorIndex> {
+    fields
+        .iter()
+        .flat_map(|f| search_field(f).graphs())
+        .collect()
 }
 
 fn map_err(e: WtError) -> StorageError {

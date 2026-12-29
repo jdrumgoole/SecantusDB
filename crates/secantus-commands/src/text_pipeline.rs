@@ -23,16 +23,16 @@ const ENDS: &[&str] = &[
 ];
 
 /// The stages that make one new document from each, which keeps the score.
-const REPLACES: &[&str] = &["$replaceRoot", "$replaceWith"];
+pub(crate) const REPLACES: &[&str] = &["$replaceRoot", "$replaceWith"];
 
-fn stage(of: &Bson) -> Option<(&str, &Bson)> {
+pub(crate) fn stage(of: &Bson) -> Option<(&str, &Bson)> {
     of.as_document()?
         .iter()
         .next()
         .map(|(k, v)| (k.as_str(), v))
 }
 
-fn err(code: i32, message: impl Into<String>) -> CommandError {
+pub(crate) fn err(code: i32, message: impl Into<String>) -> CommandError {
     CommandError::new(code, error_code_name(code), message)
 }
 
@@ -40,6 +40,12 @@ fn err(code: i32, message: impl Into<String>) -> CommandError {
 pub(crate) fn leads(pipeline: &[Bson]) -> bool {
     matches!(pipeline.first().and_then(stage), Some(("$match", Bson::Document(f)))
         if crate::text::holds(f))
+}
+
+/// Whether a pipeline's first stage is a search, whose read is
+/// [`read`]'s: a `$text`, a `$vectorSearch` or a `$listSearchIndexes`.
+pub(crate) fn searches(pipeline: &[Bson]) -> bool {
+    leads(pipeline) || crate::vector_pipeline::searches(pipeline)
 }
 
 /// The `$facet` pipelines of `stage` that begin with a `$text`: to mongod a
@@ -105,20 +111,20 @@ fn unavailable(ns: &str) -> CommandError {
 
 const UNAVAILABLE: &str = "query requires text score metadata, but it is not available";
 
-/// `$$ROOT` where a stage reads it whole, without the hidden score.
-fn hide_from_root(v: &mut Bson) {
+/// `$$ROOT` where a stage reads it whole, without the hidden `field`.
+pub(crate) fn hide_from_root(v: &mut Bson, field: &str) {
     match v {
         Bson::String(s) if s == "$$ROOT" || s == "$$CURRENT" => {
             *v = Bson::Document(doc! {
-                "$unsetField": { "field": SCORE, "input": "$$ROOT" }
+                "$unsetField": { "field": field, "input": "$$ROOT" }
             });
         }
         Bson::Document(d) => {
             if !(d.len() == 1 && (d.contains_key("$literal") || d.contains_key("$const"))) {
-                d.iter_mut().for_each(|(_, v)| hide_from_root(v));
+                d.iter_mut().for_each(|(_, v)| hide_from_root(v, field));
             }
         }
-        Bson::Array(items) => items.iter_mut().for_each(hide_from_root),
+        Bson::Array(items) => items.iter_mut().for_each(|v| hide_from_root(v, field)),
         _ => {}
     }
 }
@@ -162,7 +168,7 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
                         value => {
                             replace_score(value);
                             if live {
-                                hide_from_root(value);
+                                hide_from_root(value, SCORE);
                             }
                         }
                     }
@@ -178,14 +184,14 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
             ("$lookup", Bson::Document(join)) => {
                 if let Some(bound) = join.get_mut("let") {
                     replace_score(bound);
-                    hide_from_root(bound);
+                    hide_from_root(bound, SCORE);
                 }
             }
             ("$unionWith", _) => united = true,
             (_, spec) => {
                 replace_score(spec);
                 if live {
-                    hide_from_root(spec);
+                    hide_from_root(spec, SCORE);
                 }
             }
         }
@@ -216,7 +222,7 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
     Ok(out)
 }
 
-/// The read of a pipeline that begins with a `$text`.
+/// The read of a pipeline that begins with a search.
 pub(crate) struct TextRead {
     /// What the search found, each document with its score under [`SCORE`]
     /// when a stage reads it.
@@ -260,7 +266,7 @@ fn sort_field_problem(front: &crate::explain::PipelineQuery) -> Option<CommandEr
 }
 
 /// Read `coll` for `pipeline` (a view's stages in front), when it begins
-/// with a `$text`. `ns`: the collection the command names.
+/// with a search. `ns`: the collection the command names.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read(
     storage: &dyn Storage,
@@ -272,6 +278,9 @@ pub(crate) fn read(
     vars: &Vars,
     collation: Option<&Collation>,
 ) -> Result<Option<TextRead>, CommandError> {
+    if crate::vector_pipeline::searches(pipeline) {
+        return crate::vector_pipeline::read(storage, db, coll, ns, pipeline).map(Some);
+    }
     let Some(("$match", Bson::Document(asked))) = pipeline.first().and_then(stage) else {
         return Ok(None);
     };
@@ -370,7 +379,14 @@ pub(crate) fn read_nested(
     vars: &Vars,
     collation: Option<&Collation>,
 ) -> Result<Option<TextRead>, CommandError> {
+    // The indexes are those of the name it is given, a view's too.
+    if crate::vector_pipeline::searches(stages) {
+        return read(storage, db, coll, ns, stages, None, vars, collation);
+    }
     let (base, whole) = crate::aggregate::resolve_view(storage, db, coll, stages.to_vec())?;
+    if crate::vector_pipeline::searches(&whole) {
+        return read(storage, db, &base, ns, &whole, None, vars, collation);
+    }
     if !leads(&whole) {
         if let Some((code, message)) = crate::agg_meta::unavailable_read(&whole) {
             return Err(err(

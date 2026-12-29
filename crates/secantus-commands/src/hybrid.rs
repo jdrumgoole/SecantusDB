@@ -271,7 +271,10 @@ fn check_input(stage: &str, stages: &[Bson]) -> Result<(), CommandError> {
         }
     }
     let first = stages.first().map(stage_name).unwrap_or("");
-    if rank && first != "$geoNear" && !stages.iter().any(|s| stage_name(s) == "$sort") {
+    if rank
+        && !matches!(first, "$geoNear" | "$vectorSearch")
+        && !stages.iter().any(|s| stage_name(s) == "$sort")
+    {
         return Err(err(
             9191100,
             "Pipeline did not begin with a ranked stage and did not contain an explicit $sort \
@@ -279,7 +282,7 @@ fn check_input(stage: &str, stages: &[Bson]) -> Result<(), CommandError> {
              $vectorSearch, $geoNear, or have a custom $sort in the pipeline.",
         ));
     }
-    if !rank && !stages.iter().any(|s| stage_name(s) == "$score") {
+    if !rank && first != "$vectorSearch" && !stages.iter().any(|s| stage_name(s) == "$score") {
         return Err(err(
             9402500,
             "All subpipelines to the $scoreFusion stage must begin with one of $search, \
@@ -543,6 +546,14 @@ fn fusion(name: &str, spec: &Bson, coll: &str) -> Result<Vec<Bson>, CommandError
         {
             prep.insert("by", by.clone());
         }
+        // Without one, a search ranks by its score; what it scored is the
+        // input's score where no `$score` sets another.
+        if crate::vector_pipeline::leads(stages) {
+            if !prep.contains_key("by") {
+                prep.insert("by", doc! { crate::vector_pipeline::SCORE: -1 });
+            }
+            prep.insert("search", !stages.iter().any(|s| stage_name(s) == "$score"));
+        }
         if let Some(n) = &norm {
             prep.insert("normalization", n.clone());
         }
@@ -644,12 +655,7 @@ fn prepared_as(
             _ => out.push(sub_pipelines(stage, coll, mode)?),
         }
     }
-    // Behind a `$text`, `{$meta: "score"}` is the text's until a stage sets
-    // another (measured 8.2.11, 2026-12-29); `text_pipeline` reads it.
-    let sets = |s: &Bson| matches!(stage_name(s), "$_secantusScore" | "$_secantusFuse");
-    if !crate::text_pipeline::leads(&out) || out.iter().any(sets) {
-        rewrite_metadata(&mut out)?;
-    }
+    rewrite_metadata(&mut out)?;
     Ok(out)
 }
 
@@ -706,14 +712,19 @@ pub(crate) fn expand(pipeline: Vec<Bson>) -> Vec<Bson> {
                         m.insert("score", expr.clone());
                     }
                 }
-                for s in stages {
-                    out.push(Bson::Document(hide_metadata(as_run(s, true))));
-                }
+                // The expression reads the score of the search in front.
+                let mut stages = stages.into_iter().map(|s| as_run(s, true));
+                out.extend(stages.next().map(Bson::Document));
+                out.extend(stages.map(hide_metadata).map(Bson::Document));
             }
             ("$_secantusFusePrep", Bson::Document(prep)) if prep.get_str("kind") == Ok("score") => {
                 // The score is in the documents' metadata as far as the
                 // wrapping `$replaceRoot`, which carries it past (and takes
-                // it out of the `$$ROOT` it wraps).
+                // it out of the `$$ROOT` it wraps). A search's is made so.
+                if prep.get_bool("search") == Ok(true) {
+                    let score = doc! { "score": { "$meta": "score" } };
+                    out.push(Bson::Document(doc! { "$_secantusSetMetadata": score }));
+                }
                 for s in crate::explain::hybrid::score_prep(prep) {
                     out.push(Bson::Document(hide_metadata(as_run(s, true))));
                 }
@@ -999,16 +1010,17 @@ fn unavailable(kind: &str) -> CommandError {
 /// the fields come off again. A read with no score in reach is mongod's
 /// parse error, 40218.
 fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
-    let any_set = stages
-        .iter()
-        .any(|s| matches!(stage_name(s), "$_secantusScore" | "$_secantusFuse"));
-    if !any_set {
+    if !stages.iter().any(|s| sets_score(stage_name(s))) {
         // Refused once the pipeline has parsed (`agg_meta::unavailable_read`).
         return Ok(());
     }
     let mut out: Vec<Bson> = Vec::with_capacity(stages.len() + 2);
     let (mut live, mut details_live) = (false, false);
     let hidden = || Bson::Array(vec![Bson::from(SCORE), Bson::from(SCORE_DETAILS)]);
+    // Behind a search, `{$meta: "score"}` is the search's until a stage sets
+    // another (measured 8.2.11, 2026-12-29); the search's own rewrite reads
+    // it.
+    let mut found = crate::text_pipeline::leads(stages) || crate::vector_pipeline::leads(stages);
     for mut stage in std::mem::take(stages) {
         let name = stage_name(&stage).to_string();
         // A prepared pipeline's own `$unset` of the hidden fields ends them.
@@ -1041,7 +1053,7 @@ fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
             out.push(stage);
             continue;
         }
-        if mentions(&stage, "score") && !live {
+        if mentions(&stage, "score") && !live && !found {
             return Err(unavailable("score"));
         }
         if mentions(&stage, "scoreDetails") && !details_live {
@@ -1088,6 +1100,7 @@ fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
             live = true;
             details_live = details;
         }
+        found &= !live && !ends;
         out.push(stage);
     }
     if live {

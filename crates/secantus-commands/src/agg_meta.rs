@@ -195,23 +195,25 @@ pub(crate) fn filter_problem(filter: &Document) -> Option<(i32, String)> {
 /// `$match`es comes last, from the query system (`pushed_prefix`).
 pub(crate) fn unavailable_read(pipeline: &[Bson]) -> Option<(i32, String)> {
     let searches = crate::text_pipeline::leads(pipeline);
+    let vector = crate::vector_pipeline::leads(pipeline);
     let near = pipeline.first().is_some_and(|s| name(s) == "$geoNear");
     let scored = pipeline.iter().any(|s| crate::hybrid::sets_score(name(s)));
-    let missing = |spec: &Bson| {
+    // At the stage `at`, whose documents may have the score of a search.
+    let missing = |spec: &Bson, at: usize| {
         REQUIRED
             .iter()
             .filter(|(kind, _)| match *kind {
                 "textScore" => !searches,
-                "score" => !searches && !scored,
+                "score" => !searches && !scored && !crate::vector_pipeline::scores(&pipeline[..at]),
                 "scoreDetails" => !scored,
-                _ => !near,
+                _ => !near && !vector,
             })
             .find(|(kind, _)| mentions(spec, kind))
             .map(|(_, name)| unavailable(name))
     };
     let mut only_matches = true;
     let mut pushed = None;
-    for stage in pipeline {
+    for (at, stage) in pipeline.iter().enumerate() {
         let (name, Some(spec)) = (
             name(stage),
             stage.as_document().and_then(|d| d.values().next()),
@@ -224,8 +226,8 @@ pub(crate) fn unavailable_read(pipeline: &[Bson]) -> Option<(i32, String)> {
             "$lookup" => spec
                 .as_document()
                 .and_then(|d| d.get("let"))
-                .and_then(missing),
-            _ => missing(spec),
+                .and_then(|bound| missing(bound, at)),
+            _ => missing(spec, at),
         };
         match found {
             Some((code, message)) if name == "$sort" && only_matches => {
@@ -252,10 +254,25 @@ pub(crate) fn unavailable_read(pipeline: &[Bson]) -> Option<(i32, String)> {
 pub(crate) fn settle_missing(pipeline: &mut [Bson], whole: &[Bson]) {
     let searches = crate::text_pipeline::leads(whole);
     let near = whole.first().is_some_and(|s| name(s) == "$geoNear");
-    settle_missing_in(pipeline, searches, near);
+    let set = Set {
+        text: searches,
+        vector: crate::vector_pipeline::leads(whole),
+        near,
+    };
+    settle_missing_in(pipeline, set);
 }
 
-fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
+/// The metadata the first stage of a pipeline sets.
+#[derive(Clone, Copy)]
+struct Set {
+    text: bool,
+    vector: bool,
+    near: bool,
+}
+
+fn settle_missing_in(pipeline: &mut [Bson], have: Set) {
+    // What an order by which is an order by nothing.
+    let unset = |kind: &str| !(have.vector && kind == "vectorSearchScore");
     let mut dropped = false;
     for stage in pipeline {
         let name = name(stage).to_string();
@@ -266,7 +283,7 @@ fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
                     stage.as_document_mut().and_then(|d| d.get_mut("$sort"))
                 {
                     for kind in ["searchScore", "vectorSearchScore", "randVal"] {
-                        if dropped || kind != "randVal" {
+                        if unset(kind) && (dropped || kind != "randVal") {
                             sort_by_field(by, kind, UNSET, 1);
                         }
                     }
@@ -275,9 +292,10 @@ fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
             "$redact" => {
                 for (kind, _) in REQUIRED {
                     let set = match kind {
-                        "textScore" | "score" => searches,
+                        "textScore" => have.text,
+                        "score" => have.text || have.vector,
                         "scoreDetails" => false,
-                        _ => near,
+                        _ => have.near,
                     };
                     if !set {
                         replace_with(stage, kind, &Bson::String("$$REMOVE".into()));
@@ -285,7 +303,10 @@ fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
                 }
             }
             "$setWindowFields" => {
-                for kind in ["searchScore", "vectorSearchScore", "randVal"] {
+                for kind in ["searchScore", "vectorSearchScore", "randVal"]
+                    .into_iter()
+                    .filter(|kind| unset(kind))
+                {
                     window_order(stage, kind, UNSET, 1);
                 }
             }
@@ -306,7 +327,7 @@ fn settle_missing_in(pipeline: &mut [Bson], searches: bool, near: bool) {
                 {
                     for (_, inner) in facets.iter_mut() {
                         if let Bson::Array(inner) = inner {
-                            settle_missing_in(inner, searches, near);
+                            settle_missing_in(inner, have);
                         }
                     }
                 }
@@ -704,7 +725,7 @@ fn key_union_documents(stage: &mut Bson) {
 }
 
 /// Replace each `{$meta: kind}` in `v` with `with`.
-fn replace_with(v: &mut Bson, kind: &str, with: &Bson) {
+pub(crate) fn replace_with(v: &mut Bson, kind: &str, with: &Bson) {
     match v {
         Bson::Document(d) => {
             if d.len() == 1 {

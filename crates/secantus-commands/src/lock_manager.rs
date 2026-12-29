@@ -786,16 +786,25 @@ pub enum Class {
 pub fn classify(name: &str) -> Class {
     match name {
         "find" | "getMore" | "count" | "distinct" | "aggregate" | "collStats" | "dbStats"
-        | "listCollections" | "listIndexes" | "indexStats" | "dataSize" | "storageDetails" => {
-            Class::Read
-        }
+        | "listCollections" | "listIndexes" | "listSearchIndexes" | "indexStats" | "dataSize"
+        | "storageDetails" => Class::Read,
         // `createIndexes` takes the collection exclusively: mongod's
         // non-concurrent build blocks writers, and an open transaction's
         // collection lock must block the build (RM-084's decision names it
         // among the waiters; an `IX` would be compatible with the `IX` a
         // writing transaction holds and never wait).
-        "drop" | "create" | "collMod" | "renameCollection" | "dropDatabase" | "dropIndexes"
-        | "dropIndexesForUUID" | "convertToCapped" | "createIndexes" => Class::Ddl,
+        "drop"
+        | "create"
+        | "collMod"
+        | "renameCollection"
+        | "dropDatabase"
+        | "dropIndexes"
+        | "dropIndexesForUUID"
+        | "convertToCapped"
+        | "createIndexes"
+        | "createSearchIndexes"
+        | "updateSearchIndex"
+        | "dropSearchIndex" => Class::Ddl,
         _ => Class::Write,
     }
 }
