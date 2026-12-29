@@ -164,7 +164,7 @@ impl ServerCatalog<'_> {
             // stored over its sort key (`__coll_key`), which the storage
             // index compares; PostgreSQL's is the column's, read under its
             // collation (RP-1838).
-            let collated = (ix.keys == [0])
+            let collated = (ix.keys.len() == 1)
                 .then(|| crate::collated_key_column(&pt.def, &expressions_of(&ix.name)))
                 .flatten()
                 .map(|c| c.field());

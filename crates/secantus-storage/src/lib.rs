@@ -34363,6 +34363,7 @@ mod drop_pending_tests {
             let options = StorageOptions {
                 durable: Some(true),
                 data_nonlogged: Some(true),
+                oplog_nonlogged: Some(false),
                 replica_set: member.then_some(true),
                 checkpoint_seconds: Some(3600),
                 ..StorageOptions::default()

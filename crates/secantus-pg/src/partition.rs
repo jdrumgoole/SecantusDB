@@ -1193,12 +1193,18 @@ impl PgHandler {
             .iter()
             .map(|r| self.leaf_for(def, r).ok().flatten())
             .collect();
-        // Named for the violating row's partition already (`leaf_violation`).
+        // Named for the violating row's partition already (`leaf_violation`),
+        // its constraint too: a COPY that names the partition has the table
+        // right while the constraint is still the root's.
         let bare = |t: &str| secantus_pgplan::schemas::split_key(t).1;
         if leaves
             .iter()
             .flatten()
             .any(|l| info.table.as_deref() == Some(bare(l).as_str()))
+            && !info
+                .constraint
+                .as_deref()
+                .is_some_and(|c| self.has_index_named(def, c))
         {
             return PgWireError::UserError(info);
         }
@@ -1217,6 +1223,17 @@ impl PgHandler {
             }
         }
         PgWireError::UserError(info)
+    }
+
+    /// Is `name` the primary key, a UNIQUE constraint or an index of `def`
+    /// itself?
+    fn has_index_named(&self, def: &TableDef, name: &str) -> bool {
+        crate::pk_constraint_name(def) == name
+            || def.unique_constraints.iter().any(|u| u.name == name)
+            || self
+                .storage
+                .list_indexes_shared(self.db(), &def.name)
+                .is_ok_and(|all| all.iter().any(|d| d.get_str("name") == Ok(name)))
     }
 
     /// Where `COPY ... FROM` into `def` writes: a partition's rows go to its

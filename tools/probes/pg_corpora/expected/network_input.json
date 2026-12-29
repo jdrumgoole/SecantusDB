@@ -36,7 +36,7 @@
 ["select '2001:db8::/32'::cidr", "", "ok", [[["IPv6Network", "IPv6Network('2001:db8::/32')"]]], [650]],
 ["select '2001:db8::1/32'::cidr", "", "err", "22P02: invalid cidr value: \"2001:db8::1/32\"", []],
 ["select '2001:db8::1/32'::inet", "", "ok", [[["IPv6Interface", "IPv6Interface('2001:db8::1/32')"]]], [869]],
-["select '::ffff:1.2.3.4'::inet", "", "ok", [[["IPv6Address", "IPv6Address('::ffff:102:304')"]]], [869]],
+["select '::ffff:1.2.3.4'::inet::text", "", "ok", [[["str", "::ffff:1.2.3.4/128"]]], [25]],
 ["select '::1.2.3.4'::inet", "", "ok", [[["IPv6Address", "IPv6Address('::102:304')"]]], [869]],
 ["select '::10'::cidr", "", "ok", [[["IPv6Network", "IPv6Network('::10/128')"]]], [650]],
 ["select '10.1/12'::cidr", "", "err", "22P02: invalid cidr value: \"10.1/12\"", []],

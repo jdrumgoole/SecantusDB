@@ -34,7 +34,8 @@ select '::1/128'::cidr
 select '2001:db8::/32'::cidr
 select '2001:db8::1/32'::cidr
 select '2001:db8::1/32'::inet
-select '::ffff:1.2.3.4'::inet
+# As text: Python 3.13 prints an IPv4-mapped address as 3.12 does not.
+select '::ffff:1.2.3.4'::inet::text
 select '::1.2.3.4'::inet
 select '::10'::cidr
 select '10.1/12'::cidr
