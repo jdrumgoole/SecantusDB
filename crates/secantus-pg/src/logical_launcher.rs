@@ -43,7 +43,7 @@ const RESTART_TIME: Duration = Duration::from_secs(5);
 /// The longest the server's start waits for the launcher's start scans.
 const START_WAIT: Duration = Duration::from_secs(10);
 
-/// How often a sleeping launcher looks at the stop flag.
+/// How often a launcher waiting to be started again looks at the stop flag.
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// The launcher's pid in the statistics: no client backend's (pgwire's
@@ -96,10 +96,9 @@ impl Latch {
             if now >= deadline {
                 break;
             }
-            let nap = (deadline - now).min(STOP_POLL);
             set = self
                 .cv
-                .wait_timeout(set, nap)
+                .wait_timeout(set, deadline - now)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -211,11 +210,13 @@ fn launchers(
 fn main_loop(
     storage: &Weak<Storage>,
     databases: &Arc<DatabaseRegistry>,
-    latch: &Latch,
+    latch: &Arc<Latch>,
     stop: &AtomicBool,
     me: &Process,
     started: &std::sync::mpsc::Sender<()>,
 ) {
+    let told = latch.clone();
+    me.wake_with(move || told.nudge());
     let done = || stop.load(Ordering::SeqCst) || me.exiting();
     for wake in 0u64.. {
         if done() {

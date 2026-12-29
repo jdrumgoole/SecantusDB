@@ -27,6 +27,7 @@ fn main() -> ExitCode {
             .cache_size(start.cache_size)
             .sync_on_commit(true)
             .test_commands(false)
+            .diagnostic_data(false)
             .start()
             .map(|s| Box::new(Mdb(s)) as Box<dyn Server>)
             .map_err(|e| e.to_string())
