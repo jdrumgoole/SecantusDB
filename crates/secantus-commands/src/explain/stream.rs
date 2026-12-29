@@ -132,7 +132,7 @@ fn coarse_ms() -> i64 {
 
 /// A filter's failure on a document, as the store reports one
 /// (`secantus_storage::query_fault` through the adapter).
-fn fault(f: secantus_core::fallback::Fallback) -> StorageError {
+pub(crate) fn fault(f: secantus_core::fallback::Fallback) -> StorageError {
     match f.as_mongo() {
         Some((code, errmsg)) => StorageError::WriteError {
             code,
@@ -261,9 +261,99 @@ struct Cx<'a> {
     /// The read is below a write, which may itself have deleted the
     /// document a scan stopped at.
     write: bool,
+    /// How a write's read yields ([`Cx::yielded`]).
+    pace: Pace,
+    /// The indexes the plan of a write's read reads.
+    indexes: &'a [String],
+    /// The read has found documents its write takes before the next yield,
+    /// and it stopped for that.
+    holding: bool,
+    paused: bool,
+}
+
+/// A write's read between its yields (RM-843).
+#[derive(Clone)]
+struct Pace {
+    /// The collection the read began on, and the tables of the indexes it
+    /// reads, noted before its first yield: one dropped at a yield ends it.
+    began: Option<Vec<u8>>,
+    tables: Vec<(String, Option<String>)>,
+    /// The most a stage may read ahead of where it stands: a yield drops
+    /// what was read ahead, so after one it is no more than the read got
+    /// through since the yield before, doubled, and grows again from there.
+    ahead: usize,
+    /// The works since the last yield.
+    works: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace {
+            began: None,
+            tables: Vec::new(),
+            ahead: CHUNK,
+            works: 0,
+        }
+    }
 }
 
 impl Cx<'_> {
+    /// The yield point before a write's plan does its next work, as mongod's
+    /// executor asks `shouldYieldOrInterrupt` before each `work()` call,
+    /// one that finds no document included. True when the statement
+    /// yielded: it let its locks go and took them again, and the caller
+    /// drops what it read ahead, to read on at a new snapshot. A collection
+    /// or an index of the plan's dropped meanwhile ends the read with 175
+    /// (RM-843). A read below no write does not yield here.
+    ///
+    /// A read holding documents its write has yet to take stops first
+    /// ([`Self::paused`]): mongod's update stage writes each before the work
+    /// that finds the next.
+    fn yielded(&mut self) -> Result<bool, StorageError> {
+        if !self.write {
+            return Ok(false);
+        }
+        self.pace.works += 1;
+        if !secantus_core::deadline::yield_due() {
+            return Ok(false);
+        }
+        if self.holding {
+            self.paused = true;
+            return Err(StorageError::Internal("the read paused".into()));
+        }
+        if self.pace.began.is_none() {
+            self.pace.began = self.storage.collection_uuid_now(self.db, self.coll)?;
+            for name in self.indexes {
+                let table = self.storage.index_ident(self.db, self.coll, name);
+                self.pace.tables.push((name.clone(), table));
+            }
+        }
+        if !secantus_core::deadline::yield_point().map_err(|_| out_of_time())? {
+            return Ok(false);
+        }
+        self.storage
+            .check_not_dropped(self.db, self.coll, &self.pace.began)?;
+        for (name, table) in &self.pace.tables {
+            if self.storage.index_ident(self.db, self.coll, name) != *table {
+                return Err(StorageError::WriteError {
+                    code: 175,
+                    errmsg: format!("query plan killed :: index '{name}' dropped"),
+                    exec: true,
+                });
+            }
+        }
+        self.pace.ahead = (self.pace.works * 2).clamp(1, CHUNK);
+        self.pace.works = 0;
+        Ok(true)
+    }
+
+    /// How many rows a stage that would read `want` ahead reads now.
+    fn read_ahead(&mut self, want: usize) -> usize {
+        let now = want.min(self.pace.ahead);
+        self.pace.ahead = (self.pace.ahead * 2).min(CHUNK);
+        now
+    }
+
     /// The document behind `rid` as it is now, `None` when it is gone.
     fn read(&self, rid: RecordId) -> Result<Option<Vec<u8>>, StorageError> {
         let Some(mut found) = self.storage.records_by_id(self.db, self.coll, &[rid])? else {
@@ -859,6 +949,13 @@ impl CollScan {
         Ok(true)
     }
 
+    /// The scan yielded: it reads on from its position at a new snapshot.
+    fn drop_read_ahead(&mut self) {
+        self.buf.clear();
+        self.end = false;
+        self.short_at = None;
+    }
+
     /// Whether the document at `rid` is past the far end of a ranged scan.
     fn past(&self, rid: &RecordId) -> bool {
         if let (Some(last), RecordId::Long(at)) = (self.last, rid) {
@@ -916,11 +1013,12 @@ impl CollScan {
                 if self.end {
                     return Ok(None);
                 }
+                let chunk = cx.read_ahead(self.chunk);
                 let Some(rows) = cx.storage.records_after(
                     cx.db,
                     cx.coll,
                     self.after.clone(),
-                    self.chunk,
+                    chunk,
                     self.backward,
                 )?
                 else {
@@ -929,7 +1027,7 @@ impl CollScan {
                 if !cx.write {
                     self.check_position(cx.storage, cx.db, cx.coll)?;
                 }
-                self.end = rows.len() < self.chunk;
+                self.end = rows.len() < chunk;
                 self.short_at = self.end.then(secantus_core::deadline::yields);
                 self.chunk = (self.chunk * 2).min(CHUNK);
                 self.buf.extend(rows);
@@ -963,6 +1061,9 @@ impl CollScan {
                     stale: false,
                     from_keys: false,
                 }));
+            }
+            if cx.yielded()? {
+                self.drop_read_ahead();
             }
         }
     }
@@ -1437,6 +1538,23 @@ fn ended(t: &mut Tally, input: &Stage) {
     }
 }
 
+/// A FETCH yields ([`Stage::yield_now`]): the entries it read ahead go back
+/// to its scan.
+fn yield_fetch(input: &mut Stage, ahead: &mut Option<VecDeque<Ahead>>) -> Option<i64> {
+    if let (Some(queue), Stage::Ix(scan)) = (ahead.as_mut(), &mut *input) {
+        if let Some(first) = queue.pop_front() {
+            let keys = first.snap.keys;
+            let unread: Vec<RecordId> = std::iter::once(first.member.rid)
+                .chain(queue.drain(..).map(|a| a.member.rid))
+                .collect();
+            scan.rewind(first.snap, &unread);
+            return Some(keys);
+        }
+    }
+    input.yield_children();
+    None
+}
+
 /// A SORT's next result: each one handed out is a work of its own, and so
 /// is the one that finds none left.
 fn sorted_next(sorted: &mut Option<VecDeque<Member>>, t: &mut Tally) -> Option<Member> {
@@ -1665,13 +1783,20 @@ impl Stage {
                     ended(t, input);
                     return Ok(None);
                 }
+                let mut worked = false;
                 loop {
+                    if worked && cx.yielded()? {
+                        if let Some(keys) = yield_fetch(input, ahead) {
+                            cx.keys = keys;
+                        }
+                    }
+                    worked = true;
                     if let (Some(queue), Stage::Ix(scan)) = (ahead.as_mut(), input.as_mut()) {
                         if queue.is_empty() {
-                            let room = match cx.want {
+                            let room = cx.read_ahead(match cx.want {
                                 0 => CHUNK,
                                 n => n.min(CHUNK),
-                            };
+                            });
                             let mut members = Vec::with_capacity(room);
                             while members.len() < room {
                                 let snap = scan.snapshot(cx.keys);
@@ -1840,6 +1965,14 @@ impl Stage {
                             _ => None,
                         };
                         all.push((key, m, values));
+                        if cx.yielded()? {
+                            if let Some(keys) = input.yield_now() {
+                                cx.keys = keys;
+                            }
+                            for (_, held, _) in &mut all {
+                                held.stale = held.doc.is_none();
+                            }
+                        }
                     }
                     let top = limit.filter(|n| *n > 0).map(|n| n as usize);
                     if let Some((budgets, disk)) = budget {
@@ -1964,6 +2097,11 @@ impl Stage {
                             }
                         }
                         all.push(m);
+                        if cx.yielded()? {
+                            if let Some(keys) = input.yield_now() {
+                                cx.keys = keys;
+                            }
+                        }
                     }
                     if let Some(kept) = kept {
                         *kept = all.iter().filter_map(|m| m.doc.clone()).collect();
@@ -1991,20 +2129,8 @@ impl Stage {
     /// read ahead rewinds its scan, and answers the batch's keys examined
     /// before it read the entries it gives back.
     fn yield_now(&mut self) -> Option<i64> {
-        if let Stage::Fetch {
-            input,
-            ahead: Some(queue),
-            ..
-        } = self
-        {
-            if let (Some(first), Stage::Ix(scan)) = (queue.pop_front(), input.as_mut()) {
-                let keys = first.snap.keys;
-                let unread: Vec<RecordId> = std::iter::once(first.member.rid)
-                    .chain(queue.drain(..).map(|a| a.member.rid))
-                    .collect();
-                scan.rewind(first.snap, &unread);
-                return Some(keys);
-            }
+        if let Stage::Fetch { input, ahead, .. } = self {
+            return yield_fetch(input, ahead);
         }
         self.yield_children();
         None
@@ -2036,10 +2162,7 @@ impl Stage {
             // What the rings read is read again by the next ring; the queue
             // keeps what it buffered.
             Stage::Near(n) => n.held = None,
-            Stage::Coll(scan) => {
-                scan.buf.clear();
-                scan.end = false;
-            }
+            Stage::Coll(scan) => scan.drop_read_ahead(),
             Stage::Ix(scan) => {
                 scan.buf.clear();
                 scan.end = false;
@@ -2224,6 +2347,10 @@ pub(crate) fn scan_reach(
         docs: 0,
         want: 0,
         write: false,
+        pace: Pace::default(),
+        indexes: &[],
+        holding: false,
+        paused: false,
     };
     let mut ended = false;
     for _ in 0..works {
@@ -2516,6 +2643,16 @@ pub(crate) struct Stream {
     /// The read below a write's UPDATE or DELETE ([`Stream::for_write`]),
     /// which is never `find`'s first batch.
     write: bool,
+    /// How that read yields, kept between its batches, the indexes its plan
+    /// reads, and whether the write stages its documents (a batched delete)
+    /// rather than writing each as it is read.
+    pace: Pace,
+    indexes: Vec<String>,
+    staged: bool,
+    /// The batch being read holds documents its write takes before the next
+    /// yield, and stopped for that ([`Cx::yielded`]).
+    holding: bool,
+    paused: bool,
     /// The read stages a batched delete's documents (RM-501): its executor
     /// may yield before each `work()` call that returns one, as mongod's
     /// does ([`Stream::pull_for_write`]).
@@ -2544,9 +2681,6 @@ pub(crate) struct Stream {
     /// policy ([`Stream::ping_works`], `internalQueryExecYieldIterations`).
     plan: Option<Node>,
     pinged: i64,
-    /// Reads past this point are not the plan executor's (a write's
-    /// candidates, read for the store and not counted): no pings.
-    pings_off: bool,
     /// The read is a pipeline's front that mongod runs in its slot-based
     /// engine, whose stages ping the yield policy where they are called
     /// rather than at a plan's root ([`Stream::pings_as_sbe`]).
@@ -2889,6 +3023,11 @@ impl Stream {
             limit_eof_work: false,
             first: true,
             write: false,
+            pace: Pace::default(),
+            indexes: Vec::new(),
+            staged: false,
+            holding: false,
+            paused: false,
             boundaries: false,
             yields: Yields::default(),
             shown: Yields::default(),
@@ -2908,7 +3047,6 @@ impl Stream {
             end_found: false,
             trial_loads: false,
             abandoned_at: None,
-            pings_off: false,
             sbe_pings: false,
             sbe_find: false,
             tracker: 0,
@@ -2956,6 +3094,11 @@ impl Stream {
             limit_eof_work: false,
             first: true,
             write: false,
+            pace: Pace::default(),
+            indexes: Vec::new(),
+            staged: false,
+            holding: false,
+            paused: false,
             boundaries: false,
             yields: Yields::default(),
             shown: Yields::default(),
@@ -2975,7 +3118,6 @@ impl Stream {
             end_found: false,
             trial_loads: false,
             abandoned_at: None,
-            pings_off: false,
             sbe_pings: false,
             sbe_find: false,
             tracker: 0,
@@ -3022,6 +3164,11 @@ impl Stream {
             limit_eof_work: false,
             first: true,
             write: false,
+            pace: Pace::default(),
+            indexes: Vec::new(),
+            staged: false,
+            holding: false,
+            paused: false,
             boundaries: false,
             yields: Yields::default(),
             shown: Yields::default(),
@@ -3041,7 +3188,6 @@ impl Stream {
             end_found: false,
             trial_loads: false,
             abandoned_at: None,
-            pings_off: false,
             sbe_pings: false,
             sbe_find: false,
             tracker: 0,
@@ -3168,12 +3314,15 @@ impl Stream {
             docs: self.docs,
             want: 0,
             write: self.write,
+            pace: std::mem::take(&mut self.pace),
+            indexes: &self.indexes,
+            holding: self.holding,
+            paused: false,
         };
         let mut out = Vec::new();
         let mut bytes = 0usize;
         // A write's statement pings as it changes each document.
-        let live = !self.pings_off
-            && !self.write
+        let live = !self.write
             && !self.sbe_pings
             && !self.sbe_find
             && self.trial_results.is_none()
@@ -3193,8 +3342,10 @@ impl Stream {
                 cx.want = if want > 0 { want - out.len() } else { 0 };
                 // The executor's yield point before the work that finds the
                 // next document, or the end.
-                if self.boundaries {
-                    secantus_core::deadline::yield_point().map_err(|_| out_of_time())?;
+                if cx.yielded()? {
+                    if let Some(keys) = self.root.yield_now() {
+                        cx.keys = keys;
+                    }
                 }
                 // mongod pings before the work, not after it.
                 if live {
@@ -3212,6 +3363,7 @@ impl Stream {
                     None => continue,
                 };
                 bytes += doc.len() + held;
+                cx.holding = self.boundaries && !self.staged;
                 // mongod's executor pings its yield policy at each work, as
                 // the read goes: a running operation's `numYields` counts
                 // live (measured 8.2.11, RM-216). The works the root made
@@ -3237,6 +3389,11 @@ impl Stream {
         })();
         self.keys = cx.keys;
         self.docs = cx.docs;
+        self.pace = cx.pace;
+        self.paused = cx.paused;
+        if cx.paused {
+            return Ok(out);
+        }
         match (result, &mut self.failed) {
             // A write's read ends at the error with what it matched before.
             (Err(e), Some(failed)) => {
@@ -3283,14 +3440,13 @@ impl Stream {
     /// a write of one is at its end after the work that returned its
     /// document, so its LIMIT is never worked again to find its end
     /// (measured 8.2.11: UPDATE and LIMIT each `works: 1`, RM-474).
-    pub(crate) fn for_write(&mut self) {
+    ///
+    /// `indexes`: those the plan reads. `staged`: the write is a batched
+    /// delete.
+    pub(crate) fn for_write(&mut self, indexes: Vec<String>, staged: bool) {
         self.write = true;
-    }
-
-    /// The reads from here on are not the plan executor's `work()` calls
-    /// (see [`Stream::ping_works`]).
-    pub(crate) fn without_pings(&mut self) {
-        self.pings_off = true;
+        self.indexes = indexes;
+        self.staged = staged;
     }
 
     /// The read is the query of a `$lookup` sub-pipeline, run by an executor
@@ -3323,7 +3479,7 @@ impl Stream {
         let Some(numbered) = self.trial_results else {
             return Ok(());
         };
-        if self.read_ahead || self.done || self.pings_off || !self.stashed.is_empty() {
+        if self.read_ahead || self.done || !self.stashed.is_empty() {
             return Ok(());
         }
         self.read_ahead = true;
@@ -3665,7 +3821,7 @@ impl Stream {
     /// passed. The works are the root stage's, counted as its statistics
     /// count them (RM-355).
     fn ping_works(&mut self) -> Result<(), StorageError> {
-        if secantus_core::deadline::yield_iterations() < 0 || self.pings_off {
+        if secantus_core::deadline::yield_iterations() < 0 {
             return Ok(());
         }
         let Some(plan) = &self.plan else {
@@ -3988,8 +4144,9 @@ impl Stream {
                 // A buffer stops reading at the document that fills it.
                 let budget = (reaching && self.skip <= 0 && weighing.is_none())
                     .then(|| max_bytes.saturating_sub(bytes));
+                self.holding = self.boundaries && !self.staged && !out.is_empty();
                 fresh = self.read(storage, ask, budget)?.into();
-                if fresh.is_empty() {
+                if fresh.is_empty() && !self.paused {
                     self.done = true;
                     break;
                 }
@@ -4063,6 +4220,10 @@ impl Stream {
                     self.stashed = fresh;
                     break 'fill;
                 }
+            }
+            // A write takes what the read holds before the read yields.
+            if std::mem::take(&mut self.paused) {
+                break;
             }
         }
         Ok(out)
@@ -4944,7 +5105,7 @@ mod capped_position_tests {
     fn a_write_reads_on_past_what_it_deleted() {
         let store = Truncated::new();
         let mut stream = scan();
-        stream.for_write();
+        stream.for_write(Vec::new(), false);
         let mut read = 0;
         loop {
             let (batch, error) = stream.pull_for_write(&store, 0, usize::MAX, false);

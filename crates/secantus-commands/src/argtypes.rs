@@ -404,6 +404,17 @@ pub fn array_filter_identifier_error(
     None
 }
 
+/// What mongod refuses in `update` with these array filters as it parses it,
+/// in its order: a filter, an identifier with no filter, a filter unused.
+pub fn array_filters_refusal(update: &Document, filters: &[Document]) -> Option<CommandError> {
+    array_filters_problem(filters)
+        .or_else(|| array_filter_identifier_error(update, filters))
+        .or_else(|| {
+            secantus_core::update::unused_array_filter_refusal(filters, update)
+                .map(|m| CommandError::new(9, "FailedToParse", m))
+        })
+}
+
 /// `Hint must be a string or an object` (FailedToParse, 9).
 ///
 /// Not the BSON-field family: no field name, no type name, and an explicit

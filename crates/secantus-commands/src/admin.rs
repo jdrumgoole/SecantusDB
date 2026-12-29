@@ -5103,6 +5103,19 @@ pub(crate) const COLLMOD_FIELDS: &[&str] = &[
     "timeseriesBucketsMayHaveMixedSchemaData",
 ];
 
+/// Whether `system.{rest}` is one of the collections mongod keeps its own
+/// state in, which a client may write too (measured 8.2.11, 2026-12-29).
+fn internal_system_collection(db: &str, rest: &str) -> bool {
+    match db {
+        "config" => matches!(
+            rest,
+            "sessions" | "indexBuilds" | "preimages" | "sharding_ddl_coordinators"
+        ),
+        "local" => matches!(rest, "replset" | "healthlog"),
+        _ => false,
+    }
+}
+
 /// mongod's refusal of a collection name it will not create (measured 8.2.11,
 /// 2026-10-01). These used to be created.
 fn invalid_collection_name(db: &str, coll: &str) -> Option<CommandError> {
@@ -5123,7 +5136,8 @@ fn invalid_collection_name(db: &str, coll: &str) -> Option<CommandError> {
         let allowed = matches!(
             rest,
             "views" | "profile" | "js" | "users" | "roles" | "version"
-        ) || rest.starts_with("buckets.");
+        ) || rest.starts_with("buckets.")
+            || internal_system_collection(db, rest);
         if !allowed {
             return err(format!("Invalid system namespace: {db}.{coll}"));
         }
@@ -5151,7 +5165,7 @@ pub(crate) fn invalid_write_namespace(db: &str, coll: &str) -> Option<CommandErr
             "js" | "users" => {}
             "roles" | "version" if db == "admin" => {}
             "views" | "profile" => return err(format!("cannot write to {db}.{coll}")),
-            _ if rest.starts_with("buckets.") => {}
+            _ if rest.starts_with("buckets.") || internal_system_collection(db, rest) => {}
             _ => return err(format!("Invalid system namespace: {db}.{coll}")),
         }
     }

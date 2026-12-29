@@ -2815,11 +2815,7 @@ fn admit_ingress(name: &str, doc: &Document, ctx: &mut CommandContext) -> Result
         // mongod's waiter checks its operation each time it wakes (RM-360).
         secantus_core::deadline::count_check();
         if ops::current_killed() {
-            return Err(CommandError::new(
-                11601,
-                "Interrupted",
-                "operation was interrupted",
-            ));
+            return Err(ops::kill_error());
         }
         if budget > 0 && started.elapsed() >= std::time::Duration::from_millis(budget as u64) {
             return Err(CommandError::max_time_expired());
@@ -2912,6 +2908,12 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
     {
         deadline::yields_unmodelled();
     }
+    // mongod ends a transaction at exempt priority, so that its commit or
+    // abort does not wait for a ticket behind the writes that wait for the
+    // transaction (measured 8.2.11, 2026-12-29: `queues.execution.write`).
+    let _exempt = matches!(command_name(doc), "commitTransaction" | "abortTransaction")
+        .then(lock_manager::exempt_admission)
+        .flatten();
     let locks_internally = !ctx.txn_locks
         && command_name(doc) == "getMore"
         && doc

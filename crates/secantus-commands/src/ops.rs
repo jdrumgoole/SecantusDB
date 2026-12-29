@@ -56,6 +56,10 @@ pub struct RunningOp {
     /// Set by `killOp`; installed with `deadline` while the operation runs,
     /// so every scan's deadline poll sees it.
     killed: Arc<AtomicBool>,
+    /// Killed because its session's transaction outlived
+    /// `transactionLifetimeLimitSeconds`, which it answers with a code of
+    /// its own.
+    expired: AtomicBool,
     /// The session the operation runs on, if any: its `lsid` id and the
     /// user who owns it (`uid`), which the kill-session commands match
     /// (RM-313).
@@ -82,6 +86,9 @@ pub struct RunningOp {
     /// The yields of the thread running it, which its row's `numYields`
     /// lists as they happen.
     yields: Option<Arc<AtomicI64>>,
+    /// The write conflicts it has met, which its row lists once there are
+    /// any.
+    conflicts: Option<Arc<AtomicI64>>,
 }
 
 /// What a command's row reports of its locks: the lock manager its
@@ -320,6 +327,15 @@ impl RunningOp {
         out
     }
 
+    /// Kill the operation because the transaction it runs in expired. One
+    /// killed already keeps its reason, as mongod's `markKilled` does.
+    pub fn kill_expired(&self) {
+        if !self.killed() {
+            self.expired.store(true, Ordering::Release);
+            self.killed.store(true, Ordering::Release);
+        }
+    }
+
     /// Whether `killOp` has been sent for this operation.
     pub fn killed(&self) -> bool {
         self.killed.load(Ordering::Acquire)
@@ -468,6 +484,13 @@ impl RunningOp {
                 .unwrap_or_else(|| doc! {"cursorId": Bson::Int64(id)});
             block.insert("operationUsingCursorId", Bson::Int64(self.opid));
             out.insert("cursor", block);
+        }
+        let conflicts = self
+            .conflicts
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Relaxed));
+        if conflicts > 0 {
+            out.insert("writeConflicts", crate::opdebug::append_number(conflicts));
         }
         // The yields it has made so far; a thread with none counted lists
         // none made.
@@ -739,6 +762,7 @@ impl OpRegistry {
                 started: Instant::now(),
             }),
             killed: Arc::new(AtomicBool::new(false)),
+            expired: AtomicBool::new(false),
             // The build's thread runs on no session: a kill of the
             // command's session interrupts the command, which aborts the
             // build with it (as `killOp` of the command does).
@@ -759,6 +783,7 @@ impl OpRegistry {
             locker: Mutex::default(),
             checks: None,
             yields: None,
+            conflicts: None,
         });
         self.ops
             .lock()
@@ -792,6 +817,7 @@ impl OpRegistry {
                 started: Instant::now(),
             }),
             killed: Arc::new(AtomicBool::new(false)),
+            expired: AtomicBool::new(false),
             session: None,
             users: Vec::new(),
             admission: None,
@@ -810,6 +836,7 @@ impl OpRegistry {
             locker: Mutex::default(),
             checks: None,
             yields: None,
+            conflicts: None,
         });
         self.ops
             .lock()
@@ -1019,6 +1046,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             started: Instant::now(),
         }),
         killed: Arc::new(AtomicBool::new(false)),
+        expired: AtomicBool::new(false),
         session,
         users: crate::session::authenticated(ctx),
         build: None,
@@ -1034,6 +1062,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         }),
         checks: Some(secantus_core::deadline::interrupt_check_counter()),
         yields: Some(secantus_core::deadline::yield_counter()),
+        conflicts: Some(secantus_core::deadline::conflict_counter()),
     });
     let killed = running.killed.clone();
     registry
@@ -1071,10 +1100,19 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
 /// the op's namespace, with the op as its `command` and its clock started
 /// at the op, under the command's opid (measured 2026-11-07, RM-324).
 /// `None` off-server, with no operation registered.
-pub fn list_current_as(op: &'static str, ns: String, command: Document) -> Option<ListingGuard> {
+pub fn list_current_as(
+    op: &'static str,
+    ns: String,
+    mut command: Document,
+) -> Option<ListingGuard> {
     CURRENT.with(|c| {
         let c = c.borrow();
         let running = c.as_ref()?.op.clone();
+        // A statement is listed with its command's `comment` (measured
+        // 8.2.11, 2026-12-29: `update`, `delete` and `bulkWrite`).
+        if let Some(comment) = running.listing_lock().command.get("comment") {
+            command.insert("comment", comment.clone());
+        }
         let previous = std::mem::replace(
             &mut *running.listing_lock(),
             Listing {
@@ -1170,6 +1208,38 @@ pub(crate) fn note_locks_taken() {
             cur.op.op_locks().taken = crate::lock_manager::operation_lock_stats();
         }
     });
+}
+
+/// The operation running on this thread.
+pub(crate) fn current_op() -> Option<Arc<RunningOp>> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|cur| cur.op.clone()))
+}
+
+/// What the operation running on this thread answers for having been
+/// killed: 290 when its transaction expired under it (measured 8.2.11,
+/// 2026-12-29, with no `TransientTransactionError` label), else 11601.
+pub(crate) fn kill_reason() -> (i32, &'static str, &'static str) {
+    let expired = CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|cur| cur.op.expired.load(Ordering::Acquire))
+    });
+    if expired {
+        (
+            290,
+            "TransactionExceededLifetimeLimitSeconds",
+            "operation was interrupted because the transaction exceeded the configured \
+             'transactionLifetimeLimitSeconds'",
+        )
+    } else {
+        (11601, "Interrupted", "operation was interrupted")
+    }
+}
+
+/// [`kill_reason`] as the command's error.
+pub(crate) fn kill_error() -> crate::CommandError {
+    let (code, name, message) = kill_reason();
+    crate::CommandError::new(code, name, message)
 }
 
 /// Whether the operation running on this thread has been killed.

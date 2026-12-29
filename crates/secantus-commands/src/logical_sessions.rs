@@ -264,6 +264,19 @@ pub fn reap(
             .timestamp_millis()
             .saturating_sub(lifetime.saturating_mul(60_000)),
     );
+    // The sessions held in memory go first: one idle for as long, with no
+    // record, is forgotten, whether or not it ever wrote a row; one whose
+    // transaction is open stays (measured 8.2.11, 2026-12-29).
+    if let Some(registry) = transactions {
+        let idle = registry.sessions_idle_for(lifetime.saturating_mul(60) as f64);
+        if !idle.is_empty() {
+            let ids = idle.iter().map(|k| Bson::Document(record_id(k))).collect();
+            let present = present_records(storage, ids, top)?;
+            for session in idle.iter().filter(|k| !present.contains(*k)) {
+                registry.forget_session(session);
+            }
+        }
+    }
     let mut candidates: Vec<Document> = Vec::new();
     // The reaper checks the sessions collection first, and goes no further
     // when it is not set up.
@@ -277,6 +290,12 @@ pub fn reap(
                 candidates.push(id.clone());
             }
         }
+    }
+    // The rows past a cursor's first batch are one `getMore` (from 101 of
+    // them), and each expired session is two deletes, its image's first
+    // (measured 8.2.11, 2026-12-29, 0 to 2,500 rows).
+    if candidates.len() >= 101 {
+        count_on(top, TRANSACTIONS_NS, &["readLock", "getmore"]);
     }
     let present = if candidates.is_empty() {
         HashSet::new()
@@ -300,7 +319,9 @@ pub fn reap(
         }
     }
     for id in &expired {
+        count_on(top, "config.image_collection", &["writeLock", "remove"]);
         storage.delete_matching(CONFIG, TRANSACTIONS, &doc! {"_id": id.clone()}, 1)?;
+        count_on(top, TRANSACTIONS_NS, &["writeLock", "remove"]);
         if let (Some(registry), Some(session)) = (transactions, session_of(id)) {
             registry.forget_session(&session);
         }
@@ -360,8 +381,16 @@ pub fn sessions_state(
 /// One operation of the cache's own on `config.system.sessions`, which
 /// mongod's `top` counts (RM-1082).
 fn count(top: Option<&TopStats>, keys: &[&'static str]) {
+    count_on(top, "config.system.sessions", keys);
+}
+
+const TRANSACTIONS_NS: &str = "config.transactions";
+
+/// [`count`] for a job's operation on another collection.
+fn count_on(top: Option<&TopStats>, ns: &str, keys: &[&'static str]) {
     if let Some(top) = top {
-        top.record_internal("config.system.sessions", keys);
+        top.record_internal(ns, keys);
+        top.count_internal_op(keys);
     }
 }
 
@@ -386,9 +415,7 @@ fn count_setup(top: Option<&TopStats>, state: SessionsState) {
 fn count_reap_check(top: Option<&TopStats>, state: SessionsState) {
     count_list_indexes(top);
     if state == SessionsState::Ready {
-        if let Some(top) = top {
-            top.record_internal("config.transactions", &["readLock", "queries"]);
-        }
+        count_on(top, TRANSACTIONS_NS, &["readLock", "queries"]);
     }
 }
 

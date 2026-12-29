@@ -1298,15 +1298,19 @@ fn spawn_periodic_job(
         .name(name.to_string())
         .spawn(move || {
             supervise(&job, || {
-                let mut next = Instant::now() + period(&shared);
+                // The period is read again at every look, so a parameter that
+                // changes it changes the wait already under way, as mongod's
+                // `PeriodicJob::setPeriod` does.
+                let mut last = Instant::now();
                 while !shared.stop.load(Ordering::SeqCst) {
                     let now = Instant::now();
+                    let next = last + period(&shared);
                     if now < next {
                         thread::sleep((next - now).min(JOB_POLL));
                         continue;
                     }
                     run(&shared);
-                    next = Instant::now() + period(&shared);
+                    last = Instant::now();
                 }
             });
             drop(shared);

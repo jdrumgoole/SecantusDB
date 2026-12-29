@@ -58,13 +58,21 @@ def test_an_idle_oplog_gains_periodic_noops_as_mongods_does(servers: dict) -> No
 
 
 def test_a_busy_oplog_gains_none(servers: dict) -> None:
-    """A write each 300 ms moves the oplog between each look: no noop."""
+    """A write each 300 ms moves the oplog between each look: no noop. The
+    first write is made before the noops are counted, since the look that ends
+    the idle time before it writes one on mongod too; and a noop is allowed
+    after a full quiet second, which a stalled client can leave."""
     for name, client in servers.items():
+        client.t.c.insert_one({"y": -1})
         before = len(_noops(client))
         for i in range(10):
-            client.t.c.insert_one({"y": i})
             time.sleep(0.3)
-        assert len(_noops(client)) == before, name
+            client.t.c.insert_one({"y": i})
+        for noop in _noops(client)[before:]:
+            earlier = client.local["oplog.rs"].find({"ts": {"$lt": noop["ts"]}})
+            last = next(earlier.sort("$natural", -1).limit(1))
+            quiet = (noop["wall"] - last["wall"]).total_seconds()
+            assert quiet > 0.9, f"{name}: a noop {quiet} s after a write"
 
 
 def test_write_periodic_noops_off_stops_them(servers: dict) -> None:

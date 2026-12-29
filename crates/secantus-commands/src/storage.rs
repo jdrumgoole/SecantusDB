@@ -1075,6 +1075,13 @@ pub trait Storage: Send + Sync {
         f()
     }
 
+    /// Asked inside [`Self::with_matched_rows`], after the write: the row
+    /// `recordid` as the write read it, newer than the bytes given when
+    /// another writer had changed it and it still matched.
+    fn matched_as(&self, _recordid: &RecordId) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Run `f` with the write it makes drawing its candidates from
     /// `source` as it writes them ([`Pulled`]): `source(want, max_bytes,
     /// boundaries)`, `boundaries` asking the read to yield where mongod's
@@ -1195,6 +1202,24 @@ pub trait Storage: Send + Sync {
     /// collections); the WiredTiger adapter forwards to the registry.
     fn collection_exists(&self, _db: &str, _coll: &str) -> Result<bool, StorageError> {
         Ok(false)
+    }
+
+    /// The collection's UUID as it is now, `None` when it does not exist (or
+    /// the store keeps none).
+    fn collection_uuid_now(&self, _db: &str, _coll: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(None)
+    }
+
+    /// A write that let its locks go at a yield finds, as it takes them
+    /// back, that the collection it `began` on was dropped or renamed:
+    /// mongod's 175, `collection dropped. UUID ...` (RM-843).
+    fn check_not_dropped(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _began: &Option<Vec<u8>>,
+    ) -> Result<(), StorageError> {
+        Ok(())
     }
 
     /// Per-database profiling state `{level, slowms, sampleRate}` (mongod's

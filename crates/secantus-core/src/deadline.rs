@@ -216,6 +216,9 @@ pub fn begin_operation() {
     YIELDS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
     YIELD_PINGS.with(|p| p.set(0));
+    CONFLICTS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+    EXPRESS_WRITE.with(|e| e.set(false));
+    BACKOFF_INTERRUPTED.with(|b| b.set(false));
     INTERRUPT_TICKS.with(|t| t.set(0));
     EXPRESSION_TICK.with(|t| t.set(EXPRESSION_CHECK_PERIOD));
     UNMATCHED.with(|u| u.set(false));
@@ -758,6 +761,23 @@ pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
     relock()
 }
 
+/// Whether the next [`yield_point`] would yield: the period has passed. The
+/// clock is not moved, so a caller with something to finish before it lets
+/// its locks go can do that first (RM-843).
+pub fn yield_due() -> bool {
+    let period = yield_period_ms();
+    if period < 0 || OWN_CHECKS_ONLY.with(Cell::get) {
+        return false;
+    }
+    YIELD_MARK.with(|m| match m.get() {
+        Some(last) => i128::from(elapsed_ms(last, Instant::now())) > i128::from(period),
+        None => {
+            m.set(Some(Instant::now()));
+            false
+        }
+    })
+}
+
 /// A plan executor made `n` calls of `work()`: mongod asks its
 /// `PlanYieldPolicy::shouldYieldOrInterrupt` before each, which is one ping
 /// of the `ElapsedTracker`, and the executor yields -- checks for interrupt,
@@ -820,6 +840,127 @@ pub fn yield_now() -> Result<bool, MaxTimeMsExpired> {
     YIELD_MARK.with(|m| m.set(Some(Instant::now())));
     YIELD_PINGS.with(|p| p.set(0));
     relock()
+}
+
+/// Runs what it is given with the thread's locks and execution ticket let go,
+/// and takes them again.
+type RunWithout = fn(&mut dyn FnMut());
+
+thread_local! {
+    /// How long the yield under way sleeps with its locks let go
+    /// ([`yield_pause`]).
+    static YIELD_PAUSE: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// Whether the last interrupt was met backing off from a write conflict.
+    static BACKOFF_INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+    /// What runs a wait with the operation's execution ticket returned, for
+    /// a statement with no locks of its own to yield.
+    static UNTICKETED: Cell<Option<RunWithout>> = const { Cell::new(None) };
+}
+
+/// Set how this thread waits without its execution ticket; the previous way
+/// comes back, for the caller to restore.
+pub fn set_unticketed(run: Option<RunWithout>) -> Option<RunWithout> {
+    UNTICKETED.with(|u| u.replace(run))
+}
+
+/// Called by a yield between letting its locks and ticket go and taking them
+/// again: sleep there, if the yield is a write conflict's backoff.
+pub fn yield_pause() {
+    if let Some(pause) = YIELD_PAUSE.with(Cell::take) {
+        std::thread::sleep(pause);
+    }
+}
+
+thread_local! {
+    /// The write conflicts the running operation met (`writeConflicts`).
+    static CONFLICTS: std::sync::Arc<std::sync::atomic::AtomicI64> = Default::default();
+    /// Whether the running write statement has an express plan.
+    static EXPRESS_WRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn note_conflicts(n: i64) {
+    CONFLICTS.with(|c| c.fetch_add(n, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// A write statement begins: whether mongod runs it with an express plan
+/// (one document by its `_id`), whose conflicts count once each.
+pub fn begin_write_statement(express: bool) {
+    EXPRESS_WRITE.with(|e| e.set(express));
+}
+
+/// A write in a user transaction met a conflict, which ends it.
+pub fn conflict_in_transaction() {
+    note_conflicts(1);
+}
+
+/// The running operation's write conflicts so far.
+pub fn conflicts() -> i64 {
+    CONFLICTS.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// This thread's conflict counter, which `currentOp` reads a running
+/// operation's `writeConflicts` through, as [`yield_counter`]'s.
+pub fn conflict_counter() -> std::sync::Arc<std::sync::atomic::AtomicI64> {
+    CONFLICTS.with(std::sync::Arc::clone)
+}
+
+/// How long mongod sleeps after a write's `attempt`th conflict in a row
+/// (`logAndBackoff`): not at all for the first few, then ever longer.
+fn conflict_pause(attempt: u64) -> Duration {
+    Duration::from_millis(match attempt {
+        0..=3 => 0,
+        4..=9 => 1,
+        10..=99 => 5,
+        _ => 10,
+    })
+}
+
+/// A write met another's uncommitted write, and is about to try again
+/// (`attempt` counts from 1). As mongod's plan executor and its
+/// `writeConflictRetry` do, the statement yields: it checks for interrupt,
+/// lets its locks and its execution ticket go, sleeps, and takes them again.
+/// Slept through holding the ticket, enough waiting writers left none for
+/// the transaction they waited on, which could then neither run its next
+/// statement nor commit until its lifetime ran out.
+///
+/// `counted`: whether it counts as a yield of the statement's plan
+/// (`numYields`); an insert, which has no plan, counts none.
+pub fn conflict_backoff(attempt: u64, counted: bool) -> Result<(), MaxTimeMsExpired> {
+    let pause = conflict_pause(attempt);
+    // The classic engine records a conflict where its stage meets it and
+    // again as its executor backs off (measured 8.2.11, 2026-12-29: 104
+    // `writeConflicts` for 52 `numYields`, and 53 for 53 by `_id`).
+    let classic = counted && !EXPRESS_WRITE.with(Cell::get);
+    note_conflicts(if classic { 2 } else { 1 });
+    let waited = (|| {
+        check_for_interrupt()?;
+        YIELD_MARK.with(|m| m.set(Some(Instant::now())));
+        YIELD_PINGS.with(|p| p.set(0));
+        if let Some(relock) = YIELD_HOOK.with(|h| h.borrow().clone()) {
+            if counted {
+                YIELDS.with(|y| y.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            }
+            YIELD_PAUSE.with(|p| p.set(Some(pause)));
+            let taken = relock();
+            // A hook with nothing to let go did not sleep.
+            yield_pause();
+            return taken;
+        }
+        match UNTICKETED.with(Cell::get) {
+            Some(run) => run(&mut || std::thread::sleep(pause)),
+            None => std::thread::sleep(pause),
+        }
+        Ok(())
+    })();
+    BACKOFF_INTERRUPTED.with(|b| b.set(waited.is_err()));
+    waited
+}
+
+/// Whether the statement's interrupt was met backing off from a write
+/// conflict, where mongod reports it bare and not as its plan's; asking
+/// forgets it.
+pub fn take_backoff_interrupted() -> bool {
+    BACKOFF_INTERRUPTED.with(Cell::take)
 }
 
 /// Check for interrupt, and take the statement's locks again: false where

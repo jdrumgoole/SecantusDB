@@ -7,8 +7,8 @@ sent 0.7 s in, through at once (`nModified: 1`). The delete tests the
 document again after its yield, finds `n` changed and deletes nothing
 (`n: 0`). This server (0.5.3-beta.199) answered the update after the delete,
 `nModified: 0`, and the delete deleted the document (`n: 1`): fixed by the
-collection lock's `IX` mode (2026-12-09). Still open: a scan that yields
-reads on at a new snapshot (the last test).
+collection lock's `IX` mode (2026-12-09). Single-document writes and
+writes in a transaction: `test_rm_843_single_write_yield.py`.
 
 The test counts outcomes, never a duration.
 """

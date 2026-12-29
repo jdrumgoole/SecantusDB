@@ -552,8 +552,9 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         }
     }
     // The index keys the operation's writes inserted and deleted; an
-    // `update` or `delete` reports them on each statement's line.
-    if !matches!(name, "update" | "delete") {
+    // `update` or `delete` reports them on each statement's line, and a
+    // command that failed reports none.
+    if ok && !matches!(name, "update" | "delete") {
         if let Some(c) = &ctx.op_counts {
             if let Some(n) = c.keys_inserted {
                 out.insert("keysInserted", n);
@@ -566,6 +567,7 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
     if let Some(micros) = crate::opdebug::oplog_slot_micros(ctx.op_counts.as_ref()) {
         out.insert("totalOplogSlotDurationMicros", micros);
     }
+    crate::opdebug::write_conflicts(&mut out);
     // Unknown, where the pings that make it are not modelled (RM-355).
     if let Some(yields) = secantus_core::deadline::reported_yields() {
         out.insert("numYields", yields);

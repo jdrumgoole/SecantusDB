@@ -3578,61 +3578,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 `secantusd-mdb`, one-member sets, and reading what each logged.
 
 
-## Found while working the storage model (2026-11-19)
-
-- [ ] **A write statement does not read on at a new snapshot after a
-      yield, and a single-document write holds its lock and snapshot
-      through its scan.** mongod 8.2.11 lets a second writer update a
-      document while a `deleteMany` is still testing it, admits a `drop`,
-      `collMod` or `dropIndexes` during a running `updateMany` /
-      `deleteMany` (a `drop` ends the write with 175 "collection dropped.
-      UUID ...", `n` 0), and its collection scan, after a yield, reads on
-      at a new snapshot and reaches a document inserted meanwhile
-      (`updateMany` of one slow document with an insert 0.7 s in:
-      `nModified` 2). **Decided (Joe, 2026-12-09): the faithful redesign
-      with per-document atomicity as mongod's**: a yield ends the
-      statement's WiredTiger transaction and releases its locks, the scan
-      resumes by RecordId at a fresh snapshot with `ensureStillMatches`
-      semantics (refetch and re-test only when the snapshot changed; skip on
-      false, except `findAndModify` / `updateOne` with a sort, which throw
-      WriteConflict and retry), a write conflict retried per document.
-      Plan and the r8.2.11 source facts: `tasks/plan-rm843-write-yield.md`.
-      **Done (2026-12-09, PRs of RM-843):** the collection lock has `IX`
-      (shared by writers) and `X`; update, delete, replace / delete by
-      `_id` and inserts into an existing non-capped, non-time-series
-      collection hold `IX`. The chunked multi-document writes (`updateMany`,
-      `deleteMany`, outside a transaction) were already per-chunk
-      transactions that re-fetch each row and re-test it when its bytes
-      changed; they now hold `IX` only while a pull's rows are written and
-      let it go while the next are read, an `update` yields where a
-      `delete` does (the executor's work boundaries), a yield of an
-      `update` or `delete` releases the statement's reported locks and its
-      execution ticket and takes them again (a request waiting on them is
-      let in), and a collection dropped meanwhile ends the write with 175.
-      The slice-4 audit: every other `coll_lock` site is DDL, an index
-      build, repair, a rename or a user-transaction path, which mongod
-      also holds exclusively or keeps to commit; none is converted.
-      **Done (2026-12-10):** the scan's end: `CollScan` (`stream.rs`) records
-      the statement's yield count at a short read and reads on once more
-      when it changed, so a document inserted during a yield is reached
-      (`test_an_update_many_reaches_a_document_inserted_during_its_yield`).
-      **Open:** (1) a single-document write (`multi: false`, `limit: 1`, in a
-      transaction, `findAndModify`) still tests its candidates inside ONE
-      statement transaction under `IX`, and is retried whole on a write
-      conflict, which gives mongod's answers but holds the lock and the
-      snapshot across the scan: it needs the paged scan and per-document
-      transaction the multi-document writes have, which changes what its
-      `docsExamined` / `explain` count. Measured 2026-12-10: an insert
-      beside a slow `updateOne`, and an `$inc` of its document, answer as
-      mongod's (`test_an_update_one_does_not_hold_the_collection_against_an_insert`),
-      so no probe has found the held snapshot visible yet; (2) a write
-      inside a transaction keeps `X` (mongod: `IX` held to commit, no
-      yield: confirmed `INTERRUPT_ONLY`).
-      Found 2026-11-28 (RM-803). The PG server links `secantus-storage`;
-      say so in each PR.
-      Verify: none -- the open parts are structure (a lock and snapshot held across a single-document write's scan) no measured shape shows as different yet; a probe that does is its gap test
-      Backlog-ID: RM-843
-
 ## Found with RM-1101 (2026-12-15)
 
 - [ ] **`test_interrupt_checks.py::test_a_pipeline_line_counts_mongods_interrupt_checks`
@@ -3740,6 +3685,19 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       runs that day without the step, had none. The step now runs after
       the comparison. If the sightings stop there, what the runner was doing
       just before is part of the cause.
-      Verify: none -- a Linux-only run-to-run variance of mongod's yield count, not reproduced on macOS (25 of 25 runs under load); no gap test can fail while it cannot be drawn
+      Fifth and sixth sightings (PR #4013, 2026-12-29), the first of them on
+      macOS arm64: `test_a_hash_join_pings_the_yield_policy_as_its_stages_do[lookup-1]`
+      there (24 here, 25 on mongod) and
+      `test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for[2-3]`
+      on Linux (run 52474349056; a `getMore`, 110 and 111). Both lines carry
+      the same `locks.Global.r` (25 and 25; 112 and 112), the same
+      `queues.execution.admissions` and the same interrupt checks on the two
+      servers: mongod's extra yield took no lock again. A pass of
+      `yieldOrInterrupt` does take it, so of the two routes above these are
+      `~SnapshotAttempt`, the catalog changing under a lock-free reader; on
+      macOS mongod was dropping other tests' idents in the same window. A
+      comparison can therefore tell the two apart: `numYields` may exceed
+      ours only where `locks.Global.r` does not.
+      Verify: none -- a run-to-run variance of mongod's yield count under other tests' DDL, seen once on macOS and otherwise on Linux; no gap test can fail while it cannot be drawn at will
       Backlog-ID: RM-10082
 
