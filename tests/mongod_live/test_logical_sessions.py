@@ -195,14 +195,15 @@ class _Sessions:
 
     def listed(self, stage: str) -> list:
         """What `$listSessions` / `$listLocalSessions` list of this case's
-        sessions."""
+        sessions, all in one batch: the default's 101 rows leave some out
+        once the other cases' sessions are more than that."""
         on = ("config", "system.sessions") if stage == "$listSessions" else ("admin", 1)
         reply = _op_msg(
             self.client,
             {
                 "aggregate": on[1],
                 "pipeline": [{stage: {"allUsers": True}}],
-                "cursor": {},
+                "cursor": {"batchSize": 100_000},
                 "$db": on[0],
             },
         )

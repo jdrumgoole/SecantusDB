@@ -3685,6 +3685,19 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       runs that day without the step, had none. The step now runs after
       the comparison. If the sightings stop there, what the runner was doing
       just before is part of the cause.
-      Verify: none -- a Linux-only run-to-run variance of mongod's yield count, not reproduced on macOS (25 of 25 runs under load); no gap test can fail while it cannot be drawn
+      Fifth and sixth sightings (PR #4013, 2026-12-29), the first of them on
+      macOS arm64: `test_a_hash_join_pings_the_yield_policy_as_its_stages_do[lookup-1]`
+      there (24 here, 25 on mongod) and
+      `test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for[2-3]`
+      on Linux (run 52474349056; a `getMore`, 110 and 111). Both lines carry
+      the same `locks.Global.r` (25 and 25; 112 and 112), the same
+      `queues.execution.admissions` and the same interrupt checks on the two
+      servers: mongod's extra yield took no lock again. A pass of
+      `yieldOrInterrupt` does take it, so of the two routes above these are
+      `~SnapshotAttempt`, the catalog changing under a lock-free reader; on
+      macOS mongod was dropping other tests' idents in the same window. A
+      comparison can therefore tell the two apart: `numYields` may exceed
+      ours only where `locks.Global.r` does not.
+      Verify: none -- a run-to-run variance of mongod's yield count under other tests' DDL, seen once on macOS and otherwise on Linux; no gap test can fail while it cannot be drawn at will
       Backlog-ID: RM-10082
 
