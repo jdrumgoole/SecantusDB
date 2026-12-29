@@ -467,6 +467,7 @@ async fn delete(shared: &Shared, record: Record) -> Answer {
     drop(changing);
     // From here nobody logs in and nothing wakes it.
     shared.manager.kill(&record.id).await;
+    shared.manager.cleaned(&record.id).await;
     shared.manager.volumes.delete(&record).await?;
     let cache = shared.config.cache_dir.join(&record.volume);
     match tokio::fs::remove_dir_all(&cache).await {

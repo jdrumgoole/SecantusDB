@@ -18,10 +18,11 @@ use std::path::{Path, PathBuf};
 use crate::codec::{put_str, put_u16, put_u32, put_u64, seal, unseal, Reader};
 use crate::error::{Error, Result};
 
-const MAGIC: &[u8; 8] = b"SVMAP\x01\r\n";
+const MAGIC: &[u8; 8] = b"SVMAP\x02\r\n";
 const DATA: &str = "cache.dat";
 const MAP: &str = "cache.map";
-/// An object is fetched and kept in pieces of this size.
+/// An index is fetched and kept in pieces of this size, a segment in frames
+/// that hold no more.
 pub(crate) const PIECE: u32 = 128 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,8 +31,9 @@ pub(crate) enum Kind {
     Index,
 }
 
-/// Piece `piece` of the segment or index object numbered `seq` of the volume
-/// at `vol` in the table of ancestors.
+/// Piece `piece` of the index object numbered `seq` of the volume at `vol` in
+/// the table of ancestors, or what the frame at offset `piece` of that segment
+/// holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
     pub kind: Kind,
@@ -169,11 +171,11 @@ impl Cache {
         !failing
     }
 
-    /// Keep a whole object.
-    pub(crate) fn put_object(&mut self, kind: Kind, vol: u16, seq: u64, bytes: &[u8]) {
+    /// Keep a whole index object.
+    pub(crate) fn put_index(&mut self, vol: u16, seq: u64, bytes: &[u8]) {
         for (piece, chunk) in bytes.chunks(PIECE as usize).enumerate() {
             let key = Key {
-                kind,
+                kind: Kind::Index,
                 vol,
                 seq,
                 piece: piece as u32,
@@ -186,7 +188,7 @@ impl Cache {
     /// last piece is always short of [`PIECE`], which is how its end is known.
     pub(crate) fn put_root(&mut self, seq: u64, root: &[u8]) {
         let vol = crate::volume::ROOT;
-        self.put_object(Kind::Index, vol, seq, root);
+        self.put_index(vol, seq, root);
         if root.len().is_multiple_of(PIECE as usize) {
             let piece = (root.len() / PIECE as usize) as u32;
             let kind = Kind::Index;

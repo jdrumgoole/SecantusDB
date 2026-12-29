@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use secantus_volume as volume;
-use volume::{Created, DelayedStore, Error, FileStore, ObjectStore, S3Config, S3Store};
+use volume::{Cleaned, Created, DelayedStore, Error, FileStore, ObjectStore, S3Config, S3Store};
 
 use crate::catalogue::{At, Catalogue, CatalogueError, DbId, Record};
 
@@ -173,7 +173,7 @@ impl Volumes {
     }
 
     /// Give up what only moments before `before_ms` need.
-    pub async fn clean(&self, volume: &str, before_ms: u64) -> Result<u64> {
+    pub async fn clean(&self, volume: &str, before_ms: u64) -> Result<Cleaned> {
         let name = volume.to_owned();
         self.blocking(move |s| Ok(volume::clean(s, &name, before_ms)?))
             .await
@@ -187,8 +187,9 @@ impl Volumes {
 
     /// Fill the catalogue with every record of the store: this host has taken
     /// over from one that was lost. Returns how many it lacked. One that was
-    /// stopped part way carries on where it was.
-    pub async fn recover(&self, catalogue: &Catalogue) -> Result<u64> {
+    /// stopped part way carries on where it was. When the history of each was
+    /// to be looked at went with the lost host: it is now `due_ms`.
+    pub async fn recover(&self, catalogue: &Catalogue, due_ms: u64) -> Result<u64> {
         let mut after: Option<String> = None;
         let mut found = 0;
         loop {
@@ -209,7 +210,7 @@ impl Volumes {
                 let some = some.to_vec();
                 let records = self.blocking(move |s| read_all(s, &some)).await?;
                 found += records.len() as u64;
-                catalogue.learn(records).await?;
+                catalogue.learn(records, due_ms).await?;
             }
         }
         catalogue.set_complete().await?;

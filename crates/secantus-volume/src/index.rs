@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::codec::{put_str, put_u16, put_u32, put_u64, seal, unseal, Reader};
 use crate::error::{Error, Result};
-use crate::segment::Op;
+use crate::segment::{Op, Place};
 
-const MAGIC: &[u8; 8] = b"SVIDX\x01\r\n";
+const MAGIC: &[u8; 8] = b"SVIDX\x02\r\n";
 /// Bytes of a file one leaf covers.
 pub(crate) const LEAF: u64 = 64 << 20;
 
@@ -22,7 +22,18 @@ pub(crate) const LEAF: u64 = 64 << 20;
 pub(crate) struct Loc {
     pub vol: u16,
     pub seg: u64,
-    pub at: u32,
+    pub place: Place,
+}
+
+impl Loc {
+    /// Where the bytes `n` further on in the same write are.
+    fn past(self, n: u32) -> Loc {
+        let Place { at, skip } = self.place;
+        Loc {
+            place: Place { at, skip: skip + n },
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +178,14 @@ impl State {
                 file,
                 offset,
                 len,
-                at,
+                place,
             } => {
                 let vol = (self.volumes.len() - 1) as u16;
-                let loc = Loc { vol, seg, at: *at };
+                let loc = Loc {
+                    vol,
+                    seg,
+                    place: *place,
+                };
                 self.file_mut(*file)?.write(*offset, *len, loc)?;
             }
         }
@@ -289,14 +304,15 @@ impl State {
 }
 
 fn encode_leaf(out: &mut Vec<u8>, extents: &Extents) {
-    let mut leaf = Vec::with_capacity(8 + extents.len() * 22);
+    let mut leaf = Vec::with_capacity(8 + extents.len() * 26);
     put_u32(&mut leaf, extents.len() as u32);
     for (start, e) in extents {
         put_u32(&mut leaf, *start);
         put_u32(&mut leaf, e.len);
         put_u16(&mut leaf, e.loc.vol);
         put_u64(&mut leaf, e.loc.seg);
-        put_u32(&mut leaf, e.loc.at);
+        put_u32(&mut leaf, e.loc.place.at);
+        put_u32(&mut leaf, e.loc.place.skip);
     }
     seal(&mut leaf);
     out.extend_from_slice(&leaf);
@@ -311,7 +327,10 @@ pub(crate) fn decode_leaf(bytes: &[u8]) -> Result<Extents> {
         let loc = Loc {
             vol: r.u16()?,
             seg: r.u64()?,
-            at: r.u32()?,
+            place: Place {
+                at: r.u32()?,
+                skip: r.u32()?,
+            },
         };
         out.insert(start, Extent { len, loc });
     }
@@ -353,10 +372,7 @@ fn clear(extents: &mut Extents, start: u32, len: u32) {
 fn tail(e: &Extent, skip: u32) -> Extent {
     Extent {
         len: e.len - skip,
-        loc: Loc {
-            at: e.loc.at + skip,
-            ..e.loc
-        },
+        loc: e.loc.past(skip),
     }
 }
 
@@ -385,10 +401,7 @@ impl FileMap {
                 start,
                 Extent {
                     len: n,
-                    loc: Loc {
-                        at: loc.at + done,
-                        ..loc
-                    },
+                    loc: loc.past(done),
                 },
             );
             done += n;

@@ -1,5 +1,7 @@
 """One database that asks for more than its share gets an error, and nobody else does."""
 
+from pathlib import Path
+
 import psycopg
 import pymongo.errors
 import pytest
@@ -7,6 +9,11 @@ import pytest
 
 def crashes(gateway) -> int:
     return gateway.stats()["crashes"]
+
+
+def spilled(own: Path) -> list[Path]:
+    files = own.rglob("_tmp/**/*")
+    return [f for f in files if f.is_file() and "spilldb" not in f.parts]
 
 
 @pytest.mark.parametrize(
@@ -54,11 +61,21 @@ def test_an_operation_without_memory_is_refused_and_the_others_go_on(start):
     gateway = start("--worker-memory-mb", "512", "--cache-mb", "128")
     with gateway.mongo(gateway.create("mongodb")) as client:
         client.t.c.insert_many([{"_id": i, "p": "x" * 100_000} for i in range(900)])
-        # Ten of the same collection at once.
+        # Ten of the same collection at once: more than it may hold, not more
+        # than it can answer.
         ten = [{"$unionWith": "c"}] * 9
-        with pytest.raises(pymongo.errors.OperationFailure) as refused:
-            list(client.t.c.aggregate([*ten, {"$group": {"_id": "$_id", "all": {"$push": "$p"}}}]))
-        assert refused.value.code == 146
+        every = {"$group": {"_id": "$_id", "all": {"$push": "$p"}}}
+        counted = {"$project": {"n": {"$size": "$all"}}}
+        answered = client.t.c.aggregate([*ten, every, counted], allowDiskUse=True)
+        assert [d["n"] for d in answered] == [10] * 900
+        # One value that no disk helps with: many copies, and one that doubles.
+        each = {"input": {"$range": [0, 1_000_000]}, "in": {"n": "$$this", "p": "$p"}}
+        twice = {"$concatArrays": ["$$value", "$$value"]}
+        doubled = {"input": {"$range": [0, 40]}, "initialValue": [1], "in": twice}
+        for one in ({"$map": each}, {"$reduce": doubled}):
+            with pytest.raises(pymongo.errors.OperationFailure) as refused:
+                list(client.t.c.aggregate([{"$limit": 1}, {"$project": {"n": {"$size": one}}}]))
+            assert refused.value.code == 146
         assert client.t.c.count_documents({}) == 900
     assert crashes(gateway) == 0, gateway.log.read_text()
 
@@ -71,6 +88,29 @@ def test_a_join_larger_than_memory_is_answered(start):
         # 9 GB of joined documents, never more than a few of them at once.
         joined = client.t.c.aggregate([{"$lookup": itself}, {"$project": {"n": {"$size": "$all"}}}])
         assert [d["n"] for d in joined] == [300] * 300
+    assert crashes(gateway) == 0, gateway.log.read_text()
+
+
+def test_a_sort_and_a_group_larger_than_memory_are_answered(start):
+    gateway = start()
+    database = gateway.create("mongodb")
+    many, wide = 560_000, "x" * 2000
+    with gateway.mongo(database) as client:
+        for at in range(0, many, 10_000):
+            made = [{"_id": i, "k": i * 7919 % 600_011, "p": wide} for i in range(at, at + 10_000)]
+            client.t.c.insert_many(made)
+        ordered = client.t.c.aggregate([{"$sort": {"k": 1}}], allowDiskUse=True)
+        first = [next(ordered)["k"] for _ in range(1000)]
+        # What it wrote is in the process's own directory, and goes with it,
+        # except the store that `mongod` keeps there too.
+        own = Path(f"/proc/{gateway.worker_pid(database)}/cwd").resolve()
+        assert own.is_relative_to(gateway.home)
+        assert spilled(own), sorted(own.rglob("*"))
+        rest = [d["k"] for d in ordered]
+        assert first + rest == sorted(i * 7919 % 600_011 for i in range(many))
+        grouped = [{"$group": {"_id": "$k", "d": {"$first": "$$ROOT"}}}, {"$count": "n"}]
+        assert list(client.t.c.aggregate(grouped, allowDiskUse=True)) == [{"n": many}]
+        assert not spilled(own)
     assert crashes(gateway) == 0, gateway.log.read_text()
 
 

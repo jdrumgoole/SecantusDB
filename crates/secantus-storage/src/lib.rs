@@ -260,6 +260,11 @@ pub struct StorageOptions {
     /// size has an effect. `None`: the cache stays as it is, and its size is
     /// the only bound.
     pub transaction_memory: Option<u64>,
+    /// The server acknowledges no write before a sync of the journal it waits
+    /// for itself ([`Storage::flush_journal_for`]), whatever the write concern:
+    /// what [`Storage::syncs_every_commit`] says then holds without a sync at
+    /// each commit as well, which would be a second one for each write.
+    pub acknowledged_in_journal: bool,
     /// Keep WiredTiger's files here rather than in the home directory
     /// ([`secantus_wt::fs`]). The home then holds only copies of the small
     /// files the layout keeps beside them, and temporary files: a store
@@ -7015,6 +7020,8 @@ pub struct Storage {
     /// Every commit syncs the log (`transaction_sync=(enabled=true)`): see
     /// [`Storage::syncs_every_commit`]. Read once, from the open's config.
     syncs_every_commit: bool,
+    /// [`StorageOptions::acknowledged_in_journal`].
+    acknowledged_in_journal: bool,
     stable_seq: Arc<AtomicI64>,
     /// The store holds a replica-set configuration (`local.system.replset`):
     /// it is a set member's, and takes stable checkpoints and moves
@@ -10328,6 +10335,7 @@ impl Storage {
             member,
             truncate_point: Arc::default(),
             syncs_every_commit: !in_memory && config.contains("transaction_sync=(enabled=true"),
+            acknowledged_in_journal: opts.acknowledged_in_journal,
             checkpoint_stop: Arc::new(AtomicBool::new(false)),
             checkpoint_requested,
             checkpoint_join: Mutex::new(None),
@@ -12306,7 +12314,7 @@ impl Storage {
     }
 
     pub fn syncs_every_commit(&self) -> bool {
-        self.syncs_every_commit
+        self.syncs_every_commit || self.acknowledged_in_journal
     }
 
     /// Find `local.replset.oplogTruncateAfterPoint`'s document, for the

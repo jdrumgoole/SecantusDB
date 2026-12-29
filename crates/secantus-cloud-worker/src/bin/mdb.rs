@@ -25,7 +25,7 @@ fn main() -> ExitCode {
             .unix_listener(start.listener)
             .preallocate_log(false)
             .cache_size(start.cache_size)
-            .sync_on_commit(true)
+            .journal_every_write(true)
             .test_commands(false)
             .diagnostic_data(false)
             .start()

@@ -26,7 +26,7 @@ mod segment;
 mod store;
 mod volume;
 
-pub use clean::{clean, delete};
+pub use clean::{clean, delete, Cleaned};
 pub use error::{Error, Result};
 pub use proxy::{serve, Serving, SocketStore};
 pub use s3::{S3Config, S3Store};

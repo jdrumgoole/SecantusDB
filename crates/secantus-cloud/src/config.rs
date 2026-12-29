@@ -53,7 +53,7 @@ OPTIONS:
     --max-connections N      The most connections logged in to one database
                              (default 500)
     --keep-history-days N    How far back a database can be branched
-                             (default 7)
+                             (default 1)
     --open-timeout-seconds S How long a store may take to open (default 60)
     --shutdown-grace-seconds S  How long requests in flight have at shutdown
                              (default 5)
@@ -143,7 +143,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 256_u32);
     let (mut worker_memory_mb, mut worker_processors) = (1024, None);
     let (mut max_connections, mut worker_disk_mb) = (500, 4096);
-    let mut keep_days: u32 = 7;
+    let mut keep_days: u32 = 1;
     let mut idle = Duration::from_secs(60);
     let mut open_timeout = Duration::from_secs(60);
     let mut shutdown_grace = Duration::from_secs(5);

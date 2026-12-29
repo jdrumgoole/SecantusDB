@@ -14,8 +14,8 @@ use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use secantus_storage::Files;
 use secantus_volume::{
@@ -96,6 +96,51 @@ fn store(address: &str) -> Result<Arc<dyn ObjectStore>, Error> {
 struct Awake {
     server: Box<dyn Server>,
     volume: Arc<Volume>,
+    tidying: Tidying,
+}
+
+/// Between looks at whether an awake database's segments are to be tidied.
+const TIDY_LOOK: Duration = Duration::from_secs(60);
+/// Segments written since they last were, for them to be.
+const TIDY_EVERY: u64 = 512;
+
+/// Set once the database closes. Locked while its segments are tidied.
+struct Tidying(Arc<Mutex<bool>>);
+
+impl Tidying {
+    /// A database that never sleeps is not tidied by its close, and one
+    /// current byte keeps a segment whose every other byte is old.
+    fn begin(volume: &Arc<Volume>) -> std::io::Result<Tidying> {
+        let closing = Arc::new(Mutex::new(false));
+        let (volume, held) = (Arc::downgrade(volume), closing.clone());
+        std::thread::Builder::new()
+            .name("volume-tidy".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let mut tidied = 0;
+                loop {
+                    std::thread::sleep(TIDY_LOOK);
+                    let closing = held.lock().unwrap_or_else(|e| e.into_inner());
+                    let (false, Some(volume)) = (*closing, volume.upgrade()) else {
+                        return;
+                    };
+                    if volume.stats().segments_written < tidied + TIDY_EVERY {
+                        continue;
+                    }
+                    // A volume that fails says so to the next commit as well.
+                    if let Err(e) = volume.rewrite() {
+                        eprintln!("tidying the volume: {e}");
+                        return;
+                    }
+                    tidied = volume.stats().segments_written;
+                }
+            })?;
+        Ok(Tidying(closing))
+    }
+
+    fn end(self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
 }
 
 fn refusal(error: impl ToString, fenced: bool) -> Value {
@@ -110,8 +155,13 @@ impl Awake {
     /// Close the store, then the volume: every write of the first is in the
     /// second, and durable, once this has answered.
     fn sleep(self) -> Result<u64, Error> {
-        let Awake { server, volume } = self;
+        let Awake {
+            server,
+            volume,
+            tidying,
+        } = self;
         drop(server);
+        tidying.end();
         // Nothing else uses the volume now, and nobody waits for it.
         volume.rewrite()?;
         volume.close()
@@ -410,5 +460,10 @@ fn open(
     })
     .map_err(|e| refusal(e, false))?;
     volume.set_lazy(false);
-    Ok(Awake { server, volume })
+    let tidying = Tidying::begin(&volume).map_err(|e| refusal(format!("a thread: {e}"), false))?;
+    Ok(Awake {
+        server,
+        volume,
+        tidying,
+    })
 }

@@ -6,7 +6,7 @@
 //! throughout. The map holds an entry from the moment a wake is asked for
 //! until the store is closed again, so two workers never open one volume.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,8 +38,12 @@ const OTHERS_RECHECK: Duration = Duration::from_millis(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Between two looks at an idle database that holds a cursor or transaction.
 const BUSY_RECHECK: Duration = Duration::from_secs(1);
-/// Segments between two looks for history to delete.
-const CLEAN_EVERY: u64 = 512;
+/// Between looks for history to delete.
+const CLEAN_LOOK: Duration = Duration::from_secs(5);
+/// The least time between two looks at the history of one database.
+const CLEAN_LEAST: Duration = Duration::from_secs(10);
+/// Databases whose history is deleted at once.
+const CLEANED_AT_ONCE: usize = 4;
 /// Between looks at what an awake database has on this host's disk.
 const DISK_LOOK: Duration = Duration::from_secs(2);
 /// Databases share this many locks on their records.
@@ -103,8 +107,6 @@ pub struct Instance {
     commands: mpsc::UnboundedSender<Command>,
     socket: std::sync::OnceLock<std::path::PathBuf>,
     cache_dir: std::sync::OnceLock<std::path::PathBuf>,
-    /// The last segment when it was woken, or 0.
-    head: AtomicU64,
     times: std::sync::OnceLock<WakeTimes>,
     replied: AtomicBool,
     /// Chosen to make room, by the wake that is waiting for it.
@@ -201,6 +203,8 @@ pub struct Manager {
     /// asleep or not.
     seats: Mutex<HashMap<DbId, usize>>,
     changing: [tokio::sync::Mutex<()>; CHANGES_AT_ONCE],
+    /// Those whose history is being deleted.
+    cleaning: watch::Sender<HashSet<DbId>>,
     slots: Arc<Semaphore>,
     stopping: AtomicBool,
     clock: Instant,
@@ -271,6 +275,7 @@ impl Manager {
             awake: Mutex::default(),
             seats: Mutex::default(),
             changing: std::array::from_fn(|_| tokio::sync::Mutex::default()),
+            cleaning: watch::Sender::default(),
             stopping: AtomicBool::new(false),
             clock: Instant::now(),
             wakes: Mutex::default(),
@@ -310,7 +315,9 @@ impl Manager {
             return Ok(None);
         }
         if let Some(record) = self.volumes.get(id).await? {
-            self.catalogue.learn(vec![record]).await?;
+            self.catalogue
+                .learn(vec![record], self.history_due())
+                .await?;
         }
         Ok(self.catalogue.get(id)?)
     }
@@ -425,7 +432,6 @@ impl Manager {
                             commands,
                             socket: Default::default(),
                             cache_dir: Default::default(),
-                            head: AtomicU64::new(0),
                             times: Default::default(),
                             replied: AtomicBool::new(false),
                             evicting: AtomicBool::new(false),
@@ -608,7 +614,6 @@ impl Manager {
                     if let Err(e) = self.catalogue.set_head(&instance.id, head).await {
                         self.trouble(&instance.id, e);
                     }
-                    self.clean_sometimes(instance, head);
                 }
                 // The store is closed, so another worker may open it now.
                 self.gone(instance, None);
@@ -672,27 +677,102 @@ impl Manager {
         }
     }
 
-    /// Every so many segments, give up the history older than is kept.
-    fn clean_sometimes(&self, instance: &Instance, head: u64) {
-        let before = instance.head.load(Ordering::Relaxed);
-        if head / CLEAN_EVERY == before / CLEAN_EVERY {
-            return;
-        }
-        let keep = self.config.keep_history.as_millis() as i64;
-        let until = u64::try_from(crate::config::now_ms() - keep).unwrap_or(0);
-        let (catalogue, volumes) = (self.catalogue.clone(), self.volumes.clone());
-        let id = instance.id.clone();
-        tokio::spawn(async move {
-            let record = match catalogue.get(&id) {
-                Ok(Some(record)) if !record.deleting => record,
-                Ok(_) => return,
-                Err(e) => return log::error!("database {id}: {e}"),
-            };
-            match volumes.clean(&record.volume, until).await {
-                Ok(gone) => log::info!("database {id}: {gone} objects of old history deleted"),
-                Err(e) => log::error!("database {id}: its old history is not deleted: {e}"),
+    /// When history that begins now may go.
+    pub fn history_due(&self) -> u64 {
+        self.in_ms(self.config.keep_history)
+    }
+
+    fn in_ms(&self, later: Duration) -> u64 {
+        u64::try_from(crate::config::now_ms()).unwrap_or(0) + later.as_millis() as u64
+    }
+
+    /// Give up the history of every database once it is older than is kept,
+    /// whether the database sleeps or not. Never returns.
+    pub async fn clean(self: Arc<Self>) {
+        let mut at_work = tokio::task::JoinSet::new();
+        loop {
+            if let Err(e) = self.catalogue.settle().await {
+                log::error!("when history is due is not on the disk: {e}");
             }
-        });
+            let now = self.in_ms(Duration::ZERO);
+            let due = match self.catalogue.due(now, 2 * CLEANED_AT_ONCE) {
+                Ok(due) => due,
+                Err(e) => {
+                    log::error!("whose history is to be deleted: {e}");
+                    Vec::new()
+                }
+            };
+            for id in due {
+                if at_work.len() < CLEANED_AT_ONCE && !self.cleaning.borrow().contains(&id) {
+                    self.cleaning.send_modify(|all| {
+                        all.insert(id.clone());
+                    });
+                    at_work.spawn(self.clone().clean_one(id));
+                }
+            }
+            tokio::select! {
+                Some(ended) = at_work.join_next() => {
+                    if let Err(e) = ended {
+                        log::error!("deleting old history failed: {e}");
+                    }
+                }
+                _ = tokio::time::sleep(CLEAN_LOOK) => {}
+            }
+        }
+    }
+
+    async fn clean_one(self: Arc<Self>, id: DbId) {
+        /// Says that the work on a database is over however it ends.
+        struct Over<'a>(&'a Manager, &'a DbId);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.cleaning.send_modify(|all| {
+                    all.remove(self.1);
+                });
+            }
+        }
+        let _over = Over(&self, &id);
+        if let Err(e) = self.try_clean(&id).await {
+            log::error!("database {id}: its old history is not deleted: {e}");
+            tokio::time::sleep(CLEAN_LOOK).await;
+        }
+    }
+
+    async fn try_clean(&self, id: &DbId) -> Result<(), StoreError> {
+        let keep = self.config.keep_history;
+        // Set before anything can fail, and before looking whether it is
+        // awake: a wake from here on says that there may be more.
+        let next = self.in_ms((keep / 8).max(CLEAN_LEAST));
+        self.catalogue.put_off(id, next).await?;
+        let awake = self.find(id).is_some();
+        let Some(record) = self.catalogue.get(id)?.filter(|r| !r.deleting) else {
+            return Ok(());
+        };
+        let until = self
+            .in_ms(Duration::ZERO)
+            .saturating_sub(keep.as_millis() as u64);
+        let done = self.volumes.clean(&record.volume, until).await?;
+        if done.removed > 0 {
+            log::info!(
+                "database {id}: {} objects of old history deleted",
+                done.removed
+            );
+        }
+        if !awake && !done.more {
+            self.catalogue.no_history(id).await?;
+        }
+        Ok(())
+    }
+
+    /// Wait until nothing is deleting the history of `id`. No one begins to
+    /// once its record says that it is being deleted.
+    pub async fn cleaned(&self, id: &DbId) {
+        // An error says that the sender is gone, which this has.
+        let _ = self
+            .cleaning
+            .subscribe()
+            .wait_for(|all| !all.contains(id))
+            .await;
     }
 
     fn gone(&self, instance: &Instance, error: Option<WakeError>) {
@@ -767,9 +847,6 @@ impl Manager {
             open_ms: ms(total - handoff),
             first_reply_ms: 0.0,
         };
-        instance
-            .head
-            .store(reply.head.unwrap_or(0), Ordering::Relaxed);
         instance.socket.set(socket).expect("set once");
         instance.cache_dir.set(cache_dir).expect("set once");
         instance.times.set(times).expect("set once");
@@ -783,7 +860,11 @@ impl Manager {
         );
         let (catalogue, id) = (self.catalogue.clone(), id.clone());
         let us = total.as_micros() as u64;
+        let due = self.history_due();
         tokio::spawn(async move {
+            if let Err(e) = catalogue.woken(&id, due).await {
+                log::error!("database {id}: when to delete its history is not recorded: {e}");
+            }
             if let Err(e) = catalogue.set_last_wake(&id, us).await {
                 log::error!("database {id}: its wake time is not recorded: {e}");
             }

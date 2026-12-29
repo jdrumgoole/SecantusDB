@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::index::{decode_leaf, Loc, State};
-use crate::segment::{header, Op, HEADER};
+use crate::segment::{header, Op, Place, HEADER};
 use crate::store::ObjectStore;
 use crate::volume::{
     branches, floor, floor_key, index_key, key_number, meta, meta_key, segment_key, Volume,
@@ -121,13 +121,23 @@ fn remove(store: &dyn ObjectStore, keys: &[String]) -> Result<()> {
     })
 }
 
+/// What [`clean`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cleaned {
+    /// How many objects went.
+    pub removed: u64,
+    /// Whether moments later than the earliest kept are kept as well: there
+    /// is then more to remove once they are old.
+    pub more: bool,
+}
+
 /// Remove what only moments before `before_ms` (milliseconds since 1970) need
-/// and no branch does. Returns how many objects went.
+/// and no branch does.
 ///
 /// Safe while the volume is open elsewhere: what is open refers to what the
 /// newest index does and to segments after it. Those moments are then gone:
 /// branching at one is refused.
-pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u64> {
+pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<Cleaned> {
     let base = meta(store, volume)?.parent.map_or(0, |(_, at)| at);
     // The last moment to give up is one that has an index: from it on, every
     // state is what that index names and the segments after it.
@@ -143,8 +153,12 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u6
             }
         }
     }
-    let Some(keep_from) = keep_from.filter(|n| *n > floor(store, volume).unwrap_or(0)) else {
-        return Ok(0);
+    let segments = format!("{volume}/seg/");
+    let last = segment_key(volume, keep_from.unwrap_or(base));
+    let more = !store.list(&segments, Some(&last), 1)?.is_empty();
+    let kept = floor(store, volume)?;
+    let Some(keep_from) = keep_from.filter(|n| *n > kept) else {
+        return Ok(Cleaned { removed: 0, more });
     };
     // First say that earlier moments are going, then look who still needs
     // one. A branch being made does it the other way round, so one of the
@@ -163,7 +177,7 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u6
         needs.segments.extend(index.unwrap_or(base) + 1..=at);
     }
     let mut gone = Vec::new();
-    for key in all(store, &format!("{volume}/seg/"))? {
+    for key in all(store, &segments)? {
         let n = key_number(&key)?;
         if n > keep_from {
             break;
@@ -178,7 +192,10 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u6
         }
     }
     remove(store, &gone)?;
-    Ok(gone.len() as u64)
+    Ok(Cleaned {
+        removed: gone.len() as u64,
+        more,
+    })
 }
 
 /// Remove a volume that nobody has open and that has no branches. If it is
@@ -246,7 +263,7 @@ impl Volume {
                 file,
                 offset,
                 len,
-                at: 0,
+                place: Place::default(),
             },
             Some(&bytes),
             |state| {

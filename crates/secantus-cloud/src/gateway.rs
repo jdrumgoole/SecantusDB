@@ -229,6 +229,7 @@ impl Gateway {
             |m| &m.counters.postgresql_connections,
             pg::serve,
         )));
+        tasks.push(tokio::spawn(shared.manager.clone().clean()));
         tasks.push(tokio::spawn(api::listen(shared.clone(), api)));
         Ok(Gateway {
             shared,
@@ -279,7 +280,11 @@ async fn recover(shared: Arc<Shared>) {
     let started = std::time::Instant::now();
     let manager = &shared.manager;
     loop {
-        match manager.volumes.recover(&manager.catalogue).await {
+        match manager
+            .volumes
+            .recover(&manager.catalogue, manager.history_due())
+            .await
+        {
             Ok(0) => return,
             Ok(found) => {
                 let took = started.elapsed().as_secs_f64();

@@ -27,3 +27,9 @@ copying anything. The design is in `tasks/plan-agent-cloud.md`.
 - A server started on another's storage serves at once and learns its databases
   in the background.
 - `docs/cloud.md`: how to run it.
+- What a database puts into the store is compressed (zstd, in frames of up to
+  128 KB, each with a checksum), and a MongoDB write is one object there, where
+  it was two.
+- History older than `--keep-history-days` (one day unless told otherwise) is
+  deleted from databases that are asleep and from those that never sleep. It
+  was looked for only when a database went to sleep, after every 512 segments.
