@@ -29398,7 +29398,9 @@ fn reconcile_idents(session: &Session) -> Result<()> {
         }
     }
     for uri in orphans {
-        session.drop_table(&uri, None)?;
+        // `force`: a drop is several records of WiredTiger's log, and a kill
+        // between them left this one without its file.
+        session.drop_table(&uri, Some("force=true"))?;
     }
     Ok(())
 }

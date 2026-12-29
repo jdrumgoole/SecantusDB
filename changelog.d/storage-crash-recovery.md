@@ -17,6 +17,9 @@
   every one of their files open until the next (one a minute); past a few
   hundred, a checkpoint is now taken for them.
 - A store killed (or copied while in use) just after a collection or index was
-  dropped could refuse to open: the dropped table was
-  gone before the drop was part of what recovery goes back to. It now stays
-  until then (`a_dropped_table_outlives_the_moment_a_crash_goes_back_to`).
+  dropped could refuse to open: the dropped table was gone before the drop was
+  part of what recovery goes back to. It now stays until then
+  (`a_dropped_table_outlives_the_moment_a_crash_goes_back_to`).
+- A store killed while a collection's or an index's table was being made or
+  dropped could refuse to open with "No such file or directory"
+  (`a_store_whose_log_ends_within_a_table_made_or_dropped_opens`).
