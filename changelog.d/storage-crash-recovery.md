@@ -1,4 +1,4 @@
-### Storage: an unclean open no longer reads the whole store, and three recovery fixes
+### Storage: an unclean open no longer reads the whole store, and four recovery fixes
 
 A store opened on files of the caller's own (`StorageOptions::files`, as the
 agent cloud's workers do) keeps each collection's sizes with the transactions
@@ -24,3 +24,7 @@ database was in use, no longer counts every document and index entry again.
   replays the oplog.
 - An aborted or interrupted index build left its entries in the collection's
   `indexSizes`.
+- A store killed (or copied while in use, as a branch is) just after a
+  collection or index was dropped could refuse to open: the dropped table was
+  gone before the drop was part of what recovery goes back to. It now stays
+  until then (`a_dropped_table_outlives_the_moment_a_crash_goes_back_to`).
