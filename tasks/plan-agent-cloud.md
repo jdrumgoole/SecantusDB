@@ -58,11 +58,13 @@ as fd 3, in a directory only the two can read, and exchanges one JSON object
 per line:
 
     -> {"op":"open","database":"<id>","store":"unix:///.../s.sock",
-        "volume":"<id>","cache_dir":"/...","listen":"/.../w.sock","cache_mb":256,
+        "volume":"<id>","cache_dir":"/...","listen":"/.../w.sock","cache_mb":256,"memory_mb":1024,
         "head":n}                       head: where the volume ends, if known
     <- {"ok":true,"ms":12.3}            the socket is listening
     -> {"op":"status"}
-    <- {"ok":true,"cursors":n,"transactions":n}
+    <- {"ok":true,"cursors":n,"transactions":n,"pid":n}
+    -> {"op":"copy","dir":"/..."}       with descriptors: see below
+    <- {"ok":true}
     -> {"op":"sleep"}
     <- {"ok":true,"head":n}             store closed cleanly, all of it durable; exits 0
     <- {"ok":false,"error":"...","fenced":bool}
@@ -73,12 +75,28 @@ has done everything that does not depend on which database it will be given
 (`secantus_mdb::prepare`, `secantus_pg::prepare`): it has served a small store of
 its own and removed it, and learned from the host what it will not be able to
 ask once confined, such as the host's locales. It must come out of that with one
-thread, or it refuses to confine itself. It binds `listen` before it opens the
+thread, or it refuses to confine itself.
+
+**All but the first of an engine's workers are copies.** Getting ready takes most
+of a second of processor time and, for PostgreSQL, 170 MB, so the gateway has it
+done once per engine, by a worker it never gives a database. `copy` makes another
+from it by `fork`, in about a millisecond; the two share memory until either
+writes to it. With the request come the copy's own control socket and the
+`cgroup.procs` files by which it enters its control group. Forked twice, the copy
+is the gateway's child (a `PR_SET_CHILD_SUBREAPER`), which waits for it as for one
+it started. It must not share what identifies a process: `just_forked` in both
+servers draws new `ObjectId` values and process ids. A worker with a database
+can start no process at all (seccomp).
+
+A worker binds `listen` before it opens the
 store, so a client connected early waits instead of being refused. A database sleeps only when a
 `status` says 0 cursors and 0 transactions and nothing has arrived since, so
 both counts must include whatever a client could come back for on another
-connection. `cache_mb` is a ceiling, by default mongod's own least, 256. A single
-transaction that does not fit in it is refused; PostgreSQL would take it.
+connection. `cache_mb` is a ceiling, by default mongod's own least, 256. For
+PostgreSQL, which has no limit on what one transaction writes, the cache grows for
+one that needs it and is given back when it ends. It takes about 2 KB a row and
+four times its data, and one that would take more than `memory_mb` less 192 is
+refused.
 
 EOF on the control socket means the gateway died, and the store it served with
 it: the worker exits at once, having acknowledged nothing that is not durable.

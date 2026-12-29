@@ -33,6 +33,7 @@ pub enum Request<'a> {
         cache_dir: &'a Path,
         listen: &'a Path,
         cache_mb: u32,
+        memory_mb: u32,
         /// Where the volume ends, if this host knows.
         #[serde(skip_serializing_if = "Option::is_none")]
         head: Option<u64>,

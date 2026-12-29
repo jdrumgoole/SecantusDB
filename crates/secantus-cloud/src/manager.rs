@@ -635,6 +635,7 @@ impl Manager {
                     cache_dir: &cache_dir,
                     listen: &socket,
                     cache_mb: self.config.cache_mb,
+                    memory_mb: self.config.worker_memory_mb,
                     head,
                 },
                 self.config.open_timeout,

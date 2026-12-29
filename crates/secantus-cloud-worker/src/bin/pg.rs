@@ -28,6 +28,7 @@ fn main() -> ExitCode {
             .unix_listener(start.listener)
             .preallocate_log(false)
             .cache_size(start.cache_size)
+            .transaction_memory(start.transaction_memory)
             .trust_unknown_users(true)
             .start()
             .map(|s| Box::new(Pg { _server: s }) as Box<dyn Server>)
