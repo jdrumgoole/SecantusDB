@@ -1734,22 +1734,30 @@ mod tests {
         "sortBy": { "_id": 1 }, "output": { "r": { "$rank": {} } } } };
         let densify =
             doc! { "$densify": { "field": "n", "range": { "step": 1, "bounds": "full" } } };
-        let mut piped = stages(vec![densify.clone(), rank.clone()]);
-        assert!(needs_sort_metadata(&piped));
-        rewrite_sort_metadata(&mut piped, || None);
         let key = format!("${SORT_KEY}");
-        assert_eq!(
-            piped,
-            stages(vec![
-                doc! { "$_secantusSortKey": { "into": SORT_KEY, "by": { "n": 1 } } },
-                densify,
-                doc! { "$set": { NO_SORT_KEY: { "$cond": [
-                    { "$eq": [{ "$type": key }, "missing"] }, true, "$$REMOVE",
-                ] } } },
-                rank,
-                doc! { "$unset": [SORT_KEY] },
-            ])
-        );
+        // Where the query layer runs its `$sort`; the documents have the empty
+        // key behind any other (measured 8.2.11, 2026-12-29).
+        let first = |sorted| match sorted {
+            Some(by) => doc! { "$_secantusSortKey": { "into": SORT_KEY, "by": by } },
+            None => doc! { "$set": { SORT_KEY: { "$literal": [] } } },
+        };
+        for sorted in [Some(doc! { "n": 1 }), None] {
+            let mut piped = stages(vec![densify.clone(), rank.clone()]);
+            assert!(needs_sort_metadata(&piped));
+            rewrite_sort_metadata(&mut piped, || sorted.clone());
+            assert_eq!(
+                piped,
+                stages(vec![
+                    first(sorted),
+                    densify.clone(),
+                    doc! { "$set": { NO_SORT_KEY: { "$cond": [
+                        { "$eq": [{ "$type": &key }, "missing"] }, true, "$$REMOVE",
+                    ] } } },
+                    rank.clone(),
+                    doc! { "$unset": [SORT_KEY] },
+                ])
+            );
+        }
     }
 
     /// The documents a `$unionWith` adds have no sort key when a rank

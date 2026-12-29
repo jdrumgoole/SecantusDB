@@ -155,7 +155,7 @@ impl VectorField {
         };
         [Element::Float32, Element::Int8, Element::Bit]
             .into_iter()
-            .filter(|e| *e != Element::Bit || self.dimensions % 8 == 0)
+            .filter(|e| *e != Element::Bit || self.dimensions.is_multiple_of(8))
             .filter_map(|e| {
                 Some(VectorIndex {
                     field: self.path.clone(),
