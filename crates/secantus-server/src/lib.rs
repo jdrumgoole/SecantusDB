@@ -38,6 +38,7 @@ pub use transport::{UnixSocketError, UnixSocketOptions};
 
 use bson::{doc, Bson, Document};
 use secantus_commands::logbuf::{LogBuffer, LogEntry};
+use secantus_commands::supervise::supervise;
 use secantus_commands::{
     dispatch, CommandContext, ConnectionAuth, ConnectionKiller, CursorRegistry, PendingBatch,
     Storage,
@@ -358,7 +359,9 @@ impl RunningServer {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.accept_wake.wake();
         if let Some(handle) = self.accept.take() {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!("the accept loop panicked");
+            }
         }
         // Nothing listens now: the Unix socket's file goes, as mongod's does.
         drop(
@@ -850,14 +853,17 @@ pub fn bind(
     let ftdc_guard = ConnGuard::new(shared.active.clone());
     let ftdc_shared = shared.clone();
     thread::spawn(move || {
-        ftdc_loop(ftdc_shared);
+        supervise("FTDC", || ftdc_loop(&ftdc_shared));
+        drop(ftdc_shared);
         drop(ftdc_guard);
     });
 
     let step = Instant::now();
     let accept_shared = shared.clone();
     start_periodic_jobs(&shared);
-    let accept = thread::spawn(move || accept_loop(listeners, accept_shared));
+    let accept = thread::spawn(move || {
+        supervise("accept", || accept_loop(&listeners, &accept_shared));
+    });
     times.start_up_transport_layer = step.elapsed();
     // mongod ends its start with a summary of each step's time (RM-305).
     times.total = start_of_start.elapsed();
@@ -1065,7 +1071,7 @@ fn step_up_collections(
 /// are read on every wake: a changed period moves the next sample to its
 /// own next boundary, and while sampling is off the boundaries pass with no
 /// sample taken (mongod's `FTDCController::doLoop`).
-fn ftdc_loop(shared: Arc<Shared>) {
+fn ftdc_loop(shared: &Arc<Shared>) {
     use secantus_commands::ftdc::{next_boundary, schedule};
     let now_ms = || bson::DateTime::now().timestamp_millis();
     let auth = Arc::new(Mutex::new(ConnectionAuth::new()));
@@ -1080,7 +1086,7 @@ fn ftdc_loop(shared: Arc<Shared>) {
         let now = now_ms();
         if now >= next {
             if enabled {
-                let mut ctx = make_context(0, &shared, &auth, &None);
+                let mut ctx = make_context(0, shared, &auth, &None);
                 shared.ftdc.collect(&mut ctx);
             }
             next = next_boundary(now_ms(), period);
@@ -1287,19 +1293,22 @@ fn spawn_periodic_job(
     // the job holds the storage until it exits.
     let guard = ConnGuard::new(shared.active.clone());
     let shared = shared.clone();
+    let job = name.to_string();
     let spawned = thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            let mut next = Instant::now() + period(&shared);
-            while !shared.stop.load(Ordering::SeqCst) {
-                let now = Instant::now();
-                if now < next {
-                    thread::sleep((next - now).min(JOB_POLL));
-                    continue;
+            supervise(&job, || {
+                let mut next = Instant::now() + period(&shared);
+                while !shared.stop.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now < next {
+                        thread::sleep((next - now).min(JOB_POLL));
+                        continue;
+                    }
+                    run(&shared);
+                    next = Instant::now() + period(&shared);
                 }
-                run(&shared);
-                next = Instant::now() + period(&shared);
-            }
+            });
             drop(shared);
             drop(guard);
         });
@@ -1430,7 +1439,7 @@ fn start_periodic_jobs(shared: &Arc<Shared>) {
     );
 }
 
-fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
+fn accept_loop(listeners: &[Listener], shared: &Arc<Shared>) {
     use secantus_commands::failpoints::{HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT};
     let pause = |name: &str| {
         if let Some(failpoints) = &shared.failpoints {
@@ -1537,7 +1546,7 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
         // moment it arrives; this waits on their descriptors the same way,
         // waking for `stop`.
         if idle {
-            transport::wait_for_connection(&listeners, &shared.accept_wake, ACCEPT_WAIT);
+            transport::wait_for_connection(listeners, &shared.accept_wake, ACCEPT_WAIT);
         }
     }
 }

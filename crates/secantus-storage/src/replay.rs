@@ -301,6 +301,7 @@ fn apply_entry_with(storage: &Storage, entry: &Document, strict: bool) -> Result
             let mut buf = Vec::new();
             secantus_core::bsondoc::write(o, &mut buf)
                 .map_err(|e| StorageError::Bson(e.to_string()))?;
+            let _split = storage.replayed_row_split(&db, &coll, &buf)?;
             if strict {
                 storage.insert_one(&db, &coll, &buf)?;
             } else {
@@ -338,6 +339,12 @@ fn apply_entry_with(storage: &Storage, entry: &Document, strict: bool) -> Result
                     .map_err(|_| StorageError::Internal("replay: diff apply fell back".into()))?
             } else {
                 o.clone() // full-document replacement
+            };
+            let _split = {
+                let mut buf = Vec::new();
+                secantus_core::bsondoc::write(&post, &mut buf)
+                    .map_err(|e| StorageError::Bson(e.to_string()))?;
+                storage.replayed_row_split(&db, &coll, &buf)?
             };
             storage.update_matching(
                 &db,
@@ -465,6 +472,25 @@ fn within_bound(entry: &Document, up_to_ts: Option<Timestamp>, up_to_wall_ms: Op
     true
 }
 
+/// Apply `entry`'s operations in order with `apply`, which says whether an
+/// operation changed anything, and count those that did. Every replay of the
+/// oplog goes through here -- a restore, an archive's and a crash recovery --
+/// because an operation cannot be replayed alone: whether an update keeps its
+/// row's tuple header is for the whole entry to say (RP-2125, #3849).
+pub(crate) fn replay_ops(
+    entry: &Document,
+    mut apply: impl FnMut(&Document) -> Result<bool>,
+) -> Result<u64> {
+    let ops = crate::oplog_entry::unwind(entry);
+    let _replaying = crate::tuple_headers::Replaying::begin();
+    let _scope = crate::tuple_headers::EntryScope::begin(&ops);
+    let mut applied = 0;
+    for op in &ops {
+        applied += u64::from(apply(op)?);
+    }
+    Ok(applied)
+}
+
 /// Replay `source`'s oplog into `target` (which must have oplog emission
 /// disabled), stopping before the first entry past the target time. When `carry`
 /// is set, the in-bound rows are also collected (verbatim) for the caller to
@@ -498,11 +524,7 @@ fn replay(
             if carry {
                 carried.push((*seq, entry.clone()));
             }
-            for op in crate::oplog_entry::unwind(&entry) {
-                if apply_entry(target, &op)? {
-                    stats.ops_applied += 1;
-                }
-            }
+            stats.ops_applied += replay_ops(&entry, |op| apply_entry(target, op))?;
         }
         start = batch[batch.len() - 1].0 + 1;
     }
@@ -531,13 +553,7 @@ pub fn replay_entries(
         if carry {
             carried.push((*seq, entry.clone()));
         }
-        let ops = crate::oplog_entry::unwind(entry);
-        let _scope = crate::tuple_headers::EntryScope::begin(&ops);
-        for op in ops {
-            if apply_entry(target, &op)? {
-                stats.ops_applied += 1;
-            }
-        }
+        stats.ops_applied += replay_ops(entry, |op| apply_entry(target, op))?;
     }
     Ok((stats, carried))
 }

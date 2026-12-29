@@ -36,6 +36,7 @@ pub use secantus_core::bsondoc;
 pub use secantus_core::query::bson_value_repr;
 pub use secantus_core::vars;
 
+pub use secantus_core::supervise;
 pub mod accepted;
 pub mod admin;
 pub mod admission;
@@ -3451,7 +3452,7 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
         return Ok(());
     }
     match require_login(name, ctx)? {
-        Some(az) => authz::check(name, doc, &ctx.db_name, ctx, &az),
+        Some(az) => authz::check(name, doc, &ctx.db_name, &az),
         None => Ok(()),
     }
 }

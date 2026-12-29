@@ -13,7 +13,7 @@ use bson::{Bson, Document};
 use crate::authz_pipeline::{self as pipe, any_normal, ns, Need};
 use crate::privileges::{Privilege, Resource};
 use crate::rbac::Authz;
-use crate::{CommandContext, CommandError};
+use crate::CommandError;
 
 /// mongod's refusal: the database and the command, not what was missing.
 pub(crate) fn unauthorized(db: &str, doc: &Document) -> CommandError {
@@ -140,13 +140,7 @@ fn named_roles(arg: Option<&Bson>, db: &str) -> Option<Vec<(String, String)>> {
 
 /// Refuse `name` unless the connection's privileges cover what mongod
 /// checks for it. `db` is the command's database.
-pub(crate) fn check(
-    name: &str,
-    doc: &Document,
-    db: &str,
-    ctx: &CommandContext,
-    az: &Authz,
-) -> Result<(), CommandError> {
+pub(crate) fn check(name: &str, doc: &Document, db: &str, az: &Authz) -> Result<(), CommandError> {
     let mut c = Check {
         az,
         db,
@@ -217,7 +211,7 @@ pub(crate) fn check(
         "explain" => {
             if let Some(Bson::Document(inner)) = doc.get("explain") {
                 let inner_name = crate::command_name(inner);
-                return check(inner_name, inner, db, ctx, az);
+                return check(inner_name, inner, db, az);
             }
         }
 

@@ -56,6 +56,7 @@ use secantus_wt::{Connection, Cursor, RollbackReason, Session};
 
 /// The literal BSON decoder, for the crates that depend on this one.
 pub use secantus_core::bsondoc;
+pub use secantus_core::supervise;
 pub use secantus_core::vars;
 
 mod auto_compact;
@@ -8051,6 +8052,14 @@ fn signal_oplog_prune(ctx: &PruneCtx) {
     ctx.wake_cv.notify_one();
 }
 
+/// What a background thread that ended in a panic is, as an error.
+fn thread_panicked(panic: &(dyn std::any::Any + Send)) -> StorageError {
+    StorageError::Internal(format!(
+        "the thread panicked: {}",
+        supervise::message(panic)
+    ))
+}
+
 /// Background oplog pruner: runs [`prune_oplog_sweep`] whenever a write path
 /// signals the opportunistic cadence (and every `PRUNE_BACKSTOP_SECS` as a
 /// retention backstop), keeping the sweep — its k-way key merge, PITR
@@ -8062,29 +8071,31 @@ fn spawn_oplog_pruner(ctx: Arc<PruneCtx>) -> JoinHandle<()> {
     const PRUNE_BACKSTOP_SECS: u64 = 10;
     thread::Builder::new()
         .name("secantus-oplog-pruner".into())
-        .spawn(move || loop {
-            // Wait for a cadence signal, the backstop timeout, or stop; clear
-            // the flag under the lock either way. A timed-out wake with no
-            // signal is the retention backstop — the sweep runs regardless
-            // (it early-outs in one bounded read when there is nothing to do).
-            {
-                let guard = ctx.wake_flag.lock().unwrap_or_else(|e| e.into_inner());
-                let (mut guard, _timed_out) = ctx
-                    .wake_cv
-                    .wait_timeout_while(
-                        guard,
-                        std::time::Duration::from_secs(PRUNE_BACKSTOP_SECS),
-                        |due| !*due && !ctx.stop.load(Ordering::Acquire),
-                    )
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = false;
-            }
-            if ctx.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(e) = prune_oplog_sweep(&ctx, None) {
-                eprintln!("secantus-storage: background oplog prune failed: {e:?}");
-            }
+        .spawn(move || {
+            supervise::supervise("oplog pruner", || loop {
+                // Wait for a cadence signal, the backstop timeout, or stop; clear
+                // the flag under the lock either way. A timed-out wake with no
+                // signal is the retention backstop — the sweep runs regardless
+                // (it early-outs in one bounded read when there is nothing to do).
+                {
+                    let guard = ctx.wake_flag.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mut guard, _timed_out) = ctx
+                        .wake_cv
+                        .wait_timeout_while(
+                            guard,
+                            std::time::Duration::from_secs(PRUNE_BACKSTOP_SECS),
+                            |due| !*due && !ctx.stop.load(Ordering::Acquire),
+                        )
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = false;
+                }
+                if ctx.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(e) = prune_oplog_sweep(&ctx, None) {
+                    eprintln!("secantus-storage: background oplog prune failed: {e:?}");
+                }
+            })
         })
         .expect("spawn secantus-oplog-pruner")
 }
@@ -9148,6 +9159,22 @@ impl Storage {
         CatalogChange::begin(self as *const Storage as usize, colls)
     }
 
+    /// [`Self::close`] for the last holder of a shared store, as a server's
+    /// shutdown is: a thread that outlived the server's bounded drain still
+    /// uses the store, and closing WiredTiger under it would free what it is
+    /// using (#3813). The store is then left as a kill would leave it, for
+    /// the next open to recover, and the caller is told.
+    pub fn close_shared(storage: Arc<Storage>) -> Result<()> {
+        match Arc::try_unwrap(storage) {
+            Ok(storage) => storage.close(),
+            Err(storage) => Err(StorageError::Internal(format!(
+                "{} thread(s) outlived the shutdown and still use the store, so it was not \
+                 closed; the next open recovers it from its journal",
+                Arc::strong_count(&storage) - 1
+            ))),
+        }
+    }
+
     /// Close the store: stop the background threads, persist the size
     /// counters and take the final checkpoint. Answers the FIRST failure (each is
     /// also logged): a close-time write error is a durability signal, and a
@@ -9201,7 +9228,9 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = h.join();
+            if let Err(panic) = h.join() {
+                fail("the oplog pruner", thread_panicked(panic.as_ref()));
+            }
         }
         // Phase A': stop the periodic stable-checkpoint thread before any
         // teardown (it holds no locks between ticks, and the unpark ends its
@@ -9216,7 +9245,9 @@ impl Storage {
             .take()
         {
             h.thread().unpark();
-            let _ = h.join();
+            if let Err(panic) = h.join() {
+                fail("the checkpoint thread", thread_panicked(panic.as_ref()));
+            }
         }
         if let Some(h) = self
             .journal_join
@@ -9224,7 +9255,9 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = h.join();
+            if let Err(panic) = h.join() {
+                fail("the journal flusher", thread_panicked(panic.as_ref()));
+            }
         }
         if self.data_nonlogged {
             if let Err(e) = self.stable_checkpoint() {
@@ -11710,31 +11743,35 @@ impl Storage {
         let handle = thread::Builder::new()
             .name("secantus-journal".into())
             .spawn(move || {
-                let interval = std::time::Duration::from_millis(JOURNAL_COMMIT_INTERVAL_MS);
-                while !stop.load(Ordering::Acquire) {
-                    std::thread::sleep(interval);
-                    if point.paused.load(Ordering::Acquire) {
-                        continue;
+                supervise::supervise("journal flusher", || {
+                    let interval = std::time::Duration::from_millis(JOURNAL_COMMIT_INTERVAL_MS);
+                    while !stop.load(Ordering::Acquire) {
+                        std::thread::sleep(interval);
+                        if point.paused.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if point.standalone.load(Ordering::Acquire) {
+                            // A configuration may have come (`replSetInitiate`).
+                            refresh_member(&conn, &member, &point);
+                        }
+                        // The truncate point first, then the sync that makes it
+                        // durable with the entries it covers, as mongod's
+                        // journal flusher does (RM-736).
+                        if let Err(e) = refresh_truncate_point(&conn, &oplog, &oplog_uri, &point) {
+                            eprintln!(
+                                "secantus-storage: moving oplogTruncateAfterPoint failed: {e:?}"
+                            );
+                        }
+                        if let Err(e) = conn
+                            .open_session()
+                            .and_then(|s| s.log_flush(Some("sync=on")))
+                        {
+                            // A failed sync is a durability signal -- loud; the
+                            // next tick tries again.
+                            eprintln!("secantus-storage: periodic journal flush failed: {e:?}");
+                        }
                     }
-                    if point.standalone.load(Ordering::Acquire) {
-                        // A configuration may have come (`replSetInitiate`).
-                        refresh_member(&conn, &member, &point);
-                    }
-                    // The truncate point first, then the sync that makes it
-                    // durable with the entries it covers, as mongod's
-                    // journal flusher does (RM-736).
-                    if let Err(e) = refresh_truncate_point(&conn, &oplog, &oplog_uri, &point) {
-                        eprintln!("secantus-storage: moving oplogTruncateAfterPoint failed: {e:?}");
-                    }
-                    if let Err(e) = conn
-                        .open_session()
-                        .and_then(|s| s.log_flush(Some("sync=on")))
-                    {
-                        // A failed sync is a durability signal -- loud; the
-                        // next tick tries again.
-                        eprintln!("secantus-storage: periodic journal flush failed: {e:?}");
-                    }
-                }
+                })
             });
         match handle {
             Ok(h) => {
@@ -12539,7 +12576,6 @@ impl Storage {
     /// applies the oplog from its stable timestamp. Runs before the store
     /// serves.
     fn recover_from_oplog(&mut self) -> Result<()> {
-        let _replaying = tuple_headers::Replaying::begin();
         let floor = self.stable_seq.load(Ordering::Acquire);
         let was_enabled = self.enable_oplog;
         self.enable_oplog = false;
@@ -12585,36 +12621,33 @@ impl Storage {
                 // The replayed write commits at its entry's own timestamp.
                 REPLAY_TS.with(|c| c.set(if self.timestamped { ts } else { 0 }));
                 // One operation at a time: an `applyOps` entry (a batch, a
-                // transaction) holds several. Which rows' headers it writes
-                // is the entry's, not one op's (RP-2125).
-                let ops = oplog_entry::unwind(&entry);
-                let _scope = tuple_headers::EntryScope::begin(&ops);
-                for op in ops {
+                // transaction) holds several.
+                let mut unchanged = 0u64;
+                let changed = replay::replay_ops(&entry, |op| {
                     // The pre-image the write recorded: its document as it
                     // stands before the replay, as mongod's oplog application
                     // records one.
                     let before = if was_enabled {
-                        self.replayed_pre_image(&op)
+                        self.replayed_pre_image(op)?
                     } else {
-                        Ok(None)
+                        None
                     };
-                    let outcome = before.and_then(|before| {
-                        let retry_before = self.replayed_retry_pre_image(&op)?;
-                        let applied = self.apply_replay_entry_idempotent(&op)?;
-                        if let (true, Some(record)) = (applied, before) {
-                            self.write_pre_image_records_alone(&[record])?;
-                        }
-                        self.replay_session_state(&op, applied, retry_before)?;
-                        Ok(applied)
-                    });
-                    match outcome {
-                        Ok(true) => applied += 1,
-                        Ok(false) => skipped += 1,
-                        Err(e) => {
-                            REPLAY_TS.with(|c| c.set(0));
-                            self.enable_oplog = was_enabled;
-                            return Err(e);
-                        }
+                    let retry_before = self.replayed_retry_pre_image(op)?;
+                    let changed = self.apply_replay_entry_idempotent(op)?;
+                    if let (true, Some(record)) = (changed, before) {
+                        self.write_pre_image_records_alone(&[record])?;
+                    }
+                    self.replay_session_state(op, changed, retry_before)?;
+                    unchanged += u64::from(!changed);
+                    Ok(changed)
+                });
+                skipped += unchanged;
+                match changed {
+                    Ok(n) => applied += n,
+                    Err(e) => {
+                        REPLAY_TS.with(|c| c.set(0));
+                        self.enable_oplog = was_enabled;
+                        return Err(e);
                     }
                 }
                 // A transaction's commit leaves its session's row, as the
@@ -12648,6 +12681,31 @@ impl Storage {
         // Re-anchor so the next crash replays only its own gap (and the prune
         // clamp releases the window just replayed).
         self.stable_checkpoint()
+    }
+
+    /// The scope to write a replayed row in, `blob` as it is to be: one that
+    /// keeps its tuple header beside it when it has one and its collection is
+    /// a table of the PostgreSQL server's catalog, as that server wrote it. A
+    /// store opened as another server's and holding no headers follows none,
+    /// so the first one replayed into it turns that on.
+    fn replayed_row_split(
+        &self,
+        db: &str,
+        coll: &str,
+        blob: &[u8],
+    ) -> Result<Option<tuple_headers::Split>> {
+        if !tuple_headers::has_header(blob)
+            || self
+                .find_by_id(db, "__sql_catalog__", &Bson::String(coll.to_string()))?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let flags = self.conn.flags();
+        if flags & tuple_headers::KEEP == 0 {
+            self.conn.set_flags(flags | tuple_headers::KEEP);
+        }
+        Ok(Some(tuple_headers::Split::begin()))
     }
 
     /// The document a retryable `findAndModify`'s replayed entry changes, as
@@ -12933,95 +12991,99 @@ impl Storage {
                 .into(),
             )
             .spawn(move || {
-                let tick = std::time::Duration::from_millis(250);
-                let mut waited = std::time::Duration::ZERO;
-                let interval = std::time::Duration::from_secs(interval);
-                loop {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    // Parked, not slept: `close` unparks it, so a store's
-                    // close does not wait out the tick. A wakeup before the
-                    // tick is counted as the time it took.
-                    let napped = std::time::Instant::now();
-                    std::thread::park_timeout(tick);
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    waited += napped.elapsed();
-                    reap_drop_pending(&conn, &drop_pending);
-                    if timestamped {
-                        // Whether a configuration came (`replSetInitiate`).
-                        refresh_member(&conn, &member, &point);
-                        // The oldest timestamp trails the clock by the
-                        // snapshot window, not by a checkpoint interval.
-                        if let Err(e) = advance_timestamps(
-                            &conn,
-                            &oplog,
-                            &oplog_uri,
-                            member.load(Ordering::Acquire),
-                        ) {
-                            eprintln!(
-                                "secantus-storage: moving the stable timestamp failed: {e:?}"
-                            );
+                supervise::supervise("checkpoint", || {
+                    let tick = std::time::Duration::from_millis(250);
+                    let mut waited = std::time::Duration::ZERO;
+                    let interval = std::time::Duration::from_secs(interval);
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            return;
                         }
-                    }
-                    let demanded = requested.swap(false, Ordering::AcqRel);
-                    if waited < interval && !demanded {
-                        continue;
-                    }
-                    if fast && !stable && !demanded && !drop_pending.waiting() {
-                        continue;
-                    }
-                    waited = std::time::Duration::ZERO;
-                    if !stable {
-                        // A logged store: the checkpoint alone.
-                        let done = {
-                            let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            conn.open_session()
-                                .and_then(|s| drop_pending.checkpoint(&s))
+                        // Parked, not slept: `close` unparks it, so a store's
+                        // close does not wait out the tick. A wakeup before the
+                        // tick is counted as the time it took.
+                        let napped = std::time::Instant::now();
+                        std::thread::park_timeout(tick);
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        waited += napped.elapsed();
+                        reap_drop_pending(&conn, &drop_pending);
+                        if timestamped {
+                            // Whether a configuration came (`replSetInitiate`).
+                            refresh_member(&conn, &member, &point);
+                            // The oldest timestamp trails the clock by the
+                            // snapshot window, not by a checkpoint interval.
+                            if let Err(e) = advance_timestamps(
+                                &conn,
+                                &oplog,
+                                &oplog_uri,
+                                member.load(Ordering::Acquire),
+                            ) {
+                                eprintln!(
+                                    "secantus-storage: moving the stable timestamp failed: {e:?}"
+                                );
+                            }
+                        }
+                        let demanded = requested.swap(false, Ordering::AcqRel);
+                        if waited < interval && !demanded {
+                            continue;
+                        }
+                        if fast && !stable && !demanded && !drop_pending.waiting() {
+                            continue;
+                        }
+                        waited = std::time::Duration::ZERO;
+                        if !stable {
+                            // A logged store: the checkpoint alone.
+                            let done = {
+                                let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                conn.open_session()
+                                    .and_then(|s| drop_pending.checkpoint(&s))
+                            };
+                            if let Err(e) = done {
+                                eprintln!("secantus-storage: periodic checkpoint failed: {e:?}");
+                            }
+                            continue;
+                        }
+                        // The stable timestamp first, then the checkpoint that
+                        // keeps it (see `stable_checkpoint`).
+                        let standalone = timestamped && !member.load(Ordering::Acquire);
+                        let stable = if timestamped {
+                            match advance_timestamps(&conn, &oplog, &oplog_uri, !standalone) {
+                                Ok(seq) => seq,
+                                Err(e) => {
+                                    eprintln!("secantus-storage: stable checkpoint failed: {e:?}");
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
+                            Storage::visible_tail(&st)
                         };
-                        if let Err(e) = done {
-                            eprintln!("secantus-storage: periodic checkpoint failed: {e:?}");
-                        }
-                        continue;
-                    }
-                    // The stable timestamp first, then the checkpoint that
-                    // keeps it (see `stable_checkpoint`).
-                    let standalone = timestamped && !member.load(Ordering::Acquire);
-                    let stable = if timestamped {
-                        match advance_timestamps(&conn, &oplog, &oplog_uri, !standalone) {
-                            Ok(seq) => seq,
+                        let write = (|| -> Result<()> {
+                            let session = conn.open_session()?;
+                            {
+                                let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                if standalone {
+                                    // Every committed write, and where a crash
+                                    // replays from (RM-805).
+                                    unstable_checkpoint(&conn, &drop_pending, stable)?;
+                                } else {
+                                    drop_pending.checkpoint(&session)?;
+                                }
+                            }
+                            Ok(())
+                        })();
+                        match write {
+                            Ok(()) => stable_seq.store(stable, Ordering::Release),
+                            // A checkpoint failure is a durability signal — loud,
+                            // never silent; the next tick retries.
                             Err(e) => {
-                                eprintln!("secantus-storage: stable checkpoint failed: {e:?}");
-                                continue;
+                                eprintln!("secantus-storage: stable checkpoint failed: {e:?}")
                             }
                         }
-                    } else {
-                        let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
-                        Storage::visible_tail(&st)
-                    };
-                    let write = (|| -> Result<()> {
-                        let session = conn.open_session()?;
-                        {
-                            let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            if standalone {
-                                // Every committed write, and where a crash
-                                // replays from (RM-805).
-                                unstable_checkpoint(&conn, &drop_pending, stable)?;
-                            } else {
-                                drop_pending.checkpoint(&session)?;
-                            }
-                        }
-                        Ok(())
-                    })();
-                    match write {
-                        Ok(()) => stable_seq.store(stable, Ordering::Release),
-                        // A checkpoint failure is a durability signal — loud,
-                        // never silent; the next tick retries.
-                        Err(e) => eprintln!("secantus-storage: stable checkpoint failed: {e:?}"),
                     }
-                }
+                })
             });
         match handle {
             Ok(h) => {
