@@ -769,6 +769,37 @@ pub(crate) fn user_digest(users: &[(String, String)]) -> Vec<u8> {
     }
 }
 
+/// Why a logged-in user may not touch a cursor of session `opened_in` from
+/// session `used`: only a user who may impersonate can.
+pub(crate) fn session_privilege_problem(
+    opened_in: Option<&Vec<u8>>,
+    used: Option<&Vec<u8>>,
+    ctx: &CommandContext,
+) -> Option<CommandError> {
+    if !ctx.require_auth || opened_in == used || nobody_logged_in(ctx) {
+        return None;
+    }
+    match crate::rbac::effective(ctx) {
+        Ok(az) if az.is_authorized(&crate::privileges::Resource::Cluster, &["impersonate"]) => None,
+        Ok(_) => {
+            let text = |key: Option<&Vec<u8>>| {
+                key.map_or_else(|| "none".to_string(), |k| transactions::session_text(k))
+            };
+            Some(CommandError::new(
+                13,
+                "Unauthorized",
+                format!(
+                    "Cursor session id ({}) is not the same as the operation context's \
+                     session id ({})",
+                    text(opened_in),
+                    text(used)
+                ),
+            ))
+        }
+        Err(e) => Some(e),
+    }
+}
+
 /// Why a `getMore` may not read its cursor: a cursor is read only by the
 /// user, the session and the transaction that opened it.
 fn cursor_problem(doc: &Document, ctx: &CommandContext, env: &Envelope) -> Option<CommandError> {
@@ -780,27 +811,8 @@ fn cursor_problem(doc: &Document, ctx: &CommandContext, env: &Envelope) -> Optio
     // With a user logged in, mongod checks the session as a privilege before
     // it checks how the cursor was opened (measured 8.2.11, 2026-12-29).
     let opened_in = opened_by.as_ref().map(|o| &o.lsid);
-    if ctx.require_auth && opened_in != env.lsid.as_ref() && !nobody_logged_in(ctx) {
-        match crate::rbac::effective(ctx) {
-            Ok(az) if az.is_authorized(&crate::privileges::Resource::Cluster, &["impersonate"]) => {
-            }
-            Ok(_) => {
-                let text = |key: Option<&Vec<u8>>| {
-                    key.map_or_else(|| "none".to_string(), |k| transactions::session_text(k))
-                };
-                return Some(CommandError::new(
-                    13,
-                    "Unauthorized",
-                    format!(
-                        "Cursor session id ({}) is not the same as the operation context's \
-                         session id ({})",
-                        text(opened_in),
-                        text(env.lsid.as_ref())
-                    ),
-                ));
-            }
-            Err(e) => return Some(e),
-        }
+    if let Some(e) = session_privilege_problem(opened_in, env.lsid.as_ref(), ctx) {
+        return Some(e);
     }
     let refuse = |code: i32, rest: String| {
         Some(CommandError::new(

@@ -149,7 +149,8 @@ pub(crate) fn check(name: &str, doc: &Document, db: &str, az: &Authz) -> Result<
     match name {
         // Any authenticated user: the handshake, its own session, its
         // own operations and cursors (the cursor checks are in the
-        // handlers, which know the cursor), and the catalogue of commands.
+        // handlers, which know the cursor: `releaseMemory` needs a privilege
+        // even on one's own), and the catalogue of commands.
         "hello" | "isMaster" | "ismaster" | "ping" | "buildInfo" | "buildinfo" | "saslStart"
         | "saslContinue" | "authenticate" | "logout" | "connectionStatus" | "whatsmyuri"
         | "listCommands" | "startSession" | "endSessions" | "refreshSessions" | "getMore"
@@ -206,7 +207,7 @@ pub(crate) fn check(name: &str, doc: &Document, db: &str, az: &Authz) -> Result<
             c.on_collection(doc, name, &actions);
         }
         "bulkWrite" => c.needs(pipe::bulk_write(doc)),
-        "aggregate" => c.needs(pipe::aggregate(doc, db)),
+        "aggregate" => c.needs(pipe::aggregate(doc, db, &az.principals)),
         "mapReduce" | "mapreduce" => c.needs(pipe::map_reduce(doc, db)),
         "explain" => {
             if let Some(Bson::Document(inner)) = doc.get("explain") {
