@@ -75,8 +75,11 @@ impl FileStore {
             .create(true)
             .truncate(true)
             .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+            // Most likely the disk is full: do not leave it fuller.
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(tmp)
     }
 
@@ -129,7 +132,11 @@ impl ObjectStore for FileStore {
     fn put(&self, key: &str, data: &[u8]) -> Result<()> {
         let tmp = self.temporary(data).map_err(|e| store_error(key, e))?;
         self.place(&tmp, &self.path(key), |from, to| fs::rename(from, to))
-            .map_err(|e| store_error(key, e))
+            .map_err(|e| {
+                // Gone already if it was the directory that did not sync.
+                let _ = fs::remove_file(&tmp);
+                store_error(key, e)
+            })
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {

@@ -8,6 +8,7 @@
 //! segments and indexes that neither a moment worth keeping nor a branch needs.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::index::{decode_leaf, Loc, State};
@@ -22,6 +23,10 @@ use crate::volume::{
 const THIN: u64 = SEGMENT_FULL as u64 / 2;
 /// How many of them make it worth the work.
 const ENOUGH: usize = 32;
+/// Names asked for at once. A store of files looks at all of them each time.
+const KEYS_AT_ONCE: usize = 50_000;
+/// Objects removed at once.
+const REMOVED_AT_ONCE: usize = 32;
 
 /// What of a volume one moment needs: numbers of its own objects.
 #[derive(Default)]
@@ -86,13 +91,34 @@ fn root<'a>(bytes: &'a [u8], volume: &str, seq: u64) -> Result<&'a [u8]> {
 fn all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     loop {
-        let page = store.list(prefix, out.last().map(String::as_str), 1000)?;
-        let full = page.len() == 1000;
+        let page = store.list(prefix, out.last().map(String::as_str), KEYS_AT_ONCE)?;
+        let full = page.len() == KEYS_AT_ONCE;
         out.extend(page);
         if !full {
             return Ok(out);
         }
     }
+}
+
+/// Remove objects, many at a time: a store far away answers each only after a
+/// while, and a volume that saw many small commits has many.
+fn remove(store: &dyn ObjectStore, keys: &[String]) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<()> {
+        while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+            store.delete(key)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        let at_once: Vec<_> = (0..keys.len().min(REMOVED_AT_ONCE))
+            .map(|_| s.spawn(work))
+            .collect();
+        at_once.into_iter().try_for_each(|t| {
+            t.join()
+                .unwrap_or_else(|_| Err(Error::Store("removing objects panicked".into())))
+        })
+    })
 }
 
 /// Remove what only moments before `before_ms` (milliseconds since 1970) need
@@ -136,24 +162,23 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<u6
         }
         needs.segments.extend(index.unwrap_or(base) + 1..=at);
     }
-    let mut gone = 0;
+    let mut gone = Vec::new();
     for key in all(store, &format!("{volume}/seg/"))? {
         let n = key_number(&key)?;
         if n > keep_from {
             break;
         }
         if n < keep_from && !needs.segments.contains(&n) {
-            store.delete(&key)?;
-            gone += 1;
+            gone.push(key);
         }
     }
     for n in indexes {
         if n < keep_from && !needs.indexes.contains(&n) {
-            store.delete(&index_key(volume, n))?;
-            gone += 1;
+            gone.push(index_key(volume, n));
         }
     }
-    Ok(gone)
+    remove(store, &gone)?;
+    Ok(gone.len() as u64)
 }
 
 /// Remove a volume that nobody has open and that has no branches. If it is
@@ -170,9 +195,7 @@ pub fn delete(store: &dyn ObjectStore, volume: &str) -> Result<()> {
         )));
     }
     for kind in ["seg", "idx"] {
-        for key in all(store, &format!("{volume}/{kind}/"))? {
-            store.delete(&key)?;
-        }
+        remove(store, &all(store, &format!("{volume}/{kind}/"))?)?;
     }
     store.delete(&floor_key(volume))?;
     // The parent's note goes before the last trace of the volume does, so

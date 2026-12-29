@@ -241,6 +241,11 @@ fn newest_index(store: &dyn ObjectStore, volume: &str, upto: u64) -> Result<Opti
 }
 
 /// The segments after `from`, up to `upto`: consecutive numbers.
+///
+/// A listing is not taken at one moment. Made while a writer creates N and
+/// then N+1, it may have passed N's place before N was there and still name
+/// N+1. A number it leaves out is asked for by name: a segment is created only
+/// once the one before it is durable, so it is there by now or it is gone.
 fn tail(store: &dyn ObjectStore, volume: &str, from: u64, upto: u64) -> Result<Vec<u64>> {
     let mut out: Vec<u64> = Vec::new();
     let mut next = from;
@@ -256,11 +261,16 @@ fn tail(store: &dyn ObjectStore, volume: &str, from: u64, upto: u64) -> Result<V
             if n > upto {
                 return Ok(out);
             }
-            if n != next + 1 {
-                return Err(Error::Corrupt(format!(
-                    "volume {volume} has segment {n} but not {}",
-                    next + 1
-                )));
+            for skipped in next + 1..n {
+                match store.get_range(&segment_key(volume, skipped), 0, 1) {
+                    Ok(_) => out.push(skipped),
+                    Err(Error::NotFound(_)) => {
+                        return Err(Error::Corrupt(format!(
+                            "volume {volume} has segment {n} but not {skipped}"
+                        )))
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             out.push(n);
             next = n;
@@ -310,6 +320,9 @@ struct Inner {
     /// An index taken as a segment was finished, saved once that segment is
     /// durable.
     index_ready: Option<(u64, Vec<u8>)>,
+    /// An index is on its way to the store. The state already names the leaves
+    /// in it, so no other is taken until it is known to have arrived.
+    index_sending: bool,
     failed: Option<Error>,
     stop: bool,
 }
@@ -321,7 +334,7 @@ struct Shared {
     inner: Mutex<Inner>,
     /// The sender has something to do.
     work: Condvar,
-    /// `durable` or `failed` changed.
+    /// `durable`, `failed` or `index_sending` changed.
     done: Condvar,
     cache: Mutex<Cache>,
     /// Nobody is waiting on this volume's promises yet: `sync` returns at once.
@@ -364,6 +377,7 @@ impl Volume {
                 indexed: 0,
                 unindexed: 0,
                 index_ready: None,
+                index_sending: false,
                 failed: None,
                 stop: false,
             }),
@@ -645,6 +659,14 @@ impl Volume {
         }
     }
 
+    /// Why this volume can keep nothing more, if it cannot: the store did not
+    /// take a segment for too long, or another writer has the volume. It does
+    /// not get better, and one closed on purpose is not lost.
+    pub fn lost(&self) -> Option<Error> {
+        let inner = self.shared.lock();
+        inner.failed.clone().filter(|_| !inner.stop)
+    }
+
     /// Wake the sending thread, starting it the first time: a volume that is
     /// only read never has one.
     fn send(&self) -> Result<()> {
@@ -666,6 +688,7 @@ impl Volume {
     /// The volume can only be dropped after it.
     pub fn abandon(&self) -> Result<u64> {
         let mut inner = self.shared.lock();
+        inner.stop = true;
         inner.failed = Some(Error::Io("the volume was closed".to_string()));
         let left = Left {
             head: inner.durable,
@@ -674,7 +697,7 @@ impl Volume {
         drop(inner);
         self.stop();
         if left.head == left.index {
-            self.shared.cache().close(&self.shared.name, left)?;
+            self.shared.cache().close(&self.shared.name, left);
         }
         Ok(left.head)
     }
@@ -689,7 +712,7 @@ impl Volume {
         self.stop();
         self.shared
             .cache()
-            .close(&self.shared.name, Left { head, index: head })?;
+            .close(&self.shared.name, Left { head, index: head });
         Ok(head)
     }
 
@@ -742,6 +765,7 @@ impl Inner {
         // The state is now exactly what the segments up to `seq` say.
         let last = self.index_ready.as_ref().map_or(self.indexed, |(n, _)| *n);
         if self.index_ready.is_none()
+            && !self.index_sending
             && (seq - last >= INDEX_EVERY || self.unindexed >= INDEX_EVERY_BYTES)
         {
             self.unindexed = 0;
@@ -793,7 +817,7 @@ impl Shared {
         }
         // The volume's own place in the table of ancestors is in the root, so
         // the close keeps the root under a fixed one.
-        let cache = self.cache();
+        let mut cache = self.cache();
         let mut bytes = Vec::new();
         for piece in 0.. {
             let key = Key {
@@ -802,7 +826,7 @@ impl Shared {
                 seq: left.index,
                 piece,
             };
-            match cache.get(&key)? {
+            match cache.get(&key) {
                 Some(part) => {
                     let last = part.len() < PIECE as usize;
                     bytes.extend_from_slice(&part);
@@ -871,7 +895,7 @@ impl Shared {
                     }
                     state.apply(op, *seq)?;
                 }
-                self.cache().put_object(Kind::Segment, own, *seq, &bytes)?;
+                self.cache().put_object(Kind::Segment, own, *seq, &bytes);
             }
         }
         let head = tail.last().copied().unwrap_or(base);
@@ -920,7 +944,7 @@ impl Shared {
                     seq,
                     piece: piece as u32,
                 };
-                cache.put(key, part)?;
+                cache.put(key, part);
             }
         }
         Ok(state)
@@ -991,7 +1015,7 @@ impl Shared {
                 seq,
                 piece,
             };
-            if !self.cache().read(&key, within, part)? {
+            if !self.cache().read(&key, within, part) {
                 let bytes =
                     self.store
                         .get_range(object, piece as u64 * PIECE as u64, PIECE as usize)?;
@@ -1000,7 +1024,7 @@ impl Shared {
                     .get(within as usize..within as usize + n)
                     .ok_or_else(|| Error::Corrupt(format!("{object} ends early")))?;
                 part.copy_from_slice(found);
-                self.cache().put(key, &bytes)?;
+                self.cache().put(key, &bytes);
             }
             done += n;
         }
@@ -1036,7 +1060,9 @@ impl Shared {
             let sent = self.send_one(seq, &bytes);
             let own = (self.lock().state.volumes.len() - 1) as u16;
             // Into the cache before it can leave memory.
-            let sent = sent.and_then(|()| self.cache().put_object(Kind::Segment, own, seq, &bytes));
+            if sent.is_ok() {
+                self.cache().put_object(Kind::Segment, own, seq, &bytes);
+            }
             let mut inner = self.lock();
             let index = match sent {
                 Ok(()) => {
@@ -1055,6 +1081,7 @@ impl Shared {
                     None
                 }
             };
+            inner.index_sending = index.is_some();
             drop(inner);
             self.done.notify_all();
             if let Some((seq, bytes)) = index {
@@ -1063,24 +1090,35 @@ impl Shared {
                 if let Err(e) = self.put_index(seq, &bytes) {
                     eprintln!("secantus-volume: {}: saving an index: {e}", self.name);
                 }
+                self.lock().index_sending = false;
+                self.done.notify_all();
             }
         }
     }
 
     fn send_one(&self, seq: u64, bytes: &[u8]) -> Result<()> {
-        let key = segment_key(&self.name, seq);
+        match self.create_once(&segment_key(&self.name, seq), bytes)? {
+            None => Ok(()),
+            Some(_) => Err(Error::Fenced { segment: seq }),
+        }
+    }
+
+    /// Create an object, trying again for a while if the store fails. What
+    /// another writer made under that name is returned and left as it is.
+    fn create_once(&self, key: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         let started = Instant::now();
         let mut pause = Duration::from_millis(20);
         loop {
-            match self.store.create(&key, bytes) {
-                Ok(Created::Yes) => return Ok(()),
+            match self.store.create(key, bytes) {
+                Ok(Created::Yes) => return Ok(None),
                 Ok(Created::Exists) => {
                     // An earlier attempt whose answer was lost, or another
                     // writer.
-                    return match self.store.get(&key)? {
-                        Some(held) if held == bytes => Ok(()),
-                        _ => Err(Error::Fenced { segment: seq }),
-                    };
+                    let held = self
+                        .store
+                        .get(key)?
+                        .ok_or_else(|| Error::Store(format!("{key} was there and is gone")))?;
+                    return Ok((held != bytes).then_some(held));
                 }
                 Err(e) if started.elapsed() < RETRY_FOR => {
                     eprintln!("secantus-volume: {key}: {e}; trying again");
@@ -1095,6 +1133,9 @@ impl Shared {
     /// Save an index of a volume with nothing left to send.
     fn save_index(&self) -> Result<()> {
         let mut inner = self.lock();
+        while inner.index_sending {
+            inner = self.wait_done(inner);
+        }
         let seq = inner.durable;
         if inner.indexed == seq && inner.index_ready.is_none() {
             return Ok(());
@@ -1110,28 +1151,31 @@ impl Shared {
         self.put_index(seq, &bytes)
     }
 
+    /// Save the index taken at `seq`. One that is there already says the same
+    /// of the volume, perhaps with its leaves elsewhere, and somebody may have
+    /// read its root and not yet its leaves: it stays, and this one goes.
     fn put_index(&self, seq: u64, bytes: &[u8]) -> Result<()> {
         let own = (self.lock().state.volumes.len() - 1) as u16;
-        let saved = self
-            .store
-            .put(&index_key(&self.name, seq), bytes)
-            .and_then(|()| {
-                let mut cache = self.cache();
-                cache.put_object(Kind::Index, own, seq, bytes)?;
-                let root_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                cache.put_root(seq, &bytes[4..4 + root_len as usize])
-            });
+        let key = index_key(&self.name, seq);
+        let saved = self.create_once(&key, bytes).and_then(|held| {
+            let bytes = held.as_deref().unwrap_or(bytes);
+            let root = crate::codec::Reader::new(bytes, &key).u32()? as usize;
+            let root = bytes
+                .get(4..4 + root)
+                .ok_or_else(|| Error::Corrupt(format!("{key} ends early")))?;
+            let mut cache = self.cache();
+            cache.put_object(Kind::Index, own, seq, bytes);
+            cache.put_root(seq, root);
+            Ok(held.is_some())
+        });
         let mut inner = self.lock();
-        match saved {
-            Ok(()) => {
-                inner.indexed = inner.indexed.max(seq);
-                Ok(())
-            }
-            Err(e) => {
-                inner.state.unsave(seq);
-                Err(e)
-            }
+        if !matches!(saved, Ok(false)) {
+            // The leaves are not where the state now says.
+            inner.state.unsave(seq);
         }
+        saved?;
+        inner.indexed = inner.indexed.max(seq);
+        Ok(())
     }
 }
 

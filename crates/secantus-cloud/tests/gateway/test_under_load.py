@@ -1,5 +1,6 @@
 """Databases put to sleep again and again under clients that keep working."""
 
+import itertools
 import os
 import random
 import threading
@@ -9,8 +10,9 @@ from pathlib import Path
 import psycopg
 import pymongo
 import pytest
-from conftest import wait_for
 from pymongo.errors import OperationFailure
+
+from conftest import wait_for
 
 
 def together(works) -> list[Exception]:
@@ -60,9 +62,6 @@ def test_no_acknowledged_mongodb_write_is_lost_or_refused(start):
 
 
 def test_postgresql_sessions_end_only_between_transactions(start):
-    # Fails now and then with a duplicate key: `secantusd-pg`'s `nextval`
-    # gives two sessions one value when they draw at once. It does so with no
-    # gateway too (measured 2026-12-28), and is that server's to fix.
     gateway = start("--idle-seconds", "0.02", "--pool-size", "2")
     databases = [gateway.create("postgresql") for _ in range(2)]
     until = time.monotonic() + 10
@@ -96,6 +95,66 @@ def test_postgresql_sessions_end_only_between_transactions(start):
     stats = gateway.stats()
     assert stats["sleeps"] > 5, stats
     assert stats["crashes"] == stats["failed_wakes"] == 0, gateway.log.read_text()
+
+
+@pytest.mark.parametrize("engine", ["mongodb", "postgresql"])
+def test_branches_open_while_tables_come_and_go(start, engine):
+    """A branch is what a crash at that moment would leave. A table dropped
+    just before it must not keep it from opening, nor cost it a row."""
+    gateway = start("--idle-seconds", "5")
+    database = gateway.create(engine)
+    until = time.monotonic() + 15
+    written = []
+
+    def on(connected, statement: str) -> None:
+        name, _, rest = statement.partition(" ")
+        if engine == "postgresql":
+            connected.execute({"make": "create table ", "drop": "drop table "}[name] + rest)
+        elif name == "drop":
+            connected.t.drop_collection(rest)
+        else:
+            connected.t[rest.split("(")[0]].create_index("n")
+
+    def connect(to):
+        return gateway.pg(to) if engine == "postgresql" else gateway.mongo(to)
+
+    with connect(database) as connection:
+        on(connection, "make kept(n int primary key)")
+
+    def writer():
+        with connect(database) as connection:
+            while time.monotonic() < until:
+                n = len(written)
+                if engine == "postgresql":
+                    connection.execute("insert into kept values (%s)", (n,))
+                else:
+                    connection.t.kept.insert_one({"n": n})
+                written.append(n)
+
+    def churner(which):
+        with connect(database) as connection:
+            for n in itertools.count():
+                if time.monotonic() > until:
+                    return
+                on(connection, f"make x{which}_{n}(n int primary key)")
+                if n >= 2:
+                    on(connection, f"drop x{which}_{n - 2}")
+
+    def brancher():
+        while time.monotonic() < until:
+            before = len(written)
+            answer = gateway.ask("POST", f"/v1/databases/{database['id']}/branches", {})
+            assert answer.status == 201, answer
+            with connect(answer.body) as connection:
+                if engine == "postgresql":
+                    rows = connection.execute("select n from kept").fetchall()
+                    found = {n for (n,) in rows}
+                else:
+                    found = {r["n"] for r in connection.t.kept.find()}
+            assert found >= set(range(before)), f"{before} written, {len(found)} there"
+            gateway.ask("DELETE", f"/v1/databases/{answer.body['id']}")
+
+    assert together([writer, lambda: churner("a"), lambda: churner("b"), brancher]) == []
 
 
 def test_clients_that_vanish_leave_nothing_behind(start):
@@ -168,3 +227,52 @@ def test_a_stop_leaves_no_process(start):
         except OSError:
             continue
     assert left == []
+
+
+def test_a_store_that_stops_taking_writes_ends_no_acknowledged_one(start):
+    """Its database ends, instead of holding its clients, and comes back when
+    the store does."""
+    gateway = start("--idle-seconds", "3600")
+    mongodb, postgresql = (gateway.create(e) for e in ("mongodb", "postgresql"))
+    with gateway.pg(postgresql) as connection:
+        connection.execute("create table t (n int primary key, pad text)")
+    pad = "x" * 100_000
+    kept = {"mongodb": [], "postgresql": []}
+
+    def write_documents():
+        with gateway.mongo(mongodb, retryWrites=False) as client:
+            for n in itertools.count():
+                client.t.c.insert_one({"_id": n, "pad": pad})
+                kept["mongodb"].append(n)
+
+    def write_rows():
+        with gateway.pg(postgresql) as connection:
+            for n in itertools.count():
+                connection.execute("insert into t values (%s, %s)", (n, pad))
+                kept["postgresql"].append(n)
+
+    segments = [gateway.home / "store" / d["id"] / "seg" for d in (mongodb, postgresql)]
+    away = [path.with_name("away") for path in segments]
+
+    def lose_the_store():
+        wait_for(lambda: all(len(k) > 20 for k in kept.values()))
+        for path, aside in zip(segments, away, strict=True):
+            path.rename(aside)
+            path.touch()  # no segment can be made below a file
+
+    began = time.monotonic()
+    errors = together([write_documents, write_rows, lose_the_store])
+    assert len(errors) == 2, errors
+    assert time.monotonic() - began < 60, "the clients were told"
+    for path, aside in zip(segments, away, strict=True):
+        path.unlink()
+        aside.rename(path)
+    with gateway.mongo(mongodb) as client:
+        found = [r["_id"] for r in client.t.c.find({}, {"_id": 1}).sort("_id")]
+        # The one in flight may be there or not.
+        assert found[: len(kept["mongodb"])] == kept["mongodb"]
+        client.t.c.insert_one({"_id": "after"})
+    with gateway.pg(postgresql) as connection:
+        found = [n for (n,) in connection.execute("select n from t order by n")]
+        assert found[: len(kept["postgresql"])] == kept["postgresql"]
+        connection.execute("insert into t values (-1, '')")
