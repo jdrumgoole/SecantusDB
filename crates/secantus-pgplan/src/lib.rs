@@ -48351,7 +48351,8 @@ pub fn catalog_param_types_opt(
         // The statement's own tables, for a parameter compared with (or
         // assigned to) a column: `where id = $1` is `id`'s type.
         let relation_key = |r: &pg_query::protobuf::RangeVar| match r.schemaname.as_str() {
-            "" | "public" => r.relname.clone(),
+            // A catalog is known by its bare name.
+            "" | "public" | "pg_catalog" => r.relname.clone(),
             schema => format!("{schema}.{}", r.relname),
         };
         let tables: Vec<(String, String)> = parsed

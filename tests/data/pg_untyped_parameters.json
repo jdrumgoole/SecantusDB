@@ -6906,5 +6906,38 @@
     ]
    ]
   ]
+ },
+ "catalog": {
+  "select t.typname, t.typtype, t.typelem, r.rngsubtype, t.typbasetype, n.nspname, t.typrelid from pg_catalog.pg_type t left outer join pg_catalog.pg_range r on r.rngtypid = t.oid inner join pg_catalog.pg_namespace n on t.typnamespace = n.oid where t.oid = $1": [
+   26
+  ],
+  "select attname, atttypid from pg_catalog.pg_attribute where attrelid = $1 and not attisdropped and attnum > 0 order by attnum": [
+   26
+  ],
+  "select enumlabel from pg_catalog.pg_enum where enumtypid = $1 order by enumsortorder": [
+   26
+  ],
+  "select typname from pg_type where typname = $1 and typlen = $2 and typbyval = $3": [
+   19,
+   21,
+   16
+  ],
+  "select c.oid from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relname = $1 and n.nspname = $2 and c.relkind = $3": [
+   19,
+   19,
+   18
+  ],
+  "select conname from pg_catalog.pg_constraint where conrelid = $1 and contype = $2": [
+   26,
+   18
+  ],
+  "select column_name from information_schema.columns where table_name = $1 and ordinal_position = $2": [
+   19,
+   23
+  ],
+  "select indexrelid from pg_catalog.pg_index where indrelid = $1 and indisprimary = $2": [
+   26,
+   16
+  ]
  }
 }
