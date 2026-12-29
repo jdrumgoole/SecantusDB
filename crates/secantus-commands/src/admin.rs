@@ -1750,13 +1750,15 @@ pub(crate) fn collection_entries(
         // (e.g. the go driver) read it as a Binary, so it must be present and the
         // right type.
         let mut info = doc! { "readOnly": is_view };
-        // A view is a definition, not a collection: it has no uuid.
+        // A view is a definition, not a collection: it has no uuid. Nor has
+        // a time-series collection, whose `system.buckets.` one does (mongod
+        // 8.2.11).
         let uuid = if db == "local" && n == "oplog.rs" {
             Ok(crate::serverinfo::oplog_uuid(storage))
         } else {
             storage.collection_uuid(db, n)
         };
-        if let (false, Ok(uuid)) = (is_view, uuid) {
+        if let (false, Ok(uuid)) = (is_view || coll_type == "timeseries", uuid) {
             if uuid.len() == 16 {
                 info.insert(
                     "uuid",

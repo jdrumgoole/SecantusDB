@@ -124,12 +124,10 @@ fn accepts(param: &str, arg: &str) -> bool {
         "anynonarray" | "anycompatiblenonarray" => return !is_array(arg),
         // An enum or a range is a user type here; anything not built in
         // is given the benefit of the doubt.
-        "anyenum"
-        | "anyrange"
-        | "anymultirange"
-        | "anycompatiblerange"
-        | "anycompatiblemultirange" => {
-            return crate::pgtypes::oid_of_name(arg).is_none() || arg.contains("range")
+        "anyenum" => return crate::pgtypes::oid_of_name(arg).is_none(),
+        "anyrange" | "anymultirange" | "anycompatiblerange" | "anycompatiblemultirange" => {
+            return (crate::pgtypes::oid_of_name(arg).is_none() || arg.contains("range"))
+                && crate::enum_order::enum_labels(arg).is_none()
         }
         "record" => return crate::pgtypes::oid_of_name(arg).is_none(),
         _ => {}
@@ -141,8 +139,12 @@ fn accepts(param: &str, arg: &str) -> bool {
     if let Some((base, _, _)) = crate::domains::base_type_and_typmod(param) {
         return accepts(&base, arg);
     }
-    // A type this server does not know built in (a domain, an enum, a
-    // composite) is not judged.
+    // An enum has no implicit cast to anything.
+    if crate::enum_order::enum_labels(arg).is_some() {
+        return false;
+    }
+    // A type this server does not know built in (a domain, a composite) is
+    // not judged.
     let known = |t: &str| crate::pgtypes::oid_of_name(t.trim_end_matches("[]")).is_some();
     if !known(arg) {
         return true;
@@ -281,6 +283,11 @@ pub(crate) fn operator_resolves(op: &str, l: &str, r: &str) -> Option<bool> {
     if l == "unknown" || r == "unknown" || !cats.contains_key(l) || !cats.contains_key(r) {
         return None;
     }
+    // pg_trgm's operators over strings that share a built-in's name.
+    let string = |t: &str| cats.get(t).is_some_and(|(c, _)| *c == 'S');
+    if matches!(op, "%" | "<->") && string(l) && string(r) && crate::extension_visible("pg_trgm") {
+        return Some(true);
+    }
     let cands = binary_operators().get(op)?;
     Some(cands.iter().any(|(a, b)| accepts(a, l) && accepts(b, r)))
 }
@@ -352,6 +359,27 @@ pub(crate) fn operator_ambiguous(op: &str, l: &str, r: &str) -> bool {
 /// is `anytextcat`'s text, `'{}'::json #>> $1` is text[]. `None` when the
 /// type, the operator or the choice is not one this table can judge.
 pub(crate) fn unknown_operand_type(op: &str, known: &str, known_left: bool) -> Option<String> {
+    match unknown_operand(op, known, known_left) {
+        UnknownOperand::Type(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// What `oper` makes of an operator with one operand of type `unknown`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnknownOperand {
+    /// The type the unknown operand is coerced to.
+    Type(String),
+    /// No operator takes the known operand: 42883.
+    Missing,
+    /// Several do, and none is chosen: 42725.
+    Ambiguous,
+    /// Not one this table can judge.
+    Unjudged,
+}
+
+/// [`unknown_operand_type`], and why there is none.
+pub(crate) fn unknown_operand(op: &str, known: &str, known_left: bool) -> UnknownOperand {
     let cats = categories();
     let written = known;
     let known = crate::pgtypes::oid_of_name(known)
@@ -359,11 +387,13 @@ pub(crate) fn unknown_operand_type(op: &str, known: &str, known_left: bool) -> O
         .map(|t| planner_type(&t))
         .unwrap_or_else(|| planner_type(known));
     if known == "unknown" || !cats.contains_key(&known) {
-        return None;
+        return UnknownOperand::Unjudged;
     }
-    let all = binary_operators().get(op)?;
+    let Some(all) = binary_operators().get(op) else {
+        return UnknownOperand::Unjudged;
+    };
     if all.iter().any(|(a, b)| *a == known && *b == known) {
-        return Some(written.to_string());
+        return UnknownOperand::Type(written.to_string());
     }
     let sides = |c: &(String, String)| -> (String, String) {
         if known_left {
@@ -377,6 +407,13 @@ pub(crate) fn unknown_operand_type(op: &str, known: &str, known_left: bool) -> O
         .map(sides)
         .filter(|(k, _)| accepts(k, &known))
         .collect();
+    if cands.is_empty() {
+        return UnknownOperand::Missing;
+    }
+    let polymorphic =
+        |u: &str| u.starts_with("any") || matches!(u, "record" | "internal" | "cstring");
+    // A polymorphic candidate this does not judge can be the one chosen.
+    let judged = !cands.iter().any(|(k, u)| polymorphic(k) || polymorphic(u));
     let best = |cands: &mut Vec<(String, String)>, score: &dyn Fn(&str) -> bool| {
         if cands.iter().any(|(k, _)| score(k)) {
             cands.retain(|(k, _)| score(k));
@@ -394,13 +431,26 @@ pub(crate) fn unknown_operand_type(op: &str, known: &str, known_left: bool) -> O
             if cands.len() > 1 {
                 cands.retain(|(_, u)| matches!(cats.get(u.as_str()), Some(('S', true))));
             }
+        } else if let Some(category) = cats.get(&cands[0].1).map(|c| c.0) {
+            // All of one category: the preferred type of it, where one takes it.
+            let same = |u: &str| cats.get(u).is_some_and(|c| c.0 == category);
+            let preferred = |u: &str| matches!(cats.get(u), Some((_, true)));
+            if cands.iter().all(|(_, u)| same(u)) && cands.iter().any(|(_, u)| preferred(u)) {
+                cands.retain(|(_, u)| preferred(u));
+            }
         }
     }
-    let polymorphic =
-        |u: &str| u.starts_with("any") || matches!(u, "record" | "internal" | "cstring");
     match cands.as_slice() {
-        [(_, u)] if !polymorphic(u) => Some(u.clone()),
-        _ => None,
+        [(_, u)] if !polymorphic(u) => UnknownOperand::Type(u.clone()),
+        // Last, the unknown is taken to be of the known operand's type.
+        [_, _, ..] if judged => {
+            let mut takes = cands.iter().filter(|(_, u)| accepts(u, &known));
+            match (takes.next(), takes.next()) {
+                (Some((_, u)), None) => UnknownOperand::Type(u.clone()),
+                _ => UnknownOperand::Ambiguous,
+            }
+        }
+        _ => UnknownOperand::Unjudged,
     }
 }
 

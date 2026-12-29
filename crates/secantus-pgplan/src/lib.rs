@@ -190,6 +190,7 @@ pub use funcsig::category_preferred_of_oid;
 pub use funcsig::is_builtin_function_name as is_known_function;
 pub use funcsig::{select_routine, RoutineChoice};
 mod optype;
+pub use optype::operand_param_types;
 mod semijoin;
 mod semijoin_hash;
 mod sort_input;
@@ -1610,6 +1611,8 @@ pub struct SourceTarget {
     pub location: i32,
     pub untyped: bool,
     pub star: bool,
+    /// The value of a literal or a parameter.
+    pub constant: Option<Bson>,
 }
 
 /// The projection a `RETURNING` clause applies to each written row.
@@ -7218,7 +7221,7 @@ pub fn plan_with_params(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<Statement> {
-    joins::clear_planned_joins();
+    let _joins = joins::PlannedJoins::of_a_statement();
     // A rewrite the parse runs may refuse the call already.
     let parsed = parse_one_as_sent(sql);
     answer_refused_call_name(sql, take_refused_call_name(), || {
@@ -7318,6 +7321,7 @@ pub fn plan_with_subqueries(
     params: &[Bson],
     run: SubqueryRunner<'_>,
 ) -> Result<Statement> {
+    let _joins = joins::PlannedJoins::of_a_statement();
     let parsed = parse_one_as_sent(sql);
     let missing = take_refused_call_name();
     // The statement as written, for a type error's qualified name: from the
@@ -18619,7 +18623,7 @@ fn plan_insert(
         overriding_user: OverridingKind::try_from(i.r#override)
             == Ok(OverridingKind::OverridingUserValue),
         source_targets: if sel.values_lists.is_empty() {
-            source_targets(sel)
+            source_targets(sel, params)
         } else {
             Vec::new()
         },
@@ -18632,7 +18636,7 @@ fn plan_insert(
 /// operation's output types are its arms' resolved together and are typed
 /// (`'x' UNION 'y'` is text), but the mismatch is reported at the leftmost
 /// arm's expression, as PostgreSQL does.
-fn source_targets(sel: &pg_query::protobuf::SelectStmt) -> Vec<SourceTarget> {
+fn source_targets(sel: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> Vec<SourceTarget> {
     let mut leftmost = sel;
     // A set operation, ORDER BY, DISTINCT or GROUP BY resolves an `unknown`
     // output column to `text` before the INSERT sees it.
@@ -18668,10 +18672,15 @@ fn source_targets(sel: &pg_query::protobuf::SelectStmt) -> Vec<SourceTarget> {
                         .is_none(),
                     _ => false,
                 };
+            let constant = match e.node.as_ref() {
+                Some(N::AConst(_) | N::ParamRef(_)) if !set_op => const_value(e, params).ok(),
+                _ => None,
+            };
             SourceTarget {
                 location: expr_location(e).unwrap_or(-1),
                 untyped,
                 star,
+                constant,
             }
         })
         .collect()
@@ -25610,6 +25619,17 @@ fn plan_aggregate_item(
     }
     item.order = plan_aggregate_order(&f.agg_order, def, params)?;
     let (field, ty, typmod, expr) = resolve(&f.args[0], format!("__agg{index}"))?;
+    // An expression whose type only planning it gives (`sum(r - r)` over a
+    // range): the aggregate must take it.
+    if let (Some(ColumnExpr::Row { .. }), Some(t), true) = (&expr, &ty, func != AggFunc::User) {
+        if t != "text" && funcsig::resolves(&name, std::slice::from_ref(t)) == Some(false) {
+            set_error_location(f.location);
+            return Err(Error::UndefinedFunction(format!(
+                "function {name}({}) does not exist",
+                display_type(t)
+            )));
+        }
+    }
     item.field = Some(field);
     // An untyped literal given to the variance family reads as float8, the
     // numeric category's preferred type (`stddev(NULL)` is double
@@ -25984,7 +26004,10 @@ fn sample_for_type(pg_type: &str) -> Bson {
         "numeric" | "decimal" => Bson::Decimal128("1".parse().expect("literal")),
         "bool" => Bson::Boolean(true),
         t if t.ends_with("[]") => Bson::Array(vec![]),
-        _ => Bson::String("x".into()),
+        "text" | "varchar" | "bpchar" | "name" => Bson::String("x".into()),
+        // Typed by what it is, not by a value: a string in a timestamp's
+        // place made `max(ts) - min(ts)` 42883 "text - text".
+        _ => Bson::Null,
     }
 }
 
@@ -48284,6 +48307,10 @@ pub fn catalog_param_types(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnRef<'a> {
     Name(&'a str),
+    /// By name, as what a value is assigned to: of the column's domain, where
+    /// an operator takes the domain's base type.
+    Target(&'a str),
+    /// By position, likewise.
     Position(usize),
 }
 
@@ -48323,21 +48350,37 @@ pub fn catalog_param_types_opt(
     if let Ok(parsed) = parse_tree(sql) {
         // The statement's own tables, for a parameter compared with (or
         // assigned to) a column: `where id = $1` is `id`'s type.
-        let tables: Vec<String> = parsed
+        let relation_key = |r: &pg_query::protobuf::RangeVar| match r.schemaname.as_str() {
+            "" | "public" => r.relname.clone(),
+            schema => format!("{schema}.{}", r.relname),
+        };
+        let tables: Vec<(String, String)> = parsed
             .nodes()
             .into_iter()
             .filter_map(|(node, _, _, _)| match node {
-                pg_query::NodeRef::RangeVar(r) => Some(r.relname.clone()),
+                pg_query::NodeRef::RangeVar(r) => {
+                    let alias = r.alias.as_ref().map_or(&r.relname, |a| &a.aliasname);
+                    Some((alias.clone(), relation_key(r)))
+                }
                 _ => None,
             })
             .collect();
         let named_column_type = |c: &pg_query::protobuf::ColumnRef| -> Option<String> {
             let name = column_ref_name(c)?;
-            let bare = name.rsplit('.').next().unwrap_or(&name).to_string();
-            tables
+            let mut parts = name.rsplit('.');
+            let bare = parts.next().unwrap_or(&name).to_string();
+            let qualifier = parts.next();
+            // Which of the statement's tables an unqualified name belongs to
+            // is not worked out: where two of them type it apart, it stays
+            // unknown.
+            let mut found = tables
                 .iter()
-                .find_map(|t| column_type(t, ColumnRef::Name(&bare)))
-                .or_else(|| subselect_column_type(&parsed, &bare))
+                .filter(|(alias, _)| qualifier.is_none_or(|q| q == alias))
+                .filter_map(|(_, t)| column_type(t, ColumnRef::Name(&bare)));
+            match found.next() {
+                Some(first) => found.all(|t| t == first).then_some(first),
+                None => subselect_column_type(&parsed, &bare),
+            }
         };
         for (node, _, _, _) in parsed.nodes() {
             match node {
@@ -48354,6 +48397,47 @@ pub fn catalog_param_types_opt(
                     // `col = any($1)`: the parameter is an array, which
                     // the column's type is not.
                     let plain = e.kind == pg_query::protobuf::AExprKind::AexprOp as i32;
+                    let of_array = e.kind == pg_query::protobuf::AExprKind::AexprOpAny as i32
+                        || e.kind == pg_query::protobuf::AExprKind::AexprOpAll as i32;
+                    if let (true, Some(N::ColumnRef(c)), Some(N::ParamRef(p))) = (of_array, l, r) {
+                        let i = usize::try_from(p.number)
+                            .ok()
+                            .and_then(|n| n.checked_sub(1));
+                        if let Some(slot @ None) = i.and_then(|i| inferred.get_mut(i)) {
+                            *slot = named_column_type(c)
+                                .and_then(|t| compared_param_type("=", &t, true))
+                                .filter(|t| !t.ends_with("[]"))
+                                .map(|t| format!("{t}[]"));
+                        }
+                    }
+                    // `col in ($1, $2)` and `col between $1 and $2`: each is
+                    // compared with the column.
+                    use pg_query::protobuf::AExprKind as Kind;
+                    let each = match Kind::try_from(e.kind) {
+                        Ok(Kind::AexprIn) => Some("="),
+                        Ok(
+                            Kind::AexprBetween
+                            | Kind::AexprNotBetween
+                            | Kind::AexprBetweenSym
+                            | Kind::AexprNotBetweenSym,
+                        ) => Some(">="),
+                        _ => None,
+                    };
+                    if let (Some(op), Some(N::ColumnRef(c)), Some(N::List(items))) = (each, l, r) {
+                        for i in items.items.iter().filter_map(param_index) {
+                            if let Some(slot @ None) = inferred.get_mut(i) {
+                                *slot = named_column_type(c).and_then(|t| {
+                                    // Several members are coerced to the
+                                    // column's type, not each compared.
+                                    if op == "=" && items.items.len() > 1 {
+                                        Some(without_typmod(&domain_base(t)))
+                                    } else {
+                                        compared_param_type(op, &t, true)
+                                    }
+                                });
+                            }
+                        }
+                    }
                     if let Some((c, p)) = pair.filter(|_| plain) {
                         let i = usize::try_from(p.number)
                             .ok()
@@ -48368,7 +48452,10 @@ pub fn catalog_param_types_opt(
                         });
                         let known_left = matches!(l, Some(N::ColumnRef(_)));
                         let ty = named_column_type(c).and_then(|t| match op {
-                            Some("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") | None => Some(t),
+                            Some(op @ ("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")) => {
+                                compared_param_type(op, &t, known_left)
+                            }
+                            None => Some(t),
                             Some(op) if vector::is_vector_type(&t) && vector::has_operator(op) => {
                                 Some(t)
                             }
@@ -48466,12 +48553,47 @@ pub fn catalog_param_types_opt(
                         }
                     }
                 }
+                // CASE's results resolve the same way (`transformCaseExpr`),
+                // its ELSE first.
+                pg_query::NodeRef::CaseExpr(ce) => {
+                    let results: Vec<&pg_query::protobuf::Node> = ce
+                        .defresult
+                        .as_deref()
+                        .into_iter()
+                        .chain(ce.args.iter().filter_map(|w| match w.node.as_ref() {
+                            Some(N::CaseWhen(w)) => w.result.as_deref(),
+                            _ => None,
+                        }))
+                        .collect();
+                    let typed = results.iter().find_map(|a| match a.node.as_ref() {
+                        Some(N::AConst(c)) => numeric_const_type(c),
+                        Some(N::ColumnRef(c)) => named_column_type(c),
+                        Some(N::TypeCast(tc)) => tc.type_name.as_ref().map(type_name_of),
+                        _ => None,
+                    });
+                    let Some(t) = typed else {
+                        continue;
+                    };
+                    for i in results.iter().filter_map(|a| param_index(a)) {
+                        if let Some(slot @ None) = inferred.get_mut(i) {
+                            *slot = Some(t.clone());
+                        }
+                    }
+                }
+                // `transformLimitClause` coerces both counts to bigint.
+                pg_query::NodeRef::SelectStmt(sel) => {
+                    for i in [sel.limit_count.as_deref(), sel.limit_offset.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(param_index)
+                    {
+                        if let Some(slot @ None) = inferred.get_mut(i) {
+                            *slot = Some("bigint".into());
+                        }
+                    }
+                }
                 pg_query::NodeRef::UpdateStmt(u) => {
-                    let table = u
-                        .relation
-                        .as_ref()
-                        .map(|r| r.relname.clone())
-                        .unwrap_or_default();
+                    let table = u.relation.as_ref().map(relation_key).unwrap_or_default();
                     for t in &u.target_list {
                         let Some(N::ResTarget(rt)) = t.node.as_ref() else {
                             continue;
@@ -48480,7 +48602,7 @@ pub fn catalog_param_types_opt(
                             continue;
                         };
                         if let Some(slot @ None) = inferred.get_mut(i) {
-                            *slot = column_type(&table, ColumnRef::Name(&rt.name));
+                            *slot = column_type(&table, ColumnRef::Target(&rt.name));
                         }
                     }
                 }
@@ -48495,11 +48617,7 @@ pub fn catalog_param_types_opt(
                     }
                 }
                 pg_query::NodeRef::InsertStmt(ins) => {
-                    let table = ins
-                        .relation
-                        .as_ref()
-                        .map(|r| r.relname.clone())
-                        .unwrap_or_default();
+                    let table = ins.relation.as_ref().map(relation_key).unwrap_or_default();
                     let columns: Vec<String> = ins
                         .cols
                         .iter()
@@ -48515,11 +48633,26 @@ pub fn catalog_param_types_opt(
                     let N::SelectStmt(sel) = select else {
                         continue;
                     };
-                    for row in &sel.values_lists {
-                        let Some(N::List(items)) = row.node.as_ref() else {
-                            continue;
-                        };
-                        for (pos, item) in items.items.iter().enumerate() {
+                    // `insert into t select $1, ...`: a bare parameter in the
+                    // target list is still unknown there, and the INSERT
+                    // gives it its column's type.
+                    let targets = sel
+                        .target_list
+                        .iter()
+                        .map(|t| match t.node.as_ref() {
+                            Some(N::ResTarget(rt)) => rt.val.as_deref(),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let rows = sel.values_lists.iter().filter_map(|row| match &row.node {
+                        Some(N::List(items)) => Some(items.items.iter().map(Some).collect()),
+                        _ => None,
+                    });
+                    for row in rows.chain([targets]) {
+                        for (pos, item) in row.into_iter().enumerate() {
+                            let Some(item) = item else {
+                                continue;
+                            };
                             let Some(i) = param_index(item) else {
                                 continue;
                             };
@@ -48527,7 +48660,7 @@ pub fn catalog_param_types_opt(
                                 ColumnRef::Position(pos)
                             } else {
                                 match columns.get(pos) {
-                                    Some(name) => ColumnRef::Name(name),
+                                    Some(name) => ColumnRef::Target(name),
                                     None => continue,
                                 }
                             };
@@ -48542,6 +48675,30 @@ pub fn catalog_param_types_opt(
         }
     }
     inferred
+}
+
+/// The type an unknown parameter compared with an operand of type `known`
+/// takes: `oper` reads a domain as its base type, and resolves the operator
+/// (`varchar = $1` compares text, `json = $1` has none and types nothing). An
+/// array's, a range's and a user type's comparison is polymorphic.
+fn compared_param_type(op: &str, known: &str, known_left: bool) -> Option<String> {
+    let base = domains::base_type_and_typmod(known).map_or(known.to_string(), |(b, _, _)| b);
+    let bare = without_typmod(&base);
+    let polymorphic = bare.ends_with("[]") || is_range_family(&bare);
+    if polymorphic || pgtypes::oid_of_name(&bare).is_none() {
+        return Some(bare);
+    }
+    crate::funcsig::unknown_operand_type(if op == "!=" { "<>" } else { op }, &bare, known_left)
+}
+
+/// A type name without its modifier: `numeric(5,2)[]` is `numeric[]`.
+pub fn without_typmod(name: &str) -> String {
+    match (name.find('('), name.find(')')) {
+        (Some(open), Some(close)) if open < close => {
+            format!("{}{}", name[..open].trim_end(), &name[close + 1..])
+        }
+        _ => name.to_string(),
+    }
 }
 
 /// The type of column `name` of a subquery or VALUES list in FROM, where
@@ -48857,6 +49014,17 @@ fn json_operator(op: &str, target: &str, lhs: &Bson, rhs: &Bson) -> Result<Bson>
         } else {
             json::contains(&other, &parsed)
         }));
+    }
+    // `->` and `->>` take a field by a text key and an element by an integer:
+    // `'[7]'::jsonb -> '0'` asks an array for a field, and is NULL.
+    if matches!(op, "->" | "->>") {
+        let by_name = matches!(rhs, Bson::String(_));
+        if matches!(
+            (&parsed, by_name),
+            (json::Json::Array(_), true) | (json::Json::Object(_), false)
+        ) {
+            return Ok(Bson::Null);
+        }
     }
     // Over `json`, what comes back is the input's own text for the value
     // found, and a key given twice finds its last value.
@@ -49892,7 +50060,8 @@ fn bpchar_args(f: &pg_query::protobuf::FuncCall, name: &str, args: Vec<Bson>) ->
                 }
                 Ok(if CAST.contains(&name) {
                     Bson::String(typeout::cast_text(&v, &ty))
-                } else if typeout::needs_type(&ty) || matches!(v, Bson::Boolean(_)) {
+                } else if typeout::needs_type(&ty) || matches!(v, Bson::Boolean(_) | Bson::Array(_))
+                {
                     Bson::String(typeout::output_text(&v, &ty))
                 } else {
                     v

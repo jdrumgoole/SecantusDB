@@ -2199,6 +2199,12 @@ jobs:
           # pg_get_viewdef relabels a user domain to its base where
           # PostgreSQL 15.20 coerces it, 98 views (RP-1095). Binary only.
           files="$files tests/test_rust_pgserver_viewdef_domains.py"
+          # An untyped parameter written as a number takes its context's
+          # type, with PostgreSQL 15.20's answers recorded. Binary only.
+          files="$files tests/test_rust_pg_untyped_parameters.py"
+          # An expression over an aggregate computes in the aggregate's
+          # type, with PostgreSQL 15.20's answers recorded. Binary only.
+          files="$files tests/test_rust_pg_aggregate_expressions.py"
           else
           files=""
           # The DIFFERENTIAL suite, whole: 836 cases against the PostgreSQL 14

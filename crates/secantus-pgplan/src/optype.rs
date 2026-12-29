@@ -1370,6 +1370,7 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
                 {
                     Some(numeric_meet(l, r))
                 }
+                (Some(l), Some(r), op) => datetime_result(op, l, r),
                 _ => None,
             }
         }
@@ -1453,6 +1454,12 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
                     _ => operand_type(a, scope),
                 })
                 .collect::<Option<Vec<_>>>()?;
+            // Of an enum or an array, `min` / `max` is polymorphic.
+            if let ("min" | "max", [t]) = (name.as_str(), args.as_slice()) {
+                if t.ends_with("[]") || crate::enum_order::enum_labels(t).is_some() {
+                    return Some(t.clone());
+                }
+            }
             crate::funcsig::result_type(&name, &args)
         }
         // Arithmetic over two numbers is a number: `a + 0` is numeric, so
@@ -1469,6 +1476,26 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
         }
         _ => None,
     }
+}
+
+/// The type of a sum or difference of dates, times and intervals: the
+/// operator's over the two types, a date read as the timestamp beside it.
+fn datetime_result(op: &str, l: &str, r: &str) -> Option<String> {
+    let datetime = |t: &str| {
+        matches!(
+            t,
+            "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval"
+        )
+    };
+    if !datetime(l) || !datetime(r) {
+        return None;
+    }
+    crate::funcsig::binary_operator_result(op, l, r).or_else(|| match (op, l, r) {
+        ("-", "date" | "timestamp" | "timestamptz", "date" | "timestamp" | "timestamptz") => {
+            Some("interval".into())
+        }
+        _ => None,
+    })
 }
 
 fn op_of(e: &pg_query::protobuf::AExpr) -> Option<String> {
@@ -1553,6 +1580,254 @@ fn is_record_operator(op: &str) -> bool {
     )
 }
 
+/// The index of a parameter the client gave no type.
+fn undeclared_param(n: &pg_query::protobuf::Node) -> Option<usize> {
+    match n.node.as_ref() {
+        Some(N::ParamRef(p)) => {
+            let number = usize::try_from(p.number).ok()?;
+            declared_param_type(number).is_none().then_some(number)
+        }
+        _ => None,
+    }
+}
+
+/// An operand of type `unknown`: a bare literal, a NULL or a parameter the
+/// client left untyped.
+fn is_unknown(n: &pg_query::protobuf::Node) -> bool {
+    is_untyped_literal(n) || undeclared_param(n).is_some()
+}
+
+/// Each operator of `e` with one operand of type `unknown`, resolved as
+/// `oper` resolves it: the operand takes the type of the operator chosen
+/// ([`record_unknown`]), none is 42883 and several 42725.
+fn type_unknown_operands(
+    e: &pg_query::protobuf::AExpr,
+    kind: Option<pg_query::protobuf::AExprKind>,
+    op: &str,
+    scope: &Scope,
+) -> Result<()> {
+    use pg_query::protobuf::AExprKind as K;
+    // A prefix `-` or `~` over an unknown operand: a number, an interval or
+    // a bit string, none preferred.
+    if let (None, Some(r), "-" | "~") = (e.lexpr.as_deref(), e.rexpr.as_deref(), op) {
+        if kind == Some(K::AexprOp) && is_unknown(r) {
+            set_error_location(e.location);
+            return Err(Error::Sqlstate(
+                "42725",
+                format!("operator is not unique: {op} unknown"),
+            ));
+        }
+    }
+    let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else {
+        return Ok(());
+    };
+    let name = if op == "!=" { "<>" } else { op };
+    match (kind, r.node.as_ref()) {
+        (Some(K::AexprOp), _) => type_unknown_side(name, l, r, e.location, scope),
+        (Some(K::AexprOpAny | K::AexprOpAll), _) => {
+            if is_unknown(l) {
+                if let Some(t) = any_element_type(r, scope) {
+                    record_unknown(l, r, &t, true);
+                }
+            }
+            Ok(())
+        }
+        (Some(K::AexprBetween | K::AexprNotBetween), Some(N::List(bounds))) => {
+            let ops = if kind == Some(K::AexprBetween) {
+                [">=", "<="]
+            } else {
+                ["<", ">"]
+            };
+            for (b, op) in bounds.items.iter().zip(ops) {
+                type_unknown_side(op, l, b, e.location, scope)?;
+            }
+            Ok(())
+        }
+        (Some(K::AexprIn), Some(N::List(items))) => {
+            let row_from = crate::correlated::row_params_from();
+            let several = items
+                .items
+                .iter()
+                .filter(|i| !crate::in_member_has_var(i, row_from))
+                .nth(1)
+                .is_some();
+            // Several members with no Var are coerced to a common type with
+            // the left operand (`transformAExprIn`); any other is an
+            // operator of its own.
+            if several {
+                let Some(t) = operand_type(l, scope).map(crate::domain_base) else {
+                    return Ok(());
+                };
+                if crate::funcsig::operator_resolves(name, &t, &t) == Some(false) {
+                    return Err(mismatch(name, &t, &t, e.location));
+                }
+                for (i, item) in items.items.iter().enumerate() {
+                    if i % 1024 == 1023 {
+                        crate::cancel::check()?;
+                    }
+                    if undeclared_param(item).is_some() {
+                        record_unknown(item, l, &t, false);
+                    }
+                }
+                return Ok(());
+            }
+            for item in &items.items {
+                type_unknown_side(name, l, item, e.location, scope)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `l op r` where exactly one side is of type `unknown`.
+fn type_unknown_side(
+    op: &str,
+    l: &pg_query::protobuf::Node,
+    r: &pg_query::protobuf::Node,
+    location: i32,
+    scope: &Scope,
+) -> Result<()> {
+    use crate::funcsig::UnknownOperand as U;
+    let (unknown, known, known_left) = match (is_unknown(l), is_unknown(r)) {
+        (true, false) => (l, r, false),
+        (false, true) => (r, l, true),
+        _ => return Ok(()),
+    };
+    let Some(t) = operand_type(known, scope).map(crate::domain_base) else {
+        return Ok(());
+    };
+    // A tid and an oid are judged by the checks that know them.
+    if matches!(t.as_str(), "tid" | "oid") || trigram_operator(op, &t) {
+        return Ok(());
+    }
+    let sides = |t: &str| {
+        let (t, u) = (display_type(t), "unknown".to_string());
+        if known_left {
+            (t, u)
+        } else {
+            (u, t)
+        }
+    };
+    match crate::funcsig::unknown_operand(op, &t, known_left) {
+        U::Type(to) => {
+            let compares = matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=");
+            let arithmetic = matches!(op, "+" | "-" | "*" | "/" | "%" | "^")
+                || matches!(op, "<<" | ">>" | "&" | "|" | "#") && category(&t) == Some("numeric");
+            // The planner reads a literal beside a column as the column's
+            // type; anywhere else it is cast here.
+            let column = matches!(known.node.as_ref(), Some(N::ColumnRef(_))) && to == t;
+            let cast = compares && !column && category(&to) != Some("string") || arithmetic;
+            record_unknown(unknown, known, &to, cast);
+            Ok(())
+        }
+        U::Missing => {
+            let (l, r) = sides(&t);
+            set_error_location(location);
+            Err(Error::UndefinedFunction(format!(
+                "operator does not exist: {l} {op} {r}"
+            )))
+        }
+        U::Ambiguous => {
+            let (l, r) = sides(&t);
+            set_error_location(location);
+            Err(Error::Sqlstate(
+                "42725",
+                format!("operator is not unique: {l} {op} {r}"),
+            ))
+        }
+        U::Unjudged => Ok(()),
+    }
+}
+
+/// Is `op` one of pg_trgm's operators that shares a built-in's name, over
+/// the strings the extension defines it for?
+fn trigram_operator(op: &str, ty: &str) -> bool {
+    matches!(op, "%" | "<->")
+        && category(ty) == Some("string")
+        && crate::extension_visible("pg_trgm")
+}
+
+/// What the left and the right operand of an operator are cast to.
+type OperandCasts = (Option<&'static str>, Option<&'static str>);
+
+/// The implicit casts `make_op` puts over `l op r`'s operands where the
+/// evaluator, which goes by the values, could not tell: a date beside a
+/// timestamp in a subtraction, and a `time` where only `interval` has the
+/// operator.
+fn operand_casts(op: &str, l: Option<&str>, r: Option<&str>, prefix: bool) -> OperandCasts {
+    let wider = |t: Option<&str>, other: Option<&str>| match (t?, other?) {
+        ("date", "timestamp") => Some("timestamp"),
+        ("date" | "timestamp", "timestamptz") => Some("timestamptz"),
+        _ => None,
+    };
+    let number = |t: Option<&str>| t.is_some_and(|t| category(t) == Some("numeric"));
+    let net = |t: Option<&str>| matches!(t, Some("inet" | "cidr"));
+    match op {
+        // The rewrite that computes it sees a type only on a column or cast.
+        "-" if net(l) && net(r) => (Some("inet"), Some("inet")),
+        "-" if prefix && r == Some("time") => (None, Some("interval")),
+        "-" => (wider(l, r), wider(r, l)),
+        "*" | "/" if l == Some("time") && number(r) => (Some("interval"), None),
+        "*" if r == Some("time") && number(l) => (None, Some("interval")),
+        _ => (None, None),
+    }
+}
+
+/// Note the type an `unknown` operand takes: a parameter's, and a literal's
+/// where it is to be `cast`.
+fn record_unknown(
+    n: &pg_query::protobuf::Node,
+    beside: &pg_query::protobuf::Node,
+    ty: &str,
+    cast: bool,
+) {
+    if let Some(number) = undeclared_param(n) {
+        UNKNOWN_PARAMS.with(|p| p.borrow_mut().push((number, ty.to_string())));
+    } else if cast && !matches!(beside.node.as_ref(), Some(N::ParamRef(_))) {
+        record_row_literal(n, ty);
+    }
+}
+
+/// The type each parameter the client left untyped takes from the operand
+/// beside it, by the scope it is written in (`declared[i]` is `$i+1`'s where
+/// the client gave one); a statement that does not parse or fails its
+/// analysis types what came before the failure.
+pub fn operand_param_types(
+    sql: &str,
+    declared: &[Option<String>],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Vec<Option<String>> {
+    let mut types = declared.to_vec();
+    if declared.iter().all(Option::is_some) {
+        return types;
+    }
+    let Ok(parsed) = parse_tree(sql) else {
+        return types;
+    };
+    let location = take_error_location();
+    let previous = PLAN_PARAM_TYPES.with(|t| t.replace(declared.to_vec()));
+    let outer = UNKNOWN_PARAMS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for stmt in &parsed.stmts {
+        if let Some(node) = stmt.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+            // The error is the plan's to report.
+            let _ = check(node, lookup);
+        }
+    }
+    let found = UNKNOWN_PARAMS.with(|p| p.replace(outer));
+    PLAN_PARAM_TYPES.with(|t| *t.borrow_mut() = previous);
+    take_error_location();
+    if let Some(at) = location {
+        set_error_location(at);
+    }
+    for (number, ty) in found {
+        if let Some(slot @ None) = number.checked_sub(1).and_then(|i| types.get_mut(i)) {
+            *slot = Some(ty);
+        }
+    }
+    types
+}
+
 /// Check one `AExpr`: both sides typed, and no operator between them.
 fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
     use pg_query::protobuf::AExprKind as K;
@@ -1622,9 +1897,11 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
             // A composite is among the user types too (`user_enum` answers
             // for it): its literal is an anonymous `record`, refused below
             // by `row_against_non_row`, never read as the type (RP-947).
-            if let Some(ty) = operand_type(col, scope)
-                .filter(|t| crate::user_enum(t).is_some() && user_composite(t).is_none())
-            {
+            // Only its comparisons take an enum: `c || 'x'` is text's.
+            let compared = matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=");
+            if let Some(ty) = operand_type(col, scope).filter(|t| {
+                compared && crate::user_enum(t).is_some() && user_composite(t).is_none()
+            }) {
                 crate::cast_value(Bson::String(label.sval.clone()), &ty)?;
             }
         }
@@ -1831,6 +2108,19 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
             }
         }
     }
+    type_unknown_operands(e, kind, &op, scope)?;
+    if kind == Some(K::AexprOp) && e.location >= 0 {
+        let side = |n: Option<&pg_query::protobuf::Node>| n.and_then(|n| operand_type(n, scope));
+        let casts = operand_casts(
+            &op,
+            side(e.lexpr.as_deref()).as_deref(),
+            side(e.rexpr.as_deref()).as_deref(),
+            e.lexpr.is_none(),
+        );
+        if casts != (None, None) {
+            OPERAND_CASTS.with(|c| c.borrow_mut().push((e.location, casts)));
+        }
+    }
     // Any binary operator over two KNOWN built-in types is resolved against
     // `pg_operator`, as parse analysis resolves it: no candidate that takes
     // the two types (exactly, by an implicit cast, or polymorphically) is
@@ -1973,7 +2263,8 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
             if matches!(
                 category(&r),
                 Some("string" | "bool" | "datetime" | "bytea" | "uuid" | "jsonb")
-            ) || matches!(r.as_str(), "json")
+            ) || r == "json"
+                || r.ends_with("[]")
             {
                 set_error_location(e.location);
                 return Err(Error::UndefinedFunction(format!(
@@ -1994,7 +2285,12 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
             let known = category(&l).is_some() && category(&r).is_some();
             // `jsonb - text` is a key's delete, checked below.
             let jsonb_delete = op == "-" && l == "jsonb";
-            if known && !jsonb_delete && (l == "bool" || r == "bool" || string(&l) || string(&r)) {
+            let trigram = trigram_operator(&op, &l) && string(&r);
+            if known
+                && !jsonb_delete
+                && !trigram
+                && (l == "bool" || r == "bool" || string(&l) || string(&r))
+            {
                 return Err(mismatch(&op, &l, &r, e.location));
             }
         }
@@ -2722,6 +3018,13 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
                                 crate::display_type(&t)
                             )));
                         }
+                        // The only one that takes a `time` is `interval`'s,
+                        // through the implicit cast.
+                        if t == "time" && matches!(name.as_str(), "sum" | "avg") && f.location >= 0
+                        {
+                            ROW_LITERALS
+                                .with(|r| r.borrow_mut().push((f.location, "interval".into())));
+                        }
                     }
                 }
             }
@@ -2762,6 +3065,18 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             if let Some(arg) = ind.arg.as_deref() {
                 walk(arg, scope, cx)?;
                 column_notation_on_base_type(ind, arg, scope)?;
+                if array_operand_type(arg, scope)
+                    .or_else(|| operand_type(arg, scope))
+                    .is_some_and(|t| t.ends_with("[]"))
+                {
+                    for i in &ind.indirection {
+                        if let Some(N::AIndices(i)) = i.node.as_ref() {
+                            for n in i.lidx.iter().chain(&i.uidx) {
+                                record_unknown(n, arg, "int4", false);
+                            }
+                        }
+                    }
+                }
             }
         }
         // An expression this walk does not descend into (an `ARRAY[...]`,
@@ -3307,6 +3622,8 @@ fn checked_aggregate(name: &str) -> bool {
         name,
         "sum"
             | "avg"
+            | "min"
+            | "max"
             | "stddev"
             | "stddev_pop"
             | "stddev_samp"
@@ -3488,8 +3805,17 @@ pub(crate) fn check(node: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -> Resu
 
 thread_local! {
     /// While `check` walks a statement: each untyped string literal of a
-    /// row comparison, by its location, and the type its pair gives it.
+    /// row comparison, by its location, and the type its pair gives it; and
+    /// each aggregate whose argument is cast, by the call's.
     static ROW_LITERALS: std::cell::RefCell<Vec<(i32, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// While `check` walks a statement: each undeclared parameter's number
+    /// and the type the operator it is under gives it.
+    static UNKNOWN_PARAMS: std::cell::RefCell<Vec<(usize, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// While `check` walks a statement: each operator, by its location, with
+    /// an operand to cast (`operand_casts`).
+    static OPERAND_CASTS: std::cell::RefCell<Vec<(i32, OperandCasts)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -3525,27 +3851,73 @@ fn record_row_literal(n: &pg_query::protobuf::Node, ty: &str) {
 /// cast to the type its pair resolved it to: `(1, '2') = (1, 2)` compares
 /// `'2'::int4` with `2`, as `make_row_comparison_op`'s per-pair `make_op`
 /// coerces it (RP-850). Without it the literal reached the record
-/// comparison as a string.
+/// comparison as a string. So does one beside an expression: `sum(i) > '10'`
+/// compares a bigint, not text.
 pub(crate) fn check_and_type_row_literals(
     node: &mut N,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Result<()> {
     ROW_LITERALS.with(|r| r.borrow_mut().clear());
+    UNKNOWN_PARAMS.with(|p| p.borrow_mut().clear());
+    OPERAND_CASTS.with(|c| c.borrow_mut().clear());
     let checked = check(node, lookup);
+    let casts = OPERAND_CASTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let found = ROW_LITERALS.with(|r| std::mem::take(&mut *r.borrow_mut()));
     checked?;
-    if found.is_empty() {
+    if found.is_empty() && casts.is_empty() {
         return Ok(());
     }
+    let cast = |n: &mut pg_query::protobuf::Node, ty: &str| {
+        *n = pg_query::protobuf::Node {
+            node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                arg: Some(Box::new(std::mem::take(n))),
+                type_name: Some(crate::type_name_node(ty)),
+                location: -1,
+            }))),
+        };
+    };
     // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
-    // outlives this loop; each RowExpr's own args are replaced in place and
-    // nothing else is touched while they are used.
+    // outlives this loop; only the literals among a RowExpr's args or an
+    // AExpr's operands are replaced, in place, and an aggregate's argument
+    // or an operand is moved under a cast. The nodes read here (a RowExpr, an AExpr, a
+    // FuncCall) are boxed, so one that is moved stays where it was.
     unsafe {
         for (n, _, _) in node.nodes_mut() {
-            let pg_query::NodeMut::RowExpr(row) = n else {
-                continue;
+            let operands: Vec<&mut pg_query::protobuf::Node> = match n {
+                pg_query::NodeMut::RowExpr(row) => (*row).args.iter_mut().collect(),
+                pg_query::NodeMut::AExpr(e) => {
+                    let e = &mut *e;
+                    if let Some((_, (l, r))) = casts.iter().find(|(at, _)| *at == e.location) {
+                        for (n, ty) in [(&mut e.lexpr, l), (&mut e.rexpr, r)] {
+                            if let (Some(n), Some(ty)) = (n.as_deref_mut(), ty) {
+                                cast(n, ty);
+                            }
+                        }
+                    }
+                    e.lexpr
+                        .as_deref_mut()
+                        .into_iter()
+                        .chain(match e.rexpr.as_deref_mut() {
+                            Some(pg_query::protobuf::Node {
+                                node: Some(N::List(items)),
+                            }) => items.items.iter_mut().collect::<Vec<_>>(),
+                            other => other.into_iter().collect(),
+                        })
+                        .collect()
+                }
+                pg_query::NodeMut::FuncCall(f) => {
+                    let f = &mut *f;
+                    if let ([arg], Some((_, ty))) = (
+                        f.args.as_mut_slice(),
+                        found.iter().find(|(l, _)| *l == f.location),
+                    ) {
+                        cast(arg, ty);
+                    }
+                    continue;
+                }
+                _ => continue,
             };
-            for arg in (*row).args.iter_mut() {
+            for arg in operands {
                 let Some(N::AConst(c)) = arg.node.as_ref() else {
                     continue;
                 };

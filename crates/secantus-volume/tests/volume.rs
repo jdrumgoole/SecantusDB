@@ -449,6 +449,28 @@ fn a_served_volume_is_all_its_process_can_reach() {
     }
 }
 
+/// What a killed process asked for last is still on its way to the store.
+#[test]
+fn finishing_waits_for_what_was_asked_of_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("store")).unwrap());
+    let slow = Arc::new(DelayedStore {
+        inner: files.clone(),
+        write: Duration::from_millis(400),
+        read: Duration::ZERO,
+    });
+    let path = dir.path().join("sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let serving = serve(listener, slow, "v");
+    let asking = SocketStore::new(&path);
+    let key = "v/seg/0000000000000001";
+    std::thread::spawn(move || asking.create(key, b"bytes"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(files.get(key).unwrap().is_none());
+    serving.finish();
+    assert_eq!(files.get(key).unwrap().as_deref(), Some(&b"bytes"[..]));
+}
+
 /// A store that loses answers: the put happens, the caller hears of a failure.
 struct Forgetful {
     inner: FileStore,

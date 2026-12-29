@@ -541,6 +541,30 @@ fn plain_type(t: &str) -> bool {
         && enum_labels(base).is_none()
 }
 
+/// A type `regclass` and its kin, stored apart from the oid each stands for.
+fn is_reg_type(t: &str) -> bool {
+    matches!(
+        t,
+        "regclass"
+            | "regtype"
+            | "regproc"
+            | "regprocedure"
+            | "regoper"
+            | "regoperator"
+            | "regrole"
+            | "regnamespace"
+            | "regconfig"
+            | "regdictionary"
+            | "regcollation"
+    )
+}
+
+/// Is `def` a system catalog or an information_schema view?
+fn system_catalog(def: &TableDef) -> bool {
+    (def.name.starts_with("pg_") && !def.name.starts_with("pg_temp"))
+        || def.name.starts_with("information_schema.")
+}
+
 /// Whether this rewrite can change nothing in `s`, read in place: the
 /// statement was copied to find out, 40 ms over a 200,000-item `IN` list
 /// (RP-202). Every value in it must come from somewhere this module would
@@ -570,7 +594,10 @@ fn over_plain_values(s: &pg_query::protobuf::SelectStmt, defs: &[(String, TableD
     if !s.from_clause.iter().all(|f| from_plain(f, &mut quals)) {
         return false;
     }
-    if !defs.iter().all(|(_, d)| d.columns.iter().all(plain_column)) {
+    if !defs.iter().all(|(_, d)| {
+        d.columns.iter().all(plain_column)
+            && (system_catalog(d) || !d.columns.iter().any(|c| is_reg_type(&c.pg_type)))
+    }) {
         return false;
     }
     !s.target_list
@@ -890,6 +917,32 @@ impl Rewriter<'_> {
     /// The column `c` names in scope, when it names exactly one.
     fn column_of(&self, c: &pg_query::protobuf::ColumnRef) -> Option<&Column> {
         scope_column(self.scope, c)
+    }
+
+    /// Is `node` a table's column of a `reg*` type? (A system catalog's is
+    /// left as it is: its readers compare the names it is written with.)
+    fn reg_column(&self, node: &pg_query::protobuf::Node) -> bool {
+        let Some(N::ColumnRef(c)) = node.node.as_ref() else {
+            return false;
+        };
+        self.column_of(c).is_some_and(|column| {
+            is_reg_type(&column.pg_type)
+                && !self.scope.iter().any(|(_, def)| {
+                    system_catalog(def) && def.columns.iter().any(|c| std::ptr::eq(c, column))
+                })
+        })
+    }
+
+    /// Is an operand of `e`, or a member of its list, a [`Self::reg_column`]?
+    fn reg_operand(&self, e: &pg_query::protobuf::AExpr) -> bool {
+        e.lexpr.as_deref().is_some_and(|n| self.reg_column(n))
+            || match e.rexpr.as_deref() {
+                Some(pg_query::protobuf::Node {
+                    node: Some(N::List(items)),
+                }) => items.items.iter().any(|n| self.reg_column(n)),
+                Some(n) => self.reg_column(n),
+                None => false,
+            }
     }
 
     /// Is `node` a column of no collation -- a VALUES or set-operation
@@ -1724,6 +1777,46 @@ impl Rewriter<'_> {
                     }
                 }
             }
+            // The `reg*` types have no comparison operators: each is
+            // compared as the oid it is binary-coercible to.
+            let compared = match kind {
+                Ok(
+                    AExprKind::AexprOp
+                    | AExprKind::AexprOpAny
+                    | AExprKind::AexprOpAll
+                    | AExprKind::AexprIn
+                    | AExprKind::AexprDistinct
+                    | AExprKind::AexprNotDistinct,
+                ) => ordered || equality,
+                Ok(
+                    AExprKind::AexprBetween
+                    | AExprKind::AexprNotBetween
+                    | AExprKind::AexprBetweenSym
+                    | AExprKind::AexprNotBetweenSym,
+                ) => true,
+                _ => false,
+            };
+            if compared && self.reg_operand(e) {
+                if let Some(N::AExpr(e)) = node.node.as_mut() {
+                    let cast = |n: &mut pg_query::protobuf::Node| {
+                        if self.reg_column(n) {
+                            *n = Self::cast_to(n, "oid");
+                        }
+                    };
+                    if let Some(l) = e.lexpr.as_deref_mut() {
+                        cast(l);
+                    }
+                    match e.rexpr.as_deref_mut() {
+                        Some(pg_query::protobuf::Node {
+                            node: Some(N::List(items)),
+                        }) => items.items.iter_mut().for_each(cast),
+                        Some(r) => cast(r),
+                        None => {}
+                    }
+                }
+                self.changed = true;
+                return self.expr(node);
+            }
             // A string comparison between columns of no collation fails on
             // each row it compares (`texteq` / `text_lt`'s
             // `check_collation_set`), except `x = x` in a qual, which the
@@ -2147,17 +2240,12 @@ impl Rewriter<'_> {
                             })),
                         })),
                     };
-                    // The result is an inet: cast, so it is TYPED as one.
-                    let inet = |n: pg_query::protobuf::Node| pg_query::protobuf::Node {
-                        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
-                            arg: Some(Box::new(n)),
-                            type_name: Some(type_name_node("inet")),
-                            location: -1,
-                        }))),
-                    };
+                    // The result is an inet, or for two of them a bigint:
+                    // cast, so it is TYPED as one.
+                    let inet = |n: pg_query::protobuf::Node| Self::cast_to(&n, "inet");
                     *node = match (op.as_str(), l) {
                         ("-", Some(l)) if both_net => {
-                            call("__net_diff", vec![as_net(l), as_net(r)])
+                            Self::cast_to(&call("__net_diff", vec![as_net(l), as_net(r)]), "int8")
                         }
                         ("&" | "|", Some(l)) => {
                             inet(call("__net_arith", vec![text(&op), as_net(l), as_net(r)]))
@@ -2593,6 +2681,15 @@ impl Rewriter<'_> {
                 }
             }
         }
+        // `greatest(max(e), min(e))`: the aggregates first, so that each is
+        // typed as what it picks from.
+        if let Some(N::MinMaxExpr(m)) = node.node.as_mut() {
+            for a in &mut m.args {
+                if matches!(a.node, Some(N::FuncCall(_))) {
+                    self.expr(a)?;
+                }
+            }
+        }
         if let Some(N::MinMaxExpr(m)) = node.node.as_ref() {
             let args: Vec<&pg_query::protobuf::Node> = m.args.iter().collect();
             if let Some(collation) = self.coll_between(&args)? {
@@ -2686,6 +2783,9 @@ impl Rewriter<'_> {
             Some(N::TypeCast(t)) => kids.extend(t.arg.as_deref_mut()),
             Some(N::NullTest(t)) => kids.extend(t.arg.as_deref_mut()),
             Some(N::CoalesceExpr(c)) => kids.extend(c.args.iter_mut()),
+            Some(N::MinMaxExpr(m)) => kids.extend(m.args.iter_mut()),
+            Some(N::RowExpr(r)) => kids.extend(r.args.iter_mut()),
+            Some(N::AArrayExpr(a)) => kids.extend(a.elements.iter_mut()),
             Some(N::CaseExpr(c)) => {
                 kids.extend(c.arg.as_deref_mut());
                 for w in &mut c.args {

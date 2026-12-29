@@ -277,14 +277,14 @@ pub fn serve(listener: UnixListener, store: Arc<dyn ObjectStore>, volume: &str) 
         .local_addr()
         .ok()
         .and_then(|a| a.as_pathname().map(Path::to_path_buf));
-    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = stopped.clone();
+    let connections = Arc::new(Connections::default());
+    let ours = connections.clone();
     let spawned = std::thread::Builder::new()
         .name("volume-proxy".into())
         .stack_size(128 << 10)
         .spawn(move || {
             for stream in listener.incoming() {
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if ours.now().stopped {
                     return;
                 }
                 let stream = match stream {
@@ -295,11 +295,15 @@ pub fn serve(listener: UnixListener, store: Arc<dyn ObjectStore>, volume: &str) 
                         continue;
                     }
                 };
+                let Some(connected) = ours.enter() else {
+                    return;
+                };
                 let scope = scope.clone();
                 let spawned = std::thread::Builder::new()
                     .name("volume-proxy".into())
                     .stack_size(256 << 10)
                     .spawn(move || {
+                        let _connected = connected;
                         if let Err(e) = scope.converse(stream) {
                             eprintln!("secantus-volume: serving {}: {e}", scope.volume);
                         }
@@ -312,19 +316,75 @@ pub fn serve(listener: UnixListener, store: Arc<dyn ObjectStore>, volume: &str) 
     if let Err(e) = &spawned {
         eprintln!("secantus-volume: a thread to serve {volume}: {e}");
     }
-    Serving { path, stopped }
+    Serving { path, connections }
+}
+
+/// The connections a [`Serving`] has open.
+#[derive(Default)]
+struct Connections {
+    state: Mutex<Open>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Open {
+    stopped: bool,
+    count: usize,
+}
+
+impl Connections {
+    fn now(&self) -> std::sync::MutexGuard<'_, Open> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count one more, unless no more are taken.
+    fn enter(self: &Arc<Self>) -> Option<Connected> {
+        let mut open = self.now();
+        if open.stopped {
+            return None;
+        }
+        open.count += 1;
+        Some(Connected(self.clone()))
+    }
+}
+
+/// One open connection, until it is dropped.
+struct Connected(Arc<Connections>);
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.now().count -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
 /// Stops accepting when dropped.
 pub struct Serving {
     path: Option<PathBuf>,
-    stopped: Arc<std::sync::atomic::AtomicBool>,
+    connections: Arc<Connections>,
+}
+
+impl Serving {
+    /// Stop accepting and wait for the connections there are to end, once the
+    /// process that made them has. What it had asked for last may still be on
+    /// its way to the store until then: a segment that arrived after its
+    /// volume was deleted would be there for ever.
+    pub fn finish(self) {
+        let connections = self.connections.clone();
+        drop(self);
+        let mut open = connections.now();
+        while open.count > 0 {
+            open = connections
+                .changed
+                .wait(open)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 impl Drop for Serving {
     fn drop(&mut self) {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.connections.now().stopped = true;
         if let Some(path) = &self.path {
             // Wakes the accept, which then sees the flag.
             let _ = UnixStream::connect(path);

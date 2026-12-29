@@ -260,13 +260,18 @@ impl Worker {
                     "worker {:?} did not exit within {within:?}; killing it",
                     self.pid()
                 );
-                self.process.kill().await
+                self.kill().await
             }
         }
     }
 
+    /// Kill it, and wait until nothing it asked of the store is on its way.
     pub async fn kill(mut self) -> io::Result<ExitStatus> {
-        self.process.kill().await
+        let status = self.process.kill().await?;
+        if let Some(volume) = self.volume.take() {
+            tokio::task::spawn_blocking(move || volume.finish()).await?;
+        }
+        Ok(status)
     }
 }
 

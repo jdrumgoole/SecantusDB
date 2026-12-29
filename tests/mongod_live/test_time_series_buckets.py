@@ -236,3 +236,15 @@ def test_a_clustered_collection_reads_in_id_order(rust_mongo: Any, mongod: Any) 
         return found, aggregated
 
     same(run(rust_mongo), run(mongod))
+
+
+def test_a_time_series_collection_is_listed_without_a_uuid(rust_mongo: Any, mongod: Any) -> None:
+    """The buckets collection has the uuid, the time-series one none."""
+
+    def listed(client: Any) -> dict:
+        db = fresh(client, "ts_listed")
+        db.create_collection("ts", timeseries={"timeField": "t", "metaField": "m"})
+        batch = db.command("listCollections")["cursor"]["firstBatch"]
+        return {c["name"]: sorted(c["info"]) for c in batch}
+
+    same(listed(rust_mongo), listed(mongod))

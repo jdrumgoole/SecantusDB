@@ -14,7 +14,8 @@ of what its cache can hold.
   allocated twice and kept at twice its size.
 - PostgreSQL server: the limit on one transaction follows the engine's eviction
   triggers it is opened with. With a 256 MB cache that is 90,000 small rows in
-  place of 40,000.
+  place of 40,000. One past it is refused with `53200 out of memory` and a
+  hint, where it was `XX000`.
 
 #### Added
 

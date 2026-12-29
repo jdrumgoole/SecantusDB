@@ -305,12 +305,21 @@ pub fn coercion_cost(source: i64, target: i64) -> Option<usize> {
 /// spelled as the planner spells them? It does when both are built-in scalar
 /// types, they differ, there is no `pg_cast` row between them, and neither
 /// is of the string category -- `find_coercion_pathway`'s automatic I/O
-/// conversion covers a cast to or from a string type, and nothing else.
-/// Arrays, pseudo-types, `unknown`, user and extension types are left to
+/// conversion covers a cast to or from a string type, and nothing else -- or
+/// `x` is an array or an enum and `target` a scalar that is no string.
+/// Pseudo-types, `unknown`, user and extension types are left to
 /// their own rules (answered `false`).
 pub fn refused(source: &str, target: &str) -> bool {
-    if source.ends_with("[]") || target.ends_with("[]") {
+    if target.ends_with("[]") {
         return false;
+    }
+    // An array or an enum has a cast to the string types only.
+    if source.ends_with("[]") || crate::enum_order::enum_labels(source).is_some() {
+        return crate::pgtypes::oid_of_name(target)
+            .filter(|t| *t < 16384)
+            .and_then(crate::funcsig::category_of_oid)
+            .is_some_and(|c| !matches!(c, 'A' | 'S' | 'P' | 'X'))
+            && crate::user_casts::find(source, target).is_none();
     }
     let (Some(s), Some(t)) = (
         crate::pgtypes::oid_of_name(source),

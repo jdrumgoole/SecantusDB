@@ -238,6 +238,8 @@ pub struct DelayedStore<S> {
 impl<S: ObjectStore> DelayedStore<S> {
     fn after<T>(delay: Duration, f: impl FnOnce() -> T) -> T {
         let started = std::time::Instant::now();
+        // Half of it on the way there, the rest on the way back.
+        std::thread::sleep(delay / 2);
         let out = f();
         if let Some(rest) = delay.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);

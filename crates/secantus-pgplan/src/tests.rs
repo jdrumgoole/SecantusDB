@@ -1213,8 +1213,12 @@ fn an_insert_types_a_parameter_from_its_column_by_name_or_position() {
     let column_type = |table: &str, column: ColumnRef<'_>| {
         assert_eq!(table, "mr");
         match column {
-            ColumnRef::Name("id") | ColumnRef::Position(0) => Some("int4".to_string()),
-            ColumnRef::Name("m") | ColumnRef::Position(1) => Some("int4multirange".to_string()),
+            ColumnRef::Name("id") | ColumnRef::Target("id") | ColumnRef::Position(0) => {
+                Some("int4".to_string())
+            }
+            ColumnRef::Name("m") | ColumnRef::Target("m") | ColumnRef::Position(1) => {
+                Some("int4multirange".to_string())
+            }
             _ => None,
         }
     };

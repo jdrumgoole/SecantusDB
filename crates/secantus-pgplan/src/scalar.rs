@@ -251,6 +251,7 @@ const SCALAR_NAMES: &[&str] = &[
     // The planner's own: an inet / cidr value's order key (`enum_order`).
     "__net_sortkey",
     "__vector_sortkey",
+    "__interval_key",
     "__range_sortkey",
     "__typmod_coerce",
     "__alias_check",
@@ -1033,6 +1034,18 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         "__vector_sortkey" => {
             need(1)?;
             Ok(crate::vector::data(&arg(0)).map_or(Bson::Null, crate::vector::sort_key))
+        }
+        "__interval_key" => {
+            // `interval_cmp_value`: a month of 30 days, a day of 24 hours,
+            // in digits that order as the count does.
+            need(1)?;
+            Ok(match crate::Interval::from_bson(&arg(0)) {
+                Some(iv) => Bson::String(format!(
+                    "{:032x}",
+                    iv.comparable_micros().cast_unsigned() ^ (1 << 127)
+                )),
+                None => Bson::Null,
+            })
         }
         "__net_sortkey" => {
             need(1)?;

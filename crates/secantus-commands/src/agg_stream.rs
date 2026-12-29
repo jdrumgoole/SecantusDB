@@ -79,6 +79,10 @@ fn has_lookup(stages: &[Bson]) -> bool {
 /// What the documents of one run may join before the next takes fewer.
 const JOINED_AT_ONCE: usize = 4 * 1024 * 1024;
 
+/// The most bytes of documents a pipeline's `getNext` calls are counted over
+/// where counting runs its stages again over copies of them.
+const MOST_COUNTED: i64 = 8 << 20;
+
 /// Whether a stage reads metadata this cursor rewrites into stages of its
 /// own (`agg_meta`), which mongod's pipeline does not have.
 fn metas_or_sort_keys(stages: &[Bson]) -> bool {
@@ -5603,6 +5607,23 @@ impl AggStream {
         } else {
             joined.returned
         });
+        // The counts below are worked out over the collections joined, held
+        // whole several times over for each batch: past `MOST_COUNTED` they
+        // are not, and the log line prints none.
+        let from = joined.spec.iter().filter_map(|s| s.get_str("from").ok());
+        let local = joined.local.is_none().then_some(self.coll.as_str());
+        for coll in from.chain(local) {
+            if crate::views::is_view(storage, &self.db, coll) {
+                continue;
+            }
+            let sizes = storage
+                .collection_sizes(&self.db, coll)
+                .map_err(crate::util::command_error)?;
+            if sizes.data_size > MOST_COUNTED {
+                secantus_core::deadline::yields_unmodelled();
+                return Ok(());
+            }
+        }
         // The hash joins read their foreign sides when the first row is
         // asked for, and an indexed or nested loop join pings for each row
         // it is asked for; each pings the yield policy as its stages do
@@ -6536,6 +6557,21 @@ impl AggStream {
             + (at - from - self.absorbs[from..at].iter().filter(|a| **a).count()) as u64;
         let docs: Vec<Document> = front.into_iter().map(|(d, _)| d).collect();
         let tail = self.stages[at..].to_vec();
+        // Counting the calls runs the stages once more over copies of the
+        // documents: past `MOST_COUNTED` they run once, uncounted, and the
+        // log line prints no count.
+        let mut bytes = 0i64;
+        if docs.iter().any(|d| {
+            bytes += crate::doc_size::object(d).unwrap_or(0) as i64;
+            bytes > MOST_COUNTED
+        }) {
+            self.counted = false;
+            let ran = self.run_stages(storage, docs, &mut self.stages[at..].to_vec(), at)?;
+            self.out_calls
+                .extend(std::iter::repeat_n(Pull::default(), ran.len()));
+            self.out.extend(crate::util::encode_docs(ran)?);
+            return Ok(());
+        }
         // Run to count calls, whose checks are not the pipeline's.
         let (counted, _) = secantus_core::memlimit::captured(|| {
             secantus_core::deadline::without_counting(|| {
@@ -6552,7 +6588,7 @@ impl AggStream {
             })
         });
         let (calls, _, answers) = counted?;
-        let ran = self.run_stages(storage, docs.clone(), &mut self.stages[at..].to_vec(), at)?;
+        let ran = self.run_stages(storage, docs, &mut self.stages[at..].to_vec(), at)?;
         // The stages from the last blocking one answer every pull of the
         // cursor, and the one that finds its end, with the calls they make
         // in it: the rest is drained by the first.
@@ -6785,9 +6821,12 @@ impl StreamCursor for AggStream {
                         .take_while(|s| stage_name(s) == "$match")
                         .cloned()
                         .collect();
-                    let rows = self
-                        .run_stages(storage, all.clone(), &mut matches, 0)?
-                        .len();
+                    let rows = match matches.is_empty() {
+                        true => all.len(),
+                        false => self
+                            .run_stages(storage, all.clone(), &mut matches, 0)?
+                            .len(),
+                    };
                     self.block_tick(rows + 1)?;
                 }
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {
