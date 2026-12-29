@@ -3039,7 +3039,10 @@ struct Request {
 
 /// Plan and, above `queryPlanner`, run one request; assemble the reply.
 fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> HandlerResult {
-    if crate::text::holds(&r.shape.filter) {
+    let unbound = |filter: &Document| {
+        crate::text::argument(filter).is_some_and(|arg| !crate::text::is_bound(arg))
+    };
+    if unbound(&r.shape.filter) {
         let s = &r.shape;
         let scored = [&s.sort, &s.projection]
             .into_iter()
@@ -3049,7 +3052,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             .any(|d| d.values().any(crate::text::reads_score));
         let filter = crate::text::bind(ctx.storage()?, &ctx.db_name, &s.coll, &s.filter, scored)
             .map_err(command_error)?;
-        if filter != s.filter {
+        if !unbound(&filter) {
             let mut bound = r.clone();
             bound.shape.filter = filter;
             return reply_for(&bound, verbosity, ctx);

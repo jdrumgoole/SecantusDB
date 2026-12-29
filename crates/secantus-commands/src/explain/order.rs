@@ -3675,6 +3675,34 @@ pub(crate) fn write_selection(
     if crate::text::holds(ask.filter) {
         return super::text::selection(storage, ask, delete, multi, upsert).map(Some);
     }
+    if let Some((spec, key)) = geo::hinted_text(storage, ask.db, ask.coll, ask.hint)? {
+        // Only the documents the index has entries for are read.
+        let of_one = Ask {
+            limit: i64::from(!multi),
+            ..*ask
+        };
+        let rows = ordered_rows(storage, &of_one)?.unwrap_or_default();
+        let mut keys_examined = 0;
+        for (_, blob) in &rows {
+            let doc = secantus_core::bsondoc::from_bytes(blob)
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            keys_examined += spec.keys(&doc).map_or(0, |keys| keys.len() as i64);
+        }
+        return Ok(Some(Selection {
+            rids: rows.iter().map(|(rid, _)| rid.clone()).collect(),
+            first: rows.first().map(|(_, blob)| blob.clone()),
+            missed: rows.is_empty() && !upsert,
+            docs_examined: rows.len() as i64,
+            keys_examined,
+            matched: rows,
+            summary: format!(
+                "IXSCAN {}",
+                crate::argtypes::render_stage_value(&Bson::Document(key))
+            ),
+            run: None,
+            pending: None,
+        }));
+    }
     let started_ms = super::stream::clock_ms();
     let Some((plan, buffer)) = counted_tried(storage, ask, planned)? else {
         return Ok(None);

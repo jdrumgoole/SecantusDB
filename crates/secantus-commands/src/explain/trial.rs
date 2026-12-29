@@ -353,11 +353,9 @@ impl<'a> Stage<'a> {
                                 if let Some(score) = clause.score(&doc) {
                                     doc.insert(crate::text::SCORE, score);
                                 }
-                                let mut read = bson::Bson::Document(spec.clone());
-                                crate::text::replace_score(&mut read);
                                 secantus_core::projection::apply_projection_with(
                                     &doc,
-                                    read.as_document().unwrap_or(spec),
+                                    &crate::text::projection_reading_score(spec),
                                     env.query,
                                     vars,
                                 )

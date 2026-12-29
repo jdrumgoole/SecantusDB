@@ -359,6 +359,23 @@ fn keys_decide(pred: &Document) -> bool {
     }
 }
 
+/// The value a predicate holds its field equal to: an `$in` of one value,
+/// given any number of times, is an equality too (measured 8.2.11,
+/// 2026-12-29).
+fn equality(pred: &Document) -> Option<&Bson> {
+    if let Some(value) = pred.get("$eq") {
+        return Some(value);
+    }
+    match pred.get_array("$in").ok()?.as_slice() {
+        [Bson::RegularExpression(_), ..] => None,
+        [first, rest @ ..] => rest
+            .iter()
+            .all(|v| secantus_core::order::cmp(v, first).is_eq())
+            .then_some(first),
+        [] => None,
+    }
+}
+
 /// The access of the `$text` among `parts`, a query's clauses in mongod's
 /// form. `Err`: why the planner has none.
 pub(crate) fn access(
@@ -396,7 +413,7 @@ pub(crate) fn access(
             continue;
         };
         if let Some(at) = ahead.iter().position(|f| *f == field) {
-            match (pred.get("$eq"), &prefix[at]) {
+            match (equality(pred), &prefix[at]) {
                 (Some(value), None) => prefix[at] = Some(value.clone()),
                 (Some(_), Some(_)) => on_keys.push(part.clone()),
                 (None, _) => rest.push(part.clone()),
@@ -444,6 +461,20 @@ pub(crate) fn reads_score(v: &Bson) -> bool {
 pub(crate) fn replace_score(v: &mut Bson) -> bool {
     let text = crate::agg_meta::replace(v, "textScore", SCORE);
     crate::agg_meta::replace(v, "score", SCORE) || text
+}
+
+/// A projection with its expressions' reads of the text score reads of
+/// [`SCORE`]; a field that is the score itself is left as it is given.
+pub(crate) fn projection_reading_score(spec: &Document) -> Document {
+    spec.iter()
+        .map(|(field, v)| {
+            let mut v = v.clone();
+            if secantus_core::projection::meta_spec(&v).is_none() {
+                replace_score(&mut v);
+            }
+            (field.clone(), v)
+        })
+        .collect()
 }
 
 /// `sort` with a sort by the score as one by [`SCORE`], highest first, and

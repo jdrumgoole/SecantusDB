@@ -89,6 +89,22 @@ pub(crate) fn hinted_geo(
     Ok(hinted_spec(storage, db, coll, hint)?.and_then(|s| GeoIndex::from_spec(&s)))
 }
 
+/// A hint to a text index: how it reads a document, and its key pattern.
+pub(crate) fn hinted_text(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+    hint: Option<&Bson>,
+) -> Result<Option<(secantus_core::fts::TextSpec, Document)>, StorageError> {
+    let Some(hint) = hint else { return Ok(None) };
+    Ok(hinted_spec(storage, db, coll, hint)?.and_then(|s| {
+        let key = s.get_document("key").ok()?;
+        let spec = secantus_core::fts::is_text_key(key)
+            .then(|| secantus_core::fts::TextSpec::parse(key, &s))??;
+        Some((spec, key.clone()))
+    }))
+}
+
 /// A hint to a hashed index that holds an entry for every document (not
 /// sparse, not partial; a document missing the field is keyed on the hash
 /// of null). The store reads such an index its own way and declines it, so

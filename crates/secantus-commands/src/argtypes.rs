@@ -328,6 +328,11 @@ pub fn array_filters_problem(filters: &[Document]) -> Option<CommandError> {
         if let Some(op) = secantus_core::query::first_unknown_operator(f) {
             return Some(bad_value(format!("{PARSE}unknown operator: {op}")));
         }
+        if crate::text::holds(f) {
+            return Some(bad_value(format!(
+                "{PARSE}$text is not allowed in this context"
+            )));
+        }
         let idents = secantus_core::update::extract_af_identifiers(f);
         let ident = match idents.as_slice() {
             [] => {

@@ -135,6 +135,9 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
         } else {
             made
         });
+        if live && name == "$redact" {
+            out.push(Bson::Document(doc! { "$unset": SCORE }));
+        }
         live &= !ENDS.contains(&name.as_str());
     }
     if live {

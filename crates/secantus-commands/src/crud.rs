@@ -1004,6 +1004,17 @@ pub(crate) fn text_write_problem(
     hint: Option<&Bson>,
     sort: Option<&Document>,
 ) -> Option<(i32, String)> {
+    if let Some(sort) = sort.filter(|s| s.values().any(|v| matches!(v, Bson::Document(_)))) {
+        if let Err(e) = argtypes::require_sort_spec(sort) {
+            return Some((e.code, e.errmsg));
+        }
+        if !crate::text::holds(filter) && crate::text::sort_by_score(sort).1 {
+            return Some((
+                40218,
+                "query requires text score metadata, but it is not available".into(),
+            ));
+        }
+    }
     text_query_problem(storage, db, coll, filter)
         .or_else(|| crate::text::read_problem(filter, hint, sort, false))
 }

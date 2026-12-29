@@ -644,7 +644,12 @@ fn prepared_as(
             _ => out.push(sub_pipelines(stage, coll, mode)?),
         }
     }
-    rewrite_metadata(&mut out)?;
+    // Behind a `$text`, `{$meta: "score"}` is the text's until a stage sets
+    // another (measured 8.2.11, 2026-12-29); `text_pipeline` reads it.
+    let sets = |s: &Bson| matches!(stage_name(s), "$_secantusScore" | "$_secantusFuse");
+    if !crate::text_pipeline::leads(&out) || out.iter().any(sets) {
+        rewrite_metadata(&mut out)?;
+    }
     Ok(out)
 }
 

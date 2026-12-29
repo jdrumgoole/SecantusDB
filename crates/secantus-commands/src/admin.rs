@@ -3934,7 +3934,14 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
         }
         Some("wildcard")
     } else {
-        key.values().filter_map(Bson::as_str).last()
+        let last = key.values().filter_map(Bson::as_str).last();
+        if last == Some("wildcard") && wildcards.len() > 1 {
+            return Some(coded(
+                7246201,
+                "Index Key can contain only one wildcard index field",
+            ));
+        }
+        last
     };
     // Known but unsupported kinds keep the storage layer's own refusal.
     match plugin {
@@ -4879,7 +4886,12 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
         )));
     }
     let is_text = secantus_core::fts::is_text_key(key);
-    if is_text {
+    // A collation of its own, which no text index has, is refused first
+    // ([`crate::text_index::collation_problem`]).
+    let collated = spec
+        .get_document("collation")
+        .is_ok_and(|c| c.get_str("locale") != Ok("simple"));
+    if is_text && !collated {
         if let Err(why) = crate::text_index::catalog_spec(spec) {
             return Some(in_spec(67, "CannotCreateIndex", &versioned_text, &why));
         }

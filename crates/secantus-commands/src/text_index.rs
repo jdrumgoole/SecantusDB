@@ -52,6 +52,9 @@ fn field_problem(field: &str) -> Option<&'static str> {
 /// The catalog's key pattern for a requested `key`, and the text fields it
 /// names (none in the catalog's own form).
 fn catalog_key(key: &Document) -> Result<(Document, Vec<String>), String> {
+    if key.get_str(SCORE_FIELD) == Ok("text") {
+        return Err("expecting _ftsx:1".into());
+    }
     let mut out = Document::new();
     let mut fields = Vec::new();
     let mut entries = key.iter().peekable();
@@ -72,8 +75,13 @@ fn catalog_key(key: &Document) -> Result<(Document, Vec<String>), String> {
         }
         seen_text = true;
         if field == TERM_FIELD {
-            if entries.next().is_none_or(|(next, _)| next != SCORE_FIELD) {
-                return Err("expected _ftsx after _fts".into());
+            match entries.next() {
+                Some((next, score)) if next == SCORE_FIELD => {
+                    if secantus_core::order::cmp(score, &Bson::Int32(1)).is_ne() {
+                        return Err("expecting _ftsx:1".into());
+                    }
+                }
+                _ => return Err("expected _ftsx after _fts".into()),
             }
         } else {
             fields.push(field.clone());

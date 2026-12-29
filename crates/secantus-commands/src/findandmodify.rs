@@ -926,20 +926,7 @@ fn project_with_score(
     score: Option<f64>,
     vars: &Vars,
 ) -> Result<Bson, CommandError> {
-    let mut whole: Vec<&str> = Vec::new();
-    let read: Document = spec
-        .iter()
-        .map(|(field, v)| {
-            let mut v = v.clone();
-            match secantus_core::projection::meta_spec(&v) {
-                Some("textScore" | "score") => whole.push(field),
-                _ => {
-                    crate::text::replace_score(&mut v);
-                }
-            }
-            (field.clone(), v)
-        })
-        .collect();
+    let read = crate::text::projection_reading_score(spec);
     if let Some(score) = score {
         value.insert(crate::text::SCORE, score);
     }
@@ -950,7 +937,13 @@ fn project_with_score(
     };
     out.remove(crate::text::SCORE);
     if let Some(score) = score {
-        for field in whole {
+        let whole = spec.iter().filter(|(_, v)| {
+            matches!(
+                secantus_core::projection::meta_spec(v),
+                Some("textScore" | "score")
+            )
+        });
+        for (field, _) in whole {
             secantus_core::aggregate::set_added_field(&mut out, field, &Bson::Double(score));
         }
     }

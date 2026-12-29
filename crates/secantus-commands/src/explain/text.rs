@@ -218,6 +218,9 @@ fn ran(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ran>, StorageError> {
         // A filter nothing passes.
         return Ok(None);
     }
+    if crate::text::is_dry(ask.coll) {
+        return Ok(None);
+    }
     let node = planned(storage, ask, &canonical)?;
     if !storage.collection_exists(ask.db, ask.coll)? {
         return Ok(None);
