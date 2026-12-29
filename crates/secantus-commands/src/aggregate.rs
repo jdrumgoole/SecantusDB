@@ -4236,10 +4236,10 @@ fn validate_inhibit_optimization(spec: Option<&Bson>) -> Result<(), CommandError
 
 /// `$unwind`'s string form must be a field PATH, i.e. `$`-prefixed.
 fn validate_unwind(spec: Option<&Bson>) -> Result<(), CommandError> {
-    let path = match spec {
-        Some(Bson::String(p)) => p.clone(),
+    let (path, index) = match spec {
+        Some(Bson::String(p)) => (p.as_str(), None),
         Some(Bson::Document(d)) => match d.get_str("path") {
-            Ok(p) => p.to_string(),
+            Ok(p) => (p, d.get_str("includeArrayIndex").ok()),
             Err(_) => return Ok(()),
         },
         _ => return Ok(()),
@@ -4253,14 +4253,25 @@ fn validate_unwind(spec: Option<&Bson>) -> Result<(), CommandError> {
             "no path specified to $unwind stage",
         ));
     }
-    if !path.starts_with('$') {
+    let Some(field) = path.strip_prefix('$') else {
         return Err(CommandError::new(
             28818,
             "Location28818",
             format!("path option to $unwind stage should be prefixed with a '$': {path}"),
         ));
+    };
+    // Both are a `FieldPath`: no name in them is empty or begins with a `$`,
+    // so a variable is no path either (measured 8.2.11, 2026-12-29).
+    match [Some(field), index]
+        .into_iter()
+        .flatten()
+        .find_map(secantus_core::expr_parse::field_path_error)
+    {
+        Some(secantus_core::fallback::Fallback::Mongo { code, message, .. }) => {
+            Err(CommandError::new(code, format!("Location{code}"), message))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// `$bucket` needs at least two boundaries to define one bucket.
