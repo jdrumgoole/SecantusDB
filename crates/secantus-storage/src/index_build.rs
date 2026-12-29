@@ -1235,6 +1235,13 @@ impl Storage {
                             return Err(scan_stopped(scanned, 16755, &no_geo_keys(&d, &why)));
                         }
                     }
+                    if let Some(text) = &ix.desc.text {
+                        if self.doc_in_partial(&d, &ix.desc)? {
+                            if let Some((code, why)) = text.problem(&d) {
+                                return Err(scan_stopped(scanned, code, &why));
+                            }
+                        }
+                    }
                     if let Some(why) = hashed_array_problem(&d, &ix.key) {
                         return Err(scan_stopped(scanned, 16766, &why));
                     }
@@ -1598,12 +1605,11 @@ impl Storage {
                     continue;
                 };
                 // The sort key of the document's own key that this entry is.
-                let Some(kb) = ix
+                let Some((kb, values)) = ix
                     .desc
                     .key_values(&d, ix.desc.sparse)?
                     .into_iter()
                     .find(|(_, values)| shape.exact(values).is_ok_and(|e| e == *prefix))
-                    .map(|(kb, _)| kb)
                 else {
                     continue;
                 };
@@ -1618,6 +1624,7 @@ impl Storage {
                             &kb,
                             ix.desc.collation.as_ref(),
                         )
+                        .of_text_key(&values)
                     },
                 ))));
             }
@@ -1908,10 +1915,10 @@ impl Storage {
     }
 }
 
-/// A geo index's catalog options as the one-step build records them: always
-/// multikey, and a `2dsphere` index's format version.
+/// A geo or text index's catalog options as the one-step build records them:
+/// always multikey, and a `2dsphere` index's format version.
 fn with_geo_options(mut stored: Document, key: &Document, options: &Document) -> Document {
-    if parse_geo_2d(key, options).is_some() {
+    if parse_geo_2d(key, options).is_some() || secantus_core::fts::is_text_key(key) {
         stored.insert("multikey", Bson::Boolean(true));
     }
     if parse_geo_sphere(key, options).is_some() {

@@ -750,6 +750,7 @@ fn residual_quals(residual: &secantus_pgplan::ColumnExpr) -> Option<Vec<OpQual>>
             expr: Box::new(other.clone()),
             fields: fields.clone(),
             params: params.clone(),
+            own_params: usize::MAX,
             param_types: param_types.clone(),
             result_type: String::new(),
             widths: vec![None; fields.len()],

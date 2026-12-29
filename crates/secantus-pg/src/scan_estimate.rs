@@ -11973,7 +11973,7 @@ mod limit_tests {
 /// the built-in types is a function of `procost` 1 (`pg_proc.dat`): one
 /// `cpu_operator_cost` per evaluation.
 const UNIT_COST_OPERATORS: &[&str] = &[
-    "+", "-", "*", "/", "%", "||", "=", "<>", "<", ">", "<=", ">=",
+    "+", "-", "*", "/", "%", "||", "=", "<>", "<", ">", "<=", ">=", "<->", "<#>", "<=>",
 ];
 
 /// `cost_qual_eval_node`'s per-row cost, in operators, of a select-list
@@ -12346,10 +12346,10 @@ fn row_entry_cost(e: &secantus_pgplan::ColumnExpr) -> Option<(f64, i64)> {
     else {
         return None;
     };
-    if read
-        .iter()
-        .any(|(_, _, t)| secantus_pgplan::pgtypes::oid_of_name(t).is_none_or(|oid| oid >= 10000))
-        || secantus_pgplan::pgtypes::oid_of_name(result_type).is_none_or(|oid| oid >= 10000)
+    if read.iter().any(|(_, _, t)| {
+        !secantus_pgplan::vector::is_vector_type(t)
+            && secantus_pgplan::pgtypes::oid_of_name(t).is_none_or(|oid| oid >= 10000)
+    }) || secantus_pgplan::pgtypes::oid_of_name(result_type).is_none_or(|oid| oid >= 10000)
     {
         return None;
     }
@@ -12392,7 +12392,8 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
             return None;
         };
         if fields.iter().any(|(_, _, t)| {
-            secantus_pgplan::pgtypes::oid_of_name(t).is_none_or(|oid| oid >= 10000)
+            !secantus_pgplan::vector::is_vector_type(t)
+                && secantus_pgplan::pgtypes::oid_of_name(t).is_none_or(|oid| oid >= 10000)
         }) || secantus_pgplan::pgtypes::oid_of_name(result_type).is_none_or(|oid| oid >= 10000)
         {
             return None;
@@ -12402,6 +12403,14 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
         width += type_width(result_type, -1);
     }
     Some((cost, width))
+}
+
+/// Whether a computed ORDER BY key reads a column not in `fields`.
+pub(crate) fn keys_read_beside(sel: &secantus_pgplan::Select, fields: &[String]) -> bool {
+    sel.order.iter().filter_map(|k| k.expr.as_ref()).any(|e| {
+        matches!(e, secantus_pgplan::ColumnExpr::Row { fields: read, .. }
+            if read.iter().any(|(_, f, _)| !fields.contains(f)))
+    })
 }
 
 /// `equal()` of two row expressions: the same tree over the same columns,

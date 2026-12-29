@@ -89,6 +89,7 @@ pub fn repair(
                     .any(|t| salvaged(t));
             if shared_index_salvaged || table_salvaged || inconsistent {
                 duplicates += storage.rebuild_indexes(&db, &coll)?;
+                storage.reset_search_graphs(&db, &coll)?;
                 log(&format!("Rebuilt the indexes of {ns}"));
                 rebuilt.push(ns);
             } else {
@@ -349,7 +350,8 @@ impl Storage {
                     break;
                 }
                 let blob = cur.get_value_u()?;
-                if !blob.is_empty() && name != ID_INDEX_NAME {
+                if !blob.is_empty() && name != ID_INDEX_NAME && !search_index::is_search_row(&name)
+                {
                     let payload = decode_doc(&blob)?;
                     let key = payload.get_document("key").cloned().unwrap_or_default();
                     let mut options = payload.get_document("options").cloned().unwrap_or_default();

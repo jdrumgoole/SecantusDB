@@ -223,9 +223,10 @@ impl PgHandler {
                     self.storage
                         .drop_index(self.db(), table, name)
                         .map_err(|e| Self::storage_err("could not alter the index", e))?;
-                    self.storage
-                        .create_index(self.db(), table, name, &key_spec, &options)
-                        .map_err(|e| Self::storage_err("could not alter the index", e))
+                    self.build_index("could not alter the index", table, &options, || {
+                        self.storage
+                            .create_index(self.db(), table, name, &key_spec, &options)
+                    })
                 })?;
                 continue;
             }
@@ -324,9 +325,10 @@ impl PgHandler {
                     bson::doc! { new_field.clone(): { "$exists": true } },
                 );
             }
-            self.storage
-                .create_index(self.db(), &table, to, &key_spec, &options)
-                .map_err(|e| Self::storage_err("could not rename the index", e))?;
+            self.build_index("could not rename the index", &table, &options, || {
+                self.storage
+                    .create_index(self.db(), &table, to, &key_spec, &options)
+            })?;
             self.storage
                 .drop_index(self.db(), &table, bare)
                 .map_err(|e| Self::storage_err("could not rename the index", e))?;

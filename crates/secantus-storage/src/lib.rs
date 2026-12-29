@@ -40,6 +40,7 @@ use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
 use secantus_core::deadline;
 use secantus_core::diff::compute_update_description_for;
+use secantus_core::fts::TextSpec;
 use secantus_core::keystring;
 use secantus_core::order;
 use secantus_core::order::{with_bindata_order, BinDataOrder};
@@ -80,9 +81,11 @@ mod lockfile;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
 mod scan_bounds;
+pub mod search_index;
 mod sizes;
 pub mod store_format;
 mod tuple_headers;
+pub mod vector_index;
 
 pub use catalog_changes::CatalogChange;
 pub use index_build::{IndexBuildAbort, IndexBuildInfo, IndexBuildSpec};
@@ -513,6 +516,8 @@ pub struct UserTransactionHandle {
     /// The catalog-change counter just before the transaction's snapshot was
     /// taken: see [`UserTransactionHandle::catalog_changed_since_snapshot`].
     catalog_epoch: u64,
+    /// Its snapshot, for a vacuum of a vector index to wait for.
+    snapshot: Option<vector_index::SnapshotHold>,
 }
 
 impl UserTransactionHandle {
@@ -1332,8 +1337,11 @@ fn make_index_table(
     };
     let own = mdb_catalog::wired_tiger_config_string(spec.get("storageEngine"));
     let v0 = ixkeys::keystring_version(spec) == keystring::Version::V0;
-    let cfg =
-        mdb_catalog::index_table_cfg(unique, v0, &defaults, Some(&own), !store.data_nonlogged);
+    let cfg = if spec.contains_key(vector_index::VECTOR_OPT) {
+        mdb_catalog::vector_index_table_cfg(!store.data_nonlogged)
+    } else {
+        mdb_catalog::index_table_cfg(unique, v0, &defaults, Some(&own), !store.data_nonlogged)
+    };
     create_user_configured_table(
         session,
         &mdb_catalog::table_uri(&ident),
@@ -2908,6 +2916,11 @@ struct IndexDesc {
     /// `Some` for a wildcard index: its projection and the position of its
     /// `$**` field.
     wildcard: Option<WildcardDesc>,
+    /// `Some` for a text index: what of a document it reads.
+    text: Option<Arc<TextSpec>>,
+    /// `Some` for a vector index, whose entries are nodes of a graph
+    /// ([`vector_index`]).
+    vector: Option<vector_index::VectorIndex>,
     /// The collection is clustered (a duplicate key is reported as
     /// mongod reports one on a clustered collection's key).
     clustered: bool,
@@ -2925,13 +2938,18 @@ impl IndexDesc {
     /// The index keys `doc` gives this index, encoded in the index's own
     /// BinData order whichever server is writing.
     fn key_variants(&self, doc: &Document, sparse: bool) -> Result<Vec<Vec<u8>>> {
-        with_bindata_order(self.key_order, || {
-            index_key_variants_c(doc, &self.key_spec, sparse, self.collation.as_ref())
-        })
+        Ok(self
+            .key_values(doc, sparse)?
+            .into_iter()
+            .map(|(kb, _)| kb)
+            .collect())
     }
 
     /// [`Self::key_variants`] with the values each key is made of.
     fn key_values(&self, doc: &Document, sparse: bool) -> Result<Vec<(Vec<u8>, Vec<Bson>)>> {
+        if let Some(text) = &self.text {
+            return text_key_values(doc, text, &self.key_spec);
+        }
         with_bindata_order(self.key_order, || {
             index_key_values_c(doc, &self.key_spec, sparse, self.collation.as_ref())
         })
@@ -3053,6 +3071,11 @@ impl IndexDesc {
     /// document holds an array under it (its own entries say where).
     fn multikey_paths_of(&self, doc: &Document) -> (bool, Vec<Vec<String>>) {
         let mut paths: Vec<Vec<String>> = vec![Vec::new(); self.key_spec.len()];
+        if self.text.is_some() || self.vector.is_some() {
+            // A text index is multikey from its creation on, with no paths;
+            // a vector index never is.
+            return (false, paths);
+        }
         if let Some(g) = &self.geo_2d {
             // Several locations make the index multikey; the trailing fields
             // are kept whole in a key, never expanded.
@@ -3087,6 +3110,36 @@ impl IndexDesc {
             return (paths.iter().any(|p| !p.is_empty()), paths);
         }
         (doc_makes_multikey(doc, &self.key_spec), paths)
+    }
+}
+
+/// The keys `doc` has in a text index, each as its sort-key bytes and its
+/// values: the fields before the text ones, the term, its score, the fields
+/// after.
+fn text_key_values(
+    doc: &Document,
+    text: &TextSpec,
+    key_spec: &Document,
+) -> Result<Vec<(Vec<u8>, Vec<Bson>)>> {
+    let keys = text.keys(doc).map_err(text_fault)?;
+    keys.into_iter()
+        .map(|values| {
+            let parts = values
+                .iter()
+                .zip(key_spec.values())
+                .map(|(v, dir)| enc_dir_c(v, direction_of(dir).unwrap_or(1), None))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((compound_join(&parts), values))
+        })
+        .collect()
+}
+
+/// A document a text index cannot hold, as a write reports it.
+fn text_fault((code, errmsg): (i32, String)) -> StorageError {
+    StorageError::QueryError {
+        code,
+        errmsg,
+        exec: false,
     }
 }
 
@@ -3502,6 +3555,20 @@ impl UniqueConflict {
             collation: coll.map(|c| c.spec().clone()),
             clustered: false,
         }
+    }
+
+    /// The conflict of a text index's key: `values` themselves, which no
+    /// field of the document holds.
+    fn of_text_key(mut self, values: &[Bson]) -> Self {
+        if secantus_core::fts::is_text_key(&self.key_pattern) {
+            self.key_value = self
+                .key_pattern
+                .keys()
+                .cloned()
+                .zip(values.iter().cloned())
+                .collect();
+        }
+        self
     }
 
     /// Mark the conflict as one on a clustered collection's key.
@@ -4769,6 +4836,39 @@ fn sparse_index_usable(key_spec: &Document, filter: &Document) -> bool {
         .any(|field| !predicate_may_match_missing(filter.get(field)))
 }
 
+/// A search of a text index ([`Storage::text_rows`]).
+pub struct TextAsk<'a> {
+    /// The index's name.
+    pub index: &'a str,
+    /// The values of the key fields ahead of the text's.
+    pub prefix: &'a [Bson],
+    /// The terms looked up, in the order they are.
+    pub terms: &'a [String],
+    /// What a document found must match besides.
+    pub filter: &'a Document,
+    pub vars: &'a Vars,
+    pub collation: Option<&'a Collation>,
+    /// Stop at this many documents; a score is then the first term's alone.
+    pub max: Option<usize>,
+}
+
+/// A document a text search found, and its score.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRow {
+    pub rid: RecordId,
+    pub score: f64,
+    pub blob: Vec<u8>,
+}
+
+/// What a text search read ([`Storage::text_rows`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextRows {
+    pub rows: Vec<TextRow>,
+    /// The index entries it read, and the documents it fetched for them.
+    pub keys: i64,
+    pub docs: i64,
+}
+
 /// True if any field of `key_spec` is array-valued in `doc` — either an array
 /// leaf or a dotted path descending through an array. That's the signal that
 /// marks an index multikey. Mirrors `storage._doc_makes_multikey`.
@@ -4821,8 +4921,20 @@ pub(crate) fn unsupported_index_type(
             ))),
         };
     }
-    if parse_geo_2d(key_spec, options).is_some() {
+    if parse_geo_2d(key_spec, options).is_some()
+        || vector_index::VectorIndex::parse(key_spec, options).is_some()
+    {
         return None;
+    }
+    if let Some(text) = TextSpec::parse(key_spec, options) {
+        // Versions 1 and 2 split and key their terms differently.
+        return (text.version() != 3).then(|| {
+            StorageError::CreateIndexUnsupported(format!(
+                "text indexes of version {} are not supported by the Rust storage engine; \
+                 version 3 is",
+                text.version()
+            ))
+        });
     }
     for (field, v) in key_spec {
         if direction_of(v).is_none() && !secantus_core::hashed::is_hashed_spec(v) {
@@ -4849,6 +4961,8 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
     let geo_2d = parse_geo_2d(&key_spec, opts);
     let geo_sphere = parse_geo_sphere(&key_spec, opts);
     let wildcard = WildcardDesc::parse(&key_spec, opts);
+    let text = TextSpec::parse(&key_spec, opts).map(Arc::new);
+    let vector = vector_index::VectorIndex::parse(&key_spec, opts);
     IndexDesc {
         name,
         key_spec,
@@ -4861,6 +4975,8 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         geo_2d,
         geo_sphere,
         wildcard,
+        text,
+        vector,
         clustered: false,
         rid_bytes: false,
         key_order: index_bindata_order(opts),
@@ -4912,6 +5028,9 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
             .then(|| key_walk_problem(doc, &desc.key_spec))
             .flatten()
         {
+            return Some(found);
+        }
+        if let Some(found) = desc.text.as_ref().and_then(|t| t.problem(doc)) {
             return Some(found);
         }
         if let Some(gs) = &desc.geo_sphere {
@@ -5646,6 +5765,7 @@ fn index_key_variants(doc: &Document, key_spec: &Document, sparse: bool) -> Resu
 }
 
 /// [`index_key_variants`] for an index keyed by a collation.
+#[cfg(test)]
 fn index_key_variants_c(
     doc: &Document,
     key_spec: &Document,
@@ -6751,6 +6871,17 @@ pub struct Storage {
     /// relation-name lookup [`Self::index_owners`] answers from, kept
     /// current from the index catalog's change log (RP-928).
     index_names: Mutex<Option<IndexNameIndex>>,
+    /// What is kept about the vector indexes in use, by table ident.
+    vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
+    /// Held by whoever builds a search index's graphs.
+    search_build: Mutex<()>,
+    /// Some graph of a search index may not be built.
+    search_unbuilt: AtomicBool,
+    /// The entries of each search graph that have died since its last
+    /// vacuum, or since the store was opened.
+    search_dead: Mutex<HashMap<String, u64>>,
+    /// The snapshots transactions and vector searches read in.
+    snapshots: Arc<vector_index::Snapshots>,
     /// Dirty budget for one multi-document transaction, as a share of the
     /// cache: 0.75 x the engine's trigger ([`dirty_trigger`]), the shape of
     /// mongod's `TransactionTooLargeForCache` threshold. A transaction's dirty
@@ -9944,6 +10075,18 @@ impl Storage {
                     reconciled.removed.join(", ")
                 );
             }
+            begin_untimestamped(&boot, table_mode && !in_memory)?;
+            let unbuilt_graphs =
+                match search_index::reset_at_open(&boot, reconciled.foreign, table_mode) {
+                    Ok(idents) => {
+                        commit_untimestamped(&boot)?;
+                        idents
+                    }
+                    Err(e) => {
+                        let _ = boot.rollback_transaction(None);
+                        return Err(e);
+                    }
+                };
             // Drop any table a crash or a rollback left that no catalog row
             // or placement names.
             reconcile_idents(&boot)?;
@@ -9975,9 +10118,17 @@ impl Storage {
             for ident in gone {
                 tuple_headers::drop_of(&boot, &ident)?;
             }
-            (state, oplog, replay_from, truncation, reconciled.unfinished)
+            (
+                state,
+                oplog,
+                replay_from,
+                truncation,
+                reconciled.unfinished,
+                unbuilt_graphs,
+            )
         };
-        let (mut state, oplog_table, replay_from, truncation, unfinished_builds) = state;
+        let (mut state, oplog_table, replay_from, truncation, unfinished_builds, unbuilt_graphs) =
+            state;
         let oplog_uri = oplog_table.uri.clone();
         // The oplog state as the last close left it: the size storer's
         // counts are trusted only when it is the state they were saved with.
@@ -10089,6 +10240,11 @@ impl Storage {
             list_cache: std::sync::RwLock::new(HashMap::new()),
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
+            vector_states: Mutex::default(),
+            search_build: Mutex::default(),
+            search_unbuilt: AtomicBool::new(!unbuilt_graphs.is_empty()),
+            search_dead: Mutex::default(),
+            snapshots: Arc::default(),
             txn_dirty_share: opts
                 .txn_dirty_budget
                 .unwrap_or(true)
@@ -10171,6 +10327,9 @@ impl Storage {
             storage.initiated_now.store(true, Ordering::Release);
         }
         storage.load_term()?;
+        for ident in &unbuilt_graphs {
+            storage.begin_vector_side(ident, None);
+        }
         if storage.data_nonlogged {
             // Crash recovery: the data tables rolled back to the last stable
             // checkpoint; the (WAL-logged) oplog has everything. Replay the
@@ -12209,6 +12368,11 @@ impl Storage {
         mdb_catalog::remove_placement(session, db, coll)?;
         let s = self.sizes.get(db, coll);
         self.sizes.adjust(session, db, coll, Delta::drop_all(&s));
+        for (name, ident) in &p.indexes {
+            if search_index::is_search_row(name) {
+                self.vector_build_gone(ident).store(true, Ordering::SeqCst);
+            }
+        }
         let pending = self.drop_pending.clone();
         session.on_transaction_end(Box::new(move |committed| {
             if committed {
@@ -12254,6 +12418,9 @@ impl Storage {
             return Ok(());
         };
         mdb_catalog::write_placement(session, db, coll, &p)?;
+        if search_index::is_search_row(name) {
+            self.vector_build_gone(&ident).store(true, Ordering::SeqCst);
+        }
         let pending = self.drop_pending.clone();
         session.on_transaction_end(Box::new(move |committed| {
             if committed {
@@ -12472,6 +12639,7 @@ impl Storage {
     /// Drop `ident`'s table now if nothing has it open, else when the
     /// drop-pending reaper next finds it free (`drop_pending`).
     fn drop_ident_table(&self, ident: &str) {
+        self.forget_vector_state(ident);
         self.drop_pending.lock().push(ident.to_string());
         reap_drop_pending(&self.conn, &self.drop_pending);
     }
@@ -14751,6 +14919,7 @@ impl Storage {
             registry_gen: 0,
             planner_gen: None,
             catalog_epoch: 0,
+            snapshot: None,
             opened_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_micros() as i64),
@@ -14859,8 +15028,10 @@ impl Storage {
         let registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
         let planner_gen = planner_settled();
         let catalog_epoch = catalog_changes::catalog_epoch();
+        let snapshot = self.snapshots.note();
         match session.reset_snapshot() {
             Ok(()) => {
+                handle.snapshot = Some(snapshot);
                 handle.epoch = Some(epoch);
                 handle.catalog_epoch = catalog_epoch;
                 handle.registry_gen = registry_gen;
@@ -14926,6 +15097,7 @@ impl Storage {
             handle.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
             handle.planner_gen = planner_settled();
             handle.catalog_epoch = catalog_changes::catalog_epoch();
+            handle.snapshot = Some(self.snapshots.note());
             session.begin_transaction(None)?;
             handle.began = true;
         }
@@ -15189,6 +15361,7 @@ impl Storage {
         LAST_COMMIT_TS.with(|t| t.set(None));
         // Given back once the transaction has ended, whichever way.
         let _grown = handle.cache_part.take();
+        let _snapshot = handle.snapshot.take();
         if handle.doomed {
             self.rollback_user_transaction(handle)?;
             return Err(StorageError::WriteConflict);
@@ -15400,6 +15573,7 @@ impl Storage {
         release_shared: bool,
     ) -> Result<()> {
         let _grown = handle.cache_part.take();
+        let _snapshot = handle.snapshot.take();
         let _planner = PlannerScope::ending(handle);
         let _registry = RegistryEnd(std::mem::take(&mut handle.wrote_registry));
         handle.deferred_creates.clear();
@@ -15587,6 +15761,7 @@ impl Storage {
             fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
             fresh.planner_gen = planner_settled();
             fresh.catalog_epoch = catalog_changes::catalog_epoch();
+            fresh.snapshot = Some(self.snapshots.note());
             session.begin_transaction(None)?;
             fresh.began = true;
             // Any read takes the snapshot; the collection registry always
@@ -15710,6 +15885,7 @@ impl Storage {
                     fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
                     fresh.planner_gen = planner_settled();
                     fresh.catalog_epoch = catalog_changes::catalog_epoch();
+                    fresh.snapshot = Some(self.snapshots.note());
                     session.begin_transaction(None)?;
                     fresh.began = true;
                     // REPEATABLE READ may move only onto a snapshot that sees
@@ -15830,6 +16006,7 @@ impl Storage {
             standin.opened_at = handle.opened_at;
             standin.doomed = true;
             if let Some(session) = standin.session.as_ref() {
+                standin.snapshot = Some(self.snapshots.note());
                 session.begin_transaction(None)?;
                 standin.began = true;
             }
@@ -19454,6 +19631,7 @@ impl Storage {
                     })
                 })?;
             }
+            self.build_if_vector(&*self.op_session()?, &ident, db, coll, key_spec, options)?;
             // The catalog row is the commit point of a fully-built index.
             self.retry_write_conflicts("create_index", || {
                 let session = self.op_session()?;
@@ -19507,6 +19685,7 @@ impl Storage {
         let mut listed = false;
         let made = (|| -> Result<()> {
             self.insert_built_entries(session, &ident, db, coll, name, &plan.entries)?;
+            self.build_if_vector(session, &ident, db, coll, key_spec, options)?;
             record_index_ident(self, session, db, coll, name, &ident, true)?;
             listed = true;
             self.commit_index(
@@ -19533,6 +19712,27 @@ impl Storage {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// Build a vector index into its table `ident`.
+    fn build_if_vector(
+        &self,
+        session: &Session,
+        ident: &str,
+        db: &str,
+        coll: &str,
+        key_spec: &Document,
+        options: &Document,
+    ) -> Result<()> {
+        let index = vector_index::VectorIndex::parse(key_spec, options);
+        let Some(index) = index.filter(|_| index_ready(options)) else {
+            return Ok(());
+        };
+        let partial = options
+            .get_document("partialFilterExpression")
+            .ok()
+            .filter(|d| !d.is_empty());
+        self.build_vector_index(session, (db, coll), &index, partial, ident)
     }
 
     /// Write a building index's entry rows into its table `ident`.
@@ -19718,7 +19918,10 @@ impl Storage {
     ) -> Result<Option<IndexPlan>> {
         // An index not ready is built empty: no row is read, so no key can
         // fail and no duplicate is reported.
-        let entries: Vec<EntryKey> = if !index_ready(options) {
+        let entries: Vec<EntryKey> = if !index_ready(options)
+            || vector_index::VectorIndex::parse(key_spec, options).is_some()
+        {
+            // (A vector index is built straight into its table.)
             Vec::new()
         } else if let Some(geo) = &geo {
             // 2d geo index: one geohash cell per point-valued doc. Always flagged
@@ -19820,6 +20023,44 @@ impl Storage {
                     );
                 }
                 stored_options.insert(MULTIKEY_PATHS, recorded);
+            }
+            out
+        } else if let Some(text) = TextSpec::parse(key_spec, options) {
+            // mongod's catalog calls a text index multikey from its creation
+            // on, with no paths.
+            stored_options.insert("multikey", Bson::Boolean(true));
+            let desc = index_desc_from(name.to_string(), key_spec.clone(), stored_options);
+            let shape = desc.shape();
+            let mut out: Vec<EntryKey> = Vec::new();
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
+            {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                let d = decode_doc(&blob)?;
+                if !doc_in_partial_of(&d, &desc)? {
+                    continue;
+                }
+                if let Some((code, why)) = text.problem(&d) {
+                    return Err(scan_stopped(scanned, code, &why));
+                }
+                for (kb, values) in desc.key_values(&d, desc.sparse)? {
+                    if desc.unique && !seen.insert(kb.clone()) {
+                        return Err(StorageError::DuplicateKey(Box::new(
+                            UniqueConflict::new(
+                                format!("{db}.{coll}"),
+                                name,
+                                key_spec,
+                                &d,
+                                &kb,
+                                None,
+                            )
+                            .of_text_key(&values),
+                        )));
+                    }
+                    out.push(shape.entry(&values, &rid)?);
+                }
             }
             out
         } else {
@@ -20282,7 +20523,9 @@ impl Storage {
             if d != db {
                 break;
             }
-            rows.entry(c).or_default().push(name);
+            if !search_index::is_search_row(&name) {
+                rows.entry(c).or_default().push(name);
+            }
             more = cur.next()?;
         }
         for (coll, names) in rows {
@@ -20834,7 +21077,15 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        descs.retain(|d| !d.hidden && d.collation.is_none() && d.key_order == order);
+        // A text index answers `$text` alone, not a filter on its other
+        // fields.
+        descs.retain(|d| {
+            !d.hidden
+                && d.collation.is_none()
+                && d.text.is_none()
+                && d.vector.is_none()
+                && d.key_order == order
+        });
         Ok(descs)
     }
 
@@ -20863,6 +21114,10 @@ impl Storage {
             let (d, c, name) = cur.get_key_sss()?;
             if d != db || c != coll {
                 break;
+            }
+            if search_index::is_search_row(&name) {
+                more = cur.next()?;
+                continue;
             }
             let payload = decode_doc(&cur.get_value_u()?)?;
             let key_spec = payload.get_document("key").cloned().unwrap_or_default();
@@ -21578,6 +21833,10 @@ impl Storage {
         if !self.doc_in_partial(doc, desc)? {
             return Ok(out);
         }
+        if let Some(v) = &desc.vector {
+            out.extend(v.entry(doc, recordid)?);
+            return Ok(out);
+        }
         // A geo index: its keys, as mongod's `get2DKeys` / `getS2Keys` make them.
         if let Some(geo) = &desc.geo_2d {
             let shape = desc.shape();
@@ -21686,6 +21945,13 @@ impl Storage {
             if keys.is_empty() {
                 continue;
             }
+            if desc.vector.is_some() {
+                // (No cursor: the table may be one its build has to itself.)
+                for entry in &keys {
+                    self.put_vector_entry(session, (db, coll, &desc.name), entry)?;
+                }
+                continue;
+            }
             let cur = open_index_cursor(session, db, coll, &desc.name, Some("overwrite=false"))?;
             for entry in &keys {
                 self.put_index_entry(session, &cur, db, coll, &desc.name, entry)?;
@@ -21733,6 +21999,7 @@ impl Storage {
                         kb,
                         desc.collation.as_ref(),
                     )
+                    .of_text_key(values)
                 })
                 .on_clustered(desc.clustered),
             ))
@@ -21840,6 +22107,13 @@ impl Storage {
         // An index being built over the collection records the write too.
         self.index_build_side_write(session, db, coll, Some(doc), None, recordid)?;
         for desc in descs {
+            if desc.vector.is_some() {
+                // Its entries go when it is vacuumed.
+                if search_index::is_search_row(&desc.name) {
+                    self.note_dead_vector(&desc.name);
+                }
+                continue;
+            }
             let entries = self.packed_entry_keys(doc, desc, recordid)?;
             if entries.is_empty() {
                 continue;
@@ -21900,6 +22174,7 @@ impl Storage {
                                 &kb,
                                 desc.collation.as_ref(),
                             )
+                            .of_text_key(&values)
                         })));
                     }
                     more = cur.next()?;
@@ -21914,6 +22189,7 @@ impl Storage {
                             &kb,
                             desc.collation.as_ref(),
                         )
+                        .of_text_key(&values)
                     })));
                 }
             }
@@ -21985,6 +22261,9 @@ impl Storage {
         name: &str,
         entry: &EntryKey,
     ) -> Result<()> {
+        if vector_index::is_vector_entry(entry) {
+            return self.put_vector_entry(session, (db, coll, name), entry);
+        }
         cur.reset()?;
         cur.set_key_u(&entry.key);
         cur.set_value_u(&entry.type_bits);
@@ -22065,7 +22344,10 @@ impl Storage {
                 additions.push((desc.name.clone(), packed.clone()));
             }
             for packed in old_keys.difference(&new_keys) {
-                if is_metadata_entry(packed) {
+                if desc.vector.is_some() || is_metadata_entry(packed) {
+                    if search_index::is_search_row(&desc.name) {
+                        self.note_dead_vector(&desc.name);
+                    }
                     continue;
                 }
                 removals.push((desc.name.clone(), packed.clone()));
@@ -22082,7 +22364,12 @@ impl Storage {
     /// index holds no whole-array key, which is not one of mongod's. A
     /// geo index: its entries.
     fn reference_keys(&self, doc: &Document, desc: &IndexDesc) -> Result<HashSet<Vec<u8>>> {
-        if desc.geo_2d.is_some() || desc.geo_sphere.is_some() || desc.wildcard.is_some() {
+        if desc.geo_2d.is_some()
+            || desc.geo_sphere.is_some()
+            || desc.wildcard.is_some()
+            || desc.text.is_some()
+            || desc.vector.is_some()
+        {
             // Only the number of keys a write adds or removes is read from
             // this (`keysInserted`, `keysDeleted`), the same RecordId on both
             // sides of the difference: which one is of no account.
@@ -22190,6 +22477,10 @@ impl Storage {
     ) -> Result<()> {
         let mut open: Option<(&str, Cursor)> = None;
         for (name, entry) in items {
+            if vector_index::is_vector_entry(entry) {
+                self.put_vector_entry(session, (db, coll, name), entry)?;
+                continue;
+            }
             if open.as_ref().is_none_or(|(n, _)| *n != name.as_str()) {
                 let cur = open_index_cursor(session, db, coll, name, Some("overwrite=false"))?;
                 open = Some((name.as_str(), cur));
@@ -22243,6 +22534,7 @@ impl Storage {
             .iter_indexes(session, db, coll)?
             .into_iter()
             .filter(|(_, _, opts)| index_ready(opts))
+            .chain(search_index::graph_specs(session, db, coll)?)
             .map(|(name, key_spec, opts)| {
                 let mut desc = index_desc_from(name, key_spec, &opts);
                 desc.rid_bytes = rid_bytes;
@@ -22545,8 +22837,10 @@ impl Storage {
                 prepare_unique: false,
                 partial: None,
                 geo_2d: None,
+                vector: None,
                 geo_sphere: None,
                 wildcard: None,
+                text: None,
                 clustered,
                 rid_bytes: clustered,
                 key_order: BinDataOrder::Format4,
@@ -22614,7 +22908,7 @@ impl Storage {
     /// A drop's and a rename's own: the tables themselves go with the
     /// placement (`unplace_collection`), and nothing else is left to purge.
     fn remove_index_registry_rows(&self, session: &Session, db: &str, coll: &str) -> Result<()> {
-        for (name, _key_spec, _opts) in self.iter_indexes(session, db, coll)? {
+        for (name, _) in self.collect_idx_rows(session, db, coll)? {
             let ic = session.open_cursor(IDX_TABLE, None)?;
             ic.set_key_sss(db, coll, &name);
             match ic.remove() {
@@ -22688,7 +22982,8 @@ impl Storage {
         let Some(placement) = effective_placement(session, db, coll)? else {
             return Ok(());
         };
-        for (name, ident) in &placement.indexes {
+        let listed = placement.indexes.iter();
+        for (name, ident) in listed.filter(|(n, _)| !search_index::is_search_row(n)) {
             let cur = match session.open_cursor(&mdb_catalog::table_uri(ident), None) {
                 Ok(c) => c,
                 Err(e) if e.is_missing_table() => continue,
@@ -22814,7 +23109,7 @@ impl Storage {
         let descs: Vec<IndexDesc> = self
             .index_descs(session, db, coll)?
             .into_iter()
-            .filter(|d| d.name != ID_INDEX_NAME)
+            .filter(|d| d.name != ID_INDEX_NAME && !search_index::is_search_row(&d.name))
             .collect();
         let mut expected: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
         let mut keys: HashMap<String, i64> = HashMap::new();
@@ -22852,11 +23147,12 @@ impl Storage {
             {
                 id_missing += 1;
             }
-            for desc in &descs {
+            for desc in descs.iter().filter(|d| d.vector.is_none()) {
                 let packed = self.packed_entry_keys(&doc, desc, &recordid)?;
                 let held = if desc.geo_2d.is_some()
                     || desc.geo_sphere.is_some()
                     || desc.wildcard.is_some()
+                    || desc.text.is_some()
                 {
                     packed.iter().filter(|e| !is_metadata_entry(e)).count() as i64
                 } else if packed.is_empty() {
@@ -23472,6 +23768,101 @@ impl Storage {
             more = if backward { cur.prev()? } else { cur.next()? };
         }
         Ok(out)
+    }
+
+    /// The documents a search of text index `ask.index` finds, on one
+    /// snapshot: each term's entries in turn, highest score first (and
+    /// newest record first among equals), a document where it is first met.
+    /// `None` when a block's rows lie over the store, or there is no such
+    /// index.
+    pub fn text_rows(&self, db: &str, coll: &str, ask: &TextAsk) -> Result<Option<TextRows>> {
+        if overlay_for(db, coll).is_some() {
+            return Ok(None);
+        }
+        let in_sets = secantus_core::query::InSets::prepare(ask.filter);
+        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+        let session = self.op_session()?;
+        // A transaction's session reads on its own snapshot already.
+        let own = matches!(session, OpSession::Pooled(..));
+        if own {
+            session.begin_transaction(None)?;
+        }
+        let out = self.text_rows_in(&session, db, coll, ask);
+        if own {
+            let ended = session.rollback_transaction(None);
+            let out = out?;
+            ended?;
+            return Ok(out);
+        }
+        out
+    }
+
+    fn text_rows_in(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        ask: &TextAsk,
+    ) -> Result<Option<TextRows>> {
+        if index_ident(session, db, coll, ask.index)?.is_none() {
+            return Ok(None);
+        }
+        let cur = open_index_cursor(session, db, coll, ask.index, None)?;
+        let shape = self.index_shape(session, db, coll, ask.index)?;
+        let docs = match open_doc_cursor(session, db, coll, None) {
+            Ok(c) => c,
+            Err(e) if e.is_missing_table() => return Ok(Some(TextRows::default())),
+            Err(e) => return Err(e.into()),
+        };
+        let mut found = TextRows::default();
+        // Where each document met is in `rows`; `None` for one left out.
+        let mut met: HashMap<RecordId, Option<usize>> = HashMap::new();
+        for term in ask.terms {
+            let mut at: Vec<Bson> = ask.prefix.to_vec();
+            at.push(secantus_core::fts::key_term(term));
+            let mut more = Self::seek_le(&cur, &shape.seek(&at, true)?)?;
+            let first = shape.seek(&at, false)?;
+            while more {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                let key = cur.get_key_u()?;
+                if key < first {
+                    break;
+                }
+                let (values, rid) = shape.decode(&key, &cur.get_value_u()?)?;
+                let score = values
+                    .get(at.len())
+                    .and_then(Bson::as_f64)
+                    .ok_or_else(|| StorageError::Internal("a text entry has no score".into()))?;
+                more = cur.prev()?;
+                found.keys += 1;
+                if let Some(seen) = met.get(&rid) {
+                    if let Some(row) = seen {
+                        found.rows[*row].score += score;
+                    }
+                    continue;
+                }
+                docs.reset()?;
+                docs.set_key_ssq(db, coll, &rid);
+                docs.search()?;
+                found.docs += 1;
+                let blob = docs.get_value_u()?.as_slice().to_vec();
+                let raw = bson::RawDocument::from_bytes(&blob)
+                    .map_err(|_| StorageError::QueryUnsupported)?;
+                let keep =
+                    secantus_core::query::matches_raw(raw, ask.filter, ask.vars, ask.collation)
+                        .map_err(query_fault)?;
+                met.insert(rid.clone(), keep.then_some(found.rows.len()));
+                if keep {
+                    found.rows.push(TextRow { rid, score, blob });
+                    if ask.max.is_some_and(|max| found.rows.len() >= max) {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+        }
+        Ok(Some(found))
     }
 
     /// Up to `max` entries of index `name` (`_id_` too) as its table holds
@@ -25049,7 +25440,10 @@ impl Storage {
             && key_spec
                 .values()
                 .all(|kind| matches!(kind.as_str(), Some("2d" | "2dsphere")));
+        // A text index is flagged multikey from its creation on, and mongod
+        // records no paths for it.
         let recorded = geo_alone
+            || secantus_core::fts::is_text_key(key_spec)
             || row_opts
                 .as_ref()
                 .is_some_and(|opts| opts.contains_key(MULTIKEY_PATHS));
@@ -25505,13 +25899,15 @@ impl Storage {
                 // The pipeline was checked before any document was read, so
                 // what fails here failed while running, and mongod reports
                 // it under the executor's wrapper.
-                let out = secantus_core::aggregate::with_whole_input_documents(|| {
-                    secantus_core::aggregate::apply_pipeline(
-                        vec![doc.clone()],
-                        pipeline,
-                        let_vars,
-                        None,
-                    )
+                let out = secantus_core::expressions::with_metadata_missing(|| {
+                    secantus_core::aggregate::with_whole_input_documents(|| {
+                        secantus_core::aggregate::apply_pipeline(
+                            vec![doc.clone()],
+                            pipeline,
+                            let_vars,
+                            None,
+                        )
+                    })
                 })
                 .map_err(|fault| match query_fault(fault) {
                     StorageError::QueryError { code, errmsg, .. } => StorageError::QueryError {
@@ -29840,7 +30236,10 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
             if d != db || c != coll {
                 break;
             }
-            rows.push((name, decode_doc(&cur.get_value_u()?)?));
+            // `_mdb_catalog` lists no search index: mongod has none.
+            if !search_index::is_search_row(&name) {
+                rows.push((name, decode_doc(&cur.get_value_u()?)?));
+            }
             more = cur.next()?;
         }
     }

@@ -3454,6 +3454,11 @@ fn add_fields_collect(
 /// field; and anything else on the way is replaced by a document that can hold
 /// it. So over `{a: 5, arr: [1, 2]}`, `a.b` makes `a: {b: ..}` and `arr.0`
 /// makes `arr: [{0: ..}, {0: ..}]` (measured 8.2.11, 2026-10-12).
+pub fn set_added_field(doc: &mut Document, path: &str, value: &Bson) {
+    let parts: Vec<&str> = path.split('.').collect();
+    add_field_at(doc, &parts, value);
+}
+
 fn add_field_at(doc: &mut Document, parts: &[&str], value: &Bson) {
     let Some((head, rest)) = parts.split_first() else {
         return;

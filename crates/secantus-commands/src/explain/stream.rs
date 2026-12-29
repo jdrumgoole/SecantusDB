@@ -93,6 +93,8 @@ struct Tally {
     need_yield: i64,
     keys: i64,
     docs: i64,
+    /// A FETCH's documents its input had already read (`alreadyHasObj`).
+    held: i64,
     seeks: i64,
     dups_tested: i64,
     dups_dropped: i64,
@@ -132,7 +134,7 @@ fn coarse_ms() -> i64 {
 
 /// A filter's failure on a document, as the store reports one
 /// (`secantus_storage::query_fault` through the adapter).
-fn fault(f: secantus_core::fallback::Fallback) -> StorageError {
+pub(super) fn fault(f: secantus_core::fallback::Fallback) -> StorageError {
     match f.as_mongo() {
         Some((code, errmsg)) => StorageError::WriteError {
             code,
@@ -1378,6 +1380,7 @@ fn sort_members(
             secantus_core::sorter::sort_rid_objs(
                 decoded.into_iter().zip(rids).collect(),
                 pattern,
+                None,
                 budgets.sort,
                 top,
             )
@@ -1747,13 +1750,14 @@ impl Stage {
                             t.docs += 1;
                         }
                         m.doc = Some(blob);
-                    } else if *counted && matches!(input.as_ref(), Stage::Or { .. }) {
+                    } else if *counted {
                         // A FETCH above an OR whose branches fetched their
                         // documents examines each again: mongod 8.2.11
                         // counts 400 for `{$or: [...], z: null}` whose
                         // branches read 200 (RM-972).
                         cx.docs += 1;
                         t.docs += 1;
+                        t.held += 1;
                     }
                     if let (Some(f), Some(blob)) = (filter.as_ref(), m.doc.as_ref()) {
                         if !cx.matches(blob, f)? {
@@ -4197,6 +4201,22 @@ pub(crate) struct Report {
     millis: i64,
 }
 
+impl Report {
+    /// A run whose stages counted `stats`, which took it to its end or, for
+    /// a write of one document, to that document.
+    pub(crate) fn of_run(stats: Stats) -> Self {
+        let work = stats.work.unwrap_or_default();
+        Report {
+            works: work.works,
+            advanced: work.advanced,
+            eof: work.eof,
+            eof_work: work.eof,
+            millis: 0,
+            stats,
+        }
+    }
+}
+
 /// mongod's `CommonStats` for a stage: every work advanced, needed more
 /// time, or returned EOF (the one that waits is told apart after:
 /// [`Stream::waited`]).
@@ -4350,8 +4370,12 @@ fn report(node: &Node, stage: &Stage, y: Yields) -> Option<Report> {
         (Node::IxScan(_) | Node::CountScan(_), Stage::Ix(scan)) => {
             Some(leaf(&scan.t, y, Document::new()))
         }
-        (Node::Fetch { input: n, .. }, Stage::Fetch { input, t, .. })
-        | (Node::Skip(_, n), Stage::Skip { input, t, .. }) => {
+        (Node::Fetch { input: n, .. }, Stage::Fetch { input, t, .. }) => {
+            let c = report(n, input, y)?;
+            let held = doc! { super::exec::HELD: num(t.held) };
+            Some(above(stage, t, vec![c], held, y))
+        }
+        (Node::Skip(_, n), Stage::Skip { input, t, .. }) => {
             let c = report(n, input, y)?;
             Some(above(stage, t, vec![c], Document::new(), y))
         }
@@ -4520,6 +4544,38 @@ impl WriteRun {
     /// EOF in its last work unless it hands a document back (measured
     /// 8.2.11).
     pub(crate) fn exec_stats(&self, wrote: &Wrote) -> Option<Document> {
+        // A findAndModify's projection of what its write returns, which does
+        // the write's works (measured 8.2.11, 2026-12-29).
+        if let Node::Projection { name, input, .. } = &self.plan {
+            let write = WriteRun {
+                plan: input.as_ref().clone(),
+                ..self.clone()
+            }
+            .exec_stats(wrote)?;
+            let mut out = doc! { "isCached": false, "stage": *name };
+            let mut under = Document::new();
+            for (key, value) in write {
+                match key.as_str() {
+                    "isCached" => continue,
+                    "nReturned"
+                    | "executionTimeMillisEstimate"
+                    | "works"
+                    | "advanced"
+                    | "needTime"
+                    | "needYield"
+                    | "saveState"
+                    | "restoreState"
+                    | "isEOF" => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    _ => {}
+                }
+                under.insert(key, value);
+            }
+            out.insert("transformBy", Document::new());
+            out.insert("inputStage", under);
+            return Some(out);
+        }
         let millis = coarse_ms() - self.started_ms;
         let (writes, extra, input) = match &self.plan {
             Node::ExpressWrite { index, delete, .. } => {
@@ -4676,7 +4732,7 @@ fn holds_operator(filter: &Document, names: &[&str]) -> bool {
 /// that the `$expr` is run only on documents the other clauses match. mongod
 /// runs it in the plan's order, and answers where no document the plan
 /// reads fails it (measured 8.2.11, 2026-12-01, RM-936).
-pub(super) fn expr_last(filter: &Document) -> std::borrow::Cow<'_, Document> {
+pub(crate) fn expr_last(filter: &Document) -> std::borrow::Cow<'_, Document> {
     fn ordered(filter: &Document) -> Document {
         let mut clauses: Vec<(String, Bson)> = filter
             .iter()

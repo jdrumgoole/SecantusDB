@@ -486,24 +486,30 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ));
         }
     }
-    // A read of the text score with no `$text` query to set it is refused
-    // when mongod parses the pipeline, before a document is read and when
-    // explained too (40218; measured 8.2.11, RM-1072).
-    if let Some(pushed) = reads_text_score_without_text(&pipeline) {
-        // A `$sort` behind nothing but `$match` goes to the query system,
-        // which refuses it under its own prefix.
-        let prefix = if pushed {
-            "Failed to determine whether query system can provide a DISTINCT_SCAN \
-             grouping :: caused by :: "
-        } else {
-            ""
-        };
+    if let Some((code, message)) = crate::text_pipeline::nested_problem(&pipeline) {
         return Err(CommandError::new(
-            40218,
-            crate::util::error_code_name(40218),
-            format!("{prefix}query requires text score metadata, but it is not available"),
+            code,
+            crate::util::error_code_name(code),
+            message,
         ));
     }
+    // A read of metadata no stage sets is refused when mongod has parsed the
+    // pipeline, before a document is read and when explained too (40218;
+    // measured 8.2.11, RM-1072).
+    let whole = match (ctx.storage(), coll.as_deref()) {
+        (Ok(storage), Some(c)) if crate::views::is_view(storage, &ctx.db_name, c) => {
+            resolve_view(storage, &ctx.db_name, c, pipeline.clone())?.1
+        }
+        _ => pipeline.clone(),
+    };
+    if let Some((code, message)) = crate::agg_meta::unavailable_read(&whole) {
+        return Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            message,
+        ));
+    }
+    crate::agg_meta::settle_missing(&mut pipeline, &whole);
     // The command's `let`, which mongod substitutes before it folds.
     let fold_vars = crate::util::command_let_vars(doc.get("let"), ctx);
     for stage in pipeline.iter().filter_map(Bson::as_document) {
@@ -884,6 +890,21 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // Through a view, the entry of the collection beneath it.
                 let entries = crate::list_catalog::entries(storage, &ctx.db_name, Some(c))?;
                 (ns, entries, pipeline[1..].to_vec())
+            } else if let Some(found) = crate::text_pipeline::read(
+                storage,
+                &ctx.db_name,
+                c,
+                &format!("{}.{asked}", ctx.db_name),
+                &pipeline,
+                hint,
+                &vars,
+                collation.as_ref(),
+            )? {
+                read_pipeline = vec![Bson::Document(doc! { "$match": found.filter })];
+                read_pipeline.extend(found.rest.iter().cloned());
+                let mut rest = found.rest;
+                crate::agg_meta::rewrite_sort_metadata(&mut rest, || found.sort);
+                (ns, found.docs, rest)
             } else {
                 // A `$natural` hint's direction, which a `$geoNear` refuses
                 // with its own words and its own checks first (RM-918).
@@ -1177,6 +1198,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         // the yield policy as its stages do (RM-355).
                         asked: crate::near::Asked {
                             sbe: sbe_read,
+                            pipeline: true,
                             ..Default::default()
                         },
                     };
@@ -1218,6 +1240,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 cached: true,
                                 distinct: None,
                                 sbe: sbe_read,
+                                pipeline: true,
                             },
                         },
                         front.projection.as_ref(),
@@ -1291,6 +1314,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 cached: true,
                                 distinct: None,
                                 sbe: sbe_read,
+                                pipeline: true,
                             },
                         },
                     )
@@ -3282,7 +3306,7 @@ pub(crate) fn validate_parse_in(
     bound: Option<&[String]>,
 ) -> Result<(), CommandError> {
     use secantus_core::expr_parse::{self, ProjectionKind};
-    for stage in pipeline {
+    for (at, stage) in pipeline.iter().enumerate() {
         let Some(d) = stage.as_document().filter(|d| d.len() == 1) else {
             continue;
         };
@@ -3298,10 +3322,27 @@ pub(crate) fn validate_parse_in(
                 (false, s.get("newRoot").map_or(Ok(()), expr_parse::operand))
             }
             ("$match", Bson::Document(filter)) => (false, filter_parse(filter, bound)),
+            // `$text` is refused as the argument is read; the rest of what
+            // does not belong there is the stage's own to refuse.
+            ("$geoNear", Bson::Document(s))
+                if s.get_document("query").is_ok_and(filter_has_text) =>
+            {
+                (
+                    false,
+                    s.get_document("query").map_or(Ok(()), |q| {
+                        secantus_core::query::inner_filter_parses(q, None)
+                    }),
+                )
+            }
             ("$geoNear", Bson::Document(s)) => (
                 false,
                 s.get_document("query")
                     .map_or(Ok(()), |q| filter_parse(q, bound)),
+            ),
+            ("$graphLookup", Bson::Document(s)) => (
+                false,
+                s.get_document("restrictSearchWithMatch")
+                    .map_or(Ok(()), |q| restriction_parse(q, bound)),
             ),
             ("$lookup", Bson::Document(s)) => {
                 if let Some(Bson::Document(vars)) = s.get("let") {
@@ -3341,7 +3382,8 @@ pub(crate) fn validate_parse_in(
                 // `$sort` the stage runs behind reads them first (RM-332).
                 let presorted = name == "$_internalSetWindowFields";
                 let outcome = window_fields_parse(s).and_then(|()| {
-                    let whole = Bson::Document(s.clone());
+                    let mut whole = Bson::Document(s.clone());
+                    crate::agg_meta::sort_by_any_field(&mut whole);
                     match secantus_core::set_window_fields_spec_refusal(&whole, presorted) {
                         Some(f) => Err(f),
                         None => Ok(()),
@@ -3353,6 +3395,26 @@ pub(crate) fn validate_parse_in(
         };
         if let Err(f) = outcome {
             return Err(parse_error(wrapped.then_some(name.as_str()), &f));
+        }
+        let problem = match (name.as_str(), spec) {
+            ("$match", Bson::Document(filter)) => crate::agg_meta::filter_problem(filter),
+            ("$setWindowFields", Bson::Document(s)) => (s.get_document("sortBy").ok())
+                .and_then(argtypes::sort_spec_problem)
+                .filter(|(code, _)| *code == 31138),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            // A `$sort` in front of it was parsed first.
+            let earlier = pipeline[..at]
+                .iter()
+                .filter_map(|s| s.as_document()?.get_document("$sort").ok())
+                .find_map(argtypes::sort_spec_problem);
+            let (code, message) = earlier.unwrap_or(problem);
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                message,
+            ));
         }
     }
     Ok(())
@@ -3374,6 +3436,26 @@ fn filter_parse(filter: &Document, bound: Option<&[String]>) -> Result<(), Fallb
             Some((code, msg)) => Err(Fallback::mongo(code, msg)),
             None => Ok(()),
         }
+    })
+}
+
+/// A `$graphLookup`'s `restrictSearchWithMatch`, parsed with its stage
+/// (measured 8.2.11, 2026-12-29).
+fn restriction_parse(filter: &Document, bound: Option<&[String]>) -> Result<(), Fallback> {
+    let parsed = match crate::near::misplaced_near(filter) {
+        Some((code, message)) => Err(Fallback::mongo(code, message)),
+        None => secantus_core::query::inner_filter_parses(filter, Some(&|_| Ok(())))
+            .and_then(|()| filter_parse(filter, bound)),
+    };
+    parsed.map_err(|fault| match fault.as_mongo() {
+        Some((code, message)) => Fallback::mongo(
+            code,
+            format!(
+                "Failed to parse 'restrictSearchWithMatch' option to $graphLookup :: caused by \
+                 :: {message}"
+            ),
+        ),
+        None => fault,
     })
 }
 
@@ -3710,7 +3792,7 @@ fn lookups_lite_parse(pipeline: &[Bson], db: &str) -> Result<(), CommandError> {
 /// each reads a collection: `$facet`'s read the stage's own input (`None`,
 /// whatever the outer pipeline reads); `$lookup`'s and `$unionWith`'s read
 /// `from` / `coll`, or no collection when they name none.
-fn sub_pipelines(stage: &Bson) -> Vec<(&str, &[Bson], Option<bool>)> {
+pub(crate) fn sub_pipelines(stage: &Bson) -> Vec<(&str, &[Bson], Option<bool>)> {
     let Some((name, spec)) = stage.as_document().and_then(|d| d.iter().next()) else {
         return Vec::new();
     };
@@ -4855,6 +4937,13 @@ thread_local! {
     static COMMAND_NS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The namespace of the `aggregate` command running on this thread.
+fn command_namespace(db: &str) -> String {
+    COMMAND_NS
+        .with(|ns| ns.borrow().clone())
+        .unwrap_or_else(|| db.to_string())
+}
+
 /// While alive, a sub-pipeline of `kind` is running.
 struct InSubPipeline;
 
@@ -5402,9 +5491,39 @@ fn apply_lookup(
             },
         )?;
     }
+    // A sub-pipeline that searches for text reads what its search finds,
+    // for every outer document the same.
+    let searched = match sub_pipeline {
+        Some(_) if docs.is_empty() => None,
+        Some(sub) => crate::text_pipeline::read_nested(
+            storage,
+            db,
+            from,
+            &command_namespace(db),
+            sub,
+            vars,
+            collation,
+        )?,
+        None => None,
+    };
+    if searched.is_some() && local_field.is_some() && foreign_field.is_some() {
+        return Err(CommandError::new(
+            17313,
+            "Location17313",
+            format!(
+                "Executor error during aggregate command on namespace: {} :: caused by :: $match \
+                 with $text is only allowed as the first pipeline stage",
+                command_namespace(db)
+            ),
+        ));
+    }
+    let searched_rest = searched.as_ref().map(|found| found.rest.clone());
+    let sub_pipeline = searched_rest.as_ref().or(sub_pipeline);
     // Materialise the foreign collection once (the whole join's candidate pool).
-    let foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
+    let foreign: Vec<Document> = match searched {
+        Some(found) => found.docs,
+        None => collection_documents(storage, db, from, &Document::new(), collation)?,
+    };
 
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
@@ -5611,6 +5730,17 @@ fn apply_facet(
         if let Some(problem) = facet_pipeline_problem(sub_pipeline) {
             return Err(problem);
         }
+        if crate::text_pipeline::leads(sub_pipeline) {
+            let ns = command_namespace(db);
+            return Err(CommandError::new(
+                17309,
+                "Location17309",
+                format!(
+                    "Executor error during aggregate command on namespace: {ns} :: caused by :: \
+                     Should never call getNext on a $match stage with $text clause"
+                ),
+            ));
+        }
         // Each sub-pipeline runs over its own copy of the input docs.
         let _ahead = secantus_core::aggregate::facet_ahead(&ahead);
         let before = secantus_core::memlimit::sorted_so_far();
@@ -5745,9 +5875,26 @@ fn apply_union_with(
         &sys,
         collation,
     );
-    let mut foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
-    if let Some(sub) = sub_pipeline {
+    let searched = match sub_pipeline {
+        Some(sub) => crate::text_pipeline::read_nested(
+            storage,
+            db,
+            from,
+            &command_namespace(db),
+            sub,
+            &sys,
+            collation,
+        )?,
+        None => None,
+    };
+    let (mut foreign, searched_rest) = match searched {
+        Some(found) => (found.docs, Some(found.rest)),
+        None => (
+            collection_documents(storage, db, from, &Document::new(), collation)?,
+            None,
+        ),
+    };
+    if let Some(sub) = searched_rest.as_ref().or(sub_pipeline) {
         let _sub = InSubPipeline::enter(SubPipeline::UnionWith);
         // A `$sort` in the sub-pipeline sets the sort key its own
         // `{$meta: "sortKey"}` and `$_internalSetWindowFields` ranks read, as
@@ -6195,6 +6342,31 @@ pub(crate) fn collection_documents(
             &Vars::new(),
             collation,
             false,
+        );
+    }
+    if let Some(found) = crate::text_pipeline::read_nested(
+        storage,
+        db,
+        coll,
+        &format!("{db}.{coll}"),
+        &[],
+        &Vars::new(),
+        collation,
+    )? {
+        let mut stages = found.rest;
+        if !filter.is_empty() {
+            stages.push(Bson::Document(doc! { "$match": filter.clone() }));
+        }
+        return run_segmented(
+            found.docs,
+            &stages,
+            db,
+            Some(coll),
+            &Vars::new(),
+            storage,
+            collation,
+            &Document::new(),
+            None,
         );
     }
     if !crate::views::is_view(storage, db, coll) {
@@ -9128,57 +9300,6 @@ fn pipeline_fold_error(pipeline: &Bson, vars: &Vars) -> Option<(i32, String)> {
         };
         in_filter.or_else(|| stage_fold_error(s, vars))
     })
-}
-
-/// Whether a pipeline reads `{$meta: "textScore"}` (in an expression or a
-/// `$sort`) with no `$text` `$match` to make it available. A
-/// `$lookup`'s or `$unionWith`'s pipeline has its own metadata, so it is
-/// not searched; a `$literal` is not a read. `Some(true)` when the first
-/// read is a `$sort` behind nothing but `$match` stages, which mongod hands
-/// to the query system (measured 8.2.11, RM-1072).
-fn reads_text_score_without_text(pipeline: &[Bson]) -> Option<bool> {
-    fn reads(v: &Bson) -> bool {
-        match v {
-            Bson::Document(d) => {
-                if d.len() == 1 {
-                    if let Some(Bson::String(k)) = d.get("$meta") {
-                        return k == "textScore";
-                    }
-                    if d.contains_key("$literal") || d.contains_key("$const") {
-                        return false;
-                    }
-                }
-                d.values().any(reads)
-            }
-            Bson::Array(items) => items.iter().any(reads),
-            _ => false,
-        }
-    }
-    // A `$text` anywhere is answered where `$text` is checked (a misplaced
-    // one is its own error).
-    let has_text = pipeline
-        .iter()
-        .filter_map(Bson::as_document)
-        .filter_map(|s| s.get_document("$match").ok())
-        .any(filter_has_text);
-    if has_text {
-        return None;
-    }
-    let mut only_matches = true;
-    for stage in pipeline.iter().filter_map(Bson::as_document) {
-        for (name, spec) in stage {
-            match name.as_str() {
-                "$lookup" | "$unionWith" | "$match" => {}
-                "$sort" if reads(spec) => return Some(only_matches),
-                _ if reads(spec) => return Some(false),
-                _ => {}
-            }
-            if name != "$match" {
-                only_matches = false;
-            }
-        }
-    }
-    None
 }
 
 /// Whether a filter holds `$text`, at the top or inside `$and` / `$or` /

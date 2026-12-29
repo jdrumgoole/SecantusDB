@@ -106,7 +106,7 @@ impl PgHandler {
     /// of the body's own WITH stays under the body's plan, and is no
     /// longer one of the statement's.
     pub(crate) fn price_cte_plans(&self, inner: &Statement) {
-        drop(explain::plan_tree(inner, &|_, _| None));
+        drop(explain::plan_tree(inner, &|_: &str, _: &Document| None));
         let mut plans = explain::set_aside_cte_plans();
         // The CTE Scans of each plan as drawn, of its own WITH's CTEs.
         let mut nested: Vec<Vec<u64>> = Vec::with_capacity(plans.len());

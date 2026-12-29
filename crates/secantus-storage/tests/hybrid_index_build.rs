@@ -425,11 +425,11 @@ fn a_hashed_index_is_built_over_documents() {
 }
 
 /// A build over documents refuses the index types this engine does not
-/// build, as the one-step build does. It skipped the check, and a text index
-/// over a collection with documents was recorded as built (found
-/// 2026-10-27 while working RM-222).
+/// build, as the one-step build does (a text index of version 2 is one). It
+/// skipped the check, and a text index over a collection with documents was
+/// recorded as built (found 2026-10-27 while working RM-222).
 #[test]
-fn a_build_over_documents_refuses_a_text_index() {
+fn a_build_over_documents_refuses_an_old_text_index() {
     let home = temp_home();
     let st = Storage::open(home.to_str().unwrap()).unwrap();
     load(&st, 3);
@@ -437,11 +437,15 @@ fn a_build_over_documents_refuses_a_text_index() {
         "app",
         "c",
         [9u8; 16],
-        &[spec("t", doc! {"s": "text"}, doc! {})],
+        &[spec(
+            "t",
+            doc! {"_fts": "text", "_ftsx": 1},
+            doc! {"weights": {"s": 1}, "textIndexVersion": 2},
+        )],
         "localhost:27017",
     );
     assert!(
-        matches!(refused, Err(StorageError::CreateIndexUnsupported(_))),
+        matches!(&refused, Err(StorageError::CreateIndexUnsupported(m)) if m.contains("version 2")),
         "{refused:?}"
     );
     let names: Vec<String> = st

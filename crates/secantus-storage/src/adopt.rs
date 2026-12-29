@@ -26,6 +26,7 @@ use bson::{Bson, Document};
 use secantus_wt::Session;
 
 use crate::mdb_catalog::{self, Placement};
+use crate::search_index::is_search_row;
 use crate::{decode_doc, encode_doc, Result, COLL_TABLE, IDX_TABLE, ID_INDEX_NAME, OPLOG_NS};
 
 /// One `_mdb_catalog` row.
@@ -130,6 +131,8 @@ pub(crate) enum LastWriter {
 /// What [`reconcile`] changed.
 #[derive(Debug, Default)]
 pub(crate) struct Reconciled {
+    /// Another server may have written the collections since this one did.
+    pub foreign: bool,
     /// Namespaces whose registry rows were written from the catalog.
     pub adopted: Vec<String>,
     /// Namespaces the catalog no longer lists, whose rows went.
@@ -203,11 +206,21 @@ fn idents_agree(rows: &[CatalogRow], placements: &HashMap<(String, String), Plac
         && rows
             .iter()
             .filter(|r| format!("{}.{}", r.db, r.coll) != OPLOG_NS)
-            .all(|r| placements.get(&(r.db.clone(), r.coll.clone())) == Some(&placement_of(r)))
+            .all(|r| {
+                let ours = placements.get(&(r.db.clone(), r.coll.clone()));
+                ours.is_some_and(|p| p.catalogued() == placement_of(r))
+            })
 }
 
-/// This server's index rows of `(db, coll)`: name -> payload.
+/// This server's index rows of `(db, coll)`, but for its search indexes:
+/// name -> payload.
 fn index_rows(session: &Session, db: &str, coll: &str) -> Result<Vec<(String, Document)>> {
+    let mut rows = every_index_row(session, db, coll)?;
+    rows.retain(|(name, _)| !is_search_row(name));
+    Ok(rows)
+}
+
+fn every_index_row(session: &Session, db: &str, coll: &str) -> Result<Vec<(String, Document)>> {
     let cur = session.open_cursor(IDX_TABLE, None)?;
     cur.set_key_sss(db, coll, "");
     let mut more = match cur.search_near() {
@@ -379,8 +392,15 @@ fn adopt_row(
         put(session, COLL_TABLE, (db, coll, None), &options)?;
         changed = true;
     }
-    let placement = placement_of(row);
-    if mdb_catalog::read_placement(session, db, coll)?.as_ref() != Some(&placement) {
+    let mut placement = placement_of(row);
+    let ours = mdb_catalog::read_placement(session, db, coll)?;
+    // Its search indexes are this server's alone.
+    let search = ours.iter().flat_map(|p| &p.indexes);
+    let search = search.filter(|(name, _)| is_search_row(name));
+    placement
+        .indexes
+        .extend(search.map(|(n, i)| (n.clone(), i.clone())));
+    if ours.as_ref() != Some(&placement) {
         mdb_catalog::write_placement(session, db, coll, &placement)?;
         changed = true;
     }
@@ -558,7 +578,7 @@ fn adopt_time_series(session: &Session, row: &CatalogRow) -> Result<bool> {
 
 /// Remove `(db, coll)` from the registry: its row, placement and index rows.
 fn forget(session: &Session, db: &str, coll: &str) -> Result<()> {
-    for (name, _) in index_rows(session, db, coll)? {
+    for (name, _) in every_index_row(session, db, coll)? {
         remove(session, IDX_TABLE, (db, coll, Some(&name)))?;
     }
     mdb_catalog::remove_placement(session, db, coll)?;
@@ -696,7 +716,10 @@ pub(crate) fn reconcile(
     if !findings.is_empty() {
         return Err(refuse(&findings));
     }
-    let mut out = Reconciled::default();
+    let mut out = Reconciled {
+        foreign: true,
+        ..Reconciled::default()
+    };
     crate::begin_untimestamped(session, timestamped)?;
     let wrote = (|| -> Result<()> {
         let mut listed: HashSet<(String, String)> = HashSet::new();

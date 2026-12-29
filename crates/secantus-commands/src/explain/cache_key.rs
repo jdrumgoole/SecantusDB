@@ -481,7 +481,7 @@ pub(crate) fn parse(q: &Document) -> Option<Expr> {
             }
             "$expr" => Expr::Bare("xp"),
             "$where" => Expr::Bare("wh"),
-            "$text" => Expr::Bare("te"),
+            "$text" => Expr::Bare("te_fts"),
             "$alwaysFalse" => Expr::Bare("af"),
             "$alwaysTrue" => Expr::Bare("at"),
             k if k.starts_with('$') => return None,
@@ -992,6 +992,8 @@ impl Indexability<'_> {
             Expr::Leaf { path, .. } | Expr::ElemObject(path, _) | Expr::ElemValue(path, _) => {
                 Some(path.as_str())
             }
+            // A `$text`'s path is the key field that holds the terms.
+            Expr::Bare("te_fts") => Some("_fts"),
             _ => None,
         };
         let path = match own.filter(|p| !p.is_empty()) {

@@ -171,7 +171,25 @@ pub(crate) fn projection(rest: &[Document]) -> Option<Document> {
 /// when it needs only some fields, the query projects those and the
 /// exclusion stays in the pipeline (measured 8.2.11, 2026-11-30, RM-827).
 /// `None`: `after` has a stage whose reads are not modelled.
+///
+/// A `$sample` behind stages that keep each document moves ahead of them and
+/// of the exclusion, which stays behind it (measured 8.2.11, 2026-12-29).
 pub(crate) fn takes_exclusion(after: &[Document]) -> Option<bool> {
+    let keeps = |stage: &&Document| {
+        stage.keys().next().is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "$lookup" | "$addFields" | "$set" | "$project" | "$unset"
+            )
+        })
+    };
+    if after
+        .iter()
+        .find(|stage| !keeps(stage))
+        .is_some_and(|stage| stage.contains_key("$sample"))
+    {
+        return Some(false);
+    }
     match reads(after) {
         Reads::Fields(_) => Some(false),
         Reads::Whole => Some(true),
@@ -246,7 +264,46 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
             deps.read(spec.keys().cloned().collect());
             Step::On
         }
-        ("$limit" | "$skip" | "$unionWith" | "$out" | "$merge", _) => Step::On,
+        ("$limit" | "$skip" | "$sample" | "$unionWith" | "$out" | "$merge", _) => Step::On,
+        // A recursive join reads what it starts with; its other fields are
+        // the other collection's (measured 8.2.11, 2026-12-29).
+        ("$graphLookup", Bson::Document(spec)) => {
+            let (Some(start), Ok(joined)) = (spec.get("startWith"), spec.get_str("as")) else {
+                return Step::Unknown;
+            };
+            if deps.expr(start).is_none() {
+                return Step::Whole;
+            }
+            deps.written.push(joined.to_string());
+            Step::On
+        }
+        // A window reads its partition, its order and its functions'
+        // arguments, and writes its outputs (measured 8.2.11, 2026-12-29).
+        ("$setWindowFields", Bson::Document(spec)) => {
+            let outputs = spec.get_document("output").cloned().unwrap_or_default();
+            let functions: Vec<(&String, &Bson)> = outputs
+                .values()
+                .filter_map(Bson::as_document)
+                .flatten()
+                .filter(|(name, _)| *name != "window")
+                .collect();
+            let ordered = |arg: &Bson| arg.as_document().is_some_and(|d| d.contains_key("sortBy"));
+            if functions.iter().any(|(_, arg)| ordered(arg)) {
+                return Step::Unknown;
+            }
+            if let Ok(by) = spec.get_document("sortBy") {
+                deps.read(by.keys().cloned().collect());
+            }
+            let read = spec
+                .get("partitionBy")
+                .map_or(Some(()), |by| deps.expr(by))
+                .and_then(|()| functions.iter().try_for_each(|(_, arg)| deps.expr(arg)));
+            if read.is_none() {
+                return Step::Whole;
+            }
+            deps.written.extend(outputs.keys().cloned());
+            Step::On
+        }
         ("$addFields" | "$set", Bson::Document(fields)) => {
             for (_, v) in fields {
                 if deps.expr(v).is_none() {
@@ -367,6 +424,29 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
 /// `$unionWith`'s pipeline reads other documents; a `$sort` in front
 /// that produces the key does not stop the need.
 pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
+    needs(rest, &reads_key)
+}
+
+/// Whether `rest` reads metadata the query sets, which stays with a whole
+/// document only: mongod then adds no projection to the query (measured
+/// 8.2.11, 2026-12-29).
+pub(crate) fn reads_metadata(rest: &[Bson]) -> bool {
+    needs(rest, &reads_meta)
+}
+
+/// [`reads_metadata`], of any kind but the sort key.
+pub(crate) fn reads_held_metadata(rest: &[Bson]) -> bool {
+    needs(rest, &|v| reads_kind(v, &|kind| kind != "sortKey"))
+}
+
+/// Whether `rest` reads the score of the query's `$text`.
+pub(crate) fn reads_text_score(rest: &[Bson]) -> bool {
+    needs(rest, &crate::text::reads_score)
+}
+
+/// Whether a stage of `rest` reads what `reads` looks for, ahead of one that
+/// hands on none of it. What a `$redact` reads is not asked for.
+fn needs(rest: &[Bson], reads: &dyn Fn(&Bson) -> bool) -> bool {
     for stage in rest {
         let Some((name, arg)) = stage.as_document().and_then(|d| d.iter().next()) else {
             return false;
@@ -376,11 +456,12 @@ pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
             "$facet" => {
                 return arg.as_document().is_some_and(|facets| {
                     facets.values().any(|sub| match sub {
-                        Bson::Array(stages) => reads_sort_key(stages),
+                        Bson::Array(stages) => needs(stages, reads),
                         _ => false,
                     })
                 });
             }
+            "$redact" => return false,
             "$rankFusion" => return true,
             // A `$rankFusion` a `$facet`'s pipeline holds is listed here
             // as the stages it expands into, its rank window among them.
@@ -393,17 +474,37 @@ pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
             }
             _ => {}
         }
-        if reads_key(arg) {
+        if reads(arg) {
             return true;
         }
         if matches!(
             name.as_str(),
-            "$group" | "$bucket" | "$bucketAuto" | "$sortByCount" | "$count" | "$redact"
+            "$group" | "$bucket" | "$bucketAuto" | "$sortByCount" | "$count"
         ) {
             return false;
         }
     }
     false
+}
+
+/// Whether an expression reads any metadata.
+fn reads_meta(v: &Bson) -> bool {
+    reads_kind(v, &|_| true)
+}
+
+/// Whether an expression reads metadata of a kind `wanted` takes.
+fn reads_kind(v: &Bson, wanted: &dyn Fn(&str) -> bool) -> bool {
+    match v {
+        Bson::Document(d) => match (d.len(), d.get("$meta")) {
+            (1, Some(Bson::String(kind))) => wanted(kind),
+            _ => {
+                !(d.len() == 1 && (d.contains_key("$literal") || d.contains_key("$const")))
+                    && d.values().any(|v| reads_kind(v, wanted))
+            }
+        },
+        Bson::Array(items) => items.iter().any(|v| reads_kind(v, wanted)),
+        _ => false,
+    }
 }
 
 /// Whether an argument reads a sort key: `{$meta: "sortKey"}`, or a
@@ -434,6 +535,33 @@ mod tests {
 
     fn p(stages: Vec<Document>) -> Option<Document> {
         projection(&stages)
+    }
+
+    #[test]
+    fn the_score_is_asked_for_ahead_of_a_group_only() {
+        let score = || doc! { "$meta": "textScore" };
+        let of = |v: Vec<Document>| v.into_iter().map(Bson::Document).collect::<Vec<_>>();
+        let project = doc! { "$project": { "s": score() } };
+        assert!(reads_text_score(&of(vec![
+            doc! { "$unwind": "$a" },
+            project.clone()
+        ])));
+        assert!(reads_text_score(&of(vec![
+            doc! { "$group": { "_id": null, "s": { "$sum": score() } } }
+        ])));
+        assert!(!reads_text_score(&of(vec![
+            doc! { "$group": { "_id": "$a" } },
+            project.clone()
+        ])));
+        assert!(!reads_text_score(&of(vec![doc! { "$redact": score() }])));
+        assert!(!reads_text_score(&of(vec![doc! { "$project": {
+            "s": { "$literal": score() }
+        } }])));
+        // A sort key is not metadata a held document carries.
+        let key = of(vec![doc! { "$project": { "s": { "$meta": "sortKey" } } }]);
+        assert!(reads_metadata(&key));
+        assert!(!reads_held_metadata(&key));
+        assert!(reads_held_metadata(&of(vec![project])));
     }
 
     // Every expectation is mongod 8.2.11's `PROJECTION_*` `transformBy`.
@@ -557,7 +685,8 @@ mod tests {
         ] {
             assert_eq!(after(stage.clone()), Some(false), "{stage}");
         }
-        assert_eq!(after(doc! { "$sample": { "size": 1 } }), None);
+        // A `$sample` behind the join goes ahead of the exclusion.
+        assert_eq!(after(doc! { "$sample": { "size": 1 } }), Some(false));
     }
 
     /// A `$lookup` with a `pipeline` reads only its `let` and `localField`

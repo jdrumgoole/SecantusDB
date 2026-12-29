@@ -217,7 +217,7 @@ fn beyond_the_planner(
     coll: &str,
     filter: &Document,
 ) -> Result<bool, CommandError> {
-    if filter.contains_key("$text") {
+    if crate::text::holds(filter) {
         return Ok(true);
     }
     let indexes = storage

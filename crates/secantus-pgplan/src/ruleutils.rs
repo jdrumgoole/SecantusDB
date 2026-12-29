@@ -2380,6 +2380,12 @@ impl<'a> Printer<'a> {
     /// that keeps its own type relabels a domain to its base, as
     /// `make_fn_arguments` coerces it to the operator's input
     /// (`(u.dd)::integer = u.k`).
+    /// Is `n`, printed as a `want` when that says one, a vector?
+    fn is_vector(&mut self, n: &Node, want: &str) -> bool {
+        let is = crate::vector::is_vector_type;
+        is(want) || self.typ(n).is_some_and(|t| is(&t))
+    }
+
     fn binary(&mut self, l: &Node, lw: &str, op: &str, r: &Node, rw: &str) -> Option<()> {
         let (lw, rw) = (self.coerced(l, lw)?, self.coerced(r, rw)?);
         let (lw, rw) = (lw.as_str(), rw.as_str());
@@ -2388,7 +2394,14 @@ impl<'a> Printer<'a> {
             self.buf.push('(');
         }
         self.child(l, lw, Parent::Op(op, true))?;
-        self.buf.push_str(&format!(" {op} "));
+        // `generate_operator_name`.
+        match crate::vector::hidden_schema() {
+            Some(schema) if self.is_vector(l, lw) && self.is_vector(r, rw) => {
+                let schema = q(&schema);
+                self.buf.push_str(&format!(" OPERATOR({schema}.{op}) "));
+            }
+            _ => self.buf.push_str(&format!(" {op} ")),
+        }
         self.child(r, rw, Parent::Op(op, false))?;
         if open {
             self.buf.push(')');
@@ -3041,8 +3054,11 @@ impl<'a> Printer<'a> {
         if let Some((name, params, _)) = self.schema_helper(f) {
             return self.schema_helper_call(f, &name, params);
         }
-        let parts = names(&f.funcname);
+        let mut parts = names(&f.funcname);
         let name = parts.last()?.clone();
+        if parts.len() == 2 && crate::vector::is_own_function(&parts[0], &name) {
+            parts.remove(0);
+        }
         if parts.len() > 1 && parts[0] != "pg_catalog" {
             // A user function named with its schema, as a stored expression
             // names it.
@@ -3543,7 +3559,9 @@ impl<'a> Printer<'a> {
         // with each argument coerced to its declared type as the analysed
         // query carries it: `to_char(d, 'YYYY')` over a date is
         // `to_char((d)::timestamp with time zone, 'YYYY'::text)`.
-        let declared = if let Some(d) = crate::vector::declared_args(name, &types) {
+        let vector = crate::vector::declared_args(name, &types);
+        let of_vector = vector.is_some();
+        let declared = if let Some(d) = vector {
             d
         } else if crate::funcsig::has_exact(name, &types) {
             vec![String::new(); types.len()]
@@ -3634,6 +3652,9 @@ impl<'a> Printer<'a> {
                 _ => d,
             })
             .collect();
+        if let Some(schema) = crate::vector::hidden_schema().filter(|_| of_vector) {
+            self.buf.push_str(&format!("{}.", q(&schema)));
+        }
         self.buf.push_str(&q(name));
         self.buf.push('(');
         for (i, a) in f.args.iter().enumerate() {

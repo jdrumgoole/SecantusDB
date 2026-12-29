@@ -99,11 +99,9 @@ def test_write_stores_for_other_platforms() -> None:
     store = clean / "store"
     with rust_mongo_server(store) as client:
         steps = run_scenario(client, strict=False)
-        # As test_mongod_opens_the_phase_0b_store: the text index is refused
-        # by name, and the kinds mongod keys differently are dropped.
-        assert [s.split(":")[0] for s in steps if s.startswith("FAILED")] == [
-            "FAILED kinds",
-        ], steps
+        # As test_mongod_opens_the_phase_0b_store: the kinds mongod keys
+        # differently are dropped.
+        assert not [s for s in steps if s.startswith("FAILED")], steps
         for name in _KINDS_NOT_MONGODS:
             client["app"]["kinds"].drop_index(name)
         with client["app"]["c"].watch() as stream:

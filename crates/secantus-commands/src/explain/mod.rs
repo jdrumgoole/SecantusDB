@@ -42,6 +42,7 @@ mod simplify;
 pub(crate) mod stream;
 mod sub_stages;
 pub(crate) mod summary;
+pub(crate) mod text;
 mod trial;
 pub(crate) mod ts_engine;
 mod union;
@@ -272,6 +273,7 @@ fn scans_collection(plan: &Node) -> bool {
         Node::CollScan { range, .. } => range.is_none(),
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
@@ -281,9 +283,10 @@ fn scans_collection(plan: &Node) -> bool {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => scans_collection(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(scans_collection)
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(scans_collection),
         Node::IxScan(_)
         | Node::GeoNear { .. }
         | Node::Eof(_)
@@ -345,6 +348,8 @@ pub(crate) fn plans_table_scan(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -440,6 +445,8 @@ pub(crate) fn bucket_access(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -1092,6 +1099,8 @@ fn catalog(
                 None => None,
             });
         catalog.push(Arc::new(IndexInfo {
+            text: None,
+            whole_text: secantus_core::fts::TextSpec::parse(key, spec).map(Arc::new),
             clustered,
             wildcard,
             unique: name == "_id_" || spec.get_bool("unique").unwrap_or(false),
@@ -1325,6 +1334,8 @@ fn plan_for(
         batch_size: s.batch_size.is_some(),
         keys_only: false,
         no_fields,
+        projected: false,
+        read_behind: s.metadata_read_behind(),
         wanted: None,
         sbe,
         implies: &implies,
@@ -1383,6 +1394,13 @@ fn plan_for(
     };
     held.check()?;
     trial.failure.check().map_err(command_error)?;
+    if let Some(why) = plan::text_refusal(&q, &node) {
+        return Err(err(
+            291,
+            "NoQueryExecutionPlans",
+            planner_error(&ns, s, why),
+        ));
+    }
     let mut ranked = std::mem::take(&mut *trial.ranked.borrow_mut());
     // A later stage reading each document's sort key, with no sort of the
     // query's own to keep one, has the query compute it (RM-428).
@@ -1619,7 +1637,7 @@ fn query_planner(
         _ => false,
     };
     if !fast_count {
-        out.insert("parsedQuery", canonical.clone());
+        out.insert("parsedQuery", crate::text::shown(canonical));
         if let Some(c) = collation {
             out.insert("collation", c.spec().clone());
         }
@@ -1786,6 +1804,8 @@ pub(crate) fn distinct_group_read(
             batch_size: false,
             keys_only: false,
             no_fields: false,
+            projected: false,
+            read_behind: false,
             wanted: None,
             sbe: false,
             implies: &implied,
@@ -1867,6 +1887,8 @@ fn hinted_distinct(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: implied,
@@ -3013,6 +3035,7 @@ fn pulled_counts(
 }
 
 /// One explained command, ready to plan.
+#[derive(Clone)]
 struct Request {
     shape: Shape,
     echo: Document,
@@ -3026,6 +3049,27 @@ struct Request {
 
 /// Plan and, above `queryPlanner`, run one request; assemble the reply.
 fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> HandlerResult {
+    let unbound = |filter: &Document| {
+        crate::text::argument(filter).is_some_and(|arg| !crate::text::is_bound(arg))
+    };
+    if unbound(&r.shape.filter) {
+        let s = &r.shape;
+        let scored = s.reads_text_score()
+            || deps::reads_text_score(
+                &r.pipeline
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            );
+        let filter = crate::text::bind(ctx.storage()?, &ctx.db_name, &s.coll, &s.filter, scored)
+            .map_err(command_error)?;
+        if !unbound(&filter) {
+            let mut bound = r.clone();
+            bound.shape.filter = filter;
+            return reply_for(&bound, verbosity, ctx);
+        }
+    }
     let s = &r.shape;
     let db = ctx.db_name.clone();
     let ns = format!("{db}.{}", s.coll);
@@ -3863,6 +3907,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             _ => (true, false, false, false),
         };
         let env = exec::Env {
+            ends: match s.min_max {
+                Some(_) => (
+                    s.options.get_document("min").ok(),
+                    s.options.get_document("max").ok(),
+                ),
+                None => (None, None),
+            },
+            rids: None,
             failed: None,
             vars: None,
             docs: all,
@@ -3943,7 +3995,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         let name = match &r.geo_near {
             Some(parsed) => {
                 if let Ok(qp) = cursor.get_document_mut("queryPlanner") {
-                    qp.insert("parsedQuery", parsed.clone());
+                    qp.insert("parsedQuery", crate::text::shown(parsed));
                 }
                 "$geoNearCursor"
             }
@@ -5558,20 +5610,20 @@ fn dry(inner: &Document, name: &str) -> Document {
     out
 }
 
-/// The outcome of a dry run whose `$text` was refused naming [`DRY`]: the
-/// refusal (`problem`) of the namespace the command reads (RM-951).
+/// The outcome of a dry run (`run`) of a query whose `$text` is refused with
+/// `problem` in the namespace the command reads: the refusal, where the run
+/// was refused naming [`DRY`] (RM-951). Where it is not refused the dry
+/// namespace has a text index too.
 fn naming_the_namespace(
-    outcome: Result<(), CommandError>,
-    problem: impl FnOnce() -> Result<Option<(i32, String)>, CommandError>,
+    problem: Option<(i32, String)>,
+    run: impl FnOnce() -> Result<(), CommandError>,
 ) -> Result<(), CommandError> {
-    match outcome {
-        Err(e) if e.code == 27 && e.errmsg.ends_with(&format!(".{DRY}')")) => {
-            // No plan is made up for a text index, which is not searched.
-            let (code, message) =
-                problem()?.unwrap_or_else(|| (27, "text index required for $text query".into()));
-            Err(text_error((code, message)))
+    let _index = crate::text::dry_index(problem.is_none().then_some(DRY));
+    match (run(), problem) {
+        (Err(e), Some(problem)) if e.code == 27 && e.errmsg.ends_with(&format!(".{DRY}')")) => {
+            Err(text_error(problem))
         }
-        other => other,
+        (outcome, _) => outcome,
     }
 }
 
@@ -5829,20 +5881,27 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let shape = match name.as_str() {
         "find" => {
             let coll = collection(&inner, "find", &db)?;
-            let outcome = validate(crate::find::find, &dry(&inner, "find"), ctx);
+            let filter = crate::util::doc_field(&inner, "filter");
+            let problem = crate::crud::parsed_text_problem(ctx.storage()?, &db, &coll, &filter);
+            let outcome = naming_the_namespace(problem, || {
+                validate(crate::find::find, &dry(&inner, "find"), ctx)
+            });
             // `dry` left these out, and no plan need look at them. A find is
             // parsed (`find::parse`) and its `$natural` hint checked ahead of
             // what else its run refuses.
             crate::find::parse(&inner, &db)?;
             crate::find::require_same_bounds(&inner)?;
             crate::argtypes::require_natural_hint(crate::argtypes::given_hint(&inner))?;
-            let storage = ctx.storage()?;
-            naming_the_namespace(outcome, || {
-                let filter = crate::util::doc_field(&inner, "filter");
-                Ok(crate::crud::parsed_text_problem(
-                    storage, &db, &coll, &filter,
-                ))
-            })?;
+            outcome?;
+            let beside = crate::text::read_problem(
+                &filter,
+                crate::argtypes::given_hint(&inner),
+                inner.get_document("sort").ok(),
+                false,
+            );
+            if let Some(refused) = beside {
+                return Err(text_error(refused));
+            }
             let mut s = shape::find(&coll, &inner)?;
             s.plan_tailable(ctx.storage()?, &db)
                 .map_err(command_error)?;
@@ -5886,12 +5945,9 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         "distinct" => {
             let coll = collection(&inner, "distinct", &db)?;
             let s = shape::distinct(&coll, &inner)?;
-            let outcome = validate(crate::distinct::distinct, &dry(&inner, "distinct"), ctx);
-            let storage = ctx.storage()?;
-            naming_the_namespace(outcome, || {
-                Ok(crate::crud::parsed_text_problem(
-                    storage, &db, &coll, &s.filter,
-                ))
+            let problem = crate::crud::parsed_text_problem(ctx.storage()?, &db, &coll, &s.filter);
+            naming_the_namespace(problem, || {
+                validate(crate::distinct::distinct, &dry(&inner, "distinct"), ctx)
             })?;
             note_views(ctx);
             s
@@ -6091,14 +6147,15 @@ fn aggregate(
     {
         secantus_core::query::check_sample_rates(filter).map_err(crate::ts_store::match_error)?;
     }
-    let outcome = validate(crate::aggregate::aggregate, &checked, ctx);
-    let storage = ctx.storage()?;
-    let outcome = naming_the_namespace(outcome, || match &target_coll {
+    let problem = match &target_coll {
         Some(coll) => {
             let whole: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
-            crate::aggregate::text_match_problem(storage, &ctx.db_name, coll, &whole)
+            crate::aggregate::text_match_problem(ctx.storage()?, &ctx.db_name, coll, &whole)?
         }
-        None => Ok(None),
+        None => None,
+    };
+    let outcome = naming_the_namespace(problem, || {
+        validate(crate::aggregate::aggregate, &checked, ctx)
     });
     match outcome {
         // The dry run's namespace is not there, which is all a `$collStats`

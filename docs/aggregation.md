@@ -93,8 +93,8 @@ and variable.
   40485, `unrecognized time zone identifier`.
 - **`$meta`.** `{$meta: "recordId"}`, `"indexKey"` and `"sortKey"` work in a
   `find` projection. In a pipeline they follow `mongod`'s rules for where
-  document metadata is still available. `{$meta: "textScore"}` is error 40218,
-  because there are no text indexes.
+  document metadata is still available. `{$meta: "textScore"}` needs a `$text`
+  in the pipeline's first `$match`, and is error 40218 without one.
 
 An unknown operator is error 31325 (`Unknown expression <name>`) in a stage
 and error 168 (`Unrecognized expression '<name>'`) in a query `$expr`.
@@ -106,7 +106,6 @@ and error 168 (`Unrecognized expression '<name>'`) in a query `$expr`.
 | `$function` | Error 31325, `Unknown expression $function` |
 | `$accumulator`, `mapReduce` with JavaScript functions | Error 31264, `Cannot run server-side javascript without the javascript engine enabled` |
 | `$where` | Error 6108304, `no globalScriptEngine in $where parsing` |
-| `$text`, text indexes | Errors 27 and 67 |
 | `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` | Error 31082 (Atlas only) |
 | An unknown stage | Error 40324, `Unrecognized pipeline stage name: '<name>'` |
 

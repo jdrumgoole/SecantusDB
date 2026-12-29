@@ -237,6 +237,14 @@ fn plan_info_with(
         }
         return out;
     };
+    let mut s = s;
+    if crate::text::holds(&s.filter) {
+        match crate::text::bind(storage, db, &s.coll, &s.filter, s.reads_text_score()) {
+            Ok(bound) => s.filter = bound,
+            Err(_) => return out,
+        }
+    }
+    let s = s;
     let stages: Vec<Document> = match name {
         "aggregate" => request
             .get_array("pipeline")
@@ -576,6 +584,8 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         batch_size: s.batch_size.is_some(),
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -626,6 +636,14 @@ pub(crate) fn find_examined_marks(
         .ok()?;
     let docs = crate::util::decode_docs(raw).ok()?;
     let env = super::exec::Env {
+        ends: match s.min_max {
+            Some(_) => (
+                s.options.get_document("min").ok(),
+                s.options.get_document("max").ok(),
+            ),
+            None => (None, None),
+        },
+        rids: None,
         failed: None,
         vars: None,
         docs: &docs,

@@ -19,6 +19,7 @@ categories = ["database-implementations"]
 bson = "2"
 secantus-wt = { version = "=0.5.3-beta.200", path = "../secantus-wt" }
 secantus-core = { version = "=0.5.3-beta.200", path = "../secantus-core" }
+secantus-vector = { version = "=0.5.3-beta.200", path = "../secantus-vector" }
 # S2 cell coverings for `2dsphere` index acceleration (geo-3). Kept here, not in
 # secantus-core, so the shipped `secantus-core` wheel stays lean.
 # Backup archives (PITR): tar the WiredTiger `backup:` file set into a gzip

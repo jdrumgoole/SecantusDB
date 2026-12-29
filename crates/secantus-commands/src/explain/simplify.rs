@@ -137,12 +137,11 @@ fn unsupported(value: &Bson) -> bool {
 
 /// Whether `d` is a leaf this server does not read as a bit.
 fn opaque(d: &Document) -> bool {
-    d.iter().any(|(k, v)| {
-        k == "$text"
-            || v.as_document().is_some_and(|p| {
-                p.keys()
-                    .any(|op| matches!(op.as_str(), "$near" | "$nearSphere" | "$geoNear"))
-            })
+    d.values().any(|v| {
+        v.as_document().is_some_and(|p| {
+            p.keys()
+                .any(|op| matches!(op.as_str(), "$near" | "$nearSphere" | "$geoNear"))
+        })
     }) || unsupported(&Bson::Document(d.clone()))
 }
 
@@ -633,7 +632,26 @@ pub(crate) fn simplify(parsed: &Document) -> Option<Document> {
     if reader.size <= result.size() {
         return None;
     }
-    Some(write(&result, &reader.leaves))
+    let written = write(&result, &reader.leaves);
+    // A query has one `$text`, so a form that repeats it is not taken
+    // (measured 8.2.11, 2026-12-29).
+    (searches(&written) < 2).then_some(written)
+}
+
+/// How many `$text`s `filter` holds.
+fn searches(filter: &Document) -> usize {
+    filter
+        .iter()
+        .map(|(key, value)| match value {
+            _ if key == "$text" => 1,
+            Bson::Array(entries) if matches!(key.as_str(), "$and" | "$or" | "$nor") => entries
+                .iter()
+                .filter_map(Bson::as_document)
+                .map(searches)
+                .sum(),
+            _ => 0,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -670,6 +688,24 @@ mod tests {
         // leaves it simplifies to is no smaller (measured 8.2.11).
         let d = doc! { "$nor": [{ "$and": [{ "a": { "$eq": 1 } }, { "b": { "$eq": 1 } }] }] };
         assert_eq!(simplify(&d), None);
+    }
+
+    #[test]
+    fn a_text_is_not_repeated() {
+        // Measured 8.2.11, 2026-12-29: with `k` for the `$text` it is
+        // distributed over the `$or`.
+        let of = |last: Document| {
+            doc! { "$or": [
+                { "$and": [
+                    { "$or": [{ "m": { "$eq": 1 } }, { "n": { "$not": { "$eq": 1 } } }] },
+                    last,
+                ] },
+                { "$and": [{ "n": { "$exists": true } }, { "n": { "$exists": true } }] },
+                { "m": { "$eq": 2 } },
+            ] }
+        };
+        assert!(simplify(&of(doc! { "k": { "$eq": 5 } })).is_some());
+        assert_eq!(simplify(&of(doc! { "$text": { "$search": "x" } })), None);
     }
 
     /// Terms over `a`, `b`, `c` as bits 0, 1 and 2: `(mask, vals)`.

@@ -155,16 +155,6 @@ fn create_2d_over_existing_data() {
     });
 }
 
-#[test]
-fn other_geo_index_types_still_rejected() {
-    with_db(|st| {
-        // text is not supported (2d, 2dsphere and hashed are).
-        assert!(st
-            .create_index("app", "c", "t", &doc! {"name": "text"}, &doc! {})
-            .is_err());
-    });
-}
-
 // --- 2dsphere (S2) index (slice geo-3) ---
 
 fn make_2dsphere(st: &Storage) {

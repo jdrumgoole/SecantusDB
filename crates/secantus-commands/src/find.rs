@@ -352,8 +352,7 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     if let Some((code, name, msg)) = json_schema_error_in_filter(&filter) {
         return Ok(Some(CommandError::new(code, name, msg).into_reply()));
     }
-    // `$text` needs a text index, which this server cannot search: mongod's
-    // 27, as the filter is parsed, so before the projection, the sort and
+    // `$text` needs a text index: mongod's 27 where there is none, as the filter is parsed, so before the projection, the sort and
     // what an aggregation does not take (measured 8.2.11, 2026-12-01).
     let coll = coll_arg(doc, "find")?;
     if let Some((code, errmsg)) =
@@ -396,6 +395,9 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     // A projection may not mix inclusion and exclusion (except `_id`). mongod
     // rejects it at parse with a per-field 31254 / 31253 — the exact wording
     // mongo-node-driver's projection-error tests assert.
+    if let Some(err) = (spec.values().filter_map(Bson::as_document)).find_map(elem_match_error) {
+        return Ok(Some(err.into_reply()));
+    }
     if let Some(err) = projection_mix_error(spec) {
         return Ok(Some(err.into_reply()));
     }
@@ -745,10 +747,29 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         return Ok(refused);
     }
     if text {
+        if let Some((code, errmsg)) = crate::text::read_problem(
+            &doc_field(doc, "filter"),
+            argtypes::given_hint(doc),
+            doc.get_document("sort").ok(),
+            bool_field(doc, "tailable", false),
+        ) {
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                errmsg,
+            ));
+        }
         natural_hint = natural_sort()?;
     }
     if let (None, Some(Bson::Document(sort))) = (&natural_hint, doc.get("sort")) {
         argtypes::require_sort_spec(sort)?;
+        if let Some((code, errmsg)) = crate::text::sort_problem(sort, &doc_field(doc, "filter")) {
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                errmsg,
+            ));
+        }
     }
     // A view: translate the find into the equivalent aggregate over the base
     // collection (the find options become pipeline stages after the view's own
@@ -798,7 +819,16 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         return crate::aggregate::aggregate(&agg, ctx);
     }
 
-    let filter = doc_field(doc, "filter");
+    let filter = crate::text::bind(
+        storage,
+        &ctx.db_name,
+        &coll,
+        &doc_field(doc, "filter"),
+        ["projection", "sort"]
+            .iter()
+            .any(|field| doc.get(*field).is_some_and(crate::text::reads_score)),
+    )
+    .map_err(command_error)?;
     let skip = doc.get("skip").and_then(as_i64).unwrap_or(0).max(0) as usize;
     let limit = doc.get("limit").and_then(as_i64).unwrap_or(0).max(0) as usize; // 0 ⇒ no limit
                                                                                 // Validated above; normalised so a decimal or fractional direction reaches
@@ -969,6 +999,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         })
     };
     let streamable = !tailable
+        && !text
         && exists
         && (min_doc.is_some() == doc.contains_key("min"))
         && (max_doc.is_some() == doc.contains_key("max"))
@@ -1010,7 +1041,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // does not read it from an index, and by here it has been made -1.
     let bounded = !tailable && (doc.contains_key("min") || doc.contains_key("max"));
     let inexact = matches!(doc.get("sort"), Some(Bson::Document(given))
-        if !given.is_empty() && !crate::explain::order::plain_sort(given));
+        if !text && !given.is_empty() && !crate::explain::order::plain_sort(given));
     let mut docs = if bounded || inexact {
         storage.find_collated(
             &ctx.db_name,
@@ -1044,6 +1075,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     cached: true,
                     distinct: None,
                     sbe,
+                    pipeline: false,
                 },
             },
         )
@@ -1071,7 +1103,13 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 doc.get_bool("allowDiskUse").unwrap_or(true),
             );
             let _budgets = secantus_core::memlimit::with_budgets(crate::aggregate::budgets_of(ctx));
-            let decoded = crate::util::decode_docs(docs.clone())?;
+            let mut decoded = crate::util::decode_docs(docs.clone())?;
+            let (spec, scored) = crate::text::sort_by_score(spec);
+            if text && scored {
+                for d in decoded.iter_mut() {
+                    crate::text::attach_score(&filter, d, &let_vars, collation.as_ref());
+                }
+            }
             let sizing = secantus_core::sorter::Sizing {
                 beside: None,
                 sizes: None,
@@ -1081,23 +1119,18 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 added: None,
             };
             let top = (limit > 0).then_some(skip + limit);
-            secantus_core::sorter::sort_documents(
-                decoded,
-                &Bson::Document(spec.clone()),
-                &sizing,
-                top,
-            )
-            .map_err(|f| match f.as_mongo() {
-                Some((code, msg)) => CommandError::new(
-                    code,
-                    crate::util::error_code_name(code),
-                    format!(
-                        "Executor error during find command: {}.{coll} :: caused by :: {msg}",
-                        ctx.db_name
+            secantus_core::sorter::sort_documents(decoded, &Bson::Document(spec), &sizing, top)
+                .map_err(|f| match f.as_mongo() {
+                    Some((code, msg)) => CommandError::new(
+                        code,
+                        crate::util::error_code_name(code),
+                        format!(
+                            "Executor error during find command: {}.{coll} :: caused by :: {msg}",
+                            ctx.db_name
+                        ),
                     ),
-                ),
-                None => CommandError::new(2, "BadValue", "the sort could not be run"),
-            })?;
+                    None => CommandError::new(2, "BadValue", "the sort could not be run"),
+                })?;
         }
     }
 
@@ -1111,7 +1144,10 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // before skip/limit. (pymongo translates the legacy `$min`/`$max`/`$query`
     // filter wrapper into these top-level fields.)
     if let Some(key_spec) = &min_max_key {
-        docs = apply_min_max(docs, min_doc, max_doc, key_spec)?;
+        docs = match text_index_of(storage, &ctx.db_name, &coll, key_spec)? {
+            Some(spec) => apply_text_min_max(docs, min_doc, max_doc, key_spec, &spec)?,
+            None => apply_min_max(docs, min_doc, max_doc, key_spec)?,
+        };
     }
 
     // skip / limit applied after the sorted fetch (the storage returns the full
@@ -1276,6 +1312,8 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // The sort key as an array (mongod 8.2.11, RM-703); a read
                 // with no sort is refused before here.
                 Some("sortKey") if sort.is_some() => metas.push((k.clone(), "sortKey")),
+                // Under a `$text`, `score` is the text's (measured 8.2.11).
+                Some("textScore" | "score") if text => metas.push((k.clone(), "textScore")),
                 Some(_) => {}
                 None => {
                     let mut v = v.clone();
@@ -1283,6 +1321,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         crate::agg_meta::replace(&mut v, "recordId", crate::agg_meta::RECORD_ID);
                     nested |=
                         crate::agg_meta::replace(&mut v, "indexKey", crate::agg_meta::INDEX_KEY);
+                    nested |= text && crate::text::replace_score(&mut v);
                     rewritten.insert(k.clone(), v);
                     continue;
                 }
@@ -1341,11 +1380,29 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Some(s) if metas.iter().any(|(_, m)| *m == "sortKey") => Some(
                 originals
                     .iter()
-                    .map(|d| sort_key_array(d, s, &ns))
+                    .map(|d| match crate::text::sort_by_score(s) {
+                        (by, true) if text => {
+                            let mut d = d.clone();
+                            crate::text::attach_score(
+                                &filter,
+                                &mut d,
+                                &let_vars,
+                                collation.as_ref(),
+                            );
+                            sort_key_array(&d, &by, &ns)
+                        }
+                        _ => sort_key_array(d, s, &ns),
+                    })
                     .collect::<Result<_, _>>()?,
             ),
             _ => None,
         };
+        let scores: Option<Vec<Option<f64>>> = uses("textScore", crate::text::SCORE).then(|| {
+            originals
+                .iter()
+                .map(|d| crate::text::score(&filter, d, &let_vars, collation.as_ref()))
+                .collect()
+        });
         let mut projected = match &nested_spec {
             Some(rewritten) => {
                 crate::agg_meta::attach(
@@ -1353,6 +1410,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     record_ids.as_deref(),
                     index_keys.as_deref(),
                 );
+                for (d, score) in originals.iter_mut().zip(scores.iter().flatten()) {
+                    if let Some(score) = score {
+                        d.insert(crate::text::SCORE, *score);
+                    }
+                }
                 let mut out = project_to_docs(
                     crate::util::encode_docs(originals)?,
                     rewritten,
@@ -1363,6 +1425,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 for d in out.iter_mut() {
                     d.remove(crate::agg_meta::RECORD_ID);
                     d.remove(crate::agg_meta::INDEX_KEY);
+                    d.remove(crate::text::SCORE);
                 }
                 out
             }
@@ -1376,10 +1439,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .and_then(|r| r[i].as_ref())
                         .map(|r| r.to_bson()),
                     "sortKey" => sort_keys.as_ref().map(|k| k[i].clone()),
+                    "textScore" => scores.as_ref().and_then(|s| s[i]).map(Bson::Double),
                     _ => index_keys.as_ref().map(|k| Bson::Document(k[i].clone())),
                 };
                 if let Some(v) = value {
-                    out.insert(field.clone(), v);
+                    secantus_core::aggregate::set_added_field(out, field, &v);
                 }
             }
         }
@@ -1397,6 +1461,15 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 }
             }
         }
+        // A hinted text index's keys are no field's value.
+        let pattern: Document = match hint {
+            Some(hint) if return_key && !text => {
+                resolve_index_key(storage, &ctx.db_name, &coll, hint).unwrap_or_default()
+            }
+            _ => Document::new(),
+        };
+        let text_key =
+            text_index_of(storage, &ctx.db_name, &coll, &pattern)?.map(|spec| (spec, pattern));
         let sort_key_fields = match projection {
             Some(spec) if return_key => sort_key_meta_fields(spec),
             _ => Vec::new(),
@@ -1421,8 +1494,13 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .map_err(|e| CommandError::new(1, "InternalError", e.to_string()))?,
             };
             if return_key {
-                let mut o = Document::new();
-                for f in &key_fields {
+                let mut o = match &text_key {
+                    Some((spec, pattern)) => {
+                        crate::explain::order::first_text_key(spec, pattern, &d)
+                    }
+                    None => Document::new(),
+                };
+                for f in key_fields.iter().filter(|_| text_key.is_none()) {
                     if let Some(v) = d.get(f) {
                         o.insert(f.clone(), v.clone());
                     }
@@ -2481,6 +2559,77 @@ fn apply_min_max(
     Ok(out)
 }
 
+/// The text index of `coll` with this key pattern.
+fn text_index_of(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    key_spec: &Document,
+) -> Result<Option<secantus_core::fts::TextSpec>, CommandError> {
+    if !secantus_core::fts::is_text_key(key_spec) {
+        return Ok(None);
+    }
+    Ok(storage
+        .list_indexes(db, coll)
+        .map_err(command_error)?
+        .iter()
+        .find(|ix| ix.get_document("key") == Ok(key_spec))
+        .and_then(|ix| secantus_core::fts::TextSpec::parse(key_spec, ix)))
+}
+
+/// [`apply_min_max`] over a text index's keys, which are its terms and
+/// scores and no field's value: the documents with a key inside the bounds,
+/// by the first of them.
+fn apply_text_min_max(
+    docs: Vec<Vec<u8>>,
+    min: Option<&Document>,
+    max: Option<&Document>,
+    key_spec: &Document,
+    spec: &secantus_core::fts::TextSpec,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    use std::cmp::Ordering;
+    let mut found: Vec<(Document, Vec<u8>)> = Vec::with_capacity(docs.len());
+    for bytes in docs {
+        let d = secantus_core::bsondoc::from_bytes(bytes.as_slice())
+            .map_err(|e| CommandError::new(1, "InternalError", e.to_string()))?;
+        let mut first: Option<Vec<Bson>> = None;
+        for key in spec.keys(&d).unwrap_or_default() {
+            let named = |key: &[Bson]| -> Document {
+                key_spec.keys().cloned().zip(key.iter().cloned()).collect()
+            };
+            let inside = match min {
+                Some(m) => tuple_cmp(&key, m, key_spec)? != Ordering::Less,
+                None => true,
+            } && match max {
+                Some(m) => tuple_cmp(&key, m, key_spec)? == Ordering::Less,
+                None => true,
+            };
+            let sooner = match &first {
+                Some(held) => tuple_cmp(&key, &named(held), key_spec)? == Ordering::Less,
+                None => true,
+            };
+            if inside && sooner {
+                first = Some(key);
+            }
+        }
+        if let Some(key) = first {
+            found.push((key_spec.keys().cloned().zip(key).collect(), bytes));
+        }
+    }
+    let mut failed = None;
+    found.sort_by(|(a, _), (b, _)| {
+        let a: Vec<Bson> = a.values().cloned().collect();
+        tuple_cmp(&a, b, key_spec).unwrap_or_else(|e| {
+            failed.get_or_insert(e);
+            Ordering::Equal
+        })
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(found.into_iter().map(|(_, bytes)| bytes).collect()),
+    }
+}
+
 /// What mongod refuses about `min` / `max` before it reads: no hint, a
 /// `$natural` hint, bounds that do not name the hinted index's key fields in
 /// its order, and a `min` not below `max`. The hinted index's key pattern
@@ -2562,6 +2711,9 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
             ));
         }
         if let Bson::Document(d) = value {
+            if let Some(refused) = elem_match_error(d) {
+                return Some(refused);
+            }
             if let Some(op) = d.keys().next().filter(|k| k.starts_with('$')) {
                 let known = matches!(op.as_str(), "$slice" | "$elemMatch" | "$meta")
                     || secantus_core::expressions::KNOWN_EXPR_OPS.contains(&op.as_str());
@@ -2576,6 +2728,14 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
         }
     }
     None
+}
+
+/// The refusal of a projected field's `{$elemMatch: condition}`.
+fn elem_match_error(value: &Document) -> Option<CommandError> {
+    let cond = value.get_document("$elemMatch").ok()?;
+    let (code, message) = secantus_core::query::elem_match_projection_refusal(cond)?;
+    let name = crate::util::error_code_name(code);
+    Some(CommandError::new(code, name, message))
 }
 
 pub(crate) fn projection_mix_error(spec: &Document) -> Option<CommandError> {
@@ -2687,6 +2847,15 @@ fn projection_meta_error(spec: &Document, filter: &Document) -> Option<CommandEr
         let Some(arg) = secantus_core::projection::meta_spec(v) else {
             continue;
         };
+        if arg == "stream" {
+            // A field of a stream processor's documents, which mongod knows
+            // by name (measured 8.2.11, 2026-12-29).
+            return Some(CommandError::new(
+                9692105,
+                "Location9692105",
+                "Unsupported $meta field: stream",
+            ));
+        }
         if !secantus_core::projection::META_KEYWORDS.contains(&arg) {
             return Some(CommandError::new(
                 17308,
@@ -2694,13 +2863,17 @@ fn projection_meta_error(spec: &Document, filter: &Document) -> Option<CommandEr
                 format!("Unsupported $meta field: {arg}"),
             ));
         }
-        if arg == "textScore" && !query_has_text(filter) {
-            return Some(CommandError::new(
-                40218,
-                "Location40218",
-                "query requires text score metadata, but it is not available",
-            ));
-        }
+        let missing = match arg {
+            "textScore" if !query_has_text(filter) => "text score",
+            "score" if !query_has_text(filter) => "score",
+            "scoreDetails" => "scoreDetails",
+            _ => continue,
+        };
+        return Some(CommandError::new(
+            40218,
+            "Location40218",
+            format!("query requires {missing} metadata, but it is not available"),
+        ));
     }
     None
 }

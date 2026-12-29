@@ -80,6 +80,36 @@ pub(crate) struct DistinctGroupKey {
 }
 
 impl Shape {
+    /// Whether the sort, the projection or a stage behind the read reads
+    /// the text score.
+    pub(crate) fn reads_text_score(&self) -> bool {
+        [&self.sort, &self.projection]
+            .into_iter()
+            .flatten()
+            .any(|d| d.values().any(crate::text::reads_score))
+            || super::deps::reads_text_score(
+                &self
+                    .rest
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            )
+    }
+
+    /// Whether a stage behind the read reads metadata a document it holds
+    /// carries (its sort key is not of them).
+    pub(crate) fn metadata_read_behind(&self) -> bool {
+        super::deps::reads_held_metadata(
+            &self
+                .rest
+                .iter()
+                .cloned()
+                .map(Bson::Document)
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// The skip a read of the query takes, which does not know a limit of 0:
     /// past every document when the limit is spent.
     pub(crate) fn read_skip(&self) -> i64 {
@@ -512,7 +542,9 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 }
             }
             ("$sort" | WINDOW_SORT, Bson::Document(s)) if !paged && shape.projection.is_none() => {
-                shape.sort = Some(s.clone());
+                // A key by metadata has the name mongod makes up for it, in
+                // the plan cache's key too (measured 8.2.11, 2026-12-29).
+                shape.sort = Some(super::plan::sort_pattern(s));
             }
             ("$skip", n) if shape.projection.is_none() => {
                 let Some(n) = as_i64(n) else { break };
@@ -601,16 +633,11 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
     // when they read the sort key the query then computes (measured
     // 8.2.11, RM-428: `[{$addFields}, {$project: {x: 1}}, {$setWindowFields
     // ... $rank}]` reads `SORT_KEY_GENERATOR <- COLLSCAN`).
-    let computes_sort_key = shape.sort.as_ref().is_none_or(Document::is_empty)
-        && super::deps::reads_sort_key(
-            &shape
-                .rest
-                .iter()
-                .cloned()
-                .map(Bson::Document)
-                .collect::<Vec<_>>(),
-        );
-    if shape.projection.is_none() && !shape.rest.is_empty() && !computes_sort_key {
+    let rest: Vec<Bson> = shape.rest.iter().cloned().map(Bson::Document).collect();
+    let metadata = super::deps::reads_metadata(&rest)
+        || (shape.sort.as_ref().is_none_or(Document::is_empty)
+            && super::deps::reads_sort_key(&rest));
+    if shape.projection.is_none() && !shape.rest.is_empty() && !metadata {
         shape.projection = super::deps::projection(&shape.rest);
     }
     shape.optimized_pipeline = shape.rest.is_empty();
@@ -1141,7 +1168,9 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
     };
     match (name.as_str(), arg) {
         ("$unwind", Bson::String(path)) => one(doc! { "$unwind": { "path": path.clone() } }),
-        ("$sort", Bson::Document(spec)) => one(doc! { "$sort": { "sortKey": spec.clone() } }),
+        ("$sort", Bson::Document(spec)) => {
+            one(doc! { "$sort": { "sortKey": super::plan::sort_pattern(spec) } })
+        }
         (WINDOW_SORT, Bson::Document(spec)) => one(doc! { "$sort": {
             "sortKey": spec.clone(),
             "outputSortKeyMetadata": true,

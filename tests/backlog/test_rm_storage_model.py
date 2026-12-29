@@ -423,12 +423,9 @@ def test_mongod_opens_the_phase_0b_store(tmp_path: Path) -> None:
     store = tmp_path / "store"
     with rust_mongo_server(store) as client:
         steps = run_scenario(client, strict=False)
-        # Refused by name when created (phase 4), so the store has none:
-        # the text index (the hashed index is built, RM-732, and mongod
-        # validates its keys below).
-        assert [s.split(":")[0] for s in steps if s.startswith("FAILED")] == [
-            "FAILED kinds",
-        ], steps
+        # Every kind is built: the hashed index since RM-732, the text one
+        # since 2026-12-29. mongod validates their keys below.
+        assert not [s for s in steps if s.startswith("FAILED")], steps
         for name in _KINDS_NOT_MONGODS:
             client["app"]["kinds"].drop_index(name)
         with client["app"]["c"].watch() as stream:
@@ -2015,7 +2012,7 @@ def _secantus_open(store: Path) -> tuple[str, str]:
 
 #: The index kinds this server does not key as mongod does (refused by name
 #: when a store holds one), which the servable scenario drops.
-_MONGOD_ONLY_KINDS = ("loc_2dsphere", "flat_2d", "body_text", "w_wildcard")
+_MONGOD_ONLY_KINDS = ("loc_2dsphere", "flat_2d", "w_wildcard")
 
 #: What both servers rewrite as they run, whoever wrote the store: each
 #: server's logical session cache refreshes the sessions it has seen into
@@ -2027,7 +2024,7 @@ def _servable_scenario(rs: pymongo.MongoClient) -> None:
     """Phase 0b's scenario on mongod (every collection and index kind,
     capped, clustered, collated, pre-images, a view, a drop, a rename, a
     transaction), less what this server refuses by name in a store: the index
-    kinds it keys otherwise (RM-741 to RM-743, text). Its time-series
+    kinds it keys otherwise (RM-741 to RM-743). Its time-series
     collection stays (RM-754), and its user and role: this server
     keeps them in `admin.system.users` / `system.roles`, as mongod does
     (RM-744)."""
@@ -2268,13 +2265,14 @@ def test_secantus_opens_a_killed_mongod_store_whose_oplog_drops_what_it_refuses(
     tmp_path: Path,
 ) -> None:
     """A killed mongod 8.2.11 store whose stable checkpoint lists a `text`
-    index that the oplog after it drops: mongod's restart replays the drop
-    and serves the collection without it. `secantusd-mdb` judged the store
-    at the checkpoint, before its replay, and refused it by name."""
+    index of version 2 that the oplog after it drops: mongod's restart
+    replays the drop and serves the collection without it. `secantusd-mdb`
+    judged the store at the checkpoint, before its replay, and refused it by
+    name."""
 
     def setup(rs: pymongo.MongoClient) -> None:
         rs.app.c.insert_many([{"_id": i, "h": f"word {i}"} for i in range(5)])
-        rs.app.c.create_index([("h", "text")], name="h_text")
+        rs.app.c.create_index([("h", "text")], name="h_text", textIndexVersion=2)
         rs.admin.command("fsync")
         rs.app.c.drop_index("h_text")
         rs.app.c.insert_one({"_id": 5, "h": "word 5"})
@@ -2433,12 +2431,12 @@ def test_secantus_refuses_a_set_of_two_members_by_name(tmp_path: Path) -> None:
 @pytest.mark.backlog_fixed("RM-723")
 def test_secantus_refuses_an_index_kind_it_does_not_serve_by_name(tmp_path: Path) -> None:
     """A mongod store holding an index this server does not write as mongod
-    does (here `text`, which it refuses to create) is refused when
+    does (here a `text` one of version 2, which it refuses to create) is refused when
     `secantusd-mdb` opens it, naming the index, never served without it."""
 
     def setup(rs: pymongo.MongoClient) -> None:
         rs["app"]["c"].insert_one({"_id": 1, "h": "x"})
-        rs["app"]["c"].create_index([("h", "text")], name="h_text")
+        rs["app"]["c"].create_index([("h", "text")], name="h_text", textIndexVersion=2)
 
     store = _mongod_store(tmp_path, setup)
     outcome, said = _secantus_open(store)

@@ -1236,11 +1236,13 @@ pub fn rid_obj_size(doc: &Document) -> usize {
 /// working-set member its sort key and [`rid_obj_size`], held to `budget`
 /// and spilled, past it with disk use, as `WorkingSetMember::serialize`
 /// writes the member (RM-577). `docs`: each document with the RecordId it
-/// was read at, in the order they came; `spec` a plain sort pattern. As
+/// was read at, in the order they came; `spec` a plain sort pattern;
+/// `hidden` a field that stands for metadata, sorted by and not counted. As
 /// [`sort_index_keys`], the caller orders the documents itself.
 pub fn sort_rid_objs(
     docs: Vec<(Document, crate::recordid::RecordId)>,
     spec: &Document,
+    hidden: Option<&str>,
     budget: usize,
     limit: Option<usize>,
 ) -> R<()> {
@@ -1248,8 +1250,11 @@ pub fn sort_rid_objs(
     let descending: Vec<bool> = sort.iter().map(|(_, rev)| *rev).collect();
     let mut sizes = Vec::with_capacity(docs.len());
     let mut items = Vec::with_capacity(docs.len());
-    for (doc, rid) in docs {
+    for (mut doc, rid) in docs {
         let key = crate::aggregate::sort_key_values(&doc, &sort)?;
+        if let Some(hidden) = hidden {
+            doc.remove(hidden);
+        }
         sizes.push(rid_obj_size(&doc));
         let mut bytes = Vec::new();
         spill_file::write_rid_and_obj_member(&doc, SNAPSHOT_ID, &rid, &mut bytes).map_err(|e| {
@@ -1354,8 +1359,8 @@ pub fn sort_documents_placed(
 enum MetaKey {
     /// `{$meta: "randVal"}`: a fresh random double for each document.
     RandVal,
-    /// `{$meta: "searchScore"}`: no value without `$search`, so every
-    /// document ties on it.
+    /// `{$meta: "searchScore"}` or `"vectorSearchScore"`: no value without
+    /// `$search` or `$vectorSearch`, so every document ties on it.
     SearchScore,
 }
 
@@ -1380,7 +1385,9 @@ fn meta_sort_fields(spec: &Bson) -> R<(Vec<(String, bool)>, Vec<(usize, MetaKey)
     let meta = |v: &Bson| match v {
         Bson::Document(m) if m.len() == 1 => match m.get("$meta") {
             Some(Bson::String(k)) if k == "randVal" => Some(MetaKey::RandVal),
-            Some(Bson::String(k)) if k == "searchScore" => Some(MetaKey::SearchScore),
+            Some(Bson::String(k)) if k == "searchScore" || k == "vectorSearchScore" => {
+                Some(MetaKey::SearchScore)
+            }
             _ => None,
         },
         _ => None,

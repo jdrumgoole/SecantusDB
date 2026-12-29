@@ -871,6 +871,7 @@ pub fn bind_with(
             rows_current = false;
         } else {
             if refresh {
+                handler.install_user_types();
                 match handler.refresh_all_expression_indexes() {
                     Ok(all) => rows_current &= all,
                     Err(e) => {

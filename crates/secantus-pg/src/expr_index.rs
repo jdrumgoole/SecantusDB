@@ -495,6 +495,22 @@ impl PgHandler {
             return Ok(());
         };
         let indexes = self.expr_indexes(&def)?;
+        self.fill_stored_fields(table, filter, &indexes)
+    }
+
+    /// Give every row of `def`'s table the field of the index `ix`, before
+    /// that index is there.
+    pub(crate) fn refresh_fields_of(&self, def: &TableDef, ix: &Document) -> PgWireResult<()> {
+        let planned: Vec<ExprIndex> = Self::plan_expr_index(def, ix)?.into_iter().collect();
+        self.fill_stored_fields(&def.name, &Document::new(), &planned)
+    }
+
+    fn fill_stored_fields(
+        &self,
+        table: &str,
+        filter: &Document,
+        indexes: &[ExprIndex],
+    ) -> PgWireResult<()> {
         if indexes.is_empty() {
             return Ok(());
         }
@@ -505,7 +521,7 @@ impl PgHandler {
         for raw in rows {
             let old = decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
             let mut new = old.clone();
-            Self::fill_expr_fields(&indexes, &mut new)?;
+            Self::fill_expr_fields(indexes, &mut new)?;
             let mut set = Document::new();
             let mut unset = Vec::new();
             for ix in indexes.iter().filter(|ix| !ix.check_only) {

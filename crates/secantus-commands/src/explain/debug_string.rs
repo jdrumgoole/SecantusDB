@@ -96,7 +96,15 @@ impl<'a> CanonicalQuery<'a> {
 
 /// The query tree of `filter`, one `\n`-terminated line per node.
 pub(crate) fn debug_string(filter: &Document) -> String {
-    let parsed = super::parsed::parsed_query_as_written(filter);
+    let written = super::parsed::parsed_query_as_written(filter);
+    // An `$or` that is the whole query and holds a `$text` has had its
+    // branches planned, which sorts the values of an `$in` (measured 8.2.11,
+    // 2026-12-29).
+    let parsed = if written.contains_key("$or") && crate::text::holds(&written) {
+        super::parsed::parsed_query(filter)
+    } else {
+        written
+    };
     let mut out = String::new();
     node(&parsed, 0, &mut out);
     out
@@ -142,6 +150,18 @@ fn node(d: &Document, level: usize, out: &mut String) {
             for child in children {
                 node(child, level + 1, out);
             }
+        }
+        "$text" => {
+            let arg = val.as_document().cloned().unwrap_or_default();
+            let flag = |name: &str| i32::from(arg.get_bool(name).unwrap_or(false));
+            indent(level, out);
+            out.push_str(&format!(
+                "TEXT : query={}, language={}, caseSensitive={}, diacriticSensitive={}\n",
+                arg.get_str("$search").unwrap_or_default(),
+                arg.get_str("$language").unwrap_or_default(),
+                flag("$caseSensitive"),
+                flag("$diacriticSensitive"),
+            ));
         }
         "$alwaysFalse" | "$alwaysTrue" => {
             indent(level, out);

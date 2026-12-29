@@ -86,16 +86,12 @@ fn am_support(method: i64) -> Option<(&'static [i64], &'static [i64])> {
     }
 }
 
-fn am_name(method: i64) -> &'static str {
-    match method {
-        BTREE => "btree",
-        HASH => "hash",
-        783 => "gist",
-        2742 => "gin",
-        4000 => "spgist",
-        3580 => "brin",
-        _ => "",
-    }
+/// `pg_opclass` and `pg_opfamily`.
+const OPCLASS_CATALOG: i64 = 2616;
+const OPFAMILY_CATALOG: i64 = 2753;
+
+fn am_name(method: i64) -> String {
+    misc_alter::method_name(method).unwrap_or_default()
 }
 
 /// A family: PostgreSQL's or the database's.
@@ -1156,6 +1152,24 @@ impl PgHandler {
         out
     }
 
+    /// An extension's member goes with the extension alone.
+    fn check_not_extensions(&self, catalog: i64, oid: i64, what: &str) -> PgWireResult<()> {
+        let of = self.extension_members().into_iter();
+        let Some((ext, _)) = of
+            .into_iter()
+            .find(|(_, members)| members.contains(&(catalog, oid)))
+        else {
+            return Ok(());
+        };
+        let mut info = ErrorInfo::new(
+            "ERROR".into(),
+            "2BP01".into(),
+            format!("cannot drop {what} because extension {ext} requires it"),
+        );
+        info.hint = Some(format!("You can drop extension {ext} instead."));
+        Err(PgWireError::UserError(Box::new(info)))
+    }
+
     /// Drop `classes` and, with `cascade`, the indexes over them; refuse
     /// with 2BP01 naming `what` otherwise.
     fn drop_classes(&self, what: &str, classes: &[OpClass], cascade: bool) -> PgWireResult<()> {
@@ -1600,6 +1614,7 @@ impl PgHandler {
                     if c.oid < 16384 {
                         return Err(Self::pinned(&what));
                     }
+                    self.check_not_extensions(OPCLASS_CATALOG, c.oid, &what)?;
                     self.drop_classes(&what, std::slice::from_ref(&c), cascade)?;
                 } else {
                     let Some(f) = self.find_family(m, &name) else {
@@ -1621,6 +1636,7 @@ impl PgHandler {
                     if f.builtin {
                         return Err(Self::pinned(&what));
                     }
+                    self.check_not_extensions(OPFAMILY_CATALOG, f.oid, &what)?;
                     let classes: Vec<OpClass> = self
                         .user_opclasses()
                         .into_iter()

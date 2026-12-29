@@ -871,6 +871,11 @@ impl PgHandler {
         if !new_am.is_empty() {
             self.am_built(table, Some(&new_am));
         }
+        for (name, index) in self.vector_indexes(table) {
+            if !before.contains(&name) {
+                self.record_vector_size(table, &name, &index)?;
+            }
+        }
         let new: Vec<String> = self
             .btree_names(table)
             .into_iter()
@@ -901,6 +906,7 @@ impl PgHandler {
                 .into_iter()
                 .map(|s| s.name().to_string()),
         );
+        names.extend(self.vector_indexes(table).into_iter().map(|(n, _)| n));
         names
     }
 
@@ -910,6 +916,9 @@ impl PgHandler {
         let sizes = self.hash_built(table, None);
         self.record_hash_sizes(table, sizes)?;
         self.am_built(table, None);
+        for (name, index) in self.vector_indexes(table) {
+            self.record_vector_size(table, &name, &index)?;
+        }
         self.btree_build_record(table, None)
     }
 
@@ -918,6 +927,11 @@ impl PgHandler {
         let sizes = self.hash_built(table, Some(&[index.to_string()]));
         self.record_hash_sizes(table, sizes)?;
         self.am_built(table, Some(&[index.to_string()]));
+        for (name, of) in self.vector_indexes(table) {
+            if name == index {
+                self.record_vector_size(table, &name, &of)?;
+            }
+        }
         self.btree_build_record(table, Some(&[index.to_string()]))
     }
 
@@ -949,12 +963,18 @@ impl PgHandler {
         for shape in self.hash_index_shapes(table) {
             self.record_index_size(table, &shape.name, 0, -1.0)?;
         }
+        for (name, _) in self.vector_indexes(table) {
+            self.record_index_size(table, &name, 0, -1.0)?;
+        }
         Ok(())
     }
 
     /// ANALYZE: each index's pages as they stand, and the rows it covers
     /// (`totalindexrows`).
     pub(crate) fn btree_analyzed(&self, table: &str) -> PgWireResult<()> {
+        for (name, index) in self.vector_indexes(table) {
+            self.record_vector_size(table, &name, &index)?;
+        }
         let docs = self.table_docs(table)?;
         for shape in self.btree_shapes(table) {
             let rows = docs.iter().filter(|d| shape.key_of(d).is_some()).count();

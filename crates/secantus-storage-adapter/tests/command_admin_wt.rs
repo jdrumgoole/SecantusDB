@@ -647,15 +647,31 @@ fn create_index_conflicts_and_noop_note() {
     });
 }
 
+/// The catalog's text index, as mongod 8.2.11 lists it (measured 2026-12-29);
+/// a version this server does not build is refused by name.
 #[test]
-fn create_text_index_is_cannot_create_index() {
+fn create_text_index_lists_as_mongods() {
     with_wt(|c| {
-        let r = dispatch(
-            &doc! {"createIndexes": "c", "indexes": [{"key": {"t": "text"}, "name": "t_text"}]},
-            c,
-        );
+        let create = |key: Document, extra: Document| {
+            let mut spec = doc! {"key": key, "name": "t_text"};
+            spec.extend(extra);
+            doc! {"createIndexes": "c", "indexes": [spec]}
+        };
+        let r = dispatch(&create(doc! {"t": "text"}, doc! {"textIndexVersion": 2}), c);
         assert_eq!(r.get_i32("code").unwrap(), 67);
         assert_eq!(r.get_str("codeName").unwrap(), "CannotCreateIndex");
+        let r = dispatch(&create(doc! {"t": "text"}, doc! {}), c);
+        assert_eq!(r.get_f64("ok").unwrap(), 1.0, "{r:?}");
+        let listed = dispatch(&doc! {"listIndexes": "c"}, c);
+        let batch = listed.get_document("cursor").unwrap();
+        assert_eq!(
+            batch.get_array("firstBatch").unwrap()[1],
+            Bson::Document(doc! {
+                "v": 2, "key": {"_fts": "text", "_ftsx": 1}, "name": "t_text",
+                "weights": {"t": 1}, "default_language": "english",
+                "language_override": "language", "textIndexVersion": 3,
+            })
+        );
     });
 }
 

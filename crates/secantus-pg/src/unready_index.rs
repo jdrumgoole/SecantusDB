@@ -138,7 +138,7 @@ impl crate::PgHandler {
 
     /// The options and key a stored index was created with, its
     /// readiness left out.
-    fn creation_parts(ix: &Document) -> (String, Document, Document) {
+    pub(crate) fn creation_parts(ix: &Document) -> (String, Document, Document) {
         let name = ix.get_str("name").unwrap_or_default().to_string();
         let key_spec = ix.get_document("key").cloned().unwrap_or_default();
         let mut options = ix.clone();

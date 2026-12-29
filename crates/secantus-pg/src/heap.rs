@@ -337,6 +337,36 @@ fn server_len(s: &str) -> usize {
     secantus_pgplan::server_encoding::bytes(s).len()
 }
 
+/// `compute_scalar_stats` of a vector column whose every value is wider than
+/// it compares (`WIDTH_THRESHOLD`): the null fraction and average width.
+/// `None` for any other column. A vector that TOAST moves out of its row on
+/// its own is as wide as its pointer.
+pub(crate) fn too_wide_vectors(
+    c: &secantus_pgcatalog::Column,
+    values: &[Option<&Bson>],
+) -> Option<(f32, i32)> {
+    if !secantus_pgplan::vector::is_vector_type(&c.pg_type) {
+        return None;
+    }
+    let (mut wide, mut width) = (0usize, 0f64);
+    for v in values.iter().flatten().filter(|v| ***v != Bson::Null) {
+        let size = 4 + secantus_pgplan::vector::varlena_data(v)?;
+        if size <= 1024 {
+            return None;
+        }
+        wide += 1;
+        width += if maxalign(24) + size > TOAST_THRESHOLD {
+            TOAST_POINTER as f64
+        } else {
+            size as f64
+        };
+    }
+    (wide > 0).then(|| {
+        let nulls = (values.len() - wide) as f64 / values.len() as f64;
+        (nulls as f32, (width / wide as f64) as i32)
+    })
+}
+
 /// The length `heap_form_tuple` gives a row of `def`: header and null
 /// bitmap, then each column in attnum order.
 pub(crate) fn tuple_len(def: &TableDef, doc: &Document) -> usize {
