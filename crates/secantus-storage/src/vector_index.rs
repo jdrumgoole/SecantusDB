@@ -1051,6 +1051,9 @@ pub struct VectorCheck {
 /// Rows a vacuum looks at in one go.
 const VACUUM_BATCH: usize = 256;
 
+/// A node a vacuum repairs: its newest row, its id, its level.
+type ToRepair = (i64, (u8, u32), u8);
+
 impl Storage {
     fn vector_state(&self, ident: &str) -> Arc<State> {
         let mut states = hold(&self.vector_states);
@@ -2091,7 +2094,7 @@ impl Vacuum<'_> {
     /// The nodes that stay, the newest row's first. pgvector walks its pages,
     /// where a build has put its last node first, and it matters: repaired
     /// from the oldest on, a graph keeps fewer ways between its clusters.
-    fn repair_order(&self, table: &Table) -> Result<Vec<(i64, (u8, u32), u8)>> {
+    fn repair_order(&self, table: &Table) -> Result<Vec<ToRepair>> {
         let mut order = Vec::new();
         let mut at = None;
         loop {
