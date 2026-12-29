@@ -368,6 +368,19 @@ pub fn method_oid(method: &str) -> Option<i64> {
     })
 }
 
+/// The index access method whose oid is `oid`.
+pub fn method_name(oid: i64) -> Option<String> {
+    let builtin = ["btree", "hash", "gist", "gin", "spgist", "brin"];
+    if let Some(m) = builtin.into_iter().find(|m| method_oid(m) == Some(oid)) {
+        return Some(m.into());
+    }
+    USER_AMS.with(|a| {
+        let all = a.borrow();
+        let of = all.iter().find(|(_, k, o)| *k == 'i' && *o == oid);
+        of.map(|(n, ..)| n.clone())
+    })
+}
+
 /// The class `[schema.]name` of `method` names: in that schema, or the
 /// first schema on the search path holding one (`pg_catalog` first).
 pub fn find_opclass(method: &str, parts: &[String]) -> Option<OpClass> {

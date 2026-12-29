@@ -362,9 +362,12 @@ impl PgHandler {
                         options.insert(k.clone(), v.clone());
                     }
                 }
-                self.storage
-                    .create_index(to, &coll, ix_name, key, &options)
-                    .map_err(err)?;
+                self.build_index(
+                    "could not copy the template database",
+                    &coll,
+                    &options,
+                    || self.storage.create_index(to, &coll, ix_name, key, &options),
+                )?;
             }
         }
         Ok(())

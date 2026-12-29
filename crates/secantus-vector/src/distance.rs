@@ -96,6 +96,20 @@ impl Kernels {
     }
 }
 
+/// Have the start of `v` in the processor's cache by the time it is read.
+#[inline]
+pub(crate) fn prefetch(v: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in v.chunks(64).take(8) {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: a prefetch reads nothing the program can see, and SSE is
+        // part of x86-64.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = v;
+}
+
 /// Element `i` of a vector.
 #[inline]
 pub fn element(v: &[u8], i: usize) -> f32 {
@@ -119,6 +133,49 @@ pub fn norm(v: &[u8]) -> f64 {
         .map(|x| f64::from(x) * f64::from(x))
         .sum::<f64>()
         .sqrt()
+}
+
+/// The bits `a` and `b` differ in.
+pub fn hamming(a: &[u8], b: &[u8]) -> u32 {
+    assert_eq!(a.len(), b.len(), "vectors of different lengths");
+    let ((wide_a, rest_a), (wide_b, rest_b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let words = wide_a.iter().zip(wide_b);
+    let bytes = rest_a.iter().zip(rest_b);
+    words
+        .map(|(x, y)| (u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y)).count_ones())
+        .sum::<u32>()
+        + bytes.map(|(x, y)| (x ^ y).count_ones()).sum::<u32>()
+}
+
+/// Vectors of signed bytes. Every sum is a whole number: 8,192 products of
+/// two bytes fit an `i32` sixteen times over.
+pub mod int8 {
+    #[inline(always)]
+    fn sum(a: &[u8], b: &[u8], term: impl Fn(i32, i32) -> i32) -> i32 {
+        assert_eq!(a.len(), b.len(), "vectors of different lengths");
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| term(i32::from(*x as i8), i32::from(*y as i8)))
+            .sum()
+    }
+
+    pub fn l2_squared(a: &[u8], b: &[u8]) -> i32 {
+        sum(a, b, |x, y| (x - y) * (x - y))
+    }
+
+    pub fn inner_product(a: &[u8], b: &[u8]) -> i32 {
+        sum(a, b, |x, y| x * y)
+    }
+
+    /// NaN when either is the zero vector.
+    pub fn cosine(a: &[u8], b: &[u8]) -> f32 {
+        let (dot, na, nb) = (
+            inner_product(a, b),
+            inner_product(a, a),
+            inner_product(b, b),
+        );
+        (f64::from(dot) / (f64::from(na) * f64::from(nb)).sqrt()) as f32
+    }
 }
 
 /// Kernels without intrinsics. Sixteen running sums, which the compiler puts
@@ -492,6 +549,35 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_and_bits_match_the_definition() {
+        for n in (0..=20).chain([64, 100, 8192]) {
+            let a: Vec<i8> = (0..n).map(|i| (i * 37 % 256) as u8 as i8).collect();
+            let b: Vec<i8> = (0..n).map(|i| (i * 91 % 256) as u8 as i8).collect();
+            let bytes = |v: &[i8]| v.iter().map(|x| *x as u8).collect::<Vec<u8>>();
+            let (pa, pb) = (bytes(&a), bytes(&b));
+            let sum = |f: &dyn Fn(i64, i64) -> i64| -> i64 {
+                a.iter()
+                    .zip(&b)
+                    .map(|(x, y)| f((*x).into(), (*y).into()))
+                    .sum()
+            };
+            let dot = sum(&|x, y| x * y);
+            assert_eq!(
+                i64::from(int8::l2_squared(&pa, &pb)),
+                sum(&|x, y| (x - y).pow(2))
+            );
+            assert_eq!(i64::from(int8::inner_product(&pa, &pb)), dot);
+            let bits = pa.iter().zip(&pb).map(|(x, y)| (x ^ y).count_ones()).sum();
+            assert_eq!(hamming(&pa, &pb), bits);
+        }
+        assert_eq!(int8::cosine(&[3, 4], &[6, 8]), 1.0);
+        assert_eq!(int8::cosine(&[1, 0], &[0xff, 0]), -1.0);
+        assert!(int8::cosine(&[0, 0], &[1, 1]).is_nan());
+        let low = [0x80; 8192];
+        assert_eq!(int8::inner_product(&low, &low), 8192 * 128 * 128);
+    }
 
     /// Every length around the kernels' strides, at every alignment, agrees
     /// with the sum taken one element at a time. The values are small

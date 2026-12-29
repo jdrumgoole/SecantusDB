@@ -10,6 +10,10 @@
 use super::*;
 use bson::spec::BinarySubtype;
 use secantus_vector::distance::{self, kernels, ELEMENT};
+use secantus_vector::hnsw::{
+    DEFAULT_EF_CONSTRUCTION, DEFAULT_M, MAX_DIMENSIONS, MAX_EF_CONSTRUCTION, MAX_M,
+    MIN_EF_CONSTRUCTION, MIN_M,
+};
 use std::cmp::Ordering;
 
 /// `VECTOR_MAX_DIM`.
@@ -766,6 +770,31 @@ pub fn identity(data: &[u8]) -> Bson {
     from_elements(&x)
 }
 
+/// A stored vector's key in its column's statistics: its [`sort_key`].
+pub fn statistics_key(v: &Bson) -> Option<Vec<u8>> {
+    match sort_key(data(v)?) {
+        Bson::Binary(b) => Some(b.bytes),
+        _ => None,
+    }
+}
+
+/// The text of the vector whose [`sort_key`] is `key`.
+pub fn text_of_sort_key(key: &[u8]) -> String {
+    let (words, _) = key.as_chunks::<4>();
+    let x: Vec<f32> = words
+        .iter()
+        .map(|w| {
+            let bits = u32::from_be_bytes(*w);
+            f32::from_bits(if bits >> 31 == 1 {
+                bits & !(1 << 31)
+            } else {
+                !bits
+            })
+        })
+        .collect();
+    value_text(&from_elements(&x))
+}
+
 /// `__vector_sortkey`: bytes that compare as `vector_cmp` compares, for a
 /// btree's keys.
 pub(crate) fn sort_key(data: &[u8]) -> Bson {
@@ -841,6 +870,286 @@ impl Distance {
     }
 }
 
+/// An ORDER BY by the distance of a row's vector to a constant one, which
+/// an index of the vectors can answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearestOrder {
+    pub distance: Distance,
+    /// The constant's elements, `None` for NULL.
+    pub query: Option<Vec<u8>>,
+    /// The field the vector is stored in, when it is a column.
+    pub field: Option<String>,
+    /// The vector as an expression over the table's columns.
+    pub expression: String,
+    /// The constant is a subquery's value, known only as the plan runs.
+    pub from_subquery: bool,
+}
+
+impl NearestOrder {
+    pub fn of(expr: &ColumnExpr) -> Option<NearestOrder> {
+        let ColumnExpr::Row {
+            expr,
+            fields,
+            params,
+            own_params,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let Some(N::AExpr(e)) = expr.node.as_ref() else {
+            return None;
+        };
+        let Some(N::String(op)) = e.name.last()?.node.as_ref() else {
+            return None;
+        };
+        let distance = Distance::of_operator(&op.sval)?;
+        if e.kind != pg_query::protobuf::AExprKind::AexprOp as i32 {
+            return None;
+        }
+        let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
+        // The distances are symmetric.
+        let (vector, constant, query) = match (fixed_value(l, params), fixed_value(r, params)) {
+            (None, Some(q)) => (l, r, q),
+            (Some(q), None) => (r, l, q),
+            _ => return None,
+        };
+        let from_subquery = expr_any(constant, &|n| {
+            initplan::init_plan_param(n).is_some()
+                || matches!(n.node.as_ref(), Some(N::ParamRef(p))
+                    if p.number as usize > *own_params && p.number as usize <= params.len())
+        });
+        let query = match query {
+            Bson::Null => None,
+            Bson::String(s) => Some(data(&parse(&s, -1).ok()?)?.to_vec()),
+            v => Some(data(&v)?.to_vec()),
+        };
+        let column = field_of(vector, fields, params);
+        if column.is_some_and(|(_, _, ty)| !is_vector_type(ty)) {
+            return None;
+        }
+        Some(NearestOrder {
+            distance,
+            query,
+            field: column.map(|(_, f, _)| f.clone()),
+            expression: with_names(vector, fields, params)?,
+            from_subquery,
+        })
+    }
+}
+
+/// The field a row expression's parameter past the statement's own stands
+/// for.
+fn field_of<'a>(
+    n: &pg_query::protobuf::Node,
+    fields: &'a [RowField],
+    params: &[Bson],
+) -> Option<&'a RowField> {
+    match n.node.as_ref()? {
+        N::ParamRef(p) => fields.get((p.number as usize).checked_sub(params.len() + 1)?),
+        _ => None,
+    }
+}
+
+/// Part of a row expression as SQL over its table's columns.
+fn with_names(
+    n: &pg_query::protobuf::Node,
+    fields: &[RowField],
+    params: &[Bson],
+) -> Option<String> {
+    deparse_expr(&named(n, fields, params)?).ok()
+}
+
+/// Part of a row expression, each field it reads as its column.
+fn named(
+    n: &pg_query::protobuf::Node,
+    fields: &[RowField],
+    params: &[Bson],
+) -> Option<pg_query::protobuf::Node> {
+    let mut named = n.clone();
+    walk_expr(&mut named, &mut |n| {
+        if let Some((name, ..)) = field_of(n, fields, params) {
+            n.node = Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![pg_query::protobuf::Node {
+                    node: Some(N::String(pg_query::protobuf::String { sval: name.clone() })),
+                }],
+                location: -1,
+            }));
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some(named)
+}
+
+/// An expression written in SQL as [`NearestOrder::expression`] writes one.
+pub fn normalised(sql: &str) -> Option<String> {
+    deparse_expr(&parse_expression(sql)?).ok()
+}
+
+/// A planned row expression as SQL, to tell whether two are the same.
+pub fn row_expression_sql(expr: &ColumnExpr) -> Option<String> {
+    match expr {
+        ColumnExpr::Row {
+            expr,
+            fields,
+            params,
+            ..
+        } => with_names(expr, fields, params),
+        _ => None,
+    }
+}
+
+/// An index's key as `pg_get_indexdef` prints it: the extension's type and
+/// operator classes under their schema where the search path has it not, as
+/// pg_dump's has not.
+pub fn index_key(key: &str) -> String {
+    let Some(schema) = crate::extension_schema("vector") else {
+        return key.to_string();
+    };
+    let schema = crate::scalar::quote_identifier(&schema);
+    let bare = key.replace(&format!("{schema}.vector"), "vector");
+    if hidden_schema().is_none() {
+        return bare;
+    }
+    bare.replace("::vector", &format!("::{schema}.vector"))
+        .replace(" vector_", &format!(" {schema}.vector_"))
+}
+
+/// The extension's schema where the search path does not reach it.
+pub(crate) fn hidden_schema() -> Option<String> {
+    crate::extension_schema("vector").filter(|_| !crate::extension_visible("vector"))
+}
+
+/// Is `schema.name` a function of the extension's?
+pub(crate) fn is_own_function(schema: &str, name: &str) -> bool {
+    is_function(name) && crate::extension_schema("vector").as_deref() == Some(schema)
+}
+
+/// A computed ORDER BY key as EXPLAIN prints it: a distance to a vector, or
+/// an expression with no parameter.
+/// `by_index` is an index scan's, whose operand is the left one.
+pub fn explain_key(expr: &ColumnExpr, def: &TableDef, by_index: bool) -> Option<String> {
+    let ColumnExpr::Row {
+        expr,
+        fields,
+        params,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let mut shown = (**expr).clone();
+    if let Some(N::AExpr(e)) = shown.node.as_mut() {
+        let fixed = |side: &Option<Box<pg_query::protobuf::Node>>| {
+            side.as_deref()
+                .is_some_and(|n| fixed_value(n, params).is_some())
+        };
+        if by_index && fixed(&e.lexpr) {
+            std::mem::swap(&mut e.lexpr, &mut e.rexpr);
+        }
+        for side in [&mut e.lexpr, &mut e.rexpr].into_iter().flatten() {
+            if initplan::init_plan_param(side).is_some() {
+                continue;
+            }
+            if let Some(q) = fixed_value(side, params).as_ref().and_then(data) {
+                **side = parse_expression(&format!("'{}'::vector", text(q)))?;
+            }
+        }
+    }
+    ruleutils::explain_expr(&named(&shown, fields, params)?, def)
+}
+
+fn parse_expression(sql: &str) -> Option<pg_query::protobuf::Node> {
+    let N::SelectStmt(s) = parse_one(&format!("SELECT {sql}")).ok()? else {
+        return None;
+    };
+    match s.target_list.into_iter().next()?.node? {
+        N::ResTarget(t) => t.val.map(|v| *v),
+        _ => None,
+    }
+}
+
+/// `hnsw`'s storage parameters (`HnswInit`), as `check_index_reloption`
+/// takes them.
+pub(crate) const HNSW_OPTIONS: &[(&str, char, f64, f64)] = &[
+    ("m", 'i', MIN_M as f64, MAX_M as f64),
+    (
+        "ef_construction",
+        'i',
+        MIN_EF_CONSTRUCTION as f64,
+        MAX_EF_CONSTRUCTION as f64,
+    ),
+];
+
+/// What an `hnsw` index is built with: its operator class's distance, its
+/// key's dimensions and its storage parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IndexParameters {
+    pub distance: Distance,
+    /// -1 for a key that declares none, as an index on a partitioned table
+    /// may have.
+    pub dimensions: i32,
+    pub m: usize,
+    pub ef_construction: usize,
+}
+
+impl IndexParameters {
+    pub(crate) fn of(opclass: i64, dimensions: i32, options: &[String]) -> Result<IndexParameters> {
+        let class = crate::misc_alter::all_opclasses()
+            .into_iter()
+            .find(|c| c.oid == opclass);
+        let distance = match class.as_ref().map(|c| c.name.as_str()) {
+            Some("vector_l2_ops") => Distance::L2,
+            Some("vector_ip_ops") => Distance::NegativeInnerProduct,
+            Some("vector_cosine_ops") => Distance::Cosine,
+            _ => return Err(Error::Unsupported("an index of this operator class".into())),
+        };
+        let option = |name: &str, default: usize| {
+            options
+                .iter()
+                .rev()
+                .find_map(|o| o.strip_prefix(name)?.strip_prefix('=')?.trim().parse().ok())
+                .unwrap_or(default)
+        };
+        Ok(IndexParameters {
+            distance,
+            dimensions,
+            m: option("m", DEFAULT_M),
+            ef_construction: option("ef_construction", DEFAULT_EF_CONSTRUCTION),
+        })
+    }
+
+    /// `InitBuildState`'s checks, made when the index is built.
+    pub fn check(&self) -> Result<()> {
+        let bad = |m: String| Err(Error::Sqlstate("XX000", m));
+        if self.dimensions < 0 {
+            return bad("column does not have dimensions".into());
+        }
+        if self.dimensions as usize > MAX_DIMENSIONS {
+            return bad(format!(
+                "column cannot have more than {MAX_DIMENSIONS} dimensions for hnsw index"
+            ));
+        }
+        if self.ef_construction < 2 * self.m {
+            return bad("ef_construction must be greater than or equal to 2 * m".into());
+        }
+        Ok(())
+    }
+}
+
+/// The dimensions a cast at the top of an index's expression declares
+/// (`exprTypmod`), -1 for none.
+pub(crate) fn cast_typmod(expr: &pg_query::protobuf::Node) -> i32 {
+    match expr.node.as_ref() {
+        Some(N::TypeCast(c)) => match c.type_name.as_ref().and_then(typmod_of) {
+            Some(Ok(n)) => n,
+            _ => -1,
+        },
+        _ => -1,
+    }
+}
+
 /// `column <-> constant`: the order a search asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnDistance {
@@ -854,46 +1163,11 @@ pub struct ColumnDistance {
 impl ColumnDistance {
     /// `expr`, when it is the distance of a column to a constant.
     pub fn of(expr: &ColumnExpr) -> Option<ColumnDistance> {
-        let ColumnExpr::Row {
-            expr,
-            fields,
-            params,
-            ..
-        } = expr
-        else {
-            return None;
-        };
-        let ([(_, field, ty)], Some(N::AExpr(e))) = (fields.as_slice(), expr.node.as_ref()) else {
-            return None;
-        };
-        let [N::String(op)] = e
-            .name
-            .iter()
-            .filter_map(|n| n.node.as_ref())
-            .collect::<Vec<_>>()[..]
-        else {
-            return None;
-        };
-        let distance = Distance::of_operator(&op.sval)?;
-        if !is_vector_type(ty) || e.kind != pg_query::protobuf::AExprKind::AexprOp as i32 {
-            return None;
-        }
-        let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
-        let column = |n: &pg_query::protobuf::Node| matches!(n.node.as_ref(), Some(N::ParamRef(p)) if p.number as usize == params.len() + 1);
-        // The distances are symmetric.
-        let constant = match (column(l), column(r)) {
-            (true, false) => r,
-            (false, true) => l,
-            _ => return None,
-        };
-        let query = match fixed_value(constant, params)? {
-            Bson::String(s) => parse(&s, -1).ok()?,
-            v => v,
-        };
+        let order = NearestOrder::of(expr)?;
         Some(ColumnDistance {
-            field: field.clone(),
-            distance,
-            query: data(&query)?.to_vec(),
+            field: order.field?,
+            distance: order.distance,
+            query: order.query?,
         })
     }
 

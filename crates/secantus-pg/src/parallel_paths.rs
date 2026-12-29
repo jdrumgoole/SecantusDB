@@ -529,6 +529,31 @@ impl crate::PgHandler {
         Some((guard, drawable))
     }
 
+    /// `min_parallel_table_scan_size` in 8 kB blocks; `None` for a value
+    /// that does not read.
+    pub(crate) fn min_parallel_table_scan_pages(&self) -> Option<f64> {
+        // An integer of 8 kB blocks, or a size with its unit.
+        Some(match self.setting_value("min_parallel_table_scan_size") {
+            None => ParallelGucs::default().min_table_pages,
+            Some(v) => {
+                let v = v.trim().to_ascii_lowercase();
+                let unit = [
+                    ("tb", 1024.0 * 1024.0 * 1024.0),
+                    ("gb", 1024.0 * 1024.0),
+                    ("mb", 1024.0),
+                    ("kb", 1.0),
+                ]
+                .into_iter()
+                .find_map(|(u, kb)| v.strip_suffix(u).map(|n| (n.trim().to_string(), kb)));
+                match unit {
+                    Some((n, kb)) => n.parse::<f64>().ok()? * kb / 8.0,
+                    None => v.parse::<f64>().ok()?,
+                }
+                .floor()
+            }
+        })
+    }
+
     /// The session's parallel settings, or `None` where no plan can be
     /// parallel: `max_parallel_workers_per_gather` 0.
     pub(crate) fn parallel_gucs(&self) -> Option<ParallelGucs> {
@@ -547,26 +572,7 @@ impl crate::PgHandler {
         if max_workers <= 0.0 {
             return None;
         }
-        // An integer of 8 kB blocks, or a size with its unit.
-        let min_table_pages = match self.setting_value("min_parallel_table_scan_size") {
-            None => d.min_table_pages,
-            Some(v) => {
-                let v = v.trim().to_ascii_lowercase();
-                let unit = [
-                    ("tb", 1024.0 * 1024.0 * 1024.0),
-                    ("gb", 1024.0 * 1024.0),
-                    ("mb", 1024.0),
-                    ("kb", 1.0),
-                ]
-                .into_iter()
-                .find_map(|(u, kb)| v.strip_suffix(u).map(|n| (n.trim().to_string(), kb)));
-                match unit {
-                    Some((n, kb)) => n.parse::<f64>().ok()? * kb / 8.0,
-                    None => v.parse::<f64>().ok()?,
-                }
-                .floor()
-            }
-        };
+        let min_table_pages = self.min_parallel_table_scan_pages()?;
         Some(ParallelGucs {
             max_workers: max_workers as u32,
             min_table_pages,

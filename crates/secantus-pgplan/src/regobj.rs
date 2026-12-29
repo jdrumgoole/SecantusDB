@@ -79,6 +79,12 @@ fn extension_operator<T>(f: impl FnMut(&ExtensionOperator) -> Option<T>) -> Opti
     EXTENSION_OPERATORS.with(|t| t.borrow().iter().find_map(f))
 }
 
+/// The oid of an installed extension's binary operator over exactly these
+/// types.
+pub fn extension_operator_oid(name: &str, left: i64, right: i64) -> Option<i64> {
+    extension_operator(|o| (o.name == name && o.left == left && o.right == right).then_some(o.oid))
+}
+
 pub fn set_namespaces(v: Vec<(String, i64)>) {
     NAMESPACES.with(|t| *t.borrow_mut() = v);
 }

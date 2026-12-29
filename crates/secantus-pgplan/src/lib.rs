@@ -3919,6 +3919,9 @@ pub enum ColumnExpr {
         expr: Box<pg_query::protobuf::Node>,
         fields: Vec<RowField>,
         params: Vec<Bson>,
+        /// How many of `params` are the statement's own; the rest are the
+        /// values of its subqueries.
+        own_params: usize,
         /// The type each of `params` was declared as while the expression
         /// was planned. A scalar subquery folded into a parameter declares
         /// its column's type then (`declare_sublink_param`), and the
@@ -4209,6 +4212,8 @@ pub struct CreateIndex {
     /// `CREATE INDEX CONCURRENTLY`: the index is committed before it is
     /// built, so a build that fails leaves it invalid (RP-1454).
     pub concurrent: bool,
+    /// What an index of pgvector's access methods is built with.
+    pub vector: Option<vector::IndexParameters>,
 }
 
 /// A user-defined function as CREATE FUNCTION declares it.
@@ -11885,7 +11890,7 @@ pub fn index_reloptions(method: &str, items: &[pg_query::protobuf::Node]) -> Res
 }
 
 /// One storage parameter of an index of access method `method`, as
-/// PostgreSQL 15's `reloptions.c` defines them: B-tree `fillfactor` and
+/// PostgreSQL 15's `reloptions.c` (and pgvector's `hnsw.c`) defines them: B-tree `fillfactor` and
 /// `deduplicate_items`; hash and SP-GiST `fillfactor`; GiST `fillfactor`
 /// and `buffering`; GIN `fastupdate` and `gin_pending_list_limit`; BRIN
 /// `pages_per_range` and `autosummarize`. A bare name is the value `true`.
@@ -11908,6 +11913,7 @@ pub fn check_index_reloption(method: &str, name: &str, value: Option<&str>) -> R
             ("pages_per_range", 'i', 1.0, 131072.0),
             ("autosummarize", 'b', 0.0, 0.0),
         ],
+        "hnsw" => vector::HNSW_OPTIONS,
         _ => return Ok(()),
     };
     let Some(&(_, kind, low, high)) = known.iter().find(|(n, ..)| *n == name) else {
@@ -13801,6 +13807,23 @@ fn plan_create_index(
                 )));
             }
         }
+        // One key, no other column (`hnswhandler`).
+        "hnsw" => {
+            let refused = |what: &str| {
+                Err(Error::FeatureNotSupported(format!(
+                    "access method \"{method}\" does not support {what}"
+                )))
+            };
+            if i.unique {
+                return refused("unique indexes");
+            }
+            if !i.index_including_params.is_empty() {
+                return refused("included columns");
+            }
+            if i.index_params.len() > 1 {
+                return refused("multicolumn indexes");
+            }
+        }
         // A table access method's handler returns no index routine.
         "heap" => {
             return Err(Error::Sqlstate(
@@ -13835,18 +13858,27 @@ fn plan_create_index(
     let mut opclasses = Vec::new();
     let mut expressions = Vec::new();
     let mut any_expression = false;
+    let mut key_typmod = -1;
     for p in &i.index_params {
         let Some(N::IndexElem(e)) = p.node.as_ref() else {
             return Err(Error::Unsupported("this index key".into()));
         };
         let desc = SortByDir::try_from(e.ordering) == Ok(SortByDir::SortbyDesc);
-        if !ordered
-            && (SortByDir::try_from(e.ordering) != Ok(SortByDir::SortbyDefault)
-                || SortByNulls::try_from(e.nulls_ordering) != Ok(SortByNulls::SortbyNullsDefault))
-        {
-            return Err(Error::FeatureNotSupported(format!(
-                "access method \"{method}\" does not support ASC/DESC options"
-            )));
+        for (given, what) in [
+            (
+                SortByDir::try_from(e.ordering) != Ok(SortByDir::SortbyDefault),
+                "ASC/DESC",
+            ),
+            (
+                SortByNulls::try_from(e.nulls_ordering) != Ok(SortByNulls::SortbyNullsDefault),
+                "NULLS FIRST/LAST",
+            ),
+        ] {
+            if given && !ordered {
+                return Err(Error::FeatureNotSupported(format!(
+                    "access method \"{method}\" does not support {what} options"
+                )));
+            }
         }
         let nulls = match SortByNulls::try_from(e.nulls_ordering) {
             Ok(SortByNulls::SortbyNullsFirst) if !desc => " NULLS FIRST",
@@ -13932,8 +13964,34 @@ fn plan_create_index(
                     None => format!("(({sql}))"),
                 }
             };
-            key_sql.push(format!("{shown}{suffix}"));
-            opclasses.push(0);
+            let opclass = opclass_names(e);
+            let explicit = (!opclass.is_empty()).then_some(opclass.as_slice());
+            let of_vector = matches!(method.as_str(), "hnsw" | "ivfflat");
+            let (opclass_sql, oid) = if of_vector || explicit.is_some() {
+                let ty = match &planned {
+                    ColumnExpr::Row { result_type, .. }
+                    | ColumnExpr::Call { result_type, .. }
+                    | ColumnExpr::Const { result_type, .. } => result_type.clone(),
+                    _ => static_type(expr, &Bson::Null),
+                };
+                match index_operator_class(&method, &ty, explicit) {
+                    Ok(sql) => (
+                        sql,
+                        explicit
+                            .and_then(|p| misc_alter::explicit_opclass(&method, p, &ty))
+                            .map_or(0, |c| c.oid),
+                    ),
+                    Err(e) if of_vector => return Err(e),
+                    Err(_) => (String::new(), 0),
+                }
+            } else {
+                (String::new(), 0)
+            };
+            key_sql.push(format!("{shown}{opclass_sql}{suffix}"));
+            opclasses.push(oid);
+            if of_vector {
+                key_typmod = vector::cast_typmod(expr);
+            }
             expressions.push(sql);
             // ChooseIndexColumnNames: a function key names the index after
             // the function, any other expression is `expr`.
@@ -13971,14 +14029,7 @@ fn plan_create_index(
             }
             collation::resolve(name)?;
         }
-        let opclass: Vec<String> = e
-            .opclass
-            .iter()
-            .filter_map(|n| match n.node.as_ref() {
-                Some(N::String(s)) => Some(s.sval.clone()),
-                _ => None,
-            })
-            .collect();
+        let opclass = opclass_names(e);
         let explicit = (!opclass.is_empty()).then_some(opclass.as_slice());
         let opclass_sql = index_operator_class(&method, &column.pg_type, explicit)?;
         // The class `pg_index.indclass` names: the explicit one, or 0 for
@@ -14025,7 +14076,7 @@ fn plan_create_index(
                 any_expression = true;
             }
             // A `vector`'s bytes order as numbers do only through its key.
-            None if vector::is_vector_type(&column.pg_type) => {
+            None if vector::is_vector_type(&column.pg_type) && method != "hnsw" => {
                 expressions.push(format!(
                     "__vector_sortkey({})",
                     scalar::quote_identifier(&e.name)
@@ -14035,6 +14086,7 @@ fn plan_create_index(
             // SQL text, planned as an expression: `"Big Y"`, not `Big Y`.
             None => expressions.push(scalar::quote_identifier(&e.name)),
         }
+        key_typmod = column.typmod;
         columns.push((e.name.clone(), desc));
     }
     if !any_expression {
@@ -14082,12 +14134,14 @@ fn plan_create_index(
             (filter, Some(sql))
         }
     };
-    // pgvector's own access methods.
-    if matches!(method.as_str(), "hnsw" | "ivfflat") {
-        return Err(Error::FeatureNotSupported(format!(
-            "indexes of access method \"{method}\" are not supported yet"
-        )));
+    if method == "ivfflat" {
+        return Err(Error::FeatureNotSupported(
+            "indexes of access method \"ivfflat\" are not supported yet".into(),
+        ));
     }
+    let vector = (method == "hnsw")
+        .then(|| vector::IndexParameters::of(opclasses[0], key_typmod, &options))
+        .transpose()?;
     let name = (!i.idxname.is_empty()).then(|| i.idxname.clone());
     Ok(Statement::CreateIndex(CreateIndex {
         name,
@@ -14105,7 +14159,19 @@ fn plan_create_index(
         expressions,
         options,
         concurrent: i.concurrent,
+        vector,
     }))
+}
+
+/// An index key's operator class, as written.
+fn opclass_names(e: &pg_query::protobuf::IndexElem) -> Vec<String> {
+    e.opclass
+        .iter()
+        .filter_map(|n| match n.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 thread_local! {
@@ -23640,6 +23706,7 @@ fn row_column_expr(
         expr: Box::new(expr.clone()),
         fields: fields.to_vec(),
         params: params_read_by(&expr, params),
+        own_params: PLAN_OWN_PARAMS.with(std::cell::Cell::get),
         param_types,
         result_type: String::new(),
         widths,
@@ -23760,6 +23827,7 @@ pub fn and_row_exprs(a: &ColumnExpr, b: &ColumnExpr) -> Option<ColumnExpr> {
             expr: ea,
             fields: fa,
             params: pa,
+            own_params,
             param_types,
             widths: wa,
             ..
@@ -23813,6 +23881,7 @@ pub fn and_row_exprs(a: &ColumnExpr, b: &ColumnExpr) -> Option<ColumnExpr> {
         expr: Box::new(expr),
         fields: fa.iter().chain(fb).cloned().collect(),
         params,
+        own_params: *own_params,
         param_types: param_types.clone(),
         result_type: "bool".to_string(),
         widths: wa.iter().chain(wb).cloned().collect(),
@@ -43417,16 +43486,21 @@ pub fn plan_with_session_types_and_subqueries(
 ) -> Result<Statement> {
     let previous = PLAN_TIMEZONE.with(|t| t.replace(timezone.clone()));
     let previous_types = PLAN_PARAM_TYPES.with(|t| t.replace(param_types.to_vec()));
+    let previous_own = PLAN_OWN_PARAMS.with(|n| n.replace(params.len()));
     let out = match run {
         Some(run) => plan_with_subqueries(sql, lookup, params, run),
         None => plan_with_params(sql, lookup, params),
     };
     PLAN_TIMEZONE.with(|t| *t.borrow_mut() = previous);
     PLAN_PARAM_TYPES.with(|t| *t.borrow_mut() = previous_types);
+    PLAN_OWN_PARAMS.with(|n| n.set(previous_own));
     out
 }
 
 thread_local! {
+    /// How many parameters the statement being planned was given; a
+    /// subquery's value is planned as one more.
+    static PLAN_OWN_PARAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// The session user, installed per statement by the wire layer: the one
     /// role this server can vouch for (an `aclitem` grantee / grantor).
     static PLAN_SESSION_USER: std::cell::RefCell<Option<String>> =

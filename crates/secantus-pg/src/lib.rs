@@ -166,6 +166,7 @@ mod txn_state;
 mod type_depend;
 mod type_names;
 mod unready_index;
+mod vector_index;
 mod window_order;
 mod wire_portals;
 mod x509;
@@ -535,6 +536,9 @@ struct IndexRelation {
     /// Built and maintained: false for one a failed `CREATE INDEX
     /// CONCURRENTLY` left (`indisvalid` / `indisready`, RP-1454).
     ready: bool,
+    /// An index of nearest neighbours, which only an ORDER BY can use
+    /// (`vector_index`).
+    vector: bool,
     /// A partition's copy of an ancestor's index: the ancestor table and the
     /// index's name there, whose stored definition the copy builds from
     /// (`DefineIndex` recursing to each partition).
@@ -1528,6 +1532,26 @@ pub(crate) struct PlannerTable {
     /// The fraction of the heap the planner takes as all-visible
     /// (`allvisfrac`): `relallvisible` over the pages now, at most 1.
     allvisfrac: f64,
+}
+
+impl PlannerTable {
+    /// Its heap's pages and rows.
+    pub(crate) fn size(&self) -> (f64, f64) {
+        (self.pages, self.tuples)
+    }
+
+    /// The width of these stored columns together (`set_rel_width`).
+    pub(crate) fn width_of(&self, fields: &[String]) -> i64 {
+        self.def
+            .columns
+            .iter()
+            .filter(|c| fields.contains(&c.field()))
+            .map(|c| {
+                let measured = self.analyzed.as_ref().and_then(|a| a.get(&c.field()));
+                PgHandler::column_avg_width(c, measured.and_then(Option::as_ref))
+            })
+            .sum()
+    }
 }
 
 /// A column's `pg_statistic` row: its scalars, and its most common values,
@@ -3414,17 +3438,6 @@ impl plpgsql_fn::Host for PlHost<'_> {
         // Out at once, as PostgreSQL sends a RAISE: a function that then
         // runs on (a loop, a long query) does not hold it back.
         self.h.send_live_notices();
-    }
-}
-
-/// The oid of the `i`th extension `extensions()` lists: `plpgsql`'s is
-/// 14031, as `initdb` leaves it in PostgreSQL 15.19; the others follow the
-/// built-in band.
-pub(crate) fn extension_oid(i: usize) -> i64 {
-    if i == 0 {
-        14_031
-    } else {
-        13_826 + i as i64
     }
 }
 
@@ -10379,7 +10392,10 @@ impl PgHandler {
     /// A column's average width (`get_attavgwidth`): the `stawidth`
     /// ANALYZE stored where it is positive, otherwise `get_typavgwidth` of
     /// its type and typmod.
-    fn column_avg_width(c: &secantus_pgcatalog::Column, analyzed: Option<&AnalyzedColumn>) -> i64 {
+    pub(crate) fn column_avg_width(
+        c: &secantus_pgcatalog::Column,
+        analyzed: Option<&AnalyzedColumn>,
+    ) -> i64 {
         let stawidth = analyzed.map_or(0, |a| a.stats.width);
         if stawidth > 0 {
             return i64::from(stawidth);
@@ -11638,6 +11654,13 @@ impl PgHandler {
         def.columns
             .iter()
             .map(|c| {
+                if secantus_pgplan::vector::is_vector_type(&c.pg_type) {
+                    return Some(ColumnLayout {
+                        typlen: -1,
+                        align: 4,
+                        can_short: true,
+                    });
+                }
                 // An array of an element type whose storage is modelled
                 // (`heap::array_datum_len`): a varlena aligned as its
                 // elements, which may take the 1-byte header.
@@ -16561,6 +16584,10 @@ impl PgHandler {
             .iter()
             .find(|ix| ix.name == name)
             .map(|ix| {
+                // `hnsw` has no search operators: no qual is its condition.
+                if ix.vector {
+                    return Vec::new();
+                }
                 // Keyed on one expression: its hidden field, which a qual
                 // over the expression names.
                 if ix.keys.as_slice() == [0] {
@@ -16611,10 +16638,11 @@ impl PgHandler {
 
     /// The index relations a plan may read: not one a failed `CREATE INDEX
     /// CONCURRENTLY` left, which `get_relation_info` passes over
-    /// (`indisvalid` false, RP-1454).
+    /// (`indisvalid` false, RP-1454), nor a vector index, which
+    /// `nearest_scan` weighs.
     fn planner_index_relations(&self) -> Vec<IndexRelation> {
         let mut all = self.index_relations();
-        all.retain(|ix| ix.ready);
+        all.retain(|ix| ix.ready && !ix.vector);
         all
     }
 
@@ -16751,6 +16779,7 @@ impl PgHandler {
                 primary: true,
                 exclusion: false,
                 ready: true,
+                vector: false,
                 origin: None,
             });
         }
@@ -16810,6 +16839,7 @@ impl PgHandler {
                 primary: false,
                 exclusion: false,
                 ready: secantus_storage::index_ready(ix),
+                vector: ix.contains_key(secantus_storage::vector_index::VECTOR_OPT),
                 origin: None,
             });
         }
@@ -16841,6 +16871,7 @@ impl PgHandler {
                 primary: u.primary,
                 exclusion: u.exclusion,
                 ready: true,
+                vector: false,
                 origin: None,
             });
         }
@@ -16912,6 +16943,7 @@ impl PgHandler {
                 primary: ix.primary,
                 exclusion: ix.exclusion,
                 ready: ix.ready,
+                vector: ix.vector,
                 origin: ix.origin.clone(),
             })
             .collect();
@@ -16929,6 +16961,7 @@ impl PgHandler {
                         primary: rel.primary,
                         exclusion: rel.exclusion,
                         ready: rel.ready,
+                        vector: rel.vector,
                         origin: rel.origin.clone(),
                     });
                 }
@@ -16990,6 +17023,7 @@ impl PgHandler {
             primary: ix.primary,
             exclusion: ix.exclusion,
             ready: ix.ready,
+            vector: ix.vector,
             origin: ix
                 .origin
                 .clone()
@@ -17237,6 +17271,20 @@ impl PgHandler {
             ));
         }
         Ok(out)
+    }
+
+    /// The oid of each extension `extensions()` lists: `plpgsql`'s is 14031,
+    /// as `initdb` leaves it in PostgreSQL 15.19, another's was minted for
+    /// it, which is how pg_dump knows it from a built-in one. One installed
+    /// before its oid was kept follows the built-in band.
+    pub(crate) fn extension_oids(&self) -> Vec<i64> {
+        let docs = self.type_catalog_docs(Self::EXTENSION_COLLECTION);
+        let docs = docs.unwrap_or_default();
+        let kept = |d: &Document| d.get("oid").and_then(bson_i64);
+        let others = docs.iter().enumerate();
+        std::iter::once(14_031)
+            .chain(others.map(|(i, d)| kept(d).unwrap_or(13_827 + i as i64)))
+            .collect()
     }
 
     /// `ALTER EXTENSION name UPDATE [TO version]`: each extension here has
@@ -17890,7 +17938,7 @@ impl PgHandler {
         let recorded: Option<Vec<String>> = ix.get_array("sqlKeys").ok().map(|a| {
             a.iter()
                 .filter_map(Bson::as_str)
-                .map(String::from)
+                .map(secantus_pgplan::vector::index_key)
                 .collect()
         });
         for (field, dir) in key.iter().filter(|_| recorded.is_none()) {
@@ -20962,7 +21010,19 @@ impl PgHandler {
             .into_iter()
             .find(|ix| ix.get_str("name") == Ok(index));
         if let Some(ix) = stored {
-            // `check_index_is_clusterable`: not one a failed CONCURRENTLY
+            // `check_index_is_clusterable`: `amclusterable` is btree's and
+            // gist's.
+            let method = ix.get_str("sqlMethod").unwrap_or("btree");
+            if !matches!(method, "btree" | "gist") {
+                return Err(Self::user_error(
+                    "0A000",
+                    format!(
+                        "cannot cluster on index \"{index}\" because access method does not \
+                         support clustering"
+                    ),
+                ));
+            }
+            // Not one a failed CONCURRENTLY
             // build left (RP-1454).
             if !secantus_storage::index_ready(&ix) {
                 return Err(Self::user_error(
@@ -22742,6 +22802,9 @@ impl PgHandler {
         // `index_create`, then `index_build`: an IF NOT EXISTS that found
         // the index takes neither (RP-1419).
         self.catalog_steps(2);
+        if let Some(parameters) = &ci.vector {
+            return self.create_vector_index(&def, &name, &ci, parameters);
+        }
         self.check_index_classes(&name, &ci.opclasses, ci.unique)?;
         if !ci.expressions.is_empty() {
             return self.create_expression_index(&def, &name, &ci);
@@ -22897,6 +22960,12 @@ impl PgHandler {
         key_spec: &Document,
         options: &Document,
     ) -> PgWireResult<()> {
+        if options.contains_key(secantus_storage::vector_index::VECTOR_OPT) {
+            return self.build_index("could not create the index", &def.name, options, || {
+                self.storage
+                    .create_index(self.db(), &def.name, name, key_spec, options)
+            });
+        }
         self.storage
             .create_index(self.db(), &def.name, name, key_spec, options)
             .map(|_| ())
@@ -23719,6 +23788,7 @@ impl PgHandler {
         slot.set(1, i64::from(self.heap_blocks(t).unwrap_or(0)));
         // The heap's dead tuples removed (RP-193).
         self.vacuum_heap(t)?;
+        self.vacuum_vectors(t)?;
         self.record_vacuum(t)?;
         self.stat_maintained(t, false)?;
         // `vac_update_relstats` writes `pg_class` in place, under the
@@ -23916,11 +23986,21 @@ impl PgHandler {
                 _ => None,
             })
             .unwrap_or(-1);
+        let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
+        if let Some((null_frac, width)) = heap::too_wide_vectors(c, values) {
+            // "We found some non-null values, but they were all too wide":
+            // each is taken to be distinct.
+            entry.insert("null_frac", f64::from(null_frac));
+            entry.insert("distinct", f64::from(-(1.0 - null_frac)));
+            entry.insert("width", width);
+            entry.insert("mcv", Vec::<Bson>::new());
+            entry.insert("mcv_complete", false);
+            return entry;
+        }
         let values: Option<Vec<hashagg::Sampled>> = values
             .iter()
             .map(|v| Self::analyze_sample(c, *v, computed))
             .collect();
-        let mut entry = bson::doc! {"name": &c.name, "type": &c.pg_type};
         match values {
             Some(values) => {
                 let s = hashagg::analyze_column_of(&values, typlen, totalrows);
@@ -24267,6 +24347,11 @@ impl PgHandler {
                     0
                 };
                 varlena(trimmed.as_bytes(), s.len() + pad)
+            }
+            (t, v) if secantus_pgplan::vector::is_vector_type(t) => {
+                let key = secantus_pgplan::vector::statistics_key(v)?;
+                let len = key.len() + 4;
+                varlena(&key, len)
             }
             _ => None,
         }
@@ -27355,9 +27440,16 @@ impl PgHandler {
             }
             let pages = match self.btree_size(&ix.table.name, &ix.name)? {
                 Some((p, _, _)) => Some(p),
-                None => self
-                    .am_pages(&ix.table.name, &ix.name)
-                    .or_else(|| self.hash_pages(&ix.table.name, &ix.name)),
+                None => match self
+                    .vector_indexes(&ix.table.name)
+                    .into_iter()
+                    .find(|(n, _)| *n == ix.name)
+                {
+                    Some((n, of)) => Some(self.vector_pages(&ix.table.name, &n, &of)? as u32),
+                    None => self
+                        .am_pages(&ix.table.name, &ix.name)
+                        .or_else(|| self.hash_pages(&ix.table.name, &ix.name)),
+                },
             };
             let bytes = pages.map_or(0, |p| i64::from(p) * PAGE);
             return Ok(Bson::Int64(match name {
@@ -27426,6 +27518,9 @@ impl PgHandler {
                 if let Some(p) = self.hash_pages(&rel, &shape.name) {
                     out.push(i64::from(p) * PAGE);
                 }
+            }
+            for (name, index) in self.vector_indexes(&rel) {
+                out.push(self.vector_pages(&rel, &name, &index)? as i64 * PAGE);
             }
             out
         } else {
@@ -27722,9 +27817,9 @@ impl PgHandler {
     fn object_comments_builder(&self) -> PgWireResult<CommentsDerivation> {
         let mut head = Vec::new();
         // An extension's description is its control file's `comment`.
-        for (i, (name, _, _)) in self.extensions()?.into_iter().enumerate() {
+        for ((name, _, _), oid) in self.extensions()?.into_iter().zip(self.extension_oids()) {
             if let Some(c) = catalog_fill::extension_description(&name) {
-                head.push((crate::extension_oid(i), 0, c.to_string()));
+                head.push((oid, 0, c.to_string()));
             }
         }
         let defs = self.shared_table_defs()?;
@@ -31706,14 +31801,14 @@ impl PgHandler {
             }
             "pg_extension" => {
                 let mut rows = Vec::new();
-                for (i, (name, version, relocatable)) in
-                    self.extensions().ok()?.into_iter().enumerate()
+                for ((name, version, relocatable), oid) in self
+                    .extensions()
+                    .ok()?
+                    .into_iter()
+                    .zip(self.extension_oids())
                 {
                     let mut d = Document::new();
-                    d.insert(
-                        def.field_of("oid").expect("column"),
-                        Bson::Int64(crate::extension_oid(i)),
-                    );
+                    d.insert(def.field_of("oid").expect("column"), Bson::Int64(oid));
                     d.insert(def.field_of("extname").expect("column"), name);
                     d.insert(def.field_of("extversion").expect("column"), version);
                     d.insert(
@@ -34560,6 +34655,10 @@ impl PgHandler {
                 "could not serialize access due to concurrent update".into(),
             )));
         }
+        // A row's vector and its index's.
+        if text.starts_with("different vector dimensions") {
+            return Self::user_error("22000", text);
+        }
         // A storage failure is never dressed up as a SQL-level error: this is a
         // database, and an internal error must read as one.
         PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -34982,6 +35081,24 @@ impl PgHandler {
             return Ok(secantus_pgplan::TimeZoneSetting::canonical_setting(value)
                 .unwrap_or_else(|| secantus_pgplan::TimeZoneSetting::canonical_name(value)));
         }
+        if let Some(prefix) = key.split_once('.').map(|(p, _)| p) {
+            if let Some(setting) = self.extension_setting(key) {
+                return guc_values::canonical_as(setting, value)
+                    .unwrap_or_else(|| Ok(value.to_string()));
+            }
+            // `MarkGUCPrefixReserved`, by pgvector.
+            if matches!(prefix, "hnsw" | "ivfflat")
+                && self.extension_setting("hnsw.ef_search").is_some()
+            {
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "42602".into(), // invalid_name
+                    format!("invalid configuration parameter name \"{key}\""),
+                );
+                info.detail = Some(format!("\"{prefix}\" is a reserved prefix."));
+                return Err(PgWireError::UserError(Box::new(info)));
+            }
+        }
         guc_values::canonical(key, value).unwrap_or_else(|| Ok(value.to_string()))
     }
 
@@ -35047,7 +35164,7 @@ impl PgHandler {
     /// stored one, or one PostgreSQL derives from the roles -- `is_superuser`
     /// follows the role in effect (`SET ROLE`), `session_authorization` the
     /// session user.
-    fn read_setting(&self, key: &str) -> PgWireResult<Option<String>> {
+    pub(crate) fn read_setting(&self, key: &str) -> PgWireResult<Option<String>> {
         self.check_read_setting(key)?;
         let stored = self
             .settings
@@ -35068,8 +35185,19 @@ impl PgHandler {
                 )
             }
             "session_authorization" => Some(self.session_user_name()),
-            _ => None,
+            _ => self.extension_setting(key).map(|s| s.show.to_string()),
         }))
+    }
+
+    /// The parameter `key` of an extension this database has.
+    pub(crate) fn extension_setting(
+        &self,
+        key: &str,
+    ) -> Option<&'static pg15_settings::Pg15Setting> {
+        let (extension, setting) = pg15_settings::extension_setting(key)?;
+        self.type_catalog_docs(Self::EXTENSION_COLLECTION)
+            .is_ok_and(|d| d.iter().any(|e| e.get_str("_id") == Ok(extension)))
+            .then_some(setting)
     }
 
     /// What reads relation `key` (of `kind`) through a view's or a
@@ -38399,9 +38527,10 @@ impl PgHandler {
             for k in ["name", "key", "v", "ns"] {
                 options.remove(k);
             }
-            self.storage
-                .create_index(self.db(), table, &name, &key, &options)
-                .map_err(|e| Self::storage_err("could not roll back an index", e))?;
+            self.build_index("could not roll back an index", table, &options, || {
+                self.storage
+                    .create_index(self.db(), table, &name, &key, &options)
+            })?;
             changed = true;
         }
         if changed {
@@ -39062,6 +39191,17 @@ impl PgHandler {
         before: &TableDef,
     ) -> PgWireResult<()> {
         use secantus_pgplan::AlterTableAction as A;
+        // A retyped column's vector indexes are built again for its new
+        // dimensions (`ATPostAlterTypeCleanup`).
+        if let A::AlterType { column, .. } = action {
+            if let Some(field) = before.field_of(column) {
+                let taken = self.take_vector_indexes(table, Some(&field))?;
+                if !taken.is_empty() {
+                    self.apply_alter_rows(table, def, action, before)?;
+                    return self.put_back_vector_indexes(def, taken, Some(column));
+                }
+            }
+        }
         match action {
             A::RowSecurity { enable, force } => {
                 let (was_enabled, was_forced) = self.row_security(table);
@@ -39557,6 +39697,7 @@ impl PgHandler {
     /// never written. Inside a block the block's transaction already covers it.
     fn replace_table_rows(&self, table: &str, rows: Vec<Vec<u8>>) -> PgWireResult<()> {
         let run = || -> PgWireResult<()> {
+            let vectors = self.take_vector_indexes(table, None)?;
             // The old heap's rows, not dead tuples of the new one.
             heap::without_dead_tuples(|| {
                 self.storage.delete_matching(
@@ -39571,6 +39712,9 @@ impl PgHandler {
             .map_err(|e| Self::storage_err("could not clear the table", e))?;
             if !rows.is_empty() {
                 self.insert_checked(table, rows.clone(), "could not rewrite the table")?;
+            }
+            if let Some(def) = self.lookup(table).filter(|_| !vectors.is_empty()) {
+                self.put_back_vector_indexes(&def, vectors, None)?;
             }
             Ok(())
         };
@@ -39822,9 +39966,10 @@ impl PgHandler {
             self.storage
                 .drop_index(self.db(), table, &ix_name)
                 .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
-            self.storage
-                .create_index(self.db(), table, &ix_name, &new_key, &options)
-                .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
+            self.build_index("could not rebuild an index", table, &options, || {
+                self.storage
+                    .create_index(self.db(), table, &ix_name, &new_key, &options)
+            })?;
         }
         Ok(())
     }
@@ -40007,9 +40152,10 @@ impl PgHandler {
             self.storage
                 .drop_index(self.db(), table, &ix_name)
                 .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
-            self.storage
-                .create_index(self.db(), table, &ix_name, &new_key, &options)
-                .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
+            self.build_index("could not rebuild an index", table, &options, || {
+                self.storage
+                    .create_index(self.db(), table, &ix_name, &new_key, &options)
+            })?;
         }
         Ok(())
     }
@@ -44567,21 +44713,7 @@ impl PgHandler {
                 let key = canonical_setting(name);
                 let derived = self.read_setting(&key)?;
                 let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-                // `pg_trgm`'s thresholds exist once the extension does.
-                let trgm_default = match key.as_str() {
-                    "pg_trgm.similarity_threshold" => Some("0.3"),
-                    "pg_trgm.word_similarity_threshold" => Some("0.6"),
-                    "pg_trgm.strict_word_similarity_threshold" => Some("0.5"),
-                    _ => None,
-                }
-                .filter(|_| {
-                    self.type_catalog_docs(Self::EXTENSION_COLLECTION)
-                        .is_ok_and(|d| d.iter().any(|e| e.get_str("_id") == Ok("pg_trgm")))
-                });
-                match derived
-                    .or_else(|| settings.get(&key).cloned())
-                    .or(trgm_default.map(str::to_string))
-                {
+                match derived.or_else(|| settings.get(&key).cloned()) {
                     Some(v) => Ok(Bson::String(v)),
                     // `current_setting(x)` errors on an unknown name;
                     // `current_setting(x, true)` answers NULL (probed PG 14).
@@ -47789,6 +47921,8 @@ impl PgHandler {
         // The join source's plan already returns its rows in the ORDER BY's
         // order (RP-028): no Sort over it.
         let mut presorted = 0usize;
+        // The rows came from a vector index, in the ORDER BY's order.
+        let mut by_distance = false;
         let (mut docs, mut def): (Vec<Document>, TableDef) = match (&sel.series, &sel.join) {
             // `LIMIT 0`: PostgreSQL's Limit node returns before it asks its
             // subplan for a row (`ExecLimit`, a count of zero), so nothing
@@ -47972,7 +48106,12 @@ impl PgHandler {
                 (vec![d], Self::sequence_table_def(&sel.table))
             }
             (None, _) => {
-                let raw = if limit_stops_scan {
+                let nearest = self.nearest_scan(sel);
+                let raw = if let Some(scan) = &nearest {
+                    self.ssi_scan(&sel.table, &sel.filter)?;
+                    by_distance = true;
+                    self.nearest_rows(sel, scan)?
+                } else if limit_stops_scan {
                     let (raw, held) = self.deferring_seq_scan(|| {
                         self.scan_table(&sel.table, &sel.filter, sel.lock.is_none())
                     });
@@ -48196,6 +48335,9 @@ impl PgHandler {
             && !(!sel.windows.is_empty() && window_order::presorted(&sel.order, &window_sorted))
         {
             self.materialise_sort_input(&mut docs, sel, &def)?;
+            if by_distance {
+                // No Sort: the keys alone.
+            } else
             // A LIMIT directly over the Sort bounds it (`ExecSetTupleBound`,
             // OFFSET + LIMIT), which changes where ties land; a Unique (any
             // DISTINCT) or a LockRows between them passes no bound down.
@@ -54380,7 +54522,7 @@ impl PgHandler {
                 });
                 let _removed = scan_estimate::explain_removed_reads(&options.removed_reads, single);
                 let db = self.db().to_string();
-                let chooser = |table: &str, filter: &Document| -> Option<String> {
+                let index_of = |table: &str, filter: &Document| -> Option<String> {
                     match self.storage.explain_plan(&db, table, filter).ok()? {
                         secantus_storage::ExplainPlan::IxScan { index_name, .. } => {
                             if index_name != "_id_" {
@@ -54402,6 +54544,11 @@ impl PgHandler {
                         secantus_storage::ExplainPlan::CollScan
                         | secantus_storage::ExplainPlan::Or { .. } => None,
                     }
+                };
+                let chooser = vector_index::NestedScans {
+                    of: self,
+                    top: inner.as_ref(),
+                    index: &index_of,
                 };
                 // The tree of the order the search keeps (RP-919); its
                 // estimates come from the written one below.
@@ -56216,7 +56363,37 @@ impl PgHandler {
                 } else {
                     &tree
                 };
-                if sort_node.name == "Sort"
+                let nearest = match inner.as_ref() {
+                    Statement::Select(sel) if sort_node.name == "Sort" => self.nearest_scan(sel),
+                    _ => None,
+                };
+                if let (Some(scan), Statement::Select(sel)) = (&nearest, inner.as_ref()) {
+                    // The vector index's scan in the Sort's place, in the
+                    // order of the distance.
+                    let sort = if sort_limited {
+                        &mut tree.children[0]
+                    } else {
+                        &mut tree
+                    };
+                    if let Some(under) = sort.children.pop() {
+                        // Under VERBOSE the key is qualified as the Sort's
+                        // would be.
+                        let key = (!options.verbose)
+                            .then(|| self.computed_order_key(sel))
+                            .flatten();
+                        *sort = scan.node(sel, &under, key);
+                    }
+                    presorted_drawn = true;
+                    if sort_limited {
+                        tree.estimate = scan.estimate.map(|e| {
+                            scan_estimate::limit_estimate(
+                                e,
+                                sel.offset,
+                                sel.limit.map_or(0, |n| n.max(1)),
+                            )
+                        });
+                    }
+                } else if sort_node.name == "Sort"
                     && sort_node.children.len() == 1
                     && sort_node.children[0].children.is_empty()
                     && explain::is_relation_scan(&sort_node.children[0].name)
@@ -56308,6 +56485,12 @@ impl PgHandler {
                                     &want,
                                 ),
                             ) {
+                                // A column only a computed key reads is the
+                                // heap's to give.
+                                let index = index.map(|mut ix| {
+                                    ix.only &= !scan_estimate::keys_read_beside(sel, &fields);
+                                    ix
+                                });
                                 let (startup, total, rows, width) = estimate;
                                 let estimate = (
                                     startup,
@@ -57815,6 +57998,23 @@ impl PgHandler {
                 } else {
                     None
                 };
+                if let (Some(rows), Statement::Select(sel), Some(scan)) =
+                    (actual, inner.as_ref(), &nearest)
+                {
+                    let limited = tree.name == "Limit";
+                    let node = if limited {
+                        &mut tree.children[0]
+                    } else {
+                        &mut tree
+                    };
+                    let (returned, removed) = self.nearest_counts(sel, scan, rows)?;
+                    if limited {
+                        node.actual_rows = Some(returned);
+                    }
+                    if node.details.iter().any(|(k, _)| k == "Filter") {
+                        node.removed_by_filter = removed;
+                    }
+                }
                 if let (Some(rows), Statement::Select(sel)) = (actual, inner.as_ref()) {
                     if let Some(index) = ios_index {
                         tree.heap_fetches = match ios_tids {
@@ -58864,6 +59064,7 @@ impl PgHandler {
                 }
                 self.ensure_collection(Self::EXTENSION_COLLECTION)?;
                 self.ensure_collection(Self::BASE_TYPE_COLLECTION)?;
+                let extension_oid = self.mint_global_oids(1)?;
                 let mut made: Vec<(String, i64)> = Vec::new();
                 for ty in types {
                     let oid = self.mint_base_type_oid()?;
@@ -58911,6 +59112,7 @@ impl PgHandler {
                 self.install_extension_members(&name, &schema, &made)?;
                 let doc = bson::doc! {
                     "_id": &name,
+                    "oid": extension_oid,
                     "version": version,
                     "relocatable": relocatable,
                     "schema": &schema,
@@ -59625,6 +59827,7 @@ impl PgHandler {
                         .collect();
                     for t in &named {
                         self.btree_reindex(t)?;
+                        self.reindex_vectors(t, None)?;
                     }
                 }
                 if command == "REINDEX" || command == "REINDEX DATABASE" {
@@ -59635,6 +59838,7 @@ impl PgHandler {
                     };
                     for t in &named {
                         self.btree_reindex(t)?;
+                        self.reindex_vectors(t, None)?;
                         // REINDEX DATABASE also rebuilds the catalogs'
                         // indexes, which this server does not keep.
                         if command == "REINDEX" {
@@ -59658,6 +59862,7 @@ impl PgHandler {
                             .map(|ix| (ix.table.name.clone(), ix.name));
                         if let Some((t, name)) = owner {
                             self.btree_reindex_one(&t, &name)?;
+                            self.reindex_vectors(&t, Some(&name))?;
                             self.debug_index_rebuilt(&t, &name);
                         }
                     }

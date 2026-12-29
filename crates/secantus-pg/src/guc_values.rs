@@ -330,7 +330,11 @@ pub(crate) fn parse_bool(value: &str) -> Option<bool> {
 /// PostgreSQL's 22023 refusal. `None` for a parameter this does not type:
 /// a string, or one PostgreSQL 15 does not have.
 pub(crate) fn canonical(name: &str, value: &str) -> Option<PgWireResult<String>> {
-    let p = pg15_setting(name)?;
+    canonical_as(pg15_setting(name)?, value)
+}
+
+/// [`canonical`] for the parameter `p`.
+pub(crate) fn canonical_as(p: &Pg15Setting, value: &str) -> Option<PgWireResult<String>> {
     Some(match p.vartype {
         "bool" => parse_bool(value)
             .map(|b| if b { "on" } else { "off" }.to_string())
