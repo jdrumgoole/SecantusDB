@@ -54,17 +54,6 @@ These work end-to-end but cut corners.
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
 
-- [ ] **OPEN — Rust MongoDB server on Linux under `--sync-on-commit`: not
-      measured.** It runs the same patched WiredTiger as the Rust PostgreSQL
-      server (`cmake/patch_wt_fsync_group.py`, one `fsync` credited with
-      every commit already written under `method=fsync`), which was measured
-      and hard-reboot-tested only through `secantusd-pg` on a DigitalOcean
-      `c-16`. The PostgreSQL server's zero-filled log
-      (`server::zero_filled_log`) is set by that server only. See the Rust
-      PostgreSQL backlog's §3 Linux durable-writes entry for method.
-      Backlog-ID: RM-004
-      Verify: none -- Linux fsync durability measurement needing a hard reboot
-
 - [ ] **Rust MongoDB server is 0.72x-0.76x mongod's throughput on
   incompressible data; p99.9 1.3x-1.8x (2026-10-08)**: the three-droplet
   comparison on DigitalOcean (`c-4` server, 2 x `c-2` clients, 16 workers
