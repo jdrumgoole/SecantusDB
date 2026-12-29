@@ -179,7 +179,11 @@ pgvector:
 
 An index is updated by the statements that write its table, and is right
 after a rollback or a crash without being rebuilt. Opening a database reads
-nothing of it.
+nothing of it. Searches keep the parts of the graphs they have read in memory
+for the next ones, beside the WiredTiger cache: at most a quarter as much as
+that cache may hold, and never more than 256 MB. What does not fit is read
+through the cache, and the first searches after a start are slower than those
+that follow.
 
 `USING ivfflat` is not served yet: `CREATE INDEX` refuses it with SQLSTATE
 `0A000`.

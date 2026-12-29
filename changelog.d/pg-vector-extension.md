@@ -18,7 +18,9 @@ computed by AVX2, AVX-512 or NEON code chosen at run time.
   (`m`, `ef_construction`, `hnsw.ef_search`), limits, messages and cost
   estimates; on expressions, with predicates, built by several workers, and
   `CONCURRENTLY`. An index is in step with its table after a rollback or a
-  crash without a rebuild, and opening a database reads nothing of it.
+  crash without a rebuild, and opening a database reads nothing of it. The
+  parts of a graph that searches have read stay in memory, within a quarter of
+  the WiredTiger cache's size and 256 MB.
 - `secantus-vector`: a crate of vector distances and graph algorithms with no
   storage in it, for both servers.
 - `DROP EXTENSION` finds the objects that depend on the extension's members:
