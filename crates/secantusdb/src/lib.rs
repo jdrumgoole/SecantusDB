@@ -509,6 +509,9 @@ impl Builder {
         // uncreated gets it before anyone is answered.
         secantus_commands::create_missing_buckets(adapter.as_ref())
             .map_err(|e| Error::Storage(format!("{e:?}")))?;
+        // And what an `$out` left behind goes.
+        secantus_commands::drop_temporary(adapter.as_ref())
+            .map_err(|e| Error::Storage(format!("{e:?}")))?;
         let config = ServerConfig {
             replica_set_name: self.replica_set.clone(),
             require_auth: self.auth,

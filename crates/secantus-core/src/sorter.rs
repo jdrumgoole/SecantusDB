@@ -439,7 +439,7 @@ fn read_record(
     source: SortSource,
     sbe: Option<(&[String], &[usize])>,
     raw: bool,
-) -> Result<(Vec<Bson>, Body), spill_file::Error> {
+) -> Result<(Vec<Bson>, Body, i64), spill_file::Error> {
     let bad = |detail: &str| spill_file::Error {
         what: "read",
         detail: detail.into(),
@@ -460,26 +460,28 @@ fn read_record(
     if raw {
         match source {
             SortSource::QueryLayer => {
-                return Ok((keys, Body::Raw(spill_file::read_bson_bytes(at)?)));
+                return Ok((keys, Body::Raw(spill_file::read_bson_bytes(at)?), 0));
             }
-            SortSource::Member => return Ok((keys, Body::Raw(spill_file::read_member(at)?))),
+            SortSource::Member => return Ok((keys, Body::Raw(spill_file::read_member(at)?), 0)),
             _ => {}
         }
     }
-    Ok((keys, Body::Doc(read_body(at, source, sbe)?)))
+    let (doc, pos) = read_body(at, source, sbe)?;
+    Ok((keys, Body::Doc(doc), pos))
 }
 
-/// The document a [`write_body`] wrote.
+/// The document a [`write_body`] wrote, and its place in the sort's input
+/// where the record holds it (`$bucketAuto`'s; else 0).
 fn read_body(
     at: &mut spill_file::Cursor,
     source: SortSource,
     sbe: Option<(&[String], &[usize])>,
-) -> Result<Document, spill_file::Error> {
+) -> Result<(Document, i64), spill_file::Error> {
     let bad = |detail: &str| spill_file::Error {
         what: "read",
         detail: detail.into(),
     };
-    match source {
+    let doc = match source {
         SortSource::QueryLayer => spill_file::read_bson(at),
         SortSource::Sbe => {
             let mut values = spill_file::read_sbe_row(at)?;
@@ -487,7 +489,7 @@ fn read_body(
                 // The document's slot comes first; the named slots beside it
                 // hold copies of its own fields.
                 return match values.into_iter().next() {
-                    Some(Some(Bson::Document(d))) => Ok(d),
+                    Some(Some(Bson::Document(d))) => Ok((d, 0)),
                     _ => Err(bad("a row without its document")),
                 };
             };
@@ -502,15 +504,19 @@ fn read_body(
             }
             Ok(d)
         }
-        SortSource::BucketAuto => match spill_file::read_document(at)?.remove("output") {
-            Some(Bson::Document(d)) => Ok(d),
-            _ => Err(bad("a $bucketAuto record without its document")),
-        },
+        SortSource::BucketAuto => {
+            let mut record = spill_file::read_document(at)?;
+            return match (record.remove("output"), record.get("generatedSortKey")) {
+                (Some(Bson::Document(d)), Some(Bson::Int64(pos))) => Ok((d, *pos)),
+                _ => Err(bad("a $bucketAuto record without its document")),
+            };
+        }
         SortSource::Stored | SortSource::Modified | SortSource::Unwound => {
             spill_file::read_document(at)
         }
         SortSource::Member => Ok(member_doc(spill_file::read_member(at)?)),
-    }
+    };
+    doc.map(|d| (d, 0))
 }
 
 /// The fields of `d` as places in an SBE row's `names`, in its order.
@@ -702,7 +708,7 @@ impl Reader {
         if self.read == self.run.records {
             return Ok(None);
         }
-        let pos = self.run.positions.as_ref().map_or(0, |p| p[self.read]);
+        let kept = self.run.positions.as_ref().map(|p| p[self.read]);
         self.read += 1;
         let sbe = match &self.run.slots {
             Some(names) => {
@@ -725,11 +731,11 @@ impl Reader {
         };
         let (arity, source) = (self.run.arity, self.source);
         let raw = self.run.positions.is_none();
-        let (keys, body) = self
+        let (keys, body, pos) = self
             .input
             .record(|at| read_record(at, arity, source, sbe, raw))
             .map_err(|e| io_error(&self.run.path, e))?;
-        Ok(Some((keys, body, pos)))
+        Ok(Some((keys, body, kept.unwrap_or(pos))))
     }
 }
 
@@ -1118,7 +1124,7 @@ pub struct Sorted {
 
 impl Sorted {
     /// The next document, its key and its place in the sort's input (0 of a
-    /// sort that packs). `cmp`: the sort's own.
+    /// sort that packs, but for `$bucketAuto`'s). `cmp`: the sort's own.
     pub fn next(
         &mut self,
         cmp: &dyn Fn(&[Bson], &[Bson]) -> Ordering,
@@ -1127,13 +1133,14 @@ impl Sorted {
             Out::Held(held) => held.next(),
             Out::Merged(merge) => merge.next(cmp)?,
         };
-        let Some((keys, Body::Packed(bytes, order), pos)) = item else {
+        let Some((keys, Body::Packed(bytes, order), _)) = item else {
             return Ok(item);
         };
         let sbe = self.slots.as_deref().zip(order.as_deref());
-        let d = read_body(&mut spill_file::Cursor::new(&bytes), self.source, sbe).map_err(|e| {
-            Fallback::mongo(1, format!("the sort could not {}: {}", e.what, e.detail))
-        })?;
+        let (d, pos) =
+            read_body(&mut spill_file::Cursor::new(&bytes), self.source, sbe).map_err(|e| {
+                Fallback::mongo(1, format!("the sort could not {}: {}", e.what, e.detail))
+            })?;
         Ok(Some((keys, Body::Doc(d), pos)))
     }
 }

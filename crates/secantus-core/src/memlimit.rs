@@ -1049,9 +1049,14 @@ pub fn engine_size(v: &Bson) -> usize {
 /// One more document in a `$facet`'s output (`DocumentSourceFacet::doGetNext`):
 /// refused (4031700) once the document being built passes 100 MiB.
 pub fn facet_add(used: &mut usize, doc: &Document) -> Result<(), crate::fallback::Fallback> {
-    let max = budgets().facet;
     *used += document_size(doc);
-    if *used > max {
+    facet_fits(*used)
+}
+
+/// Whether a `$facet`'s document of `used` bytes so far is let grow on.
+pub fn facet_fits(used: usize) -> Result<(), crate::fallback::Fallback> {
+    let max = budgets().facet;
+    if used > max {
         return Err(crate::fallback::Fallback::mongo(
             4031700,
             format!(
@@ -1061,6 +1066,58 @@ pub fn facet_add(used: &mut usize, doc: &Document) -> Result<(), crate::fallback
         ));
     }
     Ok(())
+}
+
+thread_local! {
+    /// What the stages that make several documents of one may still make
+    /// before the run is given up, and whether it was ([`limit_made`]).
+    static MADE: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until this drops, a run whose `$unwind`s, `$lookup`s and `$graphLookup`s
+/// make more than so many bytes is refused ([`made`]), for its caller to run
+/// the pipeline as one that pulls its documents.
+pub struct MadeLimit(Option<(usize, bool)>);
+
+pub fn limit_made(bytes: usize) -> MadeLimit {
+    MadeLimit(MADE.with(|m| m.replace(Some((bytes, false)))))
+}
+
+impl MadeLimit {
+    /// Whether the run was given up.
+    pub fn hit(&self) -> bool {
+        MADE.with(|m| m.get().is_some_and(|(_, hit)| hit))
+    }
+}
+
+impl Drop for MadeLimit {
+    fn drop(&mut self) {
+        MADE.with(|m| m.set(self.0));
+    }
+}
+
+/// Whether what a run makes is held to a limit ([`limit_made`]).
+pub fn made_is_limited() -> bool {
+    MADE.with(|m| m.get().is_some())
+}
+
+/// A stage makes `bytes` more.
+pub fn made(bytes: usize) -> Result<(), crate::fallback::Fallback> {
+    MADE.with(|m| match m.get() {
+        Some((left, _)) if bytes > left => {
+            m.set(Some((0, true)));
+            // Its caller sees `hit`, and no client this.
+            Err(crate::fallback::Fallback::mongo(
+                146,
+                "a stage made more than is held".to_string(),
+            ))
+        }
+        Some((left, hit)) => {
+            m.set(Some((left - bytes, hit)));
+            Ok(())
+        }
+        None => Ok(()),
+    })
 }
 
 /// One more document in a `$lookup`'s result. The classic stage

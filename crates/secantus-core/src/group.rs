@@ -410,6 +410,7 @@ pub(crate) fn const_add(c: ConstSum, v: &Bson) -> R<ConstSum> {
 // Shared with `windowfields` (`$setWindowFields`), which reuses the same
 // per-op accumulator state / step / finalize logic over sliding document
 // windows rather than whole groups — hence `pub(crate)`.
+#[derive(Clone)]
 pub(crate) enum Acc {
     Sum(Num),
     Count(i64),
@@ -505,7 +506,7 @@ pub(crate) enum TopNKind {
 /// their memory in the engine that collects them. Each refuses (146) once
 /// that estimate passes 100 MiB, with the engine's own words: spilling the
 /// `$group` would not make one array smaller (RM-211).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Capped {
     pub(crate) items: Vec<Bson>,
     /// Classic: the values' `Value` sizes; SBE: their value sizes. Neither
@@ -516,7 +517,7 @@ pub(crate) struct Capped {
 }
 
 /// The values of a set, by their hash.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Held {
     by_hash: HashMap<u64, Vec<u32>>,
     /// Those of the types [`gkey`] knows no key of.
@@ -3378,7 +3379,7 @@ fn accumulate_into(
 /// its place in the stage's input (mongod's `_nDocPositions`).
 struct BucketDoc<'a> {
     value: Bson,
-    doc: &'a Document,
+    doc: std::borrow::Cow<'a, Document>,
     at: usize,
 }
 
@@ -3439,15 +3440,15 @@ impl BucketAcc {
 
     fn apply(&mut self, arg: &Bson, from: &BucketDoc, vars: &Vars) -> R<()> {
         match self {
-            BucketAcc::Sorted(acc) => apply_acc(acc, arg, from.doc, vars)?,
+            BucketAcc::Sorted(acc) => apply_acc(acc, arg, &from.doc, vars)?,
             BucketAcc::Elements { acc, at } => {
-                apply_acc(acc, arg, from.doc, vars)?;
+                apply_acc(acc, arg, &from.doc, vars)?;
                 if let Acc::Push(list) | Acc::ConcatArrays(list) = acc {
                     at.resize(list.items.len(), from.at);
                 }
             }
             BucketAcc::End { last, best } => {
-                let v = eval_or_missing(arg, from.doc, vars)?;
+                let v = eval_or_missing(arg, &from.doc, vars)?;
                 let better =
                     best.as_ref()
                         .is_none_or(|(at, _)| if *last { from.at > *at } else { from.at < *at });
@@ -3460,7 +3461,7 @@ impl BucketAcc {
                     return Err(Fallback::Defer);
                 };
                 *n = group_n(d.get("n").ok_or(Fallback::Defer)?, vars)?;
-                let v = eval(d.get("input").ok_or(Fallback::Defer)?, from.doc, vars)?;
+                let v = eval(d.get("input").ok_or(Fallback::Defer)?, &from.doc, vars)?;
                 kept.insert(from.at, v);
                 if kept.len() > *n {
                     if *last {
@@ -3471,7 +3472,7 @@ impl BucketAcc {
                 }
             }
             BucketAcc::Merged { merged, set_at } => {
-                match eval_or_missing(arg, from.doc, vars)? {
+                match eval_or_missing(arg, &from.doc, vars)? {
                     None | Some(Bson::Null | Bson::Undefined) => {}
                     Some(Bson::Document(d)) => {
                         for (k, v) in d {
@@ -3542,30 +3543,6 @@ impl BucketAcc {
     }
 }
 
-/// One `$bucketAuto` bucket: `bucket` is in key order.
-fn accumulate_bucket(
-    id: Bson,
-    output_spec: &Document,
-    bucket: &[BucketDoc],
-    vars: &Vars,
-) -> R<Document> {
-    let mut compiled: Vec<(&str, &Bson, BucketAcc)> = Vec::with_capacity(output_spec.len());
-    for (field, spec) in output_spec {
-        let c = parse_accumulator(field, spec)?;
-        compiled.push((c.field, c.arg, BucketAcc::new(c.op)?));
-    }
-    for from in bucket {
-        for (_field, arg, acc) in compiled.iter_mut() {
-            acc.apply(arg, from, vars)?;
-        }
-    }
-    let paired = compiled
-        .into_iter()
-        .map(|(field, _arg, acc)| (field, acc.into_acc()))
-        .collect();
-    finalize(id, paired)
-}
-
 /// Canonical type name for a `$bucket` boundary — the numeric BSON types collapse
 /// to one bracket (mongod requires all boundaries the same type).
 fn bucket_ctype(v: &Bson) -> &'static str {
@@ -3594,127 +3571,13 @@ fn bucket_ctype(v: &Bson) -> &'static str {
 /// - the buckets come out sorted by `_id`, so a string `default` comes before
 ///   date buckets and a numeric one below the boundaries first.
 pub fn bucket_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Document>> {
-    let Bson::Document(s) = spec else {
-        return Err(Fallback::Defer);
-    };
-    let parse_error = |code: i32, msg: String| Err(Fallback::mongo(code, msg).bare());
-    let render = crate::aggregate::render_value_compact;
-    let group_by = match s.get("groupBy") {
-        Some(v @ Bson::String(p)) if p.starts_with('$') => v.clone(),
-        Some(v @ Bson::Document(_)) => v.clone(),
-        Some(other) => {
-            return parse_error(
-                40202,
-                format!(
-                    "The $bucket 'groupBy' field must be defined as a $-prefixed path or an \
-                     expression, but found: {}.",
-                    render(other)
-                ),
-            )
-        }
-        None => return Err(Fallback::Defer), // 40198, raised by the command layer
-    };
-    let raw_boundaries = match s.get("boundaries") {
-        Some(Bson::Array(a)) => a,
-        Some(other) => {
-            return parse_error(
-                40200,
-                format!(
-                    "The $bucket 'boundaries' field must be an array, but found type: {}.",
-                    crate::query::bson_type_name(other)
-                ),
-            )
-        }
-        None => return Err(Fallback::Defer), // 40198
-    };
-    let mut boundaries = Vec::with_capacity(raw_boundaries.len());
-    for b in raw_boundaries {
-        if !crate::aggregate::is_constant_expression(b, &[]) {
-            return parse_error(
-                40191,
-                format!(
-                    "The $bucket 'boundaries' field must be an array of constant values, but \
-                     found value: {}.",
-                    render(b)
-                ),
-            );
-        }
-        boundaries.push(eval(b, &Document::new(), vars)?);
-    }
-    let default_output = bson::doc! {"count": {"$sum": 1i32}};
-    let output_spec: &Document = match s.get("output") {
-        Some(Bson::Document(d)) if !d.is_empty() => d,
-        None | Some(Bson::Document(_)) => &default_output,
-        Some(other) => {
-            return parse_error(
-                40196,
-                format!(
-                    "The $bucket 'output' field must be an object, but found type: {}.",
-                    crate::query::bson_type_name(other)
-                ),
-            )
-        }
-    };
-    if boundaries.len() < 2 {
-        return parse_error(
-            40192,
-            format!(
-                "The $bucket 'boundaries' field must have at least 2 values, but found {} \
-                 value(s).",
-                boundaries.len()
-            ),
-        );
-    }
-    for w in boundaries.windows(2) {
-        if bucket_ctype(&w[0]) != bucket_ctype(&w[1]) {
-            return parse_error(
-                40193,
-                format!(
-                    "All values in the the 'boundaries' option to $bucket must have the same \
-                     type. Found conflicting types {} and {}.",
-                    crate::query::bson_type_name(&w[0]),
-                    crate::query::bson_type_name(&w[1])
-                ),
-            );
-        }
-    }
-    for (i, w) in boundaries.windows(2).enumerate() {
-        if crate::order::cmp(&w[0], &w[1]) != Ordering::Less {
-            return parse_error(
-                40194,
-                format!(
-                    "The 'boundaries' option to $bucket must be sorted, but elements {} and {} \
-                     are not in ascending order ({} is not less than {}).",
-                    i,
-                    i + 1,
-                    render(&w[0]),
-                    render(&w[1])
-                ),
-            );
-        }
-    }
-    let nb = boundaries.len();
-    let default = s.get("default").cloned();
-    if let Some(dv) = &default {
-        if bucket_ctype(dv) == bucket_ctype(&boundaries[0])
-            && crate::order::cmp(dv, &boundaries[0]) != Ordering::Less
-            && crate::order::cmp(dv, &boundaries[nb - 1]) == Ordering::Less
-        {
-            return parse_error(
-                40199,
-                "The $bucket 'default' field must be less than the lowest boundary or greater \
-                 than or equal to the highest boundary."
-                    .to_string(),
-            );
-        }
-    }
-
-    // mongod rewrites `$bucket` into a `$group`, whose parse checks the
-    // output accumulators -- before any document is read.
-    expression_object_check(&group_by)?;
-    for (field, spec) in output_spec {
-        parse_accumulator(field, spec)?;
-    }
+    let BucketParts {
+        group_by,
+        boundaries,
+        default,
+        output,
+    } = BucketParts::parse(spec, vars)?;
+    let (nb, output_spec) = (boundaries.len(), &output);
     // One bucket per lower boundary, then the default.
     let mut keys: Vec<Bson> = boundaries[..nb - 1].to_vec();
     if let Some(dv) = &default {
@@ -3755,12 +3618,173 @@ pub fn bucket_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Docume
     Ok(out)
 }
 
-/// `$bucketAuto` — sort docs by the `groupBy` value, as mongod's external
-/// sorter does, and split them into at most `buckets` chunks of roughly equal
-/// count, then run the `output` accumulators (default `{count: {$sum: 1}}`) per
-/// chunk ([`BucketAcc`]) with `_id: {min, max}`. Documents that share a boundary value ARE
-/// coalesced into one bucket -- mongod never splits equal values -- and the
-/// remainder goes to the EARLIER buckets.
+/// A `$bucket`'s arguments, its boundaries the values they come to.
+struct BucketParts {
+    group_by: Bson,
+    boundaries: Vec<Bson>,
+    default: Option<Bson>,
+    output: Document,
+}
+
+impl BucketParts {
+    fn parse(spec: &Bson, vars: &Vars) -> R<BucketParts> {
+        let Bson::Document(s) = spec else {
+            return Err(Fallback::Defer);
+        };
+        let parse_error = |code: i32, msg: String| Err(Fallback::mongo(code, msg).bare());
+        let render = crate::aggregate::render_value_compact;
+        let group_by = match s.get("groupBy") {
+            Some(v @ Bson::String(p)) if p.starts_with('$') => v.clone(),
+            Some(v @ Bson::Document(_)) => v.clone(),
+            Some(other) => {
+                return parse_error(
+                    40202,
+                    format!(
+                        "The $bucket 'groupBy' field must be defined as a $-prefixed path or an \
+                     expression, but found: {}.",
+                        render(other)
+                    ),
+                )
+            }
+            None => return Err(Fallback::Defer), // 40198, raised by the command layer
+        };
+        let raw_boundaries = match s.get("boundaries") {
+            Some(Bson::Array(a)) => a,
+            Some(other) => {
+                return parse_error(
+                    40200,
+                    format!(
+                        "The $bucket 'boundaries' field must be an array, but found type: {}.",
+                        crate::query::bson_type_name(other)
+                    ),
+                )
+            }
+            None => return Err(Fallback::Defer), // 40198
+        };
+        let mut boundaries = Vec::with_capacity(raw_boundaries.len());
+        for b in raw_boundaries {
+            if !crate::aggregate::is_constant_expression(b, &[]) {
+                return parse_error(
+                    40191,
+                    format!(
+                        "The $bucket 'boundaries' field must be an array of constant values, but \
+                     found value: {}.",
+                        render(b)
+                    ),
+                );
+            }
+            boundaries.push(eval(b, &Document::new(), vars)?);
+        }
+        let default_output = bson::doc! {"count": {"$sum": 1i32}};
+        let output_spec: &Document = match s.get("output") {
+            Some(Bson::Document(d)) if !d.is_empty() => d,
+            None | Some(Bson::Document(_)) => &default_output,
+            Some(other) => {
+                return parse_error(
+                    40196,
+                    format!(
+                        "The $bucket 'output' field must be an object, but found type: {}.",
+                        crate::query::bson_type_name(other)
+                    ),
+                )
+            }
+        };
+        if boundaries.len() < 2 {
+            return parse_error(
+                40192,
+                format!(
+                    "The $bucket 'boundaries' field must have at least 2 values, but found {} \
+                 value(s).",
+                    boundaries.len()
+                ),
+            );
+        }
+        for w in boundaries.windows(2) {
+            if bucket_ctype(&w[0]) != bucket_ctype(&w[1]) {
+                return parse_error(
+                    40193,
+                    format!(
+                        "All values in the the 'boundaries' option to $bucket must have the same \
+                     type. Found conflicting types {} and {}.",
+                        crate::query::bson_type_name(&w[0]),
+                        crate::query::bson_type_name(&w[1])
+                    ),
+                );
+            }
+        }
+        for (i, w) in boundaries.windows(2).enumerate() {
+            if crate::order::cmp(&w[0], &w[1]) != Ordering::Less {
+                return parse_error(
+                    40194,
+                    format!(
+                    "The 'boundaries' option to $bucket must be sorted, but elements {} and {} \
+                     are not in ascending order ({} is not less than {}).",
+                    i,
+                    i + 1,
+                    render(&w[0]),
+                    render(&w[1])
+                ),
+                );
+            }
+        }
+        let nb = boundaries.len();
+        let default = s.get("default").cloned();
+        if let Some(dv) = &default {
+            if bucket_ctype(dv) == bucket_ctype(&boundaries[0])
+                && crate::order::cmp(dv, &boundaries[0]) != Ordering::Less
+                && crate::order::cmp(dv, &boundaries[nb - 1]) == Ordering::Less
+            {
+                return parse_error(
+                    40199,
+                    "The $bucket 'default' field must be less than the lowest boundary or greater \
+                 than or equal to the highest boundary."
+                        .to_string(),
+                );
+            }
+        }
+
+        // mongod rewrites `$bucket` into a `$group`, whose parse checks the
+        // output accumulators -- before any document is read.
+        expression_object_check(&group_by)?;
+        for (field, spec) in output_spec {
+            parse_accumulator(field, spec)?;
+        }
+        let output = output_spec.clone();
+        Ok(BucketParts {
+            group_by,
+            boundaries,
+            default,
+            output,
+        })
+    }
+}
+
+/// The `$group` and the `$sort` mongod makes of a `$bucket`.
+pub fn bucket_stages(spec: &Bson, vars: &Vars) -> R<[Bson; 2]> {
+    let parts = BucketParts::parse(spec, vars)?;
+    let literal = |v: &Bson| Bson::Document(bson::doc! {"$literal": v.clone()});
+    let by = &parts.group_by;
+    let branches: Vec<Bson> = (parts.boundaries.windows(2))
+        .map(|w| {
+            let inside = bson::doc! {"$and": [
+                {"$gte": [by.clone(), literal(&w[0])]},
+                {"$lt": [by.clone(), literal(&w[1])]},
+            ]};
+            Bson::Document(bson::doc! {"case": inside, "then": literal(&w[0])})
+        })
+        .collect();
+    let mut switch = bson::doc! {"branches": branches};
+    if let Some(default) = &parts.default {
+        switch.insert("default", literal(default));
+    }
+    let mut group = bson::doc! {"_id": {"$switch": switch}};
+    group.extend(parts.output);
+    Ok([
+        Bson::Document(bson::doc! {"$group": group}),
+        Bson::Document(bson::doc! {"$sort": {"_id": 1}}),
+    ])
+}
+
 // mongod's preferred-number rounding series for $bucketAuto `granularity`,
 // stored exactly as mongod stores them (integer-valued doubles) so that
 // `series_element * multiplier` reproduces mongod's f64 boundaries bit-for-bit.
@@ -4070,340 +4094,393 @@ fn is_numeric_zero(v: &Bson) -> bool {
     }
 }
 
-/// mongod `DocumentSourceBucketAuto::populateNextBucket` with a granularity
-/// rounder. Mirrors `secantus.aggregate._bucket_auto_granular`; hex-exact vs
-/// mongod 7.0.12.
-fn bucket_auto_granular(
-    keyed: &[BucketDoc],
-    n_buckets: usize,
-    granularity: &str,
-    output_spec: &Document,
-    vars: &Vars,
-) -> R<Vec<Document>> {
-    let n = keyed.len();
-    let mut values: Vec<Bson> = Vec::with_capacity(n);
-    for k in keyed {
-        granularity_coerce(&k.value)?;
-        values.push(k.value.clone());
-    }
-    let is_pow2 = granularity == "POWERSOF2";
-    let series: &[f64] = if is_pow2 {
-        &[]
-    } else {
-        series_for(granularity).ok_or(Fallback::Defer)?
-    };
-    let rup = |x: &Bson| granularity_round(x, granularity, series, true);
-    let rdn = |x: &Bson| granularity_round(x, granularity, series, false);
-
-    let mut approx = (n as f64 / n_buckets as f64 + 0.5).floor() as i64; // std::round (positive)
-    if approx < 1 {
-        approx = 1;
-    }
-
-    let mut out: Vec<Document> = Vec::new();
-    let mut idx = 0usize;
-    let mut previous_max: Option<Bson> = None;
-    let mut carry: Option<usize> = None;
-    let mut bucket_num = 0usize;
-    loop {
-        bucket_num += 1;
-        if carry.is_none() && idx >= n {
-            break;
-        }
-        let cur_i = if let Some(c) = carry {
-            c
-        } else {
-            let c = idx;
-            idx += 1;
-            c
-        };
-        let cur_min = match previous_max.take() {
-            Some(p) => p,
-            None => rdn(&values[cur_i])?,
-        };
-        let mut cur_max = values[cur_i].clone();
-        // The bucket is `keyed[cur_i..end]`.
-        let mut end = cur_i + 1;
-        let is_last = bucket_num == n_buckets;
-        let mut i = 1i64;
-        while idx < n && (i < approx || is_last) {
-            cur_max = values[idx].clone();
-            idx += 1;
-            end = idx;
-            i += 1;
-        }
-        let mut next_i: Option<usize> = if idx < n {
-            let c = idx;
-            idx += 1;
-            Some(c)
-        } else {
-            None
-        };
-        let boundary = rup(&cur_max)?;
-        // Absorb values that now fall below the rounded boundary (boundary
-        // fixed), and values equal to the bucket's largest, which never
-        // straddle two buckets: `[0, 0, 0, 3]` in 2 buckets is 3 / 1 even
-        // though a zero rounds up to zero (measured 8.2.11, 2026-10-16).
-        while let Some(ni) = next_i {
-            if crate::order::cmp(&boundary, &values[ni]) == Ordering::Greater
-                || crate::order::cmp(&cur_max, &values[ni]) == Ordering::Equal
-            {
-                end = ni + 1;
-                next_i = if idx < n {
-                    let c = idx;
-                    idx += 1;
-                    Some(c)
-                } else {
-                    None
-                };
-            } else {
-                break;
-            }
-        }
-        let bucket_max = match next_i {
-            Some(ni) if is_numeric_zero(&boundary) => rdn(&values[ni])?,
-            _ => boundary,
-        };
-        let id = Bson::Document(bson::doc! { "min": cur_min, "max": bucket_max.clone() });
-        out.push(accumulate_bucket(
-            id,
-            output_spec,
-            &keyed[cur_i..end],
-            vars,
-        )?);
-        previous_max = Some(bucket_max);
-        carry = next_i;
-        if carry.is_none() && idx >= n {
-            break;
-        }
-    }
-    Ok(out)
+/// A `$bucketAuto`'s arguments.
+pub struct BucketAuto<'a> {
+    group_by: &'a Bson,
+    buckets: usize,
+    output: std::borrow::Cow<'a, Document>,
+    granularity: Option<&'a str>,
+    /// What the stage reads of each document; `None`: all of it.
+    fields: Option<std::collections::BTreeSet<String>>,
 }
 
-pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Document>> {
-    // `DocumentSourceBucketAuto::createFromBson`: the arguments are checked
-    // in the order they are written, every error bare (measured 8.2.11,
-    // 2026-10-22).
-    let Bson::Document(s) = spec else {
-        return Err(parse_error(
-            40240,
-            format!(
-                "The argument to $bucketAuto must be an object, but found type: {}",
-                crate::query::bson_type_name(spec)
-            ),
-        ));
-    };
-    let mut group_by = None;
-    let mut n_buckets: Option<i64> = None;
-    let mut output = None;
-    let mut granularity: Option<&str> = None;
-    for (name, value) in s {
-        match name.as_str() {
-            "groupBy" => {
-                let ok = match value {
-                    Bson::Document(d) => d.keys().next().is_some_and(|k| k.starts_with('$')),
-                    Bson::String(p) => p.len() > 1 && p.starts_with('$'),
-                    _ => false,
-                };
-                if !ok {
-                    return Err(parse_error(
-                        40239,
-                        format!(
-                            "The $bucketAuto 'groupBy' field must be defined as a $-prefixed \
+/// The buckets as they are made.
+#[derive(Default)]
+pub struct Buckets {
+    begun: bool,
+    /// The first document of the next bucket.
+    ahead: Option<BucketDoc<'static>>,
+    made: usize,
+    previous_max: Option<Bson>,
+}
+
+impl<'a> BucketAuto<'a> {
+    pub fn parse(spec: &'a Bson) -> R<BucketAuto<'a>> {
+        // `DocumentSourceBucketAuto::createFromBson`: the arguments are checked
+        // in the order they are written, every error bare (measured 8.2.11,
+        // 2026-10-22).
+        let Bson::Document(s) = spec else {
+            return Err(parse_error(
+                40240,
+                format!(
+                    "The argument to $bucketAuto must be an object, but found type: {}",
+                    crate::query::bson_type_name(spec)
+                ),
+            ));
+        };
+        let mut group_by = None;
+        let mut n_buckets: Option<i64> = None;
+        let mut output = None;
+        let mut granularity: Option<&str> = None;
+        for (name, value) in s {
+            match name.as_str() {
+                "groupBy" => {
+                    let ok = match value {
+                        Bson::Document(d) => d.keys().next().is_some_and(|k| k.starts_with('$')),
+                        Bson::String(p) => p.len() > 1 && p.starts_with('$'),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(parse_error(
+                            40239,
+                            format!(
+                                "The $bucketAuto 'groupBy' field must be defined as a $-prefixed \
                              path or an expression object, but found: {}",
-                            crate::aggregate::render_value_compact(value)
-                        ),
-                    ));
+                                crate::aggregate::render_value_compact(value)
+                            ),
+                        ));
+                    }
+                    expression_object_check(value)?;
+                    group_by = Some(value);
                 }
-                expression_object_check(value)?;
-                group_by = Some(value);
-            }
-            "buckets" => {
-                let Some(f) = number_value(value) else {
-                    return Err(parse_error(
-                        40241,
-                        format!(
+                "buckets" => {
+                    let Some(f) = number_value(value) else {
+                        return Err(parse_error(
+                            40241,
+                            format!(
                             "The $bucketAuto 'buckets' field must be a numeric value, but found \
                              type: {}",
                             crate::query::bson_type_name(value)
                         ),
-                    ));
-                };
-                if f.fract() != 0.0 || f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
-                    return Err(parse_error(
-                        40242,
-                        format!(
+                        ));
+                    };
+                    if f.fract() != 0.0 || f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
+                        return Err(parse_error(
+                            40242,
+                            format!(
                             "The $bucketAuto 'buckets' field must be representable as a 32-bit \
                              integer, but found {}",
                             crate::format_double_g(f)
                         ),
-                    ));
+                        ));
+                    }
+                    n_buckets = Some(f as i64);
                 }
-                n_buckets = Some(f as i64);
-            }
-            "output" => {
-                let Bson::Document(d) = value else {
-                    return Err(parse_error(
-                        40244,
-                        format!(
+                "output" => {
+                    let Bson::Document(d) = value else {
+                        return Err(parse_error(
+                            40244,
+                            format!(
                             "The $bucketAuto 'output' field must be an object, but found type: {}",
                             crate::query::bson_type_name(value)
                         ),
-                    ));
-                };
-                for (field, acc) in d {
-                    parse_accumulator(field, acc)?;
+                        ));
+                    };
+                    for (field, acc) in d {
+                        parse_accumulator(field, acc)?;
+                    }
+                    output = Some(d);
                 }
-                output = Some(d);
-            }
-            "granularity" => {
-                let Bson::String(g) = value else {
-                    return Err(parse_error(
-                        40261,
-                        format!(
-                            "The $bucketAuto 'granularity' field must be a string, but found \
+                "granularity" => {
+                    let Bson::String(g) = value else {
+                        return Err(parse_error(
+                            40261,
+                            format!(
+                                "The $bucketAuto 'granularity' field must be a string, but found \
                              type: {}",
-                            crate::query::bson_type_name(value)
-                        ),
-                    ));
-                };
-                if !is_valid_granularity(g) {
-                    return Err(parse_error(
-                        40257,
-                        format!("Unknown rounding granularity '{g}'"),
-                    ));
+                                crate::query::bson_type_name(value)
+                            ),
+                        ));
+                    };
+                    if !is_valid_granularity(g) {
+                        return Err(parse_error(
+                            40257,
+                            format!("Unknown rounding granularity '{g}'"),
+                        ));
+                    }
+                    granularity = Some(g.as_str());
                 }
-                granularity = Some(g.as_str());
-            }
-            other => {
-                return Err(parse_error(
-                    40245,
-                    format!("Unrecognized option to $bucketAuto: {other}"),
-                ))
+                other => {
+                    return Err(parse_error(
+                        40245,
+                        format!("Unrecognized option to $bucketAuto: {other}"),
+                    ))
+                }
             }
         }
-    }
-    let (Some(group_by), Some(n_buckets)) = (group_by, n_buckets) else {
-        return Err(parse_error(
-            40246,
-            "$bucketAuto requires 'groupBy' and 'buckets' to be specified",
-        ));
-    };
-    if n_buckets <= 0 {
-        return Err(parse_error(
-            40243,
-            format!(
+        let (Some(group_by), Some(n_buckets)) = (group_by, n_buckets) else {
+            return Err(parse_error(
+                40246,
+                "$bucketAuto requires 'groupBy' and 'buckets' to be specified",
+            ));
+        };
+        if n_buckets <= 0 {
+            return Err(parse_error(
+                40243,
+                format!(
                 "The $bucketAuto 'buckets' field must be greater than 0, but found: {n_buckets}"
             ),
-        ));
+            ));
+        }
+        let output = match output {
+            Some(d) if !d.is_empty() => std::borrow::Cow::Borrowed(d),
+            _ => std::borrow::Cow::Owned(bson::doc! {"count": {"$sum": 1i32}}),
+        };
+        let mut fields = std::collections::BTreeSet::new();
+        let bounded = collect_fields(group_by, &mut fields)
+            && output.values().all(|acc| collect_fields(acc, &mut fields));
+        Ok(BucketAuto {
+            group_by,
+            buckets: n_buckets as usize,
+            output,
+            granularity,
+            fields: bounded.then_some(fields),
+        })
     }
-    let n_buckets = n_buckets as usize;
-    let default_output = bson::doc! {"count": {"$sum": 1i32}};
-    let output_spec: &Document = match output {
-        Some(d) if !d.is_empty() => d,
-        _ => &default_output,
-    };
 
-    let mut pairs: Vec<(Bson, &Document)> = Vec::with_capacity(docs.len());
-    for d in docs {
-        if granularity.is_some() {
+    /// The value `doc` is sorted by.
+    fn value(&self, doc: &Document, vars: &Vars) -> R<Bson> {
+        let value = if self.granularity.is_some() {
             // mongod checks each value as it reads it, so the first bad one
             // in INPUT order is the one reported (measured 8.2.11: `["s", -1]`
             // answers 40258 and `[-1, "s"]` 40260).
-            let v = eval_or_missing(group_by, d, vars)?;
+            let v = eval_or_missing(self.group_by, doc, vars)?;
             if let Some(e) = granularity_value_error(v.as_ref()) {
                 return Err(e);
             }
-            pairs.push((v.unwrap_or(Bson::Null), d));
+            v.unwrap_or(Bson::Null)
         } else {
-            pairs.push((eval(group_by, d, vars)?, d));
+            eval(self.group_by, doc, vars)?
+        };
+        match crate::order::is_sortable(&value) {
+            true => Ok(value),
+            false => Err(Fallback::Defer),
         }
     }
-    // mongod sorts the group keys with its external sorter, held to
-    // `internalDocumentSourceBucketAutoMaxMemoryBytes` (RM-315): spilled, or
-    // refused with 292. What it keeps of each document is what the stage
-    // reads. Documents whose keys tie stay where that sorter leaves them: the
-    // C++ library's `std::sort`, or the merge of its spilled runs (RM-10039).
-    if !pairs.iter().all(|(v, _)| crate::order::is_sortable(v)) {
-        return Err(Fallback::Defer);
-    }
-    let order = {
-        let mut fields = std::collections::BTreeSet::new();
-        let bounded = collect_fields(group_by, &mut fields)
-            && output_spec
-                .values()
-                .all(|acc| collect_fields(acc, &mut fields));
-        let sizing = crate::sorter::Sizing {
+
+    /// mongod sorts the group keys with its external sorter, held to
+    /// `internalDocumentSourceBucketAutoMaxMemoryBytes` (RM-315): spilled, or
+    /// refused with 292. What it keeps of each document is what the stage
+    /// reads. Documents whose keys tie stay where that sorter leaves them: the
+    /// C++ library's `std::sort`, or the merge of its spilled runs (RM-10039).
+    fn sizing(&self) -> crate::sorter::Sizing<'_> {
+        crate::sorter::Sizing {
             made: Some(&crate::sorter::NOTHING_MADE),
             beside: None,
             sizes: None,
             source: crate::sorter::SortSource::BucketAuto,
-            fields: bounded.then_some(&fields),
+            fields: self.fields.as_ref(),
             budget: memlimit::budgets().bucket_auto,
             added: None,
-        };
-        let items: Vec<(Vec<Bson>, Document)> = pairs
-            .iter()
-            .map(|(v, d)| (vec![v.clone()], (*d).clone()))
-            .collect();
-        let cmp = |a: &[Bson], b: &[Bson]| crate::order::cmp(&a[0], &b[0]);
-        crate::sorter::blocking_sort_order(items, &cmp, &sizing)?
-    };
-    let keyed: Vec<BucketDoc> = order
-        .into_iter()
-        .map(|at| BucketDoc {
-            value: std::mem::replace(&mut pairs[at].0, Bson::Null),
-            doc: pairs[at].1,
-            at,
-        })
-        .collect();
-    if keyed.is_empty() {
-        return Ok(Vec::new());
+        }
     }
 
-    if let Some(gran) = granularity {
-        return bucket_auto_granular(&keyed, n_buckets, gran, output_spec, vars);
-    }
-
-    let mut out: Vec<Document> = Vec::new();
-    let mut i = 0usize;
-    // mongod's `approxBucketSize`: the document count over the bucket count,
-    // ROUNDED (half away from zero) once, at least 1. Each bucket takes that
-    // many and the last takes the rest: 10 values in 3 buckets are 3/3/4,
-    // 8 are 3/3/2 (measured 8.2.11, 2026-10-22). A ceiling recomputed per
-    // bucket gave 4/3/3 for the first.
-    let bucket_size = std::cmp::max(1, (keyed.len() as f64 / n_buckets as f64).round() as usize);
-    while i < keyed.len() && out.len() < n_buckets {
-        let is_last = out.len() == n_buckets - 1;
-        let mut end = if is_last {
-            keyed.len()
-        } else {
-            std::cmp::min(i + bucket_size, keyed.len())
+    /// The next bucket of `n` documents, which `read` gives in key order; `None`
+    /// once there are no more.
+    ///
+    /// mongod's `approxBucketSize`: the document count over the bucket count,
+    /// ROUNDED (half away from zero) once, at least 1. Each bucket takes that
+    /// many and the last takes the rest: 10 values in 3 buckets are 3/3/4,
+    /// 8 are 3/3/2 (measured 8.2.11, 2026-10-22). A ceiling recomputed per
+    /// bucket gave 4/3/3 for the first. With a granularity rounder it is
+    /// `DocumentSourceBucketAuto::populateNextBucket` (hex-exact vs mongod
+    /// 7.0.12).
+    fn next<'d>(
+        &self,
+        made: &mut usize,
+        previous_max: &mut Option<Bson>,
+        ahead: &mut Option<BucketDoc<'d>>,
+        n: usize,
+        read: &mut dyn FnMut() -> R<Option<BucketDoc<'d>>>,
+        vars: &Vars,
+    ) -> R<Option<Document>> {
+        let Some(first) = ahead.take() else {
+            return Ok(None);
         };
-        if end == i {
-            break;
+        let size = ((n as f64 / self.buckets as f64).round() as usize).max(1);
+        *made += 1;
+        let last = *made == self.buckets;
+        let same = |a: &Bson, b: &Bson| crate::order::cmp(a, b) == Ordering::Equal;
+        let rounder = match self.granularity {
+            None => None,
+            Some("POWERSOF2") => Some(("POWERSOF2", &[][..])),
+            Some(name) => Some((name, series_for(name).ok_or(Fallback::Defer)?)),
+        };
+        let round = |v: &Bson, up: bool| match rounder {
+            Some((name, series)) => granularity_round(v, name, series, up),
+            None => Ok(v.clone()),
+        };
+        let min = match previous_max.take() {
+            Some(max) => max,
+            None => round(&first.value, false)?,
+        };
+        let mut outputs: Vec<(&str, &Bson, BucketAcc)> = Vec::with_capacity(self.output.len());
+        for (field, spec) in self.output.iter() {
+            let c = parse_accumulator(field, spec)?;
+            outputs.push((c.field, c.arg, BucketAcc::new(c.op)?));
+        }
+        let mut take = |doc: &BucketDoc| {
+            outputs
+                .iter_mut()
+                .try_for_each(|(_, arg, acc)| acc.apply(arg, doc, vars))
+        };
+        let mut max = first.value.clone();
+        take(&first)?;
+        *ahead = read()?;
+        let mut taken = 1;
+        while let Some(doc) = ahead.take_if(|_| taken < size || last) {
+            take(&doc)?;
+            max = doc.value;
+            taken += 1;
+            *ahead = read()?;
         }
         // Documents sharing a value NEVER straddle a bucket boundary, and the
         // comparison is the sort's own: `1.5` and `Decimal128("1.5")` are one
         // value to mongod, where Rust's `==` on the `Bson` would call them
-        // different.
-        while end < keyed.len()
-            && crate::order::cmp(&keyed[end - 1].value, &keyed[end].value) == Ordering::Equal
-        {
-            end += 1;
+        // different. With a granularity the bucket also absorbs the values
+        // that now fall below its rounded boundary, which stays where it is:
+        // `[0, 0, 0, 3]` in 2 buckets is 3 / 1 even though a zero rounds up
+        // to zero (measured 8.2.11, 2026-10-16).
+        let boundary = rounder.map(|_| round(&max, true)).transpose()?;
+        while let Some(doc) = ahead.take_if(|doc| {
+            same(&max, &doc.value)
+                || boundary
+                    .as_ref()
+                    .is_some_and(|b| crate::order::cmp(b, &doc.value) == Ordering::Greater)
+        }) {
+            take(&doc)?;
+            if boundary.is_none() {
+                max = doc.value;
+            }
+            *ahead = read()?;
         }
-        let chunk = &keyed[i..end];
-        // Upper bound: the first value of the NEXT bucket, taken from the
-        // EXTENDED chunk -- a bucket that grew to keep equal values together
-        // would otherwise report the value it had just absorbed.
-        let upper = if !is_last && end < keyed.len() {
-            keyed[end].value.clone()
-        } else {
-            chunk[chunk.len() - 1].value.clone()
+        // Upper bound: the first value of the NEXT bucket, taken once equal
+        // values are together.
+        let upper = match (boundary, &*ahead) {
+            (Some(b), Some(next)) if is_numeric_zero(&b) => round(&next.value, false)?,
+            (Some(b), _) => b,
+            (None, Some(next)) => next.value.clone(),
+            (None, None) => max,
         };
-        let id = Bson::Document(bson::doc! { "min": chunk[0].value.clone(), "max": upper });
-        out.push(accumulate_bucket(id, output_spec, chunk, vars)?);
-        i += chunk.len();
+        if rounder.is_some() {
+            *previous_max = Some(upper.clone());
+        }
+        let id = Bson::Document(bson::doc! { "min": min, "max": upper });
+        let outputs = outputs
+            .into_iter()
+            .map(|(field, _, acc)| (field, acc.into_acc()))
+            .collect();
+        finalize(id, outputs).map(Some)
+    }
+
+    /// The next bucket of what `sorted` ([`Bucketing::finish`]) holds.
+    pub fn next_bucket(
+        &self,
+        (sorted, n): &mut (crate::sorter::Sorted, usize),
+        so_far: &mut Buckets,
+        vars: &Vars,
+    ) -> R<Option<Document>> {
+        let mut read = || -> R<Option<BucketDoc<'static>>> {
+            Ok(sorted.next(&by_value)?.and_then(|(mut key, body, at)| {
+                let crate::sorter::Body::Doc(doc) = body else {
+                    return None;
+                };
+                Some(BucketDoc {
+                    value: key.pop()?,
+                    doc: std::borrow::Cow::Owned(doc),
+                    at: at as usize,
+                })
+            }))
+        };
+        if !so_far.begun {
+            so_far.begun = true;
+            so_far.ahead = read()?;
+        }
+        self.next(
+            &mut so_far.made,
+            &mut so_far.previous_max,
+            &mut so_far.ahead,
+            *n,
+            &mut read,
+            vars,
+        )
+    }
+}
+
+fn by_value(a: &[Bson], b: &[Bson]) -> Ordering {
+    crate::order::cmp(&a[0], &b[0])
+}
+
+/// A [`BucketAuto`] taking its input a document at a time.
+pub struct Bucketing<'a> {
+    stage: &'a BucketAuto<'a>,
+    sorter: crate::sorter::Sorter<'a>,
+    n: usize,
+}
+
+impl<'a> Bucketing<'a> {
+    pub fn new(stage: &'a BucketAuto<'a>) -> Bucketing<'a> {
+        Bucketing {
+            stage,
+            sorter: crate::sorter::Sorter::packing(&by_value, stage.sizing(), None),
+            n: 0,
+        }
+    }
+
+    pub fn add(&mut self, doc: Document, vars: &Vars) -> R<()> {
+        self.n += 1;
+        let key = vec![self.stage.value(&doc, vars)?];
+        self.sorter.add(key, crate::sorter::Body::Doc(doc), None)
+    }
+
+    /// The documents sorted, and how many there are.
+    pub fn finish(self) -> R<(crate::sorter::Sorted, usize)> {
+        Ok((self.sorter.finish()?, self.n))
+    }
+}
+
+/// `$bucketAuto` — sort docs by the `groupBy` value, as mongod's external
+/// sorter does, and split them into at most `buckets` chunks of roughly equal
+/// count, then run the `output` accumulators (default `{count: {$sum: 1}}`) per
+/// chunk ([`BucketAcc`]) with `_id: {min, max}`. Documents that share a boundary value ARE
+/// coalesced into one bucket -- mongod never splits equal values -- and the
+/// remainder goes to the EARLIER buckets.
+pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Document>> {
+    let stage = BucketAuto::parse(spec)?;
+    let mut values = docs
+        .iter()
+        .map(|d| stage.value(d, vars))
+        .collect::<R<Vec<Bson>>>()?;
+    let items = values
+        .iter()
+        .zip(docs)
+        .map(|(v, d)| (vec![v.clone()], d.clone()))
+        .collect();
+    let order = crate::sorter::blocking_sort_order(items, &by_value, &stage.sizing())?;
+    let mut order = order.into_iter();
+    let mut read = || {
+        Ok(order.next().map(|at| BucketDoc {
+            value: std::mem::replace(&mut values[at], Bson::Null),
+            doc: std::borrow::Cow::Borrowed(&docs[at]),
+            at,
+        }))
+    };
+    let (mut made, mut max, mut ahead) = (0, None, read()?);
+    let mut out = Vec::new();
+    while let Some(bucket) =
+        stage.next(&mut made, &mut max, &mut ahead, docs.len(), &mut read, vars)?
+    {
+        out.push(bucket);
     }
     Ok(out)
 }

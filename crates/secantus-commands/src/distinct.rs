@@ -174,7 +174,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut stages: Option<Document> = None;
     // The plan a stream ran, which a trial may have chosen (RM-939).
     let mut summary: Option<String> = None;
-    let mut values: Vec<Bson> = if on_view {
+    let values: Vec<Bson> = if on_view {
         crate::views::check_hint(storage, &ctx.db_name, &coll, hint, &filter)?;
         match view_values(ctx, &coll, &key, &filter, hint, collation.as_ref())? {
             Ok(values) => values,
@@ -215,52 +215,41 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let read_error = |e| {
             crate::util::read_error_on_namespace(e, "distinct", &format!("{}.{coll}", ctx.db_name))
         };
+        let mut found = Values::new(&key);
         // A plan that is a DISTINCT_SCAN answers from the index's keys.
         let streamed = match text {
             true => None,
-            false => streamed_values(storage, &ask, &key).map_err(read_error)?,
+            false => streamed_values(storage, &ask, &mut found).map_err(read_error)?,
         };
-        let scanned = match streamed {
-            Some((values, keys, docs, run, plan)) => {
+        match streamed {
+            Some((keys, docs, run, plan)) => {
                 examined = Some((keys, docs));
                 stages = run;
                 summary = plan;
-                Some(values)
             }
-            None if text => None,
             None => {
-                crate::explain::distinct::scan_values(storage, &ask, &key).map_err(read_error)?
-            }
-        };
-        let values = match scanned {
-            Some(values) => values,
-            None => {
-                let bytes = crate::explain::order::find(storage, &ask).map_err(read_error)?;
-                let mut decoded = Vec::with_capacity(bytes.len());
-                for b in bytes {
-                    decoded.push(secantus_core::bsondoc::from_bytes(b.as_slice()).map_err(
-                        |e| CommandError::new(1, "InternalError", format!("decode: {e}")),
-                    )?);
+                let scanned = match text {
+                    true => None,
+                    false => crate::explain::distinct::scan_values(storage, &ask, &key)
+                        .map_err(read_error)?,
+                };
+                match scanned {
+                    Some(values) => values.into_iter().for_each(|v| found.add(v)),
+                    None => {
+                        let bytes =
+                            crate::explain::order::find(storage, &ask).map_err(read_error)?;
+                        found.add_documents(&bytes).map_err(read_error)?;
+                    }
                 }
-                document_values(&decoded, &key)
             }
-        };
+        }
         crate::explain::order::count_index_use(
             storage,
             &ask,
             crate::explain::order::Uses::Distinct(&key),
         );
-        values
+        found.finish(&format!("{}.{coll}", ctx.db_name))?
     };
-    // mongod answers the distinct values in BSON sort order, and "distinct"
-    // is BSON equality: 1, 1.0 and a Decimal128 1.0 are one value, as are 0
-    // and -0.0, and two strings the collation holds equal. The first one met
-    // is the one returned (the sort is stable). Comparing with `==` kept one
-    // of each TYPE.
-    values.sort_by(secantus_core::order::cmp);
-    values.dedup_by(|later, first| {
-        secantus_core::order::cmp(later, first) == std::cmp::Ordering::Equal
-    });
     if as_view {
         // mongod runs a view's `distinct` as an aggregation and answers
         // `ok` as an int32 there, where a collection's is a double.
@@ -334,6 +323,8 @@ fn view_values(
         .and_then(|d| d.get_array("distinct").ok())
         .cloned()
         .unwrap_or_default();
+    let values = sorted(values.into_iter().map(|v| (v, 0)).collect());
+    let values = values.into_iter().map(|(v, _)| v).collect();
     // A `$group` answers in one batch: the cursor is exhausted, and the
     // read's counts are the command's, not a cursor's.
     let mut stats = ctx
@@ -347,9 +338,136 @@ fn view_values(
     Ok(Ok(values))
 }
 
-/// The values of `key`, read as mongod's plan for the `distinct` reads them
-/// (RM-023), with the keys and documents it examined, its stages and the
-/// plan's summary: a DISTINCT_SCAN's
+/// The values one `distinct` has met: each once, and those of the documents
+/// read since it last looked for repeats.
+struct Values<'a> {
+    key: &'a str,
+    /// Each with the length of its element's name where it was met: the
+    /// first `distinct` of them sorted, and no two equal.
+    held: Vec<(Bson, u32)>,
+    distinct: usize,
+    /// What the ones met since then come to.
+    pending: usize,
+    /// They have passed [`MOST`].
+    over: bool,
+}
+
+/// What mongod lets the values of one `distinct` come to: 16 MB, less the
+/// 4 KB it keeps for the rest of a reply (measured 8.2.11, 2026-12-29).
+const MOST: usize = (16 << 20) - (4 << 10);
+
+/// What stands ahead of the values in the reply's message: its header, the
+/// flags, the section's kind, the document's length and the field's type and
+/// name.
+const AHEAD: usize = 16 + 4 + 1 + 4 + 8;
+
+/// How much is met before repeats are looked for.
+const LOOK: usize = 16 << 20;
+
+/// How many digits the name of an array's element at `n` has.
+fn digits(n: usize) -> u32 {
+    n.checked_ilog10().unwrap_or(0) + 1
+}
+
+/// `values` in BSON's order, each once. "distinct" is BSON equality: 1, 1.0
+/// and a Decimal128 1.0 are one value, as are 0 and -0.0, and two strings the
+/// collation holds equal; the first one met is the one kept (the sort is
+/// stable). Comparing with `==` kept one of each TYPE.
+fn sorted(mut values: Vec<(Bson, u32)>) -> Vec<(Bson, u32)> {
+    use secantus_core::order::cmp;
+    values.sort_by(|(a, _), (b, _)| cmp(a, b));
+    values.dedup_by(|(later, _), (first, _)| cmp(later, first) == std::cmp::Ordering::Equal);
+    values
+}
+
+impl<'a> Values<'a> {
+    fn new(key: &'a str) -> Self {
+        Values {
+            key,
+            held: Vec::new(),
+            distinct: 0,
+            pending: 0,
+            over: false,
+        }
+    }
+
+    /// The value at the key's path; an array's are its elements.
+    fn add(&mut self, value: Bson) {
+        match value {
+            Bson::Array(items) => {
+                for (at, item) in items.into_iter().enumerate() {
+                    self.hold(item, digits(at));
+                }
+            }
+            value => {
+                let name = self.key.rsplit('.').next().unwrap_or_default().len();
+                self.hold(value, name as u32);
+            }
+        }
+    }
+
+    fn hold(&mut self, value: Bson, name: u32) {
+        self.pending += secantus_core::memlimit::element_len("", &value);
+        self.held.push((value, name));
+        let fresh = self.held.len() - self.distinct;
+        let many = self.pending > LOOK || fresh > LOOK / 64;
+        if many && (fresh > self.distinct / 8 || self.pending > 4 * LOOK) {
+            self.look();
+        }
+    }
+
+    /// Drop the repeats, and measure what is left.
+    fn look(&mut self) {
+        self.held = sorted(std::mem::take(&mut self.held));
+        self.distinct = self.held.len();
+        self.pending = 0;
+        let sizes = self.held.iter();
+        let own: usize = sizes
+            .map(|(v, name)| secantus_core::memlimit::element_len("", v) + *name as usize)
+            .sum();
+        self.over = own >= MOST;
+    }
+
+    /// Every value the key reaches in `documents`, through arrays of
+    /// documents on the way and one level into an array at the end.
+    fn add_documents(&mut self, documents: &[Vec<u8>]) -> Result<(), crate::storage::StorageError> {
+        for blob in documents {
+            let doc = secantus_core::bsondoc::from_bytes(blob)
+                .map_err(|e| crate::storage::StorageError::Internal(format!("decode: {e}")))?;
+            let (found, _) = secantus_core::get_path_values(&doc, self.key);
+            for value in found {
+                self.add(value.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// The values as mongod answers them, in BSON's order, or its refusal:
+    /// the elements as they were met are held to [`MOST`], and then the
+    /// reply they are written to.
+    fn finish(mut self, ns: &str) -> Result<Vec<Bson>, CommandError> {
+        const TOO_BIG: &str = "distinct too big, 16mb cap";
+        if !self.over {
+            self.look();
+        }
+        if self.over {
+            let why =
+                format!("Executor error during distinct command on namespace: {ns} :: caused by :: {TOO_BIG}");
+            return Err(CommandError::new(17217, "Location17217", why));
+        }
+        let written: usize = (self.held.iter().enumerate())
+            .map(|(at, (v, _))| secantus_core::memlimit::element_len("", v) + digits(at) as usize)
+            .sum();
+        if AHEAD + 5 + written >= MOST {
+            return Err(CommandError::new(31299, "Location31299", TOO_BIG));
+        }
+        Ok(self.held.into_iter().map(|(v, _)| v).collect())
+    }
+}
+
+/// Adds to `found` the values of its key, read as mongod's plan for the
+/// `distinct` reads them (RM-023), and answers the keys and documents it
+/// examined, its stages and the plan's summary: a DISTINCT_SCAN's
 /// from its keys (or, through a collated index, from the first document of
 /// each), any other plan's from the documents it returns. `None`: the plan
 /// is not one a stream runs, and the values are read as before.
@@ -357,12 +475,10 @@ fn view_values(
 fn streamed_values(
     storage: &dyn crate::Storage,
     ask: &crate::explain::order::Ask,
-    key: &str,
-) -> Result<
-    Option<(Vec<Bson>, i64, i64, Option<Document>, Option<String>)>,
-    crate::storage::StorageError,
-> {
+    found: &mut Values,
+) -> Result<Option<(i64, i64, Option<Document>, Option<String>)>, crate::storage::StorageError> {
     use crate::explain::Node;
+    let key = found.key;
     let planned = crate::explain::order::Planned::Distinct(key);
     let Some(plan) = crate::explain::order::counted_plan(storage, ask, planned)? else {
         return Ok(None);
@@ -384,51 +500,21 @@ fn streamed_values(
     else {
         return Ok(None);
     };
-    let all = stream.read_all(storage)?;
+    let (keys_examined, docs_examined) = stream.read_through(storage, |batch| {
+        if from_keys {
+            for k in batch.keys {
+                let value = k.and_then(|mut d| d.remove(key));
+                found.add(value.unwrap_or(Bson::Null));
+            }
+        } else {
+            found.add_documents(&batch.docs)?;
+        }
+        Ok(!found.over)
+    })?;
     // Its stages, as its profile entry gives them (RM-359).
     let stages = crate::profiler::profiled()
         .then(|| stream.exec_stats(&plan))
         .flatten();
-    let mut values = Vec::new();
-    if from_keys {
-        for k in all.keys {
-            match k.and_then(|d| d.get(key).cloned()).unwrap_or(Bson::Null) {
-                Bson::Array(items) => values.extend(items),
-                other => values.push(other),
-            }
-        }
-    } else {
-        let mut decoded = Vec::with_capacity(all.docs.len());
-        for b in &all.docs {
-            decoded.push(
-                secantus_core::bsondoc::from_bytes(b.as_slice())
-                    .map_err(|e| crate::storage::StorageError::Internal(format!("decode: {e}")))?,
-            );
-        }
-        values = document_values(&decoded, key);
-    }
     let summary = crate::explain::summary::summary_of_plan(&plan, storage, ask.db, ask.coll);
-    Ok(Some((
-        values,
-        all.keys_examined,
-        all.docs_examined,
-        stages,
-        summary,
-    )))
-}
-
-/// Every value `key` reaches in `documents`, through arrays of documents on
-/// the way and one level into an array at the end.
-fn document_values(documents: &[Document], key: &str) -> Vec<Bson> {
-    let mut values: Vec<Bson> = Vec::new();
-    for d in documents {
-        let (found, _) = secantus_core::get_path_values(d, key);
-        for v in found {
-            match v {
-                Bson::Array(arr) => values.extend(arr.iter().cloned()),
-                other => values.push(other.clone()),
-            }
-        }
-    }
-    values
+    Ok(Some((keys_examined, docs_examined, stages, summary)))
 }

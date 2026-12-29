@@ -383,6 +383,8 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // uncreated gets it before anyone is answered.
     secantus_commands::create_missing_buckets(adapter.as_ref())
         .map_err(|e| format!("repairing the store's time-series collections: {e:?}"))?;
+    secantus_commands::drop_temporary(adapter.as_ref())
+        .map_err(|e| format!("dropping what an $out left behind: {e:?}"))?;
     let cursors = Arc::new(CursorRegistry::new());
     let addr = cli.bind_addr();
     let mut config = cli.server_config();
