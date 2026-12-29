@@ -282,6 +282,7 @@ pub(crate) fn spill(
         run.groups = records;
     }
     memlimit::record_group_spill(records as i64, held as i64, written.stored);
+    memlimit::count_sorter_file(written.chunks, written.stored);
     Ok(())
 }
 
@@ -1189,10 +1190,10 @@ fn capped_to_doc(t: &str, c: Capped) -> Document {
 }
 
 fn capped_from_doc(d: &Document) -> R<Capped> {
-    Ok(Capped {
-        items: d.get_array("v").map_err(|_| Fallback::Defer)?.clone(),
-        mem: d.get_i64("m").map_err(|_| Fallback::Defer)? as usize,
-    })
+    Ok(Capped::of(
+        d.get_array("v").map_err(|_| Fallback::Defer)?.clone(),
+        d.get_i64("m").map_err(|_| Fallback::Defer)? as usize,
+    ))
 }
 
 fn optional(t: &str, v: Option<Bson>) -> Document {

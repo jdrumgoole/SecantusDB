@@ -176,6 +176,12 @@ pub const DEFAULT_BATCH_SIZE: i32 = 101;
 /// Byte budget for a single cursor batch (mongod's 16MB reply-document cap).
 pub const MAX_GETMORE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Where what this thread runs from here on spills to; `None`: the system's
+/// temporary directory.
+pub fn spill_into(dir: Option<std::path::PathBuf>) {
+    secantus_core::memlimit::set_spill_dir(dir);
+}
+
 /// Valid `readConcern.level` values (`commands.py::_VALID_READ_CONCERN_LEVELS`).
 const VALID_READ_CONCERN_LEVELS: [&str; 5] =
     ["local", "available", "majority", "linearizable", "snapshot"];

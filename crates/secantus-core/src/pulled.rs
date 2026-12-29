@@ -26,6 +26,7 @@ pub struct Sort {
     source: SortSource,
     fields: Option<BTreeSet<String>>,
     added: Option<BTreeSet<String>>,
+    made: Option<BTreeSet<String>>,
     beside: Option<BTreeSet<String>>,
     limit: Option<usize>,
     /// The sort attaches its key to each document, which it counts.
@@ -71,6 +72,7 @@ impl Sort {
             source,
             fields: plan.fields,
             added: plan.added,
+            made: plan.made,
             beside: plan.beside,
             limit: plan.limit,
             keys_documents,
@@ -95,12 +97,41 @@ impl Sort {
             },
             fields: None,
             added: None,
+            made: None,
             beside: None,
             limit,
             keys_documents: false,
             group: None,
             after_group: false,
         })
+    }
+
+    /// The slot-based engine's sort of the documents its scan reads, whose
+    /// rows go to the stages `after`: each holds what they read.
+    pub fn of_rows(pattern: &Document, limit: Option<usize>, after: &[Bson]) -> R<Sort> {
+        let fields = crate::group::downstream_fields(after);
+        Ok(Sort {
+            source: SortSource::Sbe,
+            beside: match &fields {
+                None => crate::group::fields_beside_root(after),
+                Some(_) => None,
+            },
+            fields,
+            ..Sort::of_query(pattern, limit, false)?
+        })
+    }
+
+    /// How it counts its documents.
+    pub fn sizing(&self) -> Sizing<'_> {
+        Sizing {
+            made: self.made.as_ref(),
+            source: self.source,
+            fields: self.fields.as_ref(),
+            budget: crate::memlimit::budgets().sort,
+            added: self.added.as_ref(),
+            sizes: None,
+            beside: self.beside.as_ref(),
+        }
     }
 
     /// Whether it takes a document's BSON as it was read.
@@ -136,17 +167,9 @@ pub struct Sorting<'a> {
 impl<'a> Sorting<'a> {
     /// `cmp`: [`Sort::compare`] of `sort`.
     pub fn new(sort: &'a Sort, cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering) -> Sorting<'a> {
-        let sizing = Sizing {
-            source: sort.source,
-            fields: sort.fields.as_ref(),
-            budget: crate::memlimit::budgets().sort,
-            added: sort.added.as_ref(),
-            sizes: None,
-            beside: sort.beside.as_ref(),
-        };
         Sorting {
             sort,
-            sorter: Sorter::packing(cmp, sizing, sort.limit),
+            sorter: Sorter::packing(cmp, sort.sizing(), sort.limit),
         }
     }
 

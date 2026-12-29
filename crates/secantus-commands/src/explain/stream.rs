@@ -200,6 +200,9 @@ pub(crate) struct Options<'a> {
     /// A blocking sort's memory budget and whether it may spill to disk
     /// (`allowDiskUse`), held to as mongod's `SORT` holds to it (RM-315).
     pub sort_budget: Option<(secantus_core::memlimit::Budgets, bool)>,
+    /// The slot-based engine runs the plan, its blocking sort included, and
+    /// these stages after it: the sort's rows hold what they read.
+    pub sort_rows_for: Option<&'a [Bson]>,
     /// Keep what a blocking sort of documents takes in, in the order the
     /// plan gives it ([`Stream::take_sort_input`]).
     pub keep_sort_input: bool,
@@ -1260,10 +1263,12 @@ enum Stage {
         budget: Option<(secantus_core::memlimit::Budgets, bool)>,
         /// The projection below the sort, and the command's filter its
         /// positional `$` reads: the sorter holds the projected documents.
-        project: Option<Box<(Document, Option<Document>)>>,
+        project: Option<Projected>,
         /// A `default` sort: it holds each document as the working-set
         /// member it was read in, its RecordId beside it (RM-472, RM-577).
         keeps_metadata: bool,
+        /// The stages a slot-based sort's rows go to.
+        rows_for: Option<Vec<Bson>>,
         t: Tally,
         /// What its sorter counted (`totalDataSizeSorted`, the spills).
         report: Option<Box<secantus_core::memlimit::SpillReport>>,
@@ -1306,10 +1311,10 @@ impl Outside {
             None => return Ok(None),
             Some(pulled::Row::Raw(doc)) => (doc, RecordId::Long(0)),
             Some(pulled::Row::Read(doc, rid)) => (doc, rid),
-            Some(pulled::Row::Doc(_)) => {
-                return Err(StorageError::Internal(
-                    "a sort of read documents that made one".into(),
-                ))
+            Some(pulled::Row::Doc(row)) => {
+                let mut doc = Vec::new();
+                secantus_core::bsondoc::write(&row, &mut doc).map_err(undecodable)?;
+                (doc, RecordId::Long(0))
             }
         };
         Ok(Some(Member {
@@ -1322,9 +1327,13 @@ impl Outside {
     }
 }
 
+/// A projection below a blocking sort: its spec, and the query a positional
+/// path in it reads.
+pub(crate) type Projected = Box<(Document, Option<Document>)>;
+
 /// Whether a projection of a document it already projected leaves it as it
 /// is: it only keeps fields by name, or only leaves them out.
-fn projects_once(spec: &Document) -> bool {
+pub(crate) fn projects_once(spec: &Document) -> bool {
     fn plain(v: &Bson) -> bool {
         match v {
             Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => true,
@@ -1364,6 +1373,7 @@ fn sort_outside(
     (budgets, disk): (secantus_core::memlimit::Budgets, bool),
     project: Option<&(Document, Option<Document>)>,
     keeps_metadata: bool,
+    rows_for: Option<&[Bson]>,
 ) -> Result<(Outside, secantus_core::memlimit::SpillReport), StorageError> {
     let top = limit.filter(|n| *n > 0).map(|n| n as usize);
     let before = secantus_core::memlimit::report();
@@ -1371,7 +1381,11 @@ fn sort_outside(
     let _budgets = secantus_core::memlimit::with_budgets(budgets);
     let _collation = secantus_core::collation::activate(collation);
     let members = keeps_metadata && project.is_none() && super::order::plain_sort(pattern);
-    let sort = pulled::Sort::of_query(pattern, top, members).map_err(sort_fault)?;
+    let sort = match rows_for {
+        Some(after) => pulled::Sort::of_rows(pattern, top, after),
+        None => pulled::Sort::of_query(pattern, top, members),
+    }
+    .map_err(sort_fault)?;
     let cmp = |a: &[Bson], b: &[Bson]| sort.compare(a, b);
     let mut sorting = pulled::Sorting::new(&sort, &cmp);
     let mut taken = taken.into_iter();
@@ -1385,17 +1399,21 @@ fn sort_outside(
         let Some(blob) = m.doc else { continue };
         secantus_core::deadline::check_memory().map_err(|_| out_of_time())?;
         let added = match project {
-            Some((spec, query)) => {
+            Some((spec, query)) if sort.takes_raw() => {
                 let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(undecodable)?;
                 let held = secantus_core::projection::apply_projection(&doc, spec, query.as_ref())
                     .map_err(fault)?;
                 sorting.add_projected(&doc, blob, &held, projects_once(spec))
             }
-            None if members => {
+            _ if members => {
                 let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(undecodable)?;
                 sorting.add_member(&doc, &m.rid)
             }
-            None => sorting.add_raw(blob),
+            _ if sort.takes_raw() => sorting.add_raw(blob),
+            _ => {
+                let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(undecodable)?;
+                sorting.add(vec![doc], None)
+            }
         };
         added.map_err(sort_fault)?;
     }
@@ -1469,9 +1487,8 @@ fn member_values(
 
 /// Sort `all` by `pattern` as mongod's `SORT` does, holding it to its
 /// memory budget (a sort past it without `allowDiskUse` is refused, 292),
-/// documents that compare equal where `std::sort` leaves them without a
-/// limit and in the order they came under one; with what its sorter
-/// counted, when it ran one.
+/// documents that compare equal where its sorter leaves them; with what the
+/// sorter counted, when it ran one.
 #[allow(clippy::too_many_arguments)]
 fn sort_members(
     cx: &Cx,
@@ -1482,6 +1499,7 @@ fn sort_members(
     budget: Option<(secantus_core::memlimit::Budgets, bool)>,
     project: Option<&(Document, Option<Document>)>,
     keeps_metadata: bool,
+    rows_for: Option<&[Bson]>,
 ) -> Result<
     (
         VecDeque<Member>,
@@ -1491,10 +1509,12 @@ fn sort_members(
 > {
     let top = limit.filter(|n| *n > 0).map(|n| n as usize);
     let mut report = None;
+    let mut placed = None;
     if let Some((budgets, disk)) = budget {
         let before = secantus_core::memlimit::report();
         let _disk = secantus_core::memlimit::allow_disk_use(disk);
         let _budgets = secantus_core::memlimit::with_budgets(budgets);
+        let _collation = secantus_core::collation::activate(collation);
         let decoded: Vec<Document> = all
             .iter()
             .filter_map(|m| m.doc.as_deref())
@@ -1510,7 +1530,7 @@ fn sort_members(
                 }
             })
             .collect::<Result<_, _>>()?;
-        if keeps_metadata && project.is_none() && super::order::plain_sort(pattern) {
+        let places = if keeps_metadata && project.is_none() && super::order::plain_sort(pattern) {
             // A `default` sort: RID_AND_OBJ members (RM-577).
             let rids = all
                 .iter()
@@ -1523,31 +1543,33 @@ fn sort_members(
                 budgets.sort,
                 top,
             )
-            .map_err(sort_fault)?;
         } else {
-            let sizing = secantus_core::sorter::Sizing {
-                beside: None,
-                sizes: None,
-                source: secantus_core::sorter::SortSource::QueryLayer,
-                fields: None,
-                budget: budgets.sort,
-                added: None,
-            };
-            secantus_core::sorter::sort_documents(
-                decoded,
-                &Bson::Document(pattern.clone()),
-                &sizing,
-                top,
-            )
-            .map_err(sort_fault)?;
+            match rows_for {
+                Some(after) => pulled::Sort::of_rows(pattern, top, after),
+                None => pulled::Sort::of_query(pattern, top, false),
+            }
+            .and_then(|sort| {
+                let spec = Bson::Document(pattern.clone());
+                secantus_core::sorter::sort_documents_placed(decoded, &spec, &sort.sizing(), top)
+            })
+            .map(|(_, places)| places)
         }
-        report = Some(secantus_core::memlimit::report().less(&before));
+        .map_err(sort_fault)?;
+        let counted = secantus_core::memlimit::report().less(&before);
+        // Merged from runs, documents that compare equal come in the runs'
+        // order. (Below, a document is counted as `project` leaves it, and
+        // ordered as it was read, which is the same key.)
+        placed = (counted.sort_spills > 0).then_some(places);
+        report = Some(counted);
     }
     let blobs: Vec<&[u8]> = all
         .iter()
         .map(|m| m.doc.as_deref().unwrap_or(&[]))
         .collect();
-    let (mut order, tied) = cx.storage.sort_permutation(&blobs, pattern, collation)?;
+    let (mut order, tied) = match placed {
+        Some(places) => (places, Vec::new()),
+        None => cx.storage.sort_permutation(&blobs, pattern, collation)?,
+    };
     if tied.iter().any(|t| *t) {
         // No limit: mongod's sorter's `std::sort` (RM-312); a limit: its
         // top-k heap (RM-860).
@@ -1990,6 +2012,7 @@ impl Stage {
                         all.push((key, m, values));
                     }
                     let top = limit.filter(|n| *n > 0).map(|n| n as usize);
+                    let mut placed = None;
                     if let Some((budgets, disk)) = budget {
                         // mongod's sorter takes the members in the order
                         // they came, each serialized as its working set
@@ -1998,7 +2021,7 @@ impl Stage {
                         let _disk = secantus_core::memlimit::allow_disk_use(*disk);
                         let none = Document::new();
                         let descending: Vec<bool> = pattern.iter().map(|(_, d)| *d).collect();
-                        if let Some(spec) = covered.as_ref() {
+                        let places = if let Some(spec) = covered.as_ref() {
                             // The documents the covered projection builds
                             // of the keys, OWNED_OBJ members (RM-473).
                             let members = all
@@ -2023,7 +2046,6 @@ impl Stage {
                                 budgets.sort,
                                 top,
                             )
-                            .map_err(sort_fault)?;
                         } else {
                             // Each index's id: its place among those the
                             // plan's scans registered, which an OR's children
@@ -2062,28 +2084,25 @@ impl Stage {
                                 budgets.sort,
                                 top,
                             )
-                            .map_err(sort_fault)?;
                         }
-                        *report = Some(Box::new(secantus_core::memlimit::report().less(&before)));
+                        .map_err(sort_fault)?;
+                        let counted = secantus_core::memlimit::report().less(&before);
+                        placed = (counted.sort_spills > 0).then_some(places);
+                        *report = Some(Box::new(counted));
                     }
-                    if top.is_some() {
-                        all.sort_by(|a, b| a.0.cmp(&b.0));
-                    } else {
-                        // No limit: mongod's sorter's `std::sort`, which
-                        // leaves keys that compare equal where it puts them
-                        // (RM-312).
-                        let order = secantus_core::sorter::std_sort_order(all.len(), &|a, b| {
-                            all[a].0.cmp(&all[b].0)
-                        });
-                        let mut slots: Vec<Option<_>> = all.into_iter().map(Some).collect();
-                        all = order
-                            .into_iter()
-                            .filter_map(|at| slots[at].take())
-                            .collect();
-                    }
-                    if let Some(n) = top {
-                        all.truncate(n);
-                    }
+                    // Keys that compare equal are where mongod's sorter
+                    // leaves them (RM-312, RM-860).
+                    let cmp = |a: usize, b: usize| all[a].0.cmp(&all[b].0);
+                    let order = match (placed, top) {
+                        (Some(places), _) => places,
+                        (None, Some(k)) => secantus_core::sorter::top_k_order(all.len(), k, &cmp),
+                        (None, None) => secantus_core::sorter::std_sort_order(all.len(), &cmp),
+                    };
+                    let mut slots: Vec<Option<_>> = all.into_iter().map(Some).collect();
+                    let all: Vec<_> = order
+                        .into_iter()
+                        .filter_map(|at| slots[at].take())
+                        .collect();
                     *sorted = Some(all.into_iter().map(|(_, m, _)| m).collect());
                 }
                 Ok(sorted_next(sorted, t))
@@ -2097,6 +2116,7 @@ impl Stage {
                 budget,
                 project,
                 keeps_metadata,
+                rows_for,
                 t,
                 report,
                 kept,
@@ -2126,6 +2146,7 @@ impl Stage {
                                 *budget,
                                 project.as_deref(),
                                 *keeps_metadata,
+                                rows_for.as_deref(),
                             )?;
                             *report = Some(Box::new(counted));
                             *sorted = Some(VecDeque::new());
@@ -2149,6 +2170,7 @@ impl Stage {
                             *budget,
                             project.as_deref(),
                             *keeps_metadata,
+                            rows_for.as_deref(),
                         )?;
                         *sorted = Some(out);
                         *report = counted.map(Box::new);
@@ -3004,6 +3026,7 @@ impl Stream {
                         _ => None,
                     },
                     keeps_metadata: *keeps_metadata,
+                    rows_for: opts.sort_rows_for.map(<[Bson]>::to_vec),
                     t: Tally::default(),
                     report: None,
                     kept: opts.keep_sort_input.then(Vec::new),
@@ -3321,6 +3344,14 @@ impl Stream {
             if batch.exhausted || bytes >= LARGE {
                 return Ok((out, batch.exhausted));
             }
+        }
+    }
+
+    /// The projection below the blocking sort at the top of the plan.
+    pub(crate) fn projected_below_sort(&self) -> Option<Projected> {
+        match &self.root {
+            Stage::SortDocs { project, .. } => project.clone(),
+            _ => None,
         }
     }
 

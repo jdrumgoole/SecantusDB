@@ -205,6 +205,10 @@ impl Default for ServerConfig {
 struct Shared {
     config: ServerConfig,
     storage: Arc<dyn Storage>,
+    /// Where a stage past its budget spills, as mongod: `<dbpath>/_tmp`,
+    /// which a start empties of what a killed server left. `None` for a store
+    /// with no directory.
+    spill_dir: Option<std::path::PathBuf>,
     cursors: Arc<CursorRegistry>,
     transactions: Arc<secantus_commands::transactions::TransactionRegistry>,
     /// mongod's lock manager: statement lock chains, transaction-held
@@ -831,8 +835,13 @@ pub fn bind(
     // pools each global lock takes from (RM-355).
     locks.set_execution(server_params.start_execution_control(Some(logs.clone())));
     transactions.set_locks(locks.clone());
+    let spill_dir = storage
+        .data_path()
+        .filter(|p| !p.is_empty())
+        .map(|p| std::path::Path::new(&p).join("_tmp"));
     let shared = Arc::new(Shared {
         config,
+        spill_dir,
         storage,
         cursors,
         transactions,
@@ -2054,7 +2063,7 @@ fn serve<S: Read + Write>(
                     };
                     write_op_msg(stream, &req, shared, &reply, None)?;
                 } else {
-                    write_op_msg(stream, &req, shared, &reply, pending.as_ref())?;
+                    write_op_msg(stream, &req, shared, &reply, pending)?;
                 }
             }
             Ok(Op::Query(query)) => {
@@ -2351,6 +2360,7 @@ fn run_dispatch(
     // The absl seeds mongod's connection thread draws around this command
     // (RM-721).
     secantus_commands::seed_model::begin(request);
+    secantus_commands::spill_into(shared.spill_dir.clone());
     let reply =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(request, &mut ctx)))
             .unwrap_or_else(|_| {
@@ -2548,31 +2558,31 @@ fn write_op_msg<S: Write>(
     req: &Inbound,
     shared: &Arc<Shared>,
     reply: &Document,
-    batch: Option<&PendingBatch>,
+    batch: Option<PendingBatch>,
 ) -> io::Result<()> {
-    let body_bytes = cursor_or_plain_body(reply, batch)?;
-    let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+    let ids = (req.request_id, next_reply_id(shared));
+    let frame = reply_frame(ids, reply, batch, 0)?;
     send_frame(stream, req, shared, &frame)
 }
 
-/// The reply body bytes: when a `PendingBatch` is present the batch blobs are
-/// spliced into `cursor.<field>` without decoding (`encode_cursor_reply`);
-/// otherwise the reply document is serialized as-is.
-fn cursor_or_plain_body(reply: &Document, batch: Option<&PendingBatch>) -> io::Result<Vec<u8>> {
-    match batch {
-        Some(pending) => {
-            let envelope = secantus_commands::bsondoc::to_vec(reply)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            secantus_wire::encode_cursor_reply(&envelope, pending.batch_field, &pending.batch)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-        }
-        None => {
-            let mut body_bytes = Vec::with_capacity(256);
-            secantus_commands::bsondoc::write(reply, &mut body_bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Ok(body_bytes)
-        }
-    }
+/// The reply's frame, its ids `(response_to, request_id)`: when a
+/// `PendingBatch` is present the batch blobs are spliced into
+/// `cursor.<field>` without decoding (`build_cursor_reply`); otherwise the
+/// reply document is serialized as-is.
+fn reply_frame(
+    (response_to, request_id): (i32, i32),
+    reply: &Document,
+    batch: Option<PendingBatch>,
+    flags: u32,
+) -> io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(256);
+    secantus_commands::bsondoc::write(reply, &mut body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let Some(PendingBatch { batch_field, batch }) = batch else {
+        return Ok(build_op_msg_reply(response_to, request_id, &body, flags));
+    };
+    secantus_wire::build_cursor_reply(response_to, request_id, flags, &body, batch_field, batch)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Write one OP_MSG reply with the given flag bits (e.g. `moreToCome` for an
@@ -2619,20 +2629,19 @@ fn stream_exhaust_getmore<S: Write>(
     let coll = request.get_str("collection").unwrap_or("").to_string();
     let db = request.get_str("$db").unwrap_or("admin").to_string();
 
-    // `pending` batches splice onto the wire undecoded (`cursor_or_plain_body`),
+    // `pending` batches splice onto the wire undecoded (`reply_frame`),
     // exactly like the non-exhaust reply path. The first frame answers the
     // client's getMore; each later one answers the frame before it -- its
     // `responseTo` is the previous frame's `requestID`, as mongod 8.2.11 sends.
     let mut response_to = req.request_id;
     let mut send = |stream: &mut S,
                     doc: &Document,
-                    pending: Option<&PendingBatch>,
+                    pending: Option<PendingBatch>,
                     more: bool|
      -> io::Result<bool> {
         let flags = if more { OP_MSG_FLAG_MORE_TO_COME } else { 0 };
-        let body = cursor_or_plain_body(doc, pending)?;
         let reply_id = next_reply_id(shared);
-        let frame = build_op_msg_reply(response_to, reply_id, &body, flags);
+        let frame = reply_frame((response_to, reply_id), doc, pending, flags)?;
         response_to = reply_id;
         match send_frame(stream, req, shared, &frame) {
             Ok(()) => Ok(true),
@@ -2664,15 +2673,15 @@ fn stream_exhaust_getmore<S: Write>(
             // mongod 8.2.11 sends a short last batch with id 0 and no
             // `moreToCome`, and only a cursor that drained on a full batch
             // ends with an empty frame -- which is the getMore reply itself.
-            return send(stream, &doc, pending.as_ref(), false);
+            return send(stream, &doc, pending.take(), false);
         }
         if batch_empty {
             // A live cursor that yielded nothing (tailable/awaitData wait expired):
             // deliver this empty batch without moreToCome and stop streaming so we
             // don't spin. Normal cursors never reach here (empty drains id to 0).
-            return send(stream, &doc, pending.as_ref(), false);
+            return send(stream, &doc, pending.take(), false);
         }
-        if !send(stream, &doc, pending.as_ref(), true)? {
+        if !send(stream, &doc, pending.take(), true)? {
             return Ok(false);
         }
         let mut getmore = doc! {"getMore": target_id.clone(), "collection": &coll, "$db": &db};

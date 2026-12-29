@@ -20,7 +20,7 @@ use secantus_core::sorter::Sorted;
 use secantus_core::vars::Vars;
 
 use crate::cursors::{StreamCursor, StreamedBatch};
-use crate::explain::stream::Stream;
+use crate::explain::stream::{projects_once, Projected, Stream};
 use crate::storage::Storage;
 use crate::CommandError;
 
@@ -86,6 +86,8 @@ enum Kind {
     },
     Sort {
         leading: Option<(bool, bool)>,
+        /// What runs below it in the query layer's plan.
+        project: Option<Projected>,
         sorted: Option<Box<(Sort, Sorted)>>,
     },
     Group {
@@ -185,7 +187,13 @@ impl Pipe {
     /// The pipeline of `stages`, their engine markers among them
     /// ([`secantus_core::sbe::mark`]). `leading`: what the query layer does
     /// for a leading `$sort` or window ([`engine::leading_sort`]).
-    pub(crate) fn new(env: Env, stages: &[Bson], leading: Option<(bool, bool)>) -> Pipe {
+    /// `project`: the projection that layer runs below a leading sort.
+    pub(crate) fn new(
+        env: Env,
+        stages: &[Bson],
+        leading: Option<(bool, bool)>,
+        mut project: Option<Projected>,
+    ) -> Pipe {
         let stages = desugared(stages);
         let mut ops: Vec<Op> = Vec::new();
         let mut sbe = false;
@@ -225,6 +233,7 @@ impl Pipe {
                 }
                 "$sort" => Kind::Sort {
                     leading,
+                    project: project.take(),
                     sorted: None,
                 },
                 "$group" => Kind::Group {
@@ -438,7 +447,11 @@ impl Cx<'_, '_> {
                     }
                 }
             },
-            Kind::Sort { leading, sorted } => {
+            Kind::Sort {
+                leading,
+                project,
+                sorted,
+            } => {
                 if sorted.is_none() {
                     let fault = |f| self.fault(f);
                     let Some(sort) =
@@ -450,12 +463,27 @@ impl Cx<'_, '_> {
                     let cmp = |a: &[Bson], b: &[Bson]| sort.compare(a, b);
                     let mut sorting = Sorting::new(&sort, &cmp);
                     while let Some(chunk) = self.pull(ahead)? {
-                        match chunk {
-                            Chunk::Raw(blobs) if sort.takes_raw() => blobs
+                        match (chunk, project.as_deref()) {
+                            (Chunk::Raw(blobs), Some((spec, query))) if sort.takes_raw() => {
+                                let whole = projects_once(spec);
+                                for blob in blobs {
+                                    let doc = crate::util::decode_doc(&blob)?;
+                                    let held = secantus_core::projection::apply_projection(
+                                        &doc,
+                                        spec,
+                                        query.as_ref(),
+                                    )
+                                    .and_then(|held| {
+                                        sorting.add_projected(&doc, blob, &held, whole)
+                                    });
+                                    held.map_err(|f| self.fault(f))?;
+                                }
+                            }
+                            (Chunk::Raw(blobs), _) if sort.takes_raw() => blobs
                                 .into_iter()
                                 .try_for_each(|b| sorting.add_raw(b))
                                 .map_err(|f| self.fault(f))?,
-                            chunk => {
+                            (chunk, _) => {
                                 let (docs, stores) = self.decoded(chunk, op.reads.as_ref())?;
                                 sorting.add(docs, stores).map_err(|f| self.fault(f))?;
                             }
@@ -624,13 +652,13 @@ impl Cx<'_, '_> {
     ) -> R<(Vec<Document>, Option<Vec<Stored>>)> {
         let env = self.env;
         let _behind = engine::behind_stages(&self.stages[..at.start]);
-        let _after = engine::downstream(&self.stages[at.end..]);
         let _keep = keep.then(engine::keep_left_stores);
         engine::set_left_stores(None);
         engine::carry_stores(stores);
-        let docs = crate::aggregate::run_segmented(
+        let docs = crate::aggregate::run_segmented_ahead(
             docs,
-            &self.stages[at],
+            &self.stages[at.clone()],
+            &self.stages[at.end..],
             &env.db,
             Some(&env.coll),
             &env.vars,
@@ -699,6 +727,13 @@ pub(crate) fn outgrows(storage: &dyn Storage, db: &str, from: &str, most: usize)
     Ok(usize::try_from(sizes.data_size).is_ok_and(|n| n > most))
 }
 
+/// Where the `$sort` is that the plan of the read under `stages` runs: the
+/// first stage but for `$match`es.
+pub(crate) fn plan_sort_at(stages: &[Bson]) -> Option<usize> {
+    let at = stages.iter().position(|s| name_of(s) != "$match")?;
+    (name_of(&stages[at]) == "$sort").then_some(at)
+}
+
 /// A pipeline inside a stage of another, over a collection too large to hold.
 pub(crate) struct Nested {
     pipe: Pipe,
@@ -729,7 +764,40 @@ impl Nested {
         // A collation decides only what a filter matches.
         let comparing = collation.filter(|_| !filter.is_empty());
         let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", &ns);
+        let env = |base: String| Env {
+            db: db.to_string(),
+            coll: base,
+            ns: ns.clone(),
+            vars: vars.clone(),
+            collation: collation.cloned(),
+            command: Document::new(),
+            budgets: secantus_core::memlimit::budgets(),
+        };
+        let reading = |docs: Vec<Vec<u8>>, stream: Option<Box<Stream>>| Reading {
+            docs: docs.into(),
+            ended: stream.is_none(),
+            stream,
+            sbe: false,
+            ns: ns.clone(),
+            keys: 0,
+            examined: 0,
+        };
         let none = Vars::new();
+        let front = Self::sorted_front(storage, (db, &base), &all, vars, collation);
+        if let Some((counted, sort_at)) = front.map_err(read_error)? {
+            all.drain(..sort_at);
+            // What the sort takes in: the read's documents where they
+            // outgrew what is held, or the held ones, not yet sorted.
+            let (docs, blocking) = match counted.sort_input {
+                Some(input) if counted.rest.is_none() => (input, true),
+                _ => (counted.docs, counted.unsorted),
+            };
+            let env = env(base);
+            return Ok(Nested {
+                pipe: Pipe::new(env, &all, Some((blocking, false)), counted.project),
+                read: reading(docs, counted.rest),
+            });
+        }
         let counted = crate::explain::order::find_counted(
             storage,
             &crate::explain::order::Ask {
@@ -757,27 +825,63 @@ impl Nested {
                 None,
             ),
         };
-        let env = Env {
-            db: db.to_string(),
-            coll: base,
-            ns: ns.clone(),
-            vars: vars.clone(),
-            collation: collation.cloned(),
-            command: Document::new(),
-            budgets: secantus_core::memlimit::budgets(),
-        };
         Ok(Nested {
-            pipe: Pipe::new(env, &all, None),
-            read: Reading {
-                docs: docs.into(),
-                ended: stream.is_none(),
-                stream,
-                sbe: false,
-                ns,
-                keys: 0,
-                examined: 0,
-            },
+            pipe: Pipe::new(env(base), &all, None, None),
+            read: reading(docs, stream),
         })
+    }
+
+    /// The read of a pipeline that begins with a `$sort`, behind any
+    /// `$match`es: the sort is its plan's, over whole documents. With where
+    /// the `$sort` is; `None` when there is none, or no stream runs its plan.
+    fn sorted_front(
+        storage: &dyn Storage,
+        (db, base): (&str, &str),
+        all: &[Bson],
+        vars: &Vars,
+        collation: Option<&Collation>,
+    ) -> Result<Option<(crate::explain::order::Counted, usize)>, crate::storage::StorageError> {
+        let Some(at) = plan_sort_at(all) else {
+            return Ok(None);
+        };
+        let front = crate::explain::pipeline_canonical(base, all);
+        let Some(sort) = front.sort.as_ref() else {
+            return Ok(None);
+        };
+        let limit = match front.limit {
+            0 => 0,
+            n => front.skip.saturating_add(n),
+        };
+        let counted = crate::explain::order::find_counted(
+            storage,
+            &crate::explain::order::Ask {
+                db,
+                coll: base,
+                filter: &front.filter,
+                sort: Some(sort),
+                hint: None,
+                collation,
+                vars,
+                limit,
+                asked: crate::near::Asked {
+                    skip: front.skip,
+                    limit: front.limit,
+                    sort: Some(sort),
+                    projection: front.projection.as_ref(),
+                    pipeline: true,
+                    ..Default::default()
+                },
+            },
+            front.projection.as_ref(),
+            true,
+            true,
+        );
+        match counted {
+            Err(e @ crate::storage::StorageError::Planner { .. }) => Err(e),
+            // What the read refuses is the pipeline's to report.
+            Err(_) => Ok(None),
+            Ok(counted) => Ok(counted.map(|counted| (counted, at))),
+        }
     }
 
     fn chunk(&mut self, storage: &dyn Storage) -> R<Option<Chunk>> {
@@ -974,7 +1078,7 @@ pub(crate) fn open(ctx: &mut crate::CommandContext, large: Large) -> R<Document>
         budgets: crate::aggregate::budgets_of(ctx),
     };
     let mut cursor = PipeCursor {
-        pipe: Pipe::new(env, large.stages, large.leading),
+        pipe: Pipe::new(env, large.stages, large.leading, counted.project),
         read: Reading {
             docs: counted.docs.into(),
             stream: Some(large.stream),

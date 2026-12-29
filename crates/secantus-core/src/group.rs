@@ -511,9 +511,83 @@ pub(crate) struct Capped {
     /// Classic: the values' `Value` sizes; SBE: their value sizes. Neither
     /// counts the classic accumulator's own size (`ACCUMULATOR_BASE`).
     pub(crate) mem: usize,
+    /// Where a set of more than [`Capped::FEW`] values holds each.
+    held: Option<Box<Held>>,
+}
+
+/// The values of a set, by their hash.
+#[derive(Default)]
+struct Held {
+    by_hash: HashMap<u64, Vec<u32>>,
+    /// Those of the types [`gkey`] knows no key of.
+    others: Vec<u32>,
+    /// How many of the set's values are here.
+    count: usize,
+}
+
+/// Whether two values of a set are the same one.
+fn same_member(a: &Bson, b: &Bson) -> R<bool> {
+    // A BSON `undefined` is its own value: equal to another one and to nothing
+    // else, null included (RM-635).
+    if matches!(a, Bson::Undefined) || matches!(b, Bson::Undefined) {
+        return Ok(matches!((a, b), (Bson::Undefined, Bson::Undefined)));
+    }
+    expressions::py_eq(a, b).map_err(|_| Fallback::Defer)
+}
+
+fn hash_of(key: &GKey) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Capped {
+    /// A set of so many values is searched one by one.
+    const FEW: usize = 16;
+
+    pub(crate) fn of(items: Vec<Bson>, mem: usize) -> Capped {
+        Capped {
+            items,
+            mem,
+            held: None,
+        }
+    }
+
+    /// Whether the set holds a value equal to `v`.
+    fn holds(&mut self, v: &Bson) -> R<bool> {
+        let any = |items: &[Bson]| {
+            for held in items {
+                if same_member(v, held)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if self.items.len() <= Self::FEW {
+            return any(&self.items);
+        }
+        let held = self.held.get_or_insert_default();
+        for (at, item) in self.items.iter().enumerate().skip(held.count) {
+            match gkey(item) {
+                Ok(key) => held.by_hash.entry(hash_of(&key)).or_default(),
+                Err(_) => &mut held.others,
+            }
+            .push(at as u32);
+        }
+        held.count = self.items.len();
+        let Ok(key) = gkey(v) else {
+            return any(&self.items);
+        };
+        let alike = held.by_hash.get(&hash_of(&key)).into_iter().flatten();
+        for at in alike.chain(&held.others) {
+            if same_member(v, &self.items[*at as usize])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `$push`: `AccumulatorPush::processInternal` (classic), SBE's
     /// `addToArrayCapped`.
     pub(crate) fn push(&mut self, v: Bson) -> R<()> {
@@ -567,17 +641,8 @@ impl Capped {
 
     /// [`Capped::add`] of a value the classic engine counts at `size`.
     pub(crate) fn add_sized(&mut self, v: Bson, size: usize) -> R<()> {
-        for existing in self.items.iter() {
-            // A BSON `undefined` is its own value: equal to another one and
-            // to nothing else, null included (RM-635).
-            let same = if matches!(v, Bson::Undefined) || matches!(existing, Bson::Undefined) {
-                matches!((&v, existing), (Bson::Undefined, Bson::Undefined))
-            } else {
-                expressions::py_eq(&v, existing).map_err(|_| Fallback::Defer)?
-            };
-            if same {
-                return Ok(());
-            }
+        if self.holds(&v)? {
+            return Ok(());
         }
         if crate::sbe::active() {
             let elem = memlimit::sbe_size(&v);
@@ -672,15 +737,8 @@ impl Capped {
     /// (`AccumulatorSetUnion::addValues`, SBE's `setUnionCapped`).
     pub(crate) fn union(&mut self, values: Vec<Bson>) -> R<()> {
         for e in values {
-            let key = gkey(&e)?;
-            let mut present = false;
-            for existing in self.items.iter() {
-                if gkey(existing)? == key {
-                    present = true;
-                    break;
-                }
-            }
-            if present {
+            gkey(&e)?;
+            if self.holds(&e)? {
                 continue;
             }
             let sbe = crate::sbe::active();
@@ -3531,7 +3589,8 @@ fn bucket_ctype(v: &Bson) -> &'static str {
 ///   explicit null is a default;
 /// - each document lands in the bucket `boundaries[i] <= v < boundaries[i+1]`
 ///   by BSON comparison, any numeric types and Decimal128 included, or in
-///   `default`; with no default an unplaced document is 7158303;
+///   `default`; with no default an unplaced document is 7158303 in the
+///   slot-based engine and 40066 in the classic one;
 /// - the buckets come out sorted by `_id`, so a string `default` comes before
 ///   date buckets and a numeric one below the boundaries first.
 pub fn bucket_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Document>> {
@@ -3673,7 +3732,7 @@ pub fn bucket_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<Docume
             (None, true) => placed[nb - 1].push(d),
             (None, false) => {
                 return Err(Fallback::mongo(
-                    7158303,
+                    crate::expressions::no_branch_code(),
                     "$switch could not find a matching branch for an input, and no default \
                      was specified.",
                 )
@@ -4275,6 +4334,7 @@ pub fn bucket_auto_stage(spec: &Bson, docs: &[Document], vars: &Vars) -> R<Vec<D
                 .values()
                 .all(|acc| collect_fields(acc, &mut fields));
         let sizing = crate::sorter::Sizing {
+            made: Some(&crate::sorter::NOTHING_MADE),
             beside: None,
             sizes: None,
             source: crate::sorter::SortSource::BucketAuto,

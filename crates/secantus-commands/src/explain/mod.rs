@@ -2866,7 +2866,11 @@ fn count_inline(
     pipeline: &[Document],
     options: &Document,
 ) -> i64 {
-    documents_through(ctx, target, pipeline, options).len() as i64
+    let mut n = 0;
+    each_through(ctx, target, pipeline, options, |batch| {
+        n += batch.len() as i64
+    });
+    n
 }
 
 /// The documents that come out of `pipeline` over `target`, run as
@@ -2877,6 +2881,19 @@ fn documents_through(
     pipeline: &[Document],
     options: &Document,
 ) -> Vec<Bson> {
+    let mut all = Vec::new();
+    each_through(ctx, target, pipeline, options, |batch| all.extend(batch));
+    all
+}
+
+/// [`documents_through`], a batch at a time.
+fn each_through(
+    ctx: &mut CommandContext,
+    target: &Bson,
+    pipeline: &[Document],
+    options: &Document,
+    mut take: impl FnMut(Vec<Bson>),
+) {
     // The window's `$sort` runs as the `$sort` it is, a `$match` moved
     // ahead of a `$replaceRoot` as the `$match` it is, and a `$count` as
     // the `$group` and `$project` mongod runs, whose `$group` reports its
@@ -2934,24 +2951,46 @@ fn documents_through(
     } else {
         run()
     };
-    let reply = match reply {
-        Ok(reply) => reply,
-        Err(_) => {
-            if target.as_str() != Some(DRY) {
-                RUN_FAILED.with(|failed| failed.set(true));
+    let failed = || {
+        if target.as_str() != Some(DRY) {
+            RUN_FAILED.with(|failed| failed.set(true));
+        }
+    };
+    let Ok(mut reply) = reply else {
+        return failed();
+    };
+    let Ok(cursor) = reply.get_document_mut("cursor") else {
+        return;
+    };
+    let batch = |cursor: &mut Document, name: &str| match cursor.remove(name) {
+        Some(Bson::Array(docs)) => docs,
+        _ => Vec::new(),
+    };
+    take(batch(cursor, "firstBatch"));
+    // The batches after the first, which 16 MB ends.
+    let mut open = cursor.get("id").and_then(as_i64).filter(|id| *id != 0);
+    while let Some(id) = open {
+        let Some(coll) = target.as_str().filter(|c| *c != DRY) else {
+            if let Ok(cursors) = ctx.cursors() {
+                cursors.kill(&[id]);
             }
-            return Vec::new();
-        }
-    };
-    let Ok(cursor) = reply.get_document("cursor") else {
-        return Vec::new();
-    };
-    if let Some(id) = cursor.get("id").and_then(as_i64).filter(|id| *id != 0) {
-        if let Ok(cursors) = ctx.cursors() {
-            cursors.kill(&[id]);
-        }
+            return;
+        };
+        let more = doc! { "getMore": id, "collection": coll, "batchSize": i32::MAX };
+        // What its plan sorted and spilled is reported by the first batch's
+        // run, and each `getMore` would report it again.
+        let reply = secantus_core::memlimit::rehearsed(|| {
+            order::uncounted(|| crate::cursors::get_more_inline(&more, ctx))
+        });
+        let Ok(mut reply) = reply else {
+            return failed();
+        };
+        let Ok(cursor) = reply.get_document_mut("cursor") else {
+            return failed();
+        };
+        take(batch(cursor, "nextBatch"));
+        open = cursor.get("id").and_then(as_i64).filter(|id| *id != 0);
     }
-    cursor.get_array("firstBatch").cloned().unwrap_or_default()
 }
 
 /// Whether a stage hands each document on as it reads it.
@@ -3135,9 +3174,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         prefix.push(doc! { "$limit": i64::try_from(k).unwrap_or(i64::MAX) });
                     }
                 }
-                if let (false, Some(fields)) =
-                    (after.is_empty(), secantus_core::downstream_fields(&after))
-                {
+                let kept = secantus_core::downstream_fields(&after).filter(|_| !after.is_empty());
+                // They read nothing of its documents, as a `$count` does.
+                let counted = kept.as_ref().is_some_and(|fields| fields.is_empty());
+                if counted {
+                    prefix.push(doc! { "$count": "n" });
+                } else if let Some(fields) = kept {
                     let mut keep: Document =
                         fields.iter().map(|f| (f.clone(), Bson::Int32(1))).collect();
                     if !fields.contains("_id") {
@@ -3150,7 +3192,18 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // A stage after it that reads the sort key has the query
                 // attach one to each document (RM-893).
                 let _keyed = secantus_core::aggregate::sort_key_read_after(&after);
-                let (mut n, report) = count_and_spills(ctx, &source, &prefix, &s.options);
+                let (mut n, report) = if counted {
+                    let (docs, mut report) = secantus_core::memlimit::captured(|| {
+                        documents_through(ctx, &source, &prefix, &s.options)
+                    });
+                    // Its `$group` is none of the pipeline's.
+                    report.groups.pop();
+                    let n = docs.first().and_then(Bson::as_document);
+                    let n = n.and_then(|d| d.get("n")).and_then(as_i64);
+                    (n.unwrap_or(0), report)
+                } else {
+                    count_and_spills(ctx, &source, &prefix, &s.options)
+                };
                 // The stages of a `$rankFusion` or `$scoreFusion` before its
                 // `$sort` read and hand on every document, though the
                 // `$sort` keeps only what the `$limit` behind it lets
@@ -6108,8 +6161,8 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 }
 
 /// mongod runs the pipeline for `executionStats`, and a stage's error on a
-/// document is then the command's, not an explain document (measured 8.2.11,
-/// 2026-12-29).
+/// document is then the command's, not an explain document, unless the
+/// slot-based engine ran all of it (measured 8.2.11, 2026-12-29).
 fn aggregate(
     inner: &Document,
     echo: Document,
@@ -6120,7 +6173,14 @@ fn aggregate(
     let outer = RUN_FAILED.with(|failed| failed.replace(false));
     let listed = listed_aggregate(inner, echo, inline, verbosity, ctx);
     let failed = RUN_FAILED.with(|failed| failed.replace(outer));
-    if failed && verbosity != Verbosity::QueryPlanner && listed.is_ok() {
+    // A plan that ran the whole pipeline in the slot-based engine says so
+    // itself.
+    let told = listed.as_ref().is_ok_and(|reply| {
+        reply
+            .get_document("executionStats")
+            .is_ok_and(|stats| stats.get_bool("executionSuccess") == Ok(false))
+    });
+    if failed && !told && verbosity != Verbosity::QueryPlanner && listed.is_ok() {
         let mut run = inner.clone();
         run.remove("explain");
         if let Some(Bson::Array(stages)) = run.get_mut("pipeline") {

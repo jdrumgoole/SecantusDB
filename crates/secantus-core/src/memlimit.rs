@@ -612,6 +612,16 @@ pub fn add_report(earlier: &SpillReport) {
     add_sort_counts(earlier, 1);
 }
 
+/// A sorter's file writer wrote a file of `chunks` chunks and `storage`
+/// bytes: `metrics.query.sort` counts it whatever stage it is for, a classic
+/// `$group`'s spill too (measured 8.2.11, 2026-12-29).
+pub(crate) fn count_sorter_file(chunks: i64, storage: i64) {
+    if metered() {
+        SORT_METRICS.spill_to_disk.add(chunks);
+        SORT_METRICS.spill_to_disk_bytes.add(storage);
+    }
+}
+
 /// A sort wrote a run (a spill, or a merge of runs) of `records`, as
 /// `chunks` chunks of its file.
 pub(crate) fn record_sort_spill(records: i64, bytes: i64, storage: i64, chunks: i64) {
@@ -623,8 +633,7 @@ pub(crate) fn record_sort_spill(records: i64, bytes: i64, storage: i64, chunks: 
         r.sort_spilled_bytes += bytes;
         r.sort_spilled_data_storage_size += storage;
     });
-    SORT_METRICS.spill_to_disk.add(chunks);
-    SORT_METRICS.spill_to_disk_bytes.add(storage);
+    count_sorter_file(chunks, storage);
 }
 
 /// `$bucketAuto`'s sorter wrote a run: counted as the stage's own, and its
@@ -632,15 +641,18 @@ pub(crate) fn record_sort_spill(records: i64, bytes: i64, storage: i64, chunks: 
 /// what the sorter's file writer writes, whichever stage it sorts for).
 pub(crate) fn record_bucket_auto_spill(records: i64, bytes: i64, storage: i64, chunks: i64) {
     REPORT.with(|r| r.borrow_mut().used_disk = true);
-    BUCKET_AUTO_METRICS.add(1, records, bytes, storage);
-    SORT_METRICS.spill_to_disk.add(chunks);
-    SORT_METRICS.spill_to_disk_bytes.add(storage);
+    if metered() {
+        BUCKET_AUTO_METRICS.add(1, records, bytes, storage);
+    }
+    count_sorter_file(chunks, storage);
 }
 
 /// `$setWindowFields` spilled its partition cache.
 pub(crate) fn record_window_spill(records: i64, bytes: i64, storage: i64) {
     REPORT.with(|r| r.borrow_mut().used_disk = true);
-    WINDOW_METRICS.add(1, records, bytes, storage);
+    if metered() {
+        WINDOW_METRICS.add(1, records, bytes, storage);
+    }
 }
 
 /// Restores the previous `allowDiskUse` when dropped.
@@ -784,6 +796,34 @@ pub fn captured<T>(f: impl FnOnce() -> T) -> (T, SpillReport) {
     (out, inner)
 }
 
+thread_local! {
+    /// Whether what runs is a second run of an operation's stages
+    /// ([`rehearsed`]).
+    static REHEARSAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the server's own counters count what runs.
+fn metered() -> bool {
+    !REHEARSAL.with(Cell::get)
+}
+
+/// Run `f`, stages of the operation run again only to count the calls they
+/// make: none of what they sort and spill is counted, for the operation or
+/// for the server.
+pub fn rehearsed<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REHEARSAL.with(|r| r.set(self.0));
+        }
+    }
+    let _restore = Restore(REHEARSAL.with(|r| r.replace(true)));
+    // A stage run apart from those after it holds more of each document than
+    // it does in the pipeline: whether it may is the pipeline's to say.
+    let _spills = allow_disk_use(true);
+    captured(f).0
+}
+
 /// Whether an explain is taking what the stages report ([`captured`]).
 pub fn capturing() -> bool {
     STAGE_STATS.with(Cell::get)
@@ -812,7 +852,9 @@ pub(crate) fn record_group_spill(records: i64, bytes: i64, storage: i64) {
         r.group_spilled_bytes += bytes;
         r.group_spilled_data_storage_size += storage;
     });
-    GROUP_METRICS.add(1, records, bytes, storage);
+    if metered() {
+        GROUP_METRICS.add(1, records, bytes, storage);
+    }
 }
 
 /// Where spill files go (mongod: `<dbpath>/_tmp`). Unset: the system's

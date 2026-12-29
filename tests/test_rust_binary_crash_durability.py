@@ -235,3 +235,40 @@ def test_acknowledged_journaled_writes_survive_sigkill_mid_load(
         f"(id, found, allowed): {wrong[:20]}"
     )
     assert not strays, f"documents no acknowledged write created: {strays[:20]}"
+
+
+def test_what_a_killed_server_had_spilled_goes_at_the_next_start(store: pathlib.Path) -> None:
+    """A sort's and a `$group`'s spill files are in `<dbpath>/_tmp`, which a
+    start empties, as `mongod` 8.2.11's are (measured 2026-12-29). In the
+    system's temporary directory nothing ever removed a killed server's."""
+
+    def spilled() -> list[str]:
+        temporary = store / "_tmp"
+        return [
+            str(p.relative_to(temporary))
+            for p in temporary.rglob("*")
+            if p.is_file() and not p.name.startswith("WiredTiger")
+        ]
+
+    server = _Server(store)
+    try:
+        client = server.client()
+        client.crash.c.insert_many([{"_id": i, "k": -i, "p": "x" * 5_000} for i in range(4_000)])
+        for budget in (
+            "internalQueryMaxBlockingSortMemoryUsageBytes",
+            "internalDocumentSourceGroupMaxMemoryBytes",
+        ):
+            client.admin.command({"setParameter": 1, budget: 2_000_000})
+        held = {"$_internalInhibitOptimization": {}}
+        for stage in ({"$sort": {"k": 1}}, {"$group": {"_id": "$k", "d": {"$first": "$$ROOT"}}}):
+            before = len(spilled())
+            cursor = client.crash.c.aggregate([held, stage], allowDiskUse=True, batchSize=2)
+            assert next(cursor)
+            assert len(spilled()) > before
+        server.kill()
+        assert spilled()
+        server = _Server(store)
+        assert spilled() == []
+        assert server.client().crash.c.count_documents({}) == 4_000
+    finally:
+        server.stop()

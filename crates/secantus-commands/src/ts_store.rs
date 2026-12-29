@@ -573,6 +573,7 @@ fn by_meta(
         }
     }
     let sizing = secantus_core::sorter::Sizing {
+        made: None,
         beside: None,
         sizes: None,
         source: secantus_core::sorter::SortSource::QueryLayer,

@@ -520,21 +520,48 @@ pub fn build_op_msg_reply(
     body_bytes: &[u8],
     flags: u32,
 ) -> Vec<u8> {
-    // payload = flags(4) + kind(1) + body
-    let payload_len = 4 + 1 + body_bytes.len();
-    let message_length = (HEADER_SIZE + payload_len) as i32;
+    let mut out = Vec::with_capacity(BODY_AT + body_bytes.len());
+    start_op_msg(&mut out, response_to, request_id, body_bytes.len(), flags);
+    out.extend_from_slice(body_bytes);
+    out
+}
+
+/// Where an `OP_MSG` frame's body starts: header, flags(4), section kind(1).
+const BODY_AT: usize = HEADER_SIZE + 4 + 1;
+
+fn start_op_msg(out: &mut Vec<u8>, response_to: i32, request_id: i32, body: usize, flags: u32) {
     let header = Header {
-        message_length,
+        message_length: (BODY_AT + body) as i32,
         request_id,
         response_to,
         op_code: OP_MSG,
     };
-    let mut out = Vec::with_capacity(HEADER_SIZE + payload_len);
     out.extend_from_slice(&header.pack());
     out.extend_from_slice(&flags.to_le_bytes());
     out.push(0u8); // kind-0 section marker
-    out.extend_from_slice(body_bytes);
-    out
+}
+
+/// The `OP_MSG` frame of a cursor command's reply: [`encode_cursor_reply`]
+/// framed as [`build_op_msg_reply`] frames a body, with the batch held once.
+/// Each document goes as it is copied into the frame, which is made at its
+/// full size: a batch is up to 16 MB, for every connection at once.
+pub fn build_cursor_reply(
+    response_to: i32,
+    request_id: i32,
+    flags: u32,
+    envelope: &[u8],
+    batch_field: &str,
+    batch: Vec<Vec<u8>>,
+) -> Result<Vec<u8>, WireError> {
+    /// An element's type, its index's digits and their NUL.
+    const EACH: usize = 1 + 10 + 1;
+    let size: usize = batch.iter().map(|blob| EACH + blob.len()).sum();
+    let room = BODY_AT + envelope.len() + batch_field.len() + 32;
+    let mut out = Vec::with_capacity(room + size);
+    start_op_msg(&mut out, response_to, request_id, 0, flags);
+    write_cursor_reply(&mut out, envelope, batch_field, batch.into_iter())?;
+    patch_len(&mut out, 0);
+    Ok(out)
 }
 
 /// Serialize a cursor-command reply *body* (the kind-0 BSON document that
@@ -564,10 +591,23 @@ pub fn encode_cursor_reply(
     batch_field: &str,
     batch: &[Vec<u8>],
 ) -> Result<Vec<u8>, WireError> {
+    let mut out = Vec::new();
+    write_cursor_reply(&mut out, envelope, batch_field, batch.iter())?;
+    Ok(out)
+}
+
+/// [`encode_cursor_reply`], after what `out` holds.
+fn write_cursor_reply<B: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
+    envelope: &[u8],
+    batch_field: &str,
+    batch: impl Iterator<Item = B>,
+) -> Result<(), WireError> {
     let internal = |m: &str| WireError::Protocol(format!("encode_cursor_reply: {m}"));
     let elements = raw_elements(envelope).ok_or_else(|| internal("malformed envelope"))?;
-    let mut out = vec![0u8; 4];
-    let mut have_cursor = false;
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let mut batch = Some(batch);
     for (t, key, value) in elements {
         out.push(t);
         out.extend_from_slice(key);
@@ -579,7 +619,9 @@ pub fn encode_cursor_reply(
         if t != 0x03 {
             return Err(internal("reply `cursor` field is not a document"));
         }
-        have_cursor = true;
+        let batch = batch
+            .take()
+            .ok_or_else(|| internal("reply has two `cursor` fields"))?;
         let cursor_start = out.len();
         out.extend_from_slice(&[0; 4]);
         // Batch first, then the handler's `id` / `ns` in their order.
@@ -588,7 +630,8 @@ pub fn encode_cursor_reply(
         out.push(0);
         let array_start = out.len();
         out.extend_from_slice(&[0; 4]);
-        for (i, blob) in batch.iter().enumerate() {
+        for (i, blob) in batch.enumerate() {
+            let blob = blob.as_ref();
             let len = blob
                 .get(..4)
                 .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -601,18 +644,18 @@ pub fn encode_cursor_reply(
             out.extend_from_slice(&blob[..len]);
         }
         out.push(0);
-        patch_len(&mut out, array_start);
+        patch_len(out, array_start);
         // The cursor document's own elements, without its length and NUL.
         out.extend_from_slice(&value[4..value.len() - 1]);
         out.push(0);
-        patch_len(&mut out, cursor_start);
+        patch_len(out, cursor_start);
     }
-    if !have_cursor {
+    if batch.is_some() {
         return Err(internal("reply has no `cursor` field"));
     }
     out.push(0);
-    patch_len(&mut out, 0);
-    Ok(out)
+    patch_len(out, start);
+    Ok(())
 }
 
 fn patch_len(out: &mut [u8], start: usize) {
@@ -803,6 +846,9 @@ mod tests {
         let expected = enc(&owned);
 
         let got = encode_cursor_reply(&enc(&envelope), batch_field, &blobs).unwrap();
+        // Its frame is the one a body encoded first has.
+        let framed = build_cursor_reply(7, 9, 2, &enc(&envelope), batch_field, blobs.clone());
+        assert_eq!(framed.unwrap(), build_op_msg_reply(7, 9, &got, 2));
         assert_eq!(
             got, expected,
             "spliced reply body must byte-match the owned reply"

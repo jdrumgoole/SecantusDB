@@ -1111,6 +1111,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 }
             }
             let sizing = secantus_core::sorter::Sizing {
+                made: None,
                 beside: None,
                 sizes: None,
                 source: secantus_core::sorter::SortSource::QueryLayer,
@@ -2104,7 +2105,7 @@ fn stream_find(
             crate::aggregate::budgets_of(ctx),
             doc.get_bool("allowDiskUse").unwrap_or(true),
         )),
-        keep_sort_input: false,
+        ..Default::default()
     };
     let mut stream = match near {
         Some(_) if wants_index_key => return Ok(None),

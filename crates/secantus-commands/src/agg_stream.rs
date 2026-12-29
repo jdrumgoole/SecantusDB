@@ -2073,6 +2073,7 @@ fn build_read(
             secantus_core::memlimit::budgets(),
             ask.command.get_bool("allowDiskUse").unwrap_or(true),
         )),
+        sort_rows_for: sbe.then_some(stages.as_slice()),
         ..Default::default()
     };
     let Some(mut source) =
@@ -5103,6 +5104,13 @@ impl AggStream {
         else {
             return Ok(());
         };
+        // Only the calls the stages make are taken from this run, which holds
+        // what it reads: over a collection the join itself does not hold,
+        // they are not counted.
+        if crate::aggregate::too_large_to_pool(storage, &self.db, &sub.from)? {
+            self.counted = false;
+            return Ok(());
+        }
         // The cache stage that replaces an uncorrelated sub-pipeline hands
         // over what the first run kept, then reports the end: a `getNext`,
         // and so a tick of the sub-pipeline's checker, for each.
@@ -5391,7 +5399,7 @@ impl AggStream {
                 } else {
                     std::mem::take(&mut read)
                 })?;
-                let (counted, _) = secantus_core::memlimit::captured(|| {
+                let counted = secantus_core::memlimit::rehearsed(|| {
                     blocking_ticks(
                         storage,
                         &self.db,
@@ -6605,7 +6613,7 @@ impl AggStream {
             return Ok(());
         }
         // Run to count calls, whose checks are not the pipeline's.
-        let (counted, _) = secantus_core::memlimit::captured(|| {
+        let counted = secantus_core::memlimit::rehearsed(|| {
             secantus_core::deadline::without_counting(|| {
                 blocking_ticks(
                     storage,
@@ -6651,7 +6659,7 @@ impl AggStream {
             command: self.command.clone(),
             budgets: self.budgets,
         };
-        self.large = Some(Box::new(Pipe::new(env, &self.stages, None)));
+        self.large = Some(Box::new(Pipe::new(env, &self.stages, None, None)));
         self.counted = false;
         self.read_extra.clear();
     }

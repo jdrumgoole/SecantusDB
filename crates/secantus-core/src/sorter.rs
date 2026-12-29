@@ -117,6 +117,9 @@ pub struct Sizing<'a> {
     /// (`memUsageForSorter`, [`crate::docstore`]): it stands for the
     /// document's and its overhead.
     pub sizes: Option<&'a [usize]>,
+    /// Beside `fields`, those the stages before the sort made, which its
+    /// documents carry too; `None`: they made the documents.
+    pub made: Option<&'a BTreeSet<String>>,
     /// An SBE sort whose row holds the whole document (`fields` is
     /// `None`): the top-level fields the stages after it ALSO read by name,
     /// each a slot of the row beside the document's (RM-615).
@@ -275,16 +278,20 @@ impl Drop for Run {
     }
 }
 
+/// [`Sizing::made`] of a sort whose documents are only what was read.
+pub static NOTHING_MADE: BTreeSet<String> = BTreeSet::new();
+
 /// The document as the sort keeps it: only the fields mongod's dependency
-/// analysis leaves it, and those a stage before it added.
+/// analysis leaves it, and those the stages before it made.
 fn kept<'d>(doc: &'d Document, sizing: &Sizing) -> std::borrow::Cow<'d, Document> {
-    if sizing.fields.is_none() {
+    let (Some(fields), Some(made)) = (sizing.fields, sizing.made) else {
         return std::borrow::Cow::Borrowed(doc);
-    }
+    };
     std::borrow::Cow::Owned(
         doc.iter()
             .filter(|(k, _)| {
-                sizing.fields.is_none_or(|f| f.contains(k.as_str()))
+                fields.contains(k.as_str())
+                    || made.contains(k.as_str())
                     || sizing.added.is_some_and(|a| a.contains(k.as_str()))
             })
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -530,7 +537,8 @@ pub fn std_sort_order(n: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<u
 /// leaves them, given as positions in the order they came: `cmp(a, b)`
 /// compares the items at positions `a` and `b` by their sort keys alone.
 /// A limit of one is `LimitOneSorter`'s, the first of the best; a larger
-/// one is `TopKSorter`'s heap ([`TopK`]), whose `std::make_heap`,
+/// one is `TopKSorter`'s heap ([`TopK`]) once it holds `k`, and the
+/// `std::sort` of a sort without a limit while it holds fewer. The heap's `std::make_heap`,
 /// `std::pop_heap`, `std::push_heap` and `std::sort_heap` leave equal keys
 /// where the build's C++ library puts them (RM-860).
 pub fn top_k_order(n: usize, k: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<usize> {
@@ -562,10 +570,10 @@ pub fn top_k_order(n: usize, k: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -
     }
     if data.len() == k {
         heap::sort(&mut data, &less);
+        data
     } else {
-        data.sort_by(|a, b| cmp(*a, *b));
+        std_sort_order(n, cmp)
     }
-    data
 }
 
 /// Write what `next` gives, sorted, as a run, counted as one spill.
@@ -919,27 +927,29 @@ impl<'a> TopK<'a> {
         }
     }
 
-    /// `TopKSorter::sort`: `std::sort_heap` over a heap of `k`, and
-    /// `std::stable_sort` over fewer, which still stand in arrival order.
+    /// `TopKSorter::sort`: `std::sort_heap` over a heap of `k`, and the
+    /// `std::sort` of a sort without a limit over fewer (mongod 8.2.11, 1000
+    /// documents of seven keys: limits of 300, 900 and 2000 under a budget
+    /// of 50 of them leave ties as no limit does, 2026-12-29).
     fn sort(&mut self) {
         let cmp = self.cmp;
-        if self.data.len() == self.k && self.heap.len() == self.k {
-            let data = &self.data;
+        let data = &self.data;
+        let order = if data.len() == self.k && self.heap.len() == self.k {
             heap::sort(&mut self.heap, &|a: &usize, b: &usize| {
                 cmp(&data[*a].0 .0, &data[*b].0 .0) == Ordering::Less
             });
-            let mut taken: Vec<Option<(Held, usize)>> = std::mem::take(&mut self.data)
-                .into_iter()
-                .map(Some)
-                .collect();
-            self.data = self
-                .heap
-                .iter()
-                .map(|&i| taken[i].take().expect("each slot once"))
-                .collect();
+            std::mem::take(&mut self.heap)
         } else {
-            self.data.sort_by(|(a, _), (b, _)| cmp(&a.0, &b.0));
-        }
+            std_sort_order(data.len(), &|a, b| cmp(&data[a].0 .0, &data[b].0 .0))
+        };
+        let mut taken: Vec<Option<(Held, usize)>> = std::mem::take(&mut self.data)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.data = order
+            .into_iter()
+            .map(|i| taken[i].take().expect("each slot once"))
+            .collect();
         self.heap.clear();
     }
 
@@ -1437,14 +1447,14 @@ pub struct IndexKeyMember<'a> {
 /// as [`blocking_sort`]'s are. `descending`: each sort field's direction.
 /// `limit`: the sort's own, which keeps that many (its top-k sorter).
 ///
-/// The caller orders the members itself; this answers only what the
-/// sorter counts and spills, into [`memlimit::report`].
+/// Answers each one's place in `members`, sorted; what the sorter counts
+/// and spills goes into [`memlimit::report`].
 pub fn sort_index_keys(
     members: Vec<IndexKeyMember>,
     descending: &[bool],
     budget: usize,
     limit: Option<usize>,
-) -> R<()> {
+) -> R<Vec<usize>> {
     let mut sizes = Vec::with_capacity(members.len());
     let mut items = Vec::with_capacity(members.len());
     for m in members {
@@ -1491,14 +1501,14 @@ pub fn owned_obj_size(doc: &Document) -> usize {
 /// PROJECTION_COVERED <- IXSCAN`, `type: "default"`), run for what it
 /// counts: each member its sort key and [`owned_obj_size`], held to
 /// `budget` and spilled, past it with disk use, as
-/// `WorkingSetMember::serialize` writes an `OWNED_OBJ` member. As
-/// [`sort_index_keys`], the caller orders the members itself.
+/// `WorkingSetMember::serialize` writes an `OWNED_OBJ` member. Answers what
+/// [`sort_index_keys`] does.
 pub fn sort_owned_objs(
     members: Vec<OwnedObjMember>,
     descending: &[bool],
     budget: usize,
     limit: Option<usize>,
-) -> R<()> {
+) -> R<Vec<usize>> {
     let mut sizes = Vec::with_capacity(members.len());
     let mut items = Vec::with_capacity(members.len());
     for m in members {
@@ -1539,15 +1549,15 @@ pub(crate) fn rid_obj_member(doc: &Document, rid: &crate::recordid::RecordId) ->
 /// and spilled, past it with disk use, as `WorkingSetMember::serialize`
 /// writes the member (RM-577). `docs`: each document with the RecordId it
 /// was read at, in the order they came; `spec` a plain sort pattern;
-/// `hidden` a field that stands for metadata, sorted by and not counted. As
-/// [`sort_index_keys`], the caller orders the documents itself.
+/// `hidden` a field that stands for metadata, sorted by and not counted.
+/// Answers what [`sort_index_keys`] does.
 pub fn sort_rid_objs(
     docs: Vec<(Document, crate::recordid::RecordId)>,
     spec: &Document,
     hidden: Option<&str>,
     budget: usize,
     limit: Option<usize>,
-) -> R<()> {
+) -> R<Vec<usize>> {
     let sort = crate::aggregate::sort_fields(&Bson::Document(spec.clone()))?;
     let descending: Vec<bool> = sort.iter().map(|(_, rev)| *rev).collect();
     let mut sizes = Vec::with_capacity(docs.len());
@@ -1564,14 +1574,15 @@ pub fn sort_rid_objs(
 }
 
 /// Run working-set members, each held as [`member_doc`] and counting its
-/// size in `sizes` beside its key, through a query-layer sorter.
+/// size in `sizes` beside its key, through a query-layer sorter; the place
+/// each held in `items`, in the order it leaves them.
 fn sort_members(
     items: Vec<(Vec<Bson>, Document)>,
     sizes: &[usize],
     descending: &[bool],
     budget: usize,
     limit: Option<usize>,
-) -> R<()> {
+) -> R<Vec<usize>> {
     let cmp = |a: &[Bson], b: &[Bson]| {
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
             let c = crate::order::cmp(x, y);
@@ -1587,6 +1598,7 @@ fn sort_members(
         Ordering::Equal
     };
     let sizing = Sizing {
+        made: None,
         beside: None,
         source: SortSource::Member,
         fields: None,
@@ -1594,8 +1606,8 @@ fn sort_members(
         added: None,
         sizes: Some(sizes),
     };
-    sort_items(items, &cmp, &sizing, limit)?;
-    Ok(())
+    let sorted = sort_items(items, &cmp, &sizing, limit)?;
+    Ok(sorted.into_iter().map(|(_, _, pos)| pos as usize).collect())
 }
 
 /// `docs` sorted by the `$sort` spec `spec`, held to the budget (see
@@ -1753,6 +1765,7 @@ mod tests {
     fn an_sbe_row_counts_a_missing_fields_slot() {
         let fields: BTreeSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
         let sizing = Sizing {
+            made: None,
             source: SortSource::Sbe,
             fields: Some(&fields),
             budget: 1 << 20,
@@ -1814,6 +1827,7 @@ mod tests {
     fn a_meta_sort_key_ties_or_draws() {
         let docs: Vec<Document> = (0..6).map(|i| doc! { "_id": i, "a": i % 2 }).collect();
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,
@@ -1861,6 +1875,7 @@ mod tests {
     fn a_spilled_sort_answers_the_keys_one_held_in_memory_does() {
         let whole = {
             let sizing = Sizing {
+                made: None,
                 beside: None,
                 sizes: None,
                 source: SortSource::QueryLayer,
@@ -1872,6 +1887,7 @@ mod tests {
         };
         memlimit::reset_report();
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,
@@ -1909,6 +1925,7 @@ mod tests {
     #[test]
     fn ties_come_in_the_order_the_builds_std_sort_leaves_them() {
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::Stored,
@@ -1982,6 +1999,7 @@ mod tests {
     fn each_document_keeps_its_place_through_a_spilled_sort() {
         let docs: Vec<Document> = items(300, 1000).into_iter().map(|(_, d)| d).collect();
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::Stored,
@@ -2014,6 +2032,7 @@ mod tests {
             })
             .collect();
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,
@@ -2045,6 +2064,7 @@ mod tests {
     /// spilledDataStorageSize)`.
     fn spilled(items: Vec<(Vec<Bson>, Document)>, budget: usize) -> (i64, i64, i64) {
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,
@@ -2089,7 +2109,7 @@ mod tests {
             let _off = memlimit::allow_disk_use(false);
             let (ran, report) =
                 memlimit::captured(|| sort_index_keys(members(n), &[false], budget, limit));
-            ran.map(|()| report.sort_total_data_size)
+            ran.map(|_| report.sort_total_data_size)
                 .map_err(|f| f.as_mongo().map(|(code, _)| code))
         };
         // Twelve members need the budget less one 136-byte file iterator;
@@ -2250,6 +2270,7 @@ mod tests {
         };
         let counted = |budget: usize, limit: Option<usize>| {
             let sizing = Sizing {
+                made: None,
                 beside: None,
                 sizes: None,
                 source: SortSource::Sbe,
@@ -2282,6 +2303,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::Sbe,
@@ -2324,6 +2346,7 @@ mod tests {
         // the ids [3, 0] for 2: the heap's `sort_heap` leaves the equal keys
         // so, on libstdc++ and libc++ alike (RM-860).
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,
@@ -2354,6 +2377,7 @@ mod tests {
         // of {_id: i, k: i, s: 20 + 5i x's}, each better than the last: the
         // bytes of the `n` kept, not of the `n` read first (RM-902).
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,
@@ -2386,6 +2410,7 @@ mod tests {
         // profile's `sortSpills`, `sortSpilledRecords` and
         // `sortTotalDataSizeBytes` (RM-399).
         let sizing = Sizing {
+            made: None,
             beside: None,
             sizes: None,
             source: SortSource::QueryLayer,

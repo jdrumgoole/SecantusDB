@@ -3962,6 +3962,9 @@ pub(crate) struct Counted {
     /// The plan's blocking sort was not run: `docs` and `rest` are what it
     /// takes in.
     pub unsorted: bool,
+    /// The projection the plan runs below its blocking sort, which sizes the
+    /// documents by what it leaves of them ([`super::stream::Projected`]).
+    pub project: Option<super::stream::Projected>,
 }
 
 /// A read mongod answers with a COUNT_SCAN (RM-494): a pipeline's query
@@ -4025,6 +4028,7 @@ pub(crate) fn count_scanned(
             sort_input: None,
             rest: None,
             unsorted: false,
+            project: None,
         },
         summary.join(", "),
     )))
@@ -4089,6 +4093,7 @@ pub(crate) fn find_counted(
             trial.cached.then_some(&plan),
         )?;
     }
+    let project = stream.projected_below_sort();
     let unsorted = large && stream.outgrows_sort(storage)?;
     let (all, ended) = if large {
         stream.read_held(storage)?
@@ -4103,7 +4108,29 @@ pub(crate) fn find_counted(
         sort_input: stream.take_sort_input(),
         rest: (!ended).then(|| Box::new(stream)),
         unsorted,
+        project,
     }))
+}
+
+/// The projection the plan of `ask` runs below its blocking sort, which then
+/// holds what it leaves of each document.
+pub(crate) fn projected_below_sort(
+    storage: &dyn Storage,
+    ask: &Ask,
+    projection: Option<&Document>,
+) -> Option<super::stream::Projected> {
+    let flags = StreamFlags {
+        sorts_documents: true,
+        ..Default::default()
+    };
+    let plan = stream_plan(storage, ask, 0, ask.limit, projection, false, flags).ok()??;
+    let opts = super::stream::Options {
+        collation: ask.collation,
+        ..Default::default()
+    };
+    super::stream::Stream::of_plan_with(&plan, ask.db, ask.coll, ask.filter, ask.vars, &opts)
+        .ok()??
+        .projected_below_sort()
 }
 
 /// Whether a `$near` hinted to a geo index is planned by mongod as a scan of

@@ -410,19 +410,12 @@ pub(crate) fn docs_to_bson(batch: Vec<Vec<u8>>) -> Result<Vec<Bson>, CommandErro
 /// Decode encoded documents into owned `Document`s (for handing to the
 /// `secantus-core` engines, e.g. the aggregation pipeline).
 pub(crate) fn decode_docs(batch: Vec<Vec<u8>>) -> Result<Vec<Document>, CommandError> {
-    batch
-        .into_iter()
-        .map(|b| {
-            secantus_core::deadline::check_memory()?;
-            secantus_core::bsondoc::from_bytes(b.as_slice()).map_err(|e| {
-                CommandError::new(
-                    1,
-                    "InternalError",
-                    format!("failed to decode document: {e}"),
-                )
-            })
-        })
-        .collect()
+    batch.into_iter().map(|b| decode_doc(&b)).collect()
+}
+
+pub(crate) fn decode_doc(blob: &[u8]) -> Result<Document, CommandError> {
+    secantus_core::deadline::check_memory()?;
+    secantus_core::bsondoc::from_bytes(blob).map_err(minimal_decode_err)
 }
 
 fn minimal_decode_err(e: impl std::fmt::Display) -> CommandError {

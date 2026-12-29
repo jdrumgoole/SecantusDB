@@ -440,16 +440,23 @@ pub fn apply_pipeline(
                 }
                 (Some(source), Some(input)) => {
                     order = stable(&docs)?;
-                    budgeted_sort_stage(
+                    let (merged, _) = budgeted_sort_stage(
                         input,
                         spec,
                         source,
                         plan.fields.as_ref(),
-                        None,
+                        (None, plan.made.as_ref()),
                         None,
                         limit,
                         plan.beside.as_ref(),
                     )?;
+                    // Merged from runs, documents that compare equal come in
+                    // the runs' order, not in the one the read left them.
+                    let spilled = memlimit::report().less(&before).sort_spills > 0;
+                    let hidden = |d: &Document| d.keys().any(|k| docstore::is_metadata(k));
+                    if spilled && stores.is_none() && !docs.first().is_some_and(hidden) {
+                        docs = merged;
+                    }
                     docs.truncate(limit.unwrap_or(usize::MAX));
                     docs
                 }
@@ -459,7 +466,7 @@ pub fn apply_pipeline(
                         spec,
                         source,
                         plan.fields.as_ref(),
-                        plan.added.as_ref(),
+                        (plan.added.as_ref(), plan.made.as_ref()),
                         sizes.as_deref(),
                         limit,
                         plan.beside.as_ref(),
@@ -564,7 +571,7 @@ pub fn apply_pipeline(
             || (name == "$match" && leading.is_none())
             || matches!(
                 name.as_str(),
-                "$unwind" | "$addFields" | "$set" | "$_secantusSetMetadata"
+                "$unwind" | "$addFields" | "$set" | "$redact" | "$_secantusSetMetadata"
             );
         let fresh =
             stores.is_none() && changes && (counts_storage(&pipeline[i + 1..]) || keeps_stores());
@@ -607,7 +614,8 @@ pub fn apply_pipeline(
             }
         }
         if let Some(st) = stores.take() {
-            let tracks = memlimit::tracks_reads(i) && matches!(name.as_str(), "$match" | "$unwind");
+            let tracks = memlimit::tracks_reads(i)
+                && matches!(name.as_str(), "$match" | "$unwind" | "$redact");
             let (out, kept, each) = stored_stage(name, spec, docs, st, vars, coll)?;
             if tracks {
                 memlimit::note_stage_reads(i, reads_of(&each));
@@ -964,6 +972,7 @@ fn window_sort_budget(
         Ordering::Equal
     };
     let sizing = crate::sorter::Sizing {
+        made: Some(&crate::sorter::NOTHING_MADE),
         beside: None,
         sizes,
         source,
@@ -1354,11 +1363,77 @@ fn stored_stage(
                 }
                 kept.extend(std::iter::repeat_n(s, one.len()));
             }
+            "$redact" => {
+                if !one.is_empty() {
+                    kept.extend(redacted_storage(&d, spec, &redact_vars(vars), s)?);
+                }
+            }
             _ => kept.extend(std::iter::repeat_n(s, one.len())),
         }
         out.extend(one);
     }
     Ok((out, kept, each))
+}
+
+/// The storage of what `$redact` makes of `doc`, stored as `s`: `s` itself,
+/// what the expression reads in its cache, for a document it keeps, and one
+/// built field by field for a document it descends into; `None` for one it
+/// prunes. Measured 8.2.11, 2026-12-29: `{_id, g, k, p}` of 136 bytes sorts
+/// as 248 kept by a constant, 369 kept by a test of `$g` and 497 descended
+/// into.
+fn redacted_storage(
+    doc: &Document,
+    spec: &Bson,
+    vars: &Vars,
+    mut s: docstore::Stored,
+) -> R<Option<docstore::Stored>> {
+    match redact_decide(doc, spec, vars)? {
+        Decision::Keep => {
+            let mut paths = Vec::new();
+            docstore::paths_read(spec, &mut paths);
+            for path in &paths {
+                s.read_path(doc, path);
+            }
+            Ok(Some(s))
+        }
+        Decision::Descend => {
+            let mut out = docstore::Stored::built();
+            out.copy_metadata_from(&s);
+            for (k, v) in doc.iter().filter(|(k, _)| !docstore::is_metadata(k)) {
+                if let Some(held) = redacted_held(v, spec, vars)? {
+                    out.add_field(k, held);
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What the value `$redact` makes of `v`, met in a document it descends
+/// into, holds beyond its own `Value`; `None`: it prunes `v`.
+fn redacted_held(v: &Bson, spec: &Bson, vars: &Vars) -> R<Option<usize>> {
+    match v {
+        Bson::Document(sub) => {
+            let read = docstore::Stored::read_whole(sub);
+            Ok(match redacted_storage(sub, spec, vars, read)? {
+                Some(s) if s.modified() => Some(s.approximate()),
+                // Kept as it was read, which its own BSON says.
+                Some(_) => Some(docstore::held(v)),
+                None => None,
+            })
+        }
+        Bson::Array(items) => {
+            let mut held = memlimit::RC_VECTOR;
+            for item in items {
+                if let Some(h) = redacted_held(item, spec, vars)? {
+                    held += memlimit::VALUE + h;
+                }
+            }
+            Ok(Some(held))
+        }
+        _ => Ok(Some(docstore::held(v))),
+    }
 }
 
 /// `expr` as `Expression::parseObject` leaves it before the optimizer folds
@@ -1717,6 +1792,7 @@ fn is_modelled(name: &str, spec: &Bson) -> bool {
         name,
         "$match"
             | "$unwind"
+            | "$redact"
             | "$addFields"
             | "$set"
             | "$unset"
@@ -2532,7 +2608,7 @@ pub fn runtime_error(
     }
     // mongod's wording for a `$switch` with no matching branch and no default.
     // `$bucket` is implemented over `$switch` inside mongod, so it reports the
-    // SAME sentence under a different code.
+    // SAME sentence.
     const NO_BRANCH: &str = concat!(
         "$switch could not find a matching branch for an input, ",
         "and no default was specified."
@@ -2552,7 +2628,8 @@ pub fn runtime_error(
         if let Some(spec) = d.get("$bucket") {
             let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
             if bucket_unmatched_fault(spec, &input, vars) {
-                return Some((7158303, NO_BRANCH.to_string(), false));
+                let code = crate::expressions::no_branch_code();
+                return Some((code, NO_BRANCH.to_string(), false));
             }
         }
         for key in ["$project", "$addFields", "$set"] {
@@ -3037,6 +3114,9 @@ pub(crate) struct SortPlan {
     pub fields: Option<std::collections::BTreeSet<String>>,
     /// The fields an `$addFields` / `$set` before it wrote.
     pub added: Option<std::collections::BTreeSet<String>>,
+    /// The fields a document it is given may have that are not in `fields`
+    /// and yet are its own: the stages before it made them. `None`: all.
+    pub made: Option<std::collections::BTreeSet<String>>,
     /// An SBE row of the whole document also holds the fields read by name
     /// beside it (RM-615).
     pub beside: Option<std::collections::BTreeSet<String>>,
@@ -3118,6 +3198,7 @@ impl SortPlan {
             added: (source == Some(SortSource::Modified) && !added.is_empty()).then_some(added),
             source,
             fields,
+            made: made_fields(before),
             beside,
             limit: limit_for_pushdown(after),
             first,
@@ -3141,6 +3222,55 @@ impl SortPlan {
     pub(crate) fn keys_documents(&self) -> bool {
         self.of_pipeline() && self.keys
     }
+}
+
+/// The top-level fields the stages of `pipeline` add to the documents they are
+/// given; `None` when one makes documents of its own (`$group`, `$project`).
+fn made_fields(pipeline: &[Bson]) -> Option<std::collections::BTreeSet<String>> {
+    let mut made = std::collections::BTreeSet::new();
+    let mut add = |path: &str| {
+        let top = path.trim_start_matches('$');
+        made.insert(top.split('.').next().unwrap_or(top).to_string());
+    };
+    for stage in pipeline {
+        let spec = stage.as_document().and_then(|d| d.values().next());
+        match (stage_name_of(stage), spec) {
+            (
+                "$match"
+                | "$sort"
+                | "$limit"
+                | "$skip"
+                | "$unset"
+                | "$redact"
+                | "$sample"
+                | crate::sbe::ENGINE_STAGE,
+                _,
+            ) => {}
+            ("$addFields" | "$set", Some(Bson::Document(spec))) => {
+                spec.keys().for_each(|k| add(k));
+            }
+            ("$setWindowFields", Some(Bson::Document(spec))) => {
+                let output = spec.get_document("output").ok()?;
+                output.keys().for_each(|k| add(k));
+            }
+            ("$unwind", Some(spec)) => {
+                if let Some(Bson::String(at)) =
+                    spec.as_document().and_then(|d| d.get("includeArrayIndex"))
+                {
+                    add(at);
+                }
+            }
+            ("$lookup" | "$graphLookup", Some(Bson::Document(spec))) => {
+                for name in ["as", "depthField"] {
+                    if let Ok(field) = spec.get_str(name) {
+                        add(field);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(made)
 }
 
 /// What the classic `$sort` by `spec` counts of the documents of an SBE
@@ -3324,12 +3454,16 @@ fn budgeted_sort_stage(
     spec: &Bson,
     source: crate::sorter::SortSource,
     fields: Option<&std::collections::BTreeSet<String>>,
-    added: Option<&std::collections::BTreeSet<String>>,
+    (added, made): (
+        Option<&std::collections::BTreeSet<String>>,
+        Option<&std::collections::BTreeSet<String>>,
+    ),
     sizes: Option<&[usize]>,
     limit: Option<usize>,
     beside: Option<&std::collections::BTreeSet<String>>,
 ) -> R<(Vec<Document>, Vec<usize>)> {
     let sizing = crate::sorter::Sizing {
+        made,
         beside,
         sizes,
         source,
@@ -4924,8 +5058,8 @@ mod redact_tests {
         .is_none());
 
         // $bucket with a value outside every boundary and no default. mongod
-        // implements $bucket over $switch, so it reports the $switch sentence
-        // under its own code.
+        // implements $bucket over $switch, so it reports the $switch sentence,
+        // in the classic engine under its code.
         let stages = vec![Bson::Document(
             doc! {"$bucket": {"groupBy": "$n", "boundaries": [0, 10]}},
         )];
@@ -4936,7 +5070,7 @@ mod redact_tests {
             None,
         )
         .expect("bucket should be named");
-        assert_eq!(code, 7158303);
+        assert_eq!(code, 40066);
         assert_eq!(msg, NO_MATCHING_BRANCH_MESSAGE);
         // In range, so nothing to name.
         assert!(runtime_error(
