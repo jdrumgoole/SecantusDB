@@ -739,7 +739,12 @@ pub fn key_of_value(v: &Bson) -> Bson {
         Bson::String(s) => Bson::String(s.trim_end_matches(' ').to_string()),
         Bson::Binary(b) if b.subtype == bson::spec::BinarySubtype::Vector => {
             let mut key = b.clone();
-            for e in key.bytes.get_mut(2..).unwrap_or_default().chunks_exact_mut(4) {
+            for e in key
+                .bytes
+                .get_mut(2..)
+                .unwrap_or_default()
+                .chunks_exact_mut(4)
+            {
                 if *e == [0, 0, 0, 0x80] {
                     e.fill(0);
                 }

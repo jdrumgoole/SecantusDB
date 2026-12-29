@@ -107,6 +107,13 @@ pub fn is_vector_type(ty: &str) -> bool {
     !ty.trim_end().ends_with("[]") && extension_type(ty) == Some(ExtensionType::Vector)
 }
 
+/// Whether `oid` is the installed type's or its array's.
+pub(crate) fn is_vector_oid(oid: i64) -> bool {
+    crate::user_type_name(oid)
+        .or_else(|| crate::user_type_name(oid - crate::USER_TYPE_ARRAY_OID_OFFSET))
+        .is_some_and(|key| is_vector_type(&key))
+}
+
 fn dims(data: &[u8]) -> usize {
     data.len() / ELEMENT
 }
@@ -872,9 +879,7 @@ impl ColumnDistance {
             return None;
         }
         let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
-        let column = |n: &pg_query::protobuf::Node| {
-            matches!(n.node.as_ref(), Some(N::ParamRef(p)) if p.number as usize == params.len() + 1)
-        };
+        let column = |n: &pg_query::protobuf::Node| matches!(n.node.as_ref(), Some(N::ParamRef(p)) if p.number as usize == params.len() + 1);
         // The distances are symmetric.
         let constant = match (column(l), column(r)) {
             (true, false) => r,
@@ -919,6 +924,11 @@ fn fixed_value(node: &pg_query::protobuf::Node, params: &[Bson]) -> Option<Bson>
         return None;
     }
     const_value(node, params).ok()
+}
+
+/// `vector_out` of an expression that is one vector for every row.
+pub(crate) fn fixed_text(node: &pg_query::protobuf::Node) -> Option<String> {
+    fixed_value(node, &[]).as_ref().and_then(data).map(text)
 }
 
 /// Whether the extension has a binary operator `op`.
@@ -1257,7 +1267,10 @@ fn accepts(from: &str, to: &str) -> Option<bool> {
     }
     let implicit = match to {
         "int4" => matches!(from, "int2"),
-        "float8[]" => matches!(from, "float4[]" | "int4[]" | "int8[]" | "int2[]" | "numeric[]"),
+        "float8[]" => matches!(
+            from,
+            "float4[]" | "int4[]" | "int8[]" | "int2[]" | "numeric[]"
+        ),
         "float4[]" => {
             is_vector_type(from) || matches!(from, "int4[]" | "int8[]" | "int2[]" | "numeric[]")
         }
@@ -1501,7 +1514,8 @@ mod tests {
         ] {
             assert_eq!(read(lit).as_deref(), Ok(out), "{lit}");
         }
-        let detail = |lit: &str, d: &str| format!("malformed vector literal: \"{lit}\"\nDetail: {d}");
+        let detail =
+            |lit: &str, d: &str| format!("malformed vector literal: \"{lit}\"\nDetail: {d}");
         for (lit, code, message) in [
             (
                 "[1,2,3",

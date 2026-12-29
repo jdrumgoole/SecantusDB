@@ -18,6 +18,7 @@ in and out with no I/O.
 | `secantus-admin` | The admin console, `secantus-mdb-admin`: a program of its own with its HTTP listener, token gate, page templates and static files. It is a client of the server over the wire protocol, as a driver is, and no part of the server; it links no storage. |
 | `secantus-auth` | SCRAM-SHA-256 (and SCRAM-SHA-1) mechanics, X509 name matching and role resolution. |
 | `secantus-core` | The pure operator engines: query matcher, update operators, projection, the aggregation pipeline and expression evaluator, sort keys, geo and collation. No I/O, no WiredTiger. |
+| `secantus-vector` | Vector distances (AVX2, AVX-512 and NEON, chosen at run time), as pgvector defines them. No I/O, no WiredTiger. |
 | `secantus-icu` | The ICU collator `mongod` links (ICU 57.1), so collation compares as `mongod` does. |
 | `secantus-storage` / `secantus-storage-adapter` | The WiredTiger-backed `Storage` (collections, documents, indexes, oplog and pre-image tables, transactions, backup and point-in-time recovery) and its adapter to the command layer. |
 | `secantus-wt` / `secantus-wiredtiger-sys` | Safe Rust bindings over the vendored WiredTiger C library (bindgen over its headers), and the build of WiredTiger itself (static, from `vendor/wiredtiger`). |
@@ -44,8 +45,8 @@ construct with a clean error rather than return a subtly different answer.
 | `secantus-pg` | The server: executor, catalogs, roles and authentication, TLS, and the `secantusd-pg` binary and `secantus_pg::PgServer` library. |
 
 The PostgreSQL server shares the storage layer with the MongoDB server. From
-`secantus-core` it borrows only the filter matcher and BSON ordering; its
-expression evaluation, joins, aggregates and functions are its own.
+`secantus-core` it borrows only the filter matcher and BSON ordering, and from
+`secantus-vector` the vector distances; its expression evaluation, joins, aggregates and functions are its own.
 
 ## Storage
 

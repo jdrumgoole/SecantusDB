@@ -629,11 +629,7 @@ impl PgHandler {
             for row in rows {
                 if let [Bson::String(index), Bson::String(schema)] = row.as_slice() {
                     let quoted = secantus_pgplan::scalar::quote_identifier;
-                    self.internal_sql(&format!(
-                        "DROP INDEX {}.{}",
-                        quoted(schema),
-                        quoted(index)
-                    ))?;
+                    self.internal_sql(&format!("DROP INDEX {}.{}", quoted(schema), quoted(index)))?;
                 }
             }
         }

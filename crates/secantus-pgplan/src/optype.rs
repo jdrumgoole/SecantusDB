@@ -1094,7 +1094,11 @@ fn check_vector_operator(
     // `OPERATOR(schema.op)` names one off the search path.
     if e.name.len() < 2 && !crate::vector::visible() {
         set_error_location(location);
-        return Err(crate::vector::no_such_operator(op, lt.as_deref(), rt.as_deref()));
+        return Err(crate::vector::no_such_operator(
+            op,
+            lt.as_deref(),
+            rt.as_deref(),
+        ));
     }
     crate::vector::check_operator(op, lt.as_deref(), rt.as_deref())
         .inspect_err(|_| set_error_location(location))?;
@@ -1130,6 +1134,32 @@ fn check_vector_call(f: &pg_query::protobuf::FuncCall, scope: &Scope) -> Result<
                 display_type(&t)
             )));
         }
+    }
+    // The extension's aggregates, which share their names with
+    // `pg_catalog`'s: by the schema the call names or the path reaches.
+    if let ("avg" | "sum", [arg]) = (name.as_str(), f.args.as_slice()) {
+        let Some(t) = vector_operand_type(arg, scope) else {
+            return Ok(());
+        };
+        let schema = match f.funcname.as_slice() {
+            [.., s, _] => match s.node.as_ref() {
+                Some(N::String(s)) => Some(s.sval.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let home = crate::extension_schema("vector");
+        let found = match (&schema, crate::vector::is_vector_type(&t)) {
+            (Some(s), true) => home.as_ref() == Some(s),
+            (Some(s), false) => t.is_empty() || home.as_ref() != Some(s),
+            (None, vector) => !vector || crate::vector::visible(),
+        };
+        if found {
+            return Ok(());
+        }
+        set_error_location(f.location);
+        let shown = schema.map_or(name.clone(), |s| format!("{s}.{name}"));
+        return Err(crate::vector::no_such_function(&shown, &[t]));
     }
     if !crate::vector::is_function(&name) {
         return Ok(());
@@ -1549,10 +1579,9 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
     if crate::vector::in_use() {
         let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
         match (kind, r.and_then(|n| n.node.as_ref())) {
-            (
-                Some(K::AexprOp | K::AexprDistinct | K::AexprNotDistinct | K::AexprNullif),
-                _,
-            ) => check_vector_operator(&op, l, r, e, scope)?,
+            (Some(K::AexprOp | K::AexprDistinct | K::AexprNotDistinct | K::AexprNullif), _) => {
+                check_vector_operator(&op, l, r, e, scope)?
+            }
             (Some(K::AexprIn), Some(N::List(items))) => {
                 for (i, item) in items.items.iter().enumerate() {
                     if i % 1024 == 1023 {

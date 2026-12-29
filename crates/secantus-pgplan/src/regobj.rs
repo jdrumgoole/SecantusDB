@@ -404,15 +404,18 @@ pub fn text(kind: &str, oid: i64) -> String {
             }),
         // `regoperout`: the bare name when it alone finds this operator,
         // else qualified (`551::regoper` is `pg_catalog.+`).
-        "regoper" => builtin_operators().iter().find(|o| o.0 == oid).map(|o| {
-            let unique = builtin_operators().iter().filter(|x| x.1 == o.1).count() == 1;
-            if unique {
-                o.1.to_string()
-            } else {
-                format!("pg_catalog.{}", o.1)
-            }
-        })
-        .or_else(|| extension_operator(|o| (o.oid == oid).then(|| o.shown_name()))),
+        "regoper" => builtin_operators()
+            .iter()
+            .find(|o| o.0 == oid)
+            .map(|o| {
+                let unique = builtin_operators().iter().filter(|x| x.1 == o.1).count() == 1;
+                if unique {
+                    o.1.to_string()
+                } else {
+                    format!("pg_catalog.{}", o.1)
+                }
+            })
+            .or_else(|| extension_operator(|o| (o.oid == oid).then(|| o.shown_name()))),
         "regoperator" => builtin_operators()
             .iter()
             .find(|o| o.0 == oid)

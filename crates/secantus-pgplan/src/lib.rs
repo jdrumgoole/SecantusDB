@@ -5027,6 +5027,9 @@ fn refuse_qualified_builtins(node: &N) -> Result<()> {
         if *schema == "pg_catalog"
             || is_pg_temp_schema(schema)
             || !funcsig::is_builtin_function_name(name)
+            // `avg` and `sum` of a vector: `check_vector_call`.
+            || (matches!(*name, "avg" | "sum")
+                && extension_schema("vector").as_deref() == Some(*schema))
         {
             continue;
         }
@@ -11047,9 +11050,8 @@ pub fn plpgsql_assigns_via_io(source: &str, target: &str) -> bool {
     }
     let of_vector = [&s, &t].map(|n| vector::is_vector_type(n.trim_end_matches("[]")));
     if of_vector != [false, false] {
-        let text = pgtypes::oid_of_name(&s).is_some_and(|o| {
-            matches!(funcsig::category_of_oid(o), Some('S' | 'P' | 'X') | None)
-        });
+        let text = pgtypes::oid_of_name(&s)
+            .is_some_and(|o| matches!(funcsig::category_of_oid(o), Some('S' | 'P' | 'X') | None));
         return !text && !assignment_pathway(&s, &t);
     }
     let (Some(so), Some(to)) = (pgtypes::oid_of_name(&s), pgtypes::oid_of_name(&t)) else {
@@ -37368,6 +37370,16 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
             return t;
         }
     }
+    // The `vector` extension's functions, as declared.
+    if let Some(N::FuncCall(f)) = node.node.as_ref() {
+        if let Some(t) = func_name(f)
+            .filter(|n| !correlated::user_function_named(n))
+            .as_deref()
+            .and_then(vector::result_type)
+        {
+            return t.to_string();
+        }
+    }
     // `pg_trgm`: its functions and operators answer `real` (and `text[]`,
     // `boolean`), which a value alone -- a double -- does not say.
     match node.node.as_ref() {
@@ -53815,9 +53827,7 @@ fn const_value_inner(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result
                 let target = tc.type_name.as_ref().map(type_name_of).unwrap_or_default();
                 let element = target.trim_end_matches("[]");
                 // `vector_in`'s errors; the modifier's cast comes after.
-                if vector::is_vector_type(element)
-                    && !e.to_string().starts_with("expected ")
-                {
+                if vector::is_vector_type(element) && !e.to_string().starts_with("expected ") {
                     set_error_location(at);
                 }
                 // `jsonpath_in` quotes none of its input either, and every

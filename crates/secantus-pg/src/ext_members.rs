@@ -512,12 +512,35 @@ impl PgHandler {
     pub(crate) fn extension_procs(&self) -> Vec<(String, i64, String)> {
         let mut out = Vec::new();
         for d in self.catalog_docs(COLLECTION) {
+            // Its own types' names, as they are visible: `ex.vector`.
+            let schema = d.get_str("schema").unwrap_or("public");
+            let shown = |arg: &str| {
+                let own = d.get_str("_id").is_ok_and(|n| n == arg)
+                    || d.get_array("types").is_ok_and(|types| {
+                        types.iter().any(|t| {
+                            t.as_array()
+                                .and_then(|t| t.first()?.as_str())
+                                .is_some_and(|n| n == arg)
+                        })
+                    });
+                match own {
+                    true => self.display_type_name(&Self::type_resolution(schema, arg)),
+                    false => arg.to_string(),
+                }
+            };
             for p in d.get_array("procs").map(|a| a.to_vec()).unwrap_or_default() {
                 let Bson::Array(f) = p else { continue };
                 if let (Some(Bson::String(n)), Some(o), Some(Bson::String(a))) =
                     (f.first(), f.get(1).and_then(crate::bson_i64), f.get(2))
                 {
-                    out.push((n.clone(), o, a.clone()));
+                    let args: Vec<String> = a
+                        .split(',')
+                        .map(|a| match a.strip_suffix("[]") {
+                            Some(e) => format!("{}[]", shown(e)),
+                            None => shown(a),
+                        })
+                        .collect();
+                    out.push((n.clone(), o, args.join(",")));
                 }
             }
         }

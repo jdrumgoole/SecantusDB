@@ -389,7 +389,7 @@ fn display_type(t: &str) -> String {
     match t {
         "bpchar" => "bpchar".into(),
         "bpchar[]" => "bpchar[]".into(),
-        other => crate::display_type(other),
+        other => crate::format_type_be(other),
     }
 }
 
@@ -1911,6 +1911,14 @@ impl<'a> Printer<'a> {
     }
 
     fn expr(&mut self, n: &Node) -> Option<()> {
+        // A vector no row changes is one constant in a plan.
+        if self.fold_consts && crate::vector::in_use() {
+            if let Some(text) = crate::vector::fixed_text(n) {
+                let label = display_type(crate::vector::type_ref());
+                self.buf.push_str(&format!("'{text}'::{label}"));
+                return Some(());
+            }
+        }
         match n.node.as_ref()? {
             N::ColumnRef(c) => {
                 // A whole-row Var prints qualified even where columns do not.

@@ -599,15 +599,13 @@ impl PgHandler {
                 sorting = true;
                 for d in ordered.drain()? {
                     let n = stream_join::doc_bytes(&d);
-                    out.push(d, n)
-                        .map_err(crate::external_sort::error)?;
+                    out.push(d, n).map_err(crate::external_sort::error)?;
                 }
             }
             for d in docs {
                 if sorting {
                     let n = stream_join::doc_bytes(&d);
-                    out.push(d, n)
-                        .map_err(crate::external_sort::error)?;
+                    out.push(d, n).map_err(crate::external_sort::error)?;
                 } else {
                     ordered.push(&d)?;
                 }
@@ -637,9 +635,7 @@ impl PgHandler {
             .map_err(crate::external_sort::error)?;
         loop {
             self.check_cancel()?;
-            let mut docs = sorted
-                .next_batch()
-                .map_err(crate::external_sort::error)?;
+            let mut docs = sorted.next_batch().map_err(crate::external_sort::error)?;
             if docs.is_empty() {
                 return Ok(());
             }

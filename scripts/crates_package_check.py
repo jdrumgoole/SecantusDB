@@ -47,6 +47,7 @@ MDB_ORDER = (
     "secantus-wt",
     "secantus-icu",
     "secantus-core",
+    "secantus-vector",
     "secantus-auth",
     "secantus-wire",
     "secantus-commands",
@@ -73,6 +74,7 @@ PG_NEEDS = (
     "secantus-wt",
     "secantus-icu",
     "secantus-core",
+    "secantus-vector",
     "secantus-auth",
     "secantus-storage",
 )

@@ -420,12 +420,9 @@ impl PgHandler {
             if let Some(e) = failed {
                 return Err(e);
             }
-            let mut sorted =
-                sorted.map_err(crate::external_sort::error)?;
+            let mut sorted = sorted.map_err(crate::external_sort::error)?;
             loop {
-                let docs = sorted
-                    .next_batch()
-                    .map_err(crate::external_sort::error)?;
+                let docs = sorted.next_batch().map_err(crate::external_sort::error)?;
                 if docs.is_empty() {
                     return Ok(());
                 }
@@ -1470,8 +1467,7 @@ impl PgHandler {
                         .collect(),
                     None => d,
                 };
-                runs.push(d, bytes)
-                    .map_err(crate::external_sort::error)?;
+                runs.push(d, bytes).map_err(crate::external_sort::error)?;
                 pushed += 1;
             }
             // Without an ORDER BY the first OFFSET + LIMIT rows are the

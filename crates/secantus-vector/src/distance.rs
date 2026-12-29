@@ -228,10 +228,7 @@ mod avx2 {
                     if i < n {
                         s1 = step(s1, load_tail(a, i, n - i), load_tail(b, i, n - i));
                     }
-                    total(_mm256_add_ps(
-                        _mm256_add_ps(s0, s1),
-                        _mm256_add_ps(s2, s3),
-                    ))
+                    total(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)))
                 }
             }
         };

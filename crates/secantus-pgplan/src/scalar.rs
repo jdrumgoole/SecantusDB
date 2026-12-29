@@ -2371,7 +2371,7 @@ pub(crate) fn format_type_oid(oid: i64, typmod: Option<i32>) -> String {
         }
         // `printTypmod` of a type with no `typmodout`: `vector(3)[]`.
         return match typmod.filter(|m| *m >= 0) {
-            Some(m) if crate::vector::is_vector_type(text.trim_end_matches("[]")) => {
+            Some(m) if crate::vector::is_vector_oid(oid) => {
                 let element = text.trim_end_matches("[]");
                 format!("{element}({m}){}", &text[element.len()..])
             }

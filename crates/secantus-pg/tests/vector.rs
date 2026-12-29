@@ -37,8 +37,9 @@ async fn transcript(client: &Client, sql: &str) -> String {
                     let SimpleQueryMessage::Row(row) = m else {
                         continue;
                     };
-                    let cells: Vec<&str> =
-                        (0..row.len()).map(|i| row.get(i).unwrap_or("NULL")).collect();
+                    let cells: Vec<&str> = (0..row.len())
+                        .map(|i| row.get(i).unwrap_or("NULL"))
+                        .collect();
                     out.push_str(&format!("  {}\n", cells.join(" | ")));
                 }
             }
@@ -117,7 +118,10 @@ impl ToSql for Vector {
 
 impl<'a> FromSql<'a> for Vector {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Boxed> {
-        assert_eq!(raw[..4], [&((raw.len() / 4 - 1) as i16).to_be_bytes()[..], &[0, 0]].concat());
+        assert_eq!(
+            raw[..4],
+            [&((raw.len() / 4 - 1) as i16).to_be_bytes()[..], &[0, 0]].concat()
+        );
         Ok(Vector(
             raw[4..]
                 .chunks_exact(4)
@@ -146,16 +150,25 @@ fn it_binds_and_returns_binary_vectors() {
         .await
         .expect("create");
         let put = "insert into t values ($1, $2, $3)";
-        for (id, x) in [(1, [1.0, 2.0, 3.0]), (2, [3.0, 4.0, 0.5]), (3, [-1.0, 0.0, 9.0])] {
+        for (id, x) in [
+            (1, [1.0, 2.0, 3.0]),
+            (2, [3.0, 4.0, 0.5]),
+            (3, [-1.0, 0.0, 9.0]),
+        ] {
             let list = vec![v(&x), v(&[1.5])];
             c.execute(put, &[&id, &v(&x), &list]).await.expect("insert");
         }
         let rows = c
-            .query("select id, v, a from t order by v <-> $1 limit 2", &[&v(&[3.0, 4.0, 0.0])])
+            .query(
+                "select id, v, a from t order by v <-> $1 limit 2",
+                &[&v(&[3.0, 4.0, 0.0])],
+            )
             .await
             .expect("search");
-        let got: Vec<(i32, Vector, Vec<Vector>)> =
-            rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+        let got: Vec<(i32, Vector, Vec<Vector>)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
         assert_eq!(
             got,
             [
@@ -164,7 +177,10 @@ fn it_binds_and_returns_binary_vectors() {
             ]
         );
         let grouped = c
-            .query("select id % 2, avg(v), sum(v) from t group by 1 order by 1", &[])
+            .query(
+                "select id % 2, avg(v), sum(v) from t group by 1 order by 1",
+                &[],
+            )
             .await
             .expect("aggregate");
         assert_eq!(grouped[1].get::<_, Vector>(1), v(&[0.0, 1.0, 6.0]));
@@ -183,8 +199,16 @@ fn it_binds_and_returns_binary_vectors() {
         for (x, code, message) in [
             (v(&[1.0, 2.0]), "22000", "expected 3 dimensions, not 2"),
             (v(&[]), "22000", "vector must have at least 1 dimension"),
-            (v(&[1.0, f32::NAN, 1.0]), "22000", "NaN not allowed in vector"),
-            (v(&[1.0, f32::INFINITY, 1.0]), "22000", "infinite value not allowed in vector"),
+            (
+                v(&[1.0, f32::NAN, 1.0]),
+                "22000",
+                "NaN not allowed in vector",
+            ),
+            (
+                v(&[1.0, f32::INFINITY, 1.0]),
+                "22000",
+                "infinite value not allowed in vector",
+            ),
         ] {
             assert_eq!(refused(x).await, (code.to_string(), message.to_string()));
         }
@@ -207,7 +231,10 @@ fn it_copies_in_both_formats() {
             .iter()
             .map(|c| c.type_().clone())
             .collect();
-        let sink = c.copy_in("copy t from stdin (format binary)").await.expect("copy in");
+        let sink = c
+            .copy_in("copy t from stdin (format binary)")
+            .await
+            .expect("copy in");
         let writer = BinaryCopyInWriter::new(sink, &types);
         pin_mut!(writer);
         for i in 0..100 {
@@ -223,9 +250,14 @@ fn it_copies_in_both_formats() {
             .expect("rows");
         assert_eq!(sink.finish().await.expect("finish"), 2);
 
-        let out = c.copy_out("copy t to stdout (format binary)").await.expect("copy out");
-        let rows: Vec<_> =
-            BinaryCopyOutStream::new(out, &types).try_collect().await.expect("rows out");
+        let out = c
+            .copy_out("copy t to stdout (format binary)")
+            .await
+            .expect("copy out");
+        let rows: Vec<_> = BinaryCopyOutStream::new(out, &types)
+            .try_collect()
+            .await
+            .expect("rows out");
         assert_eq!(rows.len(), 102);
         for (i, r) in rows.iter().enumerate().take(101) {
             assert_eq!(r.get::<Vector>(1), v(&[i as f32, 0.25]));
@@ -258,14 +290,26 @@ fn a_large_sort_orders_vectors_and_refuses_mixed_dimensions() {
         )
         .await
         .expect("create");
-        let ordered = c.query("select v from t order by v", &[]).await.expect("sorted");
+        let ordered = c
+            .query("select v from t order by v", &[])
+            .await
+            .expect("sorted");
         let first: Vec<f32> = ordered.iter().map(|r| r.get::<_, Vector>(0).0[0]).collect();
         assert_eq!(first, (0..20000).map(|i| i as f32).collect::<Vec<_>>());
-        c.batch_execute("insert into t values (20000, '[1]')").await.expect("insert");
-        let e = c.query("select v from t order by v", &[]).await.expect_err("mixed");
+        c.batch_execute("insert into t values (20000, '[1]')")
+            .await
+            .expect("insert");
+        let e = c
+            .query("select v from t order by v", &[])
+            .await
+            .expect_err("mixed");
         let db = e.as_db_error().expect("a server error");
         assert_eq!(db.code().code(), "22000");
-        assert!(db.message().starts_with("different vector dimensions "), "{}", db.message());
+        assert!(
+            db.message().starts_with("different vector dimensions "),
+            "{}",
+            db.message()
+        );
     });
 }
 
@@ -273,7 +317,12 @@ fn a_large_sort_orders_vectors_and_refuses_mixed_dimensions() {
 fn the_extension_and_its_vectors_survive_a_restart() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let rt = Runtime::new().expect("runtime");
-    let start = || PgServer::builder().storage_path(dir.path()).start().expect("start");
+    let start = || {
+        PgServer::builder()
+            .storage_path(dir.path())
+            .start()
+            .expect("start")
+    };
     {
         let server = start();
         rt.block_on(async {
@@ -290,10 +339,16 @@ fn the_extension_and_its_vectors_survive_a_restart() {
     rt.block_on(async {
         let c = connect(&server.dsn()).await;
         let row = c
-            .query_one("select id, v from t order by v <=> $1 limit 1", &[&v(&[1.0, 2.0])])
+            .query_one(
+                "select id, v from t order by v <=> $1 limit 1",
+                &[&v(&[1.0, 2.0])],
+            )
             .await
             .expect("search");
-        assert_eq!((row.get::<_, i32>(0), row.get::<_, Vector>(1)), (1, v(&[1.0, 2.0])));
+        assert_eq!(
+            (row.get::<_, i32>(0), row.get::<_, Vector>(1)),
+            (1, v(&[1.0, 2.0]))
+        );
         let e = c
             .execute("insert into t values (3, '[3,4]')", &[])
             .await

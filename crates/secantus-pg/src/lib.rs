@@ -34104,8 +34104,7 @@ impl PgHandler {
                     .iter()
                     .map(|c| secantus_pgplan::scalar::quote_identifier(c))
                     .collect();
-                let exprs: Vec<String> =
-                    uq.columns.iter().map(|c| column_key(def, c)).collect();
+                let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
                 let field = Self::expression_index_field(&uq.name);
                 let mut options = bson::doc! {
                     "unique": true,
@@ -51521,15 +51520,15 @@ impl PgHandler {
                         let pg_type = internal_type_name(f.datatype())
                             .or_else(|| self.user_type_name_for_oid(f.datatype().oid()))
                             .ok_or_else(|| {
-                            PgWireError::UserError(Box::new(ErrorInfo::new(
-                                "ERROR".into(),
-                                "0A000".into(), // feature_not_supported
-                                format!(
+                                PgWireError::UserError(Box::new(ErrorInfo::new(
+                                    "ERROR".into(),
+                                    "0A000".into(), // feature_not_supported
+                                    format!(
                                     "CREATE TABLE AS over a column of type {} is not supported yet",
                                     f.datatype().name()
                                 ),
-                            )))
-                        })?;
+                                )))
+                            })?;
                         // The query's own modifier (`exprTypmod`): `2.5::numeric(5,2)`
                         // makes a `numeric(5,2)` column, as `intorel_startup`
                         // copies the query's tuple descriptor (RP-489).
@@ -68213,8 +68212,7 @@ fn decode_parameter(
             // declared element type is handed down.
             Some(_) if ty.and_then(extension_of_type).is_some() => {
                 let ext = ty.and_then(extension_of_type).expect("checked");
-                extension_from_binary(ext, bytes)
-                    .map_err(|e| PgHandler::err(&e))
+                extension_from_binary(ext, bytes).map_err(|e| PgHandler::err(&e))
             }
             Some(_) if ty.and_then(extension_element_of_array).is_some() => {
                 let inner = match ty.map(Type::kind) {
@@ -72131,9 +72129,7 @@ impl PgHandler {
             let docs = small.into_iter().map(|(d, _)| d).collect();
             return Ok(Some(Bounded::Small(docs)));
         };
-        let mut sorted = runs
-            .finish(0, None, None)
-            .map_err(external_sort::error)?;
+        let mut sorted = runs.finish(0, None, None).map_err(external_sort::error)?;
         let mut groups: Vec<(Vec<Option<Bson>>, Vec<Bson>)> = Vec::new();
         // (the group's key, its identity)
         #[allow(clippy::type_complexity)]
@@ -72170,9 +72166,7 @@ impl PgHandler {
         };
         loop {
             self.check_cancel()?;
-            let row = sorted
-                .next_row()
-                .map_err(crate::external_sort::error)?;
+            let row = sorted.next_row().map_err(crate::external_sort::error)?;
             let Some(mut d) = row else { break };
             for i in 0..agg.group_by.len() {
                 d.remove(format!("__grpk{i}"));

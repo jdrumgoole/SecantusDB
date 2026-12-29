@@ -3305,7 +3305,9 @@ pub(crate) fn call_user_function(
     let unread = |a: &Bson, ty: &str| {
         matches!(a, Bson::String(_))
             && (crate::vector::is_vector_type(ty)
-                || ty.strip_suffix("[]").is_some_and(crate::vector::is_vector_type))
+                || ty
+                    .strip_suffix("[]")
+                    .is_some_and(crate::vector::is_vector_type))
     };
     let args = if args.iter().zip(&u.arg_types).any(|(a, ty)| unread(a, ty)) {
         read = args
