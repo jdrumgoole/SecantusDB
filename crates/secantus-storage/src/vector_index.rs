@@ -16,7 +16,8 @@
 //! | `2 id layer` | its neighbours' ids at that layer |
 //!
 //! Nothing is read when a store opens. A search reads the first row, then
-//! the nodes it walks.
+//! the nodes it walks, and keeps those it read for the next
+//! ([`crate::graph_cache`]).
 //!
 //! # Transactions
 //!
@@ -49,6 +50,7 @@ pub use secantus_vector::hnsw::{Metric, DEFAULT_EF_SEARCH};
 use secantus_wt::{Cursor, Session};
 
 use super::*;
+use crate::graph_cache::{Budget, Change, Kept, Nodes};
 
 /// The catalog option that makes an index a vector index.
 pub const VECTOR_OPT: &str = "vectorIndex";
@@ -518,6 +520,19 @@ impl Table {
         Ok(Meta::default())
     }
 
+    fn put_list(&self, change: &Change, id: NodeId, layer: usize, list: &[NodeId]) -> Result<()> {
+        change.forget(id, layer);
+        put(&self.lists, &list_key(id, layer), &list_value(list))
+    }
+
+    fn remove_list(&self, change: &Change, id: NodeId, layer: usize) -> Result<()> {
+        change.forget(id, layer);
+        if find(&self.lists, &list_key(id, layer))? {
+            self.lists.remove()?;
+        }
+        Ok(())
+    }
+
     fn enter(&self, entry: Option<Entry>) -> Result<()> {
         let meta = Meta {
             entry,
@@ -530,6 +545,14 @@ impl Table {
     fn ids(&self) -> Result<u64> {
         let of = |kind| Ok::<u64, StorageError>(self.last_id(kind)?.map_or(0, |id| id - kind + 1));
         Ok(of(0)? + of(BASE)?)
+    }
+
+    /// The ids after the highest of each kind.
+    fn next_ids(&self) -> Result<[NodeId; 2]> {
+        Ok([
+            self.last_id(0)?.map_or(0, |id| id + 1),
+            self.last_id(BASE)?.map_or(BASE, |id| id + 1),
+        ])
     }
 
     fn list(&self, id: NodeId, layer: usize) -> Result<Vec<NodeId>> {
@@ -554,6 +577,40 @@ impl Table {
         self.nodes
             .with_value_u(|v| NodeCopy::read(id, v))?
             .map(Some)
+    }
+
+    /// Call `visit` with each of `nodes` at the positions `at` that there is.
+    fn read_nodes(
+        &self,
+        nodes: &[NodeId],
+        at: &mut [usize],
+        mut visit: impl FnMut(usize, NodeRow<'_>),
+    ) -> Result<()> {
+        // In key order: a node on the page of the one before it is found
+        // there.
+        at.sort_unstable_by_key(|i| nodes[*i]);
+        for i in at {
+            if !find(&self.nodes, &node_key(nodes[*i]))? {
+                continue;
+            }
+            let seen = self.nodes.with_value_u(|v| {
+                let n = NodeRow::read(v).filter(|n| n.vector.len() == self.width)?;
+                visit(*i, n);
+                Some(())
+            })?;
+            seen.ok_or_else(|| damaged("a node has another width"))?;
+        }
+        Ok(())
+    }
+
+    /// The rows a node stands for, none for one there is not.
+    fn rows(&self, id: NodeId) -> Result<Vec<i64>> {
+        if !find(&self.nodes, &node_key(id))? {
+            return Ok(Vec::new());
+        }
+        self.nodes
+            .with_value_u(|v| NodeRow::read(v).map(|n| n.row_ids()))?
+            .ok_or_else(|| damaged("a node is too short"))
     }
 
     /// The last id a table holds of the nodes with ids below `end`, and of
@@ -594,29 +651,107 @@ impl Graph for Table {
         nodes: &[NodeId],
         mut visit: impl FnMut(usize, Neighbour<'_>),
     ) -> Result<()> {
-        // In key order: a node on the page of the one before it is found
-        // there.
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        order.sort_unstable_by_key(|i| nodes[*i]);
-        for i in order {
-            if !find(&self.nodes, &node_key(nodes[i]))? {
-                continue;
+        let mut all: Vec<usize> = (0..nodes.len()).collect();
+        self.read_nodes(nodes, &mut all, |i, n| {
+            visit(
+                i,
+                Neighbour {
+                    level: n.level,
+                    live: !n.rows.is_empty(),
+                    vector: n.vector,
+                },
+            );
+        })
+    }
+}
+
+/// A graph as a search reads it: what is kept of it, and its table for the
+/// rest, which it then keeps.
+struct Walk<'a> {
+    table: &'a Table,
+    m: usize,
+    kept: &'a Kept,
+    nodes: &'a Nodes,
+    /// [`Kept::since`], from before the table's snapshot.
+    since: Option<u64>,
+    found: Vec<(usize, usize, &'a [u8])>,
+    missing: Vec<usize>,
+}
+
+impl Walk<'_> {
+    /// The rows a node stands for, none for one there is not.
+    fn rows(&self, id: NodeId, out: &mut Vec<i64>) -> Result<()> {
+        out.clear();
+        if !self.nodes.rows(id, out) {
+            out.extend(self.table.rows(id)?);
+            if let Some(since) = self.since {
+                self.kept.keep_rows(self.nodes, since, id, out);
             }
-            let seen = self.nodes.with_value_u(|v| {
-                let n = NodeRow::read(v).filter(|n| n.vector.len() == self.width)?;
-                visit(
-                    i,
-                    Neighbour {
-                        level: n.level,
-                        live: !n.rows.is_empty(),
-                        vector: n.vector,
-                    },
-                );
-                Some(())
-            })?;
-            seen.ok_or_else(|| damaged("a node has another width"))?;
         }
         Ok(())
+    }
+}
+
+impl Graph for Walk<'_> {
+    type Error = StorageError;
+
+    fn neighbors(&mut self, node: NodeId, layer: usize, out: &mut Vec<NodeId>) -> Result<()> {
+        if self.nodes.list(node, layer, out) {
+            return Ok(());
+        }
+        let from = out.len();
+        self.table.read_list(node, layer, out)?;
+        if let Some(since) = self.since {
+            let (at, room) = ((node, layer), layer_m(self.m, layer));
+            self.kept
+                .keep_list(self.nodes, since, at, &out[from..], room);
+        }
+        Ok(())
+    }
+
+    fn elements(
+        &mut self,
+        nodes: &[NodeId],
+        mut visit: impl FnMut(usize, Neighbour<'_>),
+    ) -> Result<()> {
+        self.found.clear();
+        self.missing.clear();
+        // Every vector is asked for before the first is waited for.
+        for (i, id) in nodes.iter().enumerate() {
+            match self.nodes.node(*id) {
+                Some((level, vector)) => {
+                    prefetch(vector);
+                    self.found.push((i, level, vector));
+                }
+                None => self.missing.push(i),
+            }
+        }
+        for (i, level, vector) in &self.found {
+            // Whether it stands for a row still is asked of the table, for
+            // the nodes a search ends with.
+            visit(
+                *i,
+                Neighbour {
+                    level: *level,
+                    live: true,
+                    vector,
+                },
+            );
+        }
+        if self.missing.is_empty() {
+            return Ok(());
+        }
+        self.table.read_nodes(nodes, &mut self.missing, |i, n| {
+            self.nodes.keep_node(nodes[i], n.level, n.vector);
+            visit(
+                i,
+                Neighbour {
+                    level: n.level,
+                    live: true,
+                    vector: n.vector,
+                },
+            );
+        })
     }
 }
 
@@ -657,14 +792,78 @@ fn writing<T>(session: &Session, mut f: impl FnMut() -> Result<T>) -> Result<T> 
     }
 }
 
+/// The definitions kept by [`Storage::named_vector_index`], at most.
+const VECTOR_NAMES_MAX: usize = 1024;
+
+/// By database, collection and name, the catalog generation a definition was
+/// read in, and it with its table's ident.
+pub(crate) type VectorNames = Mutex<HashMap<String, (u64, Arc<(VectorIndex, String)>)>>;
+
+/// The definition and table of the vector index `name`, from its own rows of
+/// the catalog as `session` sees them: a search reads no other index's.
+/// `None` when that takes more, or there is none.
+fn named_index(
+    session: &Session,
+    db: &str,
+    coll: &str,
+    name: &str,
+) -> Result<Option<(VectorIndex, String)>> {
+    let cur = session.open_cursor(IDX_TABLE, None)?;
+    cur.set_key_sss(db, coll, name);
+    match cur.search() {
+        Ok(()) => {}
+        Err(e) if e.is_not_found() => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let value = cur.get_value_u()?;
+    let Ok(row) = bson::RawDocument::from_bytes(&value) else {
+        return Ok(None);
+    };
+    let part = |of: &bson::RawDocument, name| of.get_document(name).ok().map(ToOwned::to_owned);
+    let (Some(key), Some(options)) = (part(row, "key"), part(row, "options")) else {
+        return Ok(None);
+    };
+    let (Ok(key), Some(option)) = (Document::try_from(&*key), part(&options, VECTOR_OPT)) else {
+        return Ok(None);
+    };
+    let ready = options.get(INDEX_READY_OPT).ok().flatten() != Some(RawBsonRef::Boolean(false));
+    let Ok(option) = Document::try_from(&*option) else {
+        return Ok(None);
+    };
+    let index = VectorIndex::parse(&key, &bson::doc! {VECTOR_OPT: option});
+    let (true, Some(index)) = (ready, index) else {
+        return Ok(None);
+    };
+    Ok(index_ident(session, db, coll, name)?.map(|ident| (index, ident)))
+}
+
+/// Ask for `vector`'s bytes to be brought near.
+#[inline]
+fn prefetch(vector: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in vector.chunks(64).take(4) {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: a prefetch reads nothing, and SSE is part of x86-64.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vector;
+}
+
+/// Forget what every store of this process keeps of its vector indexes, for
+/// a process that has run out of memory.
+pub fn give_back() {
+    crate::graph_cache::give_back();
+}
+
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What is kept in memory about an index while the server runs. None of it
 /// is needed to open one.
-#[derive(Default)]
 pub(crate) struct State {
+    kept: Arc<Kept>,
     /// `HNSW_UPDATE_LOCK`: shared by inserts, taken alone by one that may
     /// raise the entry point, and by VACUUM to wait for those under way.
     update: RwLock<()>,
@@ -681,6 +880,22 @@ pub(crate) struct State {
     before: Mutex<Option<Arc<State>>>,
     /// The graph being built is no longer wanted.
     gone: Arc<AtomicBool>,
+}
+
+impl State {
+    fn new(budget: &Arc<Budget>) -> State {
+        State {
+            kept: Kept::new(budget, BASE),
+            update: RwLock::default(),
+            link: Mutex::default(),
+            entries: Mutex::default(),
+            vacuum: Mutex::default(),
+            side: Mutex::default(),
+            unfinished: AtomicBool::default(),
+            before: Mutex::default(),
+            gone: Arc::default(),
+        }
+    }
 }
 
 /// Entries for a graph that is still being built over an older snapshot.
@@ -886,14 +1101,11 @@ impl Target<'_> {
         Table::open(session, self.ident, self.index.width())
     }
 
-    /// Give a new node its id.
+    /// Give a new node its id, which no other node has had in this process.
     fn new_id(&self, table: &Table, ids: &mut Option<[NodeId; 2]>, level: usize) -> Result<NodeId> {
         let next = match ids {
             Some(next) => next,
-            None => ids.insert([
-                table.last_id(0)?.map_or(0, |id| id + 1),
-                table.last_id(BASE)?.map_or(BASE, |id| id + 1),
-            ]),
+            None => ids.insert(table.next_ids()?),
         };
         let kind = usize::from(level == 0);
         let id = next[kind];
@@ -943,6 +1155,7 @@ impl Target<'_> {
             place(table, &self.params, entry, to, false, scratch)
         })?;
         let mut ids = hold(&self.state.link);
+        let change = self.state.kept.change();
         let before = *ids;
         let written = writing(session, || {
             *ids = before;
@@ -965,6 +1178,7 @@ impl Target<'_> {
                 // None is a node on its way out, and ten is a full one.
                 if (1..ELEMENT_ROWS).contains(&rows.len()) {
                     rows.push(row);
+                    change.forget_rows(*id);
                     return put(
                         &table.nodes,
                         &node_key(*id),
@@ -979,18 +1193,17 @@ impl Target<'_> {
                 &node_value(level, &[row], vector),
             )?;
             for (layer, list) in placed.neighbors.iter().enumerate() {
-                put(&table.lists, &list_key(id, layer), &list_value(list))?;
+                table.put_list(&change, id, layer, list)?;
             }
-            self.write_links(table, &placed.links, (id, vector))?;
+            self.write_links(table, &change, &placed.links, (id, vector))?;
             if entry.is_none_or(|e| level > e.level) {
                 let entry = Some(Entry { node: id, level });
                 table.enter(entry)?;
             }
             Ok(())
         });
-        if written.is_err() {
-            *ids = None;
-        }
+        // An id is not given out again though the write that took it failed:
+        // it may have been read.
         written
     }
 
@@ -999,11 +1212,11 @@ impl Target<'_> {
     fn write_links(
         &self,
         table: &mut Table,
+        change: &Change,
         links: &[secantus_vector::hnsw::Link],
         new: (NodeId, &[u8]),
     ) -> Result<()> {
         for l in links {
-            let key = list_key(l.node, l.layer);
             let now = table.list(l.node, l.layer)?;
             let list = if now == l.was {
                 l.list
@@ -1016,7 +1229,7 @@ impl Target<'_> {
                     None => continue,
                 }
             };
-            put(&table.lists, &key, &list_value(&list))?;
+            table.put_list(change, l.node, l.layer, &list)?;
         }
         Ok(())
     }
@@ -1057,7 +1270,8 @@ impl Storage {
         if let Some(s) = states.get(ident) {
             return Arc::clone(s);
         }
-        Arc::clone(states.entry(ident.to_string()).or_default())
+        let new = || Arc::new(State::new(&self.graph_budget));
+        Arc::clone(states.entry(ident.to_string()).or_insert_with(new))
     }
 
     /// Forget a dropped table's state.
@@ -1084,6 +1298,47 @@ impl Storage {
             return Err(index_gone());
         };
         Ok((desc, index, ident))
+    }
+
+    /// The definition and table of the vector index `name`, as `session` sees
+    /// them. Kept while no catalog change is made or under way anywhere, and
+    /// only where the session sees what every other does
+    /// ([`Storage::planner_shared_gen`]).
+    fn named_vector_index(
+        &self,
+        session: &Session,
+        (db, coll, name): (&str, &str, &str),
+    ) -> Result<Arc<(VectorIndex, String)>> {
+        let read = || -> Result<(VectorIndex, String)> {
+            if let Some(found) = named_index(session, db, coll, name)? {
+                return Ok(found);
+            }
+            let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
+            Ok((index, ident))
+        };
+        let Some(gen) = self.planner_shared_gen(session) else {
+            return read().map(Arc::new);
+        };
+        let key = format!("{db}\0{coll}\0{name}");
+        if let Some((of, found)) = hold(&self.vector_names).get(&key) {
+            if *of == gen {
+                #[cfg(debug_assertions)]
+                if let (Ok(now), true) = (read(), planner_settled() == Some(gen)) {
+                    assert_eq!(now, **found, "{key:?} is not as it was kept");
+                }
+                return Ok(Arc::clone(found));
+            }
+        }
+        let found = Arc::new(read()?);
+        if planner_settled() == Some(gen) {
+            let mut names = hold(&self.vector_names);
+            // Dropped ones are otherwise kept.
+            if names.len() >= VECTOR_NAMES_MAX {
+                names.clear();
+            }
+            names.insert(key, (gen, Arc::clone(&found)));
+        }
+        Ok(found)
     }
 
     /// Have writes note what they give the graph `ident`, which is about to
@@ -1264,40 +1519,16 @@ impl Storage {
         ef_search: usize,
         each: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<()> {
-        let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
+        let (index, ident) = &*self.named_vector_index(session, (db, coll, name))?;
         index.check(query)?;
-        if self.vector_unfinished(&ident) {
+        let state = self.vector_state(ident);
+        if state.unfinished.load(Ordering::SeqCst) {
             return Err(StorageError::Internal(format!(
                 "the vector index {name:?} is still being built"
             )));
         }
         let params = index.params();
         let query = index.metric.query(query);
-        thread_local! {
-            static SCRATCH: RefCell<Scratch> = RefCell::default();
-        }
-        // In order, each entry's distance and row. A node's rows come last
-        // first, as pgvector returns them.
-        let found: Vec<(f32, i64)> = {
-            let walk = self.pooled_session()?;
-            let mut table = Table::open(&walk, &ident, index.width())?;
-            reading(&walk, || {
-                let Some(entry) = table.meta()?.entry else {
-                    return Ok(Vec::new());
-                };
-                let nodes = SCRATCH.with(|s| {
-                    let s = &mut s.borrow_mut();
-                    search(&mut table, &params, entry, &query, ef_search, s)
-                })?;
-                let mut out = Vec::with_capacity(nodes.len());
-                for c in nodes.iter().filter(|c| c.live) {
-                    if let Some(n) = table.node(c.node)? {
-                        out.extend(n.rows.into_iter().rev().map(|r| (c.distance, r)));
-                    }
-                }
-                Ok(out)
-            })?
-        };
         let cur = open_doc_cursor(session, db, coll, None)?;
         let overlay = overlay_for(db, coll);
         let own: HashMap<i64, &Vec<u8>> = overlay
@@ -1305,9 +1536,10 @@ impl Storage {
             .flat_map(|o| o.rows.values().flatten())
             .filter_map(|(r, blob)| Some((r.as_long()?, blob)))
             .collect();
-        let mut seen = HashSet::with_capacity(found.len());
-        for (distance, row) in found {
-            // The entry is this version of the row's when its distance is.
+        let mut seen = HashSet::new();
+        // Give `each` the row, if its entry is this version of it's: when
+        // its distance is.
+        let mut give = |distance: f32, row: i64| -> Result<bool> {
             let current = |blob: &[u8]| -> Result<bool> {
                 let raw =
                     bson::RawDocument::from_bytes(blob).map_err(|_| damaged("a row's BSON"))?;
@@ -1323,30 +1555,62 @@ impl Storage {
                     }))
             };
             if let Some(blob) = own.get(&row) {
-                if current(blob)? && seen.insert(row) && !each(blob) {
-                    return Ok(());
-                }
-                continue;
+                return Ok(!(current(blob)? && seen.insert(row)) || each(blob));
             }
             cur.reset()?;
             cur.set_key_ssq(db, coll, &RecordId::Long(row));
             match cur.search() {
                 Ok(()) => {}
-                Err(e) if e.is_not_found() => continue,
+                Err(e) if e.is_not_found() => return Ok(true),
                 Err(e) => return Err(e.into()),
             }
             let value = cur.get_value_u()?;
             let blob = value.as_slice();
             if let Some(o) = &overlay {
                 if o.rows.contains_key(&id_key_of_blob(blob)?) {
-                    continue;
+                    return Ok(true);
                 }
             }
-            if current(blob)? && seen.insert(row) && !each(blob) {
-                return Ok(());
-            }
+            Ok(!(current(blob)? && seen.insert(row)) || each(blob))
+        };
+        thread_local! {
+            static SCRATCH: RefCell<Scratch> = RefCell::default();
         }
-        Ok(())
+        // The nodes in order. What is kept of the graph is no older than the
+        // rows' snapshot, and its table's own snapshot is newer than both.
+        let walk = self.pooled_session()?;
+        let table = Table::open(&walk, ident, index.width())?;
+        let since = state.kept.since();
+        reading(&walk, || {
+            let Some(entry) = table.meta()?.entry else {
+                return Ok(());
+            };
+            let nodes = state.kept.nodes();
+            let mut walked = Walk {
+                table: &table,
+                m: index.m,
+                kept: &state.kept,
+                nodes: &nodes,
+                since,
+                found: Vec::new(),
+                missing: Vec::new(),
+            };
+            let nearest = SCRATCH.with(|s| {
+                let s = &mut s.borrow_mut();
+                search(&mut walked, &params, entry, &query, ef_search, s)
+            })?;
+            let mut rows = Vec::new();
+            for c in nearest {
+                walked.rows(c.node, &mut rows)?;
+                // A node's rows come last first, as pgvector returns them.
+                for row in rows.drain(..).rev() {
+                    if !give(c.distance, row)? {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Build the vector index `index` of `(db, coll)` into the empty table
@@ -1950,6 +2214,7 @@ impl Vacuum<'_> {
     ) -> Result<()> {
         let state = self.target.state;
         let _link = hold(&state.link);
+        let change = state.kept.change();
         let mut removed = 0;
         let left = writing(self.session, || {
             removed = 0;
@@ -1979,6 +2244,7 @@ impl Vacuum<'_> {
                 }
                 removed += (before - rows.len()) as u64;
                 if rows.len() < before {
+                    change.forget_rows(*id);
                     put(
                         &table.nodes,
                         &node_key(*id),
@@ -2041,12 +2307,13 @@ impl Vacuum<'_> {
             place(table, &self.target.params, entry, to, true, scratch)
         })?;
         let _link = hold(&self.target.state.link);
+        let change = self.target.state.kept.change();
         writing(self.session, || {
             for (layer, list) in placed.neighbors.iter().enumerate() {
-                put(&table.lists, &list_key(node.node, layer), &list_value(list))?;
+                table.put_list(&change, node.node, layer, list)?;
             }
             self.target
-                .write_links(table, &placed.links, (node.node, &vector))?;
+                .write_links(table, &change, &placed.links, (node.node, &vector))?;
             if enter {
                 let entry = Some(node);
                 table.enter(entry)?;
@@ -2146,16 +2413,19 @@ impl Vacuum<'_> {
         let gone: Vec<NodeId> = self.deleted.iter().copied().collect();
         for ids in gone.chunks(VACUUM_BATCH) {
             self.check()?;
-            let _link = hold(&self.target.state.link);
+            let mut link = hold(&self.target.state.link);
+            let change = self.target.state.kept.change();
             writing(self.session, || {
+                // The highest may go, and their ids must not come back.
+                if link.is_none() {
+                    *link = Some(table.next_ids()?);
+                }
                 for id in ids {
                     let Some(NodeCopy { level, .. }) = table.node(*id)? else {
                         continue;
                     };
                     for layer in 0..=level {
-                        if find(&table.lists, &list_key(*id, layer))? {
-                            table.lists.remove()?;
-                        }
+                        table.remove_list(&change, *id, layer)?;
                     }
                     if find(&table.nodes, &node_key(*id))? {
                         table.nodes.remove()?;
@@ -2164,6 +2434,9 @@ impl Vacuum<'_> {
                 Ok(())
             })?;
             self.done.nodes_removed += ids.len() as u64;
+        }
+        if !gone.is_empty() {
+            self.target.state.kept.forget();
         }
         let _link = hold(&self.target.state.link);
         writing(self.session, || {

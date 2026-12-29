@@ -340,7 +340,8 @@ fn limit_files(bytes: u64) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 const MEMORY_LEFT: u32 = 96;
 
-/// What the allocators keep for later goes back to the host.
+/// What is kept of vector indexes, and by the allocators for later, goes
+/// back to the host.
 #[cfg(target_os = "linux")]
 fn give_memory_back() {
     extern "C" {
@@ -348,6 +349,7 @@ fn give_memory_back() {
         fn mi_collect(force: bool);
     }
     use mimalloc as _;
+    secantus_storage::vector_index::give_back();
     // SAFETY: either may be called on any thread at any time.
     unsafe {
         mi_collect(true);

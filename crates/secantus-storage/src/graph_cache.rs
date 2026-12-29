@@ -1,0 +1,652 @@
+//! Nodes and neighbour lists of the vector indexes in use, kept outside
+//! WiredTiger so that a search reads one with a few loads and not a descent
+//! of the index's table. It holds only what the table does, is filled by the
+//! searches that read it, and is lost without harm: a store opens with none.
+//!
+//! # Why what is kept is right
+//!
+//! A node's id is given out once in a process's life
+//! (`vector_index::Target::new_id`), and its level and vector never change:
+//! a node kept is right for good.
+//!
+//! A neighbour list changes, and so do a node's rows. Whoever writes one
+//! holds a [`Change`], under which each list it writes is forgotten before
+//! its commit and none is kept until after it. A search keeps a list it read only when no change
+//! has begun since before its snapshot, so a list kept is the newest there
+//! is. A search takes its rows' snapshot first, and so misses no entry of a
+//! row it sees: the change that made the entry had forgotten its lists.
+
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+
+use secantus_vector::hnsw::NodeId;
+
+/// The most the vector indexes of a store may keep, whatever its cache.
+const MOST: u64 = 256 << 20;
+/// What a kept value costs besides its bytes: the allocator's rounding.
+const OVERHEAD: usize = 16;
+/// How much is kept between two looks at the process's own limit.
+const LOOK: usize = 1 << 20;
+
+fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The stores open in this process, for [`give_back`].
+static BUDGETS: Mutex<Vec<Weak<Budget>>> = Mutex::new(Vec::new());
+
+/// Forget everything kept, for a process that has run out of memory.
+pub(crate) fn give_back() {
+    let budgets: Vec<_> = hold(&BUDGETS).iter().filter_map(Weak::upgrade).collect();
+    for b in budgets {
+        let kept: Vec<_> = hold(&b.kept).iter().filter_map(Weak::upgrade).collect();
+        for k in kept {
+            k.forget();
+        }
+    }
+}
+
+/// What the vector indexes of one store may keep between them.
+pub(crate) struct Budget {
+    most: usize,
+    /// [`Budget::most`], or less when the process had no more to give.
+    now: AtomicUsize,
+    used: AtomicUsize,
+    /// Values there was no room for since something was last forgotten.
+    refused: AtomicUsize,
+    /// Counts searches.
+    clock: AtomicU64,
+    kept: Mutex<Vec<Weak<Kept>>>,
+}
+
+impl Budget {
+    /// For a store with a WiredTiger cache of `cache_bytes`: a quarter as
+    /// much again.
+    pub(crate) fn new(cache_bytes: u64) -> Arc<Budget> {
+        let most = (cache_bytes / 4).min(MOST) as usize;
+        let budget = Arc::new(Budget {
+            most,
+            now: AtomicUsize::new(most),
+            used: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+            clock: AtomicU64::new(0),
+            kept: Mutex::default(),
+        });
+        let mut all = hold(&BUDGETS);
+        all.retain(|b| b.strong_count() > 0);
+        all.push(Arc::downgrade(&budget));
+        budget
+    }
+
+    /// Whether `bytes` more may be kept, counted if so.
+    fn take(&self, bytes: usize) -> bool {
+        let used = self.used.load(Ordering::Relaxed);
+        if used + bytes > self.now.load(Ordering::Relaxed) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if used / LOOK != (used + bytes) / LOOK && !secantus_core::process_memory::spare(8) {
+            self.now.store(used, Ordering::Relaxed);
+            return false;
+        }
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+        true
+    }
+
+    /// Forget the index searched longest ago once keeping it has cost as
+    /// many reads as it holds values, or many times that when it is `own`,
+    /// whose next values are likely no better than these.
+    pub(crate) fn make_room(&self, own: &Kept) {
+        let refused = self.refused.load(Ordering::Relaxed);
+        if refused == 0 {
+            return;
+        }
+        let Ok(mut all) = self.kept.try_lock() else {
+            return;
+        };
+        all.retain(|k| k.strong_count() > 0);
+        let holding = all.iter().filter_map(Weak::upgrade);
+        let oldest = holding
+            .filter_map(|k| Some((k.values()?, k)))
+            .min_by_key(|(_, k)| k.used_at.load(Ordering::Relaxed));
+        let Some((values, oldest)) = oldest else {
+            return;
+        };
+        let times = if std::ptr::eq(&*oldest, own) { 16 } else { 1 };
+        if refused > times * values {
+            oldest.forget();
+        }
+    }
+}
+
+/// A table of values by small numbers, filled once each and never emptied.
+struct Dense<T> {
+    top: Box<[OnceLock<Middle<T>>]>,
+}
+type Leaf<T> = Box<[OnceLock<T>]>;
+type Middle<T> = Box<[OnceLock<Leaf<T>>]>;
+
+const LEAF: u64 = 32;
+const MIDDLE: u64 = 1024;
+const TOP: u64 = 2048;
+
+fn empty<T>(n: u64) -> Box<[OnceLock<T>]> {
+    (0..n).map(|_| OnceLock::new()).collect()
+}
+
+impl<T> Dense<T> {
+    fn new() -> Self {
+        Dense { top: empty(TOP) }
+    }
+
+    #[inline]
+    fn get(&self, at: u64) -> Option<&T> {
+        let middle = self.top.get((at / (LEAF * MIDDLE)) as usize)?.get()?;
+        let leaf = middle[(at / LEAF % MIDDLE) as usize].get()?;
+        leaf[(at % LEAF) as usize].get()
+    }
+
+    /// The slot of `at`, `None` past the last; `made` counts what it took.
+    fn slot(&self, at: u64, made: &mut usize) -> Option<&OnceLock<T>> {
+        let middle = self
+            .top
+            .get((at / (LEAF * MIDDLE)) as usize)?
+            .get_or_init(|| {
+                *made += MIDDLE as usize * size_of::<OnceLock<Leaf<T>>>();
+                empty(MIDDLE)
+            });
+        let leaf = middle[(at / LEAF % MIDDLE) as usize].get_or_init(|| {
+            *made += LEAF as usize * size_of::<OnceLock<T>>();
+            empty(LEAF)
+        });
+        Some(&leaf[(at % LEAF) as usize])
+    }
+}
+
+/// A list that changes: a count that is odd while the rest is not to be
+/// read, the list's length, and its values: ids ([`short`]), or rows, two to
+/// each.
+type List = Box<[AtomicU32]>;
+
+/// Set in a list for a node of the base layer alone.
+const SHORT_BASE: u32 = 1 << 31;
+
+/// Where a node's values are: among those of the base layer alone (1) or
+/// of the rest, and at which number.
+#[inline]
+fn place(id: NodeId, base: NodeId) -> (usize, u64) {
+    if id & base == 0 {
+        (0, id)
+    } else {
+        (1, id ^ base)
+    }
+}
+
+/// `id` in four bytes, unless it is too large.
+fn short(id: NodeId, base: NodeId) -> Option<u32> {
+    let (kind, n) = place(id, base);
+    let n = u32::try_from(n).ok().filter(|n| n & SHORT_BASE == 0)?;
+    Some(if kind == 1 { n | SHORT_BASE } else { n })
+}
+
+#[inline]
+fn long(id: u32, base: NodeId) -> NodeId {
+    if id & SHORT_BASE == 0 {
+        NodeId::from(id)
+    } else {
+        NodeId::from(id ^ SHORT_BASE) | base
+    }
+}
+
+/// The nodes and lists of one index.
+pub(crate) struct Nodes {
+    budget: Arc<Budget>,
+    /// Set in the id of a node of the base layer alone.
+    base: NodeId,
+    held: AtomicUsize,
+    values: AtomicUsize,
+    /// Each a level, then a vector.
+    nodes: [Dense<Box<[u8]>>; 2],
+    /// By id and layer; those of the base layer alone by id.
+    lists: [Dense<List>; 2],
+    /// The rows of the nodes that searches ended with.
+    rows: [Dense<List>; 2],
+}
+
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        let held = *self.held.get_mut();
+        self.budget.used.fetch_sub(held, Ordering::Relaxed);
+    }
+}
+
+impl Nodes {
+    fn new(budget: &Arc<Budget>, base: NodeId) -> Nodes {
+        Nodes {
+            budget: Arc::clone(budget),
+            base,
+            held: AtomicUsize::new(0),
+            values: AtomicUsize::new(0),
+            nodes: [Dense::new(), Dense::new()],
+            lists: [Dense::new(), Dense::new()],
+            rows: [Dense::new(), Dense::new()],
+        }
+    }
+
+    /// Count `bytes` more, asked for already or, the tables of slots, not.
+    fn holds(&self, asked: usize, made: usize) {
+        self.held.fetch_add(asked + made, Ordering::Relaxed);
+        self.budget.used.fetch_add(made, Ordering::Relaxed);
+        self.values
+            .fetch_add(usize::from(asked > 0), Ordering::Relaxed);
+    }
+
+    /// A node's level and vector.
+    #[inline]
+    pub(crate) fn node(&self, id: NodeId) -> Option<(usize, &[u8])> {
+        let (kind, at) = place(id, self.base);
+        let (level, vector) = self.nodes[kind].get(at)?.split_first()?;
+        Some((usize::from(*level), vector))
+    }
+
+    pub(crate) fn keep_node(&self, id: NodeId, level: usize, vector: &[u8]) {
+        let bytes = 1 + vector.len() + OVERHEAD;
+        let Ok(level) = u8::try_from(level) else {
+            return;
+        };
+        if !self.budget.take(bytes) {
+            return;
+        }
+        let (kind, at) = place(id, self.base);
+        let mut made = 0;
+        let kept = self.nodes[kind].slot(at, &mut made).is_some_and(|slot| {
+            let mut value = Vec::with_capacity(1 + vector.len());
+            value.push(level);
+            value.extend_from_slice(vector);
+            slot.set(value.into()).is_ok()
+        });
+        if kept {
+            self.holds(bytes, made);
+        } else {
+            // Another search has kept it, or its id is past what is kept.
+            self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
+            self.holds(0, made);
+        }
+    }
+
+    fn list_at(&self, id: NodeId, layer: usize) -> Option<(usize, u64)> {
+        let (kind, at) = place(id, self.base);
+        match kind {
+            1 => (layer == 0).then_some((kind, at)),
+            _ => (layer < 16).then_some((kind, at << 4 | layer as u64)),
+        }
+    }
+
+    /// Append `id`'s neighbours at `layer` to `out`; whether they are kept.
+    #[inline]
+    pub(crate) fn list(&self, id: NodeId, layer: usize, out: &mut Vec<NodeId>) -> bool {
+        let list = self.list_at(id, layer);
+        let list = list.and_then(|(kind, at)| self.lists[kind].get(at));
+        read(list, out, |ids, out| {
+            let ids = ids.iter().map(|n| n.load(Ordering::Relaxed));
+            out.extend(ids.map(|n| long(n, self.base)));
+        })
+    }
+
+    /// Append the rows a node stands for to `out`; whether they are kept.
+    pub(crate) fn rows(&self, id: NodeId, out: &mut Vec<i64>) -> bool {
+        let (kind, at) = place(id, self.base);
+        read(self.rows[kind].get(at), out, |halves, out| {
+            let halves = halves.chunks_exact(2);
+            out.extend(halves.map(|h| {
+                let [low, high] = [0, 1].map(|i| i64::from(h[i].load(Ordering::Relaxed)));
+                high << 32 | low
+            }));
+        })
+    }
+
+    /// Keep a list of at most `room` ids: see [`Self::keep`].
+    fn keep_list(&self, id: NodeId, layer: usize, list: &[NodeId], room: usize) {
+        let ids: Option<Vec<u32>> = list.iter().map(|n| short(*n, self.base)).collect();
+        if let (Some((kind, at)), Some(ids)) = (self.list_at(id, layer), ids) {
+            self.keep(&self.lists[kind], at, &ids, room);
+        }
+    }
+
+    fn keep_rows(&self, id: NodeId, rows: &[i64]) {
+        let (kind, at) = place(id, self.base);
+        let halves: Vec<u32> = rows
+            .iter()
+            .flat_map(|r| [*r as u32, (*r >> 32) as u32])
+            .collect();
+        self.keep(&self.rows[kind], at, &halves, halves.len());
+    }
+
+    /// Keep `values` in `of`, if it has or gets room for them. Only one
+    /// thread does at a time, and none while another [`forget`]s.
+    fn keep(&self, of: &Dense<List>, at: u64, values: &[u32], room: usize) {
+        if values.len() > room {
+            return;
+        }
+        if of.get(at).is_none() {
+            let bytes = (2 + room) * 4 + OVERHEAD;
+            if !self.budget.take(bytes) {
+                return;
+            }
+            let mut made = 0;
+            let new = (0..2 + room).map(|n| AtomicU32::new(u32::from(n == 0)));
+            let slot = of.slot(at, &mut made);
+            if slot.is_some_and(|s| s.set(new.collect()).is_ok()) {
+                self.holds(bytes, made);
+            } else {
+                self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
+                self.holds(0, made);
+                return;
+            }
+        }
+        let Some([count, len, slots @ ..]) = of.get(at).map(|l| &**l) else {
+            return;
+        };
+        let now = count.load(Ordering::Relaxed);
+        if now % 2 == 0 || slots.len() < values.len() {
+            return;
+        }
+        for (slot, value) in slots.iter().zip(values) {
+            slot.store(*value, Ordering::Relaxed);
+        }
+        len.store(values.len() as u32, Ordering::Relaxed);
+        count.store(now.wrapping_add(1), Ordering::Release);
+    }
+}
+
+/// Have `take` append the values of `list` to `out`; whether it holds any
+/// and they stayed as they were meanwhile.
+#[inline]
+fn read<T>(
+    list: Option<&List>,
+    out: &mut Vec<T>,
+    take: impl FnOnce(&[AtomicU32], &mut Vec<T>),
+) -> bool {
+    let Some([count, len, values @ ..]) = list.map(|l| &**l) else {
+        return false;
+    };
+    let before = count.load(Ordering::Acquire);
+    if before % 2 == 1 {
+        return false;
+    }
+    let from = out.len();
+    let len = len.load(Ordering::Relaxed) as usize;
+    take(&values[..len.min(values.len())], out);
+    fence(Ordering::Acquire);
+    let whole = count.load(Ordering::Relaxed) == before;
+    if !whole {
+        out.truncate(from);
+    }
+    whole
+}
+
+fn forget(list: Option<&List>) {
+    if let Some(count) = list.and_then(|l| l.first()) {
+        let now = count.load(Ordering::Relaxed);
+        if now % 2 == 0 {
+            count.store(now.wrapping_add(1), Ordering::Relaxed);
+            // Before any value that a later `keep` stores.
+            fence(Ordering::Release);
+        }
+    }
+}
+
+/// What is kept of one index, and how often its lists have changed.
+pub(crate) struct Kept {
+    budget: Arc<Budget>,
+    base: NodeId,
+    nodes: RwLock<Option<Arc<Nodes>>>,
+    /// Odd while a [`Change`] is held.
+    changes: Mutex<u64>,
+    used_at: AtomicU64,
+}
+
+impl Kept {
+    pub(crate) fn new(budget: &Arc<Budget>, base: NodeId) -> Arc<Kept> {
+        let kept = Arc::new(Kept {
+            budget: Arc::clone(budget),
+            base,
+            nodes: RwLock::default(),
+            changes: Mutex::default(),
+            used_at: AtomicU64::default(),
+        });
+        hold(&budget.kept).push(Arc::downgrade(&kept));
+        kept
+    }
+
+    fn held(&self) -> Option<Arc<Nodes>> {
+        let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
+        nodes.clone()
+    }
+
+    fn values(&self) -> Option<usize> {
+        self.held().map(|n| n.values.load(Ordering::Relaxed))
+    }
+
+    /// For a search, once its rows' snapshot is taken.
+    pub(crate) fn nodes(&self) -> Arc<Nodes> {
+        let now = self.budget.clock.fetch_add(1, Ordering::Relaxed);
+        self.used_at.store(now, Ordering::Relaxed);
+        self.budget.make_room(self);
+        if let Some(nodes) = self.held() {
+            return nodes;
+        }
+        let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(nodes.get_or_insert_with(|| Arc::new(Nodes::new(&self.budget, self.base))))
+    }
+
+    /// Forget all of it. A search under way goes on with what it has.
+    pub(crate) fn forget(&self) {
+        let nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner()).take();
+        drop(nodes);
+        self.budget.refused.store(0, Ordering::Relaxed);
+        self.budget.now.store(self.budget.most, Ordering::Relaxed);
+    }
+
+    /// When a search's snapshot of the index is about to be taken, for
+    /// [`Self::keep_list`]: `None` during a change.
+    pub(crate) fn since(&self) -> Option<u64> {
+        let now = *hold(&self.changes);
+        (now % 2 == 0).then_some(now)
+    }
+
+    /// Keep in `nodes` a list read in a snapshot taken after `since`.
+    pub(crate) fn keep_list(
+        &self,
+        nodes: &Nodes,
+        since: u64,
+        (id, layer): (NodeId, usize),
+        list: &[NodeId],
+        room: usize,
+    ) {
+        let changes = hold(&self.changes);
+        if *changes == since {
+            nodes.keep_list(id, layer, list, room);
+        }
+    }
+
+    /// [`Self::keep_list`] for a node's rows.
+    pub(crate) fn keep_rows(&self, nodes: &Nodes, since: u64, id: NodeId, rows: &[i64]) {
+        let changes = hold(&self.changes);
+        if *changes == since {
+            nodes.keep_rows(id, rows);
+        }
+    }
+
+    /// Begin to change lists. One at a time: under the index's link lock.
+    pub(crate) fn change(&self) -> Change<'_> {
+        *hold(&self.changes) += 1;
+        Change {
+            kept: self,
+            nodes: self.held(),
+        }
+    }
+}
+
+/// Lists being written, until it is dropped after their commit.
+pub(crate) struct Change<'a> {
+    kept: &'a Kept,
+    nodes: Option<Arc<Nodes>>,
+}
+
+impl Change<'_> {
+    /// The list is about to be written.
+    pub(crate) fn forget(&self, id: NodeId, layer: usize) {
+        if let Some(n) = &self.nodes {
+            let at = n.list_at(id, layer);
+            forget(at.and_then(|(kind, at)| n.lists[kind].get(at)));
+        }
+    }
+
+    /// The node's rows are about to be.
+    pub(crate) fn forget_rows(&self, id: NodeId) {
+        if let Some(n) = &self.nodes {
+            let (kind, at) = place(id, n.base);
+            forget(n.rows[kind].get(at));
+        }
+    }
+}
+
+impl Drop for Change<'_> {
+    fn drop(&mut self) {
+        *hold(&self.kept.changes) += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: NodeId = 1 << 39;
+
+    fn list(nodes: &Nodes, id: NodeId, layer: usize) -> Option<Vec<NodeId>> {
+        let mut out = vec![7];
+        let kept = nodes.list(id, layer, &mut out);
+        assert_eq!(out[0], 7);
+        assert!(kept || out.len() == 1);
+        kept.then(|| out[1..].to_vec())
+    }
+
+    #[test]
+    fn a_list_is_kept_only_when_nothing_changed_since_its_snapshot() {
+        let kept = Kept::new(&Budget::new(64 << 20), BASE);
+        let nodes = kept.nodes();
+        let (a, b) = (BASE | 5, 3);
+        let since = kept.since().unwrap();
+        kept.keep_list(&nodes, since, (a, 0), &[b, BASE | 9], 4);
+        kept.keep_list(&nodes, since, (b, 0), &[a], 4);
+        kept.keep_list(&nodes, since, (b, 2), &[1, 2], 2);
+        assert_eq!(list(&nodes, a, 0), Some(vec![b, BASE | 9]));
+        assert_eq!(list(&nodes, b, 0), Some(vec![a]));
+        assert_eq!(list(&nodes, b, 1), None);
+        assert_eq!(list(&nodes, b, 2), Some(vec![1, 2]));
+
+        let change = kept.change();
+        assert_eq!(kept.since(), None);
+        change.forget(a, 0);
+        assert_eq!(list(&nodes, a, 0), None);
+        assert_eq!(list(&nodes, b, 0), Some(vec![a]));
+        // Read before the change, or under it.
+        kept.keep_list(&nodes, since, (a, 0), &[b], 4);
+        assert_eq!(list(&nodes, a, 0), None);
+        drop(change);
+        kept.keep_list(&nodes, since, (a, 0), &[b], 4);
+        assert_eq!(list(&nodes, a, 0), None);
+        let since = kept.since().unwrap();
+        kept.keep_list(&nodes, since, (a, 0), &[], 4);
+        assert_eq!(list(&nodes, a, 0), Some(vec![]));
+    }
+
+    #[test]
+    fn a_nodes_rows_are_kept_as_its_lists_are() {
+        let kept = Kept::new(&Budget::new(64 << 20), BASE);
+        let nodes = kept.nodes();
+        let rows = || {
+            let mut out = Vec::new();
+            nodes.rows(BASE | 1, &mut out).then_some(out)
+        };
+        let given = [1, i64::from(u32::MAX), 1 << 40, i64::MAX, -1, i64::MIN];
+        kept.keep_rows(&nodes, kept.since().unwrap(), BASE | 1, &given);
+        assert_eq!(rows(), Some(given.to_vec()));
+        for (now, held) in [(&given[..2], true), (&[0; 7], false), (&[], true)] {
+            let change = kept.change();
+            change.forget_rows(BASE | 1);
+            drop(change);
+            assert_eq!(rows(), None);
+            kept.keep_rows(&nodes, kept.since().unwrap(), BASE | 1, now);
+            assert_eq!(rows(), held.then(|| now.to_vec()));
+        }
+    }
+
+    #[test]
+    fn what_is_kept_stays_within_the_budget_and_goes_back_to_it() {
+        let budget = Budget::new(4 << 20);
+        let (one, two) = (Kept::new(&budget, BASE), Kept::new(&budget, BASE));
+        let nodes = one.nodes();
+        let vector = [9u8; 1000];
+        let mut held = 0;
+        loop {
+            nodes.keep_node(BASE | held, 0, &vector);
+            if nodes.node(BASE | held).is_none() {
+                break;
+            }
+            held += 1;
+        }
+        // What the slots' own tables take is counted, and past asking.
+        let used = budget.used.load(Ordering::Relaxed);
+        assert!((900_000..1_200_000).contains(&used), "{used}");
+        assert_eq!(nodes.node(BASE | 3), Some((0, &vector[..])));
+        assert_eq!(nodes.node(3), None);
+        drop(nodes);
+        // Another index, once it has gone without for as many.
+        let other = two.nodes();
+        for id in 0..held {
+            other.keep_node(id, 1, &vector);
+        }
+        assert!(one.held().is_some());
+        drop(two.nodes());
+        assert!(one.held().is_none());
+        other.keep_node(1, 1, &vector);
+        assert_eq!(other.node(1), Some((1, &vector[..])));
+        drop(other);
+        two.forget();
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_list_is_never_read_half_written() {
+        let kept = Kept::new(&Budget::new(64 << 20), BASE);
+        let nodes = kept.nodes();
+        std::thread::scope(|s| {
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut seen = 0u32;
+                        while seen < 20_000 {
+                            let Some(l) = list(&nodes, 1, 0) else {
+                                continue;
+                            };
+                            seen += 1;
+                            assert_eq!(l.len() as u64, 1 + l[0] % 30);
+                            assert!(l.iter().all(|n| *n == l[0]), "{l:?}");
+                        }
+                    })
+                })
+                .collect();
+            let mut n = 0;
+            while !readers.iter().all(|r| r.is_finished()) {
+                n = (n + 1) % 1_000_000;
+                let change = kept.change();
+                change.forget(1, 0);
+                drop(change);
+                let new = vec![n; 1 + n as usize % 30];
+                kept.keep_list(&nodes, kept.since().unwrap(), (1, 0), &new, 32);
+            }
+        });
+    }
+}

@@ -48932,9 +48932,13 @@ impl PgHandler {
             && presorted < sel.order.len()
             && !(!sel.windows.is_empty() && window_order::presorted(&sel.order, &window_sorted))
         {
-            self.materialise_sort_input(&mut docs, sel, &def)?;
+            // Without a Sort only what is computed below one is wanted: the
+            // index has compared the distances.
+            if !by_distance || sel.sort_input.contains(&true) {
+                self.materialise_sort_input(&mut docs, sel, &def)?;
+            }
             if by_distance {
-                // No Sort: the keys alone.
+                // In order as they were read.
             } else
             // A LIMIT directly over the Sort bounds it (`ExecSetTupleBound`,
             // OFFSET + LIMIT), which changes where ties land; a Unique (any

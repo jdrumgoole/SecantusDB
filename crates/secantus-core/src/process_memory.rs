@@ -125,6 +125,14 @@ pub fn room_for(bytes: usize) -> bool {
     fits
 }
 
+/// Whether a process with a limit has one part in `parts` of it left, asked
+/// by what can do without more: a `false` refuses nothing.
+pub fn spare(parts: u64) -> bool {
+    WATCH
+        .get()
+        .is_none_or(|w| resident(&w.statm).map_or(true, |now| now <= w.limit - w.limit / parts))
+}
+
 /// Whether memory was refused on this thread since this was last asked: an
 /// answer some caller turned into a value is still a refusal, and what was
 /// computed from it must not be sent.

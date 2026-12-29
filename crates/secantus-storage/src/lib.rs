@@ -73,6 +73,7 @@ pub mod spill;
 
 mod adopt;
 pub mod first_rows;
+mod graph_cache;
 mod implication;
 mod index_build;
 mod ixkeys;
@@ -6893,6 +6894,9 @@ pub struct Storage {
     index_names: Mutex<Option<IndexNameIndex>>,
     /// What is kept about the vector indexes in use, by table ident.
     vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
+    vector_names: vector_index::VectorNames,
+    /// What those may keep outside WiredTiger's cache.
+    graph_budget: Arc<graph_cache::Budget>,
     /// Held by whoever builds a search index's graphs.
     search_build: Mutex<()>,
     /// The search index it is building the graph of.
@@ -10276,6 +10280,8 @@ impl Storage {
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
             vector_states: Mutex::default(),
+            vector_names: Mutex::default(),
+            graph_budget: graph_cache::Budget::new(parse_cache_bytes(config)),
             search_build: Mutex::default(),
             search_building: Mutex::default(),
             search_unbuilt: AtomicBool::new(!unbuilt_graphs.is_empty()),
