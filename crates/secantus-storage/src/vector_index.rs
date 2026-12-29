@@ -1,0 +1,1785 @@
+//! Vector indexes: an approximate nearest neighbour graph over one field's
+//! vectors, kept in the index's own WiredTiger table. The algorithms are
+//! `secantus-vector`'s, which is pgvector 0.6.0's; this is where their nodes
+//! live and how they stay in step with the rows.
+//!
+//! # The table
+//!
+//! `key_format=u,value_format=u`, a node's id in five bytes, big-endian. A
+//! node with upper layers has a lower id than every node without, so the few
+//! nodes each search starts through lie together:
+//!
+//! | key | value |
+//! | --- | --- |
+//! | `0` | the index's shape and entry point ([`Meta`]) |
+//! | `1 id` | a node: its level, the rows it stands for, its vector |
+//! | `2 id layer` | its neighbours' ids at that layer |
+//!
+//! Nothing is read when a store opens. A search reads the first row, then
+//! the nodes it walks.
+//!
+//! # Transactions
+//!
+//! As in PostgreSQL, an index entry says that some version of a row may have
+//! this vector, and the row says whether the reader's snapshot sees it. A
+//! write puts its entry in at once, in a transaction of the index's own that
+//! commits before the row's does: so whatever a crash or a rollback leaves,
+//! no committed row lacks its entry. An entry whose row is gone or has
+//! another vector is dead; a search passes over it and VACUUM removes it
+//! ([`Storage::vacuum_vector_index`]) once no snapshot can still want it.
+//! Two writers of one index never conflict: each neighbour list is written
+//! under [`State::link`], from what it holds then.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+use bson::spec::BinarySubtype;
+use bson::{Bson, Document, RawBsonRef};
+use secantus_core::vars::Vars;
+use secantus_vector::build::Builder;
+use secantus_vector::distance::kernels;
+use secantus_vector::hnsw::{
+    layer_m, level_of, link, needs_repair, place, search, Element, Entry, Graph, Metric, NodeId,
+    Params, Scratch, ELEMENT_ROWS,
+};
+use secantus_wt::{Cursor, Session};
+
+use super::*;
+
+/// The catalog option that makes an index a vector index.
+pub const VECTOR_OPT: &str = "vectorIndex";
+
+/// What a stored vector starts with: BSON's `float32` vector type and its
+/// padding.
+const FLOAT32: [u8; 2] = [0x27, 0x00];
+
+const META: u8 = 0;
+const NODE: u8 = 1;
+const LIST: u8 = 2;
+/// Set in the id of a node with no upper layer.
+const BASE: NodeId = 1 << 39;
+const ID: usize = 5;
+
+/// What the type bits of an [`EntryKey`] of a vector index start with. Its
+/// key is the row's id and its vector, not a key of the table, and the rest
+/// of its type bits the index's definition.
+const ENTRY_MARK: &[u8] = b"\xffvector\xff";
+
+/// A vector index's definition, as its catalog options hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorIndex {
+    pub field: String,
+    pub metric: Metric,
+    pub dimensions: usize,
+    pub m: usize,
+    pub ef_construction: usize,
+}
+
+impl VectorIndex {
+    /// The value [`VECTOR_OPT`] has for this index.
+    pub fn option(&self) -> Document {
+        bson::doc! {
+            "method": "hnsw",
+            "metric": self.metric.name(),
+            "dimensions": self.dimensions as i32,
+            "m": self.m as i32,
+            "efConstruction": self.ef_construction as i32,
+        }
+    }
+
+    pub(crate) fn parse(key_spec: &Document, opts: &Document) -> Option<VectorIndex> {
+        let opt = opts.get_document(VECTOR_OPT).ok()?;
+        let int = |k: &str| usize::try_from(opt.get_i32(k).ok()?).ok();
+        Some(VectorIndex {
+            field: key_spec.keys().next()?.clone(),
+            metric: Metric::from_name(opt.get_str("metric").ok()?)?,
+            dimensions: int("dimensions")?,
+            m: int("m")?,
+            ef_construction: int("efConstruction")?,
+        })
+    }
+
+    fn params(&self) -> Params {
+        Params {
+            m: self.m,
+            ef_construction: self.ef_construction,
+            metric: self.metric,
+            kernels: kernels(),
+        }
+    }
+
+    /// A row's vector, if it has one.
+    fn of<'a>(&self, value: Option<&'a Bson>) -> Option<&'a [u8]> {
+        match value? {
+            Bson::Binary(b) if b.subtype == BinarySubtype::Vector => b.bytes.strip_prefix(&FLOAT32),
+            _ => None,
+        }
+    }
+
+    fn of_raw<'a>(&self, row: &'a bson::RawDocument) -> Option<&'a [u8]> {
+        match row.get(&self.field).ok()?? {
+            RawBsonRef::Binary(b) if b.subtype == BinarySubtype::Vector => {
+                b.bytes.strip_prefix(&FLOAT32)
+            }
+            _ => None,
+        }
+    }
+
+    fn check(&self, vector: &[u8]) -> Result<()> {
+        if vector.len() == self.dimensions * 4 {
+            Ok(())
+        } else {
+            Err(StorageError::Internal(format!(
+                "expected {} dimensions, not {}",
+                self.dimensions,
+                vector.len() / 4
+            )))
+        }
+    }
+
+    /// The entry `doc` gives the index, `None` for one with no vector.
+    pub(crate) fn entry(&self, doc: &Document, recordid: &RecordId) -> Result<Option<EntryKey>> {
+        let Some(vector) = self.of(doc.get(&self.field)) else {
+            return Ok(None);
+        };
+        self.check(vector)?;
+        let RecordId::Long(row) = recordid else {
+            return Err(StorageError::CreateIndexUnsupported(
+                "a vector index on a clustered collection is not supported".into(),
+            ));
+        };
+        let mut key = row.to_be_bytes().to_vec();
+        key.extend_from_slice(vector);
+        let mut type_bits = ENTRY_MARK.to_vec();
+        type_bits.push(self.metric as u8);
+        type_bits.extend((self.m as u16).to_le_bytes());
+        type_bits.extend((self.ef_construction as u16).to_le_bytes());
+        Ok(Some(EntryKey { key, type_bits }))
+    }
+
+    /// The row, vector and definition [`Self::entry`] put in `entry`.
+    fn read_entry(entry: &EntryKey) -> Option<(i64, &[u8], VectorIndex)> {
+        let (row, vector) = entry.key.split_first_chunk::<8>()?;
+        let [metric, m0, m1, ef0, ef1] = *entry.type_bits.strip_prefix(ENTRY_MARK)? else {
+            return None;
+        };
+        let index = VectorIndex {
+            field: String::new(),
+            metric: [Metric::L2, Metric::InnerProduct, Metric::Cosine]
+                .into_iter()
+                .find(|x| *x as u8 == metric)?,
+            dimensions: vector.len() / 4,
+            m: usize::from(u16::from_le_bytes([m0, m1])),
+            ef_construction: usize::from(u16::from_le_bytes([ef0, ef1])),
+        };
+        Some((i64::from_be_bytes(*row), vector, index))
+    }
+}
+
+pub(crate) fn is_vector_entry(entry: &EntryKey) -> bool {
+    entry.type_bits.starts_with(ENTRY_MARK)
+}
+
+/// How `CREATE INDEX` builds a vector index on this thread
+/// ([`with_vector_build`]).
+pub struct VectorBuild {
+    /// The memory the graph may take before it is written out
+    /// (`maintenance_work_mem`).
+    pub memory: usize,
+    /// Threads that build it.
+    pub threads: usize,
+    /// Called when the graph has outgrown `memory`, with the rows it holds.
+    pub outgrown: Box<dyn Fn(u64)>,
+    /// Called now and then with the rows read; `false` stops the build.
+    pub go_on: Box<dyn Fn(u64) -> bool>,
+}
+
+thread_local! {
+    static BUILD: RefCell<Option<VectorBuild>> = const { RefCell::new(None) };
+}
+
+/// Run `f`, in which a vector index is built as `how` says.
+pub fn with_vector_build<T>(how: VectorBuild, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<VectorBuild>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUILD.with(|b| *b.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(BUILD.with(|b| b.replace(Some(how))));
+    f()
+}
+
+/// The memory of a build nobody configured (`maintenance_work_mem`'s
+/// default).
+const BUILD_MEMORY: usize = 64 << 20;
+
+/// An index's shape and entry point: its first row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Meta {
+    entry: Option<Entry>,
+}
+
+impl Meta {
+    const VERSION: u8 = 1;
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = vec![Self::VERSION];
+        if let Some(e) = self.entry {
+            out.push(e.level as u8);
+            push_id(&mut out, e.node);
+        }
+        out
+    }
+
+    fn read(bytes: &[u8]) -> Result<Meta> {
+        match bytes {
+            [Self::VERSION] => Ok(Meta { entry: None }),
+            [Self::VERSION, level, id @ ..] if id.len() == ID => Ok(Meta {
+                entry: Some(Entry {
+                    node: read_id(id),
+                    level: usize::from(*level),
+                }),
+            }),
+            _ => Err(damaged("its first row is not one")),
+        }
+    }
+}
+
+fn damaged(what: &str) -> StorageError {
+    StorageError::Internal(format!("a vector index is damaged: {what}"))
+}
+
+fn push_id(out: &mut Vec<u8>, id: NodeId) {
+    out.extend_from_slice(&id.to_be_bytes()[8 - ID..]);
+}
+
+fn read_id(b: &[u8]) -> NodeId {
+    b.iter().fold(0, |n, b| n << 8 | NodeId::from(*b))
+}
+
+fn node_key(id: NodeId) -> [u8; 1 + ID] {
+    let b = id.to_be_bytes();
+    [NODE, b[3], b[4], b[5], b[6], b[7]]
+}
+
+fn list_key(id: NodeId, layer: usize) -> [u8; 2 + ID] {
+    let b = id.to_be_bytes();
+    [LIST, b[3], b[4], b[5], b[6], b[7], layer as u8]
+}
+
+fn node_value(level: usize, rows: &[i64], vector: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + rows.len() * 8 + vector.len());
+    out.push(level as u8);
+    out.push(rows.len() as u8);
+    for r in rows {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    out.extend_from_slice(vector);
+    out
+}
+
+fn list_value(list: &[NodeId]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(list.len() * ID);
+    for id in list {
+        push_id(&mut out, *id);
+    }
+    out
+}
+
+/// A node as its row holds it.
+struct NodeRow<'a> {
+    level: usize,
+    rows: &'a [u8],
+    vector: &'a [u8],
+}
+
+impl<'a> NodeRow<'a> {
+    fn read(value: &'a [u8]) -> Option<NodeRow<'a>> {
+        let (head, rest) = value.split_first_chunk::<2>()?;
+        let (rows, vector) = rest.split_at_checked(usize::from(head[1]) * 8)?;
+        Some(NodeRow {
+            level: usize::from(head[0]),
+            rows,
+            vector,
+        })
+    }
+
+    fn row_ids(&self) -> Vec<i64> {
+        let (ids, _) = self.rows.as_chunks::<8>();
+        ids.iter().map(|b| i64::from_le_bytes(*b)).collect()
+    }
+}
+
+/// Position `cur` on `key`; whether the table has it.
+fn find(cur: &Cursor, key: &[u8]) -> Result<bool> {
+    cur.set_key_u(key);
+    match cur.search() {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_not_found() => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn put(cur: &Cursor, key: &[u8], value: &[u8]) -> Result<()> {
+    cur.set_key_u(key);
+    cur.set_value_u(value);
+    Ok(cur.insert()?)
+}
+
+/// An index's table, open on a session: the graph as its transaction sees
+/// it. Nodes and lists have a cursor each, which stays near what it read
+/// last.
+struct Table {
+    nodes: Cursor,
+    lists: Cursor,
+    width: usize,
+}
+
+impl Table {
+    fn open(session: &Session, ident: &str, width: usize) -> Result<Table> {
+        let uri = mdb_catalog::table_uri(ident);
+        let open = || match session.open_cursor(&uri, None) {
+            Ok(c) => Ok(c),
+            Err(e) if e.is_missing_table() => Err(index_gone()),
+            Err(e) => Err(StorageError::from(e)),
+        };
+        Ok(Table {
+            nodes: open()?,
+            lists: open()?,
+            width,
+        })
+    }
+
+    /// The index's first row. A table just made has none, and nothing else.
+    fn meta(&self) -> Result<Meta> {
+        if find(&self.nodes, &[META])? {
+            return self.nodes.with_value_u(Meta::read)?;
+        }
+        self.nodes.reset()?;
+        if self.nodes.next()? {
+            return Err(damaged("it has no first row"));
+        }
+        Ok(Meta { entry: None })
+    }
+
+    fn list(&self, id: NodeId, layer: usize) -> Result<Vec<NodeId>> {
+        let mut out = Vec::new();
+        self.read_list(id, layer, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_list(&self, id: NodeId, layer: usize, out: &mut Vec<NodeId>) -> Result<()> {
+        if find(&self.lists, &list_key(id, layer))? {
+            self.lists
+                .with_value_u(|v| out.extend(v.as_chunks::<ID>().0.iter().map(|b| read_id(b))))?;
+        }
+        Ok(())
+    }
+
+    /// A node, `None` for one there is not.
+    fn node(&self, id: NodeId) -> Result<Option<NodeCopy>> {
+        if !find(&self.nodes, &node_key(id))? {
+            return Ok(None);
+        }
+        self.nodes
+            .with_value_u(|v| NodeCopy::read(id, v))?
+            .map(Some)
+    }
+
+    /// The last id a table holds of the nodes with ids below `end`, and of
+    /// `kind` (0 or [`BASE`]).
+    fn last_id(&self, kind: NodeId) -> Result<Option<NodeId>> {
+        let end = if kind == BASE {
+            vec![LIST]
+        } else {
+            node_key(BASE).to_vec()
+        };
+        self.nodes.set_key_u(&end);
+        let more = match self.nodes.search_near() {
+            Ok(cmp) if cmp < 0 => true,
+            Ok(_) => self.nodes.prev()?,
+            Err(e) if e.is_not_found() => false,
+            Err(e) => return Err(e.into()),
+        };
+        if !more {
+            return Ok(None);
+        }
+        let id = self.nodes.with_key_u(|k| match k {
+            [NODE, id @ ..] => Some(read_id(id)),
+            _ => None,
+        })?;
+        Ok(id.filter(|id| id & BASE == kind))
+    }
+}
+
+impl Graph for Table {
+    type Error = StorageError;
+
+    fn neighbors(&mut self, node: NodeId, layer: usize, out: &mut Vec<NodeId>) -> Result<()> {
+        self.read_list(node, layer, out)
+    }
+
+    fn elements(
+        &mut self,
+        nodes: &[NodeId],
+        mut visit: impl FnMut(usize, Element<'_>),
+    ) -> Result<()> {
+        for (i, id) in nodes.iter().enumerate() {
+            if !find(&self.nodes, &node_key(*id))? {
+                continue;
+            }
+            let seen = self.nodes.with_value_u(|v| {
+                let n = NodeRow::read(v).filter(|n| n.vector.len() == self.width)?;
+                visit(
+                    i,
+                    Element {
+                        level: n.level,
+                        live: !n.rows.is_empty(),
+                        vector: n.vector,
+                    },
+                );
+                Some(())
+            })?;
+            seen.ok_or_else(|| damaged("a node has another width"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Run `f` in a transaction of `session`'s, which only reads.
+fn reading<T>(session: &Session, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    session.begin_transaction(None)?;
+    let out = f();
+    let ended = session.rollback_transaction(None);
+    let out = out?;
+    ended?;
+    Ok(out)
+}
+
+/// Run `f` in a transaction of `session`'s and commit it, unsynced: the
+/// statement's own commit syncs the log up to itself, this included. Run
+/// again when WiredTiger rolls it back.
+fn writing<T>(session: &Session, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut tries = 0;
+    loop {
+        session.begin_transaction(None)?;
+        let out = match f() {
+            Ok(out) => session
+                .commit_transaction(Some("sync=off"))
+                .map(|()| out)
+                .map_err(StorageError::from),
+            Err(e) => {
+                session.rollback_transaction(None)?;
+                Err(e)
+            }
+        };
+        match out {
+            Err(StorageError::WriteConflict) if tries < 1000 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_micros(50 * tries.min(100)));
+            }
+            out => return out,
+        }
+    }
+}
+
+fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What is kept in memory about an index while the server runs. None of it
+/// is needed to open one.
+#[derive(Default)]
+pub(crate) struct State {
+    /// `HNSW_UPDATE_LOCK`: shared by inserts, taken alone by one that may
+    /// raise the entry point, and by VACUUM to wait for those under way.
+    update: RwLock<()>,
+    /// Held while the table is written, by its next ids: upper, base.
+    link: Mutex<Option<[NodeId; 2]>>,
+    entries: Mutex<Entries>,
+    vacuum: Mutex<()>,
+}
+
+/// Entries whose rows' fate a reader of the table cannot tell.
+#[derive(Default)]
+struct Entries {
+    /// By row, the vectors that transactions still running have entered for
+    /// it.
+    pending: HashMap<i64, Vec<Held>>,
+    /// Entries a transaction that rolled back made, for it to find when it
+    /// is run again (a retried statement, a transaction moved onto a newer
+    /// snapshot). They are dead like any other, and forgotten rather than
+    /// kept past [`Entries::KEPT`].
+    left: HashMap<i64, u64>,
+    /// While a vacuum decides which entries are dead, the rows entered
+    /// since it began to look.
+    watched: Option<HashSet<i64>>,
+}
+
+/// One vector that running transactions have entered for a row.
+struct Held {
+    hash: u64,
+    /// By how many writes.
+    by: u32,
+    /// Whether the entry is in the table for certain.
+    written: bool,
+}
+
+impl Entries {
+    const KEPT: usize = 100_000;
+
+    /// Hold an entry for a transaction; whether the table has it already.
+    fn enter(&mut self, row: i64, hash: u64) -> bool {
+        let left = self.left.remove(&row) == Some(hash);
+        if let Some(w) = &mut self.watched {
+            w.insert(row);
+        }
+        let held = self.pending.entry(row).or_default();
+        match held.iter_mut().find(|h| h.hash == hash) {
+            Some(h) => {
+                h.by += 1;
+                h.written |= left;
+                h.written
+            }
+            None => {
+                held.push(Held {
+                    hash,
+                    by: 1,
+                    written: left,
+                });
+                left
+            }
+        }
+    }
+
+    /// The entry is in the table.
+    fn wrote(&mut self, row: i64, hash: u64) {
+        for h in self.pending.entry(row).or_default() {
+            h.written |= h.hash == hash;
+        }
+    }
+
+    /// A transaction that held an entry has ended.
+    fn settle(&mut self, row: i64, hash: u64, committed: bool) {
+        let mut written = false;
+        if let Some(held) = self.pending.get_mut(&row) {
+            if let Some(h) = held.iter_mut().find(|h| h.hash == hash) {
+                h.by -= 1;
+                written = h.written;
+            }
+            held.retain(|h| h.by > 0);
+            if held.is_empty() {
+                self.pending.remove(&row);
+            }
+        }
+        if !committed && written && self.left.len() < Self::KEPT {
+            self.left.insert(row, hash);
+        }
+    }
+
+    /// Whether a transaction has entered `row` since the vacuum looked, or
+    /// may still commit it.
+    fn wanted(&self, row: i64) -> bool {
+        self.pending.contains_key(&row) || self.watched.as_ref().is_some_and(|w| w.contains(&row))
+    }
+}
+
+fn hash_of(vector: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(vector);
+    h.finish()
+}
+
+/// The snapshots open in a store, by when each was taken.
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    next: AtomicU64,
+    open: Mutex<BTreeMap<u64, ()>>,
+}
+
+/// One open snapshot, until it is dropped.
+pub(crate) struct SnapshotHold {
+    of: Arc<Snapshots>,
+    at: u64,
+}
+
+impl Drop for SnapshotHold {
+    fn drop(&mut self) {
+        hold(&self.of.open).remove(&self.at);
+    }
+}
+
+impl Snapshots {
+    /// Note a snapshot, before it is taken.
+    pub(crate) fn note(self: &Arc<Self>) -> SnapshotHold {
+        let mut open = hold(&self.open);
+        let at = self.next.fetch_add(1, Ordering::Relaxed);
+        open.insert(at, ());
+        drop(open);
+        SnapshotHold {
+            of: Arc::clone(self),
+            at,
+        }
+    }
+
+    /// Whether a snapshot other than `own` was taken before now and is
+    /// still open.
+    fn older_open(&self, own: Option<u64>) -> bool {
+        hold(&self.open).keys().any(|at| Some(*at) != own)
+    }
+}
+
+impl SnapshotHold {
+    pub(crate) fn at(&self) -> u64 {
+        self.at
+    }
+}
+
+/// A random number in (0, 1].
+fn unit() -> f64 {
+    thread_local! {
+        static STATE: std::cell::Cell<u64> = std::cell::Cell::new(
+            std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0u8) | 1,
+        );
+    }
+    STATE.with(|s| {
+        let mut x = s.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.set(x);
+        ((x >> 11) + 1) as f64 / (1u64 << 53) as f64
+    })
+}
+
+/// An index being written to: its definition, table and [`State`].
+struct Target<'a> {
+    index: &'a VectorIndex,
+    params: Params,
+    ident: &'a str,
+    state: &'a State,
+}
+
+impl Target<'_> {
+    fn open(&self, session: &Session) -> Result<Table> {
+        Table::open(session, self.ident, self.index.dimensions * 4)
+    }
+
+    /// Give a new node its id.
+    fn new_id(&self, table: &Table, ids: &mut Option<[NodeId; 2]>, level: usize) -> Result<NodeId> {
+        let next = match ids {
+            Some(next) => next,
+            None => ids.insert([
+                table.last_id(0)?.map_or(0, |id| id + 1),
+                table.last_id(BASE)?.map_or(BASE, |id| id + 1),
+            ]),
+        };
+        let kind = usize::from(level == 0);
+        let id = next[kind];
+        if id >= BASE << kind {
+            return Err(StorageError::Internal(
+                "a vector index has no more node ids: rebuild it".into(),
+            ));
+        }
+        next[kind] += 1;
+        Ok(id)
+    }
+
+    /// `HnswInsertTupleOnDisk`: enter `row` under `vector` (as the index
+    /// stores it).
+    fn insert(
+        &self,
+        session: &Session,
+        table: &mut Table,
+        row: i64,
+        vector: &[u8],
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        let level = level_of(unit(), self.params.m);
+        let shared = self.state.update.read().unwrap_or_else(|e| e.into_inner());
+        let mut entry = reading(session, || table.meta())?.entry;
+        if entry.is_some_and(|e| level <= e.level) {
+            return self.insert_from(session, table, entry, (row, vector, level), scratch);
+        }
+        drop(shared);
+        let _alone = self.state.update.write().unwrap_or_else(|e| e.into_inner());
+        entry = reading(session, || table.meta())?.entry;
+        self.insert_from(session, table, entry, (row, vector, level), scratch)
+    }
+
+    fn insert_from(
+        &self,
+        session: &Session,
+        table: &mut Table,
+        entry: Option<Entry>,
+        (row, vector, level): (i64, &[u8], usize),
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        // No node has this id, which only stands for the new one.
+        const NEW: NodeId = NodeId::MAX;
+        let to = (NEW, vector, level);
+        let placed = reading(session, || {
+            place(table, &self.params, entry, to, false, scratch)
+        })?;
+        let mut ids = hold(&self.state.link);
+        let before = *ids;
+        let written = writing(session, || {
+            *ids = before;
+            for id in &placed.duplicates {
+                let Some(NodeCopy {
+                    level,
+                    mut rows,
+                    vector: held,
+                    ..
+                }) = table.node(*id)?
+                else {
+                    continue;
+                };
+                if held != vector {
+                    continue;
+                }
+                if rows.contains(&row) {
+                    return Ok(());
+                }
+                // None is a node on its way out, and ten is a full one.
+                if (1..ELEMENT_ROWS).contains(&rows.len()) {
+                    rows.push(row);
+                    return put(
+                        &table.nodes,
+                        &node_key(*id),
+                        &node_value(level, &rows, vector),
+                    );
+                }
+            }
+            let id = self.new_id(table, &mut ids, level)?;
+            put(
+                &table.nodes,
+                &node_key(id),
+                &node_value(level, &[row], vector),
+            )?;
+            for (layer, list) in placed.neighbors.iter().enumerate() {
+                put(&table.lists, &list_key(id, layer), &list_value(list))?;
+            }
+            self.write_links(table, &placed.links, (id, vector))?;
+            if entry.is_none_or(|e| level > e.level) {
+                let entry = Some(Entry { node: id, level });
+                put(&table.nodes, &[META], &Meta { entry }.bytes())?;
+            }
+            Ok(())
+        });
+        if written.is_err() {
+            *ids = None;
+        }
+        written
+    }
+
+    /// Write what `new`'s neighbours take of it. One whose list is no longer
+    /// what was read is asked again.
+    fn write_links(
+        &self,
+        table: &mut Table,
+        links: &[secantus_vector::hnsw::Link],
+        new: (NodeId, &[u8]),
+    ) -> Result<()> {
+        for l in links {
+            let key = list_key(l.node, l.layer);
+            let now = table.list(l.node, l.layer)?;
+            let list = if now == l.was {
+                l.list
+                    .iter()
+                    .map(|n| if *n == NodeId::MAX { new.0 } else { *n })
+                    .collect()
+            } else {
+                match link(table, &self.params, l.node, l.layer, new)? {
+                    Some(again) => again.list,
+                    None => continue,
+                }
+            };
+            put(&table.lists, &key, &list_value(&list))?;
+        }
+        Ok(())
+    }
+}
+
+/// What a [`Storage::vacuum_vector_index`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VectorVacuum {
+    /// Entries of dead rows it removed.
+    pub removed: u64,
+    /// Entries of dead rows an open snapshot may still want.
+    pub dead_kept: u64,
+    /// Entries left, those included.
+    pub entries: u64,
+    /// Nodes left.
+    pub nodes: u64,
+    /// Nodes it removed.
+    pub nodes_removed: u64,
+}
+
+/// What was found by reading a vector index's table ([`Storage::check_vector_index`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VectorCheck {
+    pub nodes: u64,
+    pub entries: u64,
+    /// Rows with a vector the index should hold and does not.
+    pub missing: Vec<i64>,
+    /// What is wrong with the graph itself.
+    pub faults: Vec<String>,
+}
+
+/// Rows a vacuum looks at in one go.
+const VACUUM_BATCH: usize = 256;
+
+impl Storage {
+    fn vector_state(&self, ident: &str) -> Arc<State> {
+        let mut states = hold(&self.vector_states);
+        if let Some(s) = states.get(ident) {
+            return Arc::clone(s);
+        }
+        Arc::clone(states.entry(ident.to_string()).or_default())
+    }
+
+    /// Forget a dropped table's state.
+    pub(crate) fn forget_vector_state(&self, ident: &str) {
+        hold(&self.vector_states).remove(ident);
+    }
+
+    /// The vector index `name` and its table's ident, as `session` sees the
+    /// catalog.
+    fn vector_index_of(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        name: &str,
+    ) -> Result<(IndexDesc, VectorIndex, String)> {
+        let found = self
+            .index_descs(session, db, coll)?
+            .into_iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.vector.clone().map(|v| (d, v)));
+        let (Some((desc, index)), Some(ident)) = (found, index_ident(session, db, coll, name)?)
+        else {
+            return Err(index_gone());
+        };
+        Ok((desc, index, ident))
+    }
+
+    /// Put one row's entry into the vector index `name` ([`VectorIndex::entry`]),
+    /// for the transaction `session` is in.
+    pub(crate) fn put_vector_entry(
+        &self,
+        session: &Session,
+        (db, coll, name): (&str, &str, &str),
+        entry: &EntryKey,
+    ) -> Result<()> {
+        let Some((row, vector, index)) = VectorIndex::read_entry(entry) else {
+            return Err(damaged("an entry is not one"));
+        };
+        let Some(vector) = index.metric.stored(vector) else {
+            return Ok(());
+        };
+        let Some(ident) = index_ident(session, db, coll, name)? else {
+            return Err(index_gone());
+        };
+        let state = self.vector_state(&ident);
+        // The entry is held for the row's transaction before it is written:
+        // a vacuum finds it held or does not find it.
+        let hash = hash_of(&vector);
+        let known = hold(&state.entries).enter(row, hash);
+        let held = Arc::clone(&state);
+        session.on_transaction_end(Box::new(move |committed| {
+            hold(&held.entries).settle(row, hash, committed);
+        }));
+        if known {
+            return Ok(());
+        }
+        let target = Target {
+            index: &index,
+            params: index.params(),
+            ident: &ident,
+            state: &state,
+        };
+        thread_local! {
+            static SCRATCH: RefCell<Scratch> = RefCell::default();
+        }
+        let own = self.pooled_session()?;
+        let mut table = target.open(&own)?;
+        SCRATCH.with(|s| target.insert(&own, &mut table, row, &vector, &mut s.borrow_mut()))?;
+        hold(&state.entries).wrote(row, hash);
+        Ok(())
+    }
+
+    /// The rows nearest to `query` (`float32` elements) by the vector index
+    /// `name`, nearest first, as this read's snapshot has them: `ef_search`
+    /// nodes' worth, so fewer than asked for when many are dead.
+    pub fn vector_search(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        query: &[u8],
+        ef_search: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        // The snapshot the rows are read in comes before the index's, which
+        // then holds an entry for every row it sees.
+        let _noted = self.snapshots.note();
+        let session = self.op_session()?;
+        let own = matches!(session, OpSession::Pooled(..));
+        if own {
+            session.begin_transaction(None)?;
+        }
+        let out = self.vector_search_in(&session, (db, coll, name), query, ef_search);
+        if own {
+            let ended = session.rollback_transaction(None);
+            let out = out?;
+            ended?;
+            return Ok(out);
+        }
+        out
+    }
+
+    fn vector_search_in(
+        &self,
+        session: &Session,
+        (db, coll, name): (&str, &str, &str),
+        query: &[u8],
+        ef_search: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
+        index.check(query)?;
+        let params = index.params();
+        let query = index.metric.query(query);
+        thread_local! {
+            static SCRATCH: RefCell<Scratch> = RefCell::default();
+        }
+        // In order, each entry's distance and row. A node's rows come last
+        // first, as pgvector returns them.
+        let found: Vec<(f32, i64)> = {
+            let walk = self.pooled_session()?;
+            let mut table = Table::open(&walk, &ident, index.dimensions * 4)?;
+            reading(&walk, || {
+                let Some(entry) = table.meta()?.entry else {
+                    return Ok(Vec::new());
+                };
+                let nodes = SCRATCH.with(|s| {
+                    let s = &mut s.borrow_mut();
+                    search(&mut table, &params, entry, &query, ef_search, s)
+                })?;
+                let mut out = Vec::with_capacity(nodes.len());
+                for c in nodes.iter().filter(|c| c.live) {
+                    if let Some(n) = table.node(c.node)? {
+                        out.extend(n.rows.into_iter().rev().map(|r| (c.distance, r)));
+                    }
+                }
+                Ok(out)
+            })?
+        };
+        let cur = open_doc_cursor(session, db, coll, None)?;
+        let overlay = overlay_for(db, coll);
+        let own: HashMap<i64, &Vec<u8>> = overlay
+            .iter()
+            .flat_map(|o| o.rows.values().flatten())
+            .filter_map(|(r, blob)| Some((r.as_long()?, blob)))
+            .collect();
+        let mut seen = HashSet::with_capacity(found.len());
+        let mut out = Vec::with_capacity(found.len());
+        for (distance, row) in found {
+            // The entry is this version of the row's when its distance is.
+            let current = |blob: &[u8]| -> Result<bool> {
+                let raw =
+                    bson::RawDocument::from_bytes(blob).map_err(|_| damaged("a row's BSON"))?;
+                Ok(index
+                    .of_raw(raw)
+                    .filter(|v| v.len() == query.len())
+                    .and_then(|v| index.metric.stored(v))
+                    .is_some_and(|v| {
+                        index.metric.distance(&params.kernels, &query, &v).to_bits()
+                            == distance.to_bits()
+                    }))
+            };
+            if let Some(blob) = own.get(&row) {
+                if current(blob)? && seen.insert(row) {
+                    out.push(blob.to_vec());
+                }
+                continue;
+            }
+            cur.reset()?;
+            cur.set_key_ssq(db, coll, &RecordId::Long(row));
+            match cur.search() {
+                Ok(()) => {}
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e.into()),
+            }
+            let value = cur.get_value_u()?;
+            let blob = value.as_slice();
+            if let Some(o) = &overlay {
+                if o.rows.contains_key(&id_key_of_blob(blob)?) {
+                    continue;
+                }
+            }
+            if current(blob)? && seen.insert(row) {
+                out.push(blob.to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build the vector index `index` of `(db, coll)` into the empty table
+    /// `ident`, over the rows `session` sees. Nothing else has the table.
+    pub(crate) fn build_vector_index(
+        &self,
+        session: &Session,
+        (db, coll): (&str, &str),
+        index: &VectorIndex,
+        partial: Option<&Document>,
+        ident: &str,
+    ) -> Result<()> {
+        let how = BUILD.with(|b| b.borrow_mut().take());
+        let built = self.build_vector_index_as(session, (db, coll), index, partial, ident, &how);
+        BUILD.with(|b| *b.borrow_mut() = how);
+        built
+    }
+
+    fn build_vector_index_as(
+        &self,
+        session: &Session,
+        (db, coll): (&str, &str),
+        index: &VectorIndex,
+        partial: Option<&Document>,
+        ident: &str,
+        how: &Option<VectorBuild>,
+    ) -> Result<()> {
+        let memory = how.as_ref().map_or(BUILD_MEMORY, |h| h.memory);
+        let threads = how.as_ref().map_or(1, |h| h.threads.max(1));
+        let params = index.params();
+        let mut scan = BuildScan {
+            cur: None,
+            started: false,
+            read: 0,
+            db,
+            coll,
+            index,
+            partial,
+            how: how.as_ref(),
+            first: Vec::new(),
+        };
+        match open_doc_cursor(session, db, coll, None) {
+            Ok(c) => scan.cur = Some(c),
+            Err(e) if e.is_missing_table() => {}
+            Err(e) => return Err(e.into()),
+        }
+        let builder = Builder::new(params, memory);
+        let rest = build_in_threads(threads, &mut scan, |batch, scratch| {
+            batch.take_while(|row, v| builder.insert(row, v, level_of(unit(), params.m), scratch));
+            Ok(())
+        })?;
+        let outgrown = !rest.is_empty();
+        if let (true, Some(h)) = (outgrown, how) {
+            (h.outgrown)(builder.rows() as u64);
+        }
+        self.write_built(&builder, ident)?;
+        drop(builder);
+        if !outgrown {
+            return Ok(());
+        }
+        // The rest goes in as any insert does, by as many threads.
+        let state = self.vector_state(ident);
+        let target = Target {
+            index,
+            params,
+            ident,
+            state: &state,
+        };
+        scan.first = rest;
+        let left = build_in_threads(threads, &mut scan, |batch, scratch| {
+            let own = self.pooled_session()?;
+            let mut table = target.open(&own)?;
+            let mut failed = None;
+            batch.take_while(
+                |row, v| match target.insert(&own, &mut table, row, v, scratch) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                },
+            );
+            failed.map_or(Ok(()), Err)
+        })?;
+        debug_assert!(left.is_empty());
+        Ok(())
+    }
+
+    /// Write a graph built in memory into its empty table, in key order.
+    fn write_built(&self, builder: &Builder, ident: &str) -> Result<()> {
+        let count = builder.len() as NodeId;
+        let mut next = [0, BASE];
+        let mut ids = Vec::with_capacity(builder.len());
+        let mut order: [Vec<NodeId>; 2] = Default::default();
+        for n in 0..count {
+            let level = builder.built(n).map_or(0, |b| b.level);
+            let kind = usize::from(level == 0);
+            ids.push(next[kind]);
+            next[kind] += 1;
+            order[kind].push(n);
+        }
+        let node = |n: NodeId| {
+            builder
+                .built(n)
+                .ok_or_else(|| damaged("a node was not built"))
+        };
+        let session = self.conn.open_session()?;
+        let cur = session.open_cursor(
+            &mdb_catalog::table_uri(ident),
+            Some("bulk=true,skip_sort_check=true"),
+        )?;
+        let add = |key: &[u8], value: &[u8]| -> Result<()> {
+            cur.set_key_u(key);
+            cur.set_value_u(value);
+            Ok(cur.insert()?)
+        };
+        let entry = builder.entry().map(|e| Entry {
+            node: ids[e.node as usize],
+            level: e.level,
+        });
+        add(&[META], &Meta { entry }.bytes())?;
+        for n in order.iter().flatten() {
+            let b = node(*n)?;
+            let value = node_value(b.level, &b.rows, b.vector);
+            add(&node_key(ids[*n as usize]), &value)?;
+        }
+        for n in order.iter().flatten() {
+            for (layer, list) in node(*n)?.neighbors.iter().enumerate() {
+                let list: Vec<NodeId> = list.iter().map(|o| ids[*o as usize]).collect();
+                add(&list_key(ids[*n as usize], layer), &list_value(&list))?;
+            }
+        }
+        // Closing the cursor is what writes the table out.
+        cur.close()?;
+        Ok(())
+    }
+
+    /// Remove the vector index `name`'s dead entries (`hnswbulkdelete`):
+    /// take the dead rows off their nodes, give every node that is next to
+    /// one with none left new neighbours, then remove those. `go_on` is
+    /// asked now and then; `false` stops the vacuum, which leaves the index
+    /// whole.
+    pub fn vacuum_vector_index(
+        &self,
+        db: &str,
+        coll: &str,
+        name: &str,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<VectorVacuum> {
+        let own = Self::active_handle().and_then(|hp| {
+            // SAFETY: see `active_handle`; a shared read.
+            unsafe { &*hp }.snapshot.as_ref().map(SnapshotHold::at)
+        });
+        let (desc, index, ident) = {
+            let session = self.op_session()?;
+            self.vector_index_of(&session, db, coll, name)?
+        };
+        let state = self.vector_state(&ident);
+        let _one = hold(&state.vacuum);
+        let target = Target {
+            index: &index,
+            params: index.params(),
+            ident: &ident,
+            state: &state,
+        };
+        let session = self.pooled_session()?;
+        let mut table = target.open(&session)?;
+        let mut v = Vacuum {
+            store: self,
+            ns: (db, coll),
+            desc: &desc,
+            target,
+            session: &session,
+            own,
+            go_on,
+            done: VectorVacuum::default(),
+            deleted: HashSet::new(),
+            highest: None,
+        };
+        let removed = v.remove_rows(&mut table);
+        hold(&state.entries).watched = None;
+        removed?;
+        if v.done.removed == 0 && v.deleted.is_empty() {
+            return Ok(v.done);
+        }
+        v.repair(&mut table)?;
+        v.remove_nodes(&mut table)?;
+        Ok(v.done)
+    }
+
+    /// Read the whole of a vector index and the rows it is over, and say
+    /// where they disagree. For tests: it is as slow as it sounds.
+    pub fn check_vector_index(&self, db: &str, coll: &str, name: &str) -> Result<VectorCheck> {
+        let session = self.pooled_session()?;
+        let (desc, index, ident) = self.vector_index_of(&session, db, coll, name)?;
+        let table = Table::open(&session, &ident, index.dimensions * 4)?;
+        reading(&session, || {
+            let mut check = VectorCheck::default();
+            let mut entries: HashMap<i64, Vec<u64>> = HashMap::new();
+            let mut levels: HashMap<NodeId, usize> = HashMap::new();
+            let mut at = None;
+            loop {
+                let batch = read_nodes(&table, at, VACUUM_BATCH)?;
+                let Some(last) = batch.last() else { break };
+                at = Some(last.id);
+                for n in batch {
+                    check.nodes += 1;
+                    check.entries += n.rows.len() as u64;
+                    levels.insert(n.id, n.level);
+                    for r in n.rows {
+                        entries.entry(r).or_default().push(hash_of(&n.vector));
+                    }
+                }
+            }
+            for (id, level) in &levels {
+                for layer in 0..=*level {
+                    let list = table.list(*id, layer)?;
+                    if list.len() > layer_m(index.m, layer) {
+                        check
+                            .faults
+                            .push(format!("node {id} has {} neighbours", list.len()));
+                    }
+                    for n in &list {
+                        if levels.get(n).is_none_or(|l| *l < layer) || n == id {
+                            check
+                                .faults
+                                .push(format!("node {id} is next to {n} at {layer}"));
+                        }
+                    }
+                }
+            }
+            match table.meta()?.entry {
+                Some(e) if levels.get(&e.node) != Some(&e.level) => {
+                    check.faults.push(format!("the entry point is {e:?}"));
+                }
+                None if !levels.is_empty() => check.faults.push("no entry point".into()),
+                _ => {}
+            }
+            let cur = open_doc_cursor(&session, db, coll, None)?;
+            let mut more = cur.first()?;
+            while more {
+                let (_, _, row) = cur.get_key_ssq()?;
+                let doc = decode_doc(cur.get_value_u()?.as_slice())?;
+                let wants = index
+                    .of(doc.get(&index.field))
+                    .filter(|_| matches!(doc_in_partial_of(&doc, &desc), Ok(true)))
+                    .and_then(|v| index.metric.stored(v));
+                if let (Some(v), Some(row)) = (wants, row.as_long()) {
+                    let hash = hash_of(&v);
+                    if !entries.get(&row).is_some_and(|h| h.contains(&hash)) {
+                        check.missing.push(row);
+                    }
+                }
+                more = cur.next()?;
+            }
+            Ok(check)
+        })
+    }
+}
+
+/// Rows on their way into an index being built: their ids and vectors.
+#[derive(Default)]
+struct Batch {
+    rows: Vec<i64>,
+    vectors: Vec<u8>,
+    width: usize,
+    taken: usize,
+}
+
+impl Batch {
+    /// Hand each row not taken yet to `f`, until it answers `false` for one,
+    /// which stays.
+    fn take_while(&mut self, mut f: impl FnMut(i64, &[u8]) -> bool) {
+        while self.taken < self.rows.len() {
+            let at = self.taken * self.width;
+            if !f(self.rows[self.taken], &self.vectors[at..at + self.width]) {
+                return;
+            }
+            self.taken += 1;
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.taken == self.rows.len()
+    }
+}
+
+const BUILD_BATCH: usize = 64;
+
+/// The rows an index is built over, read in batches through the building
+/// transaction.
+struct BuildScan<'a> {
+    cur: Option<DocCursor>,
+    started: bool,
+    read: u64,
+    db: &'a str,
+    coll: &'a str,
+    index: &'a VectorIndex,
+    partial: Option<&'a Document>,
+    how: Option<&'a VectorBuild>,
+    /// Batches read already, to hand out before the rest.
+    first: Vec<Batch>,
+}
+
+impl BuildScan<'_> {
+    fn next(&mut self) -> Result<Option<Batch>> {
+        let stopped = self.how.is_some_and(|h| !(h.go_on)(self.read));
+        if stopped || deadline::check().is_err() {
+            return Err(StorageError::MaxTimeExpired);
+        }
+        if let Some(b) = self.first.pop() {
+            return Ok(Some(b));
+        }
+        let Some(cur) = &self.cur else {
+            return Ok(None);
+        };
+        let mut batch = Batch {
+            width: self.index.dimensions * 4,
+            ..Batch::default()
+        };
+        while batch.rows.len() < BUILD_BATCH {
+            let more = if self.started {
+                cur.next()?
+            } else {
+                self.started = true;
+                cur.first()?
+            };
+            if !more {
+                self.cur = None;
+                break;
+            }
+            let (d, c, row) = cur.get_key_ssq()?;
+            if d != self.db || c != self.coll {
+                self.cur = None;
+                break;
+            }
+            self.read += 1;
+            let Some(row) = row.as_long() else {
+                return Err(StorageError::CreateIndexUnsupported(
+                    "a vector index on a clustered collection is not supported".into(),
+                ));
+            };
+            let blob = cur.get_value_u()?;
+            let raw = bson::RawDocument::from_bytes(&blob).map_err(|_| damaged("a row's BSON"))?;
+            let Some(vector) = self.index.of_raw(raw) else {
+                continue;
+            };
+            if let Some(p) = self.partial {
+                if !secantus_core::query::matches_raw(raw, p, &Vars::new(), None)
+                    .map_err(query_fault)?
+                {
+                    continue;
+                }
+            }
+            self.index.check(vector)?;
+            if let Some(v) = self.index.metric.stored(vector) {
+                batch.rows.push(row);
+                batch.vectors.extend_from_slice(&v);
+            }
+        }
+        Ok(Some(batch))
+    }
+}
+
+/// Hand the rows of `scan` to `threads` threads running `work`, until it
+/// leaves a batch unfinished: those come back, and the rest stays in `scan`.
+fn build_in_threads(
+    threads: usize,
+    scan: &mut BuildScan<'_>,
+    work: impl Fn(&mut Batch, &mut Scratch) -> Result<()> + Sync,
+) -> Result<Vec<Batch>> {
+    if threads == 1 {
+        let mut scratch = Scratch::default();
+        while let Some(mut batch) = scan.next()? {
+            work(&mut batch, &mut scratch)?;
+            if !batch.is_done() {
+                return Ok(vec![batch]);
+            }
+        }
+        return Ok(Vec::new());
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel::<Batch>(threads);
+    let receive = Mutex::new(receive);
+    let left: Mutex<Vec<Batch>> = Mutex::default();
+    let failed: Mutex<Option<StorageError>> = Mutex::default();
+    let stop = AtomicBool::new(false);
+    let read = std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut scratch = Scratch::default();
+                loop {
+                    let next = hold(&receive).recv();
+                    let Ok(mut batch) = next else { return };
+                    if let Err(e) = work(&mut batch, &mut scratch) {
+                        hold(&failed).get_or_insert(e);
+                    }
+                    if !batch.is_done() {
+                        stop.store(true, Ordering::Relaxed);
+                        hold(&left).push(batch);
+                    }
+                }
+            });
+        }
+        // The sender goes with this closure, which is what ends the threads.
+        let send = send;
+        while !stop.load(Ordering::Relaxed) {
+            let Some(batch) = scan.next()? else { break };
+            if send.send(batch).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+    if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+    read.map(|()| left.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// One node, read out of the table.
+struct NodeCopy {
+    id: NodeId,
+    level: usize,
+    rows: Vec<i64>,
+    vector: Vec<u8>,
+}
+
+impl NodeCopy {
+    fn read(id: NodeId, value: &[u8]) -> Result<NodeCopy> {
+        let n = NodeRow::read(value).ok_or_else(|| damaged("a node is too short"))?;
+        Ok(NodeCopy {
+            id,
+            level: n.level,
+            rows: n.row_ids(),
+            vector: n.vector.to_vec(),
+        })
+    }
+}
+
+/// Up to `max` nodes after `after`, in id order.
+fn read_nodes(table: &Table, after: Option<NodeId>, max: usize) -> Result<Vec<NodeCopy>> {
+    let from = after.map_or(0, |id| id + 1);
+    let cur = &table.nodes;
+    let mut out = Vec::new();
+    let mut more = seek_ge(cur, &node_key(from))?;
+    while more && out.len() < max {
+        let id = cur.with_key_u(|k| match k {
+            [NODE, id @ ..] => Some(read_id(id)),
+            _ => None,
+        })?;
+        let Some(id) = id else { break };
+        out.push(cur.with_value_u(|v| NodeCopy::read(id, v))??);
+        more = cur.next()?;
+    }
+    Ok(out)
+}
+
+/// A vacuum of one index (`hnswvacuum.c`).
+struct Vacuum<'a> {
+    store: &'a Storage,
+    ns: (&'a str, &'a str),
+    desc: &'a IndexDesc,
+    target: Target<'a>,
+    session: &'a Session,
+    /// The snapshot of the transaction running the vacuum.
+    own: Option<u64>,
+    go_on: &'a dyn Fn() -> bool,
+    done: VectorVacuum,
+    /// Nodes that stand for no row any more.
+    deleted: HashSet<NodeId>,
+    /// The highest node that stays and is not the entry point.
+    highest: Option<Entry>,
+}
+
+impl Vacuum<'_> {
+    fn check(&self) -> Result<()> {
+        if (self.go_on)() && deadline::check().is_ok() {
+            Ok(())
+        } else {
+            Err(StorageError::MaxTimeExpired)
+        }
+    }
+
+    /// The entries of `nodes` whose rows are dead: gone, or with another
+    /// vector. The rows are read after the entries were.
+    fn dead(&self, nodes: &[NodeCopy]) -> Result<HashSet<(NodeId, i64)>> {
+        let (db, coll) = self.ns;
+        let index = self.target.index;
+        let pending: HashSet<i64> = {
+            let mut entries = hold(&self.target.state.entries);
+            entries.watched = Some(HashSet::new());
+            nodes
+                .iter()
+                .flat_map(|n| &n.rows)
+                .copied()
+                .filter(|r| entries.pending.contains_key(r))
+                .collect()
+        };
+        reading(self.session, || {
+            let mut dead = HashSet::new();
+            let cur = match open_doc_cursor(self.session, db, coll, None) {
+                Ok(c) => c,
+                Err(e) if e.is_missing_table() => return Err(index_gone()),
+                Err(e) => return Err(e.into()),
+            };
+            for n in nodes {
+                for row in n.rows.iter().filter(|r| !pending.contains(r)) {
+                    cur.reset()?;
+                    cur.set_key_ssq(db, coll, &RecordId::Long(*row));
+                    let alive = match cur.search() {
+                        Ok(()) => {
+                            let doc = decode_doc(cur.get_value_u()?.as_slice())?;
+                            doc_in_partial_of(&doc, self.desc)?
+                                && index
+                                    .of(doc.get(&index.field))
+                                    .and_then(|v| index.metric.stored(v))
+                                    .is_some_and(|v| *v == *n.vector)
+                        }
+                        Err(e) if e.is_not_found() => false,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if !alive {
+                        dead.insert((n.id, *row));
+                    }
+                }
+            }
+            Ok(dead)
+        })
+    }
+
+    /// `RemoveHeapTids`.
+    fn remove_rows(&mut self, table: &mut Table) -> Result<()> {
+        let entry = reading(self.session, || table.meta())?.entry;
+        let mut at = None;
+        loop {
+            self.check()?;
+            let nodes = reading(self.session, || read_nodes(table, at, VACUUM_BATCH))?;
+            let Some(last) = nodes.last() else {
+                return Ok(());
+            };
+            at = Some(last.id);
+            let mut dead = self.dead(&nodes)?;
+            // A snapshot taken before the rows were seen dead may still see
+            // one of them.
+            if !dead.is_empty() && self.store.snapshots.older_open(self.own) {
+                self.done.dead_kept += dead.len() as u64;
+                dead.clear();
+            }
+            let state = self.target.state;
+            let _link = hold(&state.link);
+            let mut counts = (0, 0);
+            let left = writing(self.session, || {
+                counts = (0, 0);
+                let mut left: Vec<(NodeId, usize, usize)> = Vec::with_capacity(nodes.len());
+                for n in &nodes {
+                    if !n.rows.iter().any(|r| dead.contains(&(n.id, *r))) {
+                        left.push((n.id, n.level, n.rows.len()));
+                        continue;
+                    }
+                    // As it is now: an insert may have joined it meanwhile,
+                    // or have entered a dead row again.
+                    let Some(NodeCopy {
+                        level,
+                        mut rows,
+                        vector,
+                        ..
+                    }) = table.node(n.id)?
+                    else {
+                        continue;
+                    };
+                    let before = rows.len();
+                    {
+                        let mut entries = hold(&state.entries);
+                        rows.retain(|r| {
+                            if !dead.contains(&(n.id, *r)) || entries.wanted(*r) {
+                                return true;
+                            }
+                            entries.left.remove(r);
+                            false
+                        });
+                    }
+                    counts.0 += (before - rows.len()) as u64;
+                    if rows.len() < before {
+                        put(
+                            &table.nodes,
+                            &node_key(n.id),
+                            &node_value(level, &rows, &vector),
+                        )?;
+                    }
+                    left.push((n.id, level, rows.len()));
+                }
+                Ok(left)
+            })?;
+            self.done.removed += counts.0;
+            for (id, level, rows) in left {
+                if rows == 0 {
+                    self.deleted.insert(id);
+                    continue;
+                }
+                self.done.nodes += 1;
+                self.done.entries += rows as u64;
+                if entry.is_none_or(|e| e.node != id)
+                    && self.highest.is_none_or(|h| level > h.level)
+                {
+                    self.highest = Some(Entry { node: id, level });
+                }
+            }
+        }
+    }
+
+    fn lists(&self, table: &Table, node: Entry) -> Result<Vec<Vec<NodeId>>> {
+        (0..=node.level).map(|l| table.list(node.node, l)).collect()
+    }
+
+    /// `NeedsUpdated`.
+    fn needs_repair(&self, table: &Table, node: Entry) -> Result<bool> {
+        let lists = reading(self.session, || self.lists(table, node))?;
+        let m = self.target.params.m;
+        Ok(needs_repair(&lists, m, |n| self.deleted.contains(&n)))
+    }
+
+    /// `RepairGraphElement`: give `node` new neighbours, found from `entry`,
+    /// and make it the entry point when `enter`.
+    fn repair_node(
+        &self,
+        table: &mut Table,
+        node: Entry,
+        entry: Option<Entry>,
+        enter: bool,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        if entry.is_some_and(|e| e.node == node.node) {
+            return Ok(());
+        }
+        let Some(NodeCopy { vector, .. }) = reading(self.session, || table.node(node.node))? else {
+            return Ok(());
+        };
+        let to = (node.node, &vector[..], node.level);
+        let placed = reading(self.session, || {
+            place(table, &self.target.params, entry, to, true, scratch)
+        })?;
+        let _link = hold(&self.target.state.link);
+        writing(self.session, || {
+            for (layer, list) in placed.neighbors.iter().enumerate() {
+                put(&table.lists, &list_key(node.node, layer), &list_value(list))?;
+            }
+            self.target
+                .write_links(table, &placed.links, (node.node, &vector))?;
+            if enter {
+                let entry = Some(node);
+                put(&table.nodes, &[META], &Meta { entry }.bytes())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn entry(&self, table: &Table) -> Result<Option<Entry>> {
+        Ok(reading(self.session, || table.meta())?.entry)
+    }
+
+    /// `RepairGraphEntryPoint`.
+    fn repair_entry(&self, table: &mut Table, scratch: &mut Scratch) -> Result<()> {
+        let update = &self.target.state.update;
+        if let Some(h) = self.highest {
+            let _shared = update.read().unwrap_or_else(|e| e.into_inner());
+            if self.needs_repair(table, h)? {
+                let entry = self.entry(table)?;
+                self.repair_node(table, h, entry, false, scratch)?;
+            }
+        }
+        let _alone = update.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = self.entry(table)? else {
+            return Ok(());
+        };
+        if self.deleted.contains(&entry.node) {
+            // The highest node there was when the rows went, or none, until
+            // a node is repaired.
+            let _link = hold(&self.target.state.link);
+            return writing(self.session, || {
+                let entry = self.highest;
+                put(&table.nodes, &[META], &Meta { entry }.bytes())
+            });
+        }
+        if self.needs_repair(table, entry)? {
+            self.repair_node(table, entry, self.highest, false, scratch)?;
+        }
+        Ok(())
+    }
+
+    /// `RepairGraph`.
+    fn repair(&self, table: &mut Table) -> Result<()> {
+        let update = &self.target.state.update;
+        // Wait for the inserts under way, which may have picked a neighbour
+        // that is about to go. Later ones do not.
+        drop(update.write().unwrap_or_else(|e| e.into_inner()));
+        let mut scratch = Scratch::default();
+        self.repair_entry(table, &mut scratch)?;
+        let mut at = None;
+        loop {
+            let nodes = reading(self.session, || read_nodes(table, at, VACUUM_BATCH))?;
+            let Some(last) = nodes.last() else {
+                return Ok(());
+            };
+            at = Some(last.id);
+            for n in nodes.iter().filter(|n| !n.rows.is_empty()) {
+                let node = Entry {
+                    node: n.id,
+                    level: n.level,
+                };
+                if !self.needs_repair(table, node)? {
+                    continue;
+                }
+                self.check()?;
+                let shared = update.read().unwrap_or_else(|e| e.into_inner());
+                let entry = self.entry(table)?;
+                if entry.is_some_and(|e| node.level <= e.level) {
+                    self.repair_node(table, node, entry, false, &mut scratch)?;
+                    continue;
+                }
+                drop(shared);
+                let _alone = update.write().unwrap_or_else(|e| e.into_inner());
+                let entry = self.entry(table)?;
+                let enter = entry.is_none_or(|e| node.level > e.level);
+                self.repair_node(table, node, entry, enter, &mut scratch)?;
+            }
+        }
+    }
+
+    /// `MarkDeleted`, but the nodes go: a search under way reads its own
+    /// snapshot of the table.
+    fn remove_nodes(&mut self, table: &mut Table) -> Result<()> {
+        let gone: Vec<NodeId> = self.deleted.iter().copied().collect();
+        for ids in gone.chunks(VACUUM_BATCH) {
+            self.check()?;
+            let _link = hold(&self.target.state.link);
+            writing(self.session, || {
+                for id in ids {
+                    let Some(NodeCopy { level, .. }) = table.node(*id)? else {
+                        continue;
+                    };
+                    for layer in 0..=level {
+                        if find(&table.lists, &list_key(*id, layer))? {
+                            table.lists.remove()?;
+                        }
+                    }
+                    if find(&table.nodes, &node_key(*id))? {
+                        table.nodes.remove()?;
+                    }
+                }
+                Ok(())
+            })?;
+            self.done.nodes_removed += ids.len() as u64;
+        }
+        Ok(())
+    }
+}

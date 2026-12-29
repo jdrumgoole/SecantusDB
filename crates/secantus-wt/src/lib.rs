@@ -1492,10 +1492,11 @@ impl Cursor {
 
     /// `key_format=u` — a single raw byte string.
     pub fn set_key_u(&self, k: &[u8]) {
-        let owned = k.to_vec();
-        let it = item(&owned);
+        let mut held = self.key_bytes_hold.borrow_mut();
+        held.clear();
+        held.extend_from_slice(k);
+        let it = item(&held);
         unsafe { cur_fn!(self, set_key)(self.ptr, &it as *const sys::WT_ITEM) };
-        *self.key_bytes_hold.borrow_mut() = owned;
     }
     /// `key_format=q` — a signed 64-bit integer (the oplog `seq`). Scalars are
     /// packed by value, so no buffer needs holding.
@@ -1890,6 +1891,15 @@ impl Cursor {
     /// Step to the previous row. Returns `false` at start-of-table.
     pub fn prev(&self) -> Result<bool> {
         step(unsafe { cur_fn!(self, prev)(self.ptr) })
+    }
+    /// Close the cursor and say how that went: closing a bulk cursor writes
+    /// its table.
+    pub fn close(mut self) -> Result<()> {
+        let session = unsafe { (*self.ptr).session };
+        let close = unsafe { cur_fn!(self, close) };
+        let rc = unsafe { close(self.ptr) };
+        self.ptr = ptr::null_mut();
+        check_on(rc, session)
     }
     pub fn reset(&self) -> Result<()> {
         self.check(unsafe { cur_fn!(self, reset)(self.ptr) })

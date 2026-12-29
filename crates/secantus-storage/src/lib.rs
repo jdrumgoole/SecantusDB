@@ -82,6 +82,7 @@ mod scan_bounds;
 mod sizes;
 pub mod store_format;
 mod tuple_headers;
+pub mod vector_index;
 
 pub use catalog_changes::CatalogChange;
 pub use index_build::{IndexBuildAbort, IndexBuildInfo, IndexBuildSpec};
@@ -512,6 +513,8 @@ pub struct UserTransactionHandle {
     /// The catalog-change counter just before the transaction's snapshot was
     /// taken: see [`UserTransactionHandle::catalog_changed_since_snapshot`].
     catalog_epoch: u64,
+    /// Its snapshot, for a vacuum of a vector index to wait for.
+    snapshot: Option<vector_index::SnapshotHold>,
 }
 
 impl UserTransactionHandle {
@@ -1331,8 +1334,11 @@ fn make_index_table(
     };
     let own = mdb_catalog::wired_tiger_config_string(spec.get("storageEngine"));
     let v0 = ixkeys::keystring_version(spec) == keystring::Version::V0;
-    let cfg =
-        mdb_catalog::index_table_cfg(unique, v0, &defaults, Some(&own), !store.data_nonlogged);
+    let cfg = if spec.contains_key(vector_index::VECTOR_OPT) {
+        mdb_catalog::vector_index_table_cfg(!store.data_nonlogged)
+    } else {
+        mdb_catalog::index_table_cfg(unique, v0, &defaults, Some(&own), !store.data_nonlogged)
+    };
     create_user_configured_table(
         session,
         &mdb_catalog::table_uri(&ident),
@@ -2907,6 +2913,9 @@ struct IndexDesc {
     /// `Some` for a wildcard index: its projection and the position of its
     /// `$**` field.
     wildcard: Option<WildcardDesc>,
+    /// `Some` for a vector index, whose entries are nodes of a graph
+    /// ([`vector_index`]).
+    vector: Option<vector_index::VectorIndex>,
     /// The collection is clustered (a duplicate key is reported as
     /// mongod reports one on a clustered collection's key).
     clustered: bool,
@@ -4796,7 +4805,9 @@ pub(crate) fn unsupported_index_type(
             ))),
         };
     }
-    if parse_geo_2d(key_spec, options).is_some() {
+    if parse_geo_2d(key_spec, options).is_some()
+        || vector_index::VectorIndex::parse(key_spec, options).is_some()
+    {
         return None;
     }
     for (field, v) in key_spec {
@@ -4824,6 +4835,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
     let geo_2d = parse_geo_2d(&key_spec, opts);
     let geo_sphere = parse_geo_sphere(&key_spec, opts);
     let wildcard = WildcardDesc::parse(&key_spec, opts);
+    let vector = vector_index::VectorIndex::parse(&key_spec, opts);
     IndexDesc {
         name,
         key_spec,
@@ -4836,6 +4848,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         geo_2d,
         geo_sphere,
         wildcard,
+        vector,
         clustered: false,
         rid_bytes: false,
         key_order: index_bindata_order(opts),
@@ -6726,6 +6739,10 @@ pub struct Storage {
     /// relation-name lookup [`Self::index_owners`] answers from, kept
     /// current from the index catalog's change log (RP-928).
     index_names: Mutex<Option<IndexNameIndex>>,
+    /// What is kept about the vector indexes in use, by table ident.
+    vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
+    /// The snapshots transactions and vector searches read in.
+    snapshots: Arc<vector_index::Snapshots>,
     /// Dirty budget for one multi-document transaction, as a share of the
     /// cache: 0.75 x the engine's trigger ([`dirty_trigger`]), the shape of
     /// mongod's `TransactionTooLargeForCache` threshold. A transaction's dirty
@@ -10016,6 +10033,8 @@ impl Storage {
             list_cache: std::sync::RwLock::new(HashMap::new()),
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
+            vector_states: Mutex::default(),
+            snapshots: Arc::default(),
             txn_dirty_share: opts
                 .txn_dirty_budget
                 .unwrap_or(true)
@@ -12399,6 +12418,7 @@ impl Storage {
     /// Drop `ident`'s table now if nothing has it open, else when the
     /// drop-pending reaper next finds it free (`drop_pending`).
     fn drop_ident_table(&self, ident: &str) {
+        self.forget_vector_state(ident);
         self.drop_pending.lock().push(ident.to_string());
         reap_drop_pending(&self.conn, &self.drop_pending);
     }
@@ -14688,6 +14708,7 @@ impl Storage {
             registry_gen: 0,
             planner_gen: None,
             catalog_epoch: 0,
+            snapshot: None,
             opened_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_micros() as i64),
@@ -14796,8 +14817,10 @@ impl Storage {
         let registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
         let planner_gen = planner_settled();
         let catalog_epoch = catalog_changes::catalog_epoch();
+        let snapshot = self.snapshots.note();
         match session.reset_snapshot() {
             Ok(()) => {
+                handle.snapshot = Some(snapshot);
                 handle.epoch = Some(epoch);
                 handle.catalog_epoch = catalog_epoch;
                 handle.registry_gen = registry_gen;
@@ -14863,6 +14886,7 @@ impl Storage {
             handle.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
             handle.planner_gen = planner_settled();
             handle.catalog_epoch = catalog_changes::catalog_epoch();
+            handle.snapshot = Some(self.snapshots.note());
             session.begin_transaction(None)?;
             handle.began = true;
         }
@@ -15126,6 +15150,7 @@ impl Storage {
         LAST_COMMIT_TS.with(|t| t.set(None));
         // Given back once the transaction has ended, whichever way.
         let _grown = handle.cache_part.take();
+        let _snapshot = handle.snapshot.take();
         if handle.doomed {
             self.rollback_user_transaction(handle)?;
             return Err(StorageError::WriteConflict);
@@ -15337,6 +15362,7 @@ impl Storage {
         release_shared: bool,
     ) -> Result<()> {
         let _grown = handle.cache_part.take();
+        let _snapshot = handle.snapshot.take();
         let _planner = PlannerScope::ending(handle);
         let _registry = RegistryEnd(std::mem::take(&mut handle.wrote_registry));
         handle.deferred_creates.clear();
@@ -15524,6 +15550,7 @@ impl Storage {
             fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
             fresh.planner_gen = planner_settled();
             fresh.catalog_epoch = catalog_changes::catalog_epoch();
+            fresh.snapshot = Some(self.snapshots.note());
             session.begin_transaction(None)?;
             fresh.began = true;
             // Any read takes the snapshot; the collection registry always
@@ -15647,6 +15674,7 @@ impl Storage {
                     fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
                     fresh.planner_gen = planner_settled();
                     fresh.catalog_epoch = catalog_changes::catalog_epoch();
+                    fresh.snapshot = Some(self.snapshots.note());
                     session.begin_transaction(None)?;
                     fresh.began = true;
                     // REPEATABLE READ may move only onto a snapshot that sees
@@ -15767,6 +15795,7 @@ impl Storage {
             standin.opened_at = handle.opened_at;
             standin.doomed = true;
             if let Some(session) = standin.session.as_ref() {
+                standin.snapshot = Some(self.snapshots.note());
                 session.begin_transaction(None)?;
                 standin.began = true;
             }
@@ -19391,6 +19420,7 @@ impl Storage {
                     })
                 })?;
             }
+            self.build_if_vector(&*self.op_session()?, &ident, db, coll, key_spec, options)?;
             // The catalog row is the commit point of a fully-built index.
             self.retry_write_conflicts("create_index", || {
                 let session = self.op_session()?;
@@ -19444,6 +19474,7 @@ impl Storage {
         let mut listed = false;
         let made = (|| -> Result<()> {
             self.insert_built_entries(session, &ident, db, coll, name, &plan.entries)?;
+            self.build_if_vector(session, &ident, db, coll, key_spec, options)?;
             record_index_ident(self, session, db, coll, name, &ident, true)?;
             listed = true;
             self.commit_index(
@@ -19470,6 +19501,27 @@ impl Storage {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// Build a vector index into its table `ident`.
+    fn build_if_vector(
+        &self,
+        session: &Session,
+        ident: &str,
+        db: &str,
+        coll: &str,
+        key_spec: &Document,
+        options: &Document,
+    ) -> Result<()> {
+        let index = vector_index::VectorIndex::parse(key_spec, options);
+        let Some(index) = index.filter(|_| index_ready(options)) else {
+            return Ok(());
+        };
+        let partial = options
+            .get_document("partialFilterExpression")
+            .ok()
+            .filter(|d| !d.is_empty());
+        self.build_vector_index(session, (db, coll), &index, partial, ident)
     }
 
     /// Write a building index's entry rows into its table `ident`.
@@ -19655,7 +19707,10 @@ impl Storage {
     ) -> Result<Option<IndexPlan>> {
         // An index not ready is built empty: no row is read, so no key can
         // fail and no duplicate is reported.
-        let entries: Vec<EntryKey> = if !index_ready(options) {
+        let entries: Vec<EntryKey> = if !index_ready(options)
+            || vector_index::VectorIndex::parse(key_spec, options).is_some()
+        {
+            // (A vector index is built straight into its table.)
             Vec::new()
         } else if let Some(geo) = &geo {
             // 2d geo index: one geohash cell per point-valued doc. Always flagged
@@ -21515,6 +21570,10 @@ impl Storage {
         if !self.doc_in_partial(doc, desc)? {
             return Ok(out);
         }
+        if let Some(v) = &desc.vector {
+            out.extend(v.entry(doc, recordid)?);
+            return Ok(out);
+        }
         // A geo index: its keys, as mongod's `get2DKeys` / `getS2Keys` make them.
         if let Some(geo) = &desc.geo_2d {
             let shape = desc.shape();
@@ -21776,7 +21835,8 @@ impl Storage {
     ) -> Result<()> {
         // An index being built over the collection records the write too.
         self.index_build_side_write(session, db, coll, Some(doc), None, recordid)?;
-        for desc in descs {
+        // A vector index's entries go when it is vacuumed.
+        for desc in descs.iter().filter(|d| d.vector.is_none()) {
             let entries = self.packed_entry_keys(doc, desc, recordid)?;
             if entries.is_empty() {
                 continue;
@@ -21922,6 +21982,9 @@ impl Storage {
         name: &str,
         entry: &EntryKey,
     ) -> Result<()> {
+        if vector_index::is_vector_entry(entry) {
+            return self.put_vector_entry(session, (db, coll, name), entry);
+        }
         cur.reset()?;
         cur.set_key_u(&entry.key);
         cur.set_value_u(&entry.type_bits);
@@ -22002,7 +22065,7 @@ impl Storage {
                 additions.push((desc.name.clone(), packed.clone()));
             }
             for packed in old_keys.difference(&new_keys) {
-                if is_metadata_entry(packed) {
+                if desc.vector.is_some() || is_metadata_entry(packed) {
                     continue;
                 }
                 removals.push((desc.name.clone(), packed.clone()));
@@ -22019,7 +22082,11 @@ impl Storage {
     /// index holds no whole-array key, which is not one of mongod's. A
     /// geo index: its entries.
     fn reference_keys(&self, doc: &Document, desc: &IndexDesc) -> Result<HashSet<Vec<u8>>> {
-        if desc.geo_2d.is_some() || desc.geo_sphere.is_some() || desc.wildcard.is_some() {
+        if desc.geo_2d.is_some()
+            || desc.geo_sphere.is_some()
+            || desc.wildcard.is_some()
+            || desc.vector.is_some()
+        {
             // Only the number of keys a write adds or removes is read from
             // this (`keysInserted`, `keysDeleted`), the same RecordId on both
             // sides of the difference: which one is of no account.
@@ -22482,6 +22549,7 @@ impl Storage {
                 prepare_unique: false,
                 partial: None,
                 geo_2d: None,
+                vector: None,
                 geo_sphere: None,
                 wildcard: None,
                 clustered,
@@ -22789,7 +22857,7 @@ impl Storage {
             {
                 id_missing += 1;
             }
-            for desc in &descs {
+            for desc in descs.iter().filter(|d| d.vector.is_none()) {
                 let packed = self.packed_entry_keys(&doc, desc, &recordid)?;
                 let held = if desc.geo_2d.is_some()
                     || desc.geo_sphere.is_some()

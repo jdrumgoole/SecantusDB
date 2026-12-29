@@ -794,11 +794,16 @@ dependencies = [
  "flate2",
  "libc",
  "secantus-core",
+ "secantus-vector",
  "secantus-wt",
  "serde_json",
  "tar",
  "tempfile",
 ]
+
+[[package]]
+name = "secantus-vector"
+version = "0.5.3-beta.200"
 
 [[package]]
 name = "secantus-wiredtiger-sys"

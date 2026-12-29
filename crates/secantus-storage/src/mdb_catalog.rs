@@ -141,6 +141,17 @@ pub fn default_index_table_cfg(unique: bool, logged: bool) -> String {
     index_table_cfg(unique, false, "", Some(""), logged)
 }
 
+/// A vector index's table (`vector_index`). Its vectors do not compress, a
+/// search reads them one at a time from all over the table, so a page holds
+/// few, and none of up to 2,000 dimensions is kept off its page.
+pub fn vector_index_table_cfg(logged: bool) -> String {
+    let tail = if logged { ",log=(enabled=true)" } else { "" };
+    format!(
+        "type=file,internal_page_max=16k,leaf_page_max=8k,leaf_value_max=16k,checksum=on,\
+         prefix_compression=false,block_compressor=,key_format=u,value_format=u{tail}"
+    )
+}
+
 /// The `storageEngine.wiredTiger.configString` of a `storageEngine` option
 /// document (an index spec's, or a collection's `indexOptionDefaults`'s),
 /// or `""`.
