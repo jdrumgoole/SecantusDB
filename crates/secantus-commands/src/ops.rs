@@ -1169,7 +1169,9 @@ pub struct ListingGuard {
 
 impl Drop for ListingGuard {
     fn drop(&mut self) {
-        *self.running.listing_lock() = self.previous.clone();
+        // Swapped, not copied: the command's own listing holds every
+        // statement it was sent, and this runs once for each of them.
+        std::mem::swap(&mut *self.running.listing_lock(), &mut self.previous);
     }
 }
 
