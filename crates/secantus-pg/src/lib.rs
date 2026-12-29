@@ -5797,7 +5797,7 @@ pub struct PgHandler {
     /// The types a statement's context gives its undeclared parameters, by
     /// its text: the state they were read under, the types known without the
     /// catalog, and the types with it (`context_param_types`).
-    context_types: Mutex<HashMap<String, ((u64, u64), ContextTypes)>>,
+    context_types: Mutex<HashMap<String, ContextTypesAt>>,
     /// A unique index's insert-time SSI checks, `(index, leaf)`, held to
     /// the statement's end (`ssi_flush_unique`).
     ssi_unique_pending: Mutex<Vec<(i64, u32)>>,
@@ -69383,6 +69383,9 @@ fn invalid_text(text: &str, want: &str) -> PgWireError {
 
 /// The parameter types a statement gives without the catalog, and with it.
 type ContextTypes = (Vec<Option<String>>, Vec<Option<String>>);
+
+/// Those, and the state of the catalog they were read under.
+type ContextTypesAt = ((u64, u64), ContextTypes);
 
 /// The wire name of the numeric type `name` (its modifier left out), if it
 /// is one.
