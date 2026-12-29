@@ -169,7 +169,8 @@ impl Header {
     /// the body length (`message_length - HEADER_SIZE`) on success. Both bounds
     /// are fatal (Python raises a bare `WireProtocolError`).
     pub fn body_len(&self) -> Result<usize, WireError> {
-        // Compared as signed: a negative length must not pass as a huge one.
+        // Compared as the signed number it is: cast first, a negative length
+        // is a huge one.
         if self.message_length < HEADER_SIZE as i32 {
             return Err(WireError::Protocol(format!(
                 "message length {} < header size {HEADER_SIZE}",
@@ -939,6 +940,13 @@ mod tests {
             op_code: OP_MSG,
         };
         assert!(short.body_len().is_err());
+        for message_length in [-1, 0, 15, i32::MIN] {
+            let bad = Header {
+                message_length,
+                ..short
+            };
+            assert!(bad.body_len().is_err(), "{message_length}");
+        }
         let huge = Header {
             message_length: MAX_MESSAGE_SIZE + 1,
             request_id: 0,
@@ -946,14 +954,6 @@ mod tests {
             op_code: OP_MSG,
         };
         assert!(huge.body_len().is_err());
-        // Read as unsigned, a negative length was a body of 2^64 bytes.
-        for message_length in [-1, i32::MIN] {
-            let negative = Header {
-                message_length,
-                ..huge
-            };
-            assert!(negative.body_len().is_err());
-        }
         let ok = Header {
             message_length: 100,
             request_id: 0,

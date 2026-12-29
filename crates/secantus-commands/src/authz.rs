@@ -367,7 +367,7 @@ pub(crate) fn check(name: &str, doc: &Document, db: &str, az: &Authz) -> Result<
         "shardingState" => c.cluster("shardingState"),
         "killOp" => c.cluster("killop"),
         "currentOp" => {
-            if !truthy(doc.get("$ownOps")) {
+            if !crate::ops::own_ops(doc) {
                 c.cluster("inprog");
             }
         }

@@ -1651,6 +1651,7 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         )
         .into_reply());
     }
+    crate::ops::note_cursor(cursors.snapshot_of(cursor_id));
     // mongod checks the operation for interrupt once it has the cursor
     // pinned, unless the cursor waits for data (`getmore_cmd.cpp`, RM-360).
     if !(info.tailable && info.await_data) {

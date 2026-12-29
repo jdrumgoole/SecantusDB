@@ -6326,16 +6326,18 @@ pub fn current_op(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 Some((h, p)) => format!("{h}:{p}"),
                 None => "secantus".to_string(),
             };
-            let all = doc.get("$all").is_some_and(crate::util::truthy);
+            let all = doc.get("$all").is_some_and(crate::util::true_value);
             // `$ownOps` lists the caller's operations only.
-            let own = doc.get("$ownOps").is_some_and(crate::util::truthy);
+            // Read as the privilege check reads it: a value the two read
+            // differently would list everyone's to a user without `inprog`.
+            let own = crate::ops::own_ops(doc);
             let caller = crate::session::authenticated(ctx);
             let mut rows: Vec<Document> = registry
                 .snapshot()
                 .iter()
                 .filter(|op| !own || op.coauthorized_with(&caller))
                 .filter(|op| all || op.active())
-                .map(|op| op.describe(&host, ctx.storage().ok(), ctx.cursors.as_deref()))
+                .map(|op| op.describe(&host, ctx.storage().ok()))
                 .collect();
             // `$all` lists a connection between its commands too; with
             // access control on, not beside `$ownOps` (measured 8.2.11,

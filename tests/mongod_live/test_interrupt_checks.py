@@ -70,6 +70,7 @@ remainder: plans with several candidates, the pipelines it does not model,
 from __future__ import annotations
 
 import contextlib
+import random
 from collections.abc import Callable
 from typing import Any
 
@@ -1340,9 +1341,9 @@ def test_a_pipeline_line_counts_mongods_interrupt_checks(
     scenario = PIPELINES[label]
     setup, op, commands = scenario
 
-    def answer(client: Any, is_mongod: bool) -> list:
+    def answer(client: Any, is_mongod: bool, order: int = 0) -> list:
         with no_timed_yields(client):
-            lines, _ = logged(client, is_mongod, setup, op)
+            lines, _ = logged(client, is_mongod, _in_order(setup, order), op)
         return [
             (
                 next(iter(attr["command"])),
@@ -1362,19 +1363,41 @@ def test_a_pipeline_line_counts_mongods_interrupt_checks(
     # runs over four processes). Where a later `$match` drops groups, which
     # batch each drop lands in follows that order: those twelve runs gave
     # that pipeline's getMores 3, 4, ... ten times and 4, 3, ... twice
-    # (snapshot PR #3246 drew the second). So mongod is measured again, a
-    # bounded number of times, until it gives our answer: ours must be one
-    # mongod gives, and a pipeline whose order cannot move gives one answer
-    # every time, so it is held to that one.
-    drawn = []
-    for _ in range(_DRAWS):
-        theirs = answer(mongod_rs, True)
+    # (snapshot PR #3246 drew the second). So both are measured again, a
+    # bounded number of times, until they share an answer. This server hands
+    # its groups on in the order it first saw them, so each time the
+    # documents go in in another order, the same on both servers: drawing
+    # mongod alone against our one order missed it 30 times over, twice
+    # (RM-1081, RM-10035). A pipeline whose order cannot move gives one
+    # answer every time, so it is held to that one, and a miscount of ours
+    # moves every answer we give.
+    ours_drawn, drawn = [ours], []
+    for order in range(_DRAWS):
+        theirs = answer(mongod_rs, True, order)
         assert theirs, f"{label}: mongod wrote no line"
         assert all(n is not None for _, n, _, _ in theirs), theirs
-        if theirs == ours:
-            return
         drawn.append(theirs)
-    assert ours == drawn[0], f"{label}: ours {ours}, mongod in {_DRAWS} runs {drawn}"
+        if order:
+            ours_drawn.append(answer(rust_mongo, False, order))
+        if any(o in drawn for o in ours_drawn):
+            return
+    raise AssertionError(f"{label}: in {_DRAWS} runs ours gave {ours_drawn}, mongod {drawn}")
+
+
+def _in_order(setup: Callable[[Any], Any], order: int) -> Callable[[Any], Any]:
+    """`setup`, its documents then put in again in the shuffle `order` names
+    (0: as they were)."""
+    if not order:
+        return setup
+
+    def shuffled(db: Any) -> None:
+        setup(db)
+        documents = list(db.c.find())
+        random.Random(order).shuffle(documents)
+        db.c.delete_many({})
+        db.c.insert_many(documents)
+
+    return shuffled
 
 
 #: How many times a pipeline is run on mongod before ours is held not to be

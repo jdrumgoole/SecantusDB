@@ -153,7 +153,16 @@ fn without_the_budget_wiredtiger_rolls_the_transaction_back() {
     let st = Storage::open_with_options(
         home.to_str().unwrap(),
         &StorageOptions {
-            wt_config: Some(secantus_storage::wt_config("128M", 1000, false, "10MB")),
+            // 512 MB, not the 128 of this file's other stores. Which answer
+            // the rollback gives is mongod's rule: `TransactionTooLargeForCache`
+            // when the transaction holds more than 0.75 of the cache's dirty
+            // leaf bytes. A page being evicted counts twice while it is
+            // rebuilt, and each of these documents is a page of 1 MB, so in
+            // 128 MB, where the rollback comes at 14 to 18 of them, the four
+            // eviction threads made 17 the transaction's of 21 dirty, 0.749,
+            // and the answer a WriteConflict (CI, 2026-12-20 and 12-24;
+            // reproduced 2026-12-29).
+            wt_config: Some(secantus_storage::wt_config("512M", 1000, false, "10MB")),
             txn_dirty_budget: Some(false),
             ..StorageOptions::default()
         },
@@ -162,7 +171,7 @@ fn without_the_budget_wiredtiger_rolls_the_transaction_back() {
     let filler = "x".repeat(1024 * 1024);
     let mut txn = st.begin_user_transaction().unwrap();
     let mut ended = None;
-    for i in 0..256i64 {
+    for i in 0..1024i64 {
         let checked =
             st.with_user_transaction_checks(&mut txn, || st.collection_exists("app", "c"));
         match checked {
@@ -181,7 +190,7 @@ fn without_the_budget_wiredtiger_rolls_the_transaction_back() {
             }
         }
     }
-    let (at, documents, err) = ended.expect("WiredTiger never ended a 256 MB transaction");
+    let (at, documents, err) = ended.expect("WiredTiger never ended a 1 GB transaction");
     assert!(
         matches!(err, StorageError::TransactionTooLargeForCache),
         "ended in the {at} after {documents} MB with {err:?}"
