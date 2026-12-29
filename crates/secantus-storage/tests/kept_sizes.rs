@@ -210,9 +210,20 @@ fn check(st: &Storage, what: &str) {
             );
         }
     }
-    let oplog = st.read_oplog(0, usize::MAX).unwrap();
-    let kept = st.collection_sizes("local", "oplog.rs").unwrap();
-    assert_eq!(kept.records, oplog.len() as i64, "{what}: the oplog");
+    // The store trims its oplog as it runs: compare two readings between
+    // which it did not.
+    let kept = || st.collection_sizes("local", "oplog.rs").unwrap().records;
+    let mut held = kept();
+    for _ in 0..50 {
+        let oplog = st.read_oplog(0, usize::MAX).unwrap().len() as i64;
+        let after = kept();
+        if held == after {
+            assert_eq!(held, oplog, "{what}: the oplog");
+            return;
+        }
+        held = after;
+    }
+    panic!("{what}: the oplog never stood still");
 }
 
 struct Random(u64);
@@ -401,4 +412,47 @@ fn a_standalone_copied_while_one_document_changes_opens() {
             assert_eq!(copied.collection_sizes("app", "one").unwrap().records, 1);
         }
     });
+}
+
+/// A table dropped while the store runs is gone after a crash too, wherever
+/// the last checkpoint and its replay position fall about the drop.
+#[test]
+fn a_store_copied_while_collections_come_and_go_opens() {
+    for mode in MODES {
+        let files = Memory::default();
+        let (st, _home) = open(&files, mode);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..3 {
+                let (st, stop) = (&st, &stop);
+                s.spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        n += 1;
+                        let coll = format!("c{t}_{}", n % 3);
+                        st.create_index("app", &coll, "k_1", &doc! {"k": 1}, &Document::new())
+                            .unwrap();
+                        let doc = bson::to_vec(&doc! {"_id": n, "k": n}).unwrap();
+                        st.insert_one("app", &coll, &doc).unwrap();
+                        if n % 2 == 0 {
+                            st.drop_collection("app", &coll).unwrap();
+                        }
+                    }
+                });
+            }
+            let _stop = Stop(&stop);
+            for n in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                st.checkpoint_now().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(n * 5));
+                let (copied, _home) = open(&files.copy(), mode);
+                check(&copied, &format!("copy {n}"));
+                for coll in copied.list_collections("app").unwrap() {
+                    let all = copied.count_matching("app", &coll, &doc! {}, None);
+                    let held = copied.collection_sizes("app", &coll).unwrap().records;
+                    assert_eq!(all.unwrap() as i64, held as i64, "{coll} of copy {n}");
+                }
+            }
+        });
+    }
 }

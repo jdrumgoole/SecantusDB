@@ -584,6 +584,14 @@ impl Connection {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Take every timestamped table back to the stable timestamp, which must
+    /// be set (`WT_CONNECTION::rollback_to_stable`). No transaction may be
+    /// running and no cursor open.
+    pub fn rollback_to_stable(&self) -> Result<()> {
+        let rollback = unsafe { (*self.ptr).rollback_to_stable }.unwrap();
+        check(unsafe { rollback(self.ptr, ptr::null()) })
+    }
+
     /// Open a new session (thread-affine — open one per thread). Inside a
     /// [`TransactionScope`] it never waits for room in the cache.
     pub fn open_session(&self) -> Result<Session> {

@@ -8595,6 +8595,51 @@ fn read_replay_from(session: &Session) -> Result<Option<u64>> {
     }
 }
 
+/// Take the data tables of a standalone that was killed back to the position
+/// its last checkpoint recorded ([`write_replay_from`]).
+///
+/// That checkpoint also holds writes committed after the position, and the
+/// history store with it already ends a version of a key where such a write
+/// replaced it. Replaying the oplog over those would write each of them a
+/// second time, and WiredTiger panics on a version that ends twice. Going back
+/// first is what mongod does before it applies its oplog
+/// (`ReplicationRecovery` recovers to the stable timestamp): each entry is
+/// then applied once, at its own timestamp, over what it was first applied to.
+/// The oldest timestamp is never past the position ([`advance_timestamps`]),
+/// so the history to go back to is there.
+fn roll_back_to_replay_position(conn: &Connection) -> Result<()> {
+    let position = {
+        let session = conn.open_session()?;
+        if stored_data_logging(&session)? != Some(true)
+            || conn
+                .query_timestamp("get=recovery")?
+                .trim_start_matches('0')
+                != ""
+            || sizes::SizeStorer::clean_close_marker(&session)?.is_some()
+        {
+            return Ok(());
+        }
+        let Some(position) = read_replay_from(&session)?.filter(|p| *p > 0) else {
+            return Ok(());
+        };
+        let Some(entry) = mdb_catalog::entry_of_ns(&session, OPLOG_NS)? else {
+            return Ok(());
+        };
+        let ident = entry
+            .get_str("ident")
+            .map_err(|e| StorageError::Bson(e.to_string()))?;
+        let last =
+            newest_entry_at_or_below(&session, &mdb_catalog::table_uri(ident), i64::MAX as u64)?;
+        // With no entry after it there is nothing to go back from.
+        if last.is_none_or(|last| last <= position) {
+            return Ok(());
+        }
+        position
+    };
+    set_timestamp_forward(conn, "stable", position)?;
+    Ok(conn.rollback_to_stable()?)
+}
+
 /// The newest entry of the oplog at `oplog_uri` at or below `bound` (a
 /// 64-bit timestamp, which is also an entry's position), as mongod's
 /// `findOplogOpTimeLessThanOrEqualToTimestamp` finds it; `None` when there
@@ -9754,6 +9799,9 @@ impl Storage {
             }
         }
         let conn = Arc::new(open_engine(home, config, &opts.files)?);
+        if !in_memory {
+            roll_back_to_replay_position(&conn)?;
+        }
         let base = parse_cache_bytes(config);
         let cache_room = opts
             .transaction_memory
@@ -12921,17 +12969,6 @@ impl Storage {
         } else {
             0
         };
-        // A standalone's checkpoint holds every write that was committed as
-        // it was taken, those after the position it is replayed from among
-        // them ([`unstable_checkpoint`]), so an older write is replayed over a
-        // newer one of the same key. WiredTiger takes no write at a timestamp
-        // before the key's last, so all of them commit at the newest entry's.
-        let newest = if self.timestamped && !self.member.load(Ordering::Acquire) {
-            newest_entry_at_or_below(&self.conn.open_session()?, &self.oplog_uri, i64::MAX as u64)?
-                .unwrap_or(0)
-        } else {
-            0
-        };
         let result = loop {
             let rows = match self.read_oplog(next, 2000) {
                 Ok(r) => r,
@@ -12959,7 +12996,7 @@ impl Storage {
                     continue;
                 }
                 // The replayed write commits at its entry's own timestamp.
-                REPLAY_TS.with(|c| c.set(if self.timestamped { ts.max(newest) } else { 0 }));
+                REPLAY_TS.with(|c| c.set(if self.timestamped { ts } else { 0 }));
                 // One operation at a time: an `applyOps` entry (a batch, a
                 // transaction) holds several. Which rows' headers it writes
                 // is the entry's, not one op's (RP-2125).
@@ -13350,7 +13387,8 @@ impl Storage {
                         }
                     }
                     let demanded = requested.swap(false, Ordering::AcqRel)
-                        || files.as_ref().is_some_and(|f| f.0.wants_checkpoint());
+                        || files.as_ref().is_some_and(|f| f.0.wants_checkpoint())
+                        || drop_pending.crowded();
                     if waited < interval && !demanded {
                         continue;
                     }
@@ -24771,6 +24809,7 @@ impl Storage {
             .collect();
         let mut keyed: Vec<(Vec<SortPart>, usize)> = Vec::with_capacity(blobs.len());
         for (at, blob) in blobs.iter().enumerate() {
+            deadline::check_memory().map_err(|_| StorageError::MaxTimeExpired)?;
             let d = secantus_core::bsondoc::fields(blob, |key| tops.contains(&key))
                 .map_err(|_| StorageError::QueryUnsupported)?;
             keyed.push((sort_key(&d, &spec, coll_opt)?, at));
@@ -29346,6 +29385,17 @@ impl DropPending {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    }
+
+    /// Whether so many dropped tables wait for a checkpoint that one should
+    /// not wait for its interval. Each holds an open file and some 75 kB of
+    /// the engine's memory until then: a client making and dropping (or
+    /// rolling back) a few tables a second held a gigabyte.
+    fn crowded(&self) -> bool {
+        const TOO_MANY: usize = 256;
+        let completed = self.completed.load(Ordering::SeqCst);
+        let list = self.idents.lock().unwrap_or_else(|e| e.into_inner());
+        list.len() >= TOO_MANY && list.iter().filter(|(_, at)| completed <= *at).count() >= TOO_MANY
     }
 
     fn put_back(&self, idents: Vec<(String, u64)>) {

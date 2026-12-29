@@ -1358,6 +1358,7 @@ fn sort_members(
             .iter()
             .filter_map(|m| m.doc.as_deref())
             .map(|b| {
+                secantus_core::deadline::check_memory().map_err(|_| out_of_time())?;
                 let doc = secantus_core::bsondoc::from_bytes(b).map_err(undecodable)?;
                 match project {
                     Some((spec, query)) => {

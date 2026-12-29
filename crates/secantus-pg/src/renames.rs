@@ -576,7 +576,53 @@ impl PgHandler {
                 self.rewrite_catalog(&def.name.clone(), &def)?;
             }
         }
+        self.rewrite_stored_sql(&|sql| {
+            secantus_pgplan::stored_names::relation_moved(sql, name, to)
+        })?;
         done("ALTER SEQUENCE")
+    }
+
+    /// Every stored expression that names a renamed or moved object by its
+    /// text -- a column's default or generation expression, a CHECK, a
+    /// view's query -- after `moved` rewrote it. PostgreSQL's node trees
+    /// name it by oid, which a rename keeps.
+    pub(crate) fn rewrite_stored_sql(
+        &self,
+        moved: &dyn Fn(&str) -> Option<String>,
+    ) -> PgWireResult<()> {
+        for mut def in self.all_table_defs()? {
+            let mut changed = false;
+            for c in &mut def.columns {
+                for key in ["default_expr", "default_sql", "generated"] {
+                    if let Some(new) = c.extra.get_str(key).ok().and_then(moved) {
+                        c.extra.insert(key, new);
+                        changed = true;
+                    }
+                }
+            }
+            for check in &mut def.check_constraints {
+                if let Some(new) = moved(&check.expression) {
+                    check.expression = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.rewrite_catalog(&def.name.clone(), &def)?;
+            }
+        }
+        for coll in [Self::VIEW_COLLECTION, Self::MATVIEW_COLLECTION] {
+            for d in self.type_catalog_docs(coll)?.iter() {
+                let Some(new) = d.get_str("definition").ok().and_then(moved) else {
+                    continue;
+                };
+                let id = d.get_str("_id").unwrap_or_default().to_string();
+                let mut doc = Document::clone(d);
+                doc.insert("definition", new);
+                self.delete_type_doc(coll, &id)?;
+                self.insert_type_doc(coll, &id, doc)?;
+            }
+        }
+        Ok(())
     }
 
     /// `ALTER TRIGGER t ON tab RENAME TO u`.

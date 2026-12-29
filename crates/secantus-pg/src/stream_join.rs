@@ -512,11 +512,15 @@ impl PgHandler {
                     Some((_, field)) => resolve_cell(&d, field, None, schema[i].datatype(), &tz)?,
                     None => None,
                 };
-                row.insert(c.field(), v.unwrap_or(Bson::Null));
+                let (field, v) = (c.field(), v.unwrap_or(Bson::Null));
+                let v = secantus_pgplan::carry_subms(&mut row, &field, v);
+                row.insert(field, v);
             }
             let mut keyed = Document::new();
             for (key, field) in columns {
-                keyed.insert(key.clone(), row.get(field).cloned().unwrap_or(Bson::Null));
+                let v = secantus_pgplan::field_value(&row, field);
+                let v = secantus_pgplan::carry_subms(&mut keyed, key, v);
+                keyed.insert(key.clone(), v);
             }
             out.push(keyed);
         }

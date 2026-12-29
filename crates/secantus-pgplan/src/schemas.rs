@@ -272,6 +272,11 @@ pub fn set_relation_keys(
     });
 }
 
+/// The installed definition of the user table `key`.
+pub(crate) fn table_def(key: &str) -> Option<std::sync::Arc<TableDef>> {
+    RELATION_KEYS.with(|k| k.borrow().tables.iter().find(|t| t.name == key).cloned())
+}
+
 /// Add one relation key to the installed set: a TEMP table a statement
 /// created part-way through a larger one (a trigger's transition table, a
 /// function body's own temp table), which the next statement inside it must
@@ -305,8 +310,24 @@ pub fn public_shadows_catalog(name: &str) -> bool {
     crate::system_relation("pg_catalog", name).is_some()
 }
 
+thread_local! {
+    /// `DROP SCHEMA public` took it: unlike the others every database is
+    /// made with, it is a schema a user may drop and make again.
+    static PUBLIC_DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install whether the database has a `public` schema.
+pub fn set_public_exists(exists: bool) {
+    if PUBLIC_DROPPED.with(|d| d.replace(!exists)) == exists {
+        bump_resolve_epoch();
+    }
+}
+
 /// Does `schema` exist?
 pub fn schema_exists(schema: &str) -> bool {
+    if schema == "public" {
+        return !PUBLIC_DROPPED.with(std::cell::Cell::get);
+    }
     is_builtin(schema) || USER_SCHEMAS.with(|s| s.borrow().iter().any(|n| n == schema))
 }
 
@@ -455,6 +476,29 @@ pub fn routine_search_path() -> Vec<String> {
         path.insert(0, "pg_catalog".into());
     }
     path
+}
+
+/// `schema.name` as `quote_qualified_identifier` prints it.
+pub fn dotted(schema: &str, name: &str) -> String {
+    let quote = crate::scalar::quote_identifier;
+    format!("{}.{}", quote(schema), quote(name))
+}
+
+/// A relation's catalog key as `generate_qualified_relation_name` prints it.
+pub fn qualified_relation(key: &str) -> String {
+    let (schema, name) = split_key(key);
+    dotted(&schema, &name)
+}
+
+/// A relation's catalog key as `generate_relation_name` prints it: bare
+/// where the search path finds it by its name alone.
+pub fn shown_relation(key: &str) -> String {
+    let (schema, name) = split_key(key);
+    if resolve_unqualified(&name) == key {
+        crate::scalar::quote_identifier(&name)
+    } else {
+        dotted(&schema, &name)
+    }
 }
 
 /// A stored name (`name` for `public`'s, `schema.name` for another schema's)
@@ -1512,6 +1556,17 @@ pub(crate) fn relation_exists(key: &str) -> bool {
 /// holding it, else the bare name (whose lookup then fails as PostgreSQL's
 /// does, naming what the user wrote).
 pub fn resolve_unqualified(name: &str) -> String {
+    resolve_beside(name, None)
+}
+
+/// [`resolve_unqualified`] while a table is made, whose key is `making`: its
+/// own constraints find it as if it were there already.
+fn resolve_beside(name: &str, making: Option<&str>) -> String {
+    let relation_exists = |key: &str| making == Some(key) || relation_exists(key);
+    // The session may have no temp schema until this table makes it.
+    if let Some(key) = making.filter(|k| k.starts_with("pg_temp_") && split_key(k).1 == name) {
+        return key.to_string();
+    }
     // The session's temp schema is searched first for relations, as
     // PostgreSQL's implicit `pg_temp` is.
     if let Some(t) = temp_schema() {
@@ -1635,6 +1690,13 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
         r.schemaname.clear();
         return Ok(());
     }
+    // Which `public` is too, once dropped.
+    if !schema_exists(&r.schemaname) {
+        return Err(Error::Sqlstate(
+            "3F000",
+            format!("schema \"{}\" does not exist", r.schemaname),
+        ));
+    }
     if r.schemaname == "public" && public_shadows_catalog(&r.relname) {
         r.relname = relation_key("public", &r.relname);
         r.schemaname.clear();
@@ -1642,12 +1704,6 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
     }
     if is_builtin(&r.schemaname) {
         return Ok(());
-    }
-    if !schema_exists(&r.schemaname) {
-        return Err(Error::Sqlstate(
-            "3F000",
-            format!("schema \"{}\" does not exist", r.schemaname),
-        ));
     }
     r.relname = relation_key(&r.schemaname, &r.relname);
     r.schemaname.clear();
@@ -1865,8 +1921,13 @@ fn qualify_constraint(
     Ok(())
 }
 
-/// Point every REFERENCES to the unqualified `bare` at `key`.
+/// Point every REFERENCES to the unqualified `bare` at `key`, the table being
+/// made, where that is what the name finds: in `create table s.t (...
+/// references t)` it is `public.t` while `s` is not on the path.
 fn self_references(elts: &mut [pg_query::protobuf::Node], bare: &str, key: &str) {
+    if resolve_beside(bare, Some(key)) != key {
+        return;
+    }
     let fix = |c: &mut pg_query::protobuf::Constraint| {
         if let Some(pk) = c.pktable.as_mut() {
             if pk.schemaname.is_empty() && pk.relname == bare {

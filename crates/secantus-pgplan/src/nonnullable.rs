@@ -1369,6 +1369,7 @@ mod tests {
         let sql = |name: &str, args: usize, body: &str, volatile: bool| UserFn {
             name: name.into(),
             volatile,
+            immutable: !volatile,
             schema: "public".into(),
             arg_types: vec!["int4".into(); args],
             return_type: "int4".into(),

@@ -2167,7 +2167,22 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         // server keeps `adbin` as the rendered TEXT already (see the
         // `pg_attrdef` rows), so it hands the first argument straight back.
         "pg_get_expr" => Ok(match args.first() {
-            Some(Bson::String(sql)) => Bson::String(regclass_constants_visible(sql)),
+            Some(Bson::String(sql)) => {
+                // `pg_get_expr(tree, relid, true)`: printed anew, without
+                // the parentheses precedence makes needless.
+                let pretty = match args.get(2) {
+                    Some(Bson::Boolean(true)) => args
+                        .get(1)
+                        .and_then(oid_argument)
+                        .and_then(crate::user_relation_key)
+                        .and_then(|key| crate::schemas::table_def(&key))
+                        .and_then(|def| crate::ruleutils::expr_def_pretty(sql, &def)),
+                    _ => None,
+                };
+                Bson::String(crate::stored_names::printed(
+                    pretty.as_deref().unwrap_or(sql),
+                ))
+            }
             Some(other) => other.clone(),
             None => Bson::Null,
         }),
@@ -2419,7 +2434,8 @@ pub(crate) fn format_type_text(name: &str, typmod: Option<i32>) -> String {
             _ => {}
         }
     }
-    let display = crate::display_type(name);
+    // A user's type, qualified where the search path does not find it.
+    let display = crate::format_type_be(name);
     let Some(typmod) = typmod.filter(|m| *m >= 0) else {
         return display;
     };
@@ -3391,11 +3407,19 @@ pub(crate) const PG_ENCODINGS: &[&str] = &[
     "SHIFT_JIS_2004",
 ];
 
+fn oid_argument(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int32(i) => Some(i64::from(*i)),
+        Bson::Int64(i) => Some(*i),
+        other => crate::regclass_oid(other),
+    }
+}
+
 /// An expression's `'name'::regclass` constants and casts to user types as
 /// ruleutils prints them: the relation or type qualified while its schema is
 /// off the search path, as pg_dump sets it (`nextval('public.c_id_seq'::
 /// regclass)`, `'ok'::public.mood`); a `pg_catalog` relation always bare.
-fn regclass_constants_visible(sql: &str) -> String {
+pub(crate) fn regclass_constants_visible(sql: &str) -> String {
     use pg_query::protobuf::Token;
     if !sql.contains("::") {
         return sql.to_string();

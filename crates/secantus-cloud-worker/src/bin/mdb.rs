@@ -2,10 +2,10 @@
 
 use std::process::ExitCode;
 
-use secantus_cloud_worker::{run, Server, Start};
+use secantus_cloud_worker::{run, Allocator, Server, Start};
 
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: Allocator = Allocator;
 
 struct Mdb(secantus_mdb::Server);
 

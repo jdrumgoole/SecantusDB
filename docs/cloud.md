@@ -42,6 +42,7 @@ Everything is one HTTP API, with the token as its bearer:
 | `GET /v1/databases` | lists them, in pages (`limit`, `after`) |
 | `GET /v1/databases/{id}` | what it is doing, its connections and its last error |
 | `POST /v1/databases/{id}/branches` `{"at": "2026-12-28T21:00:00Z"}` | a new database that starts as this one is, or as it was then |
+| `POST /v1/databases/{id}/password` | a new password in place of the old one, and the connection string with it |
 | `POST /v1/databases/{id}/sleep` | puts it to sleep now |
 | `DELETE /v1/databases/{id}` | deletes it; its branches go first |
 | `GET /v1/stats` | how many are awake, how long wakes take, what failed |
@@ -67,7 +68,8 @@ one used longest ago is put to sleep.
 A write is acknowledged once it is in the store. Killing a database's process,
 the server or the whole host loses none that was. To replace a host, start
 `secantusd-cloud` on another with the same `--store` and an empty `--data-dir`:
-it finds every database there. The one it replaces notices and stops.
+it serves every database there at once, and lists them all once `/v1/stats`
+says `"complete": true`. The one it replaces notices and stops.
 
 With object storage that means tens of milliseconds for each commit on one
 connection. Concurrent commits share a wait.
@@ -80,8 +82,9 @@ may take of the host is bounded:
 
 | option | default |
 | --- | --- |
-| `--worker-memory-mb` | 1024; one that asks for more is stopped, and its next connection wakes it |
+| `--worker-memory-mb` | 1024; a statement that needs more gets an error (`53200` or `ExceededMemoryLimit`) |
 | `--worker-processors` | as many as are free, and its share when others want them |
+| `--worker-disk-mb` | 4096 of this server's disk, for its cache and what it sorts there |
 | `--max-connections` | 500 logged in at once |
 | `--cache-mb` | 256 of storage engine cache |
 

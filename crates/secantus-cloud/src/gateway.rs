@@ -26,6 +26,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the gateway looks whether another has taken its store.
 const CLAIM_EVERY: Duration = Duration::from_secs(5);
+/// After the store failed to say what it has.
+const RECOVER_AGAIN: Duration = Duration::from_secs(5);
 
 pub struct Shared {
     pub config: Arc<Config>,
@@ -69,7 +71,7 @@ pub async fn in_time<T>(what: impl Future<Output = io::Result<T>>) -> io::Result
 impl Shared {
     /// The database a client names and the credentials to check it with. One
     /// that does not exist takes the same path and the same time.
-    pub fn look_up(
+    pub async fn look_up(
         &self,
         engine: Engine,
         server_name: Option<&str>,
@@ -77,23 +79,20 @@ impl Shared {
         option: Option<&str>,
     ) -> Found {
         let named = name_database(server_name, self.config.domain.as_deref(), user, option);
-        let record = named
-            .database
-            .as_ref()
-            .and_then(|id| match self.manager.catalogue.get(id) {
-                Ok(record) => record,
-                Err(e) => {
-                    self.manager.trouble(id, e);
-                    None
-                }
+        let known = match &named.database {
+            None => None,
+            Some(id) => self.manager.record(id).await.unwrap_or_else(|e| {
+                self.manager.trouble(id, e);
+                None
+            }),
+        };
+        let record = known.or_else(|| {
+            let sample: Result<Record, _> = serde_json::from_slice(&self.sample);
+            sample.ok().map(|r| Record {
+                deleting: true,
+                ..r
             })
-            .or_else(|| {
-                let sample: Result<Record, _> = serde_json::from_slice(&self.sample);
-                sample.ok().map(|r| Record {
-                    deleting: true,
-                    ..r
-                })
-            });
+        });
         let real = record
             .filter(|r| !r.deleting && r.engine == engine && r.user == named.user)
             .and_then(|r| match r.verifier.credentials() {
@@ -171,15 +170,6 @@ impl Gateway {
             .claim()
             .await
             .map_err(|e| named("the store", &config.store, e))?;
-        if catalogue.is_empty().map_err(io::Error::other)? {
-            let found = volumes
-                .recover(&catalogue)
-                .await
-                .map_err(|e| named("the store", &config.store, e))?;
-            if found > 0 {
-                log::info!("the catalogue was empty; {found} databases found in the store");
-            }
-        }
         let secret = catalogue
             .secret()
             .map_err(|e| named("the catalogue", path.display(), e))?;
@@ -213,6 +203,9 @@ impl Gateway {
             .iter()
             .map(|e| tokio::spawn(shared.manager.pool(*e).clone().keep_full()))
             .collect();
+        if !shared.manager.catalogue.is_complete() {
+            tasks.push(tokio::spawn(recover(shared.clone())));
+        }
         tasks.push(tokio::spawn(accept(
             shared.clone(),
             mongodb,
@@ -266,6 +259,24 @@ impl Gateway {
         }
         self.stop.send_replace(true);
         self.shared.manager.shutdown().await;
+    }
+}
+
+/// Learn of every database in the store. Until this is done one that is named
+/// is looked for there ([`Manager::record`]).
+async fn recover(shared: Arc<Shared>) {
+    let started = std::time::Instant::now();
+    let manager = &shared.manager;
+    loop {
+        match manager.volumes.recover(&manager.catalogue).await {
+            Ok(0) => return,
+            Ok(found) => {
+                let took = started.elapsed().as_secs_f64();
+                return log::info!("{found} databases found in the store, in {took:.1} s");
+            }
+            Err(e) => log::error!("what databases the store has: {e}"),
+        }
+        tokio::time::sleep(RECOVER_AGAIN).await;
     }
 }
 

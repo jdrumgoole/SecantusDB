@@ -198,11 +198,7 @@ impl PgHandler {
                 format!("event trigger \"{name}\" already exists"),
             ));
         }
-        let Some(f) = self
-            .user_function_docs()?
-            .into_iter()
-            .find(|d| d.get_str("name") == Ok(function) && d.get_i32("nargs") == Ok(0))
-        else {
+        let Some(f) = self.nullary_function(function)? else {
             return Err(Self::user_error(
                 "42883",
                 format!("function {function}() does not exist"),
@@ -218,6 +214,7 @@ impl PgHandler {
             "_id": name,
             "event": event,
             "function": function,
+            "function_oid": self.function_oid(f.get_str("_id").unwrap_or_default()),
             "enabled": "O",
             "owner": role,
             "oid": Self::index_oid(&format!("evt:{name}")),
@@ -453,11 +450,7 @@ impl PgHandler {
         triggers.sort_by(|a, b| a.get_str("_id").ok().cmp(&b.get_str("_id").ok()));
         for trg in triggers {
             let function = trg.get_str("function").unwrap_or_default();
-            let Some(doc) = self
-                .user_function_docs()?
-                .into_iter()
-                .find(|d| d.get_str("name") == Ok(function) && d.get_i32("nargs") == Ok(0))
-            else {
+            let Some(doc) = self.trigger_function(&trg)? else {
                 return Err(Self::user_error(
                     "42883",
                     format!("function {function}() does not exist"),
@@ -970,7 +963,6 @@ impl PgHandler {
         self.event_trigger_docs()
             .iter()
             .map(|d| {
-                let function = d.get_str("function").unwrap_or_default();
                 let mut r = Document::new();
                 r.insert(f("oid"), Bson::Int64(d.get_i64("oid").unwrap_or(0)));
                 r.insert(f("evtname"), d.get_str("_id").unwrap_or_default());
@@ -986,7 +978,7 @@ impl PgHandler {
                 );
                 r.insert(
                     f("evtfoid"),
-                    Bson::Int64(Self::index_oid(&format!("func:{function}"))),
+                    d.get("function_oid").cloned().unwrap_or(Bson::Int64(0)),
                 );
                 r.insert(f("evtenabled"), d.get_str("enabled").unwrap_or("O"));
                 r.insert(

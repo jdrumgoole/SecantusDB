@@ -480,31 +480,6 @@ pub(crate) fn pg_description_def() -> TableDef {
     )
 }
 
-/// The default btree operator class of each type: `(opclass oid, name,
-/// input type oid)`, from PostgreSQL 15's `pg_opclass`.
-const DEFAULT_OPCLASSES: &[(i64, &str, i64)] = &[
-    (424, "bool_ops", 16),
-    (426, "bpchar_ops", 1042),
-    (428, "bytea_ops", 17),
-    (429, "char_ops", 18),
-    (1978, "int4_ops", 23),
-    (1979, "int2_ops", 21),
-    (1980, "int8_ops", 20),
-    (1981, "oid_ops", 26),
-    (1970, "float4_ops", 700),
-    (3123, "float8_ops", 701),
-    (3125, "numeric_ops", 1700),
-    (3126, "text_ops", 25),
-    (3122, "date_ops", 1082),
-    (3128, "timestamp_ops", 1114),
-    (3127, "timestamptz_ops", 1184),
-    (3129, "time_ops", 1083),
-    (3130, "interval_ops", 1186),
-    (2968, "uuid_ops", 2950),
-    (3124, "jsonb_ops", 3802),
-    (3121, "name_ops", 19),
-];
-
 /// `pg_opclass`, as PostgreSQL 15.19 declares it.
 pub(crate) fn pg_opclass_def() -> TableDef {
     TableDef::new(
@@ -523,13 +498,38 @@ pub(crate) fn pg_opclass_def() -> TableDef {
     )
 }
 
-/// A type's default btree opclass oid (a `varchar` key uses `text_ops`).
-fn default_opclass(type_oid: i64) -> i64 {
-    let t = if type_oid == 1043 { 25 } else { type_oid };
-    DEFAULT_OPCLASSES
-        .iter()
-        .find(|(_, _, ty)| *ty == t)
-        .map_or(0, |(o, _, _)| *o)
+/// The oid of a type's default operator class for an access method
+/// (`GetDefaultOpClass`); 0 when it has none.
+fn default_class(classes: &[secantus_pgplan::misc_alter::OpClass], am: i64, ty: &str) -> i64 {
+    let base = secantus_pgplan::domains::domain_base(ty);
+    let ty = base.as_deref().unwrap_or(ty);
+    let oid = secantus_pgplan::pgtypes::oid_of_name(ty).unwrap_or(0);
+    let of = |oid: i64| {
+        classes
+            .iter()
+            .find(|c| c.default && c.method == am && c.intype == oid)
+            .map(|c| c.oid)
+    };
+    let builtin = || match crate::catalog_reads::default_opclass(oid, am) {
+        0 => None,
+        class => Some(class),
+    };
+    // `anyarray`, `anyrange`, `anymultirange`, and for a user's type
+    // `anyenum`.
+    let polymorphic = || {
+        of(if ty.ends_with("[]") {
+            2277
+        } else if secantus_pgplan::range::is_range_type(ty) {
+            3831
+        } else if secantus_pgplan::range::is_multirange_type(ty) {
+            4537
+        } else if builtin_type_facts(oid).is_none() {
+            3500
+        } else {
+            return None;
+        })
+    };
+    of(oid).or_else(builtin).or_else(polymorphic).unwrap_or(0)
 }
 
 /// A built-in type's `(typelem, typcollation)` as PostgreSQL 15.19's
@@ -1152,8 +1152,11 @@ impl PgHandler {
                     ("FUNCTION", "$function$")
                 };
                 let mut text = format!(
-                    "CREATE OR REPLACE {kind} public.{}({args})\n",
-                    d.get_str("name").unwrap_or_default(),
+                    "CREATE OR REPLACE {kind} {}({args})\n",
+                    secantus_pgplan::schemas::dotted(
+                        d.get_str("schema").unwrap_or("public"),
+                        d.get_str("name").unwrap_or_default(),
+                    ),
                 );
                 if !is_procedure {
                     text.push_str(&format!(" RETURNS {result}\n"));
@@ -1381,10 +1384,11 @@ impl PgHandler {
         let index_methods = || -> &std::collections::HashMap<i64, i64> {
             index_methods_once.get_or_init(|| self.index_methods(name))
         };
-        // Per index: each key's type oid and whether it sorts DESC.
-        // Per index, each key's `(type, descending, explicit class)`.
-        type IndexKeys = Vec<(i64, Vec<(i64, bool, i64)>)>;
+        // Per index, each key's `(type, options, class, explicit collation)`.
+        type IndexKeys = Vec<(i64, Vec<(i64, i32, i64, Option<String>)>)>;
         let index_keys: IndexKeys = if name == "pg_index" {
+            let defs: HashMap<i64, String> = self.index_defs().into_iter().collect();
+            let opclasses = secantus_pgplan::misc_alter::all_opclasses();
             self.index_relations()
                 .into_iter()
                 .map(|ix| {
@@ -1401,13 +1405,23 @@ impl PgHandler {
                         .and_then(|d| d.get_array("sqlOpclasses").ok())
                         .map(|a| a.iter().map(|v| crate::bson_i64(v).unwrap_or(0)).collect())
                         .unwrap_or_default();
-                    let directions: Vec<bool> = stored
-                        .and_then(|d| d.get_document("key").ok().cloned())
-                        .map(|k| {
-                            k.values()
-                                .map(|v| matches!(v, Bson::Int32(-1)) || v.as_f64() == Some(-1.0))
+                    let expressions: Vec<String> = stored
+                        .as_ref()
+                        .and_then(|d| d.get_array("sqlExpressions").ok())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
                                 .collect()
                         })
+                        .unwrap_or_default();
+                    let method = stored
+                        .as_ref()
+                        .and_then(|d| d.get_str("sqlMethod").ok())
+                        .unwrap_or("btree");
+                    let am = secantus_pgplan::misc_alter::method_oid(method).unwrap_or(0);
+                    let texts = defs
+                        .get(&ix.oid)
+                        .map(|d| secantus_pgplan::index_def_keys(d))
                         .unwrap_or_default();
                     let keys = ix
                         .keys
@@ -1418,13 +1432,25 @@ impl PgHandler {
                                 .ok()
                                 .filter(|k| *k > 0)
                                 .and_then(|k| ix.table.columns.get(k - 1))
-                                .and_then(|c| secantus_pgplan::pgtypes::oid_of_name(&c.pg_type))
-                                .unwrap_or(0);
-                            (
-                                ty,
-                                directions.get(i).copied().unwrap_or(false),
-                                classes.get(i).copied().unwrap_or(0),
-                            )
+                                .map(|c| c.pg_type.clone())
+                                .or_else(|| {
+                                    secantus_pgplan::ruleutils::expr_sql_type(
+                                        expressions.get(i)?,
+                                        &ix.table,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let text = texts.get(i).map(String::as_str).unwrap_or_default();
+                            let text = secantus_pgplan::index_key_text(text);
+                            // INDOPTION_DESC and INDOPTION_NULLS_FIRST.
+                            let options =
+                                i32::from(text.descending) | i32::from(text.nulls_first) << 1;
+                            let class = match classes.get(i) {
+                                Some(class) if *class != 0 => *class,
+                                _ => default_class(&opclasses, am, &ty),
+                            };
+                            let ty = secantus_pgplan::pgtypes::oid_of_name(&ty).unwrap_or(0);
+                            (ty, options, class, text.collation)
                         })
                         .collect();
                     (ix.oid, keys)
@@ -1433,10 +1459,17 @@ impl PgHandler {
         } else {
             Vec::new()
         };
-        // Per index: its expressions (the keys with no column, as
-        // `pg_get_indexdef` prints them) and its WHERE, for `indexprs` /
-        // `indpred` -- NULL when it has none, which is what a client tests.
-        let index_text: Vec<(i64, Option<String>, Option<String>)> = if name == "pg_index" {
+        // Per index: its expressions (the keys with no column) and its WHERE,
+        // for `indexprs` / `indpred` as `pg_get_expr` prints them -- NULL
+        // when it has none, which is what a client tests.
+        struct IndexText {
+            oid: i64,
+            expressions: Option<String>,
+            predicate: Option<String>,
+            /// `NULLS NOT DISTINCT`.
+            one_null: bool,
+        }
+        let index_text: Vec<IndexText> = if name == "pg_index" {
             let defs = self.index_defs();
             self.index_relations()
                 .into_iter()
@@ -1445,15 +1478,30 @@ impl PgHandler {
                     let exprs: Vec<String> = text
                         .map(|t| secantus_pgplan::index_def_keys(t))
                         .unwrap_or_default()
-                        .into_iter()
+                        .iter()
                         .zip(ix.keys.iter())
                         .filter(|(_, k)| **k == 0)
-                        .map(|(e, _)| e)
+                        .map(|(e, _)| {
+                            // An index definition puts an expression that is
+                            // no function call in parentheses of its own.
+                            let key = secantus_pgplan::index_key_text(e).key;
+                            key.strip_prefix('(')
+                                .and_then(|k| k.strip_suffix(')'))
+                                .unwrap_or(key)
+                                .to_string()
+                        })
                         .collect();
-                    let pred = text
-                        .and_then(|t| t.split_once(" WHERE "))
-                        .map(|(_, p)| p.to_string());
-                    (ix.oid, (!exprs.is_empty()).then(|| exprs.join(", ")), pred)
+                    let (head, predicate) = match text.map(|t| t.split_once(" WHERE ")) {
+                        Some(Some((head, p))) => (head, Some(p.to_string())),
+                        _ => (text.map_or("", String::as_str), None),
+                    };
+                    let head = head.split(" WITH (").next().unwrap_or_default();
+                    IndexText {
+                        oid: ix.oid,
+                        expressions: (!exprs.is_empty()).then(|| exprs.join(", ")),
+                        predicate,
+                        one_null: head.ends_with(" NULLS NOT DISTINCT"),
+                    }
                 })
                 .collect()
         } else {
@@ -1631,12 +1679,17 @@ impl PgHandler {
                                 .unwrap_or_default();
                             Bson::Array(
                                 keys.iter()
-                                    .map(|(ty, desc, class)| match c {
-                                        "indclass" if *class != 0 => Bson::Int64(*class),
-                                        "indclass" => Bson::Int64(default_opclass(*ty)),
-                                        // DESC implies NULLS FIRST: both bits.
-                                        "indoption" => Bson::Int32(if *desc { 3 } else { 0 }),
-                                        _ => Bson::Int64(type_collation(*ty, &domain_colls)),
+                                    .map(|(ty, options, class, collation)| match c {
+                                        "indclass" => Bson::Int64(*class),
+                                        "indoption" => Bson::Int32(*options),
+                                        _ => Bson::Int64(
+                                            collation
+                                                .as_deref()
+                                                .and_then(collation_oid)
+                                                .unwrap_or_else(|| {
+                                                    type_collation(*ty, &domain_colls)
+                                                }),
+                                        ),
                                     })
                                     .collect(),
                             )
@@ -1649,19 +1702,21 @@ impl PgHandler {
                                 None => get(row, "indnatts").unwrap_or(Bson::Int32(0)),
                             }
                         }
-                        "indcheckxmin" | "indisreplident" | "indnullsnotdistinct" => {
-                            Bson::Boolean(false)
+                        "indnullsnotdistinct" => {
+                            let oid = int(get(row, "indexrelid"));
+                            Bson::Boolean(index_text.iter().any(|t| t.oid == oid && t.one_null))
                         }
+                        "indcheckxmin" | "indisreplident" => Bson::Boolean(false),
                         "indexprs" | "indpred" => {
                             let oid = int(get(row, "indexrelid"));
                             index_text
                                 .iter()
-                                .find(|(o, _, _)| *o == oid)
-                                .and_then(|(_, e, p)| {
+                                .find(|t| t.oid == oid)
+                                .and_then(|t| {
                                     if c == "indexprs" {
-                                        e.clone()
+                                        t.expressions.clone()
                                     } else {
-                                        p.clone()
+                                        t.predicate.clone()
                                     }
                                 })
                                 .map_or(Bson::Null, Bson::String)

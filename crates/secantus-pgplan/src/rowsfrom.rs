@@ -44,6 +44,14 @@ fn rewrite_item(item: &mut pg_query::protobuf::Node, has_left: bool) -> Result<b
             }
             Ok(changed)
         }
+        Some(N::RangeFunction(rf)) if value_expression(rf).is_some() => {
+            let mut rewritten = value_as_subselect(rf)?;
+            if let N::RangeSubselect(rs) = &mut rewritten {
+                rs.lateral |= has_left;
+            }
+            item.node = Some(rewritten);
+            Ok(true)
+        }
         Some(N::RangeFunction(rf)) if rf.ordinality => {
             let mut rewritten = as_subselect(rf)?;
             if let N::RangeSubselect(rs) = &mut rewritten {
@@ -54,6 +62,86 @@ fn rewrite_item(item: &mut pg_query::protobuf::Node, has_left: bool) -> Result<b
         }
         _ => Ok(false),
     }
+}
+
+/// The one expression of a FROM item that the grammar takes for a function
+/// and that is no function call: `current_date`, `coalesce(a, b)`,
+/// `greatest(a, b)`, `cast(x as t)`.
+fn value_expression(rf: &pg_query::protobuf::RangeFunction) -> Option<&pg_query::protobuf::Node> {
+    let [only] = rf.functions.as_slice() else {
+        return None;
+    };
+    let Some(N::List(l)) = only.node.as_ref() else {
+        return None;
+    };
+    l.items
+        .first()
+        .filter(|e| !matches!(e.node.as_ref(), None | Some(N::FuncCall(_))))
+}
+
+/// A FROM item of one function that returns one value, as the subquery it
+/// means: `FROM now() AS n` is `FROM (SELECT now() AS n) AS n`.
+pub(crate) fn value_as_subselect(rf: &pg_query::protobuf::RangeFunction) -> Result<N> {
+    let unsupported = || Error::Unsupported("this FROM function".into());
+    let [only] = rf.functions.as_slice() else {
+        return Err(unsupported());
+    };
+    let Some(N::List(l)) = only.node.as_ref() else {
+        return Err(unsupported());
+    };
+    let value = l.items.first().ok_or_else(unsupported)?;
+    if !rf.coldeflist.is_empty() {
+        return Err(unsupported());
+    }
+    // `FigureColname`, which names both the relation and its column where no
+    // alias does; a bare alias names both too.
+    let name = expression_column_name(value);
+    let mut alias = rf
+        .alias
+        .clone()
+        .unwrap_or_else(|| pg_query::protobuf::Alias {
+            aliasname: name,
+            colnames: Vec::new(),
+        });
+    let target = |name: &str, val: pg_query::protobuf::Node| pg_query::protobuf::Node {
+        node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+            name: name.to_string(),
+            val: Some(Box::new(val)),
+            location: -1,
+            ..Default::default()
+        }))),
+    };
+    let N::SelectStmt(mut body) = parse_one("SELECT 1::int8")? else {
+        return Err(Error::Internal("a FROM value rewrite".into()));
+    };
+    let one = std::mem::take(&mut body.target_list);
+    body.target_list
+        .push(target(&alias.aliasname, value.clone()));
+    if rf.ordinality {
+        let one = one.into_iter().next().and_then(|t| match t.node {
+            Some(N::ResTarget(rt)) => rt.val,
+            _ => None,
+        });
+        body.target_list
+            .push(target("ordinality", *one.ok_or_else(unsupported)?));
+    }
+    // Two columns with one name given: the other keeps its own.
+    if rf.ordinality && alias.colnames.len() == 1 {
+        alias.colnames.push(pg_query::protobuf::Node {
+            node: Some(N::String(pg_query::protobuf::String {
+                sval: "ordinality".into(),
+            })),
+        });
+    }
+    Ok(N::RangeSubselect(Box::new(
+        pg_query::protobuf::RangeSubselect {
+            lateral: rf.lateral,
+            subquery: Some(Box::new(pg_query::protobuf::Node {
+                node: Some(N::SelectStmt(body)),
+            })),
+            alias: Some(alias),
+        },
+    )))
 }
 
 pub(crate) fn as_subselect(rf: &pg_query::protobuf::RangeFunction) -> Result<N> {

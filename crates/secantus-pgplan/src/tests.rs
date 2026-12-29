@@ -3059,6 +3059,7 @@ fn generate_series_counts_by_its_step() {
             int8: false,
         }
         .values()
+        .collect::<Vec<i64>>()
     };
     assert_eq!(vals(1, 5, 1), vec![1, 2, 3, 4, 5]);
     assert_eq!(vals(1, 10, 3), vec![1, 4, 7, 10]);
@@ -3161,7 +3162,7 @@ fn a_set_returning_function_in_the_select_list_makes_rows() {
     match plan_ok("SELECT generate_series(1,3)") {
         Statement::Select(sel) => {
             let series = sel.series.expect("a series");
-            assert_eq!(series.values(), vec![1, 2, 3]);
+            assert_eq!(series.values().collect::<Vec<_>>(), [1, 2, 3]);
             assert_eq!(series.column, "generate_series");
             assert_eq!(
                 sel.columns,
@@ -3238,16 +3239,20 @@ fn a_series_reads_its_bounds_from_parameters() {
         }
     };
     assert_eq!(
-        series(&[Bson::String("4".into())]).values(),
+        series(&[Bson::String("4".into())])
+            .values()
+            .collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
     // Whitespace around a bound is accepted, as PostgreSQL's integer parser is.
     assert_eq!(
-        series(&[Bson::String(" 3 ".into())]).values(),
+        series(&[Bson::String(" 3 ".into())])
+            .values()
+            .collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
     // A NULL bound: zero rows, not an error.
-    assert!(series(&[Bson::Null]).values().is_empty());
+    assert_eq!(series(&[Bson::Null]).values().count(), 0);
 
     let err = plan_with_params(
         "SELECT * FROM generate_series(1, $1)",
@@ -9473,4 +9478,33 @@ fn a_volatile_call_is_an_expression_read_each_row() {
         scan_expr_quals("select * from t where n + random() < 2"),
         None
     );
+}
+
+/// A series says how many rows it has before one is made.
+#[test]
+fn a_series_length_is_its_number_of_values() {
+    for (start, stop, step) in [
+        (1, 3, 1),
+        (1, 3, 2),
+        (1, 4, 2),
+        (3, 1, 1),
+        (3, 1, -1),
+        (3, 1, -2),
+        (1, 3, -1),
+        (5, 5, 1),
+        (5, 5, -1),
+        (5, 5, 0),
+        (i64::MAX - 1, i64::MAX, 1),
+        (i64::MIN, i64::MIN + 5, 3),
+    ] {
+        let series = Series {
+            int8: false,
+            column: String::new(),
+            start,
+            stop,
+            step,
+        };
+        let values: Vec<i64> = series.values().collect();
+        assert_eq!(series.len(), values.len() as u64, "{start} {stop} {step}");
+    }
 }
