@@ -18,6 +18,7 @@
 //! mongod ignores the file. A store without it but with `storage.bson` was
 //! written by mongod.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -347,6 +348,22 @@ pub(crate) fn catalog_findings(session: &secantus_wt::Session) -> Result<Vec<Str
     catalog_findings_after(session, &crate::adopt::Replayed::default())
 }
 
+/// Whether `ident` is one mongod gives a table of `kind`, `collection` or
+/// `index`: `<kind>-<unique>`, in a directory of its database's under
+/// `directoryPerDB`, or `<kind>/<unique>` under `directoryForIndexes`. A row
+/// that names another table, the catalog itself for one, had the server read
+/// and write that table as the collection (#2960).
+fn is_table_of(ident: &str, kind: &str) -> bool {
+    let mut parts = ident.rsplit('/');
+    let last = parts.next().unwrap_or("");
+    let unique = match last.strip_prefix(kind).and_then(|r| r.strip_prefix('-')) {
+        Some(unique) => unique,
+        None if parts.next() == Some(kind) => last,
+        None => return false,
+    };
+    !unique.is_empty() && !ident.contains(['\0', ':', '\\']) && !ident.contains("..")
+}
+
 /// [`catalog_findings`] of the catalog as crash recovery's replay leaves it:
 /// an index or collection an oplog entry after the recovery point drops is
 /// not judged, as mongod's restart replays the drop before it serves
@@ -357,6 +374,7 @@ pub(crate) fn catalog_findings_after(
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut idents: Vec<(String, String)> = Vec::new();
+    let mut named: HashSet<String> = HashSet::new();
     let cur = session.open_cursor("table:_mdb_catalog", None)?;
     let mut more = cur.next()?;
     while more {
@@ -368,7 +386,25 @@ pub(crate) fn catalog_findings_after(
         };
         let ns = md.get_str("ns").unwrap_or("").to_string();
         if let Ok(ident) = entry.get_str("ident") {
-            idents.push((ns.clone(), ident.to_string()));
+            if !is_table_of(ident, "collection") {
+                out.push(format!("{ns}'s table {ident:?}, which is no collection's"));
+            } else if !named.insert(ident.to_string()) {
+                out.push(format!("{ns}'s table {ident:?}, which is another's too"));
+            } else {
+                idents.push((ns.clone(), ident.to_string()));
+            }
+        }
+        for (name, ident) in entry.get_document("idxIdent").into_iter().flatten() {
+            let ident = ident.as_str().unwrap_or("");
+            if !is_table_of(ident, "index") {
+                out.push(format!(
+                    "{ns}'s index {name}'s table {ident:?}, which is no index's"
+                ));
+            } else if !named.insert(ident.to_string()) {
+                out.push(format!(
+                    "{ns}'s index {name}'s table {ident:?}, which is another's too"
+                ));
+            }
         }
         if replayed.drops_collection(&ns) {
             continue;
@@ -518,6 +554,78 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mongod does not start on a catalog row that names another table; this
+    /// server took the catalog itself for the collection (#2960).
+    #[test]
+    fn a_row_that_names_another_table_is_a_finding() {
+        let home = std::env::temp_dir().join(format!("secantus-idents-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let conn = secantus_wt::Connection::open(&home.to_string_lossy(), "create").unwrap();
+        let session = conn.open_session().unwrap();
+        session
+            .create("table:_mdb_catalog", "key_format=q,value_format=u")
+            .unwrap();
+        let cur = session.open_cursor("table:_mdb_catalog", None).unwrap();
+        for (key, (coll, ident, index)) in [
+            ("good", "collection-1", "index-1"),
+            ("the_catalog", "_mdb_catalog", "index-2"),
+            ("shared", "collection-1", "index-3"),
+            ("bad_index", "collection-4", "sizeStorer"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ns = format!("app.{coll}");
+            let row = bson::doc! {
+                "md": {"ns": &ns, "options": {}, "indexes": []},
+                "idxIdent": {"_id_": index}, "ns": &ns, "ident": ident,
+            };
+            cur.set_key_q(key as i64 + 1);
+            cur.set_value_u(&bson::to_vec(&row).unwrap());
+            cur.insert().unwrap();
+        }
+        drop(cur);
+        assert_eq!(
+            catalog_findings(&session).unwrap(),
+            [
+                "app.the_catalog's table \"_mdb_catalog\", which is no collection's",
+                "app.shared's table \"collection-1\", which is another's too",
+                "app.bad_index's index _id_'s table \"sizeStorer\", which is no index's",
+            ]
+        );
+        drop(session);
+        drop(conn);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_a_collections_table_is_a_collections() {
+        for ident in [
+            "collection-0-12",
+            "collection-6f1e",
+            "db/collection-1",
+            "collection/7-8",
+            "db/collection/7-8",
+        ] {
+            assert!(is_table_of(ident, "collection"), "{ident}");
+            assert!(!is_table_of(ident, "index"), "{ident}");
+        }
+        for ident in [
+            "_mdb_catalog",
+            "sizeStorer",
+            "secantus_docs",
+            "",
+            "collection-",
+            "index-1",
+            "x/_mdb_catalog",
+            "../collection-1",
+            "collection-1\0",
+        ] {
+            assert!(!is_table_of(ident, "collection"), "{ident}");
+        }
+    }
 
     #[test]
     fn storage_bson_is_mongods() {
