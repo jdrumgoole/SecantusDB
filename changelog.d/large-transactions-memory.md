@@ -13,7 +13,7 @@ of what its cache can hold.
 - The buffer of a write's oplog entry was one byte too small, so each one was
   allocated twice and kept at twice its size.
 - PostgreSQL server: the limit on one transaction follows the engine's eviction
-  triggers it is opened with. With a 256 MB cache that is 100,000 small rows in
+  triggers it is opened with. With a 256 MB cache that is 90,000 small rows in
   place of 40,000.
 
 #### Added
