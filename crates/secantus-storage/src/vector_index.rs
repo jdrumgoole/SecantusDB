@@ -2088,6 +2088,26 @@ impl Vacuum<'_> {
         Ok(())
     }
 
+    /// The nodes that stay, the newest row's first. pgvector walks its pages,
+    /// where a build has put its last node first, and it matters: repaired
+    /// from the oldest on, a graph keeps fewer ways between its clusters.
+    fn repair_order(&self, table: &Table) -> Result<Vec<(i64, (u8, u32), u8)>> {
+        let mut order = Vec::new();
+        let mut at = None;
+        loop {
+            self.check()?;
+            let nodes = reading(self.session, || read_nodes(table, at, VACUUM_BATCH))?;
+            let Some(last) = nodes.last() else { break };
+            at = Some(last.id);
+            order.extend(nodes.iter().filter_map(|n| {
+                let id = ((n.id >> 32) as u8, n.id as u32);
+                Some((*n.rows.first()?, id, n.level as u8))
+            }));
+        }
+        order.sort_unstable_by_key(|(row, ..)| std::cmp::Reverse(*row));
+        Ok(order)
+    }
+
     /// `RepairGraph`.
     fn repair(&self, table: &mut Table) -> Result<()> {
         let update = &self.target.state.update;
@@ -2096,35 +2116,28 @@ impl Vacuum<'_> {
         drop(update.write().unwrap_or_else(|e| e.into_inner()));
         let mut scratch = Scratch::default();
         self.repair_entry(table, &mut scratch)?;
-        let mut at = None;
-        loop {
-            let nodes = reading(self.session, || read_nodes(table, at, VACUUM_BATCH))?;
-            let Some(last) = nodes.last() else {
-                return Ok(());
+        for (_, id, level) in self.repair_order(table)? {
+            let n = Entry {
+                node: u64::from(id.0) << 32 | u64::from(id.1),
+                level: usize::from(level),
             };
-            at = Some(last.id);
-            for n in nodes.iter().filter(|n| !n.rows.is_empty()) {
-                let node = Entry {
-                    node: n.id,
-                    level: n.level,
-                };
-                if !self.needs_repair(table, node)? {
-                    continue;
-                }
-                self.check()?;
-                let shared = update.read().unwrap_or_else(|e| e.into_inner());
-                let entry = self.entry(table)?;
-                if entry.is_some_and(|e| node.level <= e.level) {
-                    self.repair_node(table, node, entry, false, &mut scratch)?;
-                    continue;
-                }
-                drop(shared);
-                let _alone = update.write().unwrap_or_else(|e| e.into_inner());
-                let entry = self.entry(table)?;
-                let enter = entry.is_none_or(|e| node.level > e.level);
-                self.repair_node(table, node, entry, enter, &mut scratch)?;
+            if !self.needs_repair(table, n)? {
+                continue;
             }
+            self.check()?;
+            let shared = update.read().unwrap_or_else(|e| e.into_inner());
+            let entry = self.entry(table)?;
+            if entry.is_some_and(|e| n.level <= e.level) {
+                self.repair_node(table, n, entry, false, &mut scratch)?;
+                continue;
+            }
+            drop(shared);
+            let _alone = update.write().unwrap_or_else(|e| e.into_inner());
+            let entry = self.entry(table)?;
+            let enter = entry.is_none_or(|e| n.level > e.level);
+            self.repair_node(table, n, entry, enter, &mut scratch)?;
         }
+        Ok(())
     }
 
     /// `MarkDeleted`, but the nodes go: a search under way reads its own
