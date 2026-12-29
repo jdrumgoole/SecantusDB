@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from bson.binary import Binary, BinaryVectorDtype
+from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 from pymongo.operations import SearchIndexModel
 
@@ -283,6 +284,9 @@ def test_the_index_is_there_after_a_restart(tmp_path: Path) -> None:
     "command",
     [
         {"createSearchIndexes": "c", "indexes": [{"name": "s", "definition": {"mappings": {}}}]},
+        # Before the collection is looked for, as the drivers' own tests expect
+        # of a server without Atlas Search.
+        {"createSearchIndexes": "none", "indexes": [{"type": "search", "definition": {}}]},
         {"aggregate": "c", "pipeline": [{"$search": {}}], "cursor": {}},
     ],
     ids=repr,
@@ -291,3 +295,66 @@ def test_full_text_search_is_atlas_only(client: Any, command: Any) -> None:
     with pytest.raises(OperationFailure) as refused:
         client["search"].command(command)
     assert refused.value.code == 31082
+
+
+def test_what_a_search_asks_a_role_for(tmp_path: Path) -> None:
+    """As mongod 8.2.11 (2026-12-29): a search needs `find` on what it
+    searches, `$listSearchIndexes` its own action on the whole database, and
+    each command its own on the collection."""
+    listing, searching = (
+        {"$listSearchIndexes": {}},
+        {
+            "$vectorSearch": {
+                "index": "x",
+                "path": "v",
+                "queryVector": VECTORS[0],
+                "exact": True,
+                "limit": 1,
+            }
+        },
+    )
+    other = {"$unionWith": {"coll": "c", "pipeline": [searching]}}
+    runs = {
+        "search": {"aggregate": "c", "pipeline": [searching], "cursor": {}},
+        "search beside": {"aggregate": "g", "pipeline": [{"$limit": 1}, other], "cursor": {}},
+        "listed": {"aggregate": "c", "pipeline": [listing], "cursor": {}},
+        "list": {"listSearchIndexes": "c"},
+        "create": {"createSearchIndexes": "c", "indexes": [_model("y").document]},
+        "drop": {"dropSearchIndex": "c", "name": "x"},
+    }
+    roles: dict[str, tuple[list[tuple[str, list[str]]], set[str]]] = {
+        "find_c": ([("c", ["find"])], {"search"}),
+        "find_g": ([("g", ["find"])], set()),
+        "find_both": ([("c", ["find"]), ("g", ["find"])], {"search", "search beside"}),
+        "list_c": ([("c", ["listSearchIndexes", "find"])], {"search", "list"}),
+        "list_all": ([("", ["listSearchIndexes"])], {"listed", "list"}),
+        "create": ([("c", ["createSearchIndexes"])], {"create"}),
+        "drop": ([("c", ["dropSearchIndex"])], {"drop"}),
+    }
+    with rust_mongo_server(tmp_path / "store") as client:
+        db = client["search"]
+        db["c"].insert_one({"v": VECTORS[0]})
+        db["g"].insert_one({})
+        db["c"].create_search_index(_model())
+        client.admin.command("createUser", "root", pwd="x", roles=["root"])
+        for name, (granted, _) in roles.items():
+            privileges = [
+                {"resource": {"db": "search", "collection": on}, "actions": actions}
+                for on, actions in granted
+            ]
+            db.command("createRole", name, privileges=privileges, roles=[])
+            db.command("createUser", name, pwd="x", roles=[name])
+    with rust_mongo_server(tmp_path / "store", "--auth") as client:
+        host, port = client.address
+        for name, (_, allowed) in roles.items():
+            with MongoClient(
+                host, port, username=name, password="x", authSource="search", directConnection=True
+            ) as user:
+                ran = set()
+                for what, command in runs.items():
+                    try:
+                        user["search"].command(command)
+                        ran.add(what)
+                    except OperationFailure as refused:
+                        assert refused.code == 13, (name, what, refused)
+            assert ran == allowed, name

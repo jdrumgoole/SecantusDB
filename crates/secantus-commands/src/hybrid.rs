@@ -1152,10 +1152,9 @@ fn keep_score(sub: &mut Vec<Bson>) -> Result<(), CommandError> {
     }
     let search = crate::vector_pipeline::leads(sub) || crate::text_pipeline::leads(sub);
     if search && !sub.iter().any(is_end) {
-        sub.push(Bson::Document(
-            doc! { "$set": { SCORE: { "$meta": "score" } } },
-        ));
-        return Ok(());
+        // Ahead of the documents a `$unionWith` in it adds, with their own.
+        let union = sub.iter().position(|s| stage_name(s) == "$unionWith");
+        sub.insert(union.unwrap_or(sub.len()), Bson::Document(searched_score()));
     }
     let from = sub.iter().rposition(is_end).map_or(0, |at| at + 1);
     let mut first = None;
@@ -1176,6 +1175,11 @@ fn keep_score(sub: &mut Vec<Bson>) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// The stage that has the documents a search found carry its score.
+fn searched_score() -> Document {
+    doc! { "$set": { SCORE: { "$meta": "score" } } }
+}
+
 /// The pipeline of a `$unionWith`.
 fn union_stages(stage: &mut Bson) -> Option<&mut Vec<Bson>> {
     let union = stage.as_document_mut()?.get_mut("$unionWith")?;
@@ -1188,6 +1192,24 @@ fn union_stages(stage: &mut Bson) -> Option<&mut Vec<Bson>> {
 /// where that pipeline sets none (measured 8.2.11, 2026-12-29). `ns`: the
 /// collection the command reads.
 pub(crate) fn unite(stages: &mut [Bson], ns: &str) -> Result<(), CommandError> {
+    keep_scores(stages)?;
+    refuse_unscored(stages, ns)
+}
+
+fn keep_scores(stages: &mut [Bson]) -> Result<(), CommandError> {
+    for at in 0..stages.len() {
+        let live = left_score(&stages[..at]).0;
+        if let Some(sub) = union_stages(&mut stages[at]) {
+            keep_scores(sub)?;
+            if live {
+                keep_score(sub)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refuse_unscored(stages: &mut [Bson], ns: &str) -> Result<(), CommandError> {
     fn reads(v: &Bson, field: &str) -> bool {
         match v {
             Bson::String(s) => s.strip_prefix('$') == Some(field),
@@ -1198,21 +1220,25 @@ pub(crate) fn unite(stages: &mut [Bson], ns: &str) -> Result<(), CommandError> {
     }
     let mut lacking = (false, false);
     for at in 0..stages.len() {
-        let live = left_score(&stages[..at]);
+        let live = left_score(&stages[..at]).0
+            || stages[..at]
+                .iter()
+                .any(|s| s.as_document() == Some(&searched_score()));
         let stage = &mut stages[at];
+        let mut has = (false, false);
+        if let Some(sub) = union_stages(stage) {
+            refuse_unscored(sub, ns)?;
+            has = left_score(sub);
+            let vector = crate::vector_pipeline::leads(sub);
+            has.0 |= vector || crate::text_pipeline::leads(sub);
+            // Its documents have none, and reading them is not refused.
+            has.1 |= vector;
+        }
         let swaps = crate::vector_pipeline::SWAPS_WITH_UNION.contains(&stage_name(stage));
         if stage_name(stage) == "$unionWith" {
-            if !live.0 {
-                continue;
+            if live {
+                lacking = (lacking.0 || !has.0, lacking.1 || !has.1);
             }
-            let mut has = (false, false);
-            if let Some(sub) = union_stages(stage) {
-                has = left_score(sub);
-                has.0 |=
-                    crate::vector_pipeline::leads(sub) || crate::text_pipeline::leads(sub);
-                keep_score(sub)?;
-            }
-            lacking = (lacking.0 || !has.0, lacking.1 || !has.1);
             continue;
         }
         if !swaps {
@@ -1270,8 +1296,7 @@ fn rewrite_from(
     for mut stage in std::mem::take(stages) {
         let name = stage_name(&stage).to_string();
         // A prepared pipeline's own `$unset` of the hidden fields ends them.
-        let ends = ENDS.contains(&name.as_str())
-            || stage.as_document() == Some(&hidden_off());
+        let ends = ENDS.contains(&name.as_str()) || stage.as_document() == Some(&hidden_off());
         // A `$match` reads no score, with one set before it or not: its
         // `$expr` is checked against the metadata a query can supply, which
         // has none (40218; measured 8.2.11, also in a `$facet`, a `$lookup`

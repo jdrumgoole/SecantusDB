@@ -654,6 +654,10 @@ pub(super) fn constified(v: &Bson) -> Bson {
         Bson::Document(d) if d.len() == 1 && d.contains_key("$literal") => {
             Bson::Document(doc! { "$const": d.get("$literal").cloned().unwrap_or(Bson::Null) })
         }
+        // What it holds is all that is left of it.
+        Bson::Document(d) if d.len() == 1 && d.contains_key("$expr") => {
+            constified(d.get("$expr").unwrap_or(&Bson::Null))
+        }
         // A constant already is one.
         Bson::Document(d) if d.len() == 1 && d.contains_key("$const") => v.clone(),
         Bson::String(s) if s.starts_with('$') => v.clone(),
@@ -784,6 +788,28 @@ pub(crate) const WINDOW_SORT: &str = "$_secantusWindowSort";
 /// The field a `$setWindowFields` partitioned by a computed key adds.
 const PARTITION_KEY: &str = "__internal_setWindowFields_partition_key";
 
+/// `stage` as it runs: a window's documents come in the random order of the
+/// `$sort` in front of it.
+pub(super) fn runnable(stage: &Document) -> Document {
+    if let Ok(window) = stage.get_document("$_internalSetWindowFields") {
+        let mut window = window.clone();
+        if let Ok(by) = window.get_document_mut("sortBy") {
+            // By the name of no field: the one it is listed by is not one.
+            *by = by
+                .iter()
+                .map(|(field, by)| match by {
+                    Bson::Document(d) if *d == doc! { "$meta": "randVal" } => {
+                        (field.trim_start_matches('$').to_string(), Bson::Int32(-1))
+                    }
+                    by => (field.clone(), by.clone()),
+                })
+                .collect();
+        }
+        return doc! { "$_internalSetWindowFields": window };
+    }
+    stage.clone()
+}
+
 /// Whether `v` reads a variable (`$$NOW`, `$$ROOT`, a `let`).
 fn reads_variable(v: &Bson) -> bool {
     match v {
@@ -812,6 +838,11 @@ fn partition_path(by: &Bson) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
+/// Whether a `partitionBy` is a constant, which parts nothing.
+pub(crate) fn is_no_partition(by: &Bson) -> bool {
+    !reads_variable(by) && secantus_core::aggregate::is_constant_expression(by, &[])
+}
+
 /// `$setWindowFields` as mongod 8.2 parses it
 /// (`DocumentSourceInternalSetWindowFields::createFromBson`'s caller, measured
 /// 8.2.1, 2026-11-08): a `$sort` on its partition and `sortBy`, then the
@@ -827,9 +858,7 @@ pub(crate) fn desugared_window(spec: &Document) -> Vec<Document> {
     let mut after = None;
     match spec.get("partitionBy") {
         None => {}
-        Some(by)
-            if !reads_variable(by) && secantus_core::aggregate::is_constant_expression(by, &[]) => {
-        }
+        Some(by) if is_no_partition(by) => {}
         Some(by) => match partition_path(by) {
             Some(path) => {
                 sort.insert(path, 1);
@@ -1247,7 +1276,7 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
             one(doc! { "$match": super::parsed::parsed_match_stage(filter) })
         }
         ("$addFields" | "$set", Bson::Document(fields)) => {
-            one(doc! { name.clone(): nested_fields(fields, &constified) })
+            one(doc! { name.clone(): nested_fields(fields, &set_to) })
         }
         ("$project", Bson::Document(spec)) => match listed_projection(spec) {
             Some(p) => one(doc! { "$project": p }),
@@ -1432,6 +1461,21 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
 
 /// Fields whose dotted names mongod prints as nested documents, each value
 /// passed through `value`.
+/// What a field is set to, as listed. An object is listed in the `$expr` the
+/// user wrote, which sets it apart from the fields of a path (measured 8.2.11,
+/// 2026-12-29).
+fn set_to(v: &Bson) -> Bson {
+    let listed = constified(v);
+    let held = v.as_document().is_some_and(|d| d.contains_key("$expr"));
+    match &listed {
+        Bson::Document(d) if held && d.is_empty() => Bson::Document(doc! { "$const": listed }),
+        Bson::Document(d) if held && !d.keys().any(|k| k.starts_with('$')) => {
+            Bson::Document(doc! { "$expr": listed })
+        }
+        _ => listed,
+    }
+}
+
 fn nested_fields(fields: &Document, value: &dyn Fn(&Bson) -> Bson) -> Document {
     let mut out = Document::new();
     for (k, v) in fields {
@@ -1569,7 +1613,7 @@ fn listed_projection(spec: &Document) -> Option<Document> {
                     },
                 ))
             }
-            other => constified(other),
+            other => set_to(other),
         },
     };
     let keep_id = id_on != Some(Some(false));

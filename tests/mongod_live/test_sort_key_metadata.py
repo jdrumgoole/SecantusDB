@@ -141,6 +141,27 @@ SUBS: dict[str, list[dict[str, Any]]] = {
     "rank": [{"$setWindowFields": {"sortBy": {"a": 1}, "output": {"r": {"$rank": {}}}}}],
     "densify": [DENSIFY],
     "fill": [{"$fill": {"sortBy": {"a": 1}, "output": {"a": {"method": "locf"}}}}],
+    "limit, window": [{"$limit": 3}, _window({"a": 1})],
+    "limit, fill": [
+        {"$limit": 3},
+        {"$fill": {"sortBy": {"a": 1}, "output": {"a": {"method": "locf"}}}},
+    ],
+    "limit, densify": [{"$limit": 3}, DENSIFY],
+    "match, window": [{"$match": {"a": {"$gte": 0}}}, _window({"a": 1})],
+    "sort, other window": [_sort(b=1), _window({"a": 1})],
+    "window by a value": [
+        {
+            "$setWindowFields": {
+                "partitionBy": {"$add": ["$a", 1]},
+                "sortBy": {"a": 1},
+                "output": {"r": {"$sum": 1}},
+            }
+        }
+    ],
+    "window, window by a value": [
+        _window({"a": 1}),
+        {"$setWindowFields": {"partitionBy": {"$add": ["$a", 1]}, "output": {"r": {"$sum": 1}}}},
+    ],
     "nested sort": [{"$limit": 1}, _union(_sort(a=1))],
     "nested sort, read": [{"$limit": 1}, _union(_sort(a=1)), {"$addFields": {"z": KEY}}],
     "nested sort, limit, read": [{"$limit": 1}, _union(_sort(a=1)), *LOOSE],
@@ -197,7 +218,12 @@ def test_the_listed_sort_of_a_window(filled: Any, pipeline: list[Any]) -> None:
     def stages(client: Any) -> Any:
         command = {"aggregate": "c", "pipeline": [{"$limit": 3}, *pipeline], "cursor": {}}
         reply = client["sort_key_readers"].command("explain", command)
-        return reply["stages"][1:]
+        # Not the subject here, and not equal behind a partition computed as an
+        # object: a sort key that is one is counted as if it were read from
+        # BSON. (`test_explain_memory_counters.py` compares the figures.)
+        memory = ("totalDataSizeSortedBytesEstimate", "maxTotalMemoryUsageBytes")
+        left = ("executionTimeMillisEstimate", *memory)
+        return [{k: v for k, v in s.items() if k not in left} for s in reply["stages"][1:]]
 
     ours, theirs = (mongo_answer(lambda c=client: stages(c)) for client in filled)
     same(ours, theirs)

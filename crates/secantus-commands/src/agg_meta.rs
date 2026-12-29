@@ -581,8 +581,7 @@ fn asks_for_sort_key(stage: &Bson) -> bool {
                 by_key.iter().any(|how| f.contains_key(how))
             };
             mentions(stage, "sortKey")
-                || output
-                    .is_some_and(|o| o.values().filter_map(Bson::as_document).any(ranks))
+                || output.is_some_and(|o| o.values().filter_map(Bson::as_document).any(ranks))
         }
         _ => reads_sort_key(stage),
     }
@@ -701,28 +700,48 @@ fn densify_sort(stage: &Bson) -> Option<Document> {
 }
 
 /// The `$sort` mongod's query layer runs of `pipeline` over `coll`, that of a
-/// `$densify` among them.
+/// `$densify`, a `$setWindowFields` or a `$fill` among them.
 pub(crate) fn query_sort(coll: &str, pipeline: &[Bson]) -> Option<Document> {
-    let own = pipeline
+    // `None`: by a value it computes, which no query sorts by.
+    let own = |s: &Bson| -> Option<Option<Document>> {
+        if let Some(by) = densify_sort(s) {
+            return Some(Some(by));
+        }
+        let key = key_of_own_sort(s)?;
+        let key = key.as_document()?.get_document("$_secantusSortKey").ok()?;
+        let by = key.get_document("by").ok().cloned();
+        Some(by.filter(|_| !key.contains_key("partitionBy")))
+    };
+    let first = pipeline
         .iter()
         .enumerate()
-        .find_map(|(at, s)| Some((at, densify_sort(s)?)));
-    let Some((at, by)) = own else {
+        .find_map(|(at, s)| Some((at, own(s)?)));
+    let Some((at, by)) = first else {
         return crate::explain::pipeline_canonical(coll, pipeline).sort;
     };
-    let mut pipeline = pipeline[..at].to_vec();
-    pipeline.push(Bson::Document(bson::doc! { "$sort": by }));
-    crate::explain::pipeline_canonical(coll, &pipeline).sort
+    let mut front = pipeline[..at].to_vec();
+    if let Some(by) = by {
+        // It sorts again what a `$sort` just ahead of it sorted.
+        while front.last().is_some_and(|s| name(s) == "$sort") {
+            front.pop();
+        }
+        front.push(Bson::Document(bson::doc! { "$sort": by }));
+    }
+    crate::explain::pipeline_canonical(coll, &front).sort
+}
+
+/// The key of the sort a `$setWindowFields` or a `$fill` runs behind
+/// ([`window_sort_key`], [`fill_sort_key`]).
+fn key_of_own_sort(stage: &Bson) -> Option<Bson> {
+    let spec = |name| stage.as_document().and_then(|d| d.get(name));
+    let window = spec("$setWindowFields").and_then(window_sort_key);
+    window.or_else(|| spec("$fill").and_then(fill_sort_key))
 }
 
 /// Whether `stage` runs behind a sort of its own, whose key its documents
 /// then carry ([`window_sort_key`], [`fill_sort_key`]).
 fn sets_own_key(stage: &Bson) -> bool {
-    let spec = |name| stage.as_document().and_then(|d| d.get(name));
-    let window = spec("$setWindowFields").and_then(window_sort_key);
-    window
-        .or_else(|| spec("$fill").and_then(fill_sort_key))
-        .is_some()
+    key_of_own_sort(stage).is_some()
 }
 
 /// Replace each `{$meta: kind}` the stage reads of its own documents with
@@ -837,13 +856,16 @@ fn loose_hand_on() -> Bson {
     Bson::Document(bson::doc! { "$set": { SORT_KEY: format!("${SORT_KEY}") } })
 }
 
-fn is_loose_hand_on(stage: &Bson) -> bool {
+pub(crate) fn is_loose_hand_on(stage: &Bson) -> bool {
     *stage == loose_hand_on()
 }
 
 /// Whether `stages` end by handing their documents' sort key on
-/// ([`key_union_documents`]).
+/// ([`key_union_documents`]). The `$unionWith`s that stage was moved ahead of
+/// have it in their own pipelines.
 fn hands_on_sort_key(stages: &[Bson]) -> bool {
+    let end = stages.iter().rposition(|s| name(s) != "$unionWith");
+    let stages = &stages[..end.map_or(0, |at| at + 1)];
     crate::vector_pipeline::handed_on(stages).any(|field| field == SORT_KEY)
 }
 
@@ -962,7 +984,20 @@ fn rewrite_reads(stages: &mut Vec<Bson>, mut query_sort: Option<Document>, reach
     // sub-pipeline's (measured 8.2.11, 2026-12-29).
     let asked = within
         || crate::vector_pipeline::releases(&all)
-        || all.iter().any(|s| !is_loose_hand_on(s) && asks_for_sort_key(s));
+        || all
+            .iter()
+            .any(|s| !is_loose_hand_on(s) && asks_for_sort_key(s));
+    // The sort of a window that the query layer does not run writes the key
+    // whether or not one asks (measured 8.2.11, 2026-12-29).
+    let front = query_sort.clone();
+    let writes = |key: &Bson| {
+        let key = key
+            .as_document()
+            .and_then(|d| d.get_document("$_secantusSortKey").ok());
+        let computed = key.is_some_and(|key| key.contains_key("partitionBy"));
+        let by = key.and_then(|key| key.get_document("by").ok());
+        asked || computed || by != front.as_ref()
+    };
     if !asked {
         query_sort = None;
     } else if let Some(last) = all.iter_mut().find(|s| is_loose_hand_on(s)) {
@@ -1281,8 +1316,8 @@ fn rewrite_reads(stages: &mut Vec<Bson>, mut query_sort: Option<Document>, reach
                 if let Some(key) = stage
                     .as_document()
                     .and_then(|d| d.get("$setWindowFields"))
-                    .filter(|_| asked)
                     .and_then(window_sort_key)
+                    .filter(writes)
                 {
                     out.push(key);
                     sort_live = true;
@@ -1292,8 +1327,8 @@ fn rewrite_reads(stages: &mut Vec<Bson>, mut query_sort: Option<Document>, reach
                 if let Some(key) = stage
                     .as_document()
                     .and_then(|d| d.get("$fill"))
-                    .filter(|_| asked)
                     .and_then(fill_sort_key)
+                    .filter(writes)
                 {
                     out.push(key);
                     sort_live = true;

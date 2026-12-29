@@ -1311,6 +1311,24 @@ pub fn sort_documents(
     Ok(sort_documents_placed(docs, spec, sizing, limit)?.0)
 }
 
+/// The key a `$sort` by `spec` gives a document, its `$meta` keys included.
+pub(crate) fn sort_key(doc: &Document, spec: &Bson) -> R<Vec<Bson>> {
+    let (sort, metas) = meta_sort_fields(spec)?;
+    keyed(doc, &sort, &metas)
+}
+
+fn keyed(doc: &Document, sort: &[(String, bool)], metas: &[(usize, MetaKey)]) -> R<Vec<Bson>> {
+    let mut key = if sort.is_empty() {
+        Vec::new()
+    } else {
+        crate::aggregate::sort_key_values(doc, sort)?
+    };
+    for (at, meta) in metas {
+        key.insert(*at, meta.value());
+    }
+    Ok(key)
+}
+
 /// [`sort_documents`], with each document's place in `docs`: what a caller
 /// keeps beside each document follows it through a sort whose ties come in
 /// the C++ library's order rather than in the order they came.
@@ -1321,18 +1339,10 @@ pub fn sort_documents_placed(
     limit: Option<usize>,
 ) -> R<(Vec<Document>, Vec<usize>)> {
     let (sort, metas) = meta_sort_fields(spec)?;
-    let mut keyed: Vec<(Vec<Bson>, Document)> = Vec::with_capacity(docs.len());
-    for d in docs {
-        let mut key = if sort.is_empty() {
-            Vec::new()
-        } else {
-            crate::aggregate::sort_key_values(&d, &sort)?
-        };
-        for (at, meta) in &metas {
-            key.insert(*at, meta.value());
-        }
-        keyed.push((key, d));
-    }
+    let keyed = docs
+        .into_iter()
+        .map(|d| Ok((keyed(&d, &sort, &metas)?, d)))
+        .collect::<R<Vec<(Vec<Bson>, Document)>>>()?;
     let mut dirs: Vec<bool> = sort.iter().map(|(_, rev)| *rev).collect();
     for (at, _) in &metas {
         // A `$meta` key sorts descending, as mongod's does.

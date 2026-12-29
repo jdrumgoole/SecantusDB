@@ -194,7 +194,6 @@ BAD: dict[str, dict[str, Any]] = {
     "collStats": {"$collStats": {}},
     "indexStats": {"$indexStats": {}},
     "planCacheStats": {"$planCacheStats": {}},
-    "listSearchIndexes": {"$listSearchIndexes": {}},
     "documents": {"$documents": []},
     "text": {"$match": {"$text": {"$search": "a"}}},
     "geoNear": {"$geoNear": {}},

@@ -422,6 +422,13 @@ pub(crate) fn reset_at_open(session: &Session, all: bool, nonlogged: bool) -> Re
 }
 
 impl Storage {
+    /// Note `id`, that of the record this server made of its start in
+    /// `local.startup_log`: a later one is a mongod's, whose writes no graph
+    /// has.
+    pub fn note_startup(&self, id: &str) -> Result<()> {
+        adopt::note_startup(&*self.op_session()?, id)
+    }
+
     /// The search indexes of `(db, coll)`, in the order they were made.
     pub fn search_indexes(&self, db: &str, coll: &str) -> Result<Vec<SearchIndex>> {
         let session = self.op_session()?;

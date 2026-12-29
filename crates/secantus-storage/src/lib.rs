@@ -9975,8 +9975,11 @@ impl Storage {
             // The registry from mongod's catalog, where another server wrote
             // the store (storage-model phase 7c): a store mongod made, or
             // one of this server's mongod wrote to since its last close.
+            let started = adopt::started_elsewhere(&boot)?;
             let last = if mongod_store {
                 adopt::LastWriter::Mongod
+            } else if started.is_some() {
+                adopt::LastWriter::AnotherServer
             } else {
                 match sizes::SizeStorer::clean_close_marker(&boot)? {
                     Some(left) if left == [state.next_seq, 0, 0] => adopt::LastWriter::ThisServer,
@@ -10012,17 +10015,23 @@ impl Storage {
                 );
             }
             begin_untimestamped(&boot, table_mode && !in_memory)?;
-            let unbuilt_graphs =
-                match search_index::reset_at_open(&boot, reconciled.foreign, table_mode) {
-                    Ok(idents) => {
-                        commit_untimestamped(&boot)?;
-                        idents
+            let reset = search_index::reset_at_open(&boot, reconciled.foreign, table_mode)
+                .and_then(|r| {
+                    if let Some(id) = &started {
+                        adopt::note_startup(&boot, id)?;
                     }
-                    Err(e) => {
-                        let _ = boot.rollback_transaction(None);
-                        return Err(e);
-                    }
-                };
+                    Ok(r)
+                });
+            let unbuilt_graphs = match reset {
+                Ok(idents) => {
+                    commit_untimestamped(&boot)?;
+                    idents
+                }
+                Err(e) => {
+                    let _ = boot.rollback_transaction(None);
+                    return Err(e);
+                }
+            };
             // Drop any table a crash or a rollback left that no catalog row
             // or placement names.
             reconcile_idents(&boot)?;

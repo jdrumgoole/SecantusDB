@@ -100,6 +100,9 @@ fn explain_union_stages(
                 let mut rest: Vec<Bson> = pipeline.iter().skip(listed_len).cloned().collect();
                 if verbosity != Verbosity::QueryPlanner {
                     count_fusion_stages(&coll, &runnable, prefix.len(), &mut rest, ctx);
+                    if prefix.first().is_some_and(searches) {
+                        rest.iter_mut().for_each(list_details_as_parsed);
+                    }
                 }
                 sub.extend(rest);
                 sub
@@ -117,6 +120,26 @@ fn explain_union_stages(
         let mut out = doc! { "coll": coll };
         out.insert("pipeline", sub);
         listed.insert("$unionWith", out);
+    }
+}
+
+fn searches(stage: &Bson) -> bool {
+    stage
+        .as_document()
+        .is_some_and(|s| s.contains_key("$vectorSearch"))
+}
+
+/// The empty `details` of a searched fusion input is listed as it was
+/// parsed where the pipeline ran, not as the constant the optimizer makes of
+/// it (measured 8.2.11, 2026-12-29).
+fn list_details_as_parsed(v: &mut Bson) {
+    let Bson::Document(d) = v else { return };
+    for (name, v) in d.iter_mut() {
+        if name == "details" && v.as_document() == Some(&doc! { "$const": [] }) {
+            *v = Bson::Array(Vec::new());
+        } else {
+            list_details_as_parsed(v);
+        }
     }
 }
 

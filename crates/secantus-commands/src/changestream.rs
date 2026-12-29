@@ -933,14 +933,25 @@ fn apply_event_pipeline(
     let decoded = decode_docs(events)?;
     // The resume tokens going in, to compare against what comes out.
     let tokens_in: Vec<Option<Bson>> = decoded.iter().map(|d| d.get("_id").cloned()).collect();
-    let out = secantus_core::aggregate::apply_pipeline(
-        decoded,
-        pipeline,
-        &secantus_core::vars::Vars::new(),
-        None,
-    )
+    let vars = secantus_core::vars::Vars::new();
+    // The engine names a `$redact`'s failure from the documents it was given.
+    let redacts = pipeline
+        .iter()
+        .any(|s| s.as_document().is_some_and(|s| s.contains_key("$redact")));
+    let given = redacts.then(|| decoded.clone());
+    // mongod reads the whole event, whatever the stages use of it.
+    let out = secantus_core::aggregate::with_whole_input_documents(|| {
+        secantus_core::aggregate::apply_pipeline(decoded, pipeline, &vars, None)
+    })
     .map_err(|f| {
-        let (code, cause) = f.as_mongo().unwrap_or((
+        let redact = given.filter(|_| f.as_mongo().is_none()).and_then(|docs| {
+            secantus_core::aggregate::redact_runtime_error(&docs, pipeline, &vars, None)
+        });
+        let named = redact
+            .as_ref()
+            .map(|(code, cause)| (*code, cause.as_str()))
+            .or_else(|| f.as_mongo());
+        let (code, cause) = named.unwrap_or((
             2,
             "a stage of the $changeStream pipeline is not supported by the Rust server",
         ));

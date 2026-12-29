@@ -37,7 +37,8 @@ pub fn window(spec: &Document) -> Option<Document> {
         }
         window.insert("partitionBy", by);
     }
-    if let Some(by) = spec.get("sortBy") {
+    // A null one is none (measured 8.2.11, 2026-12-29).
+    if let Some(by) = spec.get("sortBy").filter(|by| **by != Bson::Null) {
         window.insert("sortBy", by.clone());
     }
     window.insert("output", output);

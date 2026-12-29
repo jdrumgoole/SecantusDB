@@ -27,6 +27,7 @@ use secantus_wt::Session;
 
 use crate::mdb_catalog::{self, Placement};
 use crate::search_index::is_search_row;
+use crate::sizes::{PRIVATE_TABLE, STARTUP_KEY};
 use crate::{decode_doc, encode_doc, Result, COLL_TABLE, IDX_TABLE, ID_INDEX_NAME, OPLOG_NS};
 
 /// One `_mdb_catalog` row.
@@ -126,6 +127,56 @@ pub(crate) enum LastWriter {
     /// and catalog agree unless another server wrote it since the crash,
     /// which only their idents can show.
     Unknown,
+}
+
+/// Whether a mongod has started on the store since this server last did, and
+/// the last record of a start, for [`note_startup`] once the store is brought
+/// in line. mongod makes one in `local.startup_log` on every start, whatever
+/// it writes after: one started without its set writes no oplog entry, and
+/// one that found the catalog as this server left it leaves the idents alone.
+/// `None` where it has not, or this server noted no start of its own.
+pub(crate) fn started_elsewhere(session: &Session) -> Result<Option<String>> {
+    let noted = match session.open_cursor(PRIVATE_TABLE, None) {
+        Ok(cur) => {
+            cur.set_key_u(STARTUP_KEY);
+            match cur.search() {
+                Ok(()) => cur.get_value_u()?,
+                Err(e) if e.is_not_found() => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) if e.is_not_found() || e.is_missing_table() => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let last = last_startup(session)?;
+    Ok((last.as_bytes() != &noted[..]).then_some(last))
+}
+
+/// The `_id` of the last record in `local.startup_log`, empty where there is
+/// none.
+fn last_startup(session: &Session) -> Result<String> {
+    let Some(placed) = mdb_catalog::read_placement(session, "local", "startup_log")? else {
+        return Ok(String::new());
+    };
+    let log = match session.open_cursor(&mdb_catalog::table_uri(&placed.ident), None) {
+        Ok(log) => log,
+        Err(e) if e.is_missing_table() => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    if !log.prev()? {
+        return Ok(String::new());
+    }
+    let last = decode_doc(&log.get_value_u()?)?;
+    Ok(last.get_str("_id").unwrap_or_default().to_string())
+}
+
+/// Notes `id` as the record this server made of its start.
+pub(crate) fn note_startup(session: &Session, id: &str) -> Result<()> {
+    let cur = session.open_cursor(PRIVATE_TABLE, None)?;
+    cur.set_key_u(STARTUP_KEY);
+    cur.set_value_u(id.as_bytes());
+    cur.insert()?;
+    Ok(())
 }
 
 /// What [`reconcile`] changed.

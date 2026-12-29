@@ -590,7 +590,7 @@ impl Stored {
     }
 
     fn produced_reading(&self, expr: &Bson, v: &Bson) -> Held {
-        match (expr, v) {
+        match (in_expr(expr), v) {
             (p, Bson::Document(_)) if is_root(p) => Held::Document(self.as_value()),
             (Bson::String(p), _) if p.starts_with('$') && !p.starts_with("$$") => self
                 .held_at(&p[1..])
@@ -740,6 +740,14 @@ pub fn held(v: &Bson) -> usize {
     memlimit::classic_size(v) - memlimit::VALUE
 }
 
+/// The expression an `$expr` holds, which is what it evaluates.
+fn in_expr(expr: &Bson) -> &Bson {
+    match expr {
+        Bson::Document(d) if d.len() == 1 => d.get("$expr").map_or(expr, in_expr),
+        _ => expr,
+    }
+}
+
 /// Whether `expr` is an expression object (`{a: <expr>, ...}`) rather than
 /// an operator.
 fn is_object_expression(expr: &Document) -> bool {
@@ -775,7 +783,7 @@ fn produced(expr: &Bson, v: &Bson) -> Held {
 /// ran on: a `$$ROOT` / `$$CURRENT` in it is a `Value` that points at that
 /// storage, which the built document then holds (RM-893).
 fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> Held {
-    match (expr, v) {
+    match (in_expr(expr), v) {
         (p, Bson::Document(_)) if is_root(p) => match root {
             Some(r) => Held::Document(Rc::clone(r)),
             None => Held::Bytes(held(v)),

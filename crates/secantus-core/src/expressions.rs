@@ -508,6 +508,7 @@ fn eval_field(expr: &Bson, ctx: &Ctx) -> Result<Field, Fallback> {
                     // lacks, a `$meta` there is no value for.
                     // A literal is the value it holds, `undefined` among them.
                     "$literal" | "$const" => return Ok(Field::Value(arg.clone())),
+                    "$expr" => return eval_field(arg, ctx),
                     "$arrayElemAt" | "$first" | "$last" | "$getField" | "$meta" => {
                         return apply_op_field(op, arg, ctx).map_err(|f| stamp_folded(f, expr, ctx))
                     }
@@ -1200,6 +1201,8 @@ fn apply_classic(op: &str, arg: &Bson, ctx: &Ctx) -> R {
     match op {
         // `$const` is the name mongod itself gives a literal, and takes one.
         "$literal" | "$const" => Ok(arg.clone()),
+        // The expression it holds (measured 8.2.11, 2026-12-29).
+        "$expr" => eval(arg, ctx),
         // $eq/$ne use Python `==` (total: null==null is true, different types
         // are unequal); the ordering ops use Python `<`/`>` (incomparable —
         // incl. null-vs-null — raises TypeError, caught as false).
@@ -1404,6 +1407,7 @@ pub const KNOWN_EXPR_OPS: &[&str] = &[
     "$similarityEuclidean",
     "$literal",
     "$const",
+    "$expr",
     "$eq",
     "$ne",
     "$gt",

@@ -627,24 +627,25 @@ pub(crate) fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     let specs = specs(doc)?;
     let db = ctx.db_name.as_str();
     let storage = ctx.storage()?;
+    // An index of no type is a `search` index, which is refused as a mongod
+    // with no `mongot` refuses every one: before it looks for the collection.
+    if specs
+        .iter()
+        .any(|s| matches!(s.kind.as_deref(), None | Some("search")))
+    {
+        return Err(crate::aggregate::search_not_enabled(
+            crate::aggregate::SEARCH_INDEX_ATLAS_MSG,
+        ));
+    }
     let coll = target(storage, db, doc, "createSearchIndexes")?;
     let view = searched_view(storage, db, coll)?;
     let mut new = Vec::with_capacity(specs.len());
     for (i, spec) in specs.into_iter().enumerate() {
         let at = format!("userCommand.indexes[{i}]");
-        match spec.kind.as_deref() {
-            Some(KIND) => {}
-            // An index of no type is a `search` index.
-            None | Some("search") => {
-                return Err(crate::aggregate::search_not_enabled(
-                    crate::aggregate::SEARCH_INDEX_ATLAS_MSG,
-                ))
-            }
-            Some(_) => {
-                return Err(unknown_error(format!(
-                    "\"{at}.type\" must be one of [search, vectorSearch]"
-                )))
-            }
+        if spec.kind.as_deref() != Some(KIND) {
+            return Err(unknown_error(format!(
+                "\"{at}.type\" must be one of [search, vectorSearch]"
+            )));
         }
         let fields = Vectors::given(&spec.definition, &format!("{at}.definition."))?.fields;
         let name = spec.name.unwrap_or_else(|| DEFAULT_NAME.into());

@@ -348,20 +348,15 @@ pub fn apply_pipeline(
                     kept.as_ref()
                         .map(|st| st.iter().map(|s| s.sort_key().cloned()).collect())
                 }
-                (true, true) => {
-                    let fields = pipeline[i - 1]
-                        .as_document()
-                        .and_then(|d| d.get("$sort"))
-                        .map(sort_fields)
-                        .transpose()?;
-                    fields
-                        .map(|f| {
-                            docs.iter()
-                                .map(|d| sort_key_values(d, &f).map(|k| Some(Bson::Array(k))))
-                                .collect::<R<Vec<_>>>()
-                        })
-                        .transpose()?
-                }
+                (true, true) => pipeline[i - 1]
+                    .as_document()
+                    .and_then(|d| d.get("$sort"))
+                    .map(|by| {
+                        docs.iter()
+                            .map(|d| crate::sorter::sort_key(d, by).map(|k| Some(Bson::Array(k))))
+                            .collect::<R<Vec<_>>>()
+                    })
+                    .transpose()?,
                 _ => None,
             };
             let (out, next, kept) = window_fields_streamed(
@@ -449,10 +444,9 @@ pub fn apply_pipeline(
                     )
                 });
             if pipeline_sort && !leads && is_window_sort(spec) {
-                let fields = sort_fields(spec)?;
                 let st = stores.get_or_insert_with(|| read_stores(&docs));
                 for (s, d) in st.iter_mut().zip(&docs) {
-                    s.set_sort_key(sort_key_values(d, &fields)?);
+                    s.set_sort_key(crate::sorter::sort_key(d, spec)?);
                 }
             }
             let sizes: Option<Vec<usize>> = stores
@@ -4118,6 +4112,24 @@ mod tests {
 
     fn run(docs: Vec<Document>, pipeline: Vec<Bson>) -> Vec<Document> {
         apply_pipeline(docs, &pipeline, &Vars::new(), None).expect("should not fall back")
+    }
+
+    /// The `$sort` `explain` runs a window behind may be by a random value
+    /// (measured 8.2.11, 2026-12-29).
+    #[test]
+    fn a_window_behind_its_sort_by_a_random_value() {
+        let by = doc! { "s": { "$meta": "randVal" } };
+        let _guard = window_sorts(vec![by.clone()]);
+        let docs = (0..3).map(|i| doc! { "_id": i }).collect();
+        let window = doc! { "sortBy": { "s": -1 }, "output": { "r": { "$sum": 1 } } };
+        let pipeline = [
+            doc! { "$limit": 3 },
+            doc! { "$sort": by },
+            doc! { "$_internalSetWindowFields": window },
+        ];
+        let out = run(docs, pipeline.into_iter().map(Bson::Document).collect());
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|d| d.get_i32("r") == Ok(3)));
     }
 
     /// A `$setWindowFields` takes its documents in the order of the

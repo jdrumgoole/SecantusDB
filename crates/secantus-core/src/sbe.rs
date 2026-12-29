@@ -95,6 +95,7 @@ const COMPATIBLE: &[&str] = &[
     "$concatArrays",
     "$cond",
     "$const",
+    "$expr",
     "$cos",
     "$cosh",
     "$dateAdd",

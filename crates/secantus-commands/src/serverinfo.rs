@@ -357,8 +357,9 @@ pub fn record_startup(
         .map_err(|e| internal(e.to_string()))?;
     let millis = i64::try_from(now.as_millis()).map_err(|e| internal(e.to_string()))?;
     let hostname = crate::dbhash::host_name();
+    let id = format!("{hostname}-{millis}");
     let record = doc! {
-        "_id": format!("{hostname}-{millis}"),
+        "_id": &id,
         "hostname": hostname,
         "startTime": bson::DateTime::from_millis(millis - millis.rem_euclid(1000)),
         "startTimeLocal": ctime_millis(millis),
@@ -372,7 +373,7 @@ pub fn record_startup(
         Some(e) => Err(internal(format!(
             "recording the start in local.startup_log: {e}"
         ))),
-        None => Ok(()),
+        None => storage.note_startup(&id),
     }
 }
 

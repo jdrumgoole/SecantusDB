@@ -1552,6 +1552,10 @@ fn expr(v: &Bson, wrap: bool) -> Option<Bson> {
             if op == "$literal" || op == "$const" {
                 return constant(arg, wrap);
             }
+            // The expression it holds (measured 8.2.11, 2026-12-29).
+            if op == "$expr" {
+                return expr(arg, wrap);
+            }
             if NARY.contains(&op) && !(op == "$cond" && arg.as_document().is_some()) {
                 return nary(op, arg);
             }
@@ -2361,6 +2365,8 @@ fn window_stages(
     let mut order = Document::new();
     let computed = match partition {
         None => None,
+        // A constant is no partition (measured 8.2.11, 2026-12-29).
+        Some(Partition::By(by)) if crate::explain::is_no_partition(by) => None,
         Some(Partition::By(Bson::String(path)))
             if path.starts_with('$') && !path.starts_with("$$") =>
         {
@@ -2411,8 +2417,14 @@ fn finish(
         Some(s) => Some(sort_shape(s)?),
         None => None,
     };
-    if let Some(s) = &sort {
-        order.extend(s.clone());
+    // A `$meta` key is named for its place in this sort, the partition ahead
+    // of it (measured 8.2.11, 2026-12-29).
+    for (field, by) in sort.iter().flatten() {
+        let field = match by {
+            Bson::Document(_) => format!("$computed{}", order.len()),
+            _ => field.clone(),
+        };
+        order.insert(field, by.clone());
     }
     let mut internal = Document::new();
     if let Some(p) = partition {

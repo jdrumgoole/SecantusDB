@@ -300,11 +300,26 @@ def test_a_fusion(searched: Any, beside_mongot: Any, fusion: Any) -> None:
         same(*(_batch(client, pipeline) for client in (searched, beside_mongot)))
 
 
+# How many bytes a window, a `$group` or a sort held of documents that carry a
+# search's metadata. Not compared: the server's model of a document's storage
+# counts one kind of metadata, so of these it reports some up to a third high
+# or low. (What it counts of other documents,
+# `test_explain_memory_counters.py` compares.)
+MEMORY = (
+    "maxTotalMemoryUsageBytes",
+    "maxFunctionMemoryUsageBytes",
+    "maxAccumulatorMemoryUsageBytes",
+    "totalOutputDataSizeBytes",
+    "totalDataSizeSortedBytesEstimate",
+)
+
+
 def _cut(v: Any) -> Any:
-    """An explain less what `mongot` says of the search and what depends on
-    the clock."""
+    """An explain less what `mongot` says of the search, what depends on the
+    clock and `MEMORY`."""
     if isinstance(v, dict):
-        left = ("explain", "executionTimeMillisEstimate")
+        left = ("explain", "executionTimeMillisEstimate", "executionTimeMillis")
+        left = (*left, "optimizationTimeMillis", *MEMORY)
         return {k: _cut(x) for k, x in v.items() if k not in left}
     return [_cut(x) for x in v] if isinstance(v, list) else v
 
@@ -367,6 +382,25 @@ EXPLAINED: list[list[Any]] = [
 @pytest.mark.parametrize("pipeline", EXPLAINED, ids=repr)
 def test_explain(searched: Any, beside_mongot: Any, pipeline: Any, verbosity: str) -> None:
     same(*(_explained(client, pipeline, verbosity) for client in (searched, beside_mongot)))
+
+
+SORTED: list[Any] = [{"$sort": {"a": 1}}]
+
+
+@pytest.mark.parametrize("verbosity", ["queryPlanner", "executionStats"])
+@pytest.mark.parametrize(
+    "pipelines",
+    [{"v": SORTED}, {"v": SORTED, "w": SORTED}, {"v": [SEARCH], "w": SORTED}],
+    ids=repr,
+)
+def test_explain_of_a_fusion_of_sorts(
+    searched: Any, beside_mongot: Any, pipelines: Any, verbosity: str
+) -> None:
+    """The rank window reads a sort's keys and no other metadata, so mongod
+    sorts the documents alone (`type: "simple"`)."""
+    for tail in ([], [{"$limit": 2}], [{"$project": {"a": 1}}]):
+        pipeline = [{"$rankFusion": {"input": {"pipelines": pipelines}}}, *tail]
+        same(*(_explained(client, pipeline, verbosity) for client in (searched, beside_mongot)))
 
 
 def test_explain_of_a_missing_collection(searched: Any, beside_mongot: Any) -> None:

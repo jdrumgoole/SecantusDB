@@ -63,7 +63,7 @@ pub(crate) use plan::{
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
 use secantus_core::query::bson_type_name;
-pub(crate) use shape::tailable_hint;
+pub(crate) use shape::{is_no_partition, tailable_hint};
 use shape::{Kind, Shape};
 use std::sync::Arc;
 
@@ -2824,6 +2824,19 @@ pub(super) fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlim
 /// argument checks, so nothing in the real collection can fail the run.
 pub(crate) const DRY: &str = "explain.dry.run";
 
+thread_local! {
+    /// A run of an explained pipeline's stages failed, so the command may.
+    static RUN_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The checks of an explained pipeline are running, over no documents.
+    static CHECKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether what runs is the check of an explained pipeline, which reads no
+/// document of any collection.
+pub(crate) fn checking() -> bool {
+    CHECKING.with(std::cell::Cell::get)
+}
+
 /// How many documents come out of `pipeline` over `target` (the
 /// `aggregate` argument: a collection's name, or `1`).
 fn count_through(
@@ -2895,7 +2908,7 @@ fn documents_through(
                         Bson::Document(doc! { "$project": { field: true, "_id": false } }),
                     ]
                 }
-                _ => vec![Bson::Document(stage.clone())],
+                _ => vec![Bson::Document(shape::runnable(stage))],
             }
         })
         .collect();
@@ -2921,8 +2934,14 @@ fn documents_through(
     } else {
         run()
     };
-    let Ok(reply) = reply else {
-        return Vec::new();
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(_) => {
+            if target.as_str() != Some(DRY) {
+                RUN_FAILED.with(|failed| failed.set(true));
+            }
+            return Vec::new();
+        }
     };
     let Ok(cursor) = reply.get_document("cursor") else {
         return Vec::new();
@@ -3982,6 +4001,13 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     });
     if let Some(e) = &executed {
         near_stages_into_plan(&mut planner, e);
+    }
+    if failure.is_some() {
+        // A run that failed is cached under no key (measured 8.2.11,
+        // 2026-12-29).
+        for key in ["queryHash", "planCacheShapeHash", "planCacheKey"] {
+            planner.remove(key);
+        }
     }
     let mut reply = doc! { "explainVersion": "1" };
     if s.rest.is_empty() && !union::nested() && r.geo_near.is_none() {
@@ -6081,7 +6107,64 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     reply_for(&request, verbosity, ctx)
 }
 
+/// mongod runs the pipeline for `executionStats`, and a stage's error on a
+/// document is then the command's, not an explain document (measured 8.2.11,
+/// 2026-12-29).
 fn aggregate(
+    inner: &Document,
+    echo: Document,
+    inline: bool,
+    verbosity: Verbosity,
+    ctx: &mut CommandContext,
+) -> HandlerResult {
+    let outer = RUN_FAILED.with(|failed| failed.replace(false));
+    let listed = listed_aggregate(inner, echo, inline, verbosity, ctx);
+    let failed = RUN_FAILED.with(|failed| failed.replace(outer));
+    if failed && verbosity != Verbosity::QueryPlanner && listed.is_ok() {
+        let mut run = inner.clone();
+        run.remove("explain");
+        if let Some(Bson::Array(stages)) = run.get_mut("pipeline") {
+            stages.retain(|s| {
+                s.as_document()
+                    .is_some_and(|s| !s.contains_key("$out") && !s.contains_key("$merge"))
+            });
+        }
+        run_for_its_error(run, ctx)?;
+    }
+    listed
+}
+
+/// Runs `command`, an `aggregate`, for the error it ends with: the
+/// executor's own, without the "Executor error during aggregate command" a
+/// run of it says (measured 8.2.11).
+fn run_for_its_error(mut command: Document, ctx: &mut CommandContext) -> Result<(), CommandError> {
+    command.insert("cursor", doc! { "batchSize": i32::MAX });
+    let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&command, ctx)).map_err(
+        |mut e| {
+            if let Some((_, cause)) = e
+                .errmsg
+                .strip_prefix("Executor error during aggregate command on namespace: ")
+                .and_then(|rest| rest.split_once(" :: caused by :: "))
+            {
+                e.errmsg = cause.to_string();
+            }
+            e
+        },
+    )?;
+    let cursor = reply.get_document("cursor").ok();
+    if let Some(id) = cursor
+        .and_then(|c| c.get("id"))
+        .and_then(as_i64)
+        .filter(|id| *id != 0)
+    {
+        if let Ok(cursors) = ctx.cursors() {
+            cursors.kill(&[id]);
+        }
+    }
+    Ok(())
+}
+
+fn listed_aggregate(
     inner: &Document,
     mut echo: Document,
     inline: bool,
@@ -6164,7 +6247,10 @@ fn aggregate(
         None => None,
     };
     let outcome = naming_the_namespace(problem, || {
-        validate(crate::aggregate::aggregate, &checked, ctx)
+        let outer = CHECKING.with(|c| c.replace(true));
+        let checked = validate(crate::aggregate::aggregate, &checked, ctx);
+        CHECKING.with(|c| c.set(outer));
+        checked
     });
     match outcome {
         // The dry run's namespace is not there, which is all a `$collStats`
@@ -6208,33 +6294,7 @@ fn aggregate(
             "aggregate",
             inner.get("aggregate").cloned().unwrap_or(Bson::Null),
         );
-        run.insert("cursor", doc! { "batchSize": i32::MAX });
-        // The error is the executor's own, without the aggregate's
-        // "Executor error during aggregate command" wrapper (measured
-        // 8.2.11).
-        let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&run, ctx)).map_err(
-            |mut e| {
-                if let Some((_, cause)) = e
-                    .errmsg
-                    .strip_prefix("Executor error during aggregate command on namespace: ")
-                    .and_then(|rest| rest.split_once(" :: caused by :: "))
-                {
-                    e.errmsg = cause.to_string();
-                }
-                e
-            },
-        )?;
-        if let Some(id) = reply
-            .get_document("cursor")
-            .ok()
-            .and_then(|c| c.get("id"))
-            .and_then(as_i64)
-            .filter(|id| *id != 0)
-        {
-            if let Ok(cursors) = ctx.cursors() {
-                cursors.kill(&[id]);
-            }
-        }
+        run_for_its_error(run, ctx)?;
     }
     let db = ctx.db_name.clone();
     if inline {

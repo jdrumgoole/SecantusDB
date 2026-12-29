@@ -5452,11 +5452,12 @@ fn apply_lookup(
                 // A variable binds what its expression came to: a value, a
                 // stored `undefined` among them, or MISSING, which the
                 // sub-pipeline reads as mongod's EOO `Value` does (RM-763).
-                let v = secantus_core::expressions::evaluate_field(doc, expr, vars)
-                    .map_err(|f| match f.as_mongo() {
+                let v = secantus_core::expressions::evaluate_field(doc, expr, vars).map_err(
+                    |f| match f.as_mongo() {
                         Some(_) => budget_error(f),
                         None => bad_value("$lookup let expression not supported"),
-                    })?;
+                    },
+                )?;
                 sub_vars.insert(k.clone(), v);
             }
         }
@@ -6012,7 +6013,12 @@ fn apply_union_with(
     let (mut foreign, searched_rest) = match searched {
         Some(found) => (found.docs, Some(found.rest)),
         None => (
-            collection_documents(storage, db, from, &Document::new(), collation)?,
+            // The check of an explained pipeline reads no document.
+            if crate::explain::checking() {
+                Vec::new()
+            } else {
+                collection_documents(storage, db, from, &Document::new(), collation)?
+            },
             None,
         ),
     };
@@ -7147,11 +7153,15 @@ pub(crate) fn check_geo_near_plan(
     {
         return Ok(());
     }
-    let Ok(key) = (match stage.key {
-        Some(k) => Ok(k.to_string()),
-        None => infer_geo_near_key(db, Some(coll), storage),
-    }) else {
-        return Ok(());
+    let key = match stage.key {
+        Some(k) => k.to_string(),
+        None => match infer_geo_near_key(db, Some(coll), storage) {
+            Ok(key) => key,
+            // No index to read (measured 8.2.11, 2026-12-29: at every
+            // verbosity of `explain`).
+            Err(e) if e.code == 27 => return Err(e),
+            Err(_) => return Ok(()),
+        },
     };
     let readable = |kind: &str| match kind {
         "2dsphere" => stage.near.spherical,

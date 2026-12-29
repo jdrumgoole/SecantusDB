@@ -1442,6 +1442,10 @@ impl CmdStorage for StorageAdapter {
         self.inner.drop_search_index(db, coll, id).map_err(map_err)
     }
 
+    fn note_startup(&self, id: &str) -> Result<(), StorageError> {
+        self.inner.note_startup(id).map_err(map_err)
+    }
+
     fn build_search_indexes(
         &self,
         id: Option<&str>,

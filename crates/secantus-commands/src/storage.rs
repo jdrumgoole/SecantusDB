@@ -1470,6 +1470,12 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Note the `_id` of the record this server made of its start in
+    /// `local.startup_log`, which tells its starts from a mongod's.
+    fn note_startup(&self, _id: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// The search indexes of a collection, in the order they were made.
     fn search_indexes(&self, _db: &str, _coll: &str) -> Result<Vec<SearchIndex>, StorageError> {
         Ok(Vec::new())

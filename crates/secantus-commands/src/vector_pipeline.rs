@@ -102,7 +102,7 @@ pub(crate) fn stage_problem(name: &str, spec: &Bson) -> Result<(), CommandError>
                         "Expected limit field to be a number in $vectorSearch",
                     ))
                 }
-                Some(n) if !(n.trunc() > 0.0) => {
+                Some(n) if n.is_nan() || n.trunc() <= 0.0 => {
                     return Err(err(7912700, "Expected limit to be positive"))
                 }
                 Some(_) => {}
@@ -446,8 +446,10 @@ impl Search {
         }
         let zero = |v: &[u8]| match self.vector[0] {
             0x27 => v
-                .chunks_exact(4)
-                .all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0.0),
+                .as_chunks()
+                .0
+                .iter()
+                .all(|c| f32::from_le_bytes(*c) == 0.0),
             _ => v.iter().all(|b| *b == 0),
         };
         if field.similarity == Cosine && zero(&self.vector[2..]) {
@@ -807,6 +809,7 @@ fn hold(stages: &mut Vec<Bson>, found: bool) -> bool {
             .iter()
             .any(|kind| mentions(s, kind))
             || crate::agg_meta::reads_sort_key(s)
+            || crate::agg_meta::is_loose_hand_on(s)
     };
     let ends = |s: &Bson| stage(s).is_some_and(|(name, _)| ENDS.contains(&name));
     // Behind the last one that makes a field the root, and is read behind.

@@ -420,6 +420,38 @@ fn a_kill_leaves_an_unbuilt_graph_to_be_built_again() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// A mongod says in `local.startup_log` that it started. What it wrote is in
+/// no graph, though it left the catalog as this server had it.
+#[test]
+fn a_graph_is_built_again_once_a_mongod_has_run_on_the_store() {
+    let home = temp_home();
+    let started = |st: &Storage, id: &str| {
+        let row = bson::to_vec(&doc! { "_id": id }).unwrap();
+        let (_, errors) = st.insert("local", "startup_log", vec![row], true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    {
+        let st = open(&home);
+        insert(&st, 0..50);
+        create(&st, "x");
+        build(&st);
+        started(&st, "host-1");
+        st.note_startup("host-1").unwrap();
+    }
+    {
+        let st = open(&home);
+        assert!(!st.search_graphs_wait());
+        started(&st, "host-2");
+    }
+    {
+        let st = open(&home);
+        assert!(st.search_graphs_wait());
+        build(&st);
+        agrees(&st, "c", |_| 0, 0..50);
+    }
+    assert!(!open(&home).search_graphs_wait());
+}
+
 /// The ids a search finds, with their scores.
 fn search(
     st: &Storage,

@@ -440,6 +440,14 @@ pub fn constant_vars(vars: &Vars) -> ConstantVarsGuard {
 }
 
 fn optimize(e: &Bson) -> Opt {
+    // The expression it holds (measured 8.2.11, 2026-12-29).
+    if let Some(held) = e
+        .as_document()
+        .filter(|d| d.len() == 1)
+        .and_then(|d| d.get("$expr"))
+    {
+        return optimize(held);
+    }
     if matches!(e, Bson::Document(d) if d.len() == 1
         && (d.contains_key("$rand") || d.contains_key("$meta")))
     {
