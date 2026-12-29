@@ -50,27 +50,9 @@ These work end-to-end but cut corners.
   `total` for `collMod` but neither `readLock` nor `writeLock`; this server
   counts it under `writeLock`. The shape matters to mongotop and this
   asymmetry does not, so it is not reproduced.
-- [ ] **Index collation `numericOrdering`** falls back to COLLSCAN: index keys
-  cannot encode it (it would need a length-prefixed digit-run encoding to stay
-  byte-sortable; `secantus-core/src/sortkey.rs` says so). Strength 1/2/3 and
-  `caseLevel` work across single-field and compound indexes. See
-  `docs/indexes.md` "Per-index collation".
-  Backlog-ID: RM-003
-  Verify: none -- storage-internal COLLSCAN (performance); results, order and explain executionStats under numericOrdering already match mongod
 
 ## 3. Deferred work (skipped from a slice, ready to come back)
 
-
-- [ ] **OPEN — Rust MongoDB server on Linux under `--sync-on-commit`: not
-      measured.** It runs the same patched WiredTiger as the Rust PostgreSQL
-      server (`cmake/patch_wt_fsync_group.py`, one `fsync` credited with
-      every commit already written under `method=fsync`), which was measured
-      and hard-reboot-tested only through `secantusd-pg` on a DigitalOcean
-      `c-16`. The PostgreSQL server's zero-filled log
-      (`server::zero_filled_log`) is set by that server only. See the Rust
-      PostgreSQL backlog's §3 Linux durable-writes entry for method.
-      Backlog-ID: RM-004
-      Verify: none -- Linux fsync durability measurement needing a hard reboot
 
 - [ ] **Rust MongoDB server is 0.72x-0.76x mongod's throughput on
   incompressible data; p99.9 1.3x-1.8x (2026-10-08)**: the three-droplet
@@ -2039,35 +2021,12 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         from this server's on arm64 and on Linux alike;
       - a `$project` of a path behind a `$sort` (a `PROJECTION_DEFAULT` over
         the `SORT` in mongod; `shape.rs` leaves it to the pipeline);
-      - a covered projection in front with a skip, a limit or a `$limit`
-        after the join, and a `$group` after a blocking sort over a
+      - a `$group` after a blocking sort over a
         `FETCH`, a `$group` of expressions in front of the join
         (`{$sum: {$add: ...}}`), and a `$group` after a `$sort` after the
         join: not built.
       Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_lookup_beside_the_shapes_rm_827_names_is_explained_as_mongod_does
       Backlog-ID: RM-827
-- [ ] **A `$group` beside a `$lookup` over an index scan or a covered front,
-      and a `$group`, the join and a `$group`, are explained as classic
-      stages.** mongod 8.2.11 pushes `[$match, $group, $lookup]` (an index
-      scan or range, or a covered `$project`, in front), the same with a
-      `$group` after the join too, and `[$group, $lookup, $group]` over a
-      collection scan, into one SBE plan (`GROUP`, `EQ_LOOKUP`, `GROUP`);
-      this server builds the `$group` in front only over an unfiltered
-      collection scan and the `$group` after only with no `$group` in front,
-      so these are a classic `$cursor`, `$group` and `$lookup`. Found
-      2026-12-19 working RM-827 (the matrix in
-      `tests/mongod_live/test_lookup_pushed_matrix.py`).
-      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_beside_a_lookup_over_an_index_front_is_explained_as_mongod_does
-      Backlog-ID: RM-10084
-- [ ] **A `$group` after a `$lookup` on a field a covered `$project` in front
-      drops is explained as a classic stage.** `[$match {a: 3}, $project
-      {a: 1, _id: 0}, $lookup on a, $group {_id: "$k"}]` over an index on `a`
-      is SBE in mongod 8.2.11, whose plan carries a `Nothing` environment
-      slot for the field the projection dropped; this server builds the
-      covered join and the group over fields the projection keeps. Found
-      2026-12-19 working RM-827.
-      Verify: tests/backlog/test_rm_827_lookup_shapes.py::test_a_group_after_a_lookup_on_a_field_a_covered_projection_drops
-      Backlog-ID: RM-10085
 - [ ] **`currentOp` lists no internal threads, a transaction's `snapshot` read timestamp, or a running `find`'s yields.** Since
       2026-10-20 a registry of running operations stands behind
       `currentOp`, `$currentOp` (with `idleCursors`) and `killOp`, and since
@@ -2098,19 +2057,14 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       (`test_a_running_writes_row_counts_its_yields_and_delinquency`); and a
       `majority` transaction's `readTimestamp` is `Timestamp(0, 0)` as
       `local`'s (`_setReadSnapshot` reads both at `kNoTimestamp`;
-      `test_a_majority_transactions_read_timestamp_is_zero`). Open:
-      - a running `find` over a slow filter counts its yields after the
-        filter work, not as it goes: measured 2026-12-15 with
-        `internalQueryExecYieldIterations: 1` and five 0.4 s documents, mongod's
-        row went `numYields` 1, 2, 3, 4, 4, 5 with `delinquencyInfo` from
-        the second sample (`totalDelinquentAcquisitions` 1 to 4), this
-        server's stayed `numYields: 0` with no `delinquencyInfo` until the
-        command ended (an `update` of the same documents counts live, one
-        yield behind mongod's: its first yield is before the first
-        document there);
-      - a running `update`'s row has `planSummary` on mongod 8.2.11 and no
-        `numInterruptChecks` (measured 2026-12-15, a four-document
-        collection scan); this server's has the count and no plan;
+      `test_a_majority_transactions_read_timestamp_is_zero`). Since 2026-12-28
+      a running `update` or `delete` statement is listed as mongod's CurOp
+      for it, the statement as its `command` and its plan's `planSummary`
+      after it, with no `numInterruptChecks` and no `queryShapeHash`
+      (`test_a_running_writes_row_names_its_plan`); since 2026-12-28 a running
+      `find`'s `numYields` counts as it reads, its executor pinging before
+      each work (`test_a_running_finds_row_counts_its_yields_as_it_goes`; an
+      `update`'s row stays one yield behind mongod's). Open:
       - `currentOp` lists no mongod internal threads. DECLINED, measured
         2026-12-15 on a one-member set (macOS arm64): `$currentOp: {}` lists
         four besides the connections, `NoopWriter`, `OplogApplier-0`,
@@ -2132,7 +2086,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
         and a clock read beside it would not name the snapshot's contents
         exactly (a write committing between the two).
       Backlog-ID: RM-216
-      Verify: none -- what is left is a running `find`'s yields, which no row-shape test separates from the executor's yield model, a running `update`'s `planSummary`, two measured declines (the internal threads' rows, a `snapshot` transaction's read timestamp)
+      Verify: none -- what is left is a running `find`'s yields, which no row-shape test separates from the executor's yield model, and two measured declines (the internal threads' rows, a `snapshot` transaction's read timestamp)
 - [ ] **A queued `dbCheck` run counts no interrupt check; `applyOps` does not import a collection.**
       Since 2026-11-30 `dbCheck` parses its options, bounds its batches,
       queues its background runs, throttles its checks, reads an
@@ -2264,8 +2218,11 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       exemplar and is not measurable here). For an `aggregate` (RM-542)
       the `$addFields`
       after its query are built when they set new top-level fields to
-      constants or one field path; an `aggregate` whose query is sorted or
-      `$project`ed, or whose `$addFields` compute, is explained classic
+      constants or one field path, and since 2026-12-28 to an `$add` or
+      `$multiply` of fields and numbers (`test_rm_543_computed_addfields.py`;
+      the scan reads the fields in name order); an `aggregate` whose query
+      is sorted or `$project`ed, or whose `$addFields` compute anything
+      else, is explained classic
       (its `queryHash` and `planCacheKey` are mongod's). Found 2026-11-10
       (RM-418).
       Verify: none -- what is left is the platform-numbered skip-with-limit slot order and the items above; each shape is built and compared one at a time against Linux mongod in CI; the shapes this item named are fixed and pinned by `test_rm_found_2026_11_10_rm418.py`
@@ -2287,15 +2244,6 @@ inject (a panic, a power loss, a failing checkpoint).
   much they shrank -- mongod's measure, over the files this store keeps the
   collection in. `freeSpaceTargetMB` and `dryRun` are WiredTiger 12's own,
   asked as mongod 8.2 asks them (`crates/secantus-storage/src/compact.rs`).
-- [ ] **`--repair` leaves a resurrected duplicate where mongod moves it
-      aside.** When a salvage brings back a deleted document beside the
-      document that replaced it (same `_id`, another RecordId), the repair
-      keeps the earlier one in the `_id` index and says how many it left
-      out; mongod moves the other into `local.lost_and_found.<uuid>`, which
-      this server does not have, so the extra document stays in its
-      collection, readable by a scan and not by `_id`.
-      Backlog-ID: RM-318
-      Verify: none -- needs a salvage that brings back a deleted document beside its replacement, which no quick test can stage
 
 ### 7.084 What an authenticated user may run -- 2026-10-14
 
@@ -2838,7 +2786,9 @@ What is left, all on the RUST MongoDB server:
       fields (a compound index after a range on its first field, a
       `$bucket` over its own indexed field), and under a `FETCH` a dotted
       key (`traverseP` over the field's slot) and a `$$ROOT` key (the
-      group is no `COUNT_SCAN`); a group with no accumulator after an `$in` or
+      group is no `COUNT_SCAN`; since 2026-12-28 a group behind a `$project`
+      that only keeps fields, the query's projection and no stage of the
+      plan: `test_rm_071_group_behind_project.py`); a group with no accumulator after an `$in` or
       on a descending index is planned as mongod plans it since 2026-12-14
       (a `DISTINCT_SCAN` only when every index field before the key is a
       point); the single-interval `FETCH` under one that reads
@@ -2881,17 +2831,6 @@ What is left, all on the RUST MongoDB server:
       sized as classic `Value`s over its bytes (`docstore.rs`'s `Backed`).
       Backlog-ID: RM-071
       Verify: none -- the expression compiler (`sbe/gen_expression.rs`, 2026-12-14) lowers `$add`, `$multiply`, `$subtract`, `$abs`, comparisons and `$cond` as mongod's visitor does (`test_explain_of_a_bucket_over_another_expression_in_sbe`, fixed); the operators it does not lower are the open remainder and unprobed one by one
-- [ ] **A `$group`'s `$firstN` or `$lastN` with `n: 1` takes a literal array
-      mongod refuses.** mongod 8.2.11 rewrites the accumulator to `$first` /
-      `$last` as it optimizes the pipeline, and the rewritten one reads a
-      literal array as an argument list: `{$group: {_id: null, r: {$firstN:
-      {n: 1, input: [3, 1]}}}}` is 40237, "Failed to optimize pipeline ::
-      caused by :: The $first accumulator is a unary operator". This server
-      answers `[[3, 1]]`, and likewise for an array of paths, `["$x"]`. `n: 2` and
-      `{$literal: [3, 1]}` answer on both.
-      Found 2026-12-17 working RM-10047.
-      Verify: tests/backlog/test_rm_tie_order_by_build.py::test_first_n_of_one_refuses_a_literal_array_in_a_group
-      Backlog-ID: RM-10048
 
 ### 7.074 Change streams, command by command -- 2026-10-11
 
@@ -2904,14 +2843,6 @@ differs on none (re-measured 2026-11-09 after RM-454; 1 earlier that day, 2 on 2
 mongod keeps the oplog of earlier runs and a stream started in the past
 would see them. What is left:
 
-- [ ] **RUST MongoDB server: a change stream's `docsExamined` leaves out
-      mongod's own oplog entries.** mongod 8.2.11's `executionStats` of a
-      change stream counts every oplog entry its scan reads from the start
-      time, its periodic no-ops among them; this server's oplog keeps no
-      no-op entries, so its `docsExamined` counts only the writes (the
-      counts of the entries the stream keeps match since RM-453, 2026-11-15).
-      Verify: none -- mongod writes its no-ops on a timer, so no test can pin how many a scan reads
-      Backlog-ID: RM-700
 
 ### 7.073 The cursor commands -- 2026-10-11
 
@@ -2983,28 +2914,19 @@ compares through the ICU
 `vendor/icu4c-57.1`), so locales, per-locale defaults, order and sort-key
 bytes are ICU's. What is left, there and beside it:
 
-- [ ] **RUST MongoDB server: a query never uses a collated index.** An index
-      with a collation now holds collation sort keys (catalog marker
-      `collationKeys`), which is what makes its `unique` right, and the
-      planner passes it over: a query with a collation scans. Correct, slow
-      on a large collection. A hint naming such an index is accepted and
-      scans.
-      **Decided 2026-10-16 (Joe):** `explain` reports mongod's plan, as it
-      does; where the router reads differently, as here, the router is
-      brought to the plan. Each such place is a performance bug.
-      (This was RM-119, from the removed "Collation server-wide" record.) Any
-      command `collation` forces a COLLSCAN plus an in-memory collation-aware
-      match / sort: `crates/secantus-storage/src/lib.rs` `find_matching_with`
-      sets `force_collscan = coll_opt.is_some()` ("Per-index-collation IXSCAN
-      is a later optimisation"), even when an index was built with the same
-      collation. Results are correct; the cost is a full scan. The Python
-      server already uses a collated index whose collation matches exactly
-      (`docs/indexes.md` "Per-index collation"; `numericOrdering` still
-      COLLSCANs there). Reproduce: create `{name: 1}` with `collation:
-      {locale: "en", strength: 2}`, then `find({name: "x"}).collation({locale:
-      "en", strength: 2})` and look at how the storage router reads it.
+- [ ] **RUST MongoDB server: a HINTED query under a collation scans.** Since
+      2026-12-28 an unhinted query, count, update or delete under a
+      collation reads an index keyed by exactly that collation, as mongod's
+      planner does (`route_under`, `crates/secantus-storage/tests/collated_routing.rs`).
+      A query that also carries a `hint` is still answered by a collection
+      scan in `find_matching_with` (`force_collscan` when both are given):
+      the hinted walk (`candidates_from_hint`) reorders nested keys with
+      plain sort keys, which a collated index's order is not. Results are
+      right; the cost is a full scan.
+      **Decided 2026-10-16 (Joe):** where the router reads differently from
+      the plan explain reports, the router is brought to the plan.
       Backlog-ID: RM-094
-      Verify: none -- explain already reports IXSCAN (derived from mongod's rules); the gap is the router scanning, a cost no reply shows
+      Verify: none -- explain already reports the hinted IXSCAN; the gap is the router scanning, a cost no reply shows
 
 
 ### 7.069 A WiredTiger panic opening a store, in CI on macOS -- 2026-10-10
@@ -3657,61 +3579,6 @@ Each was measured by running the same writes on mongod 8.2.11 and on
 `secantusd-mdb`, one-member sets, and reading what each logged.
 
 
-## Found while working the storage model (2026-11-19)
-
-- [ ] **A write statement does not read on at a new snapshot after a
-      yield, and a single-document write holds its lock and snapshot
-      through its scan.** mongod 8.2.11 lets a second writer update a
-      document while a `deleteMany` is still testing it, admits a `drop`,
-      `collMod` or `dropIndexes` during a running `updateMany` /
-      `deleteMany` (a `drop` ends the write with 175 "collection dropped.
-      UUID ...", `n` 0), and its collection scan, after a yield, reads on
-      at a new snapshot and reaches a document inserted meanwhile
-      (`updateMany` of one slow document with an insert 0.7 s in:
-      `nModified` 2). **Decided (Joe, 2026-12-09): the faithful redesign
-      with per-document atomicity as mongod's**: a yield ends the
-      statement's WiredTiger transaction and releases its locks, the scan
-      resumes by RecordId at a fresh snapshot with `ensureStillMatches`
-      semantics (refetch and re-test only when the snapshot changed; skip on
-      false, except `findAndModify` / `updateOne` with a sort, which throw
-      WriteConflict and retry), a write conflict retried per document.
-      Plan and the r8.2.11 source facts: `tasks/plan-rm843-write-yield.md`.
-      **Done (2026-12-09, PRs of RM-843):** the collection lock has `IX`
-      (shared by writers) and `X`; update, delete, replace / delete by
-      `_id` and inserts into an existing non-capped, non-time-series
-      collection hold `IX`. The chunked multi-document writes (`updateMany`,
-      `deleteMany`, outside a transaction) were already per-chunk
-      transactions that re-fetch each row and re-test it when its bytes
-      changed; they now hold `IX` only while a pull's rows are written and
-      let it go while the next are read, an `update` yields where a
-      `delete` does (the executor's work boundaries), a yield of an
-      `update` or `delete` releases the statement's reported locks and its
-      execution ticket and takes them again (a request waiting on them is
-      let in), and a collection dropped meanwhile ends the write with 175.
-      The slice-4 audit: every other `coll_lock` site is DDL, an index
-      build, repair, a rename or a user-transaction path, which mongod
-      also holds exclusively or keeps to commit; none is converted.
-      **Done (2026-12-10):** the scan's end: `CollScan` (`stream.rs`) records
-      the statement's yield count at a short read and reads on once more
-      when it changed, so a document inserted during a yield is reached
-      (`test_an_update_many_reaches_a_document_inserted_during_its_yield`).
-      **Open:** (1) a single-document write (`multi: false`, `limit: 1`, in a
-      transaction, `findAndModify`) still tests its candidates inside ONE
-      statement transaction under `IX`, and is retried whole on a write
-      conflict, which gives mongod's answers but holds the lock and the
-      snapshot across the scan: it needs the paged scan and per-document
-      transaction the multi-document writes have, which changes what its
-      `docsExamined` / `explain` count. Measured 2026-12-10: an insert
-      beside a slow `updateOne`, and an `$inc` of its document, answer as
-      mongod's (`test_an_update_one_does_not_hold_the_collection_against_an_insert`),
-      so no probe has found the held snapshot visible yet; (2) a write
-      inside a transaction keeps `X` (mongod: `IX` held to commit, no
-      yield: confirmed `INTERRUPT_ONLY`).
-      Found 2026-11-28 (RM-803). The PG server links `secantus-storage`;
-      say so in each PR.
-      Verify: none -- the open parts are structure (a lock and snapshot held across a single-document write's scan) no measured shape shows as different yet; a probe that does is its gap test
-      Backlog-ID: RM-843
-
 ## Found with RM-1101 (2026-12-15)
 
 - [ ] **`test_interrupt_checks.py::test_a_pipeline_line_counts_mongods_interrupt_checks`
@@ -3819,6 +3686,19 @@ Each was measured by running the same writes on mongod 8.2.11 and on
       runs that day without the step, had none. The step now runs after
       the comparison. If the sightings stop there, what the runner was doing
       just before is part of the cause.
-      Verify: none -- a Linux-only run-to-run variance of mongod's yield count, not reproduced on macOS (25 of 25 runs under load); no gap test can fail while it cannot be drawn
+      Fifth and sixth sightings (PR #4013, 2026-12-29), the first of them on
+      macOS arm64: `test_a_hash_join_pings_the_yield_policy_as_its_stages_do[lookup-1]`
+      there (24 here, 25 on mongod) and
+      `test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for[2-3]`
+      on Linux (run 52474349056; a `getMore`, 110 and 111). Both lines carry
+      the same `locks.Global.r` (25 and 25; 112 and 112), the same
+      `queues.execution.admissions` and the same interrupt checks on the two
+      servers: mongod's extra yield took no lock again. A pass of
+      `yieldOrInterrupt` does take it, so of the two routes above these are
+      `~SnapshotAttempt`, the catalog changing under a lock-free reader; on
+      macOS mongod was dropping other tests' idents in the same window. A
+      comparison can therefore tell the two apart: `numYields` may exceed
+      ours only where `locks.Global.r` does not.
+      Verify: none -- a run-to-run variance of mongod's yield count under other tests' DDL, seen once on macOS and otherwise on Linux; no gap test can fail while it cannot be drawn at will
       Backlog-ID: RM-10082
 

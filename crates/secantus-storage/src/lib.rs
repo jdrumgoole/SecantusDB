@@ -56,6 +56,7 @@ use secantus_wt::{Connection, Cursor, RollbackReason, Session};
 
 /// The literal BSON decoder, for the crates that depend on this one.
 pub use secantus_core::bsondoc;
+pub use secantus_core::supervise;
 pub use secantus_core::vars;
 
 mod auto_compact;
@@ -2903,9 +2904,13 @@ struct IndexDesc {
     /// The catalog flags it multikey already.
     multikey: bool,
     /// The collation the entries are keyed by (see [`COLLATION_KEYS`]). Such
-    /// an index enforces uniqueness by the collation and is passed over by
-    /// the planner, whose bounds are plain value keys.
+    /// an index enforces uniqueness by the collation, and the planner reads
+    /// it only for a query under that same collation (RM-094).
     collation: Option<Collation>,
+    /// The catalog marks the entries as collation keys ([`COLLATION_KEYS`]),
+    /// whether or not `collation` could be parsed: such an index is never
+    /// read as one of plain value keys.
+    collation_keyed: bool,
     unique: bool,
     /// `prepareUnique` (set via `collMod`): enforce uniqueness on *new* writes
     /// (block dup inserts with 11000) while pre-existing duplicates are tolerated
@@ -3612,7 +3617,7 @@ impl UniqueConflict {
                 _ => format!("{k}: {}", shell_value(v)),
             })
             .collect();
-        let collation = secantus_core::query::bson_value_repr(&Bson::Document(collation.clone()));
+        let collation = secantus_core::query::bson_object_repr(collation);
         if self.clustered {
             return format!(
                 "E11000 duplicate key error collection: {} collation: {collation} dup key: \
@@ -4453,6 +4458,7 @@ fn direction_of(v: &Bson) -> Option<i32> {
         Bson::Int32(i) => Some(*i),
         Bson::Int64(i) => Some(*i as i32),
         Bson::Double(d) => Some(*d as i32),
+        Bson::Decimal128(d) => d.to_string().parse::<f64>().ok().map(|d| d as i32),
         _ => None,
     }
 }
@@ -4587,21 +4593,18 @@ pub fn format_dup_key_errmsg(namespace: &str, index_name: &str, key_value: &Docu
 fn in_index_order(vals: &[Bson], direction: i32) -> Result<Vec<&Bson>> {
     let mut keyed: Vec<(Vec<u8>, &Bson)> = Vec::with_capacity(vals.len());
     for v in vals {
-        keyed.push((enc_dir(v, direction)?, v));
+        // In the order of the index read, whose keys are under the query's
+        // collation (RM-094).
+        keyed.push((with_query_collation(|c| enc_dir_c(v, direction, c))?, v));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     keyed.dedup_by(|later, first| later.0 == first.0);
     Ok(keyed.into_iter().map(|(_, v)| v).collect())
 }
 
-/// Direction-aware sort-key encoding for one value (defers to Python on the
-/// constructs the Rust encoder can't reproduce).
-fn enc_dir(v: &Bson, direction: i32) -> Result<Vec<u8>> {
-    enc_dir_c(v, direction, None)
-}
-
-/// [`enc_dir`] under an index's collation: every string in the value (at any
-/// depth) is encoded as its collation sort key.
+/// Direction-aware sort-key encoding for one value under an index's
+/// collation: every string in the value (at any depth) is encoded as its
+/// collation sort key.
 fn enc_dir_c(v: &Bson, direction: i32, coll: Option<&Collation>) -> Result<Vec<u8>> {
     sortkey::encode_value_directed(v, direction, coll).map_err(|_| StorageError::UnsupportedValue)
 }
@@ -4994,6 +4997,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         hidden: opts.get_bool("hidden").unwrap_or(false),
         multikey: opts.get_bool("multikey").unwrap_or(false),
         collation: index_key_collation(opts),
+        collation_keyed: opts.contains_key(COLLATION_KEYS),
         unique: opts.get_bool("unique").unwrap_or(false),
         prepare_unique: opts.get_bool("prepareUnique").unwrap_or(false),
         partial,
@@ -5012,7 +5016,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
 fn no_geo_keys(doc: &Document, why: &str) -> String {
     format!(
         "Can't extract geo keys: {}  {why}",
-        secantus_core::query::bson_value_repr(&Bson::Document(doc.clone()))
+        secantus_core::query::bson_object_repr(doc)
     )
 }
 
@@ -5020,7 +5024,7 @@ fn named(why: String, names: bool, doc: &Document) -> String {
     if names {
         format!(
             "{why} :: caused by :: {}",
-            secantus_core::query::bson_value_repr(&Bson::Document(doc.clone()))
+            secantus_core::query::bson_object_repr(doc)
         )
     } else {
         why
@@ -5223,6 +5227,54 @@ enum Routed {
 
 thread_local! {
     static ROUTED: RefCell<Routed> = const { RefCell::new(Routed::Nothing) };
+}
+
+thread_local! {
+    /// The collation of the query the router is reading for (`None`: the
+    /// simple one). The planner reads only the indexes whose entries are
+    /// keyed by exactly it, as mongod's planner uses an index for string
+    /// bounds only when the index's collation is the query's (RM-094).
+    static QUERY_COLLATION: RefCell<Option<Collation>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous [`QUERY_COLLATION`] when dropped.
+struct QueryCollationGuard(Option<Collation>);
+
+impl Drop for QueryCollationGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        QUERY_COLLATION.with(|q| *q.borrow_mut() = prev);
+    }
+}
+
+/// Route the query in hand under collation `coll` until the guard drops.
+fn route_under(coll: Option<&Collation>) -> QueryCollationGuard {
+    QueryCollationGuard(QUERY_COLLATION.with(|q| q.replace(coll.cloned())))
+}
+
+/// `f` over the collation of the query in hand.
+pub(crate) fn with_query_collation<R>(f: impl FnOnce(Option<&Collation>) -> R) -> R {
+    QUERY_COLLATION.with(|q| f(q.borrow().as_ref()))
+}
+
+/// Whether the query in hand runs under a collation.
+pub(crate) fn query_collated() -> bool {
+    QUERY_COLLATION.with(|q| q.borrow().is_some())
+}
+
+/// Whether the query in hand may read an index whose entries are keyed by
+/// `index` (`keyed`: the catalog says they are collation keys at all). A
+/// collation-keyed index whose collation cannot be parsed is read by no
+/// query.
+fn query_reads_keys_of(index: Option<&Collation>, keyed: bool) -> bool {
+    if keyed && index.is_none() {
+        return false;
+    }
+    QUERY_COLLATION.with(|q| match (&*q.borrow(), index) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    })
 }
 
 /// An entry scan of index `name` ran on this thread.
@@ -5653,7 +5705,23 @@ fn write_matches(
         return Ok(true);
     }
     let raw = bson::RawDocument::from_bytes(blob).map_err(|_| StorageError::QueryUnsupported)?;
-    secantus_core::query::matches_raw(raw, filter, vars, coll_opt).map_err(query_fault)
+    let matches =
+        secantus_core::query::matches_raw(raw, filter, vars, coll_opt).map_err(query_fault)?;
+    if matches {
+        MATCHED_ROWS.with(|m| {
+            if let Some(row) = m.borrow_mut().get_mut(recordid) {
+                *row = blob.to_vec();
+            }
+        });
+    }
+    Ok(matches)
+}
+
+/// The row `recordid`, one of those the running write's caller matched
+/// ([`with_matched_rows`]), as the write itself read it: the bytes given,
+/// or the newer ones it tested again when another writer had changed them.
+pub fn matched_as(recordid: &RecordId) -> Option<Vec<u8>> {
+    MATCHED_ROWS.with(|m| m.borrow().get(recordid).cloned())
 }
 
 /// One pull from a write's candidate source ([`with_candidate_source`]).
@@ -5995,6 +6063,11 @@ fn conflict_key_value(
 /// COLLSCAN — and `_id_` is virtual (no entries table). `$in` keys come back
 /// deduplicated in ascending byte order. Mirrors `storage._id_point_lookup_keys`.
 fn id_point_lookup_keys(spec: &Bson) -> Result<Option<Vec<Bson>>> {
+    // Under a collation an `_id` string equals the ones the collation calls
+    // equal, which the documents table's exact keys do not find (RM-094).
+    if query_collated() {
+        return Ok(None);
+    }
     match spec {
         Bson::Document(d) => {
             let keys: Vec<&String> = d.keys().collect();
@@ -8519,6 +8592,14 @@ fn signal_oplog_prune(ctx: &PruneCtx) {
     ctx.wake_cv.notify_one();
 }
 
+/// What a background thread that ended in a panic is, as an error.
+fn thread_panicked(panic: &(dyn std::any::Any + Send)) -> StorageError {
+    StorageError::Internal(format!(
+        "the thread panicked: {}",
+        supervise::message(panic)
+    ))
+}
+
 /// Background oplog pruner: runs [`prune_oplog_sweep`] whenever a write path
 /// signals the opportunistic cadence (and every `PRUNE_BACKSTOP_SECS` as a
 /// retention backstop), keeping the sweep — its k-way key merge, PITR
@@ -8530,29 +8611,31 @@ fn spawn_oplog_pruner(ctx: Arc<PruneCtx>) -> JoinHandle<()> {
     const PRUNE_BACKSTOP_SECS: u64 = 10;
     thread::Builder::new()
         .name("secantus-oplog-pruner".into())
-        .spawn(move || loop {
-            // Wait for a cadence signal, the backstop timeout, or stop; clear
-            // the flag under the lock either way. A timed-out wake with no
-            // signal is the retention backstop — the sweep runs regardless
-            // (it early-outs in one bounded read when there is nothing to do).
-            {
-                let guard = ctx.wake_flag.lock().unwrap_or_else(|e| e.into_inner());
-                let (mut guard, _timed_out) = ctx
-                    .wake_cv
-                    .wait_timeout_while(
-                        guard,
-                        std::time::Duration::from_secs(PRUNE_BACKSTOP_SECS),
-                        |due| !*due && !ctx.stop.load(Ordering::Acquire),
-                    )
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = false;
-            }
-            if ctx.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(e) = prune_oplog_sweep(&ctx, None) {
-                eprintln!("secantus-storage: background oplog prune failed: {e:?}");
-            }
+        .spawn(move || {
+            supervise::supervise("oplog pruner", || loop {
+                // Wait for a cadence signal, the backstop timeout, or stop; clear
+                // the flag under the lock either way. A timed-out wake with no
+                // signal is the retention backstop — the sweep runs regardless
+                // (it early-outs in one bounded read when there is nothing to do).
+                {
+                    let guard = ctx.wake_flag.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mut guard, _timed_out) = ctx
+                        .wake_cv
+                        .wait_timeout_while(
+                            guard,
+                            std::time::Duration::from_secs(PRUNE_BACKSTOP_SECS),
+                            |due| !*due && !ctx.stop.load(Ordering::Acquire),
+                        )
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = false;
+                }
+                if ctx.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(e) = prune_oplog_sweep(&ctx, None) {
+                    eprintln!("secantus-storage: background oplog prune failed: {e:?}");
+                }
+            })
         })
         .expect("spawn secantus-oplog-pruner")
 }
@@ -9670,6 +9753,22 @@ impl Storage {
         *self.close_note.lock().unwrap_or_else(|e| e.into_inner()) = Some(note.to_string());
     }
 
+    /// [`Self::close`] for the last holder of a shared store, as a server's
+    /// shutdown is: a thread that outlived the server's bounded drain still
+    /// uses the store, and closing WiredTiger under it would free what it is
+    /// using (#3813). The store is then left as a kill would leave it, for
+    /// the next open to recover, and the caller is told.
+    pub fn close_shared(storage: Arc<Storage>) -> Result<()> {
+        match Arc::try_unwrap(storage) {
+            Ok(storage) => storage.close(),
+            Err(storage) => Err(StorageError::Internal(format!(
+                "{} thread(s) outlived the shutdown and still use the store, so it was not \
+                 closed; the next open recovers it from its journal",
+                Arc::strong_count(&storage) - 1
+            ))),
+        }
+    }
+
     /// Close the store: stop the background threads, persist the size
     /// counters and take the final checkpoint. Answers the FIRST failure (each is
     /// also logged): a close-time write error is a durability signal, and a
@@ -9722,7 +9821,9 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = h.join();
+            if let Err(panic) = h.join() {
+                fail("the oplog pruner", thread_panicked(panic.as_ref()));
+            }
         }
         // Phase A': stop the periodic stable-checkpoint thread before any
         // teardown (it holds no locks between ticks, and the unpark ends its
@@ -9737,7 +9838,9 @@ impl Storage {
             .take()
         {
             h.thread().unpark();
-            let _ = h.join();
+            if let Err(panic) = h.join() {
+                fail("the checkpoint thread", thread_panicked(panic.as_ref()));
+            }
         }
         if let Some(h) = self
             .journal_join
@@ -9746,7 +9849,9 @@ impl Storage {
             .take()
         {
             h.thread().unpark();
-            let _ = h.join();
+            if let Err(panic) = h.join() {
+                fail("the journal flusher", thread_panicked(panic.as_ref()));
+            }
         }
         if self.data_nonlogged {
             if let Err(e) = self.stable_checkpoint() {
@@ -10582,18 +10687,6 @@ impl Storage {
             .clone()
     }
 
-    /// The collection lock a write that may run beside other writers takes:
-    /// `IX`, as mongod's writes do (RM-843). A write inside a user
-    /// transaction keeps `X` for now, as it always had: the statements of a
-    /// transaction are not yet audited for running beside another's.
-    fn write_guard<'a>(&self, lock: &'a CollLock) -> CollGuard<'a> {
-        if self.in_user_txn() {
-            lock.lock().unwrap_or_else(|e| e.into_inner())
-        } else {
-            lock.lock_ix()
-        }
-    }
-
     /// Whether an insert into `(db, coll)` may hold the collection's lock in
     /// `IX`: the collection exists, is not capped and is not a time series.
     fn insert_may_share(&self, session: &Session, db: &str, coll: &str) -> Result<bool> {
@@ -10612,14 +10705,13 @@ impl Storage {
 
     /// The collection's UUID as `(db, coll)` is now, `None` when it does not
     /// exist.
-    fn collection_uuid_now(&self, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
+    pub fn collection_uuid_now(&self, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
         let session = self.op_session()?;
-        Ok(
-            coll_options(&session, db, coll)?.and_then(|o| match o.get("uuid") {
-                Some(Bson::Binary(b)) => Some(b.bytes.clone()),
-                _ => None,
-            }),
-        )
+        let options = self.coll_options_cached(&session, db, coll)?;
+        Ok(options.and_then(|o| match o.get("uuid") {
+            Some(Bson::Binary(b)) => Some(b.bytes.clone()),
+            _ => None,
+        }))
     }
 
     /// A write that gave up its locks at a yield finds the collection it
@@ -10627,12 +10719,20 @@ impl Storage {
     /// mongod kills its plan with `QueryPlanKilled` (175), "collection
     /// dropped", naming the UUID it had (measured 8.2.11, 2026-12-09;
     /// RM-843). `began` is the UUID the statement started with.
-    fn check_not_dropped(&self, db: &str, coll: &str, began: &Option<Vec<u8>>) -> Result<()> {
+    pub fn check_not_dropped(&self, db: &str, coll: &str, began: &Option<Vec<u8>>) -> Result<()> {
         let Some(began) = began else {
             return Ok(());
         };
         if self.collection_uuid_now(db, coll)?.as_ref() == Some(began) {
             return Ok(());
+        }
+        // One renamed within its database keeps its UUID, and mongod says so.
+        let mut now = None;
+        for name in self.list_collections(db)? {
+            if self.collection_uuid_now(db, &name)?.as_ref() == Some(began) {
+                now = Some(name);
+                break;
+            }
         }
         let hex: String = began.iter().map(|b| format!("{b:02x}")).collect();
         let uuid = format!(
@@ -10645,7 +10745,12 @@ impl Storage {
         );
         Err(StorageError::QueryError {
             code: 175,
-            errmsg: format!("collection dropped. UUID {uuid}"),
+            errmsg: match now {
+                Some(name) => {
+                    format!("collection renamed from '{db}.{coll}' to '{db}.{name}'. UUID {uuid}")
+                }
+                None => format!("collection dropped. UUID {uuid}"),
+            },
             exec: true,
         })
     }
@@ -10686,11 +10791,16 @@ impl Storage {
     /// re-application is idempotent (entry inserts overwrite; entry removes
     /// tolerate not-found; the update path's entry diff recomputes from the
     /// current doc).
+    ///
+    /// The wait between tries is a yield ([`deadline::conflict_backoff`]):
+    /// a storage lock `f` takes it must take itself, so that it is not held
+    /// while the wait lets the statement's other locks go.
     fn retry_write_conflicts<T>(&self, op: &str, mut f: impl FnMut() -> Result<T>) -> Result<T> {
-        const DELAY: std::time::Duration = std::time::Duration::from_millis(5);
-        const DELAY_MAX: std::time::Duration = std::time::Duration::from_millis(20);
         const LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-        let mut delay = DELAY;
+        // An insert has no plan to yield: mongod retries it with
+        // `writeConflictRetry`, which counts no yield.
+        let counted = !op.starts_with("insert");
+        let mut attempt = 0u64;
         let mut started: Option<std::time::Instant> = None;
         let mut last_log = std::time::Instant::now();
         loop {
@@ -10712,10 +10822,16 @@ impl Storage {
                             }
                         }
                     }
-                    std::thread::sleep(delay);
-                    delay = (delay * 2).min(DELAY_MAX);
+                    attempt += 1;
+                    deadline::conflict_backoff(attempt, counted)
+                        .map_err(|_| StorageError::MaxTimeExpired)?;
                 }
-                r => return r,
+                r => {
+                    if matches!(r, Err(StorageError::WriteConflict)) {
+                        deadline::conflict_in_transaction();
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -11025,6 +11141,14 @@ impl Storage {
             Some(first) => first.saturating_sub(1),
             None => ((st.last_ts_secs as u64) << 32) | st.last_ts_ord as u64,
         }
+    }
+
+    /// The position of the newest oplog entry minted so far: what mongod's
+    /// noop writer compares, its last applied optime (RM-700). A timestamp
+    /// minted without an entry (cluster time, a commit stamp) leaves it.
+    pub fn latest_oplog_entry(&self) -> u64 {
+        let st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
+        u64::try_from(st.next_seq - 1).unwrap_or(0)
     }
 
     /// The newest oplog timestamp minted so far: mongod's
@@ -12339,43 +12463,47 @@ impl Storage {
         let handle = thread::Builder::new()
             .name("secantus-journal".into())
             .spawn(move || {
-                let interval = std::time::Duration::from_millis(JOURNAL_COMMIT_INTERVAL_MS);
-                loop {
-                    // Parked, not slept, so `close` need not wait out the
-                    // interval: its checkpoint makes everything durable.
-                    let due = Instant::now() + interval;
-                    while !stop.load(Ordering::Acquire) {
-                        let now = Instant::now();
-                        if now >= due {
-                            break;
+                supervise::supervise("journal flusher", || {
+                    let interval = std::time::Duration::from_millis(JOURNAL_COMMIT_INTERVAL_MS);
+                    loop {
+                        // Parked, not slept, so `close` need not wait out the
+                        // interval: its checkpoint makes everything durable.
+                        let due = Instant::now() + interval;
+                        while !stop.load(Ordering::Acquire) {
+                            let now = Instant::now();
+                            if now >= due {
+                                break;
+                            }
+                            std::thread::park_timeout(due - now);
                         }
-                        std::thread::park_timeout(due - now);
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if point.paused.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if point.standalone.load(Ordering::Acquire) {
+                            // A configuration may have come (`replSetInitiate`).
+                            refresh_member(&conn, &member, &point);
+                        }
+                        // The truncate point first, then the sync that makes it
+                        // durable with the entries it covers, as mongod's
+                        // journal flusher does (RM-736).
+                        if let Err(e) = refresh_truncate_point(&conn, &oplog, &oplog_uri, &point) {
+                            eprintln!(
+                                "secantus-storage: moving oplogTruncateAfterPoint failed: {e:?}"
+                            );
+                        }
+                        if let Err(e) = conn
+                            .open_session()
+                            .and_then(|s| s.log_flush(Some("sync=on")))
+                        {
+                            // A failed sync is a durability signal -- loud; the
+                            // next tick tries again.
+                            eprintln!("secantus-storage: periodic journal flush failed: {e:?}");
+                        }
                     }
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if point.paused.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if point.standalone.load(Ordering::Acquire) {
-                        // A configuration may have come (`replSetInitiate`).
-                        refresh_member(&conn, &member, &point);
-                    }
-                    // The truncate point first, then the sync that makes it
-                    // durable with the entries it covers, as mongod's
-                    // journal flusher does (RM-736).
-                    if let Err(e) = refresh_truncate_point(&conn, &oplog, &oplog_uri, &point) {
-                        eprintln!("secantus-storage: moving oplogTruncateAfterPoint failed: {e:?}");
-                    }
-                    if let Err(e) = conn
-                        .open_session()
-                        .and_then(|s| s.log_flush(Some("sync=on")))
-                    {
-                        // A failed sync is a durability signal -- loud; the
-                        // next tick tries again.
-                        eprintln!("secantus-storage: periodic journal flush failed: {e:?}");
-                    }
-                }
+                })
             });
         match handle {
             Ok(h) => {
@@ -13183,7 +13311,6 @@ impl Storage {
     /// applies the oplog from its stable timestamp. Runs before the store
     /// serves.
     fn recover_from_oplog(&mut self) -> Result<()> {
-        let _replaying = tuple_headers::Replaying::begin();
         let floor = self.stable_seq.load(Ordering::Acquire);
         let was_enabled = self.enable_oplog;
         self.enable_oplog = false;
@@ -13229,36 +13356,33 @@ impl Storage {
                 // The replayed write commits at its entry's own timestamp.
                 REPLAY_TS.with(|c| c.set(if self.timestamped { ts } else { 0 }));
                 // One operation at a time: an `applyOps` entry (a batch, a
-                // transaction) holds several. Which rows' headers it writes
-                // is the entry's, not one op's (RP-2125).
-                let ops = oplog_entry::unwind(&entry);
-                let _scope = tuple_headers::EntryScope::begin(&ops);
-                for op in ops {
+                // transaction) holds several.
+                let mut unchanged = 0u64;
+                let changed = replay::replay_ops(&entry, |op| {
                     // The pre-image the write recorded: its document as it
                     // stands before the replay, as mongod's oplog application
                     // records one.
                     let before = if was_enabled {
-                        self.replayed_pre_image(&op)
+                        self.replayed_pre_image(op)?
                     } else {
-                        Ok(None)
+                        None
                     };
-                    let outcome = before.and_then(|before| {
-                        let retry_before = self.replayed_retry_pre_image(&op)?;
-                        let applied = self.apply_replay_entry_idempotent(&op)?;
-                        if let (true, Some(record)) = (applied, before) {
-                            self.write_pre_image_records_alone(&[record])?;
-                        }
-                        self.replay_session_state(&op, applied, retry_before)?;
-                        Ok(applied)
-                    });
-                    match outcome {
-                        Ok(true) => applied += 1,
-                        Ok(false) => skipped += 1,
-                        Err(e) => {
-                            REPLAY_TS.with(|c| c.set(0));
-                            self.enable_oplog = was_enabled;
-                            return Err(e);
-                        }
+                    let retry_before = self.replayed_retry_pre_image(op)?;
+                    let changed = self.apply_replay_entry_idempotent(op)?;
+                    if let (true, Some(record)) = (changed, before) {
+                        self.write_pre_image_records_alone(&[record])?;
+                    }
+                    self.replay_session_state(op, changed, retry_before)?;
+                    unchanged += u64::from(!changed);
+                    Ok(changed)
+                });
+                skipped += unchanged;
+                match changed {
+                    Ok(n) => applied += n,
+                    Err(e) => {
+                        REPLAY_TS.with(|c| c.set(0));
+                        self.enable_oplog = was_enabled;
+                        return Err(e);
                     }
                 }
                 // A transaction's commit leaves its session's row, as the
@@ -13292,6 +13416,31 @@ impl Storage {
         // Re-anchor so the next crash replays only its own gap (and the prune
         // clamp releases the window just replayed).
         self.stable_checkpoint()
+    }
+
+    /// The scope to write a replayed row in, `blob` as it is to be: one that
+    /// keeps its tuple header beside it when it has one and its collection is
+    /// a table of the PostgreSQL server's catalog, as that server wrote it. A
+    /// store opened as another server's and holding no headers follows none,
+    /// so the first one replayed into it turns that on.
+    fn replayed_row_split(
+        &self,
+        db: &str,
+        coll: &str,
+        blob: &[u8],
+    ) -> Result<Option<tuple_headers::Split>> {
+        if !tuple_headers::has_header(blob)
+            || self
+                .find_by_id(db, "__sql_catalog__", &Bson::String(coll.to_string()))?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let flags = self.conn.flags();
+        if flags & tuple_headers::KEEP == 0 {
+            self.conn.set_flags(flags | tuple_headers::KEEP);
+        }
+        Ok(Some(tuple_headers::Split::begin()))
     }
 
     /// The document a retryable `findAndModify`'s replayed entry changes, as
@@ -13579,106 +13728,110 @@ impl Storage {
                 .into(),
             )
             .spawn(move || {
-                let tick = std::time::Duration::from_millis(250);
-                let mut waited = std::time::Duration::ZERO;
-                let interval = std::time::Duration::from_secs(interval);
-                loop {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    // Parked, not slept: `close` unparks it, so a store's
-                    // close does not wait out the tick. A wakeup before the
-                    // tick is counted as the time it took.
-                    let napped = std::time::Instant::now();
-                    std::thread::park_timeout(tick);
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    waited += napped.elapsed();
-                    reap_drop_pending(&conn, &drop_pending);
-                    if let Err(e) =
-                        fold_kept_sizes(&ctx, timestamped, member.load(Ordering::Acquire))
-                    {
-                        eprintln!("secantus-storage: adding up the kept sizes failed: {e:?}");
-                    }
-                    if timestamped {
-                        // Whether a configuration came (`replSetInitiate`).
-                        refresh_member(&conn, &member, &point);
-                        // The oldest timestamp trails the clock by the
-                        // snapshot window, not by a checkpoint interval.
-                        if let Err(e) = advance_timestamps(
-                            &conn,
-                            &oplog,
-                            &oplog_uri,
-                            member.load(Ordering::Acquire),
-                        ) {
-                            eprintln!(
-                                "secantus-storage: moving the stable timestamp failed: {e:?}"
-                            );
+                supervise::supervise("checkpoint", || {
+                    let tick = std::time::Duration::from_millis(250);
+                    let mut waited = std::time::Duration::ZERO;
+                    let interval = std::time::Duration::from_secs(interval);
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            return;
                         }
-                    }
-                    let demanded = requested.swap(false, Ordering::AcqRel)
-                        || files.as_ref().is_some_and(|f| f.0.wants_checkpoint())
-                        || drop_pending.crowded();
-                    if waited < interval && !demanded {
-                        continue;
-                    }
-                    if fast && !stable && !demanded && !drop_pending.waiting() {
-                        continue;
-                    }
-                    waited = std::time::Duration::ZERO;
-                    if let Err(e) = advance_kept_oplog_size(&ctx) {
-                        eprintln!("secantus-storage: keeping the oplog's size failed: {e:?}");
-                    }
-                    if !stable {
-                        // A logged store: the checkpoint alone.
-                        let done = {
-                            let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            conn.open_session()
-                                .map_err(StorageError::from)
-                                .and_then(|s| drop_pending.checkpoint(&conn, &s))
-                        };
-                        if let Err(e) = done {
-                            eprintln!("secantus-storage: periodic checkpoint failed: {e:?}");
+                        // Parked, not slept: `close` unparks it, so a store's
+                        // close does not wait out the tick. A wakeup before the
+                        // tick is counted as the time it took.
+                        let napped = std::time::Instant::now();
+                        std::thread::park_timeout(tick);
+                        if stop.load(Ordering::Acquire) {
+                            return;
                         }
-                        continue;
-                    }
-                    // The stable timestamp first, then the checkpoint that
-                    // keeps it (see `stable_checkpoint`).
-                    let standalone = timestamped && !member.load(Ordering::Acquire);
-                    let stable = if timestamped {
-                        match advance_timestamps(&conn, &oplog, &oplog_uri, !standalone) {
-                            Ok(seq) => seq,
-                            Err(e) => {
-                                eprintln!("secantus-storage: stable checkpoint failed: {e:?}");
-                                continue;
-                            }
-                        }
-                    } else {
-                        let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
-                        Storage::visible_tail(&st)
-                    };
-                    let write = (|| -> Result<()> {
-                        let session = conn.open_session()?;
+                        waited += napped.elapsed();
+                        reap_drop_pending(&conn, &drop_pending);
+                        if let Err(e) =
+                            fold_kept_sizes(&ctx, timestamped, member.load(Ordering::Acquire))
                         {
-                            let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            if standalone {
-                                // Every committed write, and where a crash
-                                // replays from (RM-805).
-                                unstable_checkpoint(&conn, &drop_pending, stable)?;
-                            } else {
-                                drop_pending.checkpoint(&conn, &session)?;
+                            eprintln!("secantus-storage: adding up the kept sizes failed: {e:?}");
+                        }
+                        if timestamped {
+                            // Whether a configuration came (`replSetInitiate`).
+                            refresh_member(&conn, &member, &point);
+                            // The oldest timestamp trails the clock by the
+                            // snapshot window, not by a checkpoint interval.
+                            if let Err(e) = advance_timestamps(
+                                &conn,
+                                &oplog,
+                                &oplog_uri,
+                                member.load(Ordering::Acquire),
+                            ) {
+                                eprintln!(
+                                    "secantus-storage: moving the stable timestamp failed: {e:?}"
+                                );
                             }
                         }
-                        Ok(())
-                    })();
-                    match write {
-                        Ok(()) => stable_seq.store(stable, Ordering::Release),
-                        // A checkpoint failure is a durability signal — loud,
-                        // never silent; the next tick retries.
-                        Err(e) => eprintln!("secantus-storage: stable checkpoint failed: {e:?}"),
+                        let demanded = requested.swap(false, Ordering::AcqRel)
+                            || files.as_ref().is_some_and(|f| f.0.wants_checkpoint())
+                            || drop_pending.crowded();
+                        if waited < interval && !demanded {
+                            continue;
+                        }
+                        if fast && !stable && !demanded && !drop_pending.waiting() {
+                            continue;
+                        }
+                        waited = std::time::Duration::ZERO;
+                        if let Err(e) = advance_kept_oplog_size(&ctx) {
+                            eprintln!("secantus-storage: keeping the oplog's size failed: {e:?}");
+                        }
+                        if !stable {
+                            // A logged store: the checkpoint alone.
+                            let done = {
+                                let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                conn.open_session()
+                                    .map_err(StorageError::from)
+                                    .and_then(|s| drop_pending.checkpoint(&conn, &s))
+                            };
+                            if let Err(e) = done {
+                                eprintln!("secantus-storage: periodic checkpoint failed: {e:?}");
+                            }
+                            continue;
+                        }
+                        // The stable timestamp first, then the checkpoint that
+                        // keeps it (see `stable_checkpoint`).
+                        let standalone = timestamped && !member.load(Ordering::Acquire);
+                        let stable = if timestamped {
+                            match advance_timestamps(&conn, &oplog, &oplog_uri, !standalone) {
+                                Ok(seq) => seq,
+                                Err(e) => {
+                                    eprintln!("secantus-storage: stable checkpoint failed: {e:?}");
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
+                            Storage::visible_tail(&st)
+                        };
+                        let write = (|| -> Result<()> {
+                            let session = conn.open_session()?;
+                            {
+                                let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                if standalone {
+                                    // Every committed write, and where a crash
+                                    // replays from (RM-805).
+                                    unstable_checkpoint(&conn, &drop_pending, stable)?;
+                                } else {
+                                    drop_pending.checkpoint(&conn, &session)?;
+                                }
+                            }
+                            Ok(())
+                        })();
+                        match write {
+                            Ok(()) => stable_seq.store(stable, Ordering::Release),
+                            // A checkpoint failure is a durability signal — loud,
+                            // never silent; the next tick retries.
+                            Err(e) => {
+                                eprintln!("secantus-storage: stable checkpoint failed: {e:?}")
+                            }
+                        }
                     }
-                }
+                })
             });
         match handle {
             Ok(h) => {
@@ -17054,9 +17207,7 @@ impl Storage {
             // buckets) and needs no catalog write (an implicit create): the
             // rest take `X`, as before. Read again under the lock below, so a
             // collection dropped and made capped in between is retried as `X`.
-            let shared = !self.in_user_txn()
-                && coll != PROFILE_COLLECTION
-                && self.insert_may_share(&session, db, coll)?;
+            let shared = coll != PROFILE_COLLECTION && self.insert_may_share(&session, db, coll)?;
             let _c = if shared {
                 lock.lock_ix()
             } else {
@@ -17498,7 +17649,7 @@ impl Storage {
     ) -> Result<bool> {
         self.retry_write_conflicts("replace_by_id", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let key = id_key(id)?;
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
@@ -17609,7 +17760,7 @@ impl Storage {
     pub fn delete_by_id(&self, db: &str, coll: &str, id: &Bson) -> Result<bool> {
         self.retry_write_conflicts("delete_by_id", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let key = id_key(id)?;
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
@@ -21077,7 +21228,14 @@ impl Storage {
         indexes.retain(|(_, _, opts)| {
             !opts.get_bool("hidden").unwrap_or(false)
                 && index_ready(opts)
-                && !opts.contains_key(COLLATION_KEYS)
+                && query_reads_keys_of(
+                    index_key_collation(opts).as_ref(),
+                    opts.contains_key(COLLATION_KEYS),
+                )
+                && !(query_collated()
+                    && opts
+                        .get_document("partialFilterExpression")
+                        .is_ok_and(|d| !d.is_empty()))
                 && index_serves_this_thread(opts)
         });
         Ok(indexes)
@@ -21127,13 +21285,16 @@ impl Storage {
             }
         }
         let order = order::bindata_order();
-        // A text index answers `$text` alone, not a filter on its other
-        // fields.
         descs.retain(|d| {
             !d.hidden
-                && d.collation.is_none()
+                // A text index answers `$text` alone, not a filter on its
+                // other fields.
                 && d.text.is_none()
                 && d.vector.is_none()
+                && query_reads_keys_of(d.collation.as_ref(), d.collation_keyed)
+                // Whether a query implies a partial filter is decided by plain
+                // value order, which is not a collation's.
+                && !(query_collated() && d.partial.is_some())
                 && d.key_order == order
         });
         Ok(descs)
@@ -22886,6 +23047,7 @@ impl Storage {
                 multikey: false,
                 hidden: false,
                 collation: Some(collation),
+                collation_keyed: true,
                 unique: false,
                 prepare_unique: false,
                 partial: None,
@@ -24157,11 +24319,13 @@ impl Storage {
         let session = self.op_session()?;
         let (sort_field, sort_dir) = single_sort_spec(sort);
         let mut in_sort_order = false;
-        // A collation makes the byte-sortable indexes (collation-naive) unsafe for
-        // both filtering and sort-order, so force a collection scan + in-memory
-        // collation-aware match/sort. (Per-index-collation IXSCAN is a later
-        // optimisation.)
-        let force_collscan = coll_opt.is_some();
+        // Under a collation the router reads only the indexes keyed by exactly
+        // that collation (`route_under`, RM-094): their bounds and their order
+        // are the collation's. Every candidate is still matched below with the
+        // collation, so a read wider than the predicate stays right. A hint
+        // under a collation is still answered by a scan.
+        let _routing = route_under(coll_opt);
+        let force_collscan = coll_opt.is_some() && hint.is_some();
 
         // A block's own rows laid over this snapshot (`with_read_overlay`):
         // no index can be trusted for them, so the overlaid table is scanned
@@ -24923,6 +25087,19 @@ impl Storage {
     /// collation: the collection, or which index. Not on the wire; for tests
     /// of the router.
     pub fn router_access(&self, db: &str, coll: &str, filter: &Document) -> Result<RouterAccess> {
+        self.router_access_collated(db, coll, filter, None)
+    }
+
+    /// [`Self::router_access`] for a query under `collation`, as
+    /// [`Self::find_matching_with`] routes one (RM-094).
+    pub fn router_access_collated(
+        &self,
+        db: &str,
+        coll: &str,
+        filter: &Document,
+        collation: Option<&Collation>,
+    ) -> Result<RouterAccess> {
+        let _routing = route_under(collation);
         let session = self.op_session()?;
         if filter.is_empty() {
             return Ok(RouterAccess::Collection);
@@ -25028,7 +25205,10 @@ impl Storage {
             Ok(true)
         };
         let mut via: Option<String> = None;
-        let routable = !(filter.is_empty() || coll_opt.is_some() || hint.is_some());
+        // Under a collation only the indexes keyed by it are read, as in
+        // `find_matching_with` (RM-094); `keep` matches with the collation.
+        let _routing = route_under(coll_opt);
+        let routable = !(filter.is_empty() || hint.is_some());
         let routed = if !routable {
             None
         } else {
@@ -25593,6 +25773,9 @@ impl Storage {
         filter: &Document,
         coll_opt: Option<&Collation>,
     ) -> Result<usize> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -25622,9 +25805,7 @@ impl Storage {
             }
             let vars = Vars::new();
             let mut n = 0usize;
-            for (_rid, blob) in
-                self.candidate_docs(&session, db, coll, filter, coll_opt.is_some())?
-            {
+            for (_rid, blob) in self.candidate_docs(&session, db, coll, filter, false)? {
                 if deadline::check().is_err() {
                     return Err(StorageError::MaxTimeExpired);
                 }
@@ -25985,6 +26166,7 @@ impl Storage {
                     // where it is inserted, which answers 54 for an array.
                     if let Some(problem) = unstorable_pipeline_id(new.get("_id")) {
                         if upserting {
+                            check_made_depth(&new)?;
                             return Ok(new);
                         }
                         return Err(problem);
@@ -26010,6 +26192,7 @@ impl Storage {
                         Some(_) => {}
                     }
                 }
+                check_made_depth(&new)?;
                 Ok(new)
             },
         )
@@ -26043,7 +26226,7 @@ impl Storage {
         // mongod parses an upsert's query without `$expr` allowed, so it is
         // refused before anything is read, whether a document matches or
         // not (224, measured 8.2.11, 2026-12-01; RM-1030).
-        if upsert && upsert_query_has_expr(filter) {
+        if upsert && secantus_core::update::upsert_query_has_expr(filter) {
             return Err(StorageError::QueryError {
                 code: 224,
                 errmsg: "$expr is not allowed in the query predicate for an upsert".to_string(),
@@ -26120,6 +26303,9 @@ impl Storage {
         validator_moderate: bool,
         transform: &dyn Fn(&Document, bool) -> Result<Document>,
     ) -> Result<UpdateOutcome> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -26141,13 +26327,14 @@ impl Storage {
                 // written and let go while the next are read, where the scan
                 // tests documents and yields: as mongod's write stage gives
                 // up its locks at a yield and takes them again, reading on at
-                // a new snapshot (RM-843).
-                let _c = self.write_guard(&lock);
-                self.check_not_dropped(db, coll, &began.borrow())?;
+                // a new snapshot (RM-843). Each chunk takes it, so that a write
+                // conflict's wait does not hold it.
                 let mut idx = 0usize;
                 while idx < rids.len() {
                     let (consumed, m, w, stopped) =
                         self.retry_write_conflicts("update_matching_chunk", || {
+                            let _c = lock.lock_ix();
+                            self.check_not_dropped(db, coll, &began.borrow())?;
                             let session = self.op_session()?;
                             self.with_statement_txn(&session, || {
                                 self.update_chunk_txn(
@@ -26221,7 +26408,7 @@ impl Storage {
                 None => {
                     let mut pages = {
                         let session = self.op_session()?;
-                        self.candidate_pages(&session, db, coll, filter, coll_opt.is_some())?
+                        self.candidate_pages(&session, db, coll, filter, false)?
                     };
                     loop {
                         let page = match self.next_candidate_page(
@@ -26261,26 +26448,29 @@ impl Storage {
         if let Some(e) = scan_error {
             return Err(e);
         }
-        if matched == 0 {
+        if matched == 0 && upsert {
             // Zero matches (an empty scan, or every candidate stopped
             // matching by its chunk's re-check): the single-transaction body
-            // — now that the lock is released — rescans and degenerates to
-            // its upsert branch or a clean zero outcome.
-            return self.update_matching_single_txn(
-                db,
-                coll,
-                filter,
-                vars,
-                coll_opt,
-                true,
-                upsert,
-                is_replacement,
-                update_spec,
-                validator,
-                validator_moderate,
-                false,
-                transform,
-            );
+            // -- now that the lock is released -- inserts. It is handed no
+            // candidates: the scan is not run again, as mongod's upsert
+            // inserts once its scan is at its end (RM-843).
+            return with_candidate_order(Vec::new(), || {
+                self.update_matching_single_txn(
+                    db,
+                    coll,
+                    filter,
+                    vars,
+                    coll_opt,
+                    true,
+                    upsert,
+                    is_replacement,
+                    update_spec,
+                    validator,
+                    validator_moderate,
+                    false,
+                    transform,
+                )
+            });
         }
         Ok(UpdateOutcome {
             matched,
@@ -26511,12 +26701,15 @@ impl Storage {
         want_post_image: bool,
         transform: &dyn Fn(&Document, bool) -> Result<Document>,
     ) -> Result<UpdateOutcome> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.retry_write_conflicts("update_matching_core", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 if !upsert && !collection_registered(&session, db, coll)? {
@@ -26545,8 +26738,7 @@ impl Storage {
                 let mut oplog_entries: Vec<OplogEntry> = Vec::new();
                 let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
 
-                let candidates =
-                    self.candidate_docs(&session, db, coll, filter, coll_opt.is_some())?;
+                let candidates = self.candidate_docs(&session, db, coll, filter, false)?;
                 for (recordid, blob) in candidates {
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full document decode. A
@@ -27036,6 +27228,9 @@ impl Storage {
         coll_opt: Option<&Collation>,
         hint: Option<&Hint>,
     ) -> Result<usize> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
@@ -27096,8 +27291,6 @@ impl Storage {
         // before a later yield is tested again (RM-501).
         let began = self.collection_uuid_now(db, coll)?;
         let mut delete_batch = |staged: Vec<(RecordId, Vec<u8>, i64)>| -> Result<()> {
-            let _c = self.write_guard(&lock);
-            self.check_not_dropped(db, coll, &began)?;
             let now = deadline::yields();
             if batched {
                 // Each staged document counts as the working set member
@@ -27127,6 +27320,8 @@ impl Storage {
                 let chunk_began = std::time::Instant::now();
                 let (consumed, d, stopped) =
                     self.retry_write_conflicts("delete_matching_chunk", || {
+                        let _c = lock.lock_ix();
+                        self.check_not_dropped(db, coll, &began)?;
                         let session = self.op_session()?;
                         self.with_statement_txn(&session, || {
                             self.delete_chunk_txn(
@@ -27191,14 +27386,7 @@ impl Storage {
             None => {
                 let mut pages = {
                     let session = self.op_session()?;
-                    self.delete_candidate_pages(
-                        &session,
-                        db,
-                        coll,
-                        filter,
-                        coll_opt.is_some(),
-                        hint,
-                    )?
+                    self.delete_candidate_pages(&session, db, coll, filter, false, hint)?
                 };
                 let mut staged: Vec<(RecordId, Vec<u8>, i64)> = Vec::new();
                 let mut staged_bytes = 0usize;
@@ -27446,12 +27634,15 @@ impl Storage {
         coll_opt: Option<&Collation>,
         hint: Option<&Hint>,
     ) -> Result<usize> {
+        // Only the indexes keyed by the collation are read (RM-094); each
+        // candidate is matched with it.
+        let _routing = route_under(coll_opt);
         // Large scalar `$in` / `$nin` lists hashed once for the scan.
         let in_sets = secantus_core::query::InSets::prepare(filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.retry_write_conflicts("delete_matching", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
@@ -27471,8 +27662,7 @@ impl Storage {
                 let mut deleted = 0usize;
                 let mut oplog_entries: Vec<OplogEntry> = Vec::new();
                 let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
-                let candidates =
-                    self.delete_candidates(&session, db, coll, filter, coll_opt.is_some(), hint)?;
+                let candidates = self.delete_candidates(&session, db, coll, filter, false, hint)?;
                 for (recordid, blob) in candidates {
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full decode. A matched
@@ -27698,6 +27888,9 @@ impl Storage {
         coll: &str,
         hint: &Hint,
     ) -> Result<ResolvedHint> {
+        // A hint names any index the collection has, whatever the query's
+        // collation: it is resolved as it was before collated routing (RM-094).
+        let _plain = route_under(None);
         // A hint is validated during query PLANNING, and there is nothing to
         // plan against when the collection does not exist -- so mongod accepts
         // any hint there and returns an empty result. Measured 8.2.11
@@ -28352,8 +28545,9 @@ impl Storage {
         // `_id` equality is a primary-key point lookup on the documents table —
         // EXCEPT in a timeseries collection, whose measurements repeat an `_id`
         // and which has no `_id_` table to look it up in. There, fall through
-        // to a collection scan.
-        if filter.len() == 1 && !self.is_timeseries(session, db, coll)? {
+        // to a collection scan. Nor under a collation: the documents table is
+        // keyed by the exact `_id` (RM-094).
+        if filter.len() == 1 && !query_collated() && !self.is_timeseries(session, db, coll)? {
             if let Some(spec) = filter.get("_id") {
                 if let Some(ids) = id_point_lookup_keys(spec)? {
                     // Callers want RecordIds. For an `_id` lookup the `_id` index IS
@@ -28484,7 +28678,11 @@ impl Storage {
             let mut rids: Vec<RecordId> = Vec::new();
             let mut got: HashSet<RecordId> = HashSet::new();
             for v in values {
-                let Bson::Int64(h) = secantus_core::hashed::index_key(Some(v), None) else {
+                // The entries hash the value's collation key when the index
+                // has a collation, which is then the query's (RM-094).
+                let Bson::Int64(h) =
+                    secantus_core::hashed::index_key(Some(v), desc.collation.as_ref())
+                else {
                     continue;
                 };
                 if !seen.insert(h) {
@@ -32726,19 +32924,13 @@ fn dollar_field_in(value: &Bson, path: &str) -> Option<(String, String)> {
     }
 }
 
-/// Whether an upsert's query holds `$expr` anywhere the parser reads it:
-/// at the top or under `$and` / `$or` / `$nor`.
-fn upsert_query_has_expr(query: &Document) -> bool {
-    query.iter().any(|(key, value)| match key.as_str() {
-        "$expr" => true,
-        "$and" | "$or" | "$nor" => match value {
-            Bson::Array(branches) => branches
-                .iter()
-                .any(|b| matches!(b, Bson::Document(d) if upsert_query_has_expr(d))),
-            _ => false,
-        },
-        _ => false,
-    })
+/// Refuse a document an update pipeline made too deep: to be BSON at all,
+/// which mongod finds as it reads the pipeline's result, then to be stored.
+fn check_made_depth(new: &Document) -> Result<()> {
+    if secantus_core::depth::exceeds(new, secantus_core::depth::MAX_BSON) {
+        return Err(query_fault(secantus_core::depth::not_bson()));
+    }
+    secantus_core::update::check_stored_depth(new).map_err(query_fault)
 }
 
 /// Walk `query` and record every equality it implies.

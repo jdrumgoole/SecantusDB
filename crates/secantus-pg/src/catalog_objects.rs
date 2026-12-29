@@ -763,7 +763,11 @@ impl PgHandler {
                         );
                         r.insert(f("oprcom"), Bson::Int64(0));
                         r.insert(f("oprnegate"), Bson::Int64(0));
-                        r.insert(f("oprcode"), d.get_str("function").unwrap_or_default());
+                        // `regproc`: the function's oid, so `oprcode::oid` reads it.
+                        r.insert(
+                            f("oprcode"),
+                            self.regproc_bson(d.get_str("function").unwrap_or_default()),
+                        );
                         r
                     })
                     .collect();

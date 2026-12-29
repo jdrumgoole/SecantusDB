@@ -36,7 +36,7 @@ carries the Rust servers instead).
 | server | binary / entry point | wire | role |
 | --- | --- | --- | --- |
 | **Rust MongoDB server** | `secantusd-mdb` (`crates/secantusdb`) | MongoDB | **the flagship.** Ships as the `secantus-mdb` crate (crates.io) and prebuilt binaries per platform |
-| **Rust PostgreSQL server** | `secantusd-pg` (`crates/secantus-pg`) | PostgreSQL | **the newest.** Ships as the `secantus-pg` crate (on crates.io since `0.1.0-beta.3`, 2026-10-07) and standalone binaries on the `secantusd-pg-v*` releases (Linux x86_64, macOS arm64); builds from its own directory |
+| **Rust PostgreSQL server** | `secantusd-pg` (`crates/secantus-pg`) | PostgreSQL | **the newest.** Ships as the `secantus-pg` crate (on crates.io since `0.1.0-beta.3`, 2026-10-07) and standalone binaries on the `secantusd-pg-v*` releases (Linux x86_64, macOS arm64, and Windows x86_64 from the release after `0.1.0-beta.21`); builds from its own directory |
 | Python MongoDB server | `SecantusDBServer` / `secantusd-py` | MongoDB | **fully deprecated** (2026-10-20): not tested in CI, not published |
 | Python PostgreSQL server | `secantusd-py-pg` (`secantus.sql.pgserver`) | PostgreSQL | **fully deprecated** (2026-10-20): not tested in CI, not published |
 
@@ -75,8 +75,10 @@ with different contents: `publish-pypi.yml` repackages the released
 `secantusd-mdb`, the in-process extension `_secantus_server` built beside it,
 and the newest released `secantusd-pg` into two wheels per platform (Linux
 x86_64, macOS arm64, and from the first `secantusdb-v*` release after
-2026-12-15 Windows x86_64 (`win_amd64`), which carries no `secantusd-pg`
-because no release builds one for Windows), versioned as the MongoDB server
+2026-12-15 Windows x86_64 (`win_amd64`), which carries `secantusd-pg` only
+once the bundled release has a Windows archive: `release-pg-binaries.yml`
+builds one since 2026-12-25, and `0.1.0-beta.21` and older have none),
+versioned as the MongoDB server
 (`0.5.3-beta.196` -> `0.5.3b196`), with the `secantusdb` launcher
 (`packaging/pypi/`). It runs after every `secantusdb-v*` release; nothing is
 compiled in it. The wheel carries **no Python server**, and no other PyPI
@@ -331,7 +333,7 @@ it; `tests/test_backlog_markers.py` fails on an ID above RM-10085 / RP-2145
 or on a growing open count. The only written-down finding is a hand-off
 line in the plan's section 6, for a fix on another platform or server.
 
-**Before the freeze: update the right file whenever you stub something, defer a slice, or discover a limitation; an item about more than one server goes in each file it concerns** (do not add new items to the two deprecated Python files). When you fix an item, delete its lines** — the files hold open work only, and git history and `changelog.d/` hold what is finished (`tests/test_backlog_markers.py` fails on a ticked `- [x]` item). Future sessions should treat these files as load-bearing — they are the only honest record of where SecantusDB's behaviour diverges from the real products. A section number (`7.077`, `§3.1`) means the same section it did in the single file.
+**When you fix an item, delete its lines** — the files hold open work only, and git history and `changelog.d/` hold what is finished (`tests/test_backlog_markers.py` fails on a ticked `- [x]` item). Future sessions should treat these files as load-bearing — they are the only honest record of where SecantusDB's behaviour diverges from the real products. A section number (`7.077`, `§3.1`) means the same section it did in the single file.
 
 **Working items unattended: `scripts/fix_one.sh -p postgres [RP-nnn]`** runs one
 `/fix-one` in a fresh headless session; `scripts/fix_many.sh -j 2 -i pg-batch
@@ -363,8 +365,8 @@ decodes in the Rust servers, missing conflated with null). Cite the exact
 `mongod --version` you measured: a patch bump has changed an error message.
 
 A probe that finds something belongs in a test, or the next session re-finds
-it. For the Rust servers that is a regression test beside their own tests (or
-a `tests/backlog/` gap test while it is open; for the MongoDB server, a
+it. For the Rust servers that is a regression test beside their own tests
+(for the MongoDB server, a
 comparison no backlog item asked for goes in `tests/mongod_live/`, which CI
 runs against mongod), not `tests/test_mongod_differential.py`, which targets
 the deprecated Python server.

@@ -15,6 +15,15 @@ use crate::hashagg::{ColumnStats, Sampled};
 /// `DEFAULT_INEQ_SEL`, the selectivity of a range with no statistics.
 pub const DEFAULT_INEQ_SEL: f64 = 0.333_333_333_333_333_3;
 
+/// `DEFAULT_MATCHING_SEL` (`selfuncs.h`): `matchingsel`'s estimate where
+/// statistics do not settle it.
+pub const DEFAULT_MATCHING_SEL: f64 = 0.010;
+
+/// `selfuncs.h`'s `DEFAULT_NUM_DISTINCT`: the distinct values
+/// `get_variable_numdistinct` assumes for an operand with no statistics
+/// and no relation size to bound it.
+pub const DEFAULT_NUM_DISTINCT: f64 = 200.0;
+
 /// `eqsel`'s answer where it finds no variable compared with a constant
 /// (`selfuncs.h`).
 pub const DEFAULT_EQ_SEL: f64 = 0.005;
@@ -298,10 +307,29 @@ pub fn scalar_slots_ordered(
         .enumerate()
         .map(|(tupno, (key, _))| (key.as_slice(), tupno))
         .collect();
-    match order {
-        None => items.sort(),
-        Some(order) => items.sort_by_cached_key(|&(key, tupno)| (order(key), tupno)),
+    // Each item's order key: the key itself, or its order under the
+    // column's collation, whose equality is the collation's -- a
+    // nondeterministic one's runs hold the values it calls equal, the
+    // first by tuple standing for them (`compare_scalars` ties on
+    // `tupno`, RP-1838).
+    let mut ranked: Vec<(Vec<u8>, &[u8], usize)> = match order {
+        None => {
+            items.sort();
+            Vec::new()
+        }
+        Some(order) => items
+            .iter()
+            .map(|&(key, tupno)| (order(key), key, tupno))
+            .collect(),
+    };
+    if order.is_some() {
+        ranked.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
+        items = ranked.iter().map(|&(_, key, tupno)| (key, tupno)).collect();
     }
+    let same = |a: usize, b: usize| match order {
+        None => items[a].0 == items[b].0,
+        Some(_) => ranked[a].0 == ranked[b].0,
+    };
     let n = items.len();
     let mut slots = Slots::default();
     if n == 0 {
@@ -313,7 +341,7 @@ pub fn scalar_slots_ordered(
     let mut i = 0;
     while i < n {
         let mut j = i;
-        while j < n && items[j].0 == items[i].0 {
+        while j < n && same(j, i) {
             xysum += j as f64 * items[j].1 as f64;
             j += 1;
         }
@@ -416,6 +444,13 @@ pub enum BoolTest {
     IsNotUnknown,
 }
 
+/// The [`KeyScalar`] of a type whose keys order as it compares but which
+/// `convert_to_scalar` does not convert (`jsonb`): a constant falls in the
+/// middle of its histogram bin.
+pub fn unconverted_key(_: &[u8]) -> Option<f64> {
+    None
+}
+
 /// A statistic key read as the number `convert_to_scalar` places in a
 /// histogram bin.
 pub type KeyScalar = fn(&[u8]) -> Option<f64>;
@@ -459,9 +494,36 @@ pub struct Column<'a> {
     pub pad: usize,
     /// `rel->tuples`.
     pub tuples: f64,
+    /// A clause reads it under a collation other than the one ANALYZE
+    /// sorted its histogram by (`stacoll`, RP-1971):
+    /// `ineq_histogram_selectivity` then counts the bounds the operator
+    /// holds for.
+    pub foreign_collation: bool,
+    /// The deterministic locale collation it compares under, its declared
+    /// one, where its keys (the text's bytes) do not order as it compares
+    /// (RP-1806): ANALYZE sorted its histogram in that collation's order
+    /// (RP-1500), and `scalarineqsel` compares a constant with its most
+    /// common values, its histogram's bounds and its index's ends under
+    /// it. `convert_string_datum` still places the constant inside its bin
+    /// by `strxfrm` of the DATABASE's `LC_COLLATE`, here `C`: the bytes.
+    pub collation: Option<&'a str>,
 }
 
 impl Column<'_> {
+    /// The column as a clause reads it under the collation `name`, not its
+    /// own (RP-1971): its keys order bytewise, as a collation the planner
+    /// marks does, and `C` or `POSIX` is `lc_collate_is_c`.
+    pub fn collated(&self, name: &str) -> Self {
+        Self {
+            ordered: self.ordered || self.string,
+            c_collation: crate::collation::is_c(name),
+            foreign_collation: true,
+            // Not its own collation's order: the bounds compare bytewise.
+            collation: None,
+            ..self.clone()
+        }
+    }
+
     /// A stored key as its datum reads: blanks added up to `pad` characters.
     fn padded(&self, key: &[u8]) -> Vec<u8> {
         let mut out = key.to_vec();
@@ -499,7 +561,22 @@ impl Column<'_> {
             if !self.numeric && !self.ordered && !slots.sorted && !slots.mcv_complete {
                 return None;
             }
-            match slots.mcv.iter().find(|(v, _)| v.as_slice() == key) {
+            // `var_eq_const`: the first MCV the operator calls equal, under
+            // a nondeterministic collation its equality (RP-1838).
+            let found = match self.collation {
+                Some(collation) => {
+                    let mut found = None;
+                    for mcv in &slots.mcv {
+                        if collated_order(collation, &mcv.0, key)? == std::cmp::Ordering::Equal {
+                            found = Some(mcv);
+                            break;
+                        }
+                    }
+                    found
+                }
+                None => slots.mcv.iter().find(|(v, _)| v.as_slice() == key),
+            };
+            match found {
                 Some((_, freq)) => f64::from(*freq),
                 None => {
                     let sumcommon: f64 = slots.mcv.iter().map(|(_, f)| f64::from(*f)).sum();
@@ -579,13 +656,28 @@ impl Column<'_> {
         // bytewise collation, a string (`convert_to_scalar`); any other
         // ordered column only compares its most common values, which needs
         // no histogram.
+        let ordered = self.ordered || self.collation.is_some();
         if !self.numeric
             && self.scalar.is_none()
-            && !(self.ordered && (self.string || slots.histogram.len() < 2))
+            && !(ordered && (self.string || slots.histogram.len() < 2))
         {
             return None;
         }
-        let holds = |v: &[u8]| holds(v, key, isgt, iseq);
+        // Under a locale collation the operator compares as it does
+        // (`varstr_cmp`); one the collation cannot compare is not modelled.
+        if let Some(collation) = self.collation {
+            for v in slots.mcv.iter().map(|(v, _)| v).chain(&slots.histogram) {
+                collated_holds(collation, v, key, isgt, iseq)?;
+            }
+            if let Some((lo, hi)) = &self.actual {
+                collated_holds(collation, lo, key, isgt, iseq)?;
+                collated_holds(collation, hi, key, isgt, iseq)?;
+            }
+        }
+        let holds = |v: &[u8]| match self.collation {
+            Some(collation) => collated_holds(collation, v, key, isgt, iseq).unwrap_or(false),
+            None => holds(v, key, isgt, iseq),
+        };
         let mut mcv_selec = 0.0;
         let mut sumcommon = 0.0;
         for (v, f) in &slots.mcv {
@@ -601,6 +693,51 @@ impl Column<'_> {
         Some(selec.clamp(0.0, 1.0))
     }
 
+    /// `generic_restriction_selectivity` of an operator over this column
+    /// and a constant, `holds` running it on a slot's value: the most
+    /// common values it holds for, then the share of the histogram's
+    /// inner values it holds for (`histogram_selectivity`, at least ten
+    /// values, one skipped at each end) standing for the rest of the
+    /// non-NULL rows -- blended with `default` under a hundred values,
+    /// `default` alone with no histogram, and kept within 0.0001 and
+    /// 0.9999. `default` alone with no statistics. `None` where `holds`
+    /// cannot run.
+    pub fn matching_sel(&self, holds: &dyn Fn(&[u8]) -> Option<bool>, default: f64) -> Option<f64> {
+        let Some((stats, slots)) = self.stats else {
+            return Some(default);
+        };
+        let (mut mcv_selec, mut mcv_sum) = (0.0, 0.0);
+        for (v, f) in &slots.mcv {
+            if holds(v)? {
+                mcv_selec += f64::from(*f);
+            }
+            mcv_sum += f64::from(*f);
+        }
+        let hist_size = slots.histogram.len();
+        let mut selec = if hist_size >= 10 {
+            let inner = &slots.histogram[1..hist_size - 1];
+            let mut matched = 0usize;
+            for v in inner {
+                if holds(v)? {
+                    matched += 1;
+                }
+            }
+            let selec = matched as f64 / inner.len() as f64;
+            if hist_size < 100 {
+                let weight = hist_size as f64 / 100.0;
+                selec * weight + default * (1.0 - weight)
+            } else {
+                selec
+            }
+        } else {
+            default
+        };
+        selec = selec.clamp(0.0001, 0.9999);
+        selec *= 1.0 - f64::from(stats.null_frac) - mcv_sum;
+        selec += mcv_selec;
+        Some(selec.clamp(0.0, 1.0))
+    }
+
     fn histogram_selectivity(
         &self,
         slots: &Slots,
@@ -612,6 +749,14 @@ impl Column<'_> {
         let nvalues = slots.histogram.len();
         if nvalues < 2 {
             return Some(-1.0);
+        }
+        // A histogram not sorted as the operator compares: the share of
+        // its bounds the operator holds for, kept a hundredth of a bin
+        // from 0 and 1.
+        if self.foreign_collation {
+            let matched = slots.histogram.iter().filter(|v| holds(v)).count();
+            let cutoff = 0.01 / (nvalues - 1) as f64;
+            return Some((matched as f64 / nvalues as f64).clamp(cutoff, 1.0 - cutoff));
         }
         let mut hv = slots.histogram.clone();
         let mut have_end = false;
@@ -661,8 +806,13 @@ impl Column<'_> {
                     int_of_key(&hv[i])? as f64,
                 )
             } else if let Some(scalar) = self.scalar {
-                (scalar(key)?, scalar(&hv[i - 1])?, scalar(&hv[i])?)
-            } else if self.ordered && self.string {
+                match (scalar(key), scalar(&hv[i - 1]), scalar(&hv[i])) {
+                    (Some(v), Some(lo), Some(hi)) => (v, lo, hi),
+                    // `convert_to_scalar` cannot place the constant (a
+                    // `jsonb`'s, `unconverted_key`): `binfrac = 0.5`.
+                    _ => (0.5, 0.0, 1.0),
+                }
+            } else if (self.ordered || self.collation.is_some()) && self.string {
                 // `convert_string_datum`: a bytewise collation's
                 // `strxfrm` is the string itself, a bound's padded to a
                 // `char(n)`'s length.
@@ -988,6 +1138,36 @@ impl Column<'_> {
 /// Whether the comparison `v OP key` holds, `OP` being `>` / `>=` (`isgt`)
 /// or `<` / `<=`, with equality when `iseq`, over keys that order as their
 /// type does.
+/// [`holds`] under the locale collation `collation`, `v` and `key` the
+/// texts' bytes: `None` where they are not text the collation compares.
+fn collated_holds(collation: &str, v: &[u8], key: &[u8], isgt: bool, iseq: bool) -> Option<bool> {
+    use std::cmp::Ordering;
+    let order = collated_order(collation, v, key)?;
+    Some(match (isgt, iseq) {
+        (true, true) => order != Ordering::Less,
+        (true, false) => order == Ordering::Greater,
+        (false, true) => order != Ordering::Greater,
+        (false, false) => order == Ordering::Less,
+    })
+}
+
+/// `varstr_cmp` of two texts' bytes under the locale collation
+/// `collation`: a deterministic one breaks a tie by the bytes, a
+/// nondeterministic one does not (RP-1838). `None` where they are not text
+/// the collation compares.
+fn collated_order(collation: &str, a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
+    let (a, b) = (std::str::from_utf8(a).ok()?, std::str::from_utf8(b).ok()?);
+    let resolved = crate::collation::resolve(collation).ok()?;
+    if resolved.deterministic() {
+        return crate::collation::compare(collation, a, b).ok();
+    }
+    let (ka, kb) = (
+        crate::collation::sort_key(collation, a).ok()?,
+        crate::collation::sort_key(collation, b).ok()?,
+    );
+    Some(ka.cmp(&kb))
+}
+
 fn holds(v: &[u8], key: &[u8], isgt: bool, iseq: bool) -> bool {
     match (isgt, iseq) {
         (true, true) => v >= key,
@@ -1475,6 +1655,8 @@ mod tests {
             ordered: true,
             string: false,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 1000.0,
@@ -1513,6 +1695,8 @@ mod tests {
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 1000.0,
@@ -1582,6 +1766,8 @@ mod tests {
             ordered: true,
             string: true,
             c_collation: true,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 30.0,
@@ -1949,6 +2135,8 @@ mod tests {
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: Some((int_key(1), int_key(tuples as i64))),
             pad: 0,
             tuples,
@@ -1977,6 +2165,8 @@ mod tests {
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 300.0,
@@ -2010,6 +2200,8 @@ mod tests {
             ordered,
             string: true,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 2000.0,
@@ -2072,6 +2264,8 @@ mod tests {
             ordered: false,
             string: true,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples: 9.0,
@@ -2099,6 +2293,8 @@ mod tests {
                 ordered: false,
                 string: false,
                 c_collation: false,
+                foreign_collation: false,
+                collation: None,
                 actual: None,
                 pad: 0,
                 tuples: 300.0,
@@ -2120,5 +2316,38 @@ mod tests {
         assert_eq!(rows(or_sel(&arms)), 101.0);
         assert_eq!(rows(model(&gn).null_sel(true)), 60.0);
         assert_eq!(rows(model(&gn).null_sel(false)), 240.0);
+    }
+}
+
+#[cfg(test)]
+mod collated_range_tests {
+    use super::*;
+
+    /// A range under a locale collation compares as the collation orders
+    /// (RP-1806): `'B' < 'b'` by the bytes, after it in `en-x-icu`.
+    #[test]
+    fn a_range_under_a_locale_collation_compares_as_it_orders() {
+        assert!(holds(b"B", b"b", false, false));
+        assert_eq!(
+            collated_holds("en-x-icu", b"B", b"b", false, false),
+            Some(false)
+        );
+        assert_eq!(
+            collated_holds("en-x-icu", "ä".as_bytes(), b"b", false, false),
+            Some(true)
+        );
+        assert_eq!(
+            collated_holds("en-x-icu", b"b", b"b", false, true),
+            Some(true)
+        );
+        assert_eq!(
+            collated_holds("en-x-icu", b"b", b"b", true, false),
+            Some(false)
+        );
+        // Not text: not modelled.
+        assert_eq!(
+            collated_holds("en-x-icu", &[0xff], b"b", false, false),
+            None
+        );
     }
 }

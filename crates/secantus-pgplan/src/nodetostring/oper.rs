@@ -111,36 +111,69 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `oper_select_candidate`.
-    fn oper_select_candidate(&self, input: &[Oid], cands: Vec<Candidate>) -> R<Oid> {
+    /// `Err(true)` where more than one candidate is left.
+    fn oper_select_candidate(&self, input: &[Oid], cands: Vec<Candidate>) -> Result<Oid, bool> {
         let cands = self.func_match_argtypes(input, &cands);
         if cands.is_empty() {
-            return unsupported("operator does not exist");
+            return Err(false);
         }
         if cands.len() == 1 {
             return Ok(cands[0].oid);
         }
         match self.func_select_candidate(input, cands) {
             Some(c) => Ok(c.oid),
-            None => unsupported("operator is not unique"),
+            None => Err(true),
         }
     }
 
+    /// `op_error`: `left` is `None` for a prefix operator.
+    fn op_error(
+        &self,
+        names: &[String],
+        left: Option<Oid>,
+        right: Oid,
+        multiple: bool,
+    ) -> AnalysisError {
+        let name = names.join(".");
+        let sig = match left {
+            Some(l) => format!(
+                "{} {name} {}",
+                self.cat.format_type_be(l),
+                self.cat.format_type_be(right)
+            ),
+            None => format!("{name} {}", self.cat.format_type_be(right)),
+        };
+        if multiple {
+            return AnalysisError::pg("42725", format!("operator is not unique: {sig}")).with_hint(
+                "Could not choose a best candidate operator. You might need to add explicit type casts.",
+            );
+        }
+        let hint = if left.is_none() || left == Some(0) || right == 0 {
+            "No operator matches the given name and argument type. You might need to add an explicit type cast."
+        } else {
+            "No operator matches the given name and argument types. You might need to add explicit type casts."
+        };
+        AnalysisError::pg("42883", format!("operator does not exist: {sig}")).with_hint(hint)
+    }
+
     /// `oper`.
-    pub fn oper(&self, names: &[String], mut l: Oid, mut r: Oid) -> R<Oid> {
+    pub fn oper(&self, names: &[String], l: Oid, r: Oid) -> R<Oid> {
         let exact = self.binary_oper_exact(names, l, r)?;
         if exact != 0 {
             return Ok(exact);
         }
         let clist = self.opername_get_candidates(names, 'b')?;
         if clist.is_empty() {
-            return unsupported(format!("operator does not exist: {}", names.join(".")));
+            return Err(self.op_error(names, Some(l), r, false));
         }
-        if r == 0 {
-            r = l;
-        } else if l == 0 {
-            l = r;
+        let (mut l2, mut r2) = (l, r);
+        if r2 == 0 {
+            r2 = l2;
+        } else if l2 == 0 {
+            l2 = r2;
         }
-        self.oper_select_candidate(&[l, r], clist)
+        self.oper_select_candidate(&[l2, r2], clist)
+            .map_err(|multiple| self.op_error(names, Some(l), r, multiple))
     }
 
     /// `left_oper`.
@@ -151,12 +184,13 @@ impl<'a> Analyzer<'a> {
         }
         let mut clist = self.opername_get_candidates(names, 'l')?;
         if clist.is_empty() {
-            return unsupported(format!("operator does not exist: {}", names.join(".")));
+            return Err(self.op_error(names, None, arg, false));
         }
         for c in clist.iter_mut() {
             c.args = vec![c.args[1]];
         }
         self.oper_select_candidate(&[arg], clist)
+            .map_err(|multiple| self.op_error(names, None, arg, multiple))
     }
 
     /// `compatible_oper_opid`.
@@ -186,12 +220,20 @@ impl<'a> Analyzer<'a> {
         let (opid, ltype, rtype) = match &ltree {
             None => {
                 let rt = expr_type(self.cat, &rtree);
-                (self.left_oper(opname, rt)?, 0, rt)
+                (
+                    self.left_oper(opname, rt).map_err(|e| e.at(location))?,
+                    0,
+                    rt,
+                )
             }
             Some(l) => {
                 let lt = expr_type(self.cat, l);
                 let rt = expr_type(self.cat, &rtree);
-                (self.oper(opname, lt, rt)?, lt, rt)
+                (
+                    self.oper(opname, lt, rt).map_err(|e| e.at(location))?,
+                    lt,
+                    rt,
+                )
             }
         };
         let o = self

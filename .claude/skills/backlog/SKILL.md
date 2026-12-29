@@ -110,16 +110,7 @@ lands, and an item is not done while something it uncovered is open.
 on an ID above RM-10085 / RP-2145 or an open count above the recorded one
 (lower `OPEN_CEILING` there as items close; never raise either). The one
 exception is a hand-off line in section 6 of the plan, for a fix that must
-happen on another platform or the other server. The steps below are how
-items were filed before the freeze.
-
-1. Reproduce it against the real product and the Rust server -- a probe,
-   a query (`differential-probe` has the method).
-2. Write the gap test and run it; it must fail on an assertion:
-   `python -m pytest -o addopts= -m backlog tests/backlog/<file>::<test>`.
-3. Add the item to the server's file, run `python tools/backlog.py ids`,
-   then add the `Verify:` line.
-4. `python tools/backlog.py verify --id RM-142` says `OPEN`.
+happen on another platform or the other server.
 
 ## Working an item
 
@@ -199,20 +190,8 @@ Then:
 
 ## Found while working
 
-**Under the freeze (above) every find is fixed in the change that found it,
-small or not**; what follows describes the practice before 2026-12-19.
-
-A divergence found in passing -- by a probe, a matrix, a corpus -- gets an
-ID and a gap test the moment it is confirmed, even if it is fixed in the
-same change: the gap test is the proof, and an unfiled bug fixed silently
-leaves no trail. **Fix it in the same change when it is small** (Joe,
-2026-11-28): in or beside the code the change already touches, no design
-question, about 30 minutes or less (jsonb `ORDER BY`, found while building
-`jsonb_cmp`). Its gap test is then marked `backlog_fixed` at once and the
-changelog fragment names it; it never needs a backlog entry. Otherwise file
-it, open, and move on (RP-044, notice deduplication). Filing every small
-find cost the backlog its closure rate: in batch 4 (2026-11-26..28) fixes
-filed 65 items while closing 37.
+Every find is fixed in the change that found it, small or not, with a plain
+regression test ("Filing an item", above).
 
 ## Measuring against the reference
 

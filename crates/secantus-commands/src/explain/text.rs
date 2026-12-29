@@ -429,7 +429,6 @@ pub(super) fn selection(
     ask: &Ask,
     delete: bool,
     multi: bool,
-    upsert: bool,
 ) -> Result<Selection, StorageError> {
     let started_ms = super::stream::clock_ms();
     let fields = ask.asked.projection.filter(|p| !multi && !p.is_empty());
@@ -452,43 +451,37 @@ pub(super) fn selection(
         .and_then(|r| super::summary::summary_of_plan(&r.plan, storage, ask.db, ask.coll))
         .unwrap_or_else(|| "EOF".into());
     let (keys_examined, docs_examined) = ran.as_ref().map_or((0, 0), |r| (r.keys, r.docs));
-    Ok(Selection {
-        rids: rows.iter().map(|(rid, _)| rid.clone()).collect(),
-        first: rows.first().map(|(_, blob)| blob.clone()),
-        missed: rows.is_empty() && !upsert,
-        matched: rows,
-        keys_examined,
-        docs_examined,
-        summary,
-        run: ran.and_then(|ran| {
-            let read = super::stream::Report::of_run(ran.stats?);
-            let input = Box::new(ran.plan);
-            let write = if delete {
-                Node::Delete {
-                    batched: multi,
-                    input,
-                }
-            } else {
-                Node::Update(input)
-            };
-            Some(super::stream::WriteRun {
-                plan: match fields {
-                    Some(fields) => Node::Projection {
-                        name: "PROJECTION_DEFAULT",
-                        spec: fields.clone(),
-                        input: Box::new(write),
-                    },
-                    None => write,
+    let mut found = Selection::of_whole(rows, multi);
+    (found.keys_examined, found.docs_examined) = (keys_examined, docs_examined);
+    found.summary = summary;
+    found.run = ran.and_then(|ran| {
+        let read = super::stream::Report::of_run(ran.stats?);
+        let input = Box::new(ran.plan);
+        let write = if delete {
+            Node::Delete {
+                batched: multi,
+                input,
+            }
+        } else {
+            Node::Update(input)
+        };
+        Some(super::stream::WriteRun {
+            plan: match fields {
+                Some(fields) => Node::Projection {
+                    name: "PROJECTION_DEFAULT",
+                    spec: fields.clone(),
+                    input: Box::new(write),
                 },
-                read: Some(read),
-                examined: 0,
-                started_ms,
-                delete_batch_docs: storage.batched_delete_targets().batch_docs,
-                tried: None,
-            })
-        }),
-        pending: None,
-    })
+                None => write,
+            },
+            read: Some(read),
+            examined: 0,
+            started_ms,
+            delete_batch_docs: storage.batched_delete_targets().batch_docs,
+            tried: None,
+        })
+    });
+    Ok(found)
 }
 
 /// `found` sorted as `ask` asks, by the score among its fields.

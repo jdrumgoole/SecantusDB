@@ -719,10 +719,8 @@ fn bounded_size(
                 "Location16634",
                 format!(
                     "field names of bound {} do not match those of keyPattern {}",
-                    secantus_core::query::bson_value_repr(&Bson::Document(bound.clone())),
-                    secantus_core::query::bson_value_repr(&Bson::Document(
-                        pattern.unwrap_or(min).clone()
-                    )),
+                    secantus_core::query::bson_object_repr(bound),
+                    secantus_core::query::bson_object_repr(pattern.unwrap_or(min)),
                 ),
             ));
         }

@@ -8,10 +8,10 @@ use smol_str::{SmolStr, ToSmolStr, format_smolstr};
 #[derive(Debug)]
 pub struct ExtraFloatDigits(pub i8);
 
-impl TryFrom<&str> for ExtraFloatDigits {
-    type Error = PgWireError;
+impl std::str::FromStr for ExtraFloatDigits {
+    type Err = PgWireError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let value = value
             .parse::<i8>()
             .map_err(|_| PgWireError::InvalidOptionValue(value.to_string()))?;

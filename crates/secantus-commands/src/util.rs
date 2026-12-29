@@ -471,6 +471,23 @@ pub(crate) fn encode_kept(doc: &Document) -> Result<Vec<u8>, CommandError> {
     Ok(v)
 }
 
+/// Refuse a pipeline's results mongod could not send: 15, under the
+/// aggregate executor's wrapper (measured 8.2.11, 2026-12-28).
+pub(crate) fn check_results(docs: &[Document], ns: &str) -> Result<(), CommandError> {
+    use secantus_core::depth;
+    if docs.iter().any(|d| depth::exceeds(d, depth::MAX_BSON)) {
+        return Err(CommandError::new(
+            15,
+            "Overflow",
+            format!(
+                "Executor error during aggregate command on namespace: {ns} :: caused by :: {}",
+                depth::not_bson_message()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// mongod's wrapper for an EXECUTION-time update error.
 ///
 /// mongod reports the update errors that depend on the stored document -- a

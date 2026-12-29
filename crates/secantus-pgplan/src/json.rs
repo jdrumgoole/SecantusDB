@@ -797,6 +797,128 @@ pub fn jsonb_compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(ta.len().cmp(&tb.len()))
 }
 
+/// A key whose bytes order as [`jsonb_compare`] orders the values
+/// (`jsonb_cmp`), for ANALYZE's sorted sample: each token of the walk its
+/// type's rank (`token_type`), then an array's element count and whether
+/// it is a raw scalar (the count deciding first), an object's pair count, a
+/// string's or key's bytes, a number's `numeric` sort key, a boolean's
+/// value. A string or number is escaped and terminated, so a key ends
+/// before a longer one it begins, as the shorter token list sorts first.
+/// Equal values (`1.0` and `1`) have one key. `None` for text that is not
+/// JSON.
+pub fn jsonb_sort_key(text: &str) -> Option<Vec<u8>> {
+    let v = parse(text).ok()?;
+    let mut tokens = Vec::new();
+    jsonb_tokens(&v, true, &mut tokens);
+    let escaped = |out: &mut Vec<u8>, bytes: &[u8]| {
+        for &b in bytes {
+            out.push(b);
+            if b == 0 {
+                out.push(0xFF);
+            }
+        }
+        out.extend([0, 0]);
+    };
+    let mut out = Vec::new();
+    for t in &tokens {
+        out.push(token_type(t));
+        match t {
+            Token::Array {
+                elements,
+                raw_scalar,
+            } => {
+                out.extend(u32::try_from(*elements).ok()?.to_be_bytes());
+                out.push(u8::from(!*raw_scalar));
+            }
+            Token::Object { pairs } => out.extend(u32::try_from(*pairs).ok()?.to_be_bytes()),
+            Token::Key(k) => escaped(&mut out, k.as_bytes()),
+            Token::Scalar(Json::Str(k)) => escaped(&mut out, k.as_bytes()),
+            Token::Scalar(Json::Number(n)) => {
+                let canonical =
+                    crate::numeric::canonical_numeric_text(&normalise_number(n)).ok()?;
+                escaped(
+                    &mut out,
+                    crate::numeric::numeric_sort_key(&canonical).as_bytes(),
+                );
+            }
+            Token::Scalar(Json::Bool(b)) => out.push(u8::from(*b)),
+            Token::Scalar(_) => {}
+        }
+    }
+    Some(out)
+}
+
+/// The value a [`jsonb_sort_key`] was made from, as JSON text (a number at
+/// its significant digits: `1.50` reads back as `1.5`, which compares
+/// equal). `None` for bytes that are not such a key.
+pub fn jsonb_of_sort_key(key: &[u8]) -> Option<String> {
+    fn unescaped(key: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let b = *key.get(*at)?;
+            *at += 1;
+            if b != 0 {
+                out.push(b);
+                continue;
+            }
+            let next = *key.get(*at)?;
+            *at += 1;
+            match next {
+                0 => return Some(out),
+                0xFF => out.push(0),
+                _ => return None,
+            }
+        }
+    }
+    fn count(key: &[u8], at: &mut usize) -> Option<usize> {
+        let bytes: [u8; 4] = key.get(*at..*at + 4)?.try_into().ok()?;
+        *at += 4;
+        usize::try_from(u32::from_be_bytes(bytes)).ok()
+    }
+    fn value(key: &[u8], at: &mut usize) -> Option<Json> {
+        let t = *key.get(*at)?;
+        *at += 1;
+        Some(match t {
+            0 => Json::Null,
+            1 => Json::Str(String::from_utf8(unescaped(key, at)?).ok()?),
+            2 => Json::Number(crate::numeric::numeric_text_of_sort_key(&unescaped(
+                key, at,
+            )?)?),
+            3 => {
+                let b = *key.get(*at)?;
+                *at += 1;
+                Json::Bool(b != 0)
+            }
+            0x10 => {
+                let n = count(key, at)?;
+                let raw_scalar = *key.get(*at)? == 0;
+                *at += 1;
+                let items = (0..n).map(|_| value(key, at)).collect::<Option<Vec<_>>>()?;
+                match (raw_scalar, items.as_slice()) {
+                    (true, [one]) => one.clone(),
+                    (true, _) => return None,
+                    (false, _) => Json::Array(items),
+                }
+            }
+            0x11 => {
+                let n = count(key, at)?;
+                let mut pairs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let Json::Str(k) = value(key, at)? else {
+                        return None;
+                    };
+                    pairs.push((k, value(key, at)?));
+                }
+                Json::Object(pairs)
+            }
+            _ => return None,
+        })
+    }
+    let mut at = 0;
+    let v = value(key, &mut at)?;
+    (at == key.len()).then(|| render_jsonb(&v))
+}
+
 /// One step of `JsonbIteratorNext` (without the container ends, which
 /// compare equal and are skipped).
 enum Token<'a> {
@@ -955,5 +1077,71 @@ mod jsonb_order_tests {
             Some(std::cmp::Ordering::Greater)
         );
         assert_eq!(jsonb_compare("not json", "1"), None);
+    }
+
+    /// `jsonb_sort_key`'s bytes order every pair as `jsonb_compare` does.
+    #[test]
+    fn jsonb_sort_keys_order_as_jsonb_compare() {
+        use super::jsonb_sort_key;
+        let values = [
+            "[]",
+            "null",
+            "\"\"",
+            "\"a\"",
+            "\"a\\u0001\"",
+            "\"ab\"",
+            "\"b\"",
+            "-10.5",
+            "-1",
+            "-0.5",
+            "0",
+            "0.00",
+            "1",
+            "1.0",
+            "1.5",
+            "2.5",
+            "10",
+            "1e3",
+            "false",
+            "true",
+            "[null]",
+            "[\"a\"]",
+            "[1]",
+            "[1, 2]",
+            "[[1], 2]",
+            "[[1, 2]]",
+            "[0,0]",
+            "{}",
+            "{\"a\":1}",
+            "{\"a\":1.0}",
+            "{\"a\":\"x\"}",
+            "{\"b\":0}",
+            "{\"aa\":1}",
+            "{\"b\":1}",
+            "{\"a\":1,\"b\":2}",
+            "{\"a\":{\"c\":[]},\"b\":2}",
+            "{\"k\": \"z\"}",
+        ];
+        for a in values {
+            for b in values {
+                let want = super::jsonb_compare(a, b).unwrap();
+                let got = jsonb_sort_key(a).unwrap().cmp(&jsonb_sort_key(b).unwrap());
+                assert_eq!(got, want, "{a} vs {b}");
+            }
+        }
+        assert_eq!(jsonb_sort_key("not json"), None);
+        // Each key reads back as a value it compares equal to.
+        for a in values {
+            let back = super::jsonb_of_sort_key(&jsonb_sort_key(a).unwrap()).unwrap();
+            assert_eq!(
+                super::jsonb_compare(a, &back),
+                Some(std::cmp::Ordering::Equal),
+                "{a} read back as {back}"
+            );
+        }
+        assert_eq!(
+            super::jsonb_of_sort_key(&jsonb_sort_key("{\"k\": [1.50, -0.25, 1e3]}").unwrap()),
+            Some("{\"k\": [1.5, -0.25, 1000]}".to_string())
+        );
     }
 }

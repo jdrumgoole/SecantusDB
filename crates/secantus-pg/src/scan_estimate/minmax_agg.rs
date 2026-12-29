@@ -20,6 +20,21 @@ use super::*;
 use secantus_pgplan::costsize::CPU_TUPLE_COST;
 use secantus_pgplan::{AggFunc, OutputCol};
 
+thread_local! {
+    /// How many output Params the min/max paths built so far took
+    /// (RP-2073): `preprocess_minmax_aggregates` makes one for each
+    /// aggregate once every one has its path, before the path competes
+    /// with the plain Aggregate, so a min/max path that loses still moves
+    /// the Params numbered after it.
+    static MINMAX_PARAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`MINMAX_PARAMS`]: a count only ever added to, read before and after
+/// drawing a plan.
+pub(crate) fn minmax_params() -> usize {
+    MINMAX_PARAMS.with(std::cell::Cell::get)
+}
+
 /// What a plain aggregate of `min`, `max` and `count` over one relation's
 /// scan is priced as.
 pub(crate) enum MinMaxPlan {
@@ -235,7 +250,9 @@ impl PgHandler {
             return Some(MinMaxPlan::Plain(scan, index, estimate));
         }
         // Each call's InitPlan, numbered after the statement's own.
-        let first = tree.init_plans.len();
+        // After the subplans numbered before this statement's own: a
+        // select-list InitPlan's earlier siblings (RP-2073).
+        let first = secantus_pgplan::subplan_base() + tree.init_plans.len();
         let mut inits = Vec::with_capacity(calls.len());
         let mut cost = 0.0;
         for (i, (func, f)) in calls.iter().enumerate() {
@@ -259,6 +276,8 @@ impl PgHandler {
                 limit: Some(1.0),
                 order: vec![f.clone()],
                 floor: false,
+                // The `IS NOT NULL` it adds leaves no NULL to place.
+                any_nulls: true,
             };
             let one = std::slice::from_ref(f);
             let (estimate, ordered) = if params.is_empty() {
@@ -279,15 +298,17 @@ impl PgHandler {
             let ((startup, total), path) = ordered
                 .iter()
                 .min_by(|a, b| fractional(a.0).total_cmp(&fractional(b.0)))?;
-            if !self.index_leads_ascending(table, &path.name) {
-                return None;
-            }
+            // The index read forwards where its first key runs the way
+            // the aggregate wants it, backwards otherwise
+            // (`build_minmax_path`'s pathkey against the index's).
+            let descending = self.index_lead_descending(table, &path.name)?;
+            let backward = (*func == AggFunc::Max) != descending;
             cost += fractional((*startup, *total));
             let mut node = scan.clone();
             node.details.clear();
             node.props.retain(|(k, _)| k != "Alias");
             explain::scan_path_node(&mut node, Some(path.clone()), table);
-            if *func == AggFunc::Max {
+            if backward {
                 node.name = node
                     .name
                     .replacen(" Scan using ", " Scan Backward using ", 1);
@@ -318,6 +339,8 @@ impl PgHandler {
             limit.subplan_name = Some(format!("InitPlan {} (returns ${n})", n + 1));
             inits.push(limit);
         }
+        // Each aggregate's output Param, whichever path wins.
+        MINMAX_PARAMS.with(|c| c.set(c.get() + calls.len()));
         // `create_minmaxagg_path`, and the InitPlans' cost on the top node
         // (`SS_charge_for_initplans`).
         let startup = cost + init_cost;
@@ -339,36 +362,36 @@ impl PgHandler {
         Some(MinMaxPlan::InitPlans(Box::new(result)))
     }
 
-    /// Whether `index` on `table` sorts its first key ascending by its
-    /// type's default operator class: the order the paths of
-    /// [`Self::upper_scan`] give, a `min` reading it forwards.
-    fn index_leads_ascending(&self, table: &str, index: &str) -> bool {
+    /// Whether `index` on `table` sorts its first key descending (`DESC`,
+    /// its `indoption`), by its type's default operator class; `None` for
+    /// an index of another class, whose order a `min` or `max` does not
+    /// read. Its NULLS ordering does not matter: the scan's `IS NOT NULL`
+    /// leaves no NULL to place.
+    fn index_lead_descending(&self, table: &str, index: &str) -> Option<bool> {
         // A primary key's is the storage's own `_id` index, ascending.
         if self
             .planner_index_relations()
             .iter()
             .any(|r| r.table.name == table && r.name == index && r.primary)
         {
-            return true;
+            return Some(false);
         }
-        let Ok(stored) = self.storage.list_indexes(self.db(), table) else {
-            return false;
-        };
-        let Some(d) = stored.into_iter().find(|d| d.get_str("name") == Ok(index)) else {
-            return false;
-        };
-        let ascending = d
-            .get_document("key")
-            .ok()
-            .and_then(|k| k.values().next().cloned())
-            .is_some_and(|v| {
-                v.as_f64().or_else(|| crate::bson_i64(&v).map(|n| n as f64)) > Some(0.0)
-            });
+        let stored = self.storage.list_indexes(self.db(), table).ok()?;
+        let d = stored
+            .into_iter()
+            .find(|d| d.get_str("name") == Ok(index))?;
         let default_class = d
             .get_array("sqlOpclasses")
             .ok()
             .and_then(|a| a.first())
             .is_none_or(|v| crate::bson_i64(v).unwrap_or(0) == 0);
-        ascending && default_class
+        if !default_class {
+            return None;
+        }
+        let shape = self
+            .btree_shapes(table)
+            .into_iter()
+            .find(|s| s.name == index)?;
+        Some(shape.descending(0))
     }
 }

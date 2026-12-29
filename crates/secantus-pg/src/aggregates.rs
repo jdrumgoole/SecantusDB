@@ -149,23 +149,39 @@ pub(crate) fn ordered_set(
         AggFunc::Mode => {
             // `mode_final`: the most frequent value, the first such in
             // sort order.
+            // Two values are one under the sort's equality: under a
+            // collation, where their sort keys are equal (a key and a
+            // compared text are each equal exactly when the collation
+            // calls the texts equal).
+            let key_field = collation_key_field(item);
             let mut best: Option<(Bson, usize)> = None;
-            let mut run: Option<(Bson, usize)> = None;
+            let mut run: Option<(Bson, Bson, usize)> = None;
             loop {
-                let value = next()?.map(|d| get(&d));
-                if let (Some((held, count)), Some(v)) = (run.as_mut(), &value) {
-                    if secantus_pgplan::compare_values(held, v) == Some(Ordering::Equal) {
+                let value = next()?.map(|d| {
+                    let v = get(&d);
+                    let key = match key_field {
+                        Some(f) => d.get(f).cloned().unwrap_or(Bson::Null),
+                        None => v.clone(),
+                    };
+                    (v, key)
+                });
+                if let (Some((_, held, count)), Some((_, key))) = (run.as_mut(), &value) {
+                    let same = match key_field {
+                        Some(_) => held == key,
+                        None => secantus_pgplan::compare_values(held, key) == Some(Ordering::Equal),
+                    };
+                    if same {
                         *count += 1;
                         continue;
                     }
                 }
-                if let Some((v, count)) = run.take() {
+                if let Some((v, _, count)) = run.take() {
                     if best.as_ref().is_none_or(|(_, most)| count > *most) {
                         best = Some((v, count));
                     }
                 }
                 match value {
-                    Some(v) => run = Some((v, 1)),
+                    Some((v, key)) => run = Some((v, key, 1)),
                     None => return Ok(best.map_or(Bson::Null, |(v, _)| v)),
                 }
             }
@@ -245,6 +261,14 @@ pub(crate) fn ordered_set(
     }
 }
 
+/// The field holding the sort key of an ordered-set aggregate's argument,
+/// where it is ordered under a collation: the planner keeps the key beside
+/// the argument, which is what the aggregate answers from.
+fn collation_key_field(item: &AggItem) -> Option<&str> {
+    let key = item.order.first()?;
+    secantus_pgplan::collation::key_collation(key.expr.as_ref()?).map(|_| key.field.as_str())
+}
+
 /// `rank`, `dense_rank`, `percent_rank` and `cume_dist` `WITHIN GROUP`.
 fn hypothetical_set(
     item: &AggItem,
@@ -253,12 +277,24 @@ fn hypothetical_set(
 ) -> PgWireResult<Bson> {
     // The hypothetical row has one value per ordering column, and a row
     // compares with it column by column (RP-283).
+    // A column ordered under a collation is read as its sort key (the
+    // first one's is beside the argument), and the hypothetical value
+    // compares as the key the same expression makes of it.
+    let collations: Vec<Option<&str>> = item
+        .order
+        .iter()
+        .map(|k| {
+            k.expr
+                .as_ref()
+                .and_then(secantus_pgplan::collation::key_collation)
+        })
+        .collect();
     let fields: Vec<&str> = item
         .order
         .iter()
         .enumerate()
         .map(|(i, k)| match i {
-            0 => item.field.as_deref().unwrap_or(""),
+            0 if collations[0].is_none() => item.field.as_deref().unwrap_or(""),
             _ => k.field.as_str(),
         })
         .collect();
@@ -271,8 +307,15 @@ fn hypothetical_set(
             .unwrap_or(Ordering::Equal)
     };
     let hypo: Vec<Bson> = (0..fields.len())
-        .map(|i| item.direct.get(i).cloned().unwrap_or(Bson::Null))
-        .collect();
+        .map(|i| {
+            let direct = item.direct.get(i).cloned().unwrap_or(Bson::Null);
+            match (collations[i], &direct) {
+                (Some(c), Bson::String(text)) => secantus_pgplan::collation::order_key(c, text)
+                    .map_err(|e| crate::PgHandler::err(&e)),
+                _ => Ok(direct),
+            }
+        })
+        .collect::<PgWireResult<_>>()?;
     // The rows before the hypothetical one, those up to and including its
     // peers, and the distinct rows before it.
     let (mut before, mut upto, mut distinct) = (0usize, 0usize, 0i64);
@@ -298,6 +341,8 @@ fn hypothetical_set(
             Ordering::Greater => {}
         }
     }
+    // A comparator's error, from the comparisons with the hypothetical row.
+    crate::take_compare_error().map_err(|m| user_error("XX000", m))?;
     Ok(match item.func {
         AggFunc::HypRank => Bson::Int64(before as i64 + 1),
         AggFunc::HypDenseRank => Bson::Int64(distinct + 1),
@@ -354,7 +399,14 @@ fn compare_with_key(a: &Bson, b: &Bson, key: Option<&OrderKey>) -> Ordering {
             }
         }
         (false, false) => {
-            let c = secantus_pgplan::compare_values(a, b).unwrap_or(Ordering::Equal);
+            // Two texts a collation compares (RP-2116), by its comparator.
+            let c = match (
+                secantus_pgplan::collation::compared_text(a),
+                secantus_pgplan::collation::compared_text(b),
+            ) {
+                (Some((collation, x)), Some((_, y))) => crate::compare_texts(collation, x, y),
+                _ => secantus_pgplan::compare_values(a, b).unwrap_or(Ordering::Equal),
+            };
             if asc {
                 c
             } else {

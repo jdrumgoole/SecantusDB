@@ -827,6 +827,14 @@ impl KeyColumn<'_> {
     /// `partsupfunc` has it under the key's collation.
     pub fn comparable(&self, datum: Bson) -> Result<Bson> {
         if let Some(c) = self.collation.as_deref() {
+            // A libc collation on Windows is compared, not keyed (RP-2116):
+            // the datum is its text tagged with the collation, which
+            // [`compare_bound_datums`] compares by `_wcscoll_l`.
+            if collation::orders_by_comparator(c) {
+                if let Bson::String(text) = &datum {
+                    return collation::compared_value(c, text);
+                }
+            }
             return collation::keyed(c, &datum);
         }
         let Bson::String(text) = &datum else {
@@ -845,6 +853,17 @@ impl KeyColumn<'_> {
             return Ok(net::sort_key(text).map_or(datum.clone(), Bson::String));
         }
         Ok(datum)
+    }
+}
+
+/// Two bound datums of one key, each as [`KeyColumn::comparable`] made it,
+/// compared as `partsupfunc` compares them under the key's collation:
+/// `None` where they do not compare, an error where the collation's
+/// comparator raised one.
+pub fn compare_bound_datums(a: &Bson, b: &Bson) -> Result<Option<std::cmp::Ordering>> {
+    match collation::compare_tagged(a, b) {
+        Some(ord) => ord.map(Some),
+        None => Ok(compare_values(a, b)),
     }
 }
 
@@ -1696,7 +1715,14 @@ pub fn partition_constraint_defs(
         };
         let cmp = |i: usize, a: &str, b: &str| -> std::cmp::Ordering {
             match (value(i, a), value(i, b)) {
-                (Some(x), Some(y)) => compare_values(&x, &y).unwrap_or(std::cmp::Ordering::Equal),
+                // A comparator that raised leaves the texts' own order, as
+                // a datum that did not evaluate does: this prints a
+                // constraint, and the statement that set the bound is
+                // where the comparison's error was raised.
+                (Some(x), Some(y)) => match compare_bound_datums(&x, &y) {
+                    Ok(ord) => ord.unwrap_or(std::cmp::Ordering::Equal),
+                    Err(_) => a.cmp(b),
+                },
                 _ => a.cmp(b),
             }
         };

@@ -167,6 +167,25 @@ pub fn standard_hash(v: &Bson, ty: &str) -> Option<u32> {
     hash_value_seeded(v, ty, 0).map(|h| h as u32)
 }
 
+/// [`standard_hash`] of a key compared under `collation` (a hash index's
+/// `_hash_datum2hashkey`, RP-1838): a string's `hashtext` / `hashbpchar`
+/// hashes ICU's sort key under a nondeterministic collation, `hash_any` of
+/// it -- the low 32 bits of `hash_bytes_extended` with seed 0 -- and the
+/// text's bytes under any other. `None` where the value or the collation is
+/// not modelled.
+pub fn collated_standard_hash(v: &Bson, ty: &str, collation: Option<&str>) -> Option<u32> {
+    let Some(collation) = collation else {
+        return standard_hash(v, ty);
+    };
+    if !matches!(ty, "text" | "varchar" | "character varying") {
+        return standard_hash(v, ty);
+    }
+    match crate::collation::hash_key(collation, &crate::value_text(v)).ok()? {
+        Some(key) => Some(hash_bytes_extended(&key, 0) as u32),
+        None => standard_hash(v, ty),
+    }
+}
+
 fn hash_value_seeded(v: &Bson, ty: &str, seed: u64) -> Option<u64> {
     Some(match ty {
         "int2" | "int4" | "int8" | "smallint" | "integer" | "bigint" => hash_int8(int_of(v)?, seed),

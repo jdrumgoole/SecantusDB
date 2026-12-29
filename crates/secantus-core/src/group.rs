@@ -2465,6 +2465,55 @@ fn parse_accumulator<'a>(field: &'a str, spec: &'a Bson) -> R<Compiled<'a>> {
     Ok(Compiled { field, op, arg })
 }
 
+/// What parsing one output field of a `$group` refuses.
+pub fn accumulator_refusal(field: &str, spec: &Bson) -> Option<(i32, String)> {
+    let refused = parse_accumulator(field, spec).err()?;
+    refused.as_mongo().map(|(code, m)| (code, m.to_string()))
+}
+
+/// mongod's optimizer rewrites a `$group`'s `$firstN` / `$lastN` whose `n` is
+/// 1 into `$first` / `$last`, and that one reads a literal array as an
+/// argument list: 40237 under "Failed to optimize pipeline" (measured 8.2.11,
+/// 2026-12-27, RM-10048). A literal `n` (a number or `$literal`) rewrites
+/// before the input is folded, so any array input fails; an `n` that only
+/// folds to 1 (`{$add: [0, 1]}`) rewrites after, so an array of constants has
+/// become a constant by then and passes, and only one that reads a field
+/// (`["$x"]`) fails. `{$literal: [..]}` is not an array and passes either way.
+fn first_last_n_of_one(op: &str, d: &bson::Document) -> R<()> {
+    if !matches!(op, "$firstN" | "$lastN") {
+        return Ok(());
+    }
+    let (Some(n), Some(Bson::Array(_))) = (d.get("n"), d.get("input")) else {
+        return Ok(());
+    };
+    let is_one = |v: &Bson| match v {
+        Bson::Int32(i) => *i == 1,
+        Bson::Int64(i) => *i == 1,
+        Bson::Double(f) => *f == 1.0,
+        _ => false,
+    };
+    let literal = match n {
+        Bson::Document(l) if l.len() == 1 => l.get("$literal").is_some_and(is_one),
+        other => is_one(other),
+    };
+    let rewritten = literal
+        || (matches!(n, Bson::Document(_))
+            && crate::expr_rewrite::folded_value(n)
+                .as_ref()
+                .is_some_and(is_one)
+            && !crate::expr_rewrite::folds_to_constant(&d["input"]));
+    if !rewritten {
+        return Ok(());
+    }
+    let first = if op == "$firstN" { "$first" } else { "$last" };
+    Err(parse_error(
+        40237,
+        format!(
+            "Failed to optimize pipeline :: caused by :: The {first} accumulator is a unary operator"
+        ),
+    ))
+}
+
 /// Each accumulator's own parser: what its argument must look like.
 fn check_accumulator_argument(op: &str, arg: &Bson) -> R<()> {
     let spec = |code: i32| {
@@ -2517,6 +2566,7 @@ fn check_accumulator_argument(op: &str, arg: &Bson) -> R<()> {
             if !d.contains_key("input") {
                 return Err(parse_error(5787907, "Missing value for 'input'"));
             }
+            first_last_n_of_one(op, d)?;
         }
         // `accumulatorNParseArgs` and the sort pattern it builds.
         "$top" | "$bottom" | "$topN" | "$bottomN" => {

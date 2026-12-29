@@ -208,9 +208,9 @@ fn double(v: Option<f64>) -> Bson {
 fn variance(name: &str, s: &[f64]) -> Bson {
     let (n, sx, sxx) = (s[0], s[1], s[2]);
     double(match name {
-        "float8_avg" => (n != 0.0).then(|| sx / n),
-        "float8_var_pop" => (n != 0.0).then(|| sxx / n),
-        "float8_var_samp" => (n > 1.0).then(|| sxx / (n - 1.0)),
+        "float8_avg" => (n != 0.0).then_some(sx / n),
+        "float8_var_pop" => (n != 0.0).then_some(sxx / n),
+        "float8_var_samp" => (n > 1.0).then_some(sxx / (n - 1.0)),
         "float8_stddev_pop" => (n != 0.0).then(|| (sxx / n).sqrt()),
         _ => (n > 1.0).then(|| (sxx / (n - 1.0)).sqrt()),
     })
@@ -229,13 +229,13 @@ fn regression(name: &str, s: &[f64]) -> Bson {
         "float8_regr_avgx" => Some(sx / n),
         "float8_regr_avgy" => Some(sy / n),
         "float8_covar_pop" => Some(sxy / n),
-        "float8_covar_samp" => (n >= 2.0).then(|| sxy / (n - 1.0)),
+        "float8_covar_samp" => (n >= 2.0).then_some(sxy / (n - 1.0)),
         "float8_corr" => (sxx != 0.0 && syy != 0.0).then(|| sxy / (sxx * syy).sqrt()),
         "float8_regr_r2" if sxx == 0.0 => None,
         "float8_regr_r2" if syy == 0.0 => Some(1.0),
         "float8_regr_r2" => Some((sxy * sxy) / (sxx * syy)),
-        "float8_regr_slope" => (sxx != 0.0).then(|| sxy / sxx),
-        _ => (sxx != 0.0).then(|| (sy - sx * sxy / sxx) / n),
+        "float8_regr_slope" => (sxx != 0.0).then_some(sxy / sxx),
+        _ => (sxx != 0.0).then_some((sy - sx * sxy / sxx) / n),
     })
 }
 

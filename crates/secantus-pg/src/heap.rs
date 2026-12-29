@@ -659,7 +659,6 @@ fn ddl_command_ids(stmt: &secantus_pgplan::Statement) -> u32 {
         {
             0
         }
-        S::CreateView { .. } => 2,
         _ if counts_its_steps(stmt) => 0,
         _ => 1,
     }
@@ -682,6 +681,12 @@ pub(crate) fn counts_its_steps(stmt: &secantus_pgplan::Statement) -> bool {
             | S::DropMatView { .. }
             | S::DropSequence { .. }
             | S::DropIndex { .. }
+            | S::AlterTable { .. }
+            | S::CreateView(_)
+            | S::RefreshMatView {
+                concurrent: false,
+                ..
+            }
     )
 }
 
@@ -1828,6 +1833,7 @@ pub(crate) fn in_ctid_order(mut rows: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 /// streamed scan's bounded-memory sort.
 pub(crate) fn ctid_order_key() -> secantus_pgplan::OrderKey {
     secantus_pgplan::OrderKey {
+        junk: false,
         field: "__sys_ctid".to_string(),
         ascending: true,
         nulls: secantus_pgplan::Nulls::First,

@@ -784,58 +784,57 @@ _ANALYSED_TABLE_JOIN = (
 )
 
 
+@pytest.mark.backlog_fixed("RP-2056")
+def test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced(rust_pg: Any) -> None:
+    """Every node printed zeros, and the table's side was outer: the CTE's
+    Sort by keys both ways (`b desc, a`) was unpriced, and the join with
+    it. Priced since PR 17 of the planner port (RP-2056 in part)."""
+    assert _plan(rust_pg, "explain " + _ANALYSED_TABLE_JOIN) == [
+        "Hash Join  (cost=94.83..128.58 rows=1000 width=7)",
+        "  Hash Cond: (x.a = e.a)",
+        "  CTE c",
+        "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+        "          Sort Key: k.b DESC, k.a",
+        "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+        "  ->  CTE Scan on c x  (cost=0.00..20.00 rows=1000 width=4)",
+        "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+        "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
+    ]
+
+
 @pytest.mark.backlog("RP-2056")
-@pytest.mark.parametrize(
-    ("query", "expected"),
-    [
-        (
-            "explain " + _ANALYSED_TABLE_JOIN,
-            [
-                "Hash Join  (cost=94.83..128.58 rows=1000 width=7)",
-                "  Hash Cond: (x.a = e.a)",
-                "  CTE c",
-                "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
-                "          Sort Key: k.b DESC, k.a",
-                "          ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
-                "  ->  CTE Scan on c x  (cost=0.00..20.00 rows=1000 width=4)",
-                "  ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
-                "        ->  Seq Scan on e  (cost=0.00..15.00 rows=1000 width=7)",
-            ],
-        ),
-        # Under an ORDER BY of the table's column (seen while working
-        # RP-1737): the CTE Scan is hashed here.
-        (
-            "explain with c as materialized (select * from k order by b) select * from k, c "
-            "where k.a = c.a order by k.b",
-            [
-                "Sort  (cost=167.29..169.79 rows=1000 width=43)",
-                "  Sort Key: k.b",
-                "  CTE c",
-                "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
-                "          Sort Key: k_1.b",
-                "          ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=7)",
-                "  ->  Hash Join  (cost=27.50..50.14 rows=1000 width=43)",
-                "        Hash Cond: (c.a = k.a)",
-                "        ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=36)",
-                "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
-                "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
-            ],
-        ),
-    ],
-)
-def test_a_join_of_a_cte_scan_and_an_analysed_table_is_priced(
-    query: str, expected: list[str], rust_pg: Any
+def test_a_sort_over_a_join_of_a_cte_scan_and_an_analysed_table_is_priced(
+    rust_pg: Any,
 ) -> None:
-    """Every node prints zeros, and the table's side is outer (RP-2056)."""
-    assert _plan(rust_pg, query) == expected
+    """Under an ORDER BY of the table's column (seen while working
+    RP-1737), the Sort and the join print zeros, and the CTE Scan is
+    hashed here (RP-2056)."""
+    query = (
+        "explain with c as materialized (select * from k order by b) select * from k, c "
+        "where k.a = c.a order by k.b"
+    )
+    assert _plan(rust_pg, query) == [
+        "Sort  (cost=167.29..169.79 rows=1000 width=43)",
+        "  Sort Key: k.b",
+        "  CTE c",
+        "    ->  Sort  (cost=64.83..67.33 rows=1000 width=7)",
+        "          Sort Key: k_1.b",
+        "          ->  Seq Scan on k k_1  (cost=0.00..15.00 rows=1000 width=7)",
+        "  ->  Hash Join  (cost=27.50..50.14 rows=1000 width=43)",
+        "        Hash Cond: (c.a = k.a)",
+        "        ->  CTE Scan on c  (cost=0.00..20.00 rows=1000 width=36)",
+        "        ->  Hash  (cost=15.00..15.00 rows=1000 width=7)",
+        "              ->  Seq Scan on k  (cost=0.00..15.00 rows=1000 width=7)",
+    ]
 
 
-@pytest.mark.backlog("RP-2056")
+@pytest.mark.backlog_fixed("RP-2056")
 def test_a_join_of_a_cte_scan_and_an_analysed_table_returns_the_plans_rows(
     rust_pg: Any,
 ) -> None:
-    """The rows come in `e`'s order, 1, 2, 3 (RP-2056); PostgreSQL's CTE
-    Scan is outer, so they come in the CTE's, `b` descending."""
+    """PostgreSQL's CTE Scan is outer, so the rows come in the CTE's
+    order, `b` descending. They came in `e`'s, 1, 2, 3, until the join was
+    priced (PR 17 of the planner port, RP-2056 in part)."""
     rows = _rows(rust_pg, _ANALYSED_TABLE_JOIN)
     assert [r[0] for r in rows] == sorted(range(1, 1001), key=lambda a: (-(a % 10), a))
 

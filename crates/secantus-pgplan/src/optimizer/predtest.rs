@@ -431,9 +431,76 @@ pub fn implied_by(pred: &str, clauses: &[String]) -> bool {
     !atoms.is_empty() && implied_recurse(pred, &atoms, &ors)
 }
 
+/// `operator_predicate_proof` for implication over one expression and two
+/// constants: knowing `x clause_op c1`, does `x pred_op c2` hold, where
+/// `ordering` is `c2`'s order against `c1` under the operators' family
+/// (`BT_implic_table`'s `c2 test_op c1`)? False where either symbol is no
+/// B-tree comparison or the table has no test for the pair (an inequality
+/// never implies an equality). The executor's storage filter asks this of
+/// a partial index's predicate (RP-1949).
+pub fn constants_imply(clause_op: &str, pred_op: &str, ordering: Ordering) -> bool {
+    let (Some(c), Some(p)) = (Strategy::of(clause_op), Strategy::of(pred_op)) else {
+        return false;
+    };
+    BT_IMPLIC[c as usize][p as usize].is_some_and(|test| test.holds(ordering))
+}
+
+/// The column a printed qual compares with a constant and the operator,
+/// the column on its left (`(b <> 'v2'::text)` is `b <>`, `(600 < a)` is
+/// `a >`), over a B-tree comparison operator; `None` for any other shape,
+/// or a constant this proof does not read.
+pub fn compared_column(text: &str) -> Option<(String, &'static str)> {
+    let symbol = |s: Strategy| match s {
+        LT => "<",
+        LE => "<=",
+        EQ => "=",
+        GE => ">=",
+        GT => ">",
+        NE => "<>",
+    };
+    match atom(text)? {
+        (Operand::Column(c), op, Operand::Const(_)) => Some((c, symbol(op))),
+        (Operand::Const(_), op, Operand::Column(c)) => Some((c, symbol(op.commuted()))),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::implied_by;
+    use super::{compared_column, constants_imply, implied_by};
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    #[test]
+    fn two_constants_imply_by_the_table() {
+        // `x > 600` implies `x > 500`: 500 is less than 600.
+        assert!(constants_imply(">", ">", Less));
+        assert!(constants_imply(">", ">", Equal));
+        assert!(!constants_imply(">", ">", Greater));
+        assert!(constants_imply(">=", ">", Less));
+        assert!(!constants_imply(">=", ">", Equal));
+        // `x = 'v1'` implies `x <> 'v2'`, not `x <> 'v1'`.
+        assert!(constants_imply("=", "<>", Greater));
+        assert!(!constants_imply("=", "<>", Equal));
+        assert!(constants_imply("<", "<>", Equal));
+        assert!(!constants_imply("<=", "<>", Equal));
+        assert!(constants_imply("<>", "<>", Equal));
+        for op in ["<", "<=", ">", ">=", "<>"] {
+            assert!(!constants_imply(op, "=", Equal), "{op}");
+        }
+        assert!(!constants_imply("<", ">", Less));
+        assert!(!constants_imply("~~", "=", Equal));
+    }
+
+    #[test]
+    fn a_compared_column_is_read_from_either_side() {
+        let read = |t: &str| compared_column(t).map(|(c, op)| format!("{c} {op}"));
+        assert_eq!(read("(b <> 'v2'::text)").as_deref(), Some("b <>"));
+        assert_eq!(read("(600 < a)").as_deref(), Some("a >"));
+        assert_eq!(read("(a >= 600)").as_deref(), Some("a >="));
+        assert_eq!(compared_column("(lower(b) = 'v1'::text)"), None);
+        assert_eq!(compared_column("(a = b)"), None);
+        assert_eq!(compared_column("(b ~~ 'v%'::text)"), None);
+    }
 
     fn proves(clauses: &[&str], pred: &str) -> bool {
         let clauses: Vec<String> = clauses.iter().map(|c| c.to_string()).collect();

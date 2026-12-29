@@ -150,6 +150,9 @@ struct Rte {
     printed: Vec<String>,
     /// `colinfo->printaliases`.
     print_aliases: bool,
+    /// Each column's declared collation, where the relation is a planned
+    /// one's ([`def_rte`]); empty for the other kinds.
+    collations: Vec<Option<String>>,
     join: Option<Box<JoinRte>>,
     /// A JOIN ... USING's `AS alias`: the JOIN's index in the level. It
     /// names the JOIN's merged columns only.
@@ -241,9 +244,15 @@ pub struct Catalog<'a> {
     pub functions: &'a dyn Fn(&str) -> Vec<crate::UserFn>,
 }
 
-/// A [`Catalog`] with no user functions.
-pub fn no_functions(_: &str) -> Vec<crate::UserFn> {
-    Vec::new()
+/// The user functions named `name` the statement being planned was
+/// installed with (`set_user_functions`): EXPLAIN, `pg_get_expr` and the
+/// other deparsers read the session's `pg_proc`, as PostgreSQL's
+/// `get_func_expr` does (RP-1970). None outside a statement.
+pub fn installed_functions(name: &str) -> Vec<crate::UserFn> {
+    crate::correlated::user_functions()
+        .into_iter()
+        .filter(|u| u.name == name)
+        .collect()
 }
 
 struct Printer<'a> {
@@ -261,6 +270,10 @@ struct Printer<'a> {
     col_names_visible: bool,
     /// PRETTYFLAG_PAREN: parentheses only where precedence needs them.
     pretty: bool,
+    /// `PRETTYFLAG_INDENT`: each clause keyword on a line of its own,
+    /// indented. Set for `pg_get_viewdef` and `pg_get_expr` (pretty or
+    /// not); EXPLAIN deparses with no flags at all (RP-1946).
+    pretty_indent: bool,
     /// `pg_get_expr` over one relation: columns print bare.
     unqualified: bool,
     /// A scan's own relation, whose columns its quals print bare while
@@ -584,8 +597,64 @@ fn jsonb_operator(op: &str, r: &str) -> Option<(&'static str, &'static str)> {
         ("?", _) => ("text", "bool"),
         ("?|" | "?&", _) => ("text[]", "bool"),
         ("@>" | "<@", _) => ("jsonb", "bool"),
+        ("@?" | "@@", _) => ("jsonpath", "bool"),
         _ => return None,
     })
+}
+
+/// A text-search operator of PostgreSQL 15's `pg_operator`
+/// (`pg_binary_operators.tsv`) over operands of types `l` and `r`
+/// (`unknown` for an untyped literal): the input types it takes and its
+/// result type. The candidates are the operator's rows over `tsvector` or
+/// `tsquery`, and `text @@ text` (`ts_match_tt`); `@@@` has none over text
+/// (`text @@@ tsquery` is 42883 on 15.20). An exact match wins; else an
+/// untyped literal takes the one candidate the other side's type leaves,
+/// a string-category one preferred (`oper_select_candidate`,
+/// `func_select_candidate`). `None` where neither operand is a
+/// text-search type.
+fn text_search_operator(
+    op: &str,
+    l: &str,
+    r: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let ts = |t: &str| matches!(t, "tsvector" | "tsquery");
+    let ops: Vec<(&'static str, &'static str, &'static str)> =
+        crate::funcsig::binary_operator_rows(op)
+            .iter()
+            .filter(|(a, b, _)| ts(a) || ts(b) || (op == "@@" && a == "text" && b == "text"))
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+    // A string type coerces to text implicitly; `text @@ text` is a
+    // text-search match too.
+    let string = |t: &str| matches!(t, "text" | "varchar" | "bpchar" | "name");
+    let matching = ops.iter().any(|o| o.0 == "text" && o.1 == "text")
+        && (string(l) || string(r))
+        && (string(l) || l == "unknown")
+        && (string(r) || r == "unknown");
+    if !ts(l) && !ts(r) && !matching {
+        return None;
+    }
+    let (l, r) = (
+        if string(l) { "text" } else { l },
+        if string(r) { "text" } else { r },
+    );
+    if let Some(o) = ops.iter().find(|o| o.0 == l && o.1 == r) {
+        return Some(*o);
+    }
+    let pick = |c: Vec<&(&'static str, &'static str, &'static str)>, left: bool| {
+        let o = match c.as_slice() {
+            [one] => *one,
+            many => *many
+                .iter()
+                .find(|o| (if left { o.0 } else { o.1 }) == "text")?,
+        };
+        Some(*o)
+    };
+    match (l, r) {
+        ("unknown", _) => pick(ops.iter().filter(|o| o.1 == r).collect(), true),
+        (_, "unknown") => pick(ops.iter().filter(|o| o.0 == l).collect(), false),
+        _ => None,
+    }
 }
 
 /// The built-ins taking `VARIADIC "any"`, by result type: each argument is
@@ -628,6 +697,7 @@ impl<'a> Printer<'a> {
             depth: 0,
             col_names_visible: true,
             pretty: false,
+            pretty_indent: true,
             unqualified: false,
             bare_rel: None,
             merged: Vec::new(),
@@ -684,6 +754,13 @@ impl<'a> Printer<'a> {
 
     /// ruleutils' `appendContextKeyword` under PRETTYFLAG_INDENT.
     fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+        // `appendContextKeyword` without `PRETTYFLAG_INDENT` (EXPLAIN's
+        // `deparse_expression`, `prettyFlags` 0): the keyword as written,
+        // on the line (RP-1946).
+        if !self.pretty_indent {
+            self.buf.push_str(s);
+            return;
+        }
         self.indent += before;
         self.remove_trailing_spaces();
         self.buf.push('\n');
@@ -731,6 +808,87 @@ impl<'a> Printer<'a> {
             |c| c.trim_matches('"').to_string(),
         );
         Some((ty.to_string(), collation))
+    }
+
+    /// A COLLATE as the planner holds it (RP-1971): `eval_const_expressions`
+    /// folds a CollateExpr over a constant into the Const's
+    /// `constcollid`, which `get_const_expr` prints after it when it is not
+    /// the type's own (`'v3'::text COLLATE "C"`), drops one whose
+    /// collation its argument already has, and makes any other a
+    /// RelabelType, shown where implicit coercions are (an operator's or a
+    /// function's argument: `(b)::text`), the argument bare elsewhere.
+    fn planned_collate(
+        &mut self,
+        c: &pg_query::protobuf::CollateClause,
+        want: &str,
+        parent: Parent<'_>,
+        show_implicit: bool,
+    ) -> Option<()> {
+        let name = crate::collation::clause_name(c);
+        let arg = c.arg.as_deref()?;
+        if folded_constant(arg) {
+            self.child(arg, want, parent)?;
+            if name != "default" {
+                self.buf.push_str(" COLLATE ");
+                self.buf.push_str(&crate::scalar::quote_identifier(&name));
+            }
+            return Some(());
+        }
+        let own = self.typ(arg)?;
+        let ty = if want.is_empty() {
+            own
+        } else {
+            want.to_string()
+        };
+        if !show_implicit || self.expr_collation(arg).as_deref() == Some(name.as_str()) {
+            return self.child(arg, want, parent);
+        }
+        // `get_coercion_expr`, its argument parenthesised as no pretty
+        // printing leaves out.
+        self.buf.push('(');
+        self.expr(arg)?;
+        self.buf.push_str(&format!(")::{}", display_type(&ty)));
+        Some(())
+    }
+
+    /// The collation `assign_collations_walker` derives for `n`: a
+    /// column's declared one (`default` without), a COLLATE's, and over an
+    /// expression the one non-default collation its inputs carry, the
+    /// database's `default` yielding to any other. `None` where two
+    /// differ (indeterminate).
+    fn expr_collation(&self, n: &Node) -> Option<String> {
+        let merge = |ns: &mut dyn Iterator<Item = &Node>| -> Option<String> {
+            let mut found: Option<String> = None;
+            for x in ns {
+                let c = self.expr_collation(x)?;
+                if c == "default" {
+                    continue;
+                }
+                match &found {
+                    Some(f) if *f != c => return None,
+                    _ => found = Some(c),
+                }
+            }
+            Some(found.unwrap_or_else(|| "default".to_string()))
+        };
+        match n.node.as_ref()? {
+            N::ColumnRef(c) => {
+                let (scope, rte, col) = self.lookup_entry(&names(&c.fields))?;
+                let r = self.scopes.get(scope)?.get(rte)?;
+                if let Some(coll) = r.collations.get(col) {
+                    return Some(coll.clone().unwrap_or_else(|| "default".to_string()));
+                }
+                Some(
+                    self.column_ref_collation(n)
+                        .map_or_else(|| "default".to_string(), |x| x.1),
+                )
+            }
+            N::CollateClause(c) => Some(crate::collation::clause_name(c)),
+            N::TypeCast(t) => self.expr_collation(t.arg.as_deref()?),
+            N::AExpr(e) => merge(&mut e.lexpr.as_deref().into_iter().chain(e.rexpr.as_deref())),
+            N::FuncCall(f) => merge(&mut f.args.iter()),
+            _ => Some("default".to_string()),
+        }
     }
 
     /// A relation's columns: a table, a view (its own output), a CTE.
@@ -980,6 +1138,12 @@ impl<'a> Printer<'a> {
                 match kind {
                     AExprKind::AexprOp => {
                         let op = crate::operator_name(e).ok()?.to_string();
+                        if let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) {
+                            let (l, r) = (self.typ(l)?, self.typ(r)?);
+                            if let Some((_, _, result)) = text_search_operator(&op, &l, &r) {
+                                return Some(result.into());
+                            }
+                        }
                         if matches!(
                             op.as_str(),
                             "=" | "<>"
@@ -1508,7 +1672,9 @@ impl<'a> Printer<'a> {
             // (PostgreSQL 12+): a name meeting text, or varchar-as-text,
             // stays a name.
             let keep = |t: &str| t == "text" || t == "name";
-            let text_side = |t: &str| matches!(t, "text" | "varchar");
+            // A `char(n)` meets a name through them too, cast to `text`
+            // (`(c)::text >= 'x'::name`, RP-1586).
+            let text_side = |t: &str| matches!(t, "text" | "varchar" | "bpchar");
             // `varchar` meets `char(n)` through `bpchareq`, the varchar
             // side relabelled to `bpchar` (PostgreSQL 15.19, RP-738).
             if l == "varchar" && r == "bpchar" {
@@ -1575,12 +1741,24 @@ impl<'a> Printer<'a> {
 
     /// `get_rule_expr_paren`: `n` inside `parent`, coerced to `want`.
     fn child(&mut self, n: &Node, want: &str, parent: Parent<'_>) -> Option<()> {
+        // A planned COLLATE is no CollateExpr (RP-1971).
+        if self.fold_consts {
+            if let Some(N::CollateClause(c)) = n.node.as_ref() {
+                return self.planned_collate(c, want, parent, true);
+            }
+        }
         // Integer arithmetic over constants is folded by
         // `eval_const_expressions` into one constant (`e.a + 2 * 3` plans
         // as `e.a + 6`), and so is its coercion to the operator's type
         // (RP-1391).
         if self.fold_consts {
             if let Some(text) = self.folded_int_text(n, want) {
+                self.buf.push_str(&text);
+                return Some(());
+            }
+            // So is any other operator of the folded types over constants
+            // (`1.5 * 2` is `3.0`, `'v' || '1'` is `'v1'::text`, RP-1937).
+            if let Some(text) = self.folded_op_text(n, want) {
                 self.buf.push_str(&text);
                 return Some(());
             }
@@ -1625,6 +1803,23 @@ impl<'a> Printer<'a> {
                             self.buf.push_str(&format!("'{}'::oid", i.ival));
                             return Some(());
                         }
+                    }
+                }
+                // A cast constant coerced to its operator's type is one
+                // constant of that type, the coercion folded with the cast
+                // (`c >= 'x19'::varchar` over a `char(5)` is `c >=
+                // 'x19'::bpchar`, PostgreSQL 15.20).
+                if self.fold_consts && matches!(n.node.as_ref(), Some(N::TypeCast(_))) {
+                    let coerced = Node {
+                        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                            arg: Some(Box::new(n.clone())),
+                            type_name: Some(crate::type_name_node(want)),
+                            location: -1,
+                        }))),
+                    };
+                    let label = crate::scalar::format_type_text_public(want, Some(-1));
+                    if self.folded_const_cast(&coerced, want, -1, &label)? {
+                        return Some(());
                     }
                 }
                 // A constant coerced to its operator's type is folded by
@@ -1822,6 +2017,17 @@ impl<'a> Printer<'a> {
                                 display_type(t)
                             ));
                         }
+                        // A text-search constant prints as `tsqueryout` /
+                        // `tsvectorout` give it, quoted again (`'a'::tsquery`
+                        // is `'''a'''::tsquery`, RP-1781).
+                        "tsquery" | "tsvector" => {
+                            let v = crate::cast_value(bson::Bson::String(lit.clone()), t).ok()?;
+                            let bson::Bson::String(text) = v else {
+                                return None;
+                            };
+                            self.buf
+                                .push_str(&format!("{}::{t}", simple_quote_literal(&text)));
+                        }
                         // An interval constant prints as interval's output.
                         "interval" => {
                             let v = crate::cast_value(bson::Bson::String(lit.clone()), "interval")
@@ -1851,6 +2057,15 @@ impl<'a> Printer<'a> {
                             self.buf.push_str(&format!(
                                 "{}::jsonb",
                                 simple_quote_literal(&crate::json::render_jsonb(&v))
+                            ));
+                        }
+                        // And a jsonpath one as `jsonpath_out`'s
+                        // (`'$."a"?(@ > 5)'::jsonpath`).
+                        "jsonpath" => {
+                            let p = crate::jsonpath::parse(&lit).ok()?;
+                            self.buf.push_str(&format!(
+                                "{}::jsonpath",
+                                simple_quote_literal(&crate::jsonpath::render(&p))
                             ));
                         }
                         _ => self.buf.push_str(&format!(
@@ -1895,6 +2110,120 @@ impl<'a> Printer<'a> {
         } else {
             format!("'{text}'::{}", display_type(t))
         })
+    }
+
+    /// The constant an operator tree over constants folds to
+    /// ([`crate::int_fold::folded_const_op`]), coerced to `want` (its own
+    /// type when empty), as `get_const_expr` prints a Const of that type:
+    /// an `integer` bare unless negative, a `numeric` bare where it reads
+    /// as a float and is not negative, a `boolean` as `true` / `false`,
+    /// anything else quoted and labelled (`'v1'::text`, `'3'::double
+    /// precision`).
+    fn folded_op_text(&mut self, n: &Node, want: &str) -> Option<String> {
+        let v = crate::int_fold::folded_const_op(n)?;
+        let own = self.typ(n)?;
+        let t = if want.is_empty() {
+            own.clone()
+        } else {
+            want.to_string()
+        };
+        let v = if t == own {
+            v
+        } else {
+            crate::cast_value(v, &t).ok()?
+        };
+        if matches!(v, bson::Bson::Null) {
+            return None;
+        }
+        let text = match &v {
+            bson::Bson::String(s) => s.clone(),
+            v => crate::typeout::iso_output_text(v, &t),
+        };
+        let bare = match t.as_str() {
+            "int4" => !text.starts_with('-'),
+            "numeric" => {
+                text.starts_with(|c: char| c.is_ascii_digit()) && text.contains(['.', 'e', 'E'])
+            }
+            "bool" => return Some(text),
+            _ => false,
+        };
+        Some(if bare {
+            text
+        } else {
+            format!("{}::{}", simple_quote_literal(&text), display_type(&t))
+        })
+    }
+
+    /// A chain of casts over a literal as the one constant
+    /// `eval_const_expressions` folds it to, the last cast's modifier
+    /// applied (`coerce_type_typmod`, explicit: a `char(n)` truncated and
+    /// padded, a `numeric(p,s)` rounded), printed as `get_const_expr`
+    /// prints a Const of the last cast's type and modifier: `'x19
+    /// '::character(5)` for `'x19'::char(5)`, `'x1'::bpchar` for
+    /// `'x19'::varchar(2)::bpchar`, `1.2::numeric(5,1)` (PostgreSQL 15.20).
+    /// False for a shape it leaves to the other cases: a single cast with
+    /// no modifier, which they already fold, or a type outside the strings
+    /// and numbers.
+    fn folded_const_cast(
+        &mut self,
+        n: &Node,
+        target: &str,
+        typmod: i32,
+        label: &str,
+    ) -> Option<bool> {
+        const FOLDED: &[&str] = &[
+            "bpchar", "varchar", "text", "name", "numeric", "int2", "int4", "int8",
+        ];
+        if !self.fold_consts || !FOLDED.contains(&target) {
+            return Some(false);
+        }
+        let mut depth = 0;
+        let mut leaf = n;
+        while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
+            let tn = tc.type_name.as_ref()?;
+            if !FOLDED.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+                return Some(false);
+            }
+            depth += 1;
+            leaf = tc.arg.as_deref()?;
+        }
+        let Some(N::AConst(c)) = leaf.node.as_ref() else {
+            return Some(false);
+        };
+        if c.isnull || (depth < 2 && typmod < 0) {
+            return Some(false);
+        }
+        let Ok(value) = crate::const_value(n, &[]) else {
+            return Some(false);
+        };
+        let text = match value {
+            bson::Bson::String(s) => s,
+            bson::Bson::Int32(v) => v.to_string(),
+            bson::Bson::Int64(v) => v.to_string(),
+            v @ bson::Bson::Decimal128(_) => match crate::cast_value(v, "text") {
+                Ok(bson::Bson::String(s)) => s,
+                _ => return Some(false),
+            },
+            _ => return Some(false),
+        };
+        match target {
+            "int4" => self.const_number(&text, target),
+            // `get_const_expr`: a numeric reading as a float is written
+            // bare, and labelled where it carries a modifier.
+            "numeric"
+                if text.starts_with(|c: char| c.is_ascii_digit())
+                    && text.contains(['.', 'e', 'E']) =>
+            {
+                self.buf.push_str(&text);
+                if typmod >= 0 {
+                    self.buf.push_str(&format!("::{label}"));
+                }
+            }
+            _ => self
+                .buf
+                .push_str(&format!("{}::{label}", simple_quote_literal(&text))),
+        }
+        Some(true)
     }
 
     fn const_number(&mut self, text: &str, t: &str) {
@@ -2011,6 +2340,52 @@ impl<'a> Printer<'a> {
                     self.buf.push_str(&format!("::{label}"));
                     return Some(());
                 }
+                if self.folded_const_cast(n, &target, typmod, &label)? {
+                    return Some(());
+                }
+                // A row of constants cast to a composite is the Const of
+                // that type `eval_const_expressions` folds it to
+                // (`'(1,x)'::w`, RP-1961).
+                if let Some(N::RowExpr(r)) = arg.node.as_ref() {
+                    if let Some(Some(text)) = self.folded_record(r) {
+                        self.buf
+                            .push_str(&format!("{}::{label}", simple_quote_literal(&text)));
+                        return Some(());
+                    }
+                    // A RowExpr of an explicit cast prints its type after
+                    // it, unparenthesised (`get_rule_expr`'s
+                    // `COERCE_EXPLICIT_CAST`): `ROW(a, b)::w`.
+                    if target != "record" {
+                        // `coerce_record_to_complex` coerces each field
+                        // to its column's type: an untyped literal is a
+                        // Const of it (`ROW(1, 'x'::text)::w`).
+                        let fields = crate::user_composite_fields(&target)
+                            .filter(|f| f.len() == r.args.len());
+                        match fields {
+                            Some(fields) => {
+                                self.buf.push_str("ROW(");
+                                for (i, (x, (_, ty))) in r.args.iter().zip(&fields).enumerate() {
+                                    if i > 0 {
+                                        self.buf.push_str(", ");
+                                    }
+                                    let untyped = matches!(
+                                        x.node.as_ref(),
+                                        Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_)))
+                                    );
+                                    if untyped {
+                                        self.const_as(x, ty)?;
+                                    } else {
+                                        self.expr(x)?;
+                                    }
+                                }
+                                self.buf.push(')');
+                            }
+                            None => self.expr(arg)?,
+                        }
+                        self.buf.push_str(&format!("::{label}"));
+                        return Some(());
+                    }
+                }
                 if own == "unknown" {
                     // The parser folds a literal into a constant of the
                     // target type.
@@ -2064,6 +2439,21 @@ impl<'a> Printer<'a> {
                             _ => self
                                 .buf
                                 .push_str(&format!("{}::{label}", simple_quote_literal(&text))),
+                        }
+                        return Some(());
+                    }
+                }
+                // `get_coercion_expr`: a constant already of the cast's
+                // type, unmodified, prints bare under its length coercion,
+                // `1.234::numeric(5,1)` (PostgreSQL 15.20).
+                if let Some(N::AConst(c)) = arg.node.as_ref() {
+                    if let (Some(Val::Fval(f)), "numeric", "numeric") =
+                        (c.val.as_ref(), own.as_str(), target.as_str())
+                    {
+                        if f.fval.starts_with(|c: char| c.is_ascii_digit()) {
+                            self.buf.push_str(&format!("{}::{label}", f.fval));
+                        } else {
+                            self.buf.push_str(&format!("'{}'::{label}", f.fval));
                         }
                         return Some(());
                     }
@@ -2139,6 +2529,9 @@ impl<'a> Printer<'a> {
             // `get_rule_expr`'s CollateExpr: the argument, parenthesised
             // unless simple, then the collation's quoted name, the whole
             // wrapped unless pretty.
+            N::CollateClause(c) if self.fold_consts => {
+                self.planned_collate(c, "", Parent::Direct, false)?;
+            }
             N::CollateClause(c) => {
                 let name = c.collname.last().and_then(|n| match n.node.as_ref() {
                     Some(N::String(s)) => Some(s.sval.clone()),
@@ -2204,6 +2597,33 @@ impl<'a> Printer<'a> {
             }
             N::CaseExpr(c) => self.case_expr(c)?,
             N::SubLink(s) => self.sublink(s)?,
+            // A row: `eval_const_expressions` folds one of constants to a
+            // record Const, which prints as `record_out` gives it
+            // (`'(3,x)'::record`); any other is `ROW(...)`, an untyped
+            // literal in it bare (`get_rule_expr`'s T_RowExpr, RP-1961).
+            N::RowExpr(r) => match self.folded_record(r)? {
+                Some(text) => self
+                    .buf
+                    .push_str(&format!("{}::record", simple_quote_literal(&text))),
+                None => {
+                    self.buf.push_str("ROW(");
+                    for (i, x) in r.args.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        match x.node.as_ref() {
+                            Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_))) => {
+                                let Some(Val::Sval(s)) = c.val.as_ref() else {
+                                    return None;
+                                };
+                                self.buf.push_str(&simple_quote_literal(&s.sval));
+                            }
+                            _ => self.expr(x)?,
+                        }
+                    }
+                    self.buf.push(')');
+                }
+            },
             N::AArrayExpr(a) => {
                 if self.folded_array_const(n)? {
                     return Some(());
@@ -2335,9 +2755,110 @@ impl<'a> Printer<'a> {
         Some(folded_array_values(&a.elements, &elem, typmod).map(|v| (elem, typmod, v)))
     }
 
+    /// A multi-dimensional `ARRAY[...]` of constants, bare or under a
+    /// cast, as the one array constant `eval_const_expressions` folds it
+    /// to (`ExecEvalArrayExpr` over Consts, RP-1817): `ARRAY[[1, 1], [2,
+    /// 2]]` is `'{{1,1},{2,2}}'::integer[]`. Its element type, the cast's
+    /// typmod and `array_out`'s text. `Some(None)` for any other shape:
+    /// a one-dimensional array, a sub-array that is not an `ARRAY[...]`,
+    /// or sub-arrays of different dimensions, which is an error when the
+    /// statement runs ("multidimensional arrays must have array
+    /// expressions with matching dimensions").
+    fn folded_multidim_array(&mut self, n: &Node) -> Option<Option<(String, i32, String)>> {
+        if !self.fold_consts {
+            return Some(None);
+        }
+        let (a, elem, typmod) = match n.node.as_ref() {
+            Some(N::AArrayExpr(a)) => (a, self.typ(n)?.strip_suffix("[]").map(str::to_string), -1),
+            Some(N::TypeCast(tc)) => {
+                let tn = tc.type_name.as_ref()?;
+                let target = base_type(&crate::type_name_of(tn));
+                let Some(N::AArrayExpr(a)) = tc.arg.as_deref().and_then(|x| x.node.as_ref()) else {
+                    return Some(None);
+                };
+                (
+                    a,
+                    target.strip_suffix("[]").map(str::to_string),
+                    crate::declared_typmod_public(tn),
+                )
+            }
+            _ => return Some(None),
+        };
+        let Some(elem) = elem else {
+            return Some(None);
+        };
+        if !multidims(a) || elem.ends_with("[]") {
+            return Some(None);
+        }
+        Some(multidim_text(a, &elem, typmod).map(|(text, _)| (elem, typmod, text)))
+    }
+
+    /// A row of constants as the record Const `eval_const_expressions`
+    /// folds it to, in `record_out`'s form (`(3,"x y")`, a NULL field
+    /// empty): `Some(None)` for a row that reads anything else, `None` for
+    /// a constant whose output is not reproduced here.
+    fn folded_record(&mut self, r: &pg_query::protobuf::RowExpr) -> Option<Option<String>> {
+        // A stored expression (a view, a CHECK, a default) is printed as
+        // parse analysis left it, never folded.
+        if !self.fold_consts {
+            return Some(None);
+        }
+        let mut fields: Vec<Option<String>> = Vec::with_capacity(r.args.len());
+        for x in &r.args {
+            match x.node.as_ref() {
+                Some(N::RowExpr(inner)) => match self.folded_record(inner)? {
+                    Some(text) => fields.push(Some(text)),
+                    None => return Some(None),
+                },
+                Some(N::AConst(c)) if c.isnull || c.val.is_none() => fields.push(None),
+                // An untyped literal stays `unknown`, its text as written.
+                Some(N::AConst(c)) if matches!(c.val, Some(Val::Sval(_))) => {
+                    let Some(Val::Sval(s)) = c.val.as_ref() else {
+                        return None;
+                    };
+                    fields.push(Some(s.sval.clone()));
+                }
+                _ if !folded_constant(x) => return Some(None),
+                _ => {
+                    let ty = self.typ(x)?;
+                    let mut v = folded_array_values(std::slice::from_ref(x), &ty, -1)?;
+                    fields.push(v.pop()?);
+                }
+            }
+        }
+        if fields.is_empty() {
+            return Some(None);
+        }
+        // `record_out`: a field that is empty or holds a quote, a
+        // backslash, a parenthesis, a comma or white space is quoted, its
+        // quotes and backslashes doubled.
+        let field = |f: &Option<String>| match f {
+            None => String::new(),
+            Some(v)
+                if v.is_empty()
+                    || v.chars().any(|c| {
+                        matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_ascii_whitespace()
+                    }) =>
+            {
+                format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\"\""))
+            }
+            Some(v) => v.clone(),
+        };
+        Some(Some(format!(
+            "({})",
+            fields.iter().map(field).collect::<Vec<_>>().join(",")
+        )))
+    }
+
     /// Prints `n` as the array constant [`Self::folded_array`] folds it
     /// to, `'{x1,x2}'::bpchar[]`; false when it does not fold.
     fn folded_array_const(&mut self, n: &Node) -> Option<bool> {
+        if let Some((elem, typmod, text)) = self.folded_multidim_array(n)? {
+            let label = crate::scalar::format_type_text_public(&format!("{elem}[]"), Some(typmod));
+            self.buf
+                .push_str(&format!("'{}'::{label}", text.replace('\'', "''")));
+            return Some(true);
+        }
         let Some((elem, typmod, values)) = self.folded_array(n)? else {
             return Some(false);
         };
@@ -2461,6 +2982,19 @@ impl<'a> Printer<'a> {
                     if lt == "unknown" && is_array(&rt) {
                         return self.binary(l, &rt, &op, r, "");
                     }
+                }
+                // An untyped literal contained in, or containing, a jsonb
+                // is a jsonb (`'{"a": 3}'::jsonb <@ j`).
+                if lt == "unknown" && rt == "jsonb" && matches!(op.as_str(), "@>" | "<@") {
+                    return self.binary(l, "jsonb", &op, r, "");
+                }
+                // A text-search operator: an operand of another type than
+                // its input is coerced to it (`'a'::tsquery` for an untyped
+                // literal, `(c)::text` for a varchar).
+                if let Some((lw, rw, _)) = text_search_operator(&op, &lt, &rt) {
+                    let lw = if lt == lw { "" } else { lw };
+                    let rw = if rt == rw { "" } else { rw };
+                    return self.binary(l, lw, &op, r, rw);
                 }
                 let json_op = match lt.as_str() {
                     "jsonb" => jsonb_operator(&op, &rt),
@@ -2741,7 +3275,8 @@ impl<'a> Printer<'a> {
                 // the operator's right input, and ruleutils shows the
                 // coercion: `= ANY ((ARRAY[u.dd, u.dd])::integer[])`.
                 if let Some(values) = folded {
-                    let label = crate::scalar::format_type_text_public(&format!("{ew}[]"), None);
+                    let label =
+                        crate::scalar::format_type_text_public(&format!("{ew}[]"), Some(-1));
                     self.buf
                         .push_str(&format!("{}::{label}", array_literal(&values)));
                 } else if !ew.is_empty() {
@@ -3861,6 +4396,9 @@ impl<'a> Printer<'a> {
             let Some(N::CaseWhen(cw)) = w.node.as_ref() else {
                 return None;
             };
+            if !self.pretty_indent {
+                self.buf.push(' ');
+            }
             self.keyword("WHEN ", 0, 0, 0);
             let cond = cw.expr.as_deref()?;
             match &arg_type {
@@ -3874,12 +4412,18 @@ impl<'a> Printer<'a> {
             self.buf.push_str(" THEN ");
             self.expr_as(cw.result.as_deref()?, &common)?;
         }
+        if !self.pretty_indent {
+            self.buf.push(' ');
+        }
         self.keyword("ELSE ", 0, 0, 0);
         match c.defresult.as_deref() {
             Some(d) => self.expr_as(d, &common)?,
             None => self
                 .buf
                 .push_str(&format!("NULL::{}", display_type(&common))),
+        }
+        if !self.pretty_indent {
+            self.buf.push(' ');
         }
         self.keyword("END", -PRETTYINDENT_VAR, 0, 0);
         Some(())
@@ -4388,7 +4932,13 @@ impl Printer<'_> {
             }
             N::JoinExpr(j) => return self.collect_join(j, out),
             N::RangeFunction(rf) => {
-                let (_, name, columns) = self.function_item(rf)?;
+                // A function in FROM sees the items before it, as
+                // `transformRangeFunction` lets its arguments name them
+                // (and marks the entry LATERAL when they do).
+                self.scopes.push(out.clone());
+                let item = self.function_item(rf);
+                self.scopes.pop();
+                let (_, name, columns) = item?;
                 let refname = self.unique_refname(&name, out);
                 out.push(Rte {
                     refname,
@@ -4653,13 +5203,24 @@ impl Printer<'_> {
                 .collect::<Vec<_>>()
                 .as_slice(),
         ) {
-            ("generate_series", [a, b] | [a, b, _])
-                if a == b && matches!(*a, "int4" | "int8" | "numeric") =>
-            {
-                if args.len() == 3 && args[2] != args[0] {
-                    return None;
+            // Over integers of different widths the parser picks the
+            // overload every argument promotes to, and coerces the others
+            // to it (`generate_series(1, (c.relnatts)::integer)` for a
+            // `smallint` bound, PostgreSQL 15.20, RP-1711).
+            ("generate_series", [_, _] | [_, _, _]) => {
+                let rank = |t: &str| match t {
+                    "int2" | "int4" => Some(1),
+                    "int8" => Some(2),
+                    "numeric" => Some(3),
+                    _ => None,
+                };
+                let top = args.iter().map(|t| rank(t)).collect::<Option<Vec<u8>>>();
+                match top.and_then(|r| r.into_iter().max()) {
+                    Some(1) => "int4".to_string(),
+                    Some(2) => "int8".to_string(),
+                    Some(_) => "numeric".to_string(),
+                    None => return None,
                 }
-                a.to_string()
             }
             ("unnest", [a]) if is_array(a) => a.trim_end_matches("[]").to_string(),
             ("generate_subscripts", [a, "int4"]) if is_array(a) => "int4".to_string(),
@@ -6591,15 +7152,29 @@ pub fn explain_conjuncts_ranked(
         .iter()
         .map(|p| {
             let p: &Node = p;
-            let text = expr_node_planned(p, def)?;
+            let text = rel_ec_relabelled(p, def, expr_node_planned(p, def)?);
             // A column compared through a call's coercion is no index key.
             let column = qual_column(p).filter(|_| column_coercions(&text, &def_types(def)) == 0);
+            // A COLLATE of the column's own collation, which
+            // `eval_const_expressions` drops: the comparison under it is
+            // the index's (`IndexCollMatchesExprColl`, RP-1807).
+            let column = column.or_else(|| {
+                let Some(N::AExpr(e)) = p.node.as_ref() else {
+                    return None;
+                };
+                let (bare, None) = crate::collated_comparison(e, def)? else {
+                    return None;
+                };
+                qual_column(&Node {
+                    node: Some(N::AExpr(Box::new(bare))),
+                })
+            });
             // An indexed expression compared with a constant: the hidden
             // field of the index keyed on it (`expr_where`), which is that
             // index's key (`match_index_to_operand`).
             let column = column.or_else(|| {
                 let (rewritten, _) = crate::expr_where::rewrite(p, stored)?;
-                qual_column(&rewritten).filter(|f| f.starts_with("__sqlexpr_"))
+                qual_column(&rewritten).filter(|f| crate::expr_where::is_expression_field(f))
             });
             Some((text, column))
         })
@@ -6612,8 +7187,12 @@ pub fn explain_conjuncts_ranked(
                 .map(|(p, (text, _))| qual_cost(p, text, &types))
                 .collect();
             let texts: Vec<&str> = printed.iter().map(|p| p.0.as_str()).collect();
-            let (restrict, order) =
-                qual_permutations(&parts, &texts, &types).unwrap_or_else(|| {
+            // Clauses the equivalence classes derived share their members
+            // by construction (`crate::equivclass`).
+            let parts_ref: Vec<&Node> = parts.iter().map(|p| &**p).collect();
+            let derived = crate::equivclass::conjuncts_modelled(&parts_ref, def);
+            let (restrict, order) = qual_permutations_of(&parts, &texts, &types, derived)
+                .unwrap_or_else(|| {
                     let written: Vec<usize> = (0..printed.len()).collect();
                     (written.clone(), written)
                 });
@@ -6744,7 +7323,10 @@ fn folded_constant(n: &Node) -> bool {
     match n.node.as_ref() {
         Some(N::AConst(_) | N::TypeCast(_) | N::ParamRef(_)) => true,
         Some(N::AArrayExpr(a)) => a.elements.iter().all(folded_constant),
-        Some(N::AExpr(_)) => crate::int_fold::folded_int_op(n).is_some(),
+        Some(N::AExpr(_)) => {
+            crate::int_fold::folded_int_op(n).is_some()
+                || crate::int_fold::folded_const_op(n).is_some()
+        }
         _ => false,
     }
 }
@@ -6791,6 +7373,18 @@ fn qual_permutations(
     texts: &[&str],
     types: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
+    qual_permutations_of(parts, texts, types, false)
+}
+
+/// [`qual_permutations`]; with `derived`, the clauses are the ones
+/// `generate_base_implied_equalities` left (`crate::equivclass`), whose
+/// classes share members by construction rather than merging unmodelled.
+fn qual_permutations_of(
+    parts: &[std::borrow::Cow<'_, Node>],
+    texts: &[&str],
+    types: &dyn Fn(&str) -> Option<String>,
+    derived: bool,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut keyed = Vec::with_capacity(texts.len());
     // Each class member's key, and whether it is a member of an equality
     // with no constant, whose keys hold no location: a class sharing a
@@ -6806,7 +7400,7 @@ fn qual_permutations(
                         || ((no_constant || *other) && without_locations(k) == without_locations(m))
                 })
             };
-            if c.iter().any(shared) {
+            if !derived && c.iter().any(shared) {
                 return None;
             }
             classes.extend(c.iter().map(|m| (m.clone(), no_constant)));
@@ -6939,7 +7533,9 @@ fn qual_cost_and_class(
     let classify = |n: &Node, text: &str| -> Option<(f64, Option<Vec<String>>)> {
         // A coercion of the column that is a function call (not varchar's
         // relabelling to text) costs an operator more.
-        if text.starts_with("((") && !text.contains(")::text ") {
+        if text.starts_with("((")
+            && (!text.contains(")::text ") || column_coercions(text, types) > 0)
+        {
             return priced(n, text);
         }
         (|| match n.node.as_ref()? {
@@ -7020,20 +7616,102 @@ fn column_coercions(text: &str, types: &dyn Fn(&str) -> Option<String>) -> usize
         }
         let rest = &text[i + 3..];
         if rest.starts_with("text") && !b.get(i + 7).is_some_and(|c| c.is_ascii_alphanumeric()) {
-            let ty = types(inner.trim_matches('"'));
-            if ty.is_some_and(|t| {
-                !matches!(
-                    base_type(&t).as_str(),
-                    "text" | "varchar" | "character varying" | "bpchar" | "character" | "name"
-                )
-            }) {
-                count += 2;
-            }
+            // `varchar`'s is a relabelling, free; `bpchar`'s and `name`'s
+            // a call (`rtrim1`, `text(name)`), `procost` 1 (RP-1586);
+            // any other type's its output and `text`'s input.
+            count += match types(inner.trim_matches('"'))
+                .map(|t| base_type(&t))
+                .as_deref()
+            {
+                Some("text" | "varchar" | "character varying") | None => 0,
+                Some("bpchar" | "character" | "name") => 1,
+                Some(_) => 2,
+            };
             continue;
         }
         count += 1;
     }
     count
+}
+
+/// One relation's equality of two of its columns as its equivalence class
+/// leaves it (`canonicalize_ec_expression`), as [`ec_relabelled`] does a
+/// join's: the member whose collation is the default, the other's not, is
+/// relabelled to its own type under the class's collation (`(t)::text =
+/// n` over a text `t` and a name `n`, whose collation is `"C"`; `(b)::
+/// character(3) = bc` over two `char(3)`, one `collate "C"`), measured on
+/// PostgreSQL 15.20. A `varchar` member already prints its cast to text;
+/// two collations neither of them the default conflict.
+fn rel_ec_relabelled(part: &Node, def: &TableDef, text: String) -> String {
+    let Some(N::AExpr(a)) = part.node.as_ref() else {
+        return text;
+    };
+    let equality = a.kind == AExprKind::AexprOp as i32
+        && matches!(a.name.as_slice(),
+            [one] if matches!(one.node.as_ref(), Some(N::String(op)) if op.sval == "="));
+    if !equality {
+        return text;
+    }
+    let member = |n: Option<&Node>| -> Option<(&'static str, String, String)> {
+        let Some(N::ColumnRef(c)) = n?.node.as_ref() else {
+            return None;
+        };
+        let column = def.column(&names(&c.fields).pop()?)?;
+        if column.extra.get_str("domain_type").is_ok() {
+            return None;
+        }
+        let (kind, shown, collation) = match base_type(&column.pg_type).as_str() {
+            "text" => ("text", "text".to_string(), "default"),
+            "bpchar" | "character" => (
+                "bpchar",
+                if column.typmod > 4 {
+                    format!("character({})", column.typmod - 4)
+                } else {
+                    "bpchar".to_string()
+                },
+                "default",
+            ),
+            "name" => ("name", "name".to_string(), "C"),
+            _ => return None,
+        };
+        let collation = crate::collation::column_collation(column).map_or_else(
+            || collation.to_string(),
+            |c| c.trim_matches('"').to_string(),
+        );
+        Some((kind, shown, collation))
+    };
+    let (Some((lk, lt, lc)), Some((rk, rt, rc))) =
+        (member(a.lexpr.as_deref()), member(a.rexpr.as_deref()))
+    else {
+        return text;
+    };
+    let one_class = lk == rk || matches!((lk, rk), ("text", "name") | ("name", "text"));
+    let left = match (lc.as_str(), rc.as_str()) {
+        _ if lc == rc || !one_class => return text,
+        ("default", _) => true,
+        (_, "default") => false,
+        _ => return text,
+    };
+    let (node, shown) = if left {
+        (a.lexpr.as_deref(), lt)
+    } else {
+        (a.rexpr.as_deref(), rt)
+    };
+    let Some(operand) = node.and_then(|n| expr_node_planned(n, def)) else {
+        return text;
+    };
+    let relabelled = format!("({operand})::{shown}");
+    if left {
+        match text.strip_prefix(&format!("({operand} = ")) {
+            Some(rest) => format!("({relabelled} = {rest}"),
+            None => text,
+        }
+    } else {
+        match text.strip_suffix(&format!(" = {operand})")) {
+            Some(rest) => format!("{rest} = {relabelled})"),
+            None => text,
+        }
+    }
 }
 
 /// An inner join's equality as its equivalence class leaves it
@@ -7055,6 +7733,41 @@ fn ec_relabelled(p: &mut Printer<'_>, part: &Node, text: String) -> Option<Strin
     let (Some(l), Some(r)) = (a.lexpr.as_deref(), a.rexpr.as_deref()) else {
         return Some(text);
     };
+    // A COLLATE on one member is the class's collation (RP-1971): the
+    // other member, a column of another, is relabelled to it; the COLLATE's
+    // own member already prints its RelabelType.
+    let collate = |n: &Node| match n.node.as_ref() {
+        Some(N::CollateClause(c)) => Some(crate::collation::clause_name(c)),
+        _ => None,
+    };
+    if let Some((left, class)) = match (collate(l), collate(r)) {
+        (None, Some(c)) => Some((true, c)),
+        (Some(c), None) => Some((false, c)),
+        _ => None,
+    } {
+        let other = if left { l } else { r };
+        let Some((ty, own)) = p.column_ref_collation(other) else {
+            return Some(text);
+        };
+        if own == class {
+            return Some(text);
+        }
+        p.buf.clear();
+        p.expr(other)?;
+        let operand = std::mem::take(&mut p.buf);
+        let relabelled = format!("({operand})::{ty}");
+        return Some(if left {
+            match text.strip_prefix(&format!("({operand} = ")) {
+                Some(rest) => format!("({relabelled} = {rest}"),
+                None => text,
+            }
+        } else {
+            match text.strip_suffix(&format!(" = {operand})")) {
+                Some(rest) => format!("{rest} = {relabelled})"),
+                None => text,
+            }
+        });
+    }
     let (Some((lt, lc)), Some((rt, rc))) = (p.column_ref_collation(l), p.column_ref_collation(r))
     else {
         return Some(text);
@@ -7112,6 +7825,7 @@ pub fn join_conditions_split(
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    p.pretty_indent = false;
     // The statement's CTEs, which a join side's `CTE Scan` reads by
     // their columns (RP-1158).
     p.push_statement_ctes(s)?;
@@ -7272,6 +7986,7 @@ pub fn join_where(s: &pg_query::protobuf::SelectStmt, cat: &Catalog<'_>) -> Opti
     p.legacy_joins = true;
     // EXPLAIN prints the planned clauses, constants folded.
     p.fold_consts = true;
+    p.pretty_indent = false;
     // The statement's CTEs, as [`join_conditions_split`] reads them: a
     // comma join's WHERE over a `CTE Scan` (RP-1330).
     p.push_statement_ctes(s)?;
@@ -7426,6 +8141,7 @@ pub fn join_or_arms(
     let mut p = Printer::new(cat, 0);
     p.legacy_joins = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     if p.push_statement_ctes(s).is_none() {
         return out;
     }
@@ -7889,6 +8605,7 @@ pub fn comma_join_relabelled(
     let mut p = Printer::new(cat, 0);
     p.legacy_joins = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
     p.collect_rtes(&s.from_clause, &mut rtes)?;
@@ -8067,9 +8784,20 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
         let mut item = item;
         if let Some(N::TypeCast(tc)) = item.node.as_ref() {
             let tn = tc.type_name.as_ref()?;
-            if base_type(&crate::type_name_of(tn)) != elem || crate::declared_typmod_public(tn) >= 0
-            {
-                return None;
+            let member = base_type(&crate::type_name_of(tn));
+            if member != elem || crate::declared_typmod_public(tn) >= 0 {
+                // A member cast to another string or integer type is
+                // folded to its constant, then coerced to the array's
+                // element type: `c in ('x19'::varchar, 'x2'::varchar)` over
+                // a `char(5)` is `'{x19,x2}'::bpchar[]`, and `b in
+                // ('3'::smallint, 4)` over an integer `'{3,4}'::integer[]`
+                // (PostgreSQL 15.20).
+                if length.is_some() {
+                    return None;
+                }
+                let folded = folded_cast_member(item, &member)?;
+                out.extend(coerce_folded(vec![folded], &member, elem)?);
+                continue;
             }
             item = tc.arg.as_deref()?;
         }
@@ -8085,6 +8813,9 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
             ("int4" | "int8" | "numeric", Val::Ival(v)) => v.ival.to_string(),
             ("int8", Val::Fval(f)) => f.fval.parse::<i64>().ok()?.to_string(),
             ("numeric", Val::Fval(f)) => numeric_text(&f.fval)?,
+            // A constant `eval_const_expressions` folded, `'3.0'::numeric`
+            // (`a in (1.5 * 2, 3.5)`, RP-1937).
+            ("numeric", Val::Sval(v)) => numeric_text(v.sval.trim())?,
             ("float8", Val::Ival(v)) => float8_text(v.ival.into()),
             ("float8", Val::Fval(f)) => float8_value(&f.fval)?,
             // A string read by the integer types' input functions, which
@@ -8125,16 +8856,49 @@ fn folded_array_values(items: &[Node], elem: &str, typmod: i32) -> Option<Vec<Op
     Some(out)
 }
 
+/// A chain of casts to string or integer types over a non-null string or
+/// integer literal, as the constant of type `ty` it folds to
+/// (`eval_const_expressions`), each cast's modifier applied: `'3'::int2`
+/// is `3`. `None` for any other shape.
+fn folded_cast_member(n: &Node, ty: &str) -> Option<Option<String>> {
+    const FOLDED: &[&str] = &["bpchar", "varchar", "text", "int2", "int4", "int8"];
+    let mut leaf = n;
+    while let Some(N::TypeCast(tc)) = leaf.node.as_ref() {
+        let tn = tc.type_name.as_ref()?;
+        if !FOLDED.contains(&base_type(&crate::type_name_of(tn)).as_str()) {
+            return None;
+        }
+        leaf = tc.arg.as_deref()?;
+    }
+    let Some(N::AConst(c)) = leaf.node.as_ref() else {
+        return None;
+    };
+    if c.isnull || !FOLDED.contains(&ty) || !matches!(c.val, Some(Val::Sval(_) | Val::Ival(_))) {
+        return None;
+    }
+    match crate::const_value(n, &[]).ok()? {
+        bson::Bson::String(s) if matches!(ty, "bpchar" | "varchar" | "text") => Some(Some(s)),
+        bson::Bson::Int32(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
+        bson::Bson::Int64(v) if matches!(ty, "int2" | "int4" | "int8") => Some(Some(v.to_string())),
+        _ => None,
+    }
+}
+
 /// Folded array members of type `from` coerced to `to`, an operator's input
 /// type, as the coercion's constant folds them: the same text for an
-/// integer read as a numeric, a `varchar` relabelled to `text`, and a
-/// `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for a coercion not
-/// reproduced here.
+/// integer read as a wider integer or a numeric, a `varchar` relabelled to
+/// `text`, and a `bpchar`'s trailing blanks dropped (`rtrim1`). `None` for
+/// a coercion not reproduced here.
 fn coerce_folded(values: Vec<Option<String>>, from: &str, to: &str) -> Option<Vec<Option<String>>> {
     let convert = |v: &str| -> Option<String> {
         Some(match (from, to) {
-            ("int2" | "int4" | "int8", "numeric" | "int8") | ("varchar", "text") => v.to_string(),
-            ("bpchar", "text") => v.trim_end_matches(' ').to_string(),
+            _ if from == to => v.to_string(),
+            ("int2" | "int4" | "int8", "numeric" | "int8")
+            | ("int2", "int4")
+            | ("varchar", "text")
+            | ("varchar" | "text", "bpchar") => v.to_string(),
+            // `rtrim1`: a `char(n)` read as a string loses its blanks.
+            ("bpchar", "text" | "varchar") => v.trim_end_matches(' ').to_string(),
             ("int2" | "int4" | "int8" | "numeric", "float8") => float8_value(v)?,
             _ => return None,
         })
@@ -8209,7 +8973,48 @@ fn float8_value(lit: &str) -> Option<String> {
 /// One-dimensional array members as `array_out` prints them, quoted as a
 /// SQL literal: `'{1,2,3}'`, a member quoted when it is empty, `NULL`, or
 /// holds a blank, a brace, a comma, a quote or a backslash.
+/// `array_out`'s text of a multi-dimensional `ARRAY[...]` of constants and
+/// its dimensions: each sub-array an `ARRAY[...]` of the same dimensions as
+/// the others, the innermost folded as a one-dimensional array's members
+/// are. `None` for any other shape.
+fn multidim_text(
+    a: &pg_query::protobuf::AArrayExpr,
+    elem: &str,
+    typmod: i32,
+) -> Option<(String, Vec<usize>)> {
+    if a.elements.is_empty() {
+        return None;
+    }
+    if !multidims(a) {
+        let values = folded_array_values(&a.elements, elem, typmod)?;
+        return Some((array_text(&values), vec![values.len()]));
+    }
+    let mut texts = Vec::with_capacity(a.elements.len());
+    let mut dims: Option<Vec<usize>> = None;
+    for x in &a.elements {
+        let Some(N::AArrayExpr(sub)) = x.node.as_ref() else {
+            return None;
+        };
+        let (text, d) = multidim_text(sub, elem, typmod)?;
+        match &dims {
+            Some(seen) if *seen != d => return None,
+            _ => dims = Some(d),
+        }
+        texts.push(text);
+    }
+    let mut dims = dims?;
+    dims.insert(0, texts.len());
+    Some((format!("{{{}}}", texts.join(",")), dims))
+}
+
 fn array_literal(values: &[Option<String>]) -> String {
+    format!("'{}'", array_text(values).replace('\'', "''"))
+}
+
+/// `array_out`'s text of one dimension's members, a member quoted where
+/// it is empty, `NULL`, or holds a quote, a backslash, a brace, a comma or
+/// white space.
+fn array_text(values: &[Option<String>]) -> String {
     let mut out = String::from("{");
     for (i, v) in values.iter().enumerate() {
         if i > 0 {
@@ -8239,13 +9044,39 @@ fn array_literal(values: &[Option<String>]) -> String {
         }
     }
     out.push('}');
-    format!("'{}'", out.replace('\'', "''"))
+    out
 }
 
 /// An expression over one relation as EXPLAIN prints it, constants
 /// folded: a GROUP BY key's `Group Key` (RP-440).
 pub fn explain_expr(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_planned(n, def)
+}
+
+/// [`explain_expr`] and [`explain_qualified_expr`] of a GROUP BY key: a
+/// COLLATE's RelabelType shows, as `show_grouping_keys` deparses with
+/// `showimplicit` (`(b)::text`, RP-1971).
+pub fn explain_group_key(n: &Node, def: &TableDef) -> Option<(String, String)> {
+    let Some(N::CollateClause(c)) = n.node.as_ref() else {
+        return explain_expr(n, def).zip(explain_qualified_expr(n, def));
+    };
+    let one = |unqualified: bool| {
+        let none_lookup = |_: &str| None;
+        let none_views = |_: &str| None;
+        let cat = Catalog {
+            lookup: &none_lookup,
+            view_sql: &none_views,
+            functions: &crate::ruleutils::installed_functions,
+        };
+        let mut p = Printer::new(&cat, 0);
+        p.unqualified = unqualified;
+        p.fold_consts = true;
+        p.pretty_indent = false;
+        p.scopes.push(vec![def_rte(def)]);
+        p.planned_collate(c, "", Parent::Direct, true)?;
+        Some(p.buf)
+    };
+    one(true).zip(one(false))
 }
 
 /// [`explain_expr`] and [`explain_qualified_expr`] of a grouping key over
@@ -8262,11 +9093,12 @@ pub fn explain_joined_expr(
         let cat = Catalog {
             lookup: &none_lookup,
             view_sql: &none_views,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.merged = merged.to_vec();
         p.scopes.push(vec![def_rte(def)]);
         p.expr(n)?;
@@ -8284,7 +9116,7 @@ pub fn explain_qualified_expr(n: &Node, def: &TableDef) -> Option<String> {
 
 /// [`expr_node_def`] as EXPLAIN prints the planned expression, its
 /// constants folded.
-fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
+pub(crate) fn expr_node_planned(n: &Node, def: &TableDef) -> Option<String> {
     expr_node_printed(n, def, true)
 }
 
@@ -8323,17 +9155,42 @@ fn expr_node_printed_with(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = unqualified;
     p.fold_consts = fold_consts;
+    // A planner's expression prints as EXPLAIN's `deparse_expression`.
+    p.pretty_indent = !fold_consts;
     p.scopes.push(vec![def_rte(def)]);
     p.expr(n)?;
     Some(p.buf)
 }
 
+/// The analysed type of `n`, an expression over constants only (no
+/// relation in scope): the type of the Const `eval_const_expressions`
+/// folds it to.
+pub(crate) fn constant_expr_type(n: &Node) -> Option<String> {
+    let none_lookup = |_: &str| None;
+    let none_views = |_: &str| None;
+    let cat = Catalog {
+        lookup: &none_lookup,
+        view_sql: &none_views,
+        functions: &crate::ruleutils::installed_functions,
+    };
+    let mut p = Printer::new(&cat, 0);
+    p.typ(n)
+}
+
 /// The one range table entry of a relation `def` describes.
+/// Each of `def`'s columns' declared collation, unquoted.
+fn def_collations(def: &TableDef) -> Vec<Option<String>> {
+    def.columns
+        .iter()
+        .map(|c| crate::collation::column_collation(c).map(|n| n.trim_matches('"').to_string()))
+        .collect()
+}
+
 fn def_rte(def: &TableDef) -> Rte {
     Rte {
         refname: def.name.clone(),
@@ -8344,6 +9201,7 @@ fn def_rte(def: &TableDef) -> Rte {
             .map(|c| (c.name.clone(), base_type(&c.pg_type)))
             .collect(),
         qualified_only: false,
+        collations: def_collations(def),
         ..Default::default()
     }
 }
@@ -8370,7 +9228,7 @@ pub fn explain_sort_keys(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let targets: Vec<&Node> = s
         .target_list
@@ -8420,10 +9278,65 @@ pub fn explain_sort_keys(
         _ => None,
     }
     .unwrap_or_else(|| def.name.clone());
+    let printer = || {
+        let mut p = Printer::new(&cat, 0);
+        p.unqualified = true;
+        p.fold_consts = true;
+        p.pretty_indent = false;
+        p.explain_windows = true;
+        p.scopes.push(vec![Rte {
+            collations: def_collations(def),
+            refname: refname.clone(),
+            name: refname.clone(),
+            columns: def
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), base_type(&c.pg_type)))
+                .collect(),
+            qualified_only: false,
+            ..Default::default()
+        }]);
+        p
+    };
+    // A bare column of the select list (or a `*`), which a relabelled key
+    // over it is matched to (`tlist_member_ignore_relabel`).
+    let listed = |name: &str| lists_column(s, name);
     // A key's text: a column bare, anything else its parenthesised
-    // expression, which no plain-column plan text prints (`computed`).
+    // expression, which no plain-column plan text prints (`computed`),
+    // then its collation where it is not the type's (`show_sortorder_options`,
+    // RP-1971).
     let key_text = |key: &Node, computed: &mut bool| -> Option<String> {
-        Some(match key.node.as_ref() {
+        let mut p = printer();
+        let collation = p
+            .expr_collation(key)
+            .unwrap_or_else(|| "default".to_string());
+        let suffix = if collation == "default" {
+            String::new()
+        } else {
+            *computed = true;
+            format!(" COLLATE {}", crate::scalar::quote_identifier(&collation))
+        };
+        if let Some((inner, relabel)) = sort_relabel_parts(&mut p, key) {
+            *computed = true;
+            let var = match inner.node.as_ref() {
+                Some(N::ColumnRef(c)) => {
+                    let name = c.fields.last().and_then(sval)?;
+                    def.columns
+                        .iter()
+                        .any(|col| col.name == name)
+                        .then_some(name)
+                }
+                _ => None,
+            };
+            let mut arg = printer();
+            arg.expr(inner)?;
+            let listed = var.is_some_and(|name| relabel.is_none() || listed(name));
+            return Some(format!(
+                "{}{suffix}",
+                relabelled_key_text(var.map(q).as_deref(), listed, &arg.buf, &relabel)
+            ));
+        }
+        let text = match key.node.as_ref() {
             Some(N::ColumnRef(c)) => {
                 let name = c.fields.last().and_then(sval)?;
                 // An output alias, or a column this does not resolve.
@@ -8435,25 +9348,11 @@ pub fn explain_sort_keys(
             }
             _ => {
                 *computed = true;
-                let mut p = Printer::new(&cat, 0);
-                p.unqualified = true;
-                p.fold_consts = true;
-                p.explain_windows = true;
-                p.scopes.push(vec![Rte {
-                    refname: refname.clone(),
-                    name: refname.clone(),
-                    columns: def
-                        .columns
-                        .iter()
-                        .map(|c| (c.name.clone(), base_type(&c.pg_type)))
-                        .collect(),
-                    qualified_only: false,
-                    ..Default::default()
-                }]);
                 p.expr(key)?;
                 format!("({})", p.buf)
             }
-        })
+        };
+        Some(format!("{text}{suffix}"))
     };
     let mut out = Vec::new();
     // The expression each key resolved to, for the keys a DISTINCT adds.
@@ -8524,6 +9423,80 @@ pub fn explain_sort_keys(
     computed.then_some(out)
 }
 
+/// Whether the select list holds the bare column `name` (or a `*`), which
+/// a relabelled sort key over it is matched to (`tlist_member_ignore_relabel`).
+fn lists_column(s: &pg_query::protobuf::SelectStmt, name: &str) -> bool {
+    s.target_list.iter().any(|t| match t.node.as_ref() {
+        Some(N::ResTarget(rt)) => match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+            Some(N::ColumnRef(c)) => match c.fields.last().and_then(|f| f.node.as_ref()) {
+                Some(N::AStar(_)) => true,
+                Some(N::String(s)) => s.sval == name,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// A sort key PostgreSQL keeps as a resjunk entry of the scan beneath its
+/// Sort, after `eval_const_expressions`: a COLLATE (dropped where it is
+/// its argument's own collation, else a RelabelType, `COERCE_IMPLICIT_CAST`)
+/// or a column's binary-coercible cast (a RelabelType written as a cast).
+/// Its argument, and `(explicit, type)` where a RelabelType stays. `None`
+/// for any other key (RP-1971).
+fn sort_relabel_parts<'a>(
+    p: &mut Printer<'_>,
+    key: &'a Node,
+) -> Option<(&'a Node, Option<(bool, String)>)> {
+    match key.node.as_ref()? {
+        N::CollateClause(c) => {
+            let arg = c.arg.as_deref()?;
+            if folded_constant(arg) {
+                return None;
+            }
+            let name = crate::collation::clause_name(c);
+            if p.expr_collation(arg).as_deref() == Some(name.as_str()) {
+                Some((arg, None))
+            } else {
+                let ty = p.typ(arg)?;
+                Some((arg, Some((false, display_type(&ty)))))
+            }
+        }
+        N::TypeCast(tc) => {
+            let arg = tc.arg.as_deref()?;
+            let typmod = crate::declared_typmod_public(tc.type_name.as_ref()?);
+            let target = base_type(&crate::type_name_of(tc.type_name.as_ref()?));
+            let own = p.typ(arg)?;
+            (typmod < 0
+                && matches!(arg.node.as_ref(), Some(N::ColumnRef(_)))
+                && own != target
+                && binary_coercible(&own, &target))
+            .then(|| (arg, Some((true, display_type(&target)))))
+        }
+        _ => None,
+    }
+}
+
+/// A [`sort_relabel_parts`] key's text, without its collation or
+/// direction: a column (`var`) the select list holds, or one with no
+/// RelabelType left, bare; a RelabelType over `arg` as `get_variable`
+/// prints a reference to it, `((arg)::type)`; any other expression
+/// parenthesised.
+fn relabelled_key_text(
+    var: Option<&str>,
+    listed: bool,
+    arg: &str,
+    relabel: &Option<(bool, String)>,
+) -> String {
+    match (var, relabel) {
+        (Some(name), _) if listed => name.to_string(),
+        (_, Some((_, ty))) => format!("(({arg})::{ty})"),
+        (Some(name), None) => name.to_string(),
+        (None, None) => format!("({arg})"),
+    }
+}
+
 /// A Sort key's direction and NULLS placement as EXPLAIN prints them.
 fn sort_key_suffix(sb: &pg_query::protobuf::SortBy) -> &'static str {
     let desc = sb.sortby_dir == pg_query::protobuf::SortByDir::SortbyDesc as i32;
@@ -8552,6 +9525,7 @@ pub fn explain_join_sort_keys(
     }
     let mut p = Printer::new(cat, 0);
     p.fold_consts = true;
+    p.pretty_indent = false;
     // A key may read a `CTE Scan` (RP-1331).
     p.push_statement_ctes(s)?;
     let mut rtes = Vec::new();
@@ -8612,19 +9586,24 @@ pub fn explain_join_sort_keys(
             continue;
         }
         seen.push((key, text.clone()));
-        out.push(format!("{text}{}", sort_key_suffix(sb)));
+        // The key's collation where it is not its type's
+        // (`show_sortorder_options`, RP-1820).
+        let collation = match p.expr_collation(key) {
+            Some(c) if c != "default" => format!(" COLLATE {}", q(&c)),
+            _ => String::new(),
+        };
+        out.push(format!("{text}{collation}{}", sort_key_suffix(sb)));
     }
     Some(out)
 }
 
 /// Whether a SELECT's ORDER BY leaves out a key that is a pseudoconstant
 /// (`make_pathkeys_for_sortclauses`, RP-1747), as its planned ORDER BY
-/// does: not under WITH TIES, which compares rows by every key, nor a
-/// DISTINCT, which sorts by its own. Over a `*` a key's ordinal does not
-/// name its target here (`ordinal`), so that key stays.
+/// does, WITH TIES included (RP-2071): not under a DISTINCT, which sorts by
+/// its own. Over a `*` a key's ordinal does not name its target here
+/// (`ordinal`), so that key stays.
 fn drops_constant_key(s: &pg_query::protobuf::SelectStmt, ordinal: bool) -> bool {
-    s.limit_option != pg_query::protobuf::LimitOption::WithTies as i32
-        && s.distinct_clause.is_empty()
+    s.distinct_clause.is_empty()
         && !(ordinal
             && s.target_list.iter().any(|t| {
                 matches!(t.node.as_ref(), Some(N::ResTarget(rt))
@@ -8655,11 +9634,12 @@ pub fn explain_one_time_qual(n: &Node) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
     p.fold_consts = true;
+    p.pretty_indent = false;
     p.scopes.push(Vec::new());
     p.expr(n)?;
     Some(p.buf)
@@ -8715,11 +9695,12 @@ pub fn expr_def(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
     p.scopes.push(vec![Rte {
+        collations: def_collations(def),
         refname: bare,
         name: def.name.clone(),
         columns: def
@@ -8749,7 +9730,7 @@ pub fn expr_type(n: &Node, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.scopes.push(vec![def_rte(def)]);
@@ -8799,7 +9780,7 @@ pub fn expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
@@ -8920,6 +9901,42 @@ mod tests {
         ] {
             assert_eq!(index_key_pretty(key, &def).as_deref(), Some(want), "{key}");
         }
+    }
+
+    /// `generate_series` with a `smallint` bound picks the integer
+    /// overload, and ruleutils shows the coercion, the FROM item marked
+    /// LATERAL as it names an earlier one (PostgreSQL 15.20, RP-1711).
+    #[test]
+    fn a_series_to_a_smallint_column_shows_its_coercion() {
+        let lookup = |n: &str| {
+            (n == "pg_class").then(|| {
+                TableDef::new(
+                    "pg_class",
+                    vec![
+                        Column::new("relname", "name", true),
+                        Column::new("relnatts", "int2", true),
+                    ],
+                )
+            })
+        };
+        let none_views = |_: &str| None;
+        let cat = Catalog {
+            lookup: &lookup,
+            view_sql: &none_views,
+            functions: &installed_functions,
+        };
+        let got = viewdef(
+            "select c.relname, g.n from pg_class c, generate_series(1, c.relnatts) g(n)",
+            None,
+            &cat,
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some(
+                " SELECT c.relname,\n    g.n\n   FROM pg_class c,\n    \
+                 LATERAL generate_series(1, (c.relnatts)::integer) g(n);"
+            )
+        );
     }
 
     /// A partition key expression as `pg_get_partkeydef` prints it inside
@@ -9103,7 +10120,7 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         viewdef(sql, written, &cat)
     }
@@ -9208,7 +10225,7 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         let cases = [
             (
@@ -9270,7 +10287,7 @@ mod tests {
         let cat = Catalog {
             lookup: &cat_lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         let want = " SELECT vd_u.id\n   FROM vd_u\n  WHERE (vd_u.id IN ( SELECT vd_u_1.id\n           FROM vd_u vd_u_1));";
         for sql in [
@@ -9663,14 +10680,32 @@ mod inlined_concat {
         );
     }
 
-    /// Two classes sharing a member merge (`process_equivalence`), whose
-    /// clauses are not modelled: kept as written.
+    /// Two classes sharing a member merge (`process_equivalence`), and
+    /// the class's constant fixes each other member
+    /// (`generate_base_implied_equalities_const`, `crate::equivclass`):
+    /// `((a * 2) = 5) AND ((a + 1) = 5)`, as PostgreSQL 15.20 filters.
     #[test]
-    fn classes_sharing_a_member_keep_their_order() {
+    fn classes_sharing_a_member_are_one_class() {
+        let def = TableDef::new(
+            "e",
+            vec![
+                Column::new("a", "int4", false),
+                Column::new("b", "text", false),
+            ],
+        );
+        let p = pg_query::parse("select * from e where a * 2 = a + 1 and a + 1 = 5").unwrap();
+        let mut query = p.protobuf.stmts[0].stmt.clone().unwrap().node.unwrap();
+        let lookup = |_: &str| Some(def.clone());
         assert_eq!(
-            conjuncts("a * 2 = a + 1 and a + 1 = 5"),
+            crate::equivclass::reduce_const_classes(&mut query, &lookup),
+            Some(0)
+        );
+        let N::SelectStmt(s) = &query else { panic!() };
+        assert_eq!(
+            explain_conjuncts(s.where_clause.as_deref().unwrap(), &def)
+                .map(|got| got.into_iter().map(|(t, _)| t).collect::<Vec<_>>()),
             Some(vec![
-                "((a * 2) = (a + 1))".to_string(),
+                "((a * 2) = 5)".to_string(),
                 "((a + 1) = 5)".to_string(),
             ])
         );
@@ -9842,7 +10877,7 @@ mod ec_relabel_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         join_conditions(&stmt(sql), &cat).unwrap()
     }
@@ -9898,7 +10933,7 @@ mod ec_relabel_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         let s = stmt("select 1 from a, b where a.a = b.t and b.b = 5");
         let mut conds = vec!["(a.a = b.t)".to_string()];
@@ -9934,7 +10969,7 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         join_where(s, &cat)
             .unwrap()
@@ -9953,7 +10988,7 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         join_or_arms(s, &cat)
     }
@@ -10002,7 +11037,7 @@ mod join_where_tests {
         let cat = Catalog {
             lookup: &lookup,
             view_sql: &none,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         class_ranks(s, &cat)
     }
@@ -10120,6 +11155,18 @@ pub struct VerboseScan {
     /// `output` prefixed, as it prints when the range table holds more
     /// than this relation.
     pub output_prefixed: Vec<String>,
+    /// Whether each `output` entry is one `eval_const_expressions` folds to
+    /// a Const, which a node above the scan keeps as itself rather than a
+    /// Var over the scan's entry (`set_dummy_tlist_references`, RP-2071).
+    pub constants: Vec<bool>,
+    /// Each ORDER BY key whose pathkey is dropped as a pseudoconstant but
+    /// that is a resjunk entry of its own (RP-2061): its text as the scan's
+    /// `Output` entry, and whether it is a Const.
+    pub junk_keys: Vec<(String, bool)>,
+    /// Every ORDER BY key's entry as the scan's `Output` names it, in
+    /// order: a column by its name, any other key by its text, an ordinal
+    /// empty. The resjunk entries follow the select list in this order.
+    pub order_entries: Vec<String>,
     /// Each WHERE conjunct: its text as the plain plan prints it, and
     /// qualified.
     pub quals: Vec<(String, String)>,
@@ -10131,10 +11178,31 @@ pub struct VerboseScan {
     /// Each ORDER BY key that is not a bare column (RP-966): its text
     /// unqualified, as the scan's resjunk `Output` entry, and qualified.
     pub sort_exprs: Vec<(String, String)>,
+    /// Each ORDER BY key over a COLLATE or a relabelling cast (RP-1971),
+    /// a resjunk entry even where it reads a listed column.
+    pub sort_relabels: Vec<SortRelabel>,
     /// The range table holds more than this relation (a join removed,
     /// RP-1060): the target lists are prefixed too (`show_plan_tlist`'s
     /// `useprefix`), and so are the plain plan's sort keys.
     pub prefixed: bool,
+    /// A Function Scan's `Function Call` (`show_expression` of its
+    /// function, RP-2064); `None` for a relation's scan.
+    pub function_call: Option<String>,
+}
+
+/// An ORDER BY key over a COLLATE or a relabelling cast, as each part of
+/// a VERBOSE plan prints it (RP-1971).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SortRelabel {
+    /// The plain plan's Sort Key, its direction left off.
+    pub plain: String,
+    /// The scan's resjunk `Output` entry: the RelabelType a COLLATE leaves
+    /// is implicit, and prints as its argument at the top of a target list.
+    pub scan: String,
+    /// The entry as a node above the scan prints its reference to it.
+    pub above: String,
+    /// The VERBOSE Sort Key, qualified, its direction left off.
+    pub sorted: String,
 }
 
 /// [`VerboseScan`] for a SELECT over one relation; `None` for any other
@@ -10149,24 +11217,41 @@ pub fn explain_verbose_scan(
     let [item] = s.from_clause.as_slice() else {
         return None;
     };
-    let Some(N::RangeVar(rv)) = item.node.as_ref() else {
-        return None;
+    // A FROM function's scan (RP-2064): `def` is its result, named by its
+    // schema and function, and its call prints as its `Function Call`.
+    let (alias, call) = match item.node.as_ref() {
+        Some(N::RangeVar(rv)) => (rv.alias.as_ref().map(|a| a.aliasname.clone()), None),
+        Some(N::RangeFunction(rf)) => {
+            let [f] = rf.functions.as_slice() else {
+                return None;
+            };
+            let Some(N::List(l)) = f.node.as_ref() else {
+                return None;
+            };
+            (
+                rf.alias.as_ref().map(|a| a.aliasname.clone()),
+                Some(l.items.first()?.clone()),
+            )
+        }
+        _ => return None,
     };
-    let (schema, bare) = crate::schemas::split_key(&def.name);
-    let alias = rv.alias.as_ref().map(|a| a.aliasname.clone());
+    let (schema, bare) = crate::schemas::relation_namespace(&def.name);
+    let alias = alias.filter(|a| call.is_none() || *a != bare);
     let refname = alias.clone().unwrap_or_else(|| bare.clone());
     let none_lookup = |_: &str| None;
     let none_views = |_: &str| None;
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let printer = |unqualified: bool| {
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
+            collations: def_collations(def),
             refname: refname.clone(),
             name: refname.clone(),
             columns: def
@@ -10181,6 +11266,7 @@ pub fn explain_verbose_scan(
     };
     let mut output = Vec::new();
     let mut output_prefixed = Vec::new();
+    let mut constants = Vec::new();
     for t in &s.target_list {
         let Some(N::ResTarget(rt)) = t.node.as_ref() else {
             return None;
@@ -10197,8 +11283,12 @@ pub fn explain_verbose_scan(
                     .iter()
                     .map(|c| format!("{}.{}", q(&refname), q(&c.name))),
             );
+            constants.extend(def.columns.iter().map(|_| false));
             continue;
         }
+        // An InitPlan's output parameter is a Param, not a Const, however
+        // its marker folds: a node above prints it parenthesised.
+        constants.push(crate::folds_to_constant(val) && !crate::initplan::reads_init_plan(val));
         let mut p = printer(true);
         p.expr(val)?;
         output.push(p.buf);
@@ -10228,7 +11318,39 @@ pub fn explain_verbose_scan(
             quals.push((plain, p.buf));
         }
     }
+    let mut order_entries = Vec::new();
+    let mut junk_keys = Vec::new();
+    for sort in &s.sort_clause {
+        let Some(N::SortBy(sb)) = sort.node.as_ref() else {
+            return None;
+        };
+        let key = sb.node.as_deref()?;
+        match key.node.as_ref() {
+            Some(N::ColumnRef(c)) => {
+                order_entries.push(c.fields.last().and_then(sval).map(q).unwrap_or_default());
+            }
+            Some(N::AConst(_)) => order_entries.push(String::new()),
+            _ => {
+                let mut u = printer(true);
+                u.expr(key)?;
+                let entry = s.target_list.iter().any(|t| {
+                    matches!(t.node.as_ref(), Some(N::ResTarget(rt))
+                        if rt.val.as_deref().is_some_and(|v| crate::same_expression(v, key)))
+                });
+                if !entry && drops_constant_key(s, false) && crate::correlated::pseudoconstant(key)
+                {
+                    // An InitPlan's Param is not a Const, however its
+                    // marker folds: a node above prints it `($0)`.
+                    let constant =
+                        crate::folds_to_constant(key) && !crate::initplan::reads_init_plan(key);
+                    junk_keys.push((u.buf.clone(), constant));
+                }
+                order_entries.push(u.buf);
+            }
+        }
+    }
     let mut sort_exprs = Vec::new();
+    let mut sort_relabels = Vec::new();
     for sort in &s.sort_clause {
         let Some(N::SortBy(sb)) = sort.node.as_ref() else {
             return None;
@@ -10237,22 +11359,92 @@ pub fn explain_verbose_scan(
         if matches!(key.node.as_ref(), Some(N::ColumnRef(_) | N::AConst(_))) {
             continue;
         }
+        let mut p = printer(true);
+        if let Some((inner, relabel)) = sort_relabel_parts(&mut p, key) {
+            let collation = p
+                .expr_collation(key)
+                .unwrap_or_else(|| "default".to_string());
+            let suffix = if collation == "default" {
+                String::new()
+            } else {
+                format!(" COLLATE {}", q(&collation))
+            };
+            let var = match inner.node.as_ref() {
+                Some(N::ColumnRef(c)) => {
+                    let name = c.fields.last().and_then(sval)?;
+                    def.columns
+                        .iter()
+                        .any(|col| col.name == name)
+                        .then_some(name)
+                }
+                _ => None,
+            };
+            let listed = var.is_some_and(|name| relabel.is_none() || lists_column(s, name));
+            let mut u = printer(true);
+            u.expr(inner)?;
+            let mut qd = printer(false);
+            qd.expr(inner)?;
+            let scan = match &relabel {
+                Some((true, ty)) => format!("({})::{ty}", u.buf),
+                _ => u.buf.clone(),
+            };
+            let above = match (&relabel, var) {
+                (Some((_, ty)), _) => format!("(({})::{ty})", u.buf),
+                (None, Some(_)) => u.buf.clone(),
+                (None, None) => format!("({})", u.buf),
+            };
+            let plain = relabelled_key_text(var.map(q).as_deref(), listed, &u.buf, &relabel);
+            let qualified = var.map(|name| format!("{}.{}", q(&refname), q(name)));
+            let sorted = relabelled_key_text(qualified.as_deref(), listed, &qd.buf, &relabel);
+            sort_relabels.push(SortRelabel {
+                plain: format!("{plain}{suffix}"),
+                scan,
+                above,
+                sorted: format!("{sorted}{suffix}"),
+            });
+            continue;
+        }
         let mut u = printer(true);
         u.expr(key)?;
         let mut qd = printer(false);
         qd.expr(key)?;
         sort_exprs.push((u.buf, qd.buf));
     }
+    let function_call = match &call {
+        Some(c) => {
+            let mut p = printer(true);
+            // A user function's set-returning call, which no expression
+            // prints (`get_func_expr`): unqualified, as `public` is visible.
+            let user = match c.node.as_ref() {
+                Some(N::FuncCall(f)) => crate::func_name(f)
+                    .and_then(|n| crate::correlated::user_function_for(&n, &f.args))
+                    .map(|u| (f, u)),
+                _ => None,
+            };
+            match user {
+                Some((f, u)) if u.schema == "public" => p.user_call(f, &u)?,
+                Some(_) => return None,
+                None => p.expr(c)?,
+            }
+            Some(p.buf)
+        }
+        None => None,
+    };
     let suffix = alias.map(|a| format!(" {}", q(&a))).unwrap_or_default();
     Some(VerboseScan {
+        function_call,
         relation: format!("{}.{}{suffix}", q(&schema), q(&bare)),
         plain: format!("{}{suffix}", q(&bare)),
         output,
         output_prefixed,
+        constants,
+        junk_keys,
+        order_entries,
         quals,
         refname: q(&refname),
         columns: def.columns.iter().map(|c| q(&c.name)).collect(),
         sort_exprs,
+        sort_relabels,
         prefixed,
     })
 }
@@ -10353,14 +11545,20 @@ pub fn explain_verbose_agg(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let refname = scan.refname.clone();
-    let print = |n: &Node, unqualified: bool| -> Option<String> {
+    // `shown`: a COLLATE's RelabelType shows (`deparse_expression`'s
+    // `showimplicit`), as an Agg's key and its reference to its input's
+    // entry print it; at the top of the input's target list it does not
+    // (RP-1971).
+    let printed = |n: &Node, unqualified: bool, shown: bool| -> Option<String> {
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
+            collations: def_collations(def),
             refname: refname.clone(),
             name: refname.clone(),
             columns: def
@@ -10371,9 +11569,13 @@ pub fn explain_verbose_agg(
             qualified_only: false,
             ..Default::default()
         }]);
-        p.expr(n)?;
+        match n.node.as_ref() {
+            Some(N::CollateClause(c)) if shown => p.planned_collate(c, "", Parent::Direct, true)?,
+            _ => p.expr(n)?,
+        }
         Some(p.buf)
     };
+    let print = |n: &Node, unqualified: bool| printed(n, unqualified, true);
     // Every expression the Agg's input reads: no subquery, window or
     // grouping set, and whether any aggregate is called.
     let mut aggregated = !s.group_clause.is_empty();
@@ -10524,9 +11726,9 @@ pub fn explain_verbose_agg(
     // order, then each column the other entries and the HAVING read.
     let group_input = (|| {
         let mut out: Vec<String> = Vec::new();
-        for (i, e) in entries.iter().enumerate() {
+        for (i, (n, _)) in targets.iter().enumerate().take(entries.len()) {
             if grouped.contains(&i) {
-                out.push(e.unqualified.clone());
+                out.push(printed(n, true, false)?);
             }
         }
         let mut rest: Vec<Node> = (0..targets.len())
@@ -10840,7 +12042,19 @@ pub fn explain_verbose_join(
             output.push(key.clone());
         }
         need(i, &col);
-        sort_keys.push(format!("{key}{dir}"));
+        // A column's declared collation, as the plain plan's key names it
+        // (RP-1820).
+        let collation = sides[i]
+            .1
+            .columns
+            .iter()
+            .find(|c| c.name == col)
+            .and_then(crate::collation::column_collation)
+            .map(|c| c.trim_matches('"').to_string())
+            .filter(|c| c != "default")
+            .map(|c| format!(" COLLATE {}", q(&c)))
+            .unwrap_or_default();
+        sort_keys.push(format!("{key}{collation}{dir}"));
     }
     let limit = s.limit_count.is_some() || s.limit_offset.is_some();
     if limit
@@ -10856,14 +12070,16 @@ pub fn explain_verbose_join(
     let cat = Catalog {
         lookup: &none_lookup,
         view_sql: &none_views,
-        functions: &crate::ruleutils::no_functions,
+        functions: &crate::ruleutils::installed_functions,
     };
     let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
         let (refname, def, _) = &sides[i];
         let mut p = Printer::new(&cat, 0);
         p.unqualified = unqualified;
         p.fold_consts = true;
+        p.pretty_indent = false;
         p.scopes.push(vec![Rte {
+            collations: def_collations(def),
             refname: refname.clone(),
             name: refname.clone(),
             columns: def
@@ -11057,6 +12273,7 @@ pub fn explain_verbose_join(
                         let both = |bare: Option<&String>| -> Option<String> {
                             let mut p = Printer::new(&cat, 0);
                             p.fold_consts = true;
+                            p.pretty_indent = false;
                             p.bare_rel = bare.cloned();
                             p.scopes.push(
                                 sides
@@ -11135,7 +12352,7 @@ pub fn explain_verbose_join(
                 .flatten()
                 .filter(|c| {
                     column_equals_constant(c)
-                        .and_then(&resolve)
+                        .and_then(resolve)
                         .is_some_and(|k| on_equalities.iter().any(|(x, y)| *x == k || *y == k))
                 });
             let part: &Node = commuted.as_ref().unwrap_or(part);
@@ -11156,7 +12373,7 @@ pub fn explain_verbose_join(
             let keyed = commuted_constant_equality(part);
             let keyed: &Node = keyed.as_ref().unwrap_or(part);
             if carries(i) {
-                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(&resolve) {
+                if let Some((ki, kc)) = column_equals_constant(keyed).and_then(resolve) {
                     let text = print(keyed, i, true)?;
                     // The key bare, or a varchar's cast to text.
                     let forms = [("", ""), ("(", ")::text")];
@@ -11513,7 +12730,7 @@ mod out_parameter_function_tests {
         let cat = Catalog {
             lookup: &none_t,
             view_sql: &none_v,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         let got = viewdef(
             "SELECT * FROM pg_show_all_settings() AS A(n, s)",
@@ -11869,14 +13086,16 @@ pub fn explain_verbose_chain(
         let cat = Catalog {
             lookup: &none_lookup,
             view_sql: &none_views,
-            functions: &crate::ruleutils::no_functions,
+            functions: &crate::ruleutils::installed_functions,
         };
         let print = |part: &Node, i: usize, unqualified: bool| -> Option<String> {
             let (refname, def, _) = &sides[i];
             let mut p = Printer::new(&cat, 0);
             p.unqualified = unqualified;
             p.fold_consts = true;
+            p.pretty_indent = false;
             p.scopes.push(vec![Rte {
+                collations: def_collations(def),
                 refname: refname.clone(),
                 name: refname.clone(),
                 columns: def
@@ -11908,12 +13127,12 @@ pub fn explain_verbose_chain(
             // rebuilt with the key on the left (RP-1137).
             let commuted = commuted_constant_equality(part).filter(|c| {
                 column_equals_constant(c)
-                    .and_then(&resolve)
+                    .and_then(resolve)
                     .is_some_and(|k| ecs.iter().any(|e| e.len() > 1 && e.contains(&k)))
             });
             let part: &Node = commuted.as_ref().unwrap_or(part);
             let plain = print(part, i, true)?;
-            if let Some(key) = column_equals_constant(part).and_then(&resolve) {
+            if let Some(key) = column_equals_constant(part).and_then(resolve) {
                 if let (Some(ec), Some(rest)) = (
                     ecs.iter().position(|e| e.contains(&key)),
                     plain.strip_prefix(&format!("({} = ", q(&key.1))),
@@ -12448,5 +13667,102 @@ mod verbose_agg_tests {
         ] {
             assert_eq!(agg(sql), None, "{sql}");
         }
+    }
+}
+
+#[cfg(test)]
+mod array_equality_order {
+    use super::*;
+
+    /// `t = ARRAY[b, 1]` joins an equivalence class of its own
+    /// (`process_equivalence`), put back after the other clauses: measured
+    /// on PostgreSQL 15.20, `t = array[b, 1] and b < 100` prints `Filter:
+    /// ((b < 100) AND (t = ARRAY[b, 1]))`, each one operator (RP-1818).
+    /// An array whose elements a coercion would meet is not priced.
+    #[test]
+    fn an_array_built_from_a_column_is_a_class_of_its_own() {
+        let order = |sql: &str, texts: &[&str]| {
+            let parsed = pg_query::parse(sql).expect("parses");
+            let stmt = parsed.protobuf.stmts[0].stmt.as_ref().expect("a statement");
+            let Some(N::SelectStmt(s)) = stmt.node.as_ref() else {
+                panic!("a select")
+            };
+            let Some(N::BoolExpr(b)) = s.where_clause.as_deref().and_then(|w| w.node.as_ref())
+            else {
+                panic!("an AND")
+            };
+            let parts: Vec<std::borrow::Cow<'_, Node>> =
+                b.args.iter().map(std::borrow::Cow::Borrowed).collect();
+            let types = |c: &str| match c {
+                "t" => Some("int4[]".to_string()),
+                "b" | "c" => Some("int4".to_string()),
+                _ => None,
+            };
+            qual_permutation(&parts, texts, &types)
+        };
+        assert_eq!(
+            order(
+                "select b from a where t = array[b, 1] and b < 100",
+                &["(t = ARRAY[b, 1])", "(b < 100)"]
+            ),
+            Some(vec![1, 0])
+        );
+        assert_eq!(
+            order(
+                "select b from a where t = array[b, 1.5] and b < 100",
+                &["(t = ARRAY[(b)::numeric, 1.5])", "(b < 100)"]
+            ),
+            None
+        );
+        assert_eq!(
+            order(
+                "select b from a where t = array[b, c] and b < 100",
+                &["(t = ARRAY[b, c])", "(b < 100)"]
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod multidim_array_text {
+    use super::*;
+
+    fn array_of(sql: &str) -> pg_query::protobuf::AArrayExpr {
+        let parsed = pg_query::parse(&format!("select {sql}")).expect("parses");
+        let Some(N::SelectStmt(s)) = parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+        else {
+            panic!("a SELECT")
+        };
+        let Some(N::ResTarget(t)) = s.target_list[0].node.clone() else {
+            panic!("a target")
+        };
+        let Some(N::AArrayExpr(a)) = t.val.and_then(|v| v.node) else {
+            panic!("an ARRAY[...]")
+        };
+        a
+    }
+
+    /// `array_out` of a folded multi-dimensional `ARRAY[...]` (RP-1817),
+    /// and no fold where the sub-arrays' dimensions differ.
+    #[test]
+    fn a_multidimensional_array_folds_to_one_literal() {
+        let text = |sql: &str| multidim_text(&array_of(sql), "int4", -1);
+        assert_eq!(
+            text("array[[1, 1], [2, 2]]"),
+            Some(("{{1,1},{2,2}}".to_string(), vec![2, 2]))
+        );
+        assert_eq!(
+            text("array[[[1, 1]]]"),
+            Some(("{{{1,1}}}".to_string(), vec![1, 1, 2]))
+        );
+        assert_eq!(
+            text("array[[1, null]]"),
+            Some(("{{1,NULL}}".to_string(), vec![1, 2]))
+        );
+        assert_eq!(text("array[[1, 1], [2]]"), None);
     }
 }

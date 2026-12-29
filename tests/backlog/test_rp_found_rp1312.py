@@ -24,9 +24,9 @@ def dsn(rust_pg: object) -> Iterator[str]:
     yield _dsn(rust_pg) + " dbname=postgres"
 
 
-@pytest.mark.backlog("RP-1801")
+@pytest.mark.backlog_fixed("RP-1801")
 def test_a_where_of_an_array_of_one_column(dsn: str) -> None:
-    """`where array[x] = array[1]` compares two `integer[]`s."""
+    """`where array[x] = array[1]` compared two `integer[]`s; it was 42883."""
     t = f"aw_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(dsn, autocommit=True) as c:
 
@@ -52,3 +52,18 @@ def test_a_where_of_an_array_of_one_column(dsn: str) -> None:
             c.execute(f"drop table {t}")
     # 15.20.
     assert got == [[(1,)], [(1,)], [(1,)], 1, 0]
+
+
+@pytest.mark.backlog_fixed("RP-1801")
+def test_a_where_of_an_array_of_one_column_keeps_the_type_mismatch(dsn: str) -> None:
+    """Typed by the table, `array[x] = array[1.5]` over an `int` column is
+    still `integer[] = numeric[]`, which has no operator (15.20, 42883)."""
+    t = f"aw_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"create table {t} (x int)")
+        try:
+            with pytest.raises(psycopg.Error) as e:
+                c.execute(f"select x from {t} where array[x] = array[1.5]")
+            assert e.value.sqlstate == "42883"
+        finally:
+            c.execute(f"drop table {t}")

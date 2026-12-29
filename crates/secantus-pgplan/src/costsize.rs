@@ -70,16 +70,24 @@ pub enum Qual {
     /// an element (`num_sa_scans`), costing half an operator an element
     /// a row.
     RangeIn(bool, usize),
+    /// A hashed ScalarArrayOpExpr over an expression of this many
+    /// operators a row (`ops`) and this many elements (RP-1937): a hash
+    /// and a comparison a row beside the expression's operators, and a
+    /// startup of one hash an element; on no column an index serves.
+    Hashed(f64, usize),
 }
 
 /// From this many elements a constant `IN` / `NOT IN` list is a hashed
 /// ScalarArrayOpExpr (`MIN_ARRAY_SIZE_FOR_HASHED_SAOP`).
-const HASHED_SAOP: usize = 9;
+pub const HASHED_SAOP: usize = 9;
 
 impl Qual {
     /// An index qual on its column (`match_clause_to_indexcol`).
     pub fn indexable(&self) -> bool {
-        !matches!(self, Qual::Ne | Qual::Filter(_) | Qual::NotIn(_))
+        !matches!(
+            self,
+            Qual::Ne | Qual::Filter(_) | Qual::NotIn(_) | Qual::Hashed(..)
+        )
     }
 }
 
@@ -93,6 +101,12 @@ pub fn conjuncts(filter: &Document) -> Option<Vec<(String, Qual)>> {
         // An ordering of rows: one operator a column (`cost_qual_eval`).
         if let Some((columns, _)) = crate::row_compare_mark(doc) {
             out.push((String::new(), Qual::Filter(columns as f64)));
+            continue;
+        }
+        // A clause under another collation, which no index of the
+        // column's collation takes: its one operator (RP-1971).
+        if crate::collate_mark(doc) {
+            out.push((String::new(), Qual::Filter(1.0)));
             continue;
         }
         for (key, value) in doc {
@@ -168,7 +182,7 @@ pub fn note_computed_field(field: &str, ops: Option<f64>) {
 /// The operators evaluating the expression stored field `field` holds
 /// costs a row ([`note_computed_field`]); 0 for any other field.
 pub fn computed_ops(field: &str) -> f64 {
-    if !field.starts_with("__sqlexpr_") {
+    if !crate::expr_where::is_expression_field(field) {
         return 0.0;
     }
     COMPUTED.with(|c| c.borrow().get(field).copied().unwrap_or(0.0))
@@ -188,6 +202,7 @@ fn qual_cost<'a>(quals: impl Iterator<Item = &'a (String, Qual)>) -> f64 {
                     CPU_OPERATOR_COST * *n as f64 * 0.5
                 }
                 Qual::Filter(ops) => CPU_OPERATOR_COST * ops,
+                Qual::Hashed(ops, _) => CPU_OPERATOR_COST * (ops + 2.0),
                 Qual::IsNull(_) => 0.0,
                 _ => CPU_OPERATOR_COST,
             };
@@ -202,6 +217,7 @@ fn qual_startup<'a>(quals: impl Iterator<Item = &'a Qual>) -> f64 {
     quals
         .map(|q| match q {
             Qual::In(n, _) | Qual::NotIn(n) if *n >= HASHED_SAOP => CPU_OPERATOR_COST * *n as f64,
+            Qual::Hashed(_, n) => CPU_OPERATOR_COST * *n as f64,
             _ => 0.0,
         })
         .sum()
@@ -217,7 +233,7 @@ fn column_selectivity<'a>(quals: impl Iterator<Item = &'a Qual>, ndistinct: f64)
         match q {
             Qual::Eq => sel *= eq,
             Qual::Ne => sel *= 1.0 - eq,
-            Qual::Filter(_) | Qual::IsNull(_) | Qual::NotIn(_) => {}
+            Qual::Filter(_) | Qual::Hashed(..) | Qual::IsNull(_) | Qual::NotIn(_) => {}
             Qual::In(_, n) => sel *= (eq * *n as f64).min(1.0),
             Qual::Range(true) | Qual::RangeIn(true, _) => lower = true,
             Qual::Range(false) | Qual::RangeIn(false, _) => upper = true,
@@ -388,7 +404,16 @@ fn index_cost_loops(
         })
         .map(|(_, q)| q)
         .collect();
-    if iq.is_empty() && !full && index.predicate.is_none() {
+    // An index with no qual on its leading column is a path where a later
+    // key column has one (`match_clause_to_index` matches any key column):
+    // it reads the whole index, its leading column unbounded.
+    let later_qual = !index.hash
+        && index
+            .columns
+            .iter()
+            .skip(1)
+            .any(|c| quals.iter().any(|(f, q)| f == c && q.indexable()));
+    if iq.is_empty() && !later_qual && !full && index.predicate.is_none() {
         return None;
     }
     // `btcostestimate`: the later key columns' quals are index quals too;
@@ -494,7 +519,19 @@ fn bitmap_heap_cost(
 /// `sel` of the rows: the heap pages fetched, nearer sequential the more
 /// of them, and every qual rechecked on each row.
 fn bitmap_heap_from(rel: &Rel, startup: f64, sel: f64, quals: &[(String, Qual)]) -> (f64, f64) {
-    let startup = startup + qual_startup(quals.iter().map(|(_, q)| q));
+    bitmap_heap_gated_from(rel, startup, sel, quals, 0.0)
+}
+
+/// [`bitmap_heap_from`] with `pseudo`, a pseudoconstant qual's
+/// `cost_qual_eval`, in the quals' startup (RP-2138).
+fn bitmap_heap_gated_from(
+    rel: &Rel,
+    startup: f64,
+    sel: f64,
+    quals: &[(String, Qual)],
+    pseudo: f64,
+) -> (f64, f64) {
+    let startup = startup + (qual_startup(quals.iter().map(|(_, q)| q)) + pseudo);
     let tuples_fetched = clamp_row_est(sel * rel.tuples);
     let t = if rel.pages > 1.0 { rel.pages } else { 1.0 };
     let pages = index_pages_fetched(tuples_fetched, rel.pages);
@@ -865,7 +902,15 @@ pub fn seq_scan(rel: &Rel, quals: &[(String, Qual)]) -> f64 {
 
 /// `cost_seqscan`: `(startup, total)`, the quals' startup first.
 pub fn seq_scan_path(rel: &Rel, quals: &[(String, Qual)]) -> (f64, f64) {
-    let startup = qual_startup(quals.iter().map(|(_, q)| q));
+    seq_scan_path_gated(rel, quals, 0.0)
+}
+
+/// [`seq_scan_path`] where the WHERE's pseudoconstant conjuncts cost
+/// `pseudo`: `cost_seqscan` charges them once, in its startup, before the
+/// run (RP-2138). An index scan charges none (`extract_nonindex_conditions`
+/// skips a pseudoconstant).
+pub fn seq_scan_path_gated(rel: &Rel, quals: &[(String, Qual)], pseudo: f64) -> (f64, f64) {
+    let startup = qual_startup(quals.iter().map(|(_, q)| q)) + pseudo;
     (
         startup,
         startup
@@ -1099,6 +1144,18 @@ pub fn bitmap_or_path(arms: &[BitmapPath], clause: usize) -> BitmapPath {
 /// `cost_bitmap_heap_scan` over `path`: `(startup, total)`.
 pub fn bitmap_heap(rel: &Rel, path: &BitmapPath, quals: &[(String, Qual)]) -> (f64, f64) {
     bitmap_heap_from(rel, path.cost, path.selectivity, quals)
+}
+
+/// [`bitmap_heap`] where the WHERE's pseudoconstant conjuncts cost
+/// `pseudo`, which `cost_bitmap_heap_scan` charges once, at startup
+/// (`get_restriction_qual_cost`, RP-2138).
+pub fn bitmap_heap_gated(
+    rel: &Rel,
+    path: &BitmapPath,
+    quals: &[(String, Qual)],
+    pseudo: f64,
+) -> (f64, f64) {
+    bitmap_heap_gated_from(rel, path.cost, path.selectivity, quals, pseudo)
 }
 
 /// `choose_bitmap_and`: of paths reading the same clauses the cheaper (the

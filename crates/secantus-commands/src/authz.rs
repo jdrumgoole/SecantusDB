@@ -13,7 +13,7 @@ use bson::{Bson, Document};
 use crate::authz_pipeline::{self as pipe, any_normal, ns, Need};
 use crate::privileges::{Privilege, Resource};
 use crate::rbac::Authz;
-use crate::{CommandContext, CommandError};
+use crate::CommandError;
 
 /// mongod's refusal: the database and the command, not what was missing.
 pub(crate) fn unauthorized(db: &str, doc: &Document) -> CommandError {
@@ -140,13 +140,7 @@ fn named_roles(arg: Option<&Bson>, db: &str) -> Option<Vec<(String, String)>> {
 
 /// Refuse `name` unless the connection's privileges cover what mongod
 /// checks for it. `db` is the command's database.
-pub(crate) fn check(
-    name: &str,
-    doc: &Document,
-    db: &str,
-    ctx: &CommandContext,
-    az: &Authz,
-) -> Result<(), CommandError> {
+pub(crate) fn check(name: &str, doc: &Document, db: &str, az: &Authz) -> Result<(), CommandError> {
     let mut c = Check {
         az,
         db,
@@ -161,27 +155,10 @@ pub(crate) fn check(
         | "listCommands" | "startSession" | "endSessions" | "refreshSessions" | "getMore"
         | "killCursors" | "releaseMemory" | "commitTransaction" | "abortTransaction"
         | "configureFailPoint" | "listDatabases" | "features" => {}
-        "killSessions" => {
-            // Its own sessions need nothing; another user's need the cluster.
-            let own = ctx.conn_auth.as_ref().map(|a| {
-                let guard = a.lock().unwrap_or_else(|e| e.into_inner());
-                guard.authenticated.clone()
-            });
-            if let Some(Bson::Array(listed)) = doc.get("killSessions") {
-                let digest = own.as_deref().map(crate::session::user_digest);
-                let all_own =
-                    listed
-                        .iter()
-                        .all(|s| match s.as_document().and_then(|d| d.get("uid")) {
-                            None => true,
-                            Some(Bson::Binary(b)) => digest.as_ref().is_some_and(|d| *d == b.bytes),
-                            Some(_) => false,
-                        });
-                if !all_own {
-                    c.cluster("killAnySession");
-                }
-            }
-        }
+        // Its own sessions need nothing; one of another user's needs
+        // `killAnySession`, checked as the list is read
+        // (`session::listed_sessions`).
+        "killSessions" => {}
         "killAllSessions" | "killAllSessionsByPattern" => c.cluster("killAnySession"),
 
         "find" | "count" | "distinct" => c.on_collection(doc, name, &["find"]),
@@ -234,7 +211,7 @@ pub(crate) fn check(
         "explain" => {
             if let Some(Bson::Document(inner)) = doc.get("explain") {
                 let inner_name = crate::command_name(inner);
-                return check(inner_name, inner, db, ctx, az);
+                return check(inner_name, inner, db, az);
             }
         }
 

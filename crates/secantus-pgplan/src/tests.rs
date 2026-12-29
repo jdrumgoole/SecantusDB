@@ -225,8 +225,8 @@ fn order_limit_and_offset_are_planned() {
 
 /// A key that is a pseudoconstant of the select list has a constant's
 /// pathkey, which PostgreSQL drops (`pathkey_is_redundant`, RP-1747): the
-/// ORDER BY is the other keys. WITH TIES, a DISTINCT and a volatile key
-/// keep it.
+/// ORDER BY is the other keys, under WITH TIES too (RP-2071). A DISTINCT
+/// and a volatile key keep it.
 #[test]
 fn a_constant_order_key_is_dropped() {
     let fields = |sql: &str| match plan_ok(sql) {
@@ -250,10 +250,30 @@ fn a_constant_order_key_is_dropped() {
     );
     assert_eq!(fields("SELECT id, n + 1 AS x FROM t ORDER BY x").len(), 1);
     assert_eq!(
-        fields("SELECT id, 1 AS x FROM t ORDER BY x FETCH FIRST 1 ROWS WITH TIES").len(),
-        1
+        fields("SELECT id, 1 AS x FROM t ORDER BY x FETCH FIRST 1 ROWS WITH TIES"),
+        none
+    );
+    assert_eq!(
+        fields("SELECT id, 1 AS x FROM t ORDER BY x, n FETCH FIRST 1 ROWS WITH TIES"),
+        ["n"]
     );
     assert!(!fields("SELECT DISTINCT id, 1 AS x FROM t ORDER BY x").is_empty());
+}
+
+/// A dropped pseudoconstant key no select-list entry equals is a resjunk
+/// entry still, which the scan computes (RP-2061).
+#[test]
+fn a_dropped_constant_key_is_a_resjunk_entry() {
+    let junk = |sql: &str| match plan_ok(sql) {
+        Statement::Select(s) => s.junk_keys.len(),
+        other => panic!("wrong statement: {other:?}"),
+    };
+    assert_eq!(junk("SELECT id FROM t ORDER BY 1 + 1"), 1);
+    assert_eq!(junk("SELECT id FROM t ORDER BY now(), n"), 1);
+    assert_eq!(junk("SELECT id, 1 + 1 FROM t ORDER BY 1 + 1"), 0);
+    assert_eq!(junk("SELECT id, 1 FROM t ORDER BY 2"), 0);
+    assert_eq!(junk("SELECT id, 1 AS x FROM t ORDER BY x"), 0);
+    assert_eq!(junk("SELECT id FROM t ORDER BY n + 1"), 0);
 }
 
 #[test]
@@ -575,6 +595,24 @@ fn a_non_integer_distinct_on_constant_is_42601() {
         .expect_err("must refuse");
     assert_eq!(err.to_string(), "non-integer constant in GROUP BY", "{err}");
     plan("SELECT DISTINCT ON ('x'::text) name FROM t", &lookup).expect("an expression key");
+}
+
+/// A DISTINCT ON name looks among the output names first, and two outputs
+/// of that name holding different expressions are 42702 at the name
+/// (RP-1524).
+#[test]
+fn a_distinct_on_name_finds_an_output_column() {
+    plan("SELECT DISTINCT ON (y) name AS y FROM t", &lookup).expect("an output name");
+    plan(
+        "SELECT DISTINCT ON (q) name AS q, name AS q FROM t",
+        &lookup,
+    )
+    .expect("one expression under two names");
+    let err =
+        plan("SELECT DISTINCT ON (q) name AS q, id AS q FROM t", &lookup).expect_err("must refuse");
+    assert_eq!(err.sqlstate(), "42702", "{err}");
+    assert_eq!(err.to_string(), "DISTINCT ON \"q\" is ambiguous", "{err}");
+    assert_eq!(take_error_location(), Some(20));
 }
 
 /// A DISTINCT ON position outside the select list as `*` expands it is
@@ -7526,16 +7564,28 @@ fn a_char_n_column_strips_a_constant_only_for_a_bpchar_comparison() {
         }],
     );
     let lookup = |name: &str| (name == "t").then(|| def.clone());
-    let filter = |sql: &str| match plan(sql, &lookup).expect("should plan") {
-        Statement::Select(s) => format!("{:?}", s.filter),
+    let planned = |sql: &str| match plan(sql, &lookup).expect("should plan") {
+        Statement::Select(s) => (format!("{:?}", s.filter), s.residual.is_some()),
         other => panic!("wrong statement for {sql}: {other:?}"),
     };
+    let filter = |sql: &str| planned(sql).0;
+    // Against `text` or `name` the column is the parser's `(f)::text`, an
+    // expression evaluated per row as PostgreSQL filters it (RP-1586):
+    // the filter holds no stripped constant, and the residual compares.
     for sql in [
         "SELECT k FROM t WHERE f = 'xy  '::text",
         "SELECT k FROM t WHERE f = 'xy  '::name",
         "SELECT k FROM t WHERE f < 'xy  '::text",
         "SELECT k FROM t WHERE f BETWEEN 'xy  '::text AND 'xz'::text",
-        // One member is a plain `=`, `text`'s (RP-793).
+    ] {
+        let (got, residual) = planned(sql);
+        assert!(
+            residual && !got.contains("\"xy\""),
+            "per row for {sql}: {got}"
+        );
+    }
+    // One member is a plain `=`, `text`'s (RP-793), kept with its blanks.
+    for sql in [
         "SELECT k FROM t WHERE f IN ('xy  '::text)",
         "SELECT k FROM t WHERE f NOT IN ('xy  '::text)",
     ] {
@@ -8549,14 +8599,18 @@ fn a_cast_of_a_column_is_an_expression_with_its_functions_cost() {
         None
     );
     // Not priced as an expression: a binary-coercible cast (a RelabelType
-    // stripped before planning, RP-912, so a column qual), and a cast with
-    // a type modifier.
-    for sql in [
-        "select * from t where name::varchar <> 'x'",
-        "select * from t where n::varchar(3) <> '5'",
-    ] {
-        assert_eq!(scan_expr_quals(sql), None, "{sql}");
-    }
+    // stripped before planning, RP-912, so a column qual).
+    assert_eq!(
+        scan_expr_quals("select * from t where name::varchar <> 'x'"),
+        None
+    );
+    // A cast with a type modifier is the cast and the type's length
+    // coercion function (`coerce_type_typmod`), one call more:
+    // `n::varchar(3) <> '5'` is four operators a row on PostgreSQL 15.20
+    // (`cost=0.00..35.40` over 1,270 estimated rows, `n::text <> '5'`
+    // 32.23), RP-1937.
+    let q = scan_expr_quals("select * from t where n::varchar(3) <> '5'").expect("priced");
+    assert_eq!((q[0].op, q[0].operators), (colstats::Op::Ne, 4));
 }
 
 /// A three-part call name in another database is 0A000 naming the whole
@@ -9507,4 +9561,172 @@ fn a_series_length_is_its_number_of_values() {
         let values: Vec<i64> = series.values().collect();
         assert_eq!(series.len(), values.len() as u64, "{start} {stop} {step}");
     }
+}
+
+/// An array column compared with an `ARRAY[...]` reading the row (RP-1818):
+/// measured on PostgreSQL 15.20 over 2,000 rows of 17 pages, `t = ARRAY[b,
+/// 1]` is `cost=0.00..42.00 rows=10`: the ArrayExpr is charged nothing over
+/// its elements, so the row pays the comparison alone, and with no
+/// constant side `eqsel` is `DEFAULT_EQ_SEL`. `ARRAY[(b + 1), 1]` adds the
+/// `+`, and `ARRAY[d, 2]` over a bigint `d` folds the literal to
+/// `'2'::bigint` (`select_common_type`). An array of constants is the
+/// folded constant, not this.
+#[test]
+fn an_array_built_from_a_column_has_no_constant_side() {
+    let arrays = |name: &str| {
+        (name == "a").then(|| {
+            TableDef::new(
+                "a",
+                vec![
+                    Column::new("t", "int4[]", false),
+                    Column::new("b", "int4", false),
+                    Column::new("e", "int8[]", false),
+                    Column::new("d", "int8", false),
+                ],
+            )
+        })
+    };
+    let quals = |sql: &str| {
+        let parsed = pg_query::parse(sql).expect("parses");
+        let node = parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+            .expect("a statement");
+        explain_scan_expr_quals(&node, &arrays)
+    };
+    for (sql, op, operators) in [
+        ("select b from a where t = array[b, 1]", colstats::Op::Eq, 1),
+        (
+            "select b from a where array[1, b] <> t",
+            colstats::Op::Ne,
+            1,
+        ),
+        (
+            "select b from a where t < array[b + 1, 1]",
+            colstats::Op::Lt,
+            2,
+        ),
+        // The literal is the bigint constant `'2'::bigint`, folded.
+        ("select b from a where e = array[d, 2]", colstats::Op::Eq, 1),
+    ] {
+        let q = quals(sql).unwrap_or_else(|| panic!("{sql} priced"));
+        assert_eq!(q.len(), 1, "{sql}");
+        assert_eq!((q[0].op, q[0].operators), (op, operators), "{sql}");
+        assert!(q[0].no_constant, "{sql}");
+        let mut fields = q[0].fields.clone();
+        fields.sort();
+        let want = if sql.contains(" e ") {
+            ["d", "e"]
+        } else {
+            ["b", "t"]
+        };
+        assert_eq!(fields, want, "{sql}");
+    }
+    // Elements of two types are coerced to their common one, not modelled.
+    assert_eq!(quals("select b from a where t = array[b, 1.5]"), None);
+}
+
+/// `transformAExprIn` over an array column (RP-1816): the list is the OR
+/// of its `=`s, a NOT IN the AND of its `<>`s, one member its `=` alone; a
+/// list over a scalar column is left for the ScalarArrayOpExpr it is.
+#[test]
+fn an_in_list_of_arrays_is_rewritten_as_its_or() {
+    use pg_query::protobuf::node::Node as N;
+    let arrays = |name: &str| {
+        (name == "a").then(|| {
+            TableDef::new(
+                "a",
+                vec![
+                    Column::new("t", "int4[]", false),
+                    Column::new("b", "int4", false),
+                ],
+            )
+        })
+    };
+    let rewritten = |sql: &str| {
+        let parsed = pg_query::parse(sql).expect("parses");
+        let mut node = parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|n| n.node.clone())
+            .expect("a statement");
+        in_lists_of_arrays_as_ors(&mut node, &arrays);
+        let N::SelectStmt(s) = node else {
+            panic!("a SELECT")
+        };
+        s.where_clause.and_then(|w| w.node).expect("a WHERE")
+    };
+    let boolop = |n: &N| match n {
+        N::BoolExpr(b) => Some((b.boolop, b.args.len())),
+        _ => None,
+    };
+    let or = pg_query::protobuf::BoolExprType::OrExpr as i32;
+    let and = pg_query::protobuf::BoolExprType::AndExpr as i32;
+    assert_eq!(
+        boolop(&rewritten(
+            "select b from a where t in (array[1, 1], array[2, 1])"
+        )),
+        Some((or, 2))
+    );
+    assert_eq!(
+        boolop(&rewritten(
+            "select b from a where t not in (array[1, 1], array[2, 1], null)"
+        )),
+        Some((and, 3))
+    );
+    match rewritten("select b from a where t in (array[1, 1])") {
+        N::AExpr(e) => assert_eq!(e.kind, AExprKind::AexprOp as i32),
+        other => panic!("one member is its `=`: {other:?}"),
+    }
+    // Inside an AND and a NOT too.
+    match rewritten("select b from a where b < 5 and not (t in (array[1, 1], array[2, 1]))") {
+        N::BoolExpr(b) => match b.args[1].node.as_ref() {
+            Some(N::BoolExpr(not)) => assert_eq!(
+                boolop(not.args[0].node.as_ref().expect("an operand")),
+                Some((or, 2))
+            ),
+            other => panic!("a NOT: {other:?}"),
+        },
+        other => panic!("an AND: {other:?}"),
+    }
+    match rewritten("select b from a where b in (1, 2)") {
+        N::AExpr(e) => assert_eq!(e.kind, AExprKind::AexprIn as i32),
+        other => panic!("a scalar list stays a list: {other:?}"),
+    }
+}
+
+/// A series column its WHERE equates with a constant of its btree operator
+/// family is a redundant pathkey, so the select sorts by nothing; a
+/// `numeric` constant joins no class and sorts still (RP-2139).
+#[test]
+fn a_series_column_fixed_by_a_constant_sorts_nothing() {
+    let order = |sql: &str| match plan_ok(sql) {
+        Statement::Select(s) => s.order.len(),
+        other => panic!("not a Select: {other:?}"),
+    };
+    assert_eq!(
+        order("select * from generate_series(1,3) g where g = 2 order by g desc"),
+        0
+    );
+    assert_eq!(
+        order("select * from generate_series(1,3) g where 2 = g and g > 0 order by g"),
+        0
+    );
+    assert_eq!(
+        order("select * from generate_series(1,3) g where g = 2.5 order by g"),
+        1
+    );
+    assert_eq!(
+        order("select * from generate_series(1,3) g where g > 2 order by g"),
+        1
+    );
+    assert_eq!(
+        order("select * from unnest(array[1,2]) u where u = 2 order by u"),
+        0
+    );
+    assert_eq!(
+        order("select * from unnest(array[1,2]) u where u > 1 order by u"),
+        1
+    );
 }

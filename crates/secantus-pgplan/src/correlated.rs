@@ -2620,6 +2620,19 @@ pub(crate) fn executor_record_columns(
             ("object_args", "text[]"),
         ],
         "pg_get_object_address" => &[("classid", "oid"), ("objid", "oid"), ("objsubid", "int4")],
+        // A slot's logical-decoding counters (RP-1712).
+        "pg_stat_get_replication_slot" => &[
+            ("slot_name", "text"),
+            ("spill_txns", "int8"),
+            ("spill_count", "int8"),
+            ("spill_bytes", "int8"),
+            ("stream_txns", "int8"),
+            ("stream_count", "int8"),
+            ("stream_bytes", "int8"),
+            ("total_txns", "int8"),
+            ("total_bytes", "int8"),
+            ("stats_reset", "timestamptz"),
+        ],
         // A row per backend running the command (RP-100).
         "pg_stat_get_progress_info" => &[
             ("pid", "int4"),
@@ -2664,7 +2677,7 @@ fn pgstat_function_type(name: &str) -> &'static str {
         | "pg_stat_reset_single_table_counters"
         | "pg_stat_reset_single_function_counters" => "void",
         "pg_stat_get_db_numbackends" => "int4",
-        "pg_stat_get_progress_info" => "record",
+        "pg_stat_get_progress_info" | "pg_stat_get_replication_slot" => "record",
         "pg_stat_get_snapshot_timestamp"
         | "pg_stat_get_db_stat_reset_time"
         | "pg_stat_get_db_checksum_last_failure" => "timestamptz",
@@ -2746,6 +2759,7 @@ pub(crate) const PGSTAT_FUNCTIONS: &[&str] = &[
     "pg_stat_reset_single_table_counters",
     "pg_stat_reset_single_function_counters",
     "pg_stat_get_progress_info",
+    "pg_stat_get_replication_slot",
 ];
 
 pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[
@@ -2946,9 +2960,15 @@ pub(crate) fn without_calls<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f` with sequence draws and correlated subqueries switched off.
+/// The text-search NOTICEs it raises are dropped too: a probe evaluation
+/// (an argument typed over a sample row, where a text column reads `''`)
+/// is not the statement's, and PostgreSQL plans `numnode(c::tsquery)`
+/// without parsing any tsquery (RP-1783).
 pub(crate) fn without_side_effects<R>(f: impl FnOnce() -> R) -> R {
     let previous = SUPPRESSED.with(|s| s.replace(true));
+    let notices = crate::fts::notices_len();
     let out = f();
+    crate::fts::truncate_notices(notices);
     SUPPRESSED.with(|s| s.set(previous));
     out
 }
@@ -2966,6 +2986,9 @@ pub struct UserFn {
     /// The schema it lives in (`public` unless created in another).
     pub schema: String,
     pub arg_types: Vec<String>,
+    /// Each input parameter's name (`proargnames`), `""` where it has none;
+    /// empty when none is known. A call's named arguments bind to these.
+    pub arg_names: Vec<String>,
     /// The return type; for a set-returning function, of one row's column.
     pub return_type: String,
     pub returns_set: bool,
@@ -3431,6 +3454,13 @@ pub(crate) fn call_user_function(
     }
 }
 
+/// Is a DEFAULT, kept as SQL, volatile (`contain_volatile_functions`): an
+/// ADD COLUMN with one fills the rows by a rewrite, where any other is
+/// stored once as `attmissingval` (RP-1734).
+pub fn default_sql_is_volatile(sql: &str) -> bool {
+    crate::enum_order::parse_expr(&format!("SELECT {sql}")).is_some_and(|n| has_volatile_call(&n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3444,6 +3474,7 @@ mod tests {
             immutable: false,
             schema: "public".into(),
             arg_types: vec!["text[]".into()],
+            arg_names: Vec::new(),
             return_type: "int4".into(),
             returns_set: false,
             columns: Vec::new(),

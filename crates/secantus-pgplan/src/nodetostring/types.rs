@@ -15,9 +15,9 @@ impl<'a> Analyzer<'a> {
         let (schema, name) = deconstruct_qualified_name(names)?;
         let t = match schema {
             Some(s) => {
-                let nsp = self
-                    .namespace_oid(s)
-                    .ok_or_else(|| AnalysisError::new(format!("schema \"{s}\" does not exist")))?;
+                let nsp = self.namespace_oid(s).ok_or_else(|| {
+                    AnalysisError::pg("3F000", format!("schema \"{s}\" does not exist"))
+                })?;
                 self.cat
                     .types_named(name)
                     .find(|t| t.nsp == nsp)
@@ -30,7 +30,17 @@ impl<'a> Analyzer<'a> {
                     .map(|t| t.oid)
             }),
         };
-        let t = t.ok_or_else(|| AnalysisError::new(format!("type \"{name}\" does not exist")))?;
+        // `typenameType`: the name as `TypeNameToString` writes it.
+        let t = t.ok_or_else(|| {
+            AnalysisError::pg(
+                "42704",
+                format!(
+                    "type \"{}{}\" does not exist",
+                    names.join("."),
+                    if array { "[]" } else { "" }
+                ),
+            )
+        })?;
         Ok(if array { self.cat.array_type(t) } else { t })
     }
 
@@ -43,7 +53,8 @@ impl<'a> Analyzer<'a> {
         let t = if names.is_empty() {
             tn.type_oid
         } else {
-            self.lookup_type_name_oid(&names, !tn.array_bounds.is_empty())?
+            self.lookup_type_name_oid(&names, !tn.array_bounds.is_empty())
+                .map_err(|e| e.at(tn.location))?
         };
         if t == 0 {
             return unsupported("a type without an oid");

@@ -205,6 +205,9 @@ pub(crate) fn candidates(query: &N, lookup: &dyn Fn(&str) -> Option<TableDef>) -
         || !s.locking_clause.is_empty()
         || s.into_clause.is_some()
         || !s.values_lists.is_empty()
+        // No FROM item, no join to remove; said before the statement is
+        // copied (RP-303).
+        || s.from_clause.is_empty()
     {
         return Vec::new();
     }

@@ -230,8 +230,9 @@ def build_wheels(
             assets / f"secantusdb-{mongodb_version}-{target}.tar.gz",
             f"secantus-mdb-admin{suffix}",
         )
-    # Required on Linux and macOS. No secantusd-pg release has a Windows
-    # archive yet, so a Windows wheel carries one only once a release does.
+    # Required on Linux and macOS. A secantusd-pg release up to
+    # 0.1.0-beta.21 has no Windows archive, so a Windows wheel carries the
+    # server only when the release it bundles has one.
     pg_archive = assets / f"secantusd-pg-{postgres_version}-{target}.tar.gz"
     if not _windows(target) or pg_archive.exists():
         binaries[f"secantusd-pg{suffix}"] = read_archive(pg_archive, f"secantusd-pg{suffix}")

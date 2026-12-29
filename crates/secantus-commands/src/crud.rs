@@ -55,7 +55,7 @@ pub(crate) fn validation_error_info(validator: &Document, doc: &Document) -> Doc
 
 use crate::argtypes;
 use crate::util::{as_i64, bool_field, coll_arg, command_error, doc_field, write_error};
-use crate::{CommandContext, CommandError, HandlerResult, StorageError};
+use crate::{CommandContext, CommandError, HandlerResult, StorageError, UpdateOutcome};
 
 /// `$read`'s result, unless it failed as its plan was chosen or run: that is
 /// the statement's write error, and nothing is written (RM-937). The write's
@@ -233,30 +233,21 @@ fn id_dollar_error(index: usize, field: &str) -> Document {
 /// The deepest a stored document may nest, the document itself counting as
 /// one. mongod refuses an insert past it with 15 (measured 8.2.11,
 /// 2026-10-12); these were stored.
-const MAX_NESTING_DEPTH: usize = 180;
+const MAX_NESTING_DEPTH: usize = secantus_core::depth::MAX_STORED;
 
 /// A document nested to the limit holds at least this many bytes: eight for
 /// each level. A shorter one is not walked.
 const DEEP_DOCUMENT_BYTES: usize = MAX_NESTING_DEPTH * 8;
 
-fn too_deep(value: &Bson, above: usize) -> bool {
-    match value {
-        Bson::Document(d) => {
-            above + 1 > MAX_NESTING_DEPTH || d.values().any(|v| too_deep(v, above + 1))
-        }
-        Bson::Array(a) => above + 1 > MAX_NESTING_DEPTH || a.iter().any(|v| too_deep(v, above + 1)),
-        _ => false,
-    }
-}
-
 fn raw_too_deep(value: bson::RawBsonRef<'_>, above: usize) -> bool {
     match value {
         bson::RawBsonRef::Document(d) => {
-            above + 1 > MAX_NESTING_DEPTH
+            // An empty one takes no level (`secantus_core::depth`).
+            (above >= MAX_NESTING_DEPTH && d.iter().next().is_some())
                 || d.iter().flatten().any(|(_, v)| raw_too_deep(v, above + 1))
         }
         bson::RawBsonRef::Array(a) => {
-            above + 1 > MAX_NESTING_DEPTH
+            (above >= MAX_NESTING_DEPTH && a.into_iter().next().is_some())
                 || a.into_iter().flatten().any(|v| raw_too_deep(v, above + 1))
         }
         _ => false,
@@ -284,9 +275,7 @@ pub(crate) fn insert_document_error(d: &Document) -> Option<(i32, String)> {
         }
         _ => {}
     }
-    d.values()
-        .any(|v| too_deep(v, 1))
-        .then(|| text(too_deep_error(0)))
+    secantus_core::depth::exceeds_stored(d).then(|| text(too_deep_error(0)))
 }
 
 fn too_deep_error(index: usize) -> Document {
@@ -1394,7 +1383,7 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
             continue;
         }
-        if d.values().any(|v| too_deep(v, 1)) {
+        if secantus_core::depth::exceeds_stored(d) {
             pre_errors.push(too_deep_error(index));
             if ordered {
                 break;
@@ -1589,6 +1578,19 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         crate::lastop::starting_op(storage, index);
         let _access = crate::topstats::access(&ctx.db_name, &coll, crate::topstats::REMOVE);
         let Bson::Document(spec) = spec else { continue };
+        // The statement runs under a CurOp of its own, as mongod's
+        // `performSingleDeleteOp` pushes one: listed as op `remove`, the
+        // statement as its command (RM-216).
+        secantus_core::deadline::begin_write_statement(
+            spec.get("limit").and_then(crate::util::as_i64) == Some(1)
+                && express_write(spec.get_document("q").ok()),
+        );
+        let _listed = crate::ops::list_statement_of(
+            "remove",
+            "remove",
+            format!("{}.{coll}", ctx.db_name),
+            crate::ops::listed_delete_statement(spec),
+        );
         let mut refused: Option<(i32, String)> = let_problem.clone();
         if refused.is_none() {
             // `{$natural: 2}`, or `$natural` beside another field.
@@ -1718,7 +1720,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         storage.set_statement_position(Some(index));
         // The statement's read of its documents, run as mongod's plan for
         // it runs, counting what it examines (RM-023).
-        let selection = unless_read_fails!(
+        let select = || {
             crate::explain::order::write_selection(
                 storage,
                 &crate::explain::order::Ask {
@@ -1738,13 +1740,10 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     upsert: false,
                     returns: false,
                 },
-            ),
-            index,
-            "delete",
-            write_errors,
-            ordered
-        )
-        .unwrap_or(None);
+            )
+        };
+        let selection =
+            unless_read_fails!(select(), index, "delete", write_errors, ordered).unwrap_or(None);
         if let Some(sel) = selection.as_ref().filter(|s| s.pending.is_none()) {
             crate::profiler::note_statement_exec(crate::profiler::StatementExec {
                 summary: Some(sel.summary.clone()),
@@ -1756,8 +1755,8 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // A delete of ONE document removes the first its query matches in
         // the order mongod reads them.
         use crate::explain::order::Pin;
-        let first = if let Some(sel) = selection {
-            Pin::of(sel)
+        let first = if selection.is_some() {
+            Pin::Store(Vec::new())
         } else if limit == 1 {
             Pin::rows(
                 unless_read_fails!(
@@ -1866,18 +1865,29 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 exec: false,
             })
         } else {
-            crate::explain::order::in_delete_batches(storage, || {
-                crate::explain::order::pinned(storage, first, || {
-                    storage.delete_matching_hinted(
-                        &ctx.db_name,
-                        &coll,
-                        &filter,
-                        limit,
-                        &let_vars,
-                        collation.as_ref(),
-                        argtypes::given_hint(spec),
-                    )
-                })
+            let delete = || {
+                storage.delete_matching_hinted(
+                    &ctx.db_name,
+                    &coll,
+                    &filter,
+                    limit,
+                    &let_vars,
+                    collation.as_ref(),
+                    argtypes::given_hint(spec),
+                )
+            };
+            crate::explain::order::in_delete_batches(storage, || match selection {
+                Some(selection) => crate::explain::order::write_selected(
+                    storage,
+                    selection,
+                    &filter,
+                    false,
+                    false,
+                    select,
+                    |deleted| *deleted,
+                    |_| delete(),
+                ),
+                None => crate::explain::order::pinned(storage, first, delete),
             })
         };
         if deleted.is_ok() {
@@ -1924,7 +1934,17 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // A write conflict fails the whole statement command-level (mongod
             // semantics), so the dispatch txn envelope attaches the transient
             // label and drivers retry the transaction.
-            Err(e @ StorageError::WriteConflict) => return Ok(command_error(e).into_reply()),
+            Err(e @ StorageError::WriteConflict) => {
+                let reply = command_error(e).into_reply();
+                // The statement's own line says how it failed too.
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32,
+                    "code": reply.get_i32("code").unwrap_or(0),
+                    "errmsg": reply.get_str("errmsg").unwrap_or_default(),
+                }));
+                statements.close(n, 0, 0, &write_errors);
+                return Ok(reply);
+            }
             Err(e) => {
                 // An interrupt ends the batch, ordered or not (RM-313).
                 let stop = ordered || is_interruption(&e);
@@ -2414,6 +2434,21 @@ const PIPELINE_UPDATE_STAGES: [&str; 6] = [
     "$replaceWith",
 ];
 
+/// Make the collection an upsert names when there is none: mongod acquires it
+/// as one it may create before it reads the statement, so a statement it then
+/// refuses leaves an empty collection, and a hint is judged against it
+/// (measured 8.2.11).
+pub(crate) fn create_for_upsert(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+) -> Result<(), CommandError> {
+    if !storage.collection_exists(db, coll).map_err(command_error)? {
+        storage.create_collection(db, coll).map_err(command_error)?;
+    }
+    Ok(())
+}
+
 /// Parse-time check of an operator-form update document, mirroring
 /// `secantus.update.validate_update_doc`: `Some((code, errmsg))` for an unknown
 /// modifier (9), an empty update path (56), or a path conflict (40), else `None`
@@ -2425,7 +2460,7 @@ const PIPELINE_UPDATE_STAGES: [&str; 6] = [
 /// with both an unknown modifier and an empty path answers whichever comes
 /// first. `secantus_core::update::update_spec_error` is that walk, shared with
 /// the engine so the two cannot drift.
-fn update_spec_error(u: &Document) -> Option<(i32, String)> {
+pub(crate) fn update_spec_error(u: &Document) -> Option<(i32, String)> {
     secantus_core::update::update_spec_error(u)
 }
 
@@ -2705,6 +2740,18 @@ pub(crate) fn update_in(
         crate::lastop::starting_op(storage, index);
         let _access = crate::topstats::access(db_name, &coll, crate::topstats::UPDATE);
         let Bson::Document(spec) = spec else { continue };
+        // The statement runs under a CurOp of its own, as mongod's
+        // `performSingleUpdateOp` pushes one: listed as op `update`, the
+        // statement as its command (RM-216).
+        secantus_core::deadline::begin_write_statement(
+            !spec.get_bool("multi").unwrap_or(false) && express_write(spec.get_document("q").ok()),
+        );
+        let _listed = crate::ops::list_statement_of(
+            "update",
+            "update",
+            format!("{db_name}.{coll}"),
+            crate::ops::listed_update_statement(spec),
+        );
 
         if let Some((code, errmsg)) = &let_problem {
             write_errors.push(Bson::Document(doc! {
@@ -2732,8 +2779,6 @@ pub(crate) fn update_in(
             }
             continue;
         }
-        // An unresolvable `hint` fails THIS statement, not the batch (see the
-        // note above the loop).
         // An update with a sort reads one document (mongod 8.2.11 prints
         // `limit=1` and the sort).
         let q_spec = doc_field(spec, "q");
@@ -2761,9 +2806,16 @@ pub(crate) fn update_in(
             }
             continue;
         }
-        if let Err(e) = argtypes::require_natural_hint(spec.get("hint")).and_then(|()| {
-            crate::util::validate_hint(storage, db_name, &coll, spec.get("hint"), &query)
-        }) {
+        let hint_problem = || {
+            argtypes::require_natural_hint(spec.get("hint"))
+                .and_then(|()| {
+                    crate::util::validate_hint(storage, db_name, &coll, spec.get("hint"), &query)
+                })
+                .err()
+        };
+        // A time-series collection's one update, of the meta field, is an
+        // update of its buckets.
+        if let Some(e) = ts_fields.as_ref().and_then(|_| hint_problem()) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32,
                 "code": e.code,
@@ -2774,9 +2826,6 @@ pub(crate) fn update_in(
             }
             continue;
         }
-
-        // A time-series collection's one update, of the meta field, is an
-        // update of its buckets.
         if ts_fields.is_some() {
             // The statement runs, and is profiled and logged as one.
             statements.update(
@@ -2816,6 +2865,16 @@ pub(crate) fn update_in(
             }
             continue;
         }
+        // The statement is read with the collection held, which an upsert
+        // makes first: one refused below leaves it behind.
+        let upsert = bool_field(spec, "upsert", false);
+        if upsert {
+            create_for_upsert(storage, db_name, &coll)?;
+        }
+        // An upsert whose query holds `$expr` is refused for that before the
+        // query is parsed, once the update is.
+        let expr_upsert =
+            upsert && secantus_core::update::upsert_query_has_expr(&doc_field(spec, "q"));
         // Per-statement constants (`c`): more variables, for a PIPELINE update
         // only. They were accepted and ignored, so `$$k` was an undefined
         // variable (measured 8.2.11, 2026-10-10).
@@ -2932,7 +2991,6 @@ pub(crate) fn update_in(
             }
         }
         let multi = bool_field(spec, "multi", false);
-        let upsert = bool_field(spec, "upsert", false);
         // A replacement document cannot apply to many documents. mongod refuses
         // the statement (measured 8.2.11, 2026-10-01); this applied it.
         let is_replacement_doc = matches!(spec.get("u"),
@@ -2962,7 +3020,7 @@ pub(crate) fn update_in(
                 bound.extend(c.keys().cloned());
             }
             let found = match spec.get("q") {
-                Some(Bson::Document(q)) => {
+                Some(Bson::Document(q)) if !expr_upsert => {
                     { argtypes::expression_problem_in_filter_with(q, &bound, &stmt_vars) }
                         .map(|(c, m)| (c, m, String::new()))
                 }
@@ -3035,6 +3093,132 @@ pub(crate) fn update_in(
             }
             continue;
         }
+        // arrayFilters (`$[ident]`) is per-update-statement. The `$` / `$[]`
+        // positional operators resolve in storage regardless; `$[ident]`
+        // needs these filter docs. A bad one is the statement's error
+        // (`writeErrors` with `ok: 1`), so an unordered batch's others apply.
+        let array_filters: Vec<Document> = spec
+            .get("arrayFilters")
+            .and_then(Bson::as_array)
+            .map(|a| a.iter().filter_map(|b| b.as_document().cloned()).collect())
+            .unwrap_or_default();
+        if let Some(e) = spec
+            .get("u")
+            .and_then(Bson::as_document)
+            .and_then(|u| argtypes::array_filters_refusal(u, &array_filters))
+        {
+            write_errors.push(Bson::Document(doc! {
+                "index": index as i32,
+                "code": e.code,
+                "errmsg": e.errmsg.clone(),
+            }));
+            if ordered {
+                break;
+            }
+            continue;
+        }
+        if let Some(Bson::Array(stages)) = spec.get("u") {
+            // Validate the shape up-front — real mongod returns a command-level
+            // error for a malformed/unknown stage, not a per-op writeError.
+            // A stage mongod does not know, or one with no name or two, fails
+            // the command. A stage it knows but does not run in an update
+            // fails the statement (measured 8.2.11, 2026-10-12).
+            let mut refused: Option<(i32, String)> = None;
+            for stage in stages {
+                match stage {
+                    Bson::Document(s) if s.len() == 1 => {
+                        let name = s.keys().next().map(String::as_str).unwrap_or("");
+                        if !crate::aggregate::recognized_stage(name) {
+                            return Ok(CommandError::new(
+                                40324,
+                                "Location40324",
+                                format!("Unrecognized pipeline stage name: '{name}'"),
+                            )
+                            .into_reply());
+                        }
+                        if !PIPELINE_UPDATE_STAGES.contains(&name) && refused.is_none() {
+                            refused = Some((
+                                72,
+                                format!("{name} is not allowed to be used within an update"),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Ok(CommandError::new(
+                            40323,
+                            "Location40323",
+                            "A pipeline stage specification object must contain exactly one \
+                             field.",
+                        )
+                        .into_reply())
+                    }
+                }
+            }
+            // What a stage holds is checked as `aggregate` checks it, and
+            // reported against the statement.
+            if refused.is_none() {
+                refused = crate::pipeline_limits::check(stages)
+                    .err()
+                    .map(|e| (e.code, e.errmsg.clone()));
+            }
+            if refused.is_none() {
+                refused = argtypes::stage_spec_error(stages).or_else(|| {
+                    crate::aggregate::validate_parse(stages)
+                        .and_then(|()| crate::aggregate::validate_unknown_exprs(stages))
+                        .err()
+                        .map(|e| (e.code, e.errmsg.clone()))
+                });
+            }
+            if refused.is_none() && spec.get("arrayFilters").is_some_and(|f| f != &Bson::Null) {
+                refused = Some((
+                    9,
+                    "arrayFilters may not be specified for pipeline-style updates".to_string(),
+                ));
+            }
+            if let Some((code, errmsg)) = refused {
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32, "code": code, "errmsg": errmsg,
+                }));
+                if ordered {
+                    break;
+                }
+                continue;
+            }
+        }
+        // Refused as mongod parses the statement, before any document is read.
+        if expr_upsert {
+            write_errors.push(Bson::Document(doc! {
+                "index": index as i32,
+                "code": 224,
+                "errmsg": "$expr is not allowed in the query predicate for an upsert",
+            }));
+            if ordered {
+                break;
+            }
+            continue;
+        }
+        if let Some((code, errmsg)) = sort_spec.as_ref().and_then(argtypes::sort_spec_problem) {
+            write_errors.push(Bson::Document(doc! {
+                "index": index as i32, "code": code, "errmsg": errmsg,
+            }));
+            if ordered {
+                break;
+            }
+            continue;
+        }
+        // An unresolvable `hint` fails THIS statement, not the batch (see the
+        // note above the loop), once the statement is parsed.
+        if let Some(e) = hint_problem() {
+            write_errors.push(Bson::Document(doc! {
+                "index": index as i32,
+                "code": e.code,
+                "errmsg": e.errmsg.clone(),
+            }));
+            if ordered {
+                break;
+            }
+            continue;
+        }
         if let Some(e) = near_refusal(
             storage,
             db_name,
@@ -3058,70 +3242,64 @@ pub(crate) fn update_in(
         // it runs, counting what it examines (RM-023): every match for an
         // update of many, up to the first for an update of one, under its
         // sort when it has one.
+        let asked = q.clone();
+        let select = || {
+            crate::explain::order::write_selection(
+                storage,
+                &crate::explain::order::Ask {
+                    db: db_name,
+                    coll: &coll,
+                    filter: &asked,
+                    sort: sort_spec.as_ref(),
+                    hint: argtypes::given_hint(spec),
+                    collation: collation.as_ref(),
+                    vars: &stmt_vars,
+                    limit: 0,
+                    asked: Default::default(),
+                },
+                crate::explain::order::Planned::Write {
+                    delete: false,
+                    multi,
+                    upsert,
+                    returns: false,
+                },
+            )
+        };
         let selection = if absent {
             None
         } else {
-            unless_read_fails!(
-                crate::explain::order::write_selection(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: db_name,
-                        coll: &coll,
-                        filter: &q,
-                        sort: sort_spec.as_ref(),
-                        hint: argtypes::given_hint(spec),
-                        collation: collation.as_ref(),
-                        vars: &stmt_vars,
-                        limit: 0,
-                        asked: Default::default(),
-                    },
-                    crate::explain::order::Planned::Write {
-                        delete: false,
-                        multi,
-                        upsert,
-                        returns: false,
-                    },
-                ),
-                index,
-                "update",
-                write_errors,
-                ordered
-            )
-            // Any other error fails the update's own read too.
-            .unwrap_or(None)
+            unless_read_fails!(select(), index, "update", write_errors, ordered)
+                // Any other error fails the update's own read too.
+                .unwrap_or(None)
         };
         // An update under a sort (8.0) takes the document that sorts first,
         // which the statement's read above found as mongod's plan for it
         // (UPDATE over a SORT, or over a read in the sort's order) reads it
-        // (RM-376), and the write is pinned to it. Nothing matched -> the
-        // filter stays, so an upsert still upserts.
-        // The filter names the sorted first document alone, once found.
-        let mut named = false;
-        if let (Some(sort), false) = (&sort_spec, absent) {
-            let sorted = match &selection {
-                Some(sel) => Ok(sel.first.iter().cloned().collect::<Vec<_>>()),
-                None => crate::explain::order::find(
-                    storage,
-                    &crate::explain::order::Ask {
-                        db: db_name,
-                        coll: &coll,
-                        filter: &q,
-                        sort: Some(sort),
-                        hint: None,
-                        collation: collation.as_ref(),
-                        vars: &Vars::new(),
+        // (RM-376), and the write is pinned to it. A read no stream runs is
+        // made here, and the filter then names what it found; nothing
+        // matched -> the filter stays, so an upsert still upserts.
+        if let (Some(sort), None, false) = (&sort_spec, &selection, absent) {
+            let sorted = crate::explain::order::find(
+                storage,
+                &crate::explain::order::Ask {
+                    db: db_name,
+                    coll: &coll,
+                    filter: &q,
+                    sort: Some(sort),
+                    hint: None,
+                    collation: collation.as_ref(),
+                    vars: &Vars::new(),
+                    limit: 1,
+                    // An update of one document under a sort: mongod's
+                    // query has a limit of one.
+                    asked: crate::near::Asked {
                         limit: 1,
-                        // An update of one document under a sort: mongod's
-                        // query has a limit of one.
-                        asked: crate::near::Asked {
-                            limit: 1,
-                            sort: Some(sort),
-                            cached: true,
-                            ..Default::default()
-                        },
+                        sort: Some(sort),
+                        cached: true,
+                        ..Default::default()
                     },
-                ),
-            };
+                },
+            );
             // A document the sort cannot be built for (parallel arrays, an
             // ambiguous index component) is the statement's writeError under
             // the update executor's wrapper, as on mongod 8.2.1 (RM-332); this
@@ -3140,7 +3318,6 @@ pub(crate) fn update_in(
                 if let Ok(d) = secantus_core::bsondoc::from_bytes(first.as_slice()) {
                     if let Some(id) = d.get("_id") {
                         q = doc! { "_id": id.clone() };
-                        named = true;
                     }
                 }
             }
@@ -3156,15 +3333,8 @@ pub(crate) fn update_in(
         // An update of ONE document changes the first its query matches in
         // the order mongod reads them.
         use crate::explain::order::Pin;
-        let first = if let Some(sel) = selection {
-            // Under a filter that names one document, the read's other
-            // matches are not its candidates.
-            match named {
-                true => Pin::of(sel).first_only(),
-                false => Pin::of(sel),
-            }
-        } else if multi || absent {
-            if !absent {
+        let first = if multi || absent || selection.is_some() {
+            if !absent && selection.is_none() {
                 // An update of many documents reads them in no order of its
                 // own, and mongod still plans it through its plan cache. A
                 // read that fails here fails the update's own read too.
@@ -3226,68 +3396,27 @@ pub(crate) fn update_in(
             write_errors.push(Bson::Document(e));
             break;
         }
+        // The write, over the documents the statement's read names.
+        let run =
+            |selection: Option<crate::explain::order::Selection>,
+             first: Pin,
+             q: &Document,
+             write: &mut dyn FnMut(bool) -> Result<UpdateOutcome, StorageError>| {
+                match selection {
+                    Some(selection) => crate::explain::order::write_selected(
+                        storage,
+                        selection,
+                        q,
+                        upsert,
+                        sort_spec.is_some(),
+                        select,
+                        |outcome: &UpdateOutcome| outcome.matched,
+                        write,
+                    ),
+                    None => crate::explain::order::pinned(storage, first, || write(upsert)),
+                }
+            };
         let outcome = if let Some(Bson::Array(stages)) = spec.get("u") {
-            // Validate the shape up-front — real mongod returns a command-level
-            // error for a malformed/unknown stage, not a per-op writeError.
-            // A stage mongod does not know, or one with no name or two, fails
-            // the command. A stage it knows but does not run in an update
-            // fails the statement (measured 8.2.11, 2026-10-12).
-            let mut refused: Option<(i32, String)> = None;
-            for stage in stages {
-                match stage {
-                    Bson::Document(s) if s.len() == 1 => {
-                        let name = s.keys().next().map(String::as_str).unwrap_or("");
-                        if !crate::aggregate::recognized_stage(name) {
-                            return Ok(CommandError::new(
-                                40324,
-                                "Location40324",
-                                format!("Unrecognized pipeline stage name: '{name}'"),
-                            )
-                            .into_reply());
-                        }
-                        if !PIPELINE_UPDATE_STAGES.contains(&name) && refused.is_none() {
-                            refused = Some((
-                                72,
-                                format!("{name} is not allowed to be used within an update"),
-                            ));
-                        }
-                    }
-                    _ => {
-                        return Ok(CommandError::new(
-                            40323,
-                            "Location40323",
-                            "A pipeline stage specification object must contain exactly one \
-                             field.",
-                        )
-                        .into_reply())
-                    }
-                }
-            }
-            // What a stage holds is checked as `aggregate` checks it, and
-            // reported against the statement.
-            if refused.is_none() {
-                refused = argtypes::stage_spec_error(stages).or_else(|| {
-                    crate::aggregate::validate_parse(stages)
-                        .and_then(|()| crate::aggregate::validate_unknown_exprs(stages))
-                        .err()
-                        .map(|e| (e.code, e.errmsg.clone()))
-                });
-            }
-            if refused.is_none() && spec.get("arrayFilters").is_some_and(|f| f != &Bson::Null) {
-                refused = Some((
-                    9,
-                    "arrayFilters may not be specified for pipeline-style updates".to_string(),
-                ));
-            }
-            if let Some((code, errmsg)) = refused {
-                write_errors.push(Bson::Document(doc! {
-                    "index": index as i32, "code": code, "errmsg": errmsg,
-                }));
-                if ordered {
-                    break;
-                }
-                continue;
-            }
             statements.update(
                 db_name,
                 &coll,
@@ -3300,7 +3429,7 @@ pub(crate) fn update_in(
             if absent {
                 continue;
             }
-            crate::explain::order::pinned(storage, first, || {
+            run(selection, first, &q, &mut |upsert| {
                 storage.update_matching_pipeline_supplied(
                     db_name,
                     &coll,
@@ -3323,32 +3452,6 @@ pub(crate) fn update_in(
                     u = filled;
                 }
             }
-            // arrayFilters (`$[ident]`) is per-update-statement. The `$` / `$[]`
-            // positional operators resolve in storage regardless; `$[ident]`
-            // needs these filter docs.
-            let array_filters: Vec<Document> = spec
-                .get("arrayFilters")
-                .and_then(Bson::as_array)
-                .map(|a| a.iter().filter_map(|b| b.as_document().cloned()).collect())
-                .unwrap_or_default();
-            // PER-STATEMENT, not command-level: mongod reports this in
-            // `writeErrors` with `ok: 1`, so an unordered batch's other
-            // statements still apply. It used to fail the whole command, which
-            // a driver sees as a different exception class entirely
-            // (`OperationFailure` rather than `WriteError`).
-            if let Some(e) = argtypes::array_filters_problem(&array_filters)
-                .or_else(|| argtypes::array_filter_identifier_error(&u, &array_filters))
-            {
-                write_errors.push(Bson::Document(doc! {
-                    "index": index as i32,
-                    "code": e.code,
-                    "errmsg": e.errmsg.clone(),
-                }));
-                if ordered {
-                    break;
-                }
-                continue;
-            }
             statements.update(
                 db_name,
                 &coll,
@@ -3370,7 +3473,7 @@ pub(crate) fn update_in(
                 }
                 continue;
             }
-            crate::explain::order::pinned(storage, first, || {
+            run(selection, first, &q, &mut |upsert| {
                 storage.update_matching_array_filters(
                     db_name,
                     &coll,
@@ -3462,7 +3565,17 @@ pub(crate) fn update_in(
             // A write conflict fails the whole statement command-level (mongod
             // semantics), so the dispatch txn envelope attaches the transient
             // label and drivers retry the transaction.
-            Err(e @ StorageError::WriteConflict) => return Ok(command_error(e).into_reply()),
+            Err(e @ StorageError::WriteConflict) => {
+                let reply = command_error(e).into_reply();
+                // The statement's own line says how it failed too.
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32,
+                    "code": reply.get_i32("code").unwrap_or(0),
+                    "errmsg": reply.get_str("errmsg").unwrap_or_default(),
+                }));
+                statements.close(n, n_modified, upserted.len(), &write_errors);
+                return Ok(reply);
+            }
             Err(e) => {
                 let failing = match &e {
                     StorageError::ValidationFailure(d) => Some(d.clone()),
@@ -3504,12 +3617,31 @@ fn is_interruption(e: &StorageError) -> bool {
         if *code == secantus_core::deadline::MaxTimeMsExpired::CODE)
 }
 
+/// Whether mongod gives a write of one document by `query` an express plan:
+/// an equality on `_id` and nothing more.
+pub(crate) fn express_write(query: Option<&Document>) -> bool {
+    query.is_some_and(|q| {
+        q.len() == 1
+            && match q.get("_id") {
+                None | Some(Bson::RegularExpression(_)) => false,
+                Some(Bson::Document(d)) => !d.keys().any(|k| k.starts_with('$')),
+                Some(_) => true,
+            }
+    })
+}
+
 /// A statement interrupted while its plan ran -- in its scan or a filter's
 /// expression -- under mongod's executor wrapper; one interrupted between
 /// statements is bare (measured 8.2.11: the same kill of a 50-statement
 /// batch answers either, by where it lands).
 fn interrupted_in_plan(mut we: Document, command: &str) -> Document {
     use secantus_core::deadline::MaxTimeMsExpired as E;
+    // Met waiting out another's write, it is bare (measured 8.2.11,
+    // 2026-12-29: `maxTimeMS` and `killOp` of an update waiting on a
+    // transaction's document).
+    if secantus_core::deadline::take_backoff_interrupted() {
+        return we;
+    }
     if we.get_i32("code") == Ok(E::CODE) && we.get_str("errmsg") == Ok(E::MESSAGE) {
         we.insert(
             "errmsg",

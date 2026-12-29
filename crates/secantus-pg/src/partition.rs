@@ -150,10 +150,28 @@ fn cmp_end(a: &End, b: &End) -> Ordering {
         (End::Min, End::Min) | (End::Max, End::Max) => Ordering::Equal,
         (End::Min, _) | (_, End::Max) => Ordering::Less,
         (_, End::Min) | (End::Max, _) => Ordering::Greater,
-        (End::Value(x), End::Value(y)) => {
-            secantus_pgplan::compare_values(x, y).unwrap_or(Ordering::Equal)
-        }
+        (End::Value(x), End::Value(y)) => cmp_datum(x, y).unwrap_or(Ordering::Equal),
     }
+}
+
+thread_local! {
+    /// The first error a bound comparison met: the collation's comparator
+    /// raising (RP-2116). `cmp_end` answers an `Ordering`, so
+    /// `prepare_partition` raises it once its checks end, before anything
+    /// they concluded.
+    static BOUND_COMPARE_ERROR: std::cell::RefCell<Option<secantus_pgplan::Error>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Two bound datums of one key as `partsupfunc` compares them under the
+/// key's collation. An error is kept for `prepare_partition`.
+fn cmp_datum(x: &Bson, y: &Bson) -> Option<Ordering> {
+    partitions::compare_bound_datums(x, y).unwrap_or_else(|e| {
+        BOUND_COMPARE_ERROR.with(|slot| {
+            slot.borrow_mut().get_or_insert(e);
+        });
+        None
+    })
 }
 
 /// `partition_rbound_cmp`: two range bounds compared column by column, a
@@ -475,6 +493,21 @@ impl PgHandler {
     /// rewrite its datums to their canonical text (`'2023-1-1'` is stored as
     /// `2023-01-01`, as `pg_get_expr` prints it).
     pub(crate) fn prepare_partition(
+        &self,
+        name: &str,
+        parent_name: &str,
+        bound: &mut Document,
+    ) -> PgWireResult<()> {
+        BOUND_COMPARE_ERROR.with(|slot| slot.borrow_mut().take());
+        let checked = self.prepare_partition_compared(name, parent_name, bound);
+        // A comparison that raised decided nothing: its error is the answer.
+        match BOUND_COMPARE_ERROR.with(|slot| slot.borrow_mut().take()) {
+            Some(e) => Err(Self::err(&e)),
+            None => checked,
+        }
+    }
+
+    fn prepare_partition_compared(
         &self,
         name: &str,
         parent_name: &str,
@@ -802,7 +835,7 @@ impl PgHandler {
                         values.iter().any(|v| match (m, v) {
                             (Bson::Null, Bson::Null) => true,
                             (Bson::Null, _) | (_, Bson::Null) => false,
-                            _ => secantus_pgplan::compare_values(m, v) == Some(Ordering::Equal),
+                            _ => cmp_datum(m, v) == Some(Ordering::Equal),
                         })
                     });
                     if let Some((s, _)) = holder {

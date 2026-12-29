@@ -2360,8 +2360,15 @@ fn vector_arg(v: &Bson) -> Result<TsVector> {
     parse_vector(&text_of(v))
 }
 
-fn query_arg(v: &Bson) -> Result<Option<Query>> {
-    parse_query(&text_of(v))
+/// A tsquery argument, read back from its stored text. It is a VALUE, not
+/// input: the cast that made it raised any "doesn't contain lexemes"
+/// NOTICE, so reading it again raises none (PostgreSQL 15.20 sends one
+/// NOTICE for `numnode(c::tsquery)` over an empty `c`, RP-1783).
+pub fn query_arg(v: &Bson) -> Result<Option<Query>> {
+    let n = notices_len();
+    let q = parse_query(&text_of(v));
+    truncate_notices(n);
+    q
 }
 
 fn strings(v: &Bson) -> Result<Vec<String>> {
@@ -2436,12 +2443,7 @@ fn rewrite_by_query(q: &Option<Query>, sql: &str) -> Result<Option<Query>> {
     let rows = crate::correlated::run_sql(sql)?;
     // The rows are tsquery VALUES, not input: an empty one raises no
     // "doesn't contain lexemes" notice.
-    let stored = |v: &Bson| {
-        let n = notices_len();
-        let q = query_arg(v);
-        truncate_notices(n);
-        q
-    };
+    let stored = query_arg;
     crate::ts_rewrite::rewrite_rows(
         q,
         rows.iter().map(|r| match (&r[0], &r[1]) {

@@ -7,9 +7,8 @@
 //! the pure-Python `encode_value` and is pinned against it by a parity test
 //! (`tests/test_rust_sortkey_parity.py`) and the cargo unit tests below.
 //!
-//! Collation-normalised string keys and the single-byte-exponent overflow
-//! fallback are reproduced; `numericOrdering` index encoding is intentionally
-//! out of scope (matches Python — those queries fall back to COLLSCAN).
+//! Collation-normalised string keys (ICU sort keys, `numericOrdering`
+//! included) and the single-byte-exponent overflow fallback are reproduced.
 
 use bson::{Bson, Document};
 

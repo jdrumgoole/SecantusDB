@@ -64,10 +64,6 @@ pub(crate) fn invalid_database_name(db: &str, doc: &Document) -> Option<CommandE
 }
 
 /// A document as mongod prints one in a message: `{ a: 1 }`.
-fn spaced(d: &Document) -> String {
-    spaced_value(&Bson::Document(d.clone()))
-}
-
 /// A value as mongod prints one in a message. An array prints as the
 /// document it is in BSON, keyed by position: `{ 0: { $match: {} } }`.
 pub(crate) fn spaced_value(v: &Bson) -> String {
@@ -193,18 +189,12 @@ pub(crate) fn create(doc: &Document) -> Result<(), CommandError> {
         ));
     }
     if let Some(id_index) = object(doc, "create", "idIndex")? {
-        let key = id_index.get_document("key").ok();
-        let is_id = key
-            .is_some_and(|k| k.len() == 1 && k.get("_id").and_then(crate::util::as_i64) == Some(1));
-        if let (Some(key), false) = (key, is_id) {
-            return Err(CommandError::new(
-                2,
-                "BadValue",
-                format!(
-                    "The field 'key' for an _id index must be {{_id: 1}}, but got {}",
-                    spaced(key)
-                ),
-            ));
+        let default = crate::util::requested_collation(doc)
+            .ok()
+            .map(|given| given.named().flatten());
+        let default = default.as_ref().map(Option::as_ref);
+        if let Some(problem) = crate::admin::id_index_problem(id_index, default) {
+            return Err(problem);
         }
     }
     match doc.get("clusteredIndex") {

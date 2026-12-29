@@ -388,6 +388,7 @@ pub(crate) fn finish(
             }
         }
         who.append(&mut entry);
+        crate::opdebug::write_conflicts(&mut entry);
         let entry = crate::opdebug::reorder(entry, crate::opdebug::PROFILE_ORDER);
         logged |= decide(&pending.db, settings, &entry, millis, ctx);
     }
@@ -745,7 +746,7 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
             entry.insert("queryFramework", framework);
         }
     }
-    if let Some(c) = &ctx.op_counts {
+    if let Some(c) = ctx.op_counts.as_ref().filter(|_| ok) {
         if let Some(n) = c.keys_inserted {
             entry.insert("keysInserted", n);
         }
@@ -1219,6 +1220,7 @@ impl Statement {
                 out.insert("keysDeleted", n);
             }
         }
+        crate::opdebug::write_conflicts(out);
     }
 
     fn entry(&self, who: &Who) -> Document {
@@ -1379,6 +1381,18 @@ pub(crate) fn note_statement_exec(exec: StatementExec) {
     // `metrics.queryExecutor` counts each statement's (RM-846).
     crate::query_executor::add_examined(exec.keys_examined, exec.docs_examined);
     STATEMENT_EXEC.with(|s| *s.borrow_mut() = Some(exec));
+}
+
+/// The statement [`note_statement_exec`] noted read on, or again, after the
+/// document it was to write changed under it, and examined these too.
+pub(crate) fn note_examined_more(keys: i64, docs: i64) {
+    crate::query_executor::add_examined(keys, docs);
+    STATEMENT_EXEC.with(|s| {
+        if let Some(exec) = s.borrow_mut().as_mut() {
+            exec.keys_examined += keys;
+            exec.docs_examined += docs;
+        }
+    });
 }
 
 impl<'a> Statements<'a> {

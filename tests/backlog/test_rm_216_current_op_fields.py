@@ -412,3 +412,108 @@ def test_a_running_writes_row_counts_its_yields_and_delinquency(tmp_path: Any) -
             "maxAcquisitionDelinquencyMillis",
         ]
         assert info["totalDelinquentAcquisitions"] >= 1
+
+
+def _row_while_slow_write(client: Any, write: dict) -> dict:
+    slow = Slow(client)
+    slow.seed(4, per_doc=0.4)
+    thread = threading.Thread(target=lambda: slow.run(write))
+    thread.start()
+    try:
+        time.sleep(0.9)
+        rows = slow.run(
+            {
+                "aggregate": 1,
+                "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
+                "cursor": {},
+            },
+            db="admin",
+        )["cursor"]["firstBatch"]
+    finally:
+        thread.join()
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+@pytest.mark.backlog_fixed("RM-216")
+@pytest.mark.parametrize(
+    "write",
+    [
+        {"update": "c", "updates": [{"q": SLOW, "u": {"$inc": {"n": 1}}, "multi": True}]},
+        {"delete": "c", "deletes": [{"q": SLOW, "limit": 0}]},
+    ],
+    ids=["update", "delete"],
+)
+def test_a_running_writes_row_names_its_plan(tmp_path: Any, write: dict) -> None:
+    """mongod 8.2.11 (measured 2026-12-28, macOS arm64): a running `update`
+    or `delete` statement's row names its plan, `planSummary` right after
+    its `command` (`COLLSCAN` for a scan, `IXSCAN { x: 1 }` for an index),
+    and has no `numInterruptChecks` and no `queryShapeHash`. This server's
+    row had no plan and listed the count."""
+    import contextlib
+
+    from tests.backlog.conftest import _replica_set, rust_mongo_server
+
+    with (
+        contextlib.contextmanager(_replica_set)() as mongod_client,
+        rust_mongo_server(tmp_path / "rs") as rust_client,
+    ):
+        rows = [_row_while_slow_write(c, write) for c in (mongod_client, rust_client)]
+    for row in rows:
+        names = list(row)
+        assert names.index("command") + 1 == names.index("planSummary"), names
+        assert "numInterruptChecks" not in names, names
+        assert "queryShapeHash" not in names, names
+    assert [row["planSummary"] for row in rows] == ["COLLSCAN", "COLLSCAN"]
+    assert rows[0]["command"] == rows[1]["command"]
+
+
+def _yields_while_slow_find(client: Any) -> list:
+    slow = Slow(client)
+    slow.seed(5, per_doc=0.4)
+    client.admin.command("setParameter", 1, internalQueryExecYieldIterations=1)
+    thread = threading.Thread(target=lambda: slow.run({"find": "c", "filter": SLOW}))
+    thread.start()
+    seen = []
+    try:
+        while thread.is_alive():
+            rows = slow.run(
+                {
+                    "aggregate": 1,
+                    "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
+                    "cursor": {},
+                },
+                db="admin",
+            )["cursor"]["firstBatch"]
+            seen += [r["numYields"] for r in rows]
+            time.sleep(0.3)
+    finally:
+        thread.join()
+        client.admin.command("setParameter", 1, internalQueryExecYieldIterations=128)
+    return seen
+
+
+@pytest.mark.backlog_fixed("RM-216")
+def test_a_running_finds_row_counts_its_yields_as_it_goes(tmp_path: Any) -> None:
+    """mongod 8.2.11 (measured 2026-12-15 and 2026-12-28): a `find` over five
+    0.4 s documents, yielding at each work, lists `numYields` rising as it
+    reads (1, 2, 3, 4, 5 over the samples). This server's row said
+    `numYields: 0` until the command ended: its executor pinged the yield
+    policy for a batch's works once the batch was read. Compared: the row
+    climbs past one before the command ends, and never runs ahead."""
+    import contextlib
+
+    from tests.backlog.conftest import _replica_set, rust_mongo_server
+
+    with (
+        contextlib.contextmanager(_replica_set)() as mongod_client,
+        rust_mongo_server(tmp_path / "rs") as rust_client,
+    ):
+        seen = {
+            "mongod": _yields_while_slow_find(mongod_client),
+            "rust": _yields_while_slow_find(rust_client),
+        }
+    for name, values in seen.items():
+        assert values == sorted(values), (name, values)
+        assert len(set(values)) >= 3, (name, values)
+        assert max(values) <= 6, (name, values)

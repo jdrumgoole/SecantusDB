@@ -18,7 +18,7 @@
 //! (`tools/probes/geo_queries.py`).
 
 use crate::fallback::Fallback;
-use crate::query::{bson_type_name, bson_value_repr, format_g};
+use crate::query::{bson_object_repr, bson_type_name, bson_value_repr, format_g};
 use bson::{Bson, Document};
 
 /// `(x, y)`: longitude and latitude in degrees for a shape on the sphere.
@@ -364,10 +364,7 @@ pub fn geojson(d: &Document) -> Parsed<Geom> {
                 })
                 .collect::<Parsed<_>>()?,
         )),
-        _ => bad(format!(
-            "unknown GeoJSON type: {}",
-            bson_value_repr(&Bson::Document(d.clone()))
-        )),
+        _ => bad(format!("unknown GeoJSON type: {}", bson_object_repr(d))),
     }
 }
 
@@ -421,10 +418,7 @@ fn specifier(key: &str, v: &Bson) -> Option<Parsed<Shape>> {
 }
 
 fn echoed(op: &str, arg: &Document) -> String {
-    format!(
-        "{{ {op}: {} }}",
-        bson_value_repr(&Bson::Document(arg.clone()))
-    )
+    format!("{{ {op}: {} }}", bson_object_repr(arg))
 }
 
 /// The shape of a `$geoWithin` (or `$within`) query.
@@ -437,7 +431,7 @@ pub fn within_shape(op: &str, arg: &Bson) -> Parsed<Shape> {
         if shape.is_some() {
             return bad(format!(
                 "$geoWithin doesn't accept multiple shapes {op}: {}",
-                bson_value_repr(&Bson::Document(arg.clone()))
+                bson_object_repr(arg)
             ));
         }
         match specifier(key, v) {
@@ -750,7 +744,7 @@ pub fn flat_centre_problem(index: &FlatIndex, centre: P) -> Option<String> {
         "point not in interval of [ {}, {} ] :: caused by :: {}",
         format_g(index.min),
         format_g(index.max),
-        bson_value_repr(&Bson::Document(at))
+        bson_object_repr(&at)
     ))
 }
 
@@ -827,7 +821,7 @@ pub fn near_condition(cond: &Document) -> Parsed<Option<Near>> {
     if !cond.keys().any(|k| is_near(k)) {
         return Ok(None);
     }
-    let whole = || bson_value_repr(&Bson::Document(cond.clone()));
+    let whole = || bson_object_repr(cond);
     let Some((_, first)) = cond.iter().next().filter(|(k, _)| is_near(k)) else {
         // mongod reads a condition's operators in order, and the distance
         // operators are no operators of their own: one ahead of the near

@@ -34,6 +34,7 @@ use pyo3::prelude::*;
 
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 use secantus_server::{bind, RunningServer, ServerConfig};
+use secantus_storage::supervise::supervise;
 use secantus_storage::{wt_config, Storage, StorageOptions};
 use secantus_storage_adapter::StorageAdapter;
 
@@ -87,16 +88,7 @@ impl RustServer {
         // threads. One that outlived it still holds the store, and closing
         // WiredTiger under it would free what it is using. Leave the store to
         // close when that thread lets go, and say so, rather than close it.
-        let holders = Arc::strong_count(&storage) - 1;
-        if holders > 0 {
-            return Err(format!(
-                "{holders} connection thread(s) outlived the shutdown drain and still \
-                 hold the store open; it closes when they finish"
-            ));
-        }
-        storage
-            .close()
-            .map_err(|e| format!("closing the store failed: {e:?}"))
+        Storage::close_shared(storage).map_err(|e| format!("closing the store failed: {e:?}"))
     }
 }
 
@@ -178,6 +170,7 @@ impl RustServer {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         storage_path: &str,
         port: u16,
         host: String,
@@ -198,137 +191,144 @@ impl RustServer {
         noop_heartbeat_seconds: Option<f64>,
         enable_test_commands: bool,
     ) -> PyResult<Self> {
-        let heartbeat = match noop_heartbeat_seconds {
-            Some(secs) if !(secs.is_finite() && secs > 0.0) => {
-                return Err(PyValueError::new_err(
-                    "noop_heartbeat_seconds must be positive; use None to write none",
-                ))
+        // Opening a store waits on the disk. The interpreter lock is let go
+        // for it, as `stop` does: held, it stops every other Python thread,
+        // clients of other servers in the process among them.
+        py.detach(move || {
+            let heartbeat = match noop_heartbeat_seconds {
+                Some(secs) if !(secs.is_finite() && secs > 0.0) => {
+                    return Err(PyValueError::new_err(
+                        "noop_heartbeat_seconds must be positive; use None to write none",
+                    ))
+                }
+                other => other.map(Duration::from_secs_f64),
+            };
+            let ttl_period = match ttl_sweep_seconds {
+                Some(secs) if !(secs.is_finite() && secs > 0.0) => {
+                    return Err(PyValueError::new_err(
+                        "ttl_sweep_seconds must be positive; use None to start the monitor off",
+                    ))
+                }
+                Some(secs) => Duration::from_secs_f64(secs),
+                None => Duration::from_secs(60),
+            };
+            // WiredTiger requires the home directory to exist; create it so any
+            // path "just works" (matching the one-or-two-line ergonomic).
+            std::fs::create_dir_all(storage_path).map_err(|e| {
+                PyRuntimeError::new_err(format!("failed to create storage dir {storage_path}: {e}"))
+            })?;
+            // Defaults match `python -m secantus`, the Python `SecantusDBServer`,
+            // the standalone `secantusdb` binary, AND the engine's own
+            // `Storage::open` (all 4G cache cap — WiredTiger fills lazily). Each
+            // knob is overridable per handle so tests can exercise non-default
+            // WiredTiger configs.
+            let mut storage = Storage::open_with_options(
+                storage_path,
+                &StorageOptions {
+                    // 128MB, the standalone daemon's default too since 2026-10-13: a
+                    // log file is allocated in full, and a test suite opens many stores.
+                    wt_config: Some(wt_config(&cache_size, session_max, sync_on_commit, "128MB")),
+                    oplog_nonlogged,
+                    // mongod's split by default, as `secantusd-mdb` (RM-210).
+                    data_nonlogged: Some(data_nonlogged.unwrap_or(true)),
+                    checkpoint_seconds,
+                    // mongod's lock file: a clean shutdown empties it, and the next
+                    // start reads an unclean one from it (RM-305).
+                    lock_file: Some("mongod.lock".to_string()),
+                    // mongod's own end to an oversized transaction: WiredTiger rolls
+                    // it back under a stuck cache, with no budget ahead of it.
+                    txn_dirty_budget: Some(false),
+                    ..StorageOptions::default()
+                },
+            )
+            .map_err(|e| PyRuntimeError::new_err(format!("failed to open storage: {e:?}")))?;
+            storage.set_enable_oplog(enable_oplog);
+            storage.set_ttl_started_period(ttl_period);
+            if ttl_sweep_seconds.is_none() {
+                storage.set_ttl_monitor(None, Some(false));
             }
-            other => other.map(Duration::from_secs_f64),
-        };
-        let ttl_period = match ttl_sweep_seconds {
-            Some(secs) if !(secs.is_finite() && secs > 0.0) => {
-                return Err(PyValueError::new_err(
-                    "ttl_sweep_seconds must be positive; use None to start the monitor off",
-                ))
-            }
-            Some(secs) => Duration::from_secs_f64(secs),
-            None => Duration::from_secs(60),
-        };
-        // WiredTiger requires the home directory to exist; create it so any
-        // path "just works" (matching the one-or-two-line ergonomic).
-        std::fs::create_dir_all(storage_path).map_err(|e| {
-            PyRuntimeError::new_err(format!("failed to create storage dir {storage_path}: {e}"))
-        })?;
-        // Defaults match `python -m secantus`, the Python `SecantusDBServer`,
-        // the standalone `secantusdb` binary, AND the engine's own
-        // `Storage::open` (all 4G cache cap — WiredTiger fills lazily). Each
-        // knob is overridable per handle so tests can exercise non-default
-        // WiredTiger configs.
-        let mut storage = Storage::open_with_options(
-            storage_path,
-            &StorageOptions {
-                // 128MB, the standalone daemon's default too since 2026-10-13: a
-                // log file is allocated in full, and a test suite opens many stores.
-                wt_config: Some(wt_config(&cache_size, session_max, sync_on_commit, "128MB")),
-                oplog_nonlogged,
-                // mongod's split by default, as `secantusd-mdb` (RM-210).
-                data_nonlogged: Some(data_nonlogged.unwrap_or(true)),
-                checkpoint_seconds,
-                // mongod's lock file: a clean shutdown empties it, and the next
-                // start reads an unclean one from it (RM-305).
-                lock_file: Some("mongod.lock".to_string()),
-                // mongod's own end to an oversized transaction: WiredTiger rolls
-                // it back under a stuck cache, with no budget ahead of it.
-                txn_dirty_budget: Some(false),
-                ..StorageOptions::default()
-            },
-        )
-        .map_err(|e| PyRuntimeError::new_err(format!("failed to open storage: {e:?}")))?;
-        storage.set_enable_oplog(enable_oplog);
-        storage.set_ttl_started_period(ttl_period);
-        if ttl_sweep_seconds.is_none() {
-            storage.set_ttl_monitor(None, Some(false));
-        }
-        let storage = Arc::new(storage);
-        let storage_for_close = storage.clone();
+            let storage = Arc::new(storage);
+            let storage_for_close = storage.clone();
 
-        // TLS: cert + key both required to enable it (matching server.py).
-        let tls = match (tls_cert_file, tls_key_file) {
-            (Some(cert_file), Some(key_file)) => Some(secantus_server::TlsOptions {
-                cert_file,
-                key_file,
-                ca_file: tls_ca_file,
-                require_client_cert: tls_require_client_cert,
-            }),
-            (None, None) => None,
-            _ => {
-                return Err(PyRuntimeError::new_err(
-                    "tls_cert_file and tls_key_file must both be set or both be None",
-                ))
-            }
-        };
+            // TLS: cert + key both required to enable it (matching server.py).
+            let tls = match (tls_cert_file, tls_key_file) {
+                (Some(cert_file), Some(key_file)) => Some(secantus_server::TlsOptions {
+                    cert_file,
+                    key_file,
+                    ca_file: tls_ca_file,
+                    require_client_cert: tls_require_client_cert,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(PyRuntimeError::new_err(
+                        "tls_cert_file and tls_key_file must both be set or both be None",
+                    ))
+                }
+            };
 
-        let adapter: Arc<dyn CmdStorage> = Arc::new(StorageAdapter::new(storage.clone()));
-        // A time-series collection whose bucket collection a kill left
-        // uncreated gets it before anyone is answered.
-        secantus_commands::create_missing_buckets(adapter.as_ref()).map_err(|e| {
-            PyRuntimeError::new_err(format!(
-                "repairing the store's time-series collections: {e:?}"
-            ))
-        })?;
-        let cursors = Arc::new(CursorRegistry::new());
-        let config = ServerConfig {
-            db_path: Some(storage_path.to_string()),
-            replica_set_name,
-            require_auth,
-            tls,
-            // ON by default for the embedded handle: the repo's tests and every
-            // driver failpoint suite need `configureFailPoint`. The standalone
-            // `secantusd-mdb` daemon, and the PyPI package's in-process
-            // `MongoServer`, pass mongod's default of OFF.
-            enable_test_commands,
-            ..ServerConfig::default()
-        };
-        let addr = format!("{host}:{port}");
-        let running = bind(&addr, config, adapter, cursors)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to bind {addr}: {e}")))?;
-        let bound = running.address();
-        // Ticked often; the monitor decides whether a pass is due (and does
-        // nothing while switched off), so `setParameter` applies at once.
-        let stop_ttl = Arc::new(AtomicBool::new(false));
-        // The same thread writes the noop heartbeat when one is due.
-        let ticker = {
-            let stop = stop_ttl.clone();
-            let tick = ttl_period
-                .min(heartbeat.unwrap_or(Duration::MAX))
-                .min(Duration::from_millis(500));
-            let mut beat = std::time::Instant::now();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(tick);
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Err(e) = storage.ttl_monitor_tick(ttl_period) {
-                    eprintln!("_secantus_server: TTL sweep failed: {e:?}");
-                }
-                if heartbeat.is_some_and(|every| beat.elapsed() >= every) {
-                    beat = std::time::Instant::now();
-                    if let Err(e) = storage.emit_noop_heartbeat() {
-                        eprintln!("_secantus_server: noop heartbeat failed: {e:?}");
-                    }
-                    if let Err(e) = storage.prune_oplog(None) {
-                        eprintln!("_secantus_server: oplog prune failed: {e:?}");
-                    }
-                }
+            let adapter: Arc<dyn CmdStorage> = Arc::new(StorageAdapter::new(storage.clone()));
+            // A time-series collection whose bucket collection a kill left
+            // uncreated gets it before anyone is answered.
+            secantus_commands::create_missing_buckets(adapter.as_ref()).map_err(|e| {
+                PyRuntimeError::new_err(format!(
+                    "repairing the store's time-series collections: {e:?}"
+                ))
+            })?;
+            let cursors = Arc::new(CursorRegistry::new());
+            let config = ServerConfig {
+                db_path: Some(storage_path.to_string()),
+                replica_set_name,
+                require_auth,
+                tls,
+                // ON by default for the embedded handle: the repo's tests and every
+                // driver failpoint suite need `configureFailPoint`. The standalone
+                // `secantusd-mdb` daemon, and the PyPI package's in-process
+                // `MongoServer`, pass mongod's default of OFF.
+                enable_test_commands,
+                ..ServerConfig::default()
+            };
+            let addr = format!("{host}:{port}");
+            let running = bind(&addr, config, adapter, cursors)
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to bind {addr}: {e}")))?;
+            let bound = running.address();
+            // Ticked often; the monitor decides whether a pass is due (and does
+            // nothing while switched off), so `setParameter` applies at once.
+            let stop_ttl = Arc::new(AtomicBool::new(false));
+            // The same thread writes the noop heartbeat when one is due.
+            let ticker = {
+                let stop = stop_ttl.clone();
+                let tick = ttl_period
+                    .min(heartbeat.unwrap_or(Duration::MAX))
+                    .min(Duration::from_millis(500));
+                let mut beat = std::time::Instant::now();
+                std::thread::spawn(move || {
+                    supervise("TTL monitor", || loop {
+                        std::thread::sleep(tick);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(e) = storage.ttl_monitor_tick(ttl_period) {
+                            eprintln!("_secantus_server: TTL sweep failed: {e:?}");
+                        }
+                        if heartbeat.is_some_and(|every| beat.elapsed() >= every) {
+                            beat = std::time::Instant::now();
+                            if let Err(e) = storage.emit_noop_heartbeat() {
+                                eprintln!("_secantus_server: noop heartbeat failed: {e:?}");
+                            }
+                            if let Err(e) = storage.prune_oplog(None) {
+                                eprintln!("_secantus_server: oplog prune failed: {e:?}");
+                            }
+                        }
+                    })
+                })
+            };
+            Ok(RustServer {
+                running: Some(running),
+                host: bound.ip().to_string(),
+                port: bound.port(),
+                ttl_monitor: Some((stop_ttl, ticker)),
+                storage: Some(storage_for_close),
             })
-        };
-        Ok(RustServer {
-            running: Some(running),
-            host: bound.ip().to_string(),
-            port: bound.port(),
-            ttl_monitor: Some((stop_ttl, ticker)),
-            storage: Some(storage_for_close),
         })
     }
 
@@ -475,6 +475,7 @@ impl PgServer {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         storage_path: &str,
         port: u16,
         host: String,
@@ -493,100 +494,105 @@ impl PgServer {
         tls_user_map: Option<String>,
         trust_unknown_users: bool,
     ) -> PyResult<Self> {
-        // The options are checked before the store is opened, so a mistake in
-        // them costs no WiredTiger open and leaves no directory behind.
-        let tls = match (tls_cert_file, tls_key_file) {
-            (Some(cert), Some(key)) => {
-                let mut tls = TlsConfig::new(cert, key).require_tls(tls_require);
-                if let Some(ca) = tls_ca_file {
-                    tls = tls.ca_file(ca);
-                }
-                if let Some(mode) = tls_client_cert {
-                    let mode = mode
-                        .parse()
-                        .map_err(|e| PyValueError::new_err(format!("tls_client_cert: {e}")))?;
-                    tls = tls.client_cert(mode);
-                }
-                if let Some(crl) = tls_crl_file {
-                    tls = tls.crl_file(crl);
-                }
-                if let Some(name) = tls_client_name {
-                    let name = name
-                        .parse()
-                        .map_err(|e| PyValueError::new_err(format!("tls_client_name: {e}")))?;
-                    tls = tls.client_name(name);
-                }
-                match (tls_ident_file, tls_user_map) {
-                    (Some(file), Some(map)) => tls = tls.user_map(file, map),
-                    (Some(_), None) => {
-                        return Err(PyValueError::new_err("tls_ident_file needs tls_user_map"))
+        // Opening a store waits on the disk. The interpreter lock is let go
+        // for it, as `stop` does: held, it stops every other Python thread,
+        // clients of other servers in the process among them.
+        py.detach(move || {
+            // The options are checked before the store is opened, so a mistake in
+            // them costs no WiredTiger open and leaves no directory behind.
+            let tls = match (tls_cert_file, tls_key_file) {
+                (Some(cert), Some(key)) => {
+                    let mut tls = TlsConfig::new(cert, key).require_tls(tls_require);
+                    if let Some(ca) = tls_ca_file {
+                        tls = tls.ca_file(ca);
                     }
-                    (None, Some(_)) => {
-                        return Err(PyValueError::new_err("tls_user_map needs tls_ident_file"))
+                    if let Some(mode) = tls_client_cert {
+                        let mode = mode
+                            .parse()
+                            .map_err(|e| PyValueError::new_err(format!("tls_client_cert: {e}")))?;
+                        tls = tls.client_cert(mode);
                     }
-                    (None, None) => {}
+                    if let Some(crl) = tls_crl_file {
+                        tls = tls.crl_file(crl);
+                    }
+                    if let Some(name) = tls_client_name {
+                        let name = name
+                            .parse()
+                            .map_err(|e| PyValueError::new_err(format!("tls_client_name: {e}")))?;
+                        tls = tls.client_name(name);
+                    }
+                    match (tls_ident_file, tls_user_map) {
+                        (Some(file), Some(map)) => tls = tls.user_map(file, map),
+                        (Some(_), None) => {
+                            return Err(PyValueError::new_err("tls_ident_file needs tls_user_map"))
+                        }
+                        (None, Some(_)) => {
+                            return Err(PyValueError::new_err("tls_user_map needs tls_ident_file"))
+                        }
+                        (None, None) => {}
+                    }
+                    Some(tls)
                 }
-                Some(tls)
-            }
-            (None, None) => {
-                if tls_ca_file.is_some()
-                    || tls_client_cert.is_some()
-                    || tls_require
-                    || tls_crl_file.is_some()
-                    || tls_client_name.is_some()
-                    || tls_ident_file.is_some()
-                    || tls_user_map.is_some()
-                {
-                    return Err(PyValueError::new_err(
-                        "tls_ca_file, tls_client_cert, tls_require, tls_crl_file, \
+                (None, None) => {
+                    if tls_ca_file.is_some()
+                        || tls_client_cert.is_some()
+                        || tls_require
+                        || tls_crl_file.is_some()
+                        || tls_client_name.is_some()
+                        || tls_ident_file.is_some()
+                        || tls_user_map.is_some()
+                    {
+                        return Err(PyValueError::new_err(
+                            "tls_ca_file, tls_client_cert, tls_require, tls_crl_file, \
                          tls_client_name, tls_ident_file and tls_user_map need \
                          tls_cert_file and tls_key_file",
-                    ));
+                        ));
+                    }
+                    None
                 }
-                None
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "tls_cert_file and tls_key_file go together: give both or neither",
+                    ))
+                }
+            };
+            let mut options = ServerOptions::default()
+                .tls(tls)
+                .trust_unknown_users(trust_unknown_users);
+            // The default since 0.1.0-beta.17: accepted so a caller that asked
+            // for it still starts.
+            let _ = refuse_unknown_users;
+            if let Some(path) = hba_file {
+                options = options.hba_file(path);
             }
-            _ => {
-                return Err(PyValueError::new_err(
-                    "tls_cert_file and tls_key_file go together: give both or neither",
-                ))
+            if let Some(path) = ident_file {
+                options = options.ident_file(path);
             }
-        };
-        let mut options = ServerOptions::default()
-            .tls(tls)
-            .trust_unknown_users(trust_unknown_users);
-        // The default since 0.1.0-beta.17: accepted so a caller that asked
-        // for it still starts.
-        let _ = refuse_unknown_users;
-        if let Some(path) = hba_file {
-            options = options.hba_file(path);
-        }
-        if let Some(path) = ident_file {
-            options = options.ident_file(path);
-        }
-        // WiredTiger requires the home directory to exist; create it so any
-        // path "just works" (matching the one-or-two-line ergonomic).
-        std::fs::create_dir_all(storage_path).map_err(|e| {
-            PyRuntimeError::new_err(format!("failed to create storage dir {storage_path}: {e}"))
-        })?;
-        // The PG server's own open: a per-commit log sync in durable mode, so
-        // an acknowledged COMMIT survives a process kill (as `secantusd-pg`).
-        let storage = secantus_pg::open_storage(storage_path)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to open storage: {e:?}")))?;
-        let registry = Arc::new(DatabaseRegistry::new(
-            "postgres",
-            databases.unwrap_or_default(),
-        ));
-        let addr = format!("{host}:{port}");
-        // The login files are read inside `bind_with`, before the socket is
-        // bound, so a file that cannot be used is this error and never a
-        // server that came up without what it was asked for.
-        let running = pg_bind_with(&addr, storage, registry, &options)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to start on {addr}: {e}")))?;
-        let bound = running.address();
-        Ok(PgServer {
-            running: Some(running),
-            host: bound.ip().to_string(),
-            port: bound.port(),
+            // WiredTiger requires the home directory to exist; create it so any
+            // path "just works" (matching the one-or-two-line ergonomic).
+            std::fs::create_dir_all(storage_path).map_err(|e| {
+                PyRuntimeError::new_err(format!("failed to create storage dir {storage_path}: {e}"))
+            })?;
+            // The PG server's own open: a per-commit log sync in durable mode, so
+            // an acknowledged COMMIT survives a process kill (as `secantusd-pg`).
+            let storage = secantus_pg::open_storage(storage_path)
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to open storage: {e:?}")))?;
+            let registry = Arc::new(DatabaseRegistry::new(
+                "postgres",
+                databases.unwrap_or_default(),
+            ));
+            let addr = format!("{host}:{port}");
+            // The login files are read inside `bind_with`, before the socket is
+            // bound, so a file that cannot be used is this error and never a
+            // server that came up without what it was asked for.
+            let running = pg_bind_with(&addr, storage, registry, &options)
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to start on {addr}: {e}")))?;
+            let bound = running.address();
+            Ok(PgServer {
+                running: Some(running),
+                host: bound.ip().to_string(),
+                port: bound.port(),
+            })
         })
     }
 

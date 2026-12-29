@@ -1,8 +1,10 @@
 name: Publish to PyPI
 
 # The SecantusDB PyPI wheels: both Rust servers, prebuilt, for Linux x86_64 and
-# macOS arm64, and the MongoDB server for Windows x86_64 (no secantusd-pg
-# release has a Windows build yet). Nothing is compiled here. The wheels repackage the archives the
+# macOS arm64, and for Windows x86_64 the MongoDB server, with secantusd-pg
+# once the newest secantusd-pg-v* release has a Windows archive
+# (release-pg-binaries.yml builds one since 2026-12-25; 0.1.0-beta.21 and
+# older have none). Nothing is compiled here. The wheels repackage the archives the
 # two binary-release workflows already built, smoke-tested and attached to
 # their GitHub Releases (packaging/pypi/build_wheels.py):
 #
@@ -107,9 +109,10 @@ jobs:
           # Windows: releases since the Windows extension was built
           # (tasks/plan-windows-mdb.md, Phase 8) carry `secantusdb-ext` for
           # it; an older one has no Windows wheel to give, which the
-          # `smoke windows` job then reports as skipped, by name. No
-          # secantusd-pg release has a Windows archive yet: the wheel goes
-          # without one, and takes it the day a release has it.
+          # `smoke windows` job then reports as skipped, by name. A
+          # secantusd-pg release cut before release-pg-binaries.yml built
+          # Windows (0.1.0-beta.21 and older) has no Windows archive: the
+          # wheel then goes without one, which its smoke test checks by name.
           win=x86_64-pc-windows-msvc
           windows=false
           if gh release view "${{ steps.resolve.outputs.tag }}" -R "$GITHUB_REPOSITORY" --json assets \
@@ -211,11 +214,14 @@ jobs:
           path: dist
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - name: CPython 3.12 picks the abi3 wheel; both modes
+      # psycopg too: the wheel carries secantusd-pg once the bundled release
+      # has a Windows archive (0.1.0-beta.22 on), and the smoke test then
+      # connects to it.
+      - name: CPython 3.12 picks the abi3 wheel; both modes, both servers when it has both
         run: |
           set -euo pipefail
           uv venv --python 3.12 venv
-          uv pip install --python venv/Scripts/python.exe pymongo
+          uv pip install --python venv/Scripts/python.exe pymongo "psycopg[binary]"
           uv pip install --python venv/Scripts/python.exe --no-index --find-links dist SecantusDB
           cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/venv/Scripts/python.exe" -I "$GITHUB_WORKSPACE/packaging/pypi/smoke_test.py"
       - name: Free-threaded CPython 3.13t picks the fallback wheel and says why

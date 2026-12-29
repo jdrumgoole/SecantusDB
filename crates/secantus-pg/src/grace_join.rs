@@ -583,6 +583,7 @@ impl PgHandler {
         sink: Sink<'_>,
     ) -> PgWireResult<()> {
         let order = [LSEQ, RSEQ].map(|f| OrderKey {
+            junk: false,
             field: f.to_string(),
             ascending: true,
             nulls: Nulls::Last,

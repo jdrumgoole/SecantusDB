@@ -16,11 +16,12 @@
 //! header: the row is no longer the version the header describes, and reads
 //! in SQL as one with no `ctid`.
 //!
-//! The replay of the oplog at open ([`Replaying`]) reads whole rows, because
-//! an update's entry holds only the fields that changed, and writes them
-//! whole, because an entry does not say which server wrote it: four fields
-//! of these names may be a MongoDB client's own. A replayed row holds its
-//! header in the document until the PostgreSQL server next writes it.
+//! A replay of the oplog, at open or into a restore's new store
+//! ([`Replaying`]), reads whole rows, because an update's entry holds only
+//! the fields that changed. It writes them as the PostgreSQL server does,
+//! the header beside the record ([`Split`]), when the collection is a table
+//! of that server's catalog; four fields of these names in any other
+//! collection are a MongoDB client's own.
 //!
 //! An entry does say, though, whose header it writes. The PostgreSQL server
 //! logs each statement as one transaction, and every row version it writes
@@ -72,6 +73,8 @@ const FIELDS_LEN: usize =
 
 thread_local! {
     static REPLAYING: Cell<bool> = const { Cell::new(false) };
+    /// The rows written are a SQL table's: see [`Split`].
+    static SPLIT: Cell<bool> = const { Cell::new(false) };
     /// Rows are read as they are stored, with no header merged in.
     static UNMERGED: Cell<bool> = const { Cell::new(false) };
     /// The rows, as `(ns, _id)`, whose header the oplog entry being replayed
@@ -115,19 +118,23 @@ impl Drop for EntryScope {
 
 /// Whether an op's `o` -- a document, a replacement, or a `$v: 2` diff in
 /// either of the forms the oplog holds (mongod's `u` / `i` / `d`, or
-/// `updatedFields` / `removedFields` with `md`) -- names a header field
-/// anywhere in it. Naming one where it is not the header's only keeps the
-/// header as it was, which is what the replay did before.
+/// `updatedFields` / `removedFields`) -- writes or removes a header field.
+/// A header's fields are the row's own, so only a name at the top of the
+/// document is one: not a value, and not a name inside a value (#3850).
 fn writes_header(o: &bson::Document) -> bool {
-    fn names(v: &bson::Bson) -> bool {
-        match v {
-            bson::Bson::Document(d) => d.iter().any(|(k, v)| k.starts_with(PREFIX) || names(v)),
-            bson::Bson::Array(a) => a.iter().any(names),
-            bson::Bson::String(s) => s.starts_with(PREFIX),
-            _ => false,
-        }
-    }
-    o.iter().any(|(k, v)| k.starts_with(PREFIX) || names(v))
+    let names = |d: &bson::Document| d.keys().any(|k| FIELDS.contains(&k.as_str()));
+    let diff = match o.get("diff") {
+        Some(bson::Bson::Document(diff)) if o.get_i32("$v") == Ok(2) => diff,
+        _ => return names(o),
+    };
+    ["u", "i", "d", "updatedFields"]
+        .iter()
+        .any(|part| diff.get_document(part).is_ok_and(names))
+        || diff.get_array("removedFields").is_ok_and(|removed| {
+            removed
+                .iter()
+                .any(|p| p.as_str().is_some_and(|p| FIELDS.contains(&p)))
+        })
 }
 
 fn id_key(id: &bson::Bson) -> Vec<u8> {
@@ -162,6 +169,28 @@ impl Drop for Unmerged {
     fn drop(&mut self) {
         UNMERGED.with(|u| u.set(self.0));
     }
+}
+
+/// While it lives, the rows this thread writes are a SQL table's, whose
+/// headers are kept beside them whichever server the store is open as: see
+/// the module.
+pub(crate) struct Split(bool);
+
+impl Split {
+    pub(crate) fn begin() -> Self {
+        Split(SPLIT.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for Split {
+    fn drop(&mut self) {
+        SPLIT.with(|s| s.set(self.0));
+    }
+}
+
+/// Whether `blob` holds a header to be kept beside it.
+pub(crate) fn has_header(blob: &[u8]) -> bool {
+    header_of(blob).is_some()
 }
 
 /// While it lives, this thread replays the oplog into the store: see the
@@ -325,7 +354,7 @@ impl Headers {
             cur,
             prefix: key_prefix(ident),
             merge: !UNMERGED.with(Cell::get) && (replaying || flags & SQL != 0),
-            split: !replaying && flags & SQL != 0,
+            split: SPLIT.with(Cell::get) || (!replaying && flags & SQL != 0),
             placed: Cell::new(false),
             set: RefCell::new(None),
         }))

@@ -33,6 +33,7 @@ use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 use secantus_server::args::{parse_args, CliArgs, Parsed};
 use secantus_server::config::resolve;
 use secantus_server::{bind, UnixSocketError};
+use secantus_storage::supervise::supervise;
 use secantus_storage::{
     mongod_engine_config, mongod_message_config, wt_config, Storage, StorageOptions,
 };
@@ -412,6 +413,7 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     // count bounds — there is no other sweeper.
     if cli.noop_heartbeat_seconds > 0.0 {
         workers.push(spawn_interval(
+            "noop heartbeat",
             cli.noop_heartbeat_seconds,
             shutdown.clone(),
             {
@@ -445,14 +447,19 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
         if !swept {
             storage.set_ttl_monitor(None, Some(false));
         }
-        workers.push(spawn_interval(seconds.min(0.5), shutdown.clone(), {
-            let storage = storage.clone();
-            move || {
-                if let Err(e) = storage.ttl_monitor_tick(period) {
-                    log::warn!("TTL sweep failed: {e:?}");
+        workers.push(spawn_interval(
+            "TTL monitor",
+            seconds.min(0.5),
+            shutdown.clone(),
+            {
+                let storage = storage.clone();
+                move || {
+                    if let Err(e) = storage.ttl_monitor_tick(period) {
+                        log::warn!("TTL sweep failed: {e:?}");
+                    }
                 }
-            }
-        }));
+            },
+        ));
     }
 
     // The smoke test (and any wrapping launcher) reads this line to learn the
@@ -477,9 +484,13 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
         w.thread().unpark();
     }
     for w in workers {
-        let _ = w.join();
+        if w.join().is_err() {
+            log::error!("a maintenance thread panicked");
+        }
     }
     running.stop();
+    // Dropping it releases the adapter's reference to the store.
+    drop(running);
     // Write the PGO profile to a KNOWN path before exit. On the arm64-macOS CI
     // runner the profiling runtime never wires up its env-driven (LLVM_PROFILE_FILE)
     // at-exit write — even a clean `--version` exit produces no `.profraw` — so we
@@ -502,8 +513,7 @@ fn run(cli: CliArgs, hooks: Hooks) -> Result<(), Failure> {
     }
     // Close the store here rather than in a drop, so that a failed final
     // checkpoint is the exit status and not a line on stderr (RM-189).
-    storage
-        .close()
+    Storage::close_shared(storage)
         .map_err(|e| format!("failed to close storage at {}: {e:?}", cli.storage_path))?;
     Ok(())
 }
@@ -582,23 +592,30 @@ fn run_repair(cli: &CliArgs) -> Result<(), String> {
 /// between, so unpark it after setting `shutdown`. The first run fires
 /// one full period after start (matching the Python daemon's timer). Returns a
 /// `JoinHandle` so `run` can join it on shutdown.
-fn spawn_interval<F>(period_seconds: f64, shutdown: Arc<AtomicBool>, mut task: F) -> JoinHandle<()>
+fn spawn_interval<F>(
+    name: &'static str,
+    period_seconds: f64,
+    shutdown: Arc<AtomicBool>,
+    mut task: F,
+) -> JoinHandle<()>
 where
     F: FnMut() + Send + 'static,
 {
     let period = Duration::from_secs_f64(period_seconds);
     thread::spawn(move || {
-        let mut next = Instant::now() + period;
-        while !shutdown.load(Ordering::SeqCst) {
-            let now = Instant::now();
-            if now >= next {
-                task();
-                next = Instant::now() + period;
-            } else {
-                // `shutdown`'s setter unparks.
-                thread::park_timeout(next - now);
+        supervise(name, || {
+            let mut next = Instant::now() + period;
+            while !shutdown.load(Ordering::SeqCst) {
+                let now = Instant::now();
+                if now >= next {
+                    task();
+                    next = Instant::now() + period;
+                } else {
+                    // `shutdown`'s setter unparks.
+                    thread::park_timeout(next - now);
+                }
             }
-        }
+        })
     })
 }
 

@@ -33,7 +33,7 @@ mod json_schema;
 pub(crate) mod multi_planner;
 mod node;
 pub(crate) mod order;
-mod parsed;
+pub(crate) mod parsed;
 mod plan;
 pub(crate) mod plan_cache;
 mod sbe;
@@ -1932,7 +1932,15 @@ fn distinct_group_with(
         Bson::String(p) if p.starts_with('$') && !p.starts_with("$$") => Some(p[1..].to_string()),
         _ => None,
     };
-    if s.kind != Kind::Find || !s.pipeline || s.skip != 0 || s.limit != 0 {
+    // A `$project` in front of the `$group` leaves it a `GROUP` of the
+    // projected documents, whether or not it keeps `_id` (measured 8.2.11,
+    // RM-10084).
+    if s.kind != Kind::Find
+        || !s.pipeline
+        || s.skip != 0
+        || s.limit != 0
+        || s.projection_stage.is_some()
+    {
         return Ok(None);
     }
     let Some(Ok(spec)) = s.rest.first().map(|st| st.get_document("$group")) else {
@@ -3292,6 +3300,35 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         Some(_) => None,
         None => sbe_front(storage, &db, s, collation.as_ref(), &r.pipeline, t.exists),
     };
+    // A `$project` in front of a `$group` and the join it feeds that only
+    // keeps fields is not a stage of mongod's plan: the query is planned
+    // with its projection (a fetch unless an index covers it), and the
+    // group and the join are built over that (measured 8.2.11, RM-10084).
+    let deprojected;
+    let s = match &pushed_down {
+        // One an index covers stays the plan's projection stage.
+        Some(front)
+            if (front.group_first || (front.lookups.is_empty() && front.pushed == 1))
+                && kept_for_group(s, front)
+                && !front_is_covered(
+                    s,
+                    &canonical,
+                    collation.as_ref(),
+                    &t,
+                    ctx,
+                    storage,
+                    &db,
+                    &r.pipeline,
+                )? =>
+        {
+            deprojected = Shape {
+                projection_stage: None,
+                ..s.clone()
+            };
+            &deprojected
+        }
+        _ => s,
+    };
     let regrouped;
     let (s, (plan, ranked)) = match grouped {
         Some((shape, plan, ranked)) => {
@@ -3403,8 +3440,21 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         _ => None,
                     }
                 });
-            let seek = if front.group_first {
+            let seek = if front.group_first && s.filter.is_empty() {
                 None
+            } else if front.group_first {
+                // The group over a query an index serves: the seek is the
+                // group's own (RM-10084).
+                let whole = front.group.as_ref().is_some_and(sbe::group_reads_document);
+                (tried.len() <= 1 && !whole)
+                    .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
+                    .flatten()
+                    .or_else(|| fetch_seek(&plan))
+                    .or_else(|| {
+                        (tried.len() <= 1)
+                            .then(|| group_fetch_seek(&plan).or_else(|| group_covered_seek(&plan)))
+                            .flatten()
+                    })
             } else if group_sort_seek.is_some() {
                 group_sort_seek.clone()
             } else if !front.lookups.is_empty() {
@@ -3509,9 +3559,16 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             if front.group_first {
                 // The groups are what the join reads: a plan of the group
                 // alone, then the join over it.
-                let group_stage = [Bson::Document(doc! {
+                let mut group_stage = vec![];
+                if !s.filter.is_empty() {
+                    group_stage.push(Bson::Document(doc! { "$match": s.filter.clone() }));
+                }
+                if let Some(stage) = &s.projection_stage {
+                    group_stage.push(Bson::Document(stage.clone()));
+                }
+                group_stage.push(Bson::Document(doc! {
                     "$group": front.group.clone().unwrap_or_default()
-                })];
+                }));
                 let groups: Vec<Document> = t
                     .docs(storage)
                     .ok()
@@ -3526,7 +3583,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     })
                     .unwrap_or_default();
                 let disk = !matches!(r.echo.get("allowDiskUse"), Some(Bson::Boolean(false)));
-                if forward_scan && filtered && on.seek.is_none() {
+                if (forward_scan && filtered && on.seek.is_none()) || on.seek.is_some() {
                     ctx.storage().ok().and_then(|st| {
                         lookup_joins(st, &db, &front.lookups, &groups, disk, None, None)
                     })
@@ -3534,18 +3591,30 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     None
                 }
                 .and_then(|joins| {
-                    sbe::lookup_plan(
+                    // A group behind the join that reads a field the first
+                    // one's groups lack: the plan asks it of `Nothing`.
+                    let nothing = match (&front.group_after, &front.group) {
+                        (Some(after), Some(first)) => sbe::group_reads(after)?
+                            .iter()
+                            .any(|f| f != "_id" && !first.contains_key(f)),
+                        _ => false,
+                    };
+                    let plan = sbe::lookup_plan(
                         &uuid,
                         &on,
                         &joins,
-                        last,
+                        last && front.group_after.is_none(),
                         None,
                         None,
+                        s.projection_stage.as_ref().and(s.projection.as_ref()),
                         None,
-                        None,
-                        false,
+                        nothing,
                         front.group.as_ref(),
-                    )
+                    )?;
+                    match &front.group_after {
+                        Some(g) => sbe::group_after(plan, g, last),
+                        None => Some(plan),
+                    }
                 })
             } else if front.lookups.is_empty() {
                 front
@@ -3677,13 +3746,41 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                                     ) && kept.contains(k.as_str())
                                 }) && kept.iter().all(|k| p.contains_key(*k))
                             });
-                            if !projected {
+                            // A covered projection may drop a field the
+                            // group reads: the plan asks it of the
+                            // projection as a `Nothing` slot (measured
+                            // 8.2.11, RM-10085). The joins' local fields
+                            // are kept all the same, and a group that
+                            // also reads an `as` is not measured.
+                            let covered = on.seek.as_ref().is_some_and(|k| !k.fetched);
+                            // (Over a covered projection a group that reads
+                            // an `as` is the same unmeasured shape as before.)
+                            if covered && asked {
+                                return None;
+                            }
+                            let dropped = covered
+                                && !asked
+                                && !projected
+                                && s.projection.as_ref().is_some_and(|p| {
+                                    p.iter().filter(|(k, _)| *k != "_id").all(|(k, v)| {
+                                        matches!(
+                                            v,
+                                            Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1)
+                                        ) && kept.contains(k.as_str())
+                                    }) && front.lookups.iter().all(|l| {
+                                        l.get_str("localField").is_ok_and(|f| {
+                                            p.contains_key(f.split('.').next().unwrap_or(f))
+                                                || f == "_id"
+                                        })
+                                    })
+                                });
+                            if !projected && !dropped {
                                 return None;
                             }
                             // The joins read them all; the scan only
                             // the ones that are not an `as` (the build
                             // takes those out).
-                            (Some(reads.clone()), asked)
+                            (Some(reads.clone()), asked || dropped)
                         }
                         None => (None, false),
                     };
@@ -4903,6 +5000,65 @@ fn index_seek(
     })
 }
 
+/// Whether the query `s` makes is planned as a projection an index covers.
+#[allow(clippy::too_many_arguments)]
+fn front_is_covered(
+    s: &Shape,
+    canonical: &Document,
+    collation: Option<&Collation>,
+    t: &Target,
+    ctx: &CommandContext,
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    pipeline: &[Document],
+) -> Result<bool, CommandError> {
+    let sbe = front_runs_in_sbe(storage, db, s, collation, pipeline);
+    let no_fields = shape_counts_keys(storage, db, s, collation, pipeline);
+    let (plan, _) = plan_for(s, canonical, collation, t, ctx, sbe, no_fields)?;
+    let plan = match &plan {
+        Node::Limit(_, input) => input,
+        plan => plan,
+    };
+    Ok(matches!(
+        plan,
+        Node::Projection {
+            name: "PROJECTION_COVERED",
+            ..
+        }
+    ))
+}
+
+/// Whether the `$project` in front of a `group_first` front only keeps
+/// fields, among them every field its `$group` reads.
+fn kept_for_group(s: &Shape, front: &SbeFront) -> bool {
+    match (s.projection_stage.as_ref(), front.group.as_ref()) {
+        (Some(stage), Some(group)) => project_keeps_for_group(stage, group),
+        _ => false,
+    }
+}
+
+/// Whether `stage`, a `$project`, only keeps fields, among them every field
+/// `group` reads (RM-10084, RM-071).
+fn project_keeps_for_group(stage: &Document, group: &Document) -> bool {
+    let Some(spec) = stage.get_document("$project").ok() else {
+        return false;
+    };
+    let Some(reads) = sbe::group_reads(group) else {
+        return false;
+    };
+    let keeps = |v: &Bson| matches!(v, Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1));
+    let drops = |v: &Bson| matches!(v, Bson::Boolean(false) | Bson::Int32(0) | Bson::Int64(0));
+    spec.iter()
+        .all(|(k, v)| keeps(v) || (k == "_id" && drops(v)))
+        && reads.iter().all(|r| {
+            if r == "_id" {
+                !spec.get("_id").is_some_and(drops)
+            } else {
+                spec.get(r).is_some_and(keeps)
+            }
+        })
+}
+
 /// What mongod runs in SBE after the query a pipeline's leading stages
 /// make.
 struct SbeFront {
@@ -4920,6 +5076,8 @@ struct SbeFront {
     /// The `$group` comes first and the one `$lookup` joins its groups
     /// (RM-827).
     group_first: bool,
+    /// A `$group` behind the join of a `group_first` front (RM-10084).
+    group_after: Option<Document>,
 }
 
 /// How many of the stages after the query mongod runs in SBE with it, and
@@ -4947,22 +5105,39 @@ fn sbe_front(
     }
     // A `$group` and the one `$lookup` after it, alone: mongod runs the
     // group in SBE and joins its groups (measured 8.2.11, RM-827).
-    if let ([first, second], 2, true) = (&s.rest[..], pushed, exists) {
+    // A `$count` behind the join is a `$group` of one group there, and its
+    // `$project` stays classic after the plan (measured 8.2.11, RM-10084).
+    let behind = match (&s.rest[..], pushed) {
+        ([first, second, third, ..], 3) => {
+            match (third.get_document("$group"), third.get_str("$count")) {
+                (Ok(g), _) => Some((first, second, Some(g.clone()), vec![])),
+                (_, Ok(name)) => Some((
+                    first,
+                    second,
+                    Some(doc! { "_id": Bson::Null, name: { "$sum": 1 } }),
+                    shape::listed_stage(third, db).into_iter().skip(1).collect(),
+                )),
+                _ => None,
+            }
+        }
+        ([first, second, ..], 2) => Some((first, second, None, vec![])),
+        _ => None,
+    };
+    if let (Some((first, second, group_after, tail)), true) = (behind, exists) {
         if let (Ok(g), Ok(l)) = (first.get_document("$group"), second.get_document("$lookup")) {
             if collation.is_none()
                 && s.sort.is_none()
-                && s.projection_stage.is_none()
                 && s.hint.is_none()
                 && s.skip == 0
                 && s.limit == 0
-                && s.filter.is_empty()
             {
                 return Some(SbeFront {
                     pushed,
                     group: Some(g.clone()),
                     lookups: vec![l.clone()],
-                    tail: vec![],
+                    tail,
                     group_first: true,
+                    group_after,
                 });
             }
         }
@@ -5074,7 +5249,7 @@ fn sbe_front(
                     | "$limit",
                 ) => true,
                 Some("$project" | "$unset") => front_keeps || shape::is_exclusion_stage(st),
-                Some("$match") => st.get_document("$match").is_ok_and(&reads_joined),
+                Some("$match") => st.get_document("$match").is_ok_and(reads_joined),
                 // An `$unwind` of a path no join wrote stays a classic
                 // stage behind the `$cursor`; one of a joined array is
                 // absorbed into the `$lookup` (RM-827).
@@ -5123,7 +5298,14 @@ fn sbe_front(
     // A `$lookup` sorts under it as a `find` does (RM-827).
     // It is built over a `$project` too (RM-827).
     let plain =
-        ((group.is_some() && pushed == 1 && collation.is_none() && s.projection_stage.is_none())
+        // A `$project` in front that only keeps fields is the query's
+        // projection, no stage of the plan (measured 8.2.11, RM-071).
+        ((group.is_some()
+            && pushed == 1
+            && collation.is_none()
+            && s.projection_stage
+                .as_ref()
+                .is_none_or(|st| group.as_ref().is_some_and(|g| project_keeps_for_group(st, g))))
             || !lookups.is_empty())
             && s.hint.is_none();
     (plain || !exists).then_some(SbeFront {
@@ -5132,6 +5314,7 @@ fn sbe_front(
         lookups,
         tail,
         group_first: false,
+        group_after: None,
     })
 }
 

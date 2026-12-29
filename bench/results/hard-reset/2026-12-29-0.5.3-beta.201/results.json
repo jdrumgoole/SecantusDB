@@ -1,0 +1,591 @@
+{
+ "version": "0.5.3-beta.201",
+ "size": "c-16",
+ "trials": [
+  {
+   "how": "sysrq",
+   "sync": true,
+   "seconds": 2,
+   "acked": 19894,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 38,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": false,
+   "seconds": 6,
+   "acked": 75072,
+   "writer_errors": [],
+   "lost_inserts": 652,
+   "lost_transactions": 93,
+   "lost_updates": 64,
+   "lost_deletes": 47,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 0,
+   "examples": [
+    [
+     0,
+     821
+    ],
+    [
+     0,
+     822
+    ],
+    [
+     0,
+     823
+    ],
+    [
+     0,
+     824
+    ],
+    [
+     1,
+     816
+    ],
+    [
+     2,
+     800
+    ],
+    [
+     0,
+     [
+      816,
+      828
+     ]
+    ],
+    [
+     26,
+     [
+      828,
+      840
+     ]
+    ],
+    [
+     9,
+     [
+      824,
+      832
+     ]
+    ]
+   ],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": true,
+   "seconds": 8,
+   "acked": 62698,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 39,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "power_cycle",
+   "sync": true,
+   "seconds": 6,
+   "acked": 65014,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 35,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": true,
+   "seconds": 75,
+   "acked": 540357,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 42,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "power_cycle",
+   "sync": false,
+   "seconds": 6,
+   "acked": 105513,
+   "writer_errors": [],
+   "lost_inserts": 372,
+   "lost_transactions": 47,
+   "lost_updates": 63,
+   "lost_deletes": 31,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 0,
+   "examples": [
+    [
+     0,
+     1147
+    ],
+    [
+     0,
+     1148
+    ],
+    [
+     0,
+     1149
+    ],
+    [
+     1,
+     1176
+    ],
+    [
+     2,
+     1144
+    ],
+    [
+     3,
+     1152
+    ],
+    [
+     33,
+     [
+      1156,
+      1160
+     ]
+    ],
+    [
+     10,
+     [
+      1140,
+      1144
+     ]
+    ],
+    [
+     24,
+     [
+      1164,
+      1168
+     ]
+    ]
+   ],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": true,
+   "seconds": 12,
+   "acked": 95158,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 1142,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "power_cycle",
+   "sync": true,
+   "seconds": 20,
+   "acked": 170251,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 32,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": false,
+   "seconds": 9,
+   "acked": 110233,
+   "writer_errors": [],
+   "lost_inserts": 401,
+   "lost_transactions": 47,
+   "lost_updates": 62,
+   "lost_deletes": 22,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 0,
+   "examples": [
+    [
+     0,
+     1203
+    ],
+    [
+     0,
+     1204
+    ],
+    [
+     0,
+     1205
+    ],
+    [
+     0,
+     1208
+    ],
+    [
+     1,
+     1232
+    ],
+    [
+     4,
+     1184
+    ],
+    [
+     17,
+     [
+      1244,
+      1252
+     ]
+    ],
+    [
+     1,
+     [
+      1232,
+      1236
+     ]
+    ],
+    [
+     45,
+     [
+      1200,
+      1204
+     ]
+    ]
+   ],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": true,
+   "seconds": 5,
+   "acked": 42056,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 44,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "power_cycle",
+   "sync": true,
+   "seconds": 3,
+   "acked": 41704,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 45,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  },
+  {
+   "how": "sysrq",
+   "sync": true,
+   "seconds": 15,
+   "acked": 109824,
+   "writer_errors": [],
+   "lost_inserts": 0,
+   "lost_transactions": 0,
+   "lost_updates": 0,
+   "lost_deletes": 0,
+   "torn_transactions": 0,
+   "stored_beyond_acks": 43,
+   "examples": [],
+   "invalid": {},
+   "index_differs": 0,
+   "writable_after": true,
+   "log_errors": []
+  }
+ ],
+ "machine": [
+  "Intel(R) Xeon(R) Platinum 8280 CPU @ 2.70GHz pc-i440fx-6.1 CPU @ 2.0GHz",
+  "6.8.0-155-generic",
+  "ext4   rw,relatime,discard,errors=remount-ro,commit=30"
+ ],
+ "rate": {
+  "fdatasync_per_second": 20869,
+  "seconds": 4.0,
+  "arms": {
+   "secantusd-mdb --sync-on-commit": {
+    "1": [
+     {
+      "rate": 1552,
+      "writes_per_flush": 0.5
+     },
+     {
+      "rate": 1606,
+      "writes_per_flush": 0.5
+     },
+     {
+      "rate": 1478,
+      "writes_per_flush": 0.5
+     }
+    ],
+    "8": [
+     {
+      "rate": 6016,
+      "writes_per_flush": 0.9
+     },
+     {
+      "rate": 5818,
+      "writes_per_flush": 1.0
+     },
+     {
+      "rate": 5458,
+      "writes_per_flush": 0.9
+     }
+    ],
+    "64": [
+     {
+      "rate": 5294,
+      "writes_per_flush": 1.8
+     },
+     {
+      "rate": 6821,
+      "writes_per_flush": 1.8
+     },
+     {
+      "rate": 6383,
+      "writes_per_flush": 1.8
+     }
+    ]
+   },
+   "secantusd-mdb": {
+    "1": [
+     {
+      "rate": 2833,
+      "writes_per_flush": 124.5
+     },
+     {
+      "rate": 2842,
+      "writes_per_flush": 124.9
+     },
+     {
+      "rate": 2783,
+      "writes_per_flush": 122.3
+     }
+    ],
+    "8": [
+     {
+      "rate": 13876,
+      "writes_per_flush": 711.6
+     },
+     {
+      "rate": 13168,
+      "writes_per_flush": 675.3
+     },
+     {
+      "rate": 13008,
+      "writes_per_flush": 667.1
+     }
+    ],
+    "64": [
+     {
+      "rate": 11983,
+      "writes_per_flush": 599.2
+     },
+     {
+      "rate": 11504,
+      "writes_per_flush": 589.9
+     },
+     {
+      "rate": 11384,
+      "writes_per_flush": 569.2
+     }
+    ]
+   },
+   "secantusd-mdb, j: true": {
+    "1": [
+     {
+      "rate": 1743,
+      "writes_per_flush": 0.9
+     },
+     {
+      "rate": 1696,
+      "writes_per_flush": 0.9
+     },
+     {
+      "rate": 1690,
+      "writes_per_flush": 0.9
+     }
+    ],
+    "8": [
+     {
+      "rate": 6820,
+      "writes_per_flush": 1.2
+     },
+     {
+      "rate": 7241,
+      "writes_per_flush": 1.2
+     },
+     {
+      "rate": 7142,
+      "writes_per_flush": 1.2
+     }
+    ],
+    "64": [
+     {
+      "rate": 8285,
+      "writes_per_flush": 2.9
+     },
+     {
+      "rate": 8244,
+      "writes_per_flush": 2.7
+     },
+     {
+      "rate": 8002,
+      "writes_per_flush": 2.8
+     }
+    ]
+   },
+   "mongod, j: true": {
+    "1": [
+     {
+      "rate": 1667,
+      "writes_per_flush": 0.9
+     },
+     {
+      "rate": 1051,
+      "writes_per_flush": 0.9
+     },
+     {
+      "rate": 1054,
+      "writes_per_flush": 0.9
+     }
+    ],
+    "8": [
+     {
+      "rate": 6224,
+      "writes_per_flush": 3.8
+     },
+     {
+      "rate": 6287,
+      "writes_per_flush": 3.9
+     },
+     {
+      "rate": 5743,
+      "writes_per_flush": 3.7
+     }
+    ],
+    "64": [
+     {
+      "rate": 14012,
+      "writes_per_flush": 5.3
+     },
+     {
+      "rate": 13774,
+      "writes_per_flush": 5.4
+     },
+     {
+      "rate": 14362,
+      "writes_per_flush": 5.4
+     }
+    ]
+   },
+   "mongod, j: false": {
+    "1": [
+     {
+      "rate": 4832,
+      "writes_per_flush": 217.2
+     },
+     {
+      "rate": 4714,
+      "writes_per_flush": 211.9
+     },
+     {
+      "rate": 4732,
+      "writes_per_flush": 210.3
+     }
+    ],
+    "8": [
+     {
+      "rate": 20553,
+      "writes_per_flush": 1027.7
+     },
+     {
+      "rate": 19125,
+      "writes_per_flush": 956.2
+     },
+     {
+      "rate": 19987,
+      "writes_per_flush": 999.4
+     }
+    ],
+    "64": [
+     {
+      "rate": 14932,
+      "writes_per_flush": 765.8
+     },
+     {
+      "rate": 14482,
+      "writes_per_flush": 742.7
+     },
+     {
+      "rate": 15284,
+      "writes_per_flush": 783.8
+     }
+    ]
+   }
+  }
+ }
+}

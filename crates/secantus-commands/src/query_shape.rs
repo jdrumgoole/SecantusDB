@@ -1998,10 +1998,12 @@ fn child<'a>(tree: &'a mut Vec<(String, PNode)>, name: &str) -> &'a mut Vec<(Str
     }
 }
 
+/// The projection as a tree, below `above` path components. A path longer than
+/// mongod parses has no shape: the shape is taken before the command checks it.
 fn build(
     spec: &Document,
     mode: Mode,
-    top: bool,
+    above: usize,
     tree: &mut Vec<(String, PNode)>,
     kind: &mut Kind,
 ) -> Option<()> {
@@ -2011,6 +2013,10 @@ fn build(
             _ => (false, key.as_str()),
         };
         let mut parts: Vec<&str> = key.split('.').collect();
+        let depth = above + parts.len();
+        if depth > secantus_core::expr_parse::MAX_FIELD_PATH_LENGTH {
+            return None;
+        }
         let last = parts.pop()?;
         let mut node = &mut *tree;
         for p in parts {
@@ -2030,7 +2036,7 @@ fn build(
                 if mode != Mode::AddFields =>
             {
                 let on = true_value(v);
-                if !(top && key == "_id") {
+                if !(above == 0 && key == "_id") {
                     if on {
                         kind.inclusion = true;
                     } else {
@@ -2057,7 +2063,7 @@ fn build(
             },
             Bson::Document(d) if !d.is_empty() => {
                 let sub = child(node, last);
-                build(d, mode, false, sub, kind)?;
+                build(d, mode, depth, sub, kind)?;
                 continue;
             }
             Bson::Document(_) => return None,
@@ -2103,7 +2109,7 @@ fn emit(tree: &[(String, PNode)]) -> Option<Document> {
 fn projection(spec: &Document, mode: Mode) -> Option<Document> {
     let mut tree = Vec::new();
     let mut kind = Kind::default();
-    build(spec, mode, true, &mut tree, &mut kind)?;
+    build(spec, mode, 0, &mut tree, &mut kind)?;
     if kind.inclusion && kind.exclusion && mode != Mode::AddFields {
         return None;
     }

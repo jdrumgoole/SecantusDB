@@ -210,8 +210,8 @@ pub(crate) fn call(name: &str, args: &[Bson]) -> Option<Result<Bson>> {
                     &crate::fts::parse_vector(&text(&args[1]))?,
                 ),
                 "tsquery_cmp" => crate::fts::query_cmp(
-                    &crate::fts::parse_query(&text(&args[0]))?,
-                    &crate::fts::parse_query(&text(&args[1]))?,
+                    &crate::fts::query_arg(&args[0])?,
+                    &crate::fts::query_arg(&args[1])?,
                 ),
                 "btoidvectorcmp" => oidvector_cmp(
                     &crate::range_ops::oidvector_oids(&args[0])?,

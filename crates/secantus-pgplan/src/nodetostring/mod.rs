@@ -115,6 +115,17 @@ impl std::fmt::Display for AnalysisError {
 
 pub(crate) type R<T> = Result<T, AnalysisError>;
 
+/// The positions of a WITH RECURSIVE's items in the order PostgreSQL
+/// analyses them (`makeDependencyGraph`, `TopologicalSort`), or `None`
+/// when they cannot be ordered (mutual recursion, refused elsewhere).
+pub(crate) fn with_recursive_order(
+    ctes: &[&pg_query::protobuf::CommonTableExpr],
+) -> Option<Vec<usize>> {
+    cte_walk::dependency_order(ctes)
+        .ok()
+        .map(|o| o.into_iter().map(|(i, _)| i).collect())
+}
+
 pub(crate) fn unsupported<T>(what: impl Into<String>) -> R<T> {
     Err(AnalysisError::new(what.into()))
 }
@@ -135,5 +146,6 @@ pub struct RuleTrees {
 
 pub use parse::{
     analyze_create_matview, analyze_create_rule, analyze_create_view, analyze_select,
-    analyze_view_query, is_system_relation, select_tree, split_initdb_file, AnalysisContext,
+    analyze_view_query, is_system_relation, select_tree, split_initdb_file, view_query_uses_temp,
+    AnalysisContext,
 };

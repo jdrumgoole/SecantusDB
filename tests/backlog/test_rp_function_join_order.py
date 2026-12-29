@@ -197,10 +197,10 @@ def test_a_two_table_join_reads_a_sides_column_aliases(pg: Any) -> None:
     assert got == ("ok", [(1, 4), (1, 5), (2, 4), (2, 5)])
 
 
-@pytest.mark.backlog("RP-1524")
+@pytest.mark.backlog_fixed("RP-1524")
 def test_distinct_on_names_an_output_column(pg: Any) -> None:
-    """`findTargetlistEntrySQL92`: an output column's name first, and
-    42702 for a name two outputs have."""
+    """`findTargetlistEntrySQL92`: a DISTINCT ON name now finds an output
+    column's name first, and a name two outputs have was made 42702."""
     got = pg_answer(pg, "select distinct on (y) x as y from (values (1),(2)) t(x)")
     assert got == ("ok", [(1,), (2,)])
     got = pg_answer(

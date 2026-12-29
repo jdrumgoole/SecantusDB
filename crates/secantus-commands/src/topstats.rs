@@ -596,6 +596,23 @@ impl TopStats {
         }
     }
 
+    /// The same operation in `serverStatus.opcounters`, by the section of
+    /// `top` it is counted under: mongod's jobs run commands of their own,
+    /// counted with everyone's (measured 8.2.11, 2026-12-29).
+    pub fn count_internal_op(&self, keys: &[&'static str]) {
+        for key in keys {
+            let slot = match *key {
+                "queries" => 1,
+                "update" => 2,
+                "remove" => 3,
+                "getmore" => 4,
+                "commands" => 5,
+                _ => continue,
+            };
+            self.ops[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// What mongod 8.2.11's `top` counts of the `config` collections its
     /// replica-set machinery reads as a member steps up (measured 2026-12-15
     /// and 2026-12-16, macOS arm64, 3 new sets and 2 restarts, the same each

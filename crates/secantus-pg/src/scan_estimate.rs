@@ -17,7 +17,7 @@ use secantus_pgplan::{colstats, costsize, hashagg};
 
 mod cte_scan_cost;
 mod minmax_agg;
-pub(crate) use minmax_agg::MinMaxPlan;
+pub(crate) use minmax_agg::{minmax_params, MinMaxPlan};
 
 /// A plan node's `(startup cost, total cost, rows, width)`.
 pub(crate) type Estimate = (f64, f64, f64, i64);
@@ -174,6 +174,10 @@ pub(crate) struct ScanIndex {
     /// nor checked on the rows it returns (`check_index_predicates`'
     /// `indrestrictinfo`, RP-1412). Empty for a full index.
     pub predicate: Vec<String>,
+    /// The columns each of whose WHERE clauses the predicate implies
+    /// through an operator (`b <> 'v2'` under `b = 'v1'`, RP-1949): a
+    /// comparison of one with a constant is not checked either.
+    pub implied: Vec<String>,
 }
 
 /// [`PgHandler::upper_scan`]'s answer: the scan's estimate, its index
@@ -187,7 +191,9 @@ pub(crate) type UpperScan = (Estimate, Option<ScanIndex>, Vec<((f64, f64), ScanI
 #[derive(Clone, Copy)]
 enum MergedQuals<'a> {
     Inits(&'a [secantus_pgplan::InitPlan]),
-    Exprs(&'a [secantus_pgplan::ExprQual]),
+    /// The expressions' comparisons, beside the WHERE lowered with its
+    /// array comparisons as filters where it has any (RP-733).
+    Exprs(&'a [secantus_pgplan::ExprQual], Option<&'a Document>),
 }
 
 /// A partial B-tree whose predicate a scan's WHERE implies
@@ -200,8 +206,130 @@ pub(crate) struct ImpliedPartial {
     /// The stored fields whose WHERE clauses are its predicate's own,
     /// which its scan neither seeks nor checks.
     fields: Vec<String>,
+    /// On another field, the kinds of clause it implies, each of whose
+    /// clauses is no qual either (RP-1949).
+    kinds: Vec<(String, QualKind)>,
     /// Its predicate's conjuncts, as `pg_get_expr` prints them.
     predicate: Vec<String>,
+    /// The columns whose clauses it implies through an operator
+    /// ([`ScanIndex::implied`]).
+    implied: Vec<String>,
+}
+
+/// Conditions as single comparisons, as PostgreSQL holds them, one
+/// restriction clause each: a document of several comparison operators on
+/// a field (a `BETWEEN`, or bounds the storage filter merged) is one
+/// condition an operator. Any other condition is kept whole.
+fn single_comparisons(conds: Vec<(String, Bson)>) -> Vec<(String, Bson)> {
+    let mut out = Vec::new();
+    for (f, v) in conds {
+        match &v {
+            Bson::Document(d)
+                if d.len() > 1
+                    && d.keys().all(|k| {
+                        matches!(k.as_str(), "$eq" | "$ne" | "$lt" | "$lte" | "$gt" | "$gte")
+                    }) =>
+            {
+                for (k, x) in d {
+                    let mut one = Document::new();
+                    one.insert(k.clone(), x.clone());
+                    out.push((f.clone(), Bson::Document(one)));
+                }
+            }
+            _ => out.push((f, v)),
+        }
+    }
+    out
+}
+
+/// The kind of restriction clause a qual of one column is, by which a
+/// clause a partial index's predicate implies is told from another of its
+/// column that stays a qual (RP-1949).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QualKind {
+    Eq,
+    Ne,
+    /// `>` or `>=`.
+    Lower,
+    /// `<` or `<=`.
+    Upper,
+    NotNull,
+    /// `= ANY`, an `IN` list.
+    In,
+    /// `<> ALL`, a `NOT IN` list.
+    NotIn,
+}
+
+impl QualKind {
+    const ALL: [QualKind; 7] = [
+        QualKind::Eq,
+        QualKind::Ne,
+        QualKind::Lower,
+        QualKind::Upper,
+        QualKind::NotNull,
+        QualKind::In,
+        QualKind::NotIn,
+    ];
+
+    /// The kind of one storage condition ([`single_comparisons`]).
+    fn of_condition(v: &Bson) -> Option<QualKind> {
+        let Bson::Document(d) = v else {
+            return (!matches!(v, Bson::Null | Bson::RegularExpression(_))).then_some(QualKind::Eq);
+        };
+        let [(k, x)] = d.iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        Some(match (k.as_str(), x) {
+            ("$ne", Bson::Null) => QualKind::NotNull,
+            ("$eq", _) => QualKind::Eq,
+            ("$ne", _) => QualKind::Ne,
+            ("$gt" | "$gte", _) => QualKind::Lower,
+            ("$lt" | "$lte", _) => QualKind::Upper,
+            ("$in", _) => QualKind::In,
+            ("$nin", _) => QualKind::NotIn,
+            _ => return None,
+        })
+    }
+
+    /// The kind of a qual of the scan's cost model.
+    fn of_qual(q: &costsize::Qual) -> Option<QualKind> {
+        Some(match q {
+            costsize::Qual::Eq => QualKind::Eq,
+            costsize::Qual::Ne => QualKind::Ne,
+            costsize::Qual::Range(true) => QualKind::Lower,
+            costsize::Qual::Range(false) => QualKind::Upper,
+            costsize::Qual::IsNull(false) => QualKind::NotNull,
+            costsize::Qual::In(..) => QualKind::In,
+            costsize::Qual::NotIn(_) => QualKind::NotIn,
+            _ => return None,
+        })
+    }
+
+    /// How EXPLAIN prints the operator of a clause of the kind, after its
+    /// column.
+    fn symbols(self) -> &'static [&'static str] {
+        match self {
+            QualKind::Eq => &["="],
+            QualKind::Ne => &["<>"],
+            QualKind::Lower => &[">", ">="],
+            QualKind::Upper => &["<", "<="],
+            QualKind::NotNull => &["IS NOT NULL"],
+            QualKind::In => &["= ANY"],
+            QualKind::NotIn => &["<> ALL"],
+        }
+    }
+}
+
+impl ImpliedPartial {
+    /// Is the qual `q` on stored field `field` one the predicate implies,
+    /// which its scan neither seeks nor checks?
+    fn drops(&self, field: &str, q: &costsize::Qual) -> bool {
+        self.fields.iter().any(|f| f == field)
+            || self
+                .kinds
+                .iter()
+                .any(|(f, k)| f == field && QualKind::of_qual(q) == Some(*k))
+    }
 }
 
 /// A storage filter's `IS NOT NULL` of its field.
@@ -225,10 +353,36 @@ fn strict(v: &Bson) -> bool {
     }
 }
 
-/// [`crate::serializable::flat_conditions`] of a partial index's
-/// predicate.
-fn flat_conditions_of(pred: &Document) -> Option<Vec<(String, Bson)>> {
-    crate::serializable::flat_conditions(pred)
+/// What [`storage_conditions`] reads a filter as: its single comparisons
+/// of a field, then the `OR`s of the query's own.
+type StorageConditions = (Vec<(String, Bson)>, Vec<Document>);
+
+/// A storage filter's conjuncts as single comparisons of a field
+/// ([`single_comparisons`]), and the `OR`s of the query's own: an `OR` that
+/// is the storage's form of one comparison (a float's NaN arm, a
+/// numeric's or a timestamp's several forms, `storage_comparison`) is that
+/// comparison. `None` where a conjunct cannot be read.
+fn storage_conditions(filter: &Document) -> Option<StorageConditions> {
+    let mut conds = Vec::new();
+    let mut ors = Vec::new();
+    for c in top_conjuncts(filter)? {
+        if c.contains_key("$or") {
+            match secantus_pgplan::storage_comparison(&c) {
+                Some((f, op, v)) => {
+                    let mut d = Document::new();
+                    d.insert(op, v);
+                    conds.push((f, Bson::Document(d)));
+                }
+                None => ors.push(c),
+            }
+        } else {
+            match crate::serializable::flat_conditions(&c) {
+                Some(flat) => conds.extend(flat),
+                None => ors.push(c),
+            }
+        }
+    }
+    Some((single_comparisons(conds), ors))
 }
 
 /// What a node over a user table's scan asks of it (RP-382).
@@ -244,6 +398,10 @@ pub(crate) struct PathWant {
     /// modelled at a correlation of 1, the least `cost_index` charges: a
     /// floor, which shows only that the scan loses (RP-440).
     pub floor: bool,
+    /// Either NULLS ordering serves: an `IS NOT NULL` leaves no NULL to
+    /// place, as `build_minmax_path` is tried with NULLS LAST and then
+    /// NULLS FIRST.
+    pub any_nulls: bool,
 }
 
 /// A user table's chosen scan and its presorted alternatives (RP-382).
@@ -266,6 +424,7 @@ impl ScanIndex {
             bitmap: None,
             or_arms: Vec::new(),
             predicate: Vec::new(),
+            implied: Vec::new(),
         }
     }
 
@@ -644,7 +803,7 @@ impl PgHandler {
                     .any(|u| u.name == ix.name && u.deferrable)
                 && !defs
                     .iter()
-                    .any(|(o, d)| *o == ix.oid && d.contains(" WHERE "))
+                    .any(|(o, d, _)| *o == ix.oid && d.contains(" WHERE "))
                 && ix.keys.iter().all(|&k| {
                     k > 0
                         && t.columns
@@ -813,7 +972,7 @@ impl PgHandler {
         let Statement::Select(leaf) = plan.as_ref() else {
             return None;
         };
-        if sel.residual.is_some()
+        if (sel.residual.is_some() && Self::left_null_exprs(sel).is_none())
             || !j.where_filters.is_empty()
             || leaf.residual.is_some()
             || Self::left_anti_key(sel).is_some()
@@ -857,7 +1016,41 @@ impl PgHandler {
                 _ => return None,
             }
         }
-        (!keys.is_empty()).then_some(keys)
+        (!keys.is_empty() || sel.residual.is_some()).then_some(keys)
+    }
+
+    /// The expression comparisons a LEFT join's WHERE tests its nullable
+    /// side by that are not strict in it (`CASE WHEN k.b IS NULL ...`,
+    /// `COALESCE(k.b, 'x') = 'v1'`), so `reduce_outer_joins` leaves the
+    /// join outer: quals delayed to the join beside
+    /// [`Self::left_null_filter`]'s null tests, its Filter, each a
+    /// `pushed_down` qual (RP-1946). `None` where the WHERE holds no such
+    /// comparison, or one over another table or not modelled.
+    fn left_null_exprs(sel: &secantus_pgplan::Select) -> Option<Vec<secantus_pgplan::ExprQual>> {
+        use secantus_pgplan::joins::{JoinKind, JoinNode};
+        use secantus_pgplan::Statement;
+        sel.residual.as_ref()?;
+        let Statement::JoinRows(j) = sel.sub.as_ref()?.plan.as_ref() else {
+            return None;
+        };
+        let JoinNode::Join {
+            kind: JoinKind::Left,
+            right,
+            ..
+        } = &j.tree
+        else {
+            return None;
+        };
+        let alias = leaf_alias(right)?;
+        if !join_exprs_modelled() || !join_exprs_only_of(alias) {
+            return None;
+        }
+        EXPLAIN_JOIN_EXPRS.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|(a, _)| a == alias)
+                .and_then(|(_, q)| q.clone())
+        })
     }
 
     /// Whether a LEFT join's WHERE restricts its preserved side alone
@@ -1009,6 +1202,7 @@ impl PgHandler {
                     FilterKind::Inequality
                         | FilterKind::NotEqual(..)
                         | FilterKind::NotEqualCast(..)
+                        | FilterKind::ExprConst { .. }
                 ) || f.aliases.len() < 2)
         }) {
             return None;
@@ -1242,6 +1436,9 @@ impl PgHandler {
                     neqjoinsel(&stats(l)?, &stats(r)?)?
                 }
                 FilterKind::NotEqualCast(l, r) => neqjoinsel_cast(self, &key_columns, l, r)?,
+                FilterKind::ExprConst { negate } => {
+                    secantus_pgplan::joins::expr_const_selectivity(*negate)
+                }
                 _ => return None,
             };
             sel_factor *= s;
@@ -1804,6 +2001,9 @@ impl PgHandler {
                 FilterKind::Inequality => 1.0 / 3.0,
                 FilterKind::NotEqual(l, r) => neqjoinsel(&stats(l)?, &stats(r)?)?,
                 FilterKind::NotEqualCast(l, r) => neqjoinsel_cast(self, &key_columns, l, r)?,
+                FilterKind::ExprConst { negate } => {
+                    secantus_pgplan::joins::expr_const_selectivity(*negate)
+                }
                 _ => return None,
             };
             let mut set = 0u32;
@@ -2364,8 +2564,11 @@ impl PgHandler {
             // index-only (`check_index_only`), its heap fetches cut by the
             // visibility map's all-visible fraction (`cost_index`); with
             // `enable_indexonlyscan` off it is a plain index scan.
-            let index_only =
-                self.index_only_scans() && leaf.read.iter().all(|f| ki.index.columns.contains(f));
+            let index_only = self.index_only_scans()
+                && leaf
+                    .read
+                    .iter()
+                    .all(|f| index_returns(&ki.index.columns, f));
             if index_only {
                 ki.index.visible = ki.allvisfrac;
             }
@@ -2442,6 +2645,21 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         alias: &str,
     ) -> Option<Document> {
+        self.join_leaf_scan_filter_with(sel, alias, false)
+    }
+
+    /// [`Self::join_leaf_scan_filter`]; with `preserved`, also the scan of
+    /// a LEFT join's preserved side, which the WHERE conjuncts reading only
+    /// it filter below the join (`distribute_qual_to_rels`: a qual over
+    /// the outer side of an outer join is not delayed): its rows are the
+    /// same whether they filter above or below, as that side is never
+    /// NULL-extended (RP-2020).
+    pub(crate) fn join_leaf_scan_filter_with(
+        &self,
+        sel: &secantus_pgplan::Select,
+        alias: &str,
+        preserved: bool,
+    ) -> Option<Document> {
         use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
         use secantus_pgplan::Statement;
         // A residual is a filter of no scan only where it is one operator
@@ -2472,11 +2690,16 @@ impl PgHandler {
         else {
             return None;
         };
-        // A LEFT join's WHERE runs above it (`reduce_outer_joins`).
-        if *kind != JoinKind::Inner && !sel.filter.is_empty() && !anti {
+        let prefix = format!("{alias}{SEP}");
+        // A LEFT join's WHERE runs above it (`reduce_outer_joins`), but for
+        // its preserved side's scan where `preserved` asks.
+        let on_preserved = preserved
+            && *kind == JoinKind::Left
+            && matches!(left.as_ref(), JoinNode::Leaf { columns, .. }
+                if columns.iter().any(|(k, _)| k.starts_with(&prefix)));
+        if *kind != JoinKind::Inner && !sel.filter.is_empty() && !anti && !on_preserved {
             return None;
         }
-        let prefix = format!("{alias}{SEP}");
         let (leaf, columns) = [left.as_ref(), right.as_ref()].into_iter().find_map(|n| {
             let JoinNode::Leaf { plan, columns, .. } = n else {
                 return None;
@@ -3517,6 +3740,7 @@ impl PgHandler {
                     secantus_pgplan::joins::FilterKind::Inequality
                         | secantus_pgplan::joins::FilterKind::NotEqual(..)
                         | secantus_pgplan::joins::FilterKind::NotEqualCast(..)
+                        | secantus_pgplan::joins::FilterKind::ExprConst { .. }
                 ) || (matches!(f.kind, secantus_pgplan::joins::FilterKind::Or(_))
                     && !f.or_arms.is_empty()))
         };
@@ -3681,6 +3905,7 @@ impl PgHandler {
                     secantus_pgplan::joins::FilterKind::Inequality
                         | secantus_pgplan::joins::FilterKind::NotEqual(..)
                         | secantus_pgplan::joins::FilterKind::NotEqualCast(..)
+                        | secantus_pgplan::joins::FilterKind::ExprConst { .. }
                 ) || priced_kind(f)
             })
             .collect();
@@ -3724,8 +3949,10 @@ impl PgHandler {
         // above the join too; where those are the expression comparisons
         // the scans are priced with, that residual is theirs (RP-423).
         // An anti join's residual is that, [`Self::left_anti_key`] proved
-        // (RP-1134).
-        let pushed_exprs = !comma_clause && (anti || (j.where_modelled && join_exprs_modelled()));
+        // (RP-1134); a LEFT join's Filter's, the comparisons
+        // [`Self::left_null_exprs`] found over its nullable side (RP-1946).
+        let pushed_exprs = !comma_clause
+            && (anti || null_filter.is_some() || (j.where_modelled && join_exprs_modelled()));
         // A comma join's residual holds its key equalities and, beside
         // them, those same expression comparisons (`e.a = w.a and
         // length(e.b) > 2`).
@@ -4086,6 +4313,10 @@ impl PgHandler {
                     let key_columns = [column(&l.key)?, column(&r.key)?];
                     neqjoinsel_cast(self, &key_columns, l, r)?
                 }
+                // An expression of both sides against a constant (RP-1946).
+                secantus_pgplan::joins::FilterKind::ExprConst { negate } => {
+                    secantus_pgplan::joins::expr_const_selectivity(*negate)
+                }
                 // An OR whose arms each restrict one table or join the
                 // two: `clauselist_selectivity_or`, each arm's
                 // `clause_selectivity`, a restriction's from its table's
@@ -4140,9 +4371,34 @@ impl PgHandler {
             let s = side(&right, k)?;
             pushed_selectivity *= self.null_test_sel(&s.table, &s.field);
         }
+        // Its expression comparisons of the nullable side, after them
+        // (RP-1946): their restriction selectivity, from that table's
+        // statistics, and their operators on every pair.
+        let null_exprs = match null_filter {
+            Some(_) if sel.residual.is_some() => Self::left_null_exprs(sel)?,
+            _ => Vec::new(),
+        };
+        // A column only they read is not modelled, as for the null tests.
+        for field in null_exprs.iter().flat_map(|q| &q.fields) {
+            let key = right.columns.iter().find(|(_, out)| {
+                right
+                    .leaf
+                    .columns
+                    .iter()
+                    .any(|(o, f)| o == out && f == field)
+            });
+            if !key.is_some_and(|(k, _)| JoinRows::carries(project, k)) {
+                return None;
+            }
+        }
+        if !null_exprs.is_empty() {
+            pushed_selectivity *=
+                self.restriction_expr_selectivity(&right.leaf.table, &null_exprs)?;
+        }
         let filter = JoinFilterCost {
-            count: filters.len() + null_filter.as_ref().map_or(0, Vec::len),
-            ops: filters.iter().map(|f| f.ops).sum(),
+            count: filters.len() + null_filter.as_ref().map_or(0, Vec::len) + null_exprs.len(),
+            ops: filters.iter().map(|f| f.ops).sum::<f64>()
+                + null_exprs.iter().map(|q| q.operators as f64).sum::<f64>(),
             selectivity,
             pushed_selectivity,
             anti_selectivity,
@@ -4314,6 +4570,7 @@ impl PgHandler {
             lock_clauses: Vec::new(),
             sort_input: Vec::new(),
             order_targets: Vec::new(),
+            junk_keys: Vec::new(),
         }
     }
 
@@ -4408,7 +4665,10 @@ impl PgHandler {
         let same_pair = |(l, r): &(String, String), (x, y): &(String, String)| {
             (l, r) == (x, y) || (l, r) == (y, x)
         };
-        let equality = |f: &secantus_pgplan::joins::JoinFilter| is_equality_operator(&f.expr);
+        let equality = |f: &secantus_pgplan::joins::JoinFilter| {
+            is_equality_operator(&f.expr)
+                && !matches!(f.kind, secantus_pgplan::joins::FilterKind::ExprConst { .. })
+        };
         if j.where_span_aliases.len() != j.where_filters.len()
             || j.where_spans_equality != j.where_filters.iter().any(equality)
             || !comma
@@ -4685,16 +4945,20 @@ impl PgHandler {
 
     /// Whether an index of `table` keyed on expressions could serve one
     /// of `exprs` (`match_clause_to_index`), which is not modelled: one
-    /// whose keys mix expressions or several, or one keyed on the same
-    /// expression as a comparison `expr_where` did not read as its hidden
-    /// field (`lower(x.t)` over an alias), or on an expression whose text
-    /// is not known. One keyed on another expression alone serves none,
-    /// and is an index like any other to the paths `exprs` filter.
+    /// whose keys are not each read from a field of their own (several
+    /// held in one, as before RP-1797), or one keying the same expression
+    /// as a clause `expr_where` did not read as its hidden field
+    /// (`lower(t) || 'x'`, an expression over it), or an expression whose
+    /// text is not known. One keying other expressions serves none, and
+    /// is an index like any other to the paths `exprs` filter.
     fn expression_index_could_match(
         &self,
         table: &str,
         exprs: &[secantus_pgplan::ExprQual],
     ) -> bool {
+        if self.jsonb_index_could_match(table, exprs) {
+            return true;
+        }
         let relations = self.planner_index_relations();
         let mut keyed = relations
             .iter()
@@ -4704,7 +4968,7 @@ impl PgHandler {
         };
         if std::iter::once(first)
             .chain(keyed)
-            .any(|r| r.keys.len() > 1)
+            .any(|r| r.keys.len() > 1 && r.key_fields().is_none())
         {
             return true;
         }
@@ -4717,6 +4981,34 @@ impl PgHandler {
             .any(|c| match secantus_pgplan::expression_text(&c.sql, &def) {
                 Some(text) => exprs.iter().any(|q| q.mentions(&text)),
                 None => true,
+            })
+    }
+
+    /// Whether an index of `table` holds a `jsonb` column one of `exprs`
+    /// compares as a column's clause (`ExprClause::Column`, which a `jsonb`
+    /// comparison with a constant is): a B-tree's `jsonb_ops` or a GIN's
+    /// could take it (`match_clause_to_indexcol`), which is not modelled.
+    fn jsonb_index_could_match(&self, table: &str, exprs: &[secantus_pgplan::ExprQual]) -> bool {
+        let compared: Vec<&String> = exprs
+            .iter()
+            .filter(|q| matches!(q.clause, Some(secantus_pgplan::ExprClause::Column(_))))
+            .flat_map(|q| &q.fields)
+            .collect();
+        if compared.is_empty() {
+            return false;
+        }
+        self.planner_index_relations()
+            .iter()
+            .filter(|r| r.table.name == table)
+            .any(|r| {
+                r.keys
+                    .iter()
+                    .filter_map(|k| usize::try_from(*k).ok()?.checked_sub(1))
+                    .filter_map(|i| r.table.columns.get(i))
+                    .any(|c| {
+                        c.pg_type.trim_start_matches("pg_catalog.") == "jsonb"
+                            && compared.contains(&&c.field())
+                    })
             })
     }
 
@@ -5883,20 +6175,95 @@ impl PgHandler {
         )
     }
 
+    /// Each expression an index of `table` keys in a hidden field of its
+    /// own: the expression normalized, the field, and its type.
+    pub(crate) fn indexed_expressions(&self, table: &str) -> Vec<(String, String, String)> {
+        let Some(def) = self.lookup(table) else {
+            return Vec::new();
+        };
+        if !self.has_expr_index(&def).unwrap_or(false) {
+            return Vec::new();
+        }
+        self.index_expression_columns(&def)
+            .into_iter()
+            .filter(|ix| ix.predicate.is_none())
+            .flat_map(|ix| ix.columns)
+            .filter_map(|c| {
+                Some((
+                    secantus_pgplan::normalized_expression(&c.sql)?,
+                    c.field?,
+                    c.pg_type,
+                ))
+            })
+            .collect()
+    }
+
+    /// The stored fields an index would give the ORDER BY keys `keys` in:
+    /// a column's own, and a computed key's the hidden field of an index
+    /// on its expression (`match_pathkeys_to_index` matching an index
+    /// expression). `None` where a computed key is no index's.
+    pub(crate) fn order_key_fields(
+        &self,
+        table: &str,
+        keys: &[&secantus_pgplan::OrderKey],
+    ) -> Option<Vec<String>> {
+        let indexed = std::cell::OnceCell::new();
+        keys.iter()
+            .map(|k| match &k.expr {
+                None => Some(k.field.clone()),
+                Some(e) => {
+                    let sql = secantus_pgplan::row_expression_sql(e)?;
+                    let indexed = indexed.get_or_init(|| self.indexed_expressions(table));
+                    indexed
+                        .iter()
+                        .find(|(s, _, _)| *s == sql)
+                        .map(|(_, f, _)| f.clone())
+                }
+            })
+            .collect()
+    }
+
     /// Per ORDER BY key of a one-table select, whether a WHERE equality to
     /// a constant fixes it (RP-1348): a bare stored column the WHERE sets
     /// equal to a non-NULL value of its type's operator family puts the
     /// constant in the key's equivalence class, so the pathkey is redundant
     /// (`pathkey_is_redundant`) and PostgreSQL sorts by the other keys
-    /// alone, or not at all. A computed key, a `jsonb` one and a column
-    /// cast first (`a = 5.0` over an integer, `constant_in_class`) stay.
+    /// alone, or not at all. A computed key the WHERE sets equal to a
+    /// constant is fixed so too, as a comparison of its own or, over an
+    /// index on the expression, of the index's hidden field (RP-1797). A
+    /// `jsonb` key and a column cast first (`a = 5.0` over an integer,
+    /// `constant_in_class`) stay.
+    /// A column the WHERE sets equal to an InitPlan's output is
+    /// [`init_plan_fixed_keys`]'s (RP-2094).
     pub(crate) fn order_keys_fixed(&self, sel: &secantus_pgplan::Select) -> Vec<bool> {
         let def = self.lookup(&sel.table);
+        let indexed = std::cell::OnceCell::new();
         sel.order
             .iter()
             .map(|k| {
-                if k.expr.is_some() || k.jsonb {
+                if k.jsonb {
                     return false;
+                }
+                if let Some(e) = &k.expr {
+                    let Some(sql) = secantus_pgplan::row_expression_sql(e) else {
+                        return false;
+                    };
+                    let ty = secantus_pgplan::column_expr_type(e);
+                    if sel
+                        .residual
+                        .as_ref()
+                        .is_some_and(|r| secantus_pgplan::residual_fixes_expression(r, &sql, ty))
+                    {
+                        return true;
+                    }
+                    let indexed = indexed.get_or_init(|| self.indexed_expressions(&sel.table));
+                    return indexed.iter().any(|(s, f, ty)| {
+                        *s == sql
+                            && matches!(
+                                key_constant(&sel.filter, f),
+                                Some(Some(v)) if constant_in_class(ty, &v)
+                            )
+                    });
                 }
                 let Some(col) = def
                     .as_ref()
@@ -6845,7 +7212,7 @@ impl PgHandler {
         if !by_key {
             let quals = costsize::conjuncts(filter);
             let covered = h.key_index.as_ref().is_some_and(|k| {
-                read.iter().all(|f| k.index.columns.contains(f))
+                read.iter().all(|f| index_returns(&k.index.columns, f))
                     && quals
                         .as_ref()
                         .is_some_and(|q| q.iter().all(|(f, _)| k.index.columns.contains(f)))
@@ -6918,7 +7285,8 @@ impl PgHandler {
         let held: Vec<String> = ix.keys.iter().filter_map(column).collect();
         let mut quals = Vec::new();
         crate::filter_fields(filter, &mut quals)?;
-        let only = self.index_only_scans() && read.iter().chain(&quals).all(|f| held.contains(f));
+        let only =
+            self.index_only_scans() && read.iter().chain(&quals).all(|f| index_returns(&held, f));
         Some((ix.name.clone(), only))
     }
 
@@ -7208,10 +7576,7 @@ impl PgHandler {
         // already counts their selectivity.
         if let Some(k) = key_index.as_mut() {
             for q in exprs {
-                k.quals.push((
-                    String::new(),
-                    costsize::Qual::Filter(f64::from(q.operators)),
-                ));
+                k.quals.extend(q.cost_quals(&explain_pattern));
             }
         }
         // The name a merge reading `key_index` presorted prints (RP-401).
@@ -7310,14 +7675,18 @@ impl PgHandler {
     /// WHERE implies (`predOK`), sized as `plancat` sizes it, and skipping
     /// each one it does not, which PostgreSQL builds no path through
     /// (RP-1412). Implied is proven as `predicate_implied_by` proves it
-    /// where each of the predicate's conjuncts is one of the WHERE's; not
-    /// implied where no clause names a column the predicate reads, or an
-    /// equality refutes one of its equalities. An `IS NOT NULL` is implied
-    /// by a strict clause on its column too. `None` where neither is
-    /// shown (a proof through an operator, `a > 5` implying `a > 0`, or a
-    /// predicate the storage filter does not express), and where a further
-    /// clause reads the column of a conjunct the WHERE holds (one the
-    /// predicate may imply, `b <> 'v2'` beside `b = 'v1'`, RP-1949).
+    /// where each of the predicate's conjuncts is one of the WHERE's or a
+    /// single clause on its column implies it through its operator
+    /// (`operator_predicate_proof`, `a > 600` implying `a > 500`, RP-1949);
+    /// an `IS NOT NULL` is implied by a strict clause on its column too.
+    /// Not implied where no clause names a column the predicate reads, an
+    /// equality refutes one of its equalities, or every condition is one
+    /// the proof reads and it proves nothing. A clause the predicate
+    /// implies (`b <> 'v2'` under `b = 'v1'`) is no qual of the scan.
+    /// `None` where it cannot tell (a predicate or clause the storage
+    /// filter does not express, or the proof does not read), and where a
+    /// column has one clause the predicate implies and another it does
+    /// not.
     fn implied_partials(
         &self,
         table: &str,
@@ -7334,13 +7703,12 @@ impl PgHandler {
         }
         let mut named = Vec::new();
         crate::filter_fields(filter, &mut named)?;
-        // An `OR` is proved from its arms, not as `flat_conditions` folds
-        // one into a range of its field.
-        let conds = if top_conjuncts(filter)?.iter().any(|c| c.contains_key("$or")) {
-            None
-        } else {
-            crate::serializable::flat_conditions(filter)
-        };
+        // The WHERE's clauses, each one comparison of a field: an `OR`
+        // that is the storage's form of one comparison (a float's NaN arm,
+        // a timestamp's companion) is that comparison; any other is an
+        // `OR` of the query's own, proved from its arms.
+        let tops = top_conjuncts(filter)?;
+        let (conds, ors) = storage_conditions(filter)?;
         // A plain value an equality compares with.
         let eq_value = |v: &Bson| -> Option<Bson> {
             match v {
@@ -7352,20 +7720,50 @@ impl PgHandler {
                 v => Some(v.clone()),
             }
         };
+        // The column of a field, and the operator family its comparisons
+        // are proved under.
+        let column = |f: &str| pt.def.columns.iter().find(|c| c.field() == f);
+        let family = |f: &str| {
+            column(f).map_or(crate::predtest::Family::Other, |c| {
+                crate::predtest::Family::of(
+                    &c.pg_type,
+                    secantus_pgplan::collation::column_collation(c),
+                )
+            })
+        };
+        // `operator_predicate_proof`: does condition `c` on field `f` imply
+        // condition `p` on it (RP-1949)? `None` where it cannot tell.
+        let implies =
+            |f: &str, c: &Bson, p: &Bson| crate::predtest::condition_implies(c, p, &family(f));
         let mut out = Vec::new();
-        let mut defs: Option<Vec<(i64, String)>> = None;
+        let mut defs: Option<Vec<secantus_pgplan::IndexDefText>> = None;
         for shape in shapes {
-            let pred = flat_conditions_of(shape.plain_predicate()?)?;
-            let pred_fields: Vec<String> = pred.iter().map(|(f, _)| f.clone()).collect();
-            if pred.is_empty() || !named.iter().any(|f| pred_fields.contains(f)) {
+            // A predicate on no column the WHERE names is not implied,
+            // whatever it says.
+            let read = shape.predicate_reads()?;
+            if !named.iter().any(|f| read.contains(f)) {
                 continue;
             }
-            // An `OR` the predicate's equality is not implied by: one of
-            // its arms an equality of the column with another value, and no
-            // other conjunct reading the column (`predicate_implied_by`
-            // proves an `OR` only from each of its arms).
-            let Some(conds) = conds.as_ref() else {
-                let tops = top_conjuncts(filter)?;
+            let plain = shape.plain_predicate()?;
+            let pred = match storage_conditions(plain)? {
+                (pred, ors) if ors.is_empty() => pred,
+                _ => return None,
+            };
+            let mut pred_fields: Vec<String> = pred.iter().map(|(f, _)| f.clone()).collect();
+            pred_fields.dedup();
+            if pred.is_empty() {
+                continue;
+            }
+            // An `OR` reading a column of the predicate: proved only from
+            // each of its arms (`predicate_implied_by`), which is not
+            // modelled, but one whose arm is an equality of the column
+            // with another value than the predicate's, and no other
+            // conjunct reading the column, refutes it.
+            let reads = |c: &Document, f: &str| {
+                let mut read = Vec::new();
+                crate::filter_fields(c, &mut read).is_none() || read.iter().any(|r| r == f)
+            };
+            if ors.iter().any(|c| pred_fields.iter().any(|f| reads(c, f))) {
                 let refuted = pred.iter().any(|(f, pv)| {
                     let Some(pv) = eq_value(pv) else {
                         return false;
@@ -7379,28 +7777,29 @@ impl PgHandler {
                                 })
                         })
                     };
-                    let reads = |c: &Document| {
-                        let mut read = Vec::new();
-                        crate::filter_fields(c, &mut read).is_none() || read.contains(f)
-                    };
                     let or_refutes = |c: &Document| {
                         c.len() == 1
                             && c.get_array("$or")
                                 .is_ok_and(|arms| arms.iter().any(arm_refutes))
                     };
-                    tops.iter().any(or_refutes) && tops.iter().all(|c| or_refutes(c) || !reads(c))
+                    tops.iter().any(or_refutes)
+                        && tops.iter().all(|c| or_refutes(c) || !reads(c, f))
                 });
                 if refuted {
                     continue;
                 }
                 return None;
-            };
-            // A conjunct the WHERE holds, or an `IS NOT NULL` a strict
+            }
+            // A conjunct the WHERE holds, one a single clause on its column
+            // implies through its operator, or an `IS NOT NULL` a strict
             // clause on its column proves (`predicate_implied_by`'s
-            // strictness proof): the clause stays a qual.
+            // strictness proof).
             let proved = |p: &(String, Bson)| {
                 conds.contains(p)
                     || (is_not_null(&p.1) && conds.iter().any(|(f, v)| *f == p.0 && strict(v)))
+                    || conds
+                        .iter()
+                        .any(|(f, v)| *f == p.0 && implies(f, v, &p.1) == Some(true))
             };
             if !pred.iter().all(proved) {
                 let refuted = pred.iter().any(|(f, pv)| {
@@ -7415,31 +7814,95 @@ impl PgHandler {
                             })
                     })
                 });
-                if refuted {
+                // Every condition on the predicate's columns read, and
+                // each one's comparison with a conjunct on its column
+                // decided, the proof is PostgreSQL's: what it does not
+                // prove, `predicate_implied_by` does not either, and the
+                // index is no path (`predOK` false).
+                let read = |v: &Bson| crate::predtest::conjunction(v).is_some() || is_not_null(v);
+                let decided = pred.iter().all(|(f, p)| {
+                    read(p)
+                        && conds.iter().filter(|(cf, _)| cf == f).all(|(_, c)| {
+                            read(c)
+                                && (is_not_null(p) || is_not_null(c) || implies(f, c, p).is_some())
+                        })
+                });
+                if refuted || decided {
                     continue;
                 }
                 return None;
             }
-            // The columns whose clauses are the predicate's own.
-            let exact: Vec<String> = pred
+            // `indrestrictinfo`: a clause the predicate implies -- equal to
+            // one of its conjuncts, or implied by one through its operator
+            // -- is no qual of the index's scan. A clause's `IS NOT NULL`
+            // (or the guard a `<>` lowers with) is implied by a strict
+            // conjunct on its column (`predicate_implied_by_simple_clause`).
+            let dropped = |c: &(String, Bson)| {
+                pred.contains(c)
+                    || pred
+                        .iter()
+                        .any(|(f, v)| *f == c.0 && implies(f, v, &c.1) == Some(true))
+                    || (is_not_null(&c.1) && pred.iter().any(|(f, v)| *f == c.0 && strict(v)))
+            };
+            // The fields each of whose clauses is dropped, and on another
+            // field the kinds of qual each of whose clauses is: a kind with
+            // a clause dropped and another kept is not modelled.
+            let mut exact: Vec<String> = Vec::new();
+            let mut kinds: Vec<(String, QualKind)> = Vec::new();
+            for f in &pred_fields {
+                let on: Vec<&(String, Bson)> = conds.iter().filter(|c| c.0 == *f).collect();
+                if on.is_empty() {
+                    continue;
+                }
+                if on.iter().all(|c| dropped(c)) {
+                    exact.push(f.clone());
+                    continue;
+                }
+                let mut seen: Vec<QualKind> = Vec::new();
+                for c in &on {
+                    match QualKind::of_condition(&c.1) {
+                        Some(k) if !seen.contains(&k) => seen.push(k),
+                        Some(_) => {}
+                        None if dropped(c) => return None,
+                        None => {}
+                    }
+                }
+                for k in seen {
+                    let of: Vec<&&(String, Bson)> = on
+                        .iter()
+                        .filter(|c| QualKind::of_condition(&c.1) == Some(k))
+                        .collect();
+                    match (of.iter().all(|c| dropped(c)), of.iter().any(|c| dropped(c))) {
+                        (true, _) => kinds.push((f.clone(), k)),
+                        (false, true) => return None,
+                        (false, false) => {}
+                    }
+                }
+            }
+            // What EXPLAIN leaves out of the scan's quals beside the
+            // predicate's own conjuncts: each `column operator` a dropped
+            // clause on the column prints as.
+            let mut implied: Vec<String> = Vec::new();
+            for (f, ks) in exact
                 .iter()
-                .filter(|p| conds.contains(p))
-                .map(|p| p.0.clone())
-                .collect();
-            if conds
-                .iter()
-                .any(|c| exact.contains(&c.0) && !pred.contains(c))
+                .map(|f| (f, QualKind::ALL.to_vec()))
+                .chain(kinds.iter().map(|(f, k)| (f, vec![*k])))
             {
-                return None;
+                if let Some(c) = column(f) {
+                    for k in ks {
+                        implied.extend(k.symbols().iter().map(|op| format!("{} {op}", c.name)));
+                    }
+                }
             }
             let (pages, height, tuples) = self.partial_index_size(table, pt, &shape)?;
             // `add_predicate_to_index_quals`: the predicate's conjuncts no
-            // index qual implies -- all but an `IS NOT NULL` of a key
-            // column a strict clause bounds -- are its selectivity.
+            // index qual implies -- all but one of a key column a clause
+            // on it that stays an index qual bounds -- are its
+            // selectivity.
             let keys = shape.key_fields();
             let selective: Vec<Bson> = pred
                 .iter()
-                .filter(|p| conds.contains(p) || !keys.contains(&p.0))
+                .filter(|p| exact.contains(&p.0) || !keys.contains(&p.0))
                 .map(|(f, v)| {
                     let mut d = Document::new();
                     d.insert(f.clone(), v.clone());
@@ -7454,7 +7917,7 @@ impl PgHandler {
             let def = defs
                 .get_or_insert_with(|| self.index_defs())
                 .iter()
-                .find(|(oid, _)| *oid == shape.oid)?
+                .find(|(oid, _, _)| *oid == shape.oid)?
                 .1
                 .clone();
             let (_, text) = def.split_once(" WHERE ")?;
@@ -7475,7 +7938,9 @@ impl PgHandler {
                     later: Vec::new(),
                 },
                 fields: exact,
+                kinds,
                 predicate: crate::explain::split_conjuncts(text),
+                implied,
             });
         }
         Some(out)
@@ -7650,6 +8115,7 @@ impl PgHandler {
             limit: Some((count + sel.offset.max(0)) as f64),
             order: Vec::new(),
             floor: false,
+            any_nulls: false,
         };
         let (estimate, index, _) =
             self.upper_scan_beside(&sel.table, &sel.filter, exprs, &fields, &want)?;
@@ -8082,7 +8548,7 @@ impl PgHandler {
             let covering = fields
                 .iter()
                 .chain(named.iter())
-                .all(|f| ix.columns.contains(f));
+                .all(|f| index_returns(&ix.columns, f));
             if covering {
                 return None;
             }
@@ -8334,19 +8800,52 @@ impl PgHandler {
         // The indexes whose order is the ORDER BY's (`pathkeys_useful`):
         // each scanned whole or through its quals, for that order.
         let mut presorted: Vec<(costsize::Index, ScanIndex)> = Vec::new();
+        // A column a WHERE equality to a constant of its operator family
+        // fixes: its pathkey holds the constant, so an index's order is
+        // the ORDER BY's past it (`build_index_pathkeys` dropping a
+        // redundant pathkey, RP-1797).
+        let fixed = |c: &String| {
+            matches!(
+                key_constant(filter, c),
+                Some(Some(v)) if pt
+                    .def
+                    .columns
+                    .iter()
+                    .find(|x| x.field() == *c)
+                    .is_some_and(|x| constant_in_class(&x.pg_type, &v))
+            )
+        };
+        let shapes = self.btree_shapes(table);
         for ix in &mut indexes {
             if let Some(first) = want.order.first() {
-                match ix.columns.iter().position(|c| c == first) {
-                    // Its leading column, then the rest of the keys in
-                    // turn; leading with the first key alone would be an
+                let at = ix.columns.iter().position(|c| c == first);
+                let after_fixed = at.is_some_and(|at| ix.columns[..at].iter().all(fixed));
+                match at {
+                    // Its leading column, or the first past those the WHERE
+                    // fixes, then the rest of the keys in turn, each kept
+                    // one way (the scan reads it forwards or backwards);
+                    // leading with the first key alone would be an
                     // Incremental Sort, not modelled.
-                    Some(0) => {
+                    Some(at) if after_fixed => {
                         if ix.hash || ix.predicate.is_some() || ix.tuples.is_some() {
                             return None;
                         }
-                        if want.order.len() > ix.columns.len()
-                            || want.order.iter().zip(&ix.columns).any(|(o, c)| o != c)
+                        let rest = &ix.columns[at..];
+                        if want.order.len() > rest.len()
+                            || want.order.iter().zip(rest).any(|(o, c)| o != c)
                         {
+                            return None;
+                        }
+                        let shape = shapes
+                            .iter()
+                            .find(|s| s.key_fields() == ix.columns.as_slice());
+                        let one_way = shape.is_some_and(|s| {
+                            let d = s.descending(at);
+                            (at..at + want.order.len()).all(|i| {
+                                s.descending(i) == d && (want.any_nulls || s.nulls_first(i) == d)
+                            })
+                        });
+                        if !one_way {
                             return None;
                         }
                         let mut ordered = ix.clone();
@@ -8356,7 +8855,7 @@ impl PgHandler {
                             .map(|f| (f.clone(), index_sel(f).unwrap_or(1.0)))
                             .collect();
                         let only = self.index_only_scans()
-                            && read.iter().all(|f| ordered.columns.contains(f));
+                            && read.iter().all(|f| index_returns(&ordered.columns, f));
                         if only {
                             ordered.visible = pt.allvisfrac;
                         }
@@ -8384,12 +8883,13 @@ impl PgHandler {
                                 bitmap: None,
                                 or_arms: Vec::new(),
                                 predicate: Vec::new(),
+                                implied: Vec::new(),
                             };
                             presorted.push((ordered, path));
                         }
                     }
-                    // Past earlier columns an equality may fix
-                    // (`pathkeys` dropping constants): not modelled.
+                    // Past earlier columns a clause other than an
+                    // equality to a constant names: not modelled.
                     Some(at) if ix.columns[..at].iter().all(|c| named.contains(c)) => {
                         return None;
                     }
@@ -8406,9 +8906,12 @@ impl PgHandler {
             if !named.contains(&lead) {
                 // Named only past its leading column: PostgreSQL's path
                 // through it reads the whole index (no bound qual in
-                // `btcostestimate`) for the rows an index that leads with
-                // those columns finds directly, so it never wins over that
-                // one. With no such index it is not modelled.
+                // `btcostestimate`: its leading column's selectivity is 1)
+                // for the rows an index that leads with those columns finds
+                // directly, so it never wins over that one. With no such
+                // index it is priced as that whole scan, its later
+                // columns' quals its index quals, as a partial index's
+                // unbounded path is (RP-1797).
                 let later: Vec<&String> = named
                     .iter()
                     .filter(|f| ix.columns[1..].contains(f))
@@ -8416,7 +8919,6 @@ impl PgHandler {
                 if later.iter().all(|f| leads.contains(f)) {
                     continue;
                 }
-                return None;
             }
             // The quals on its later key columns are index quals too.
             ix.later = ix.columns[1..]
@@ -8428,7 +8930,8 @@ impl PgHandler {
             // skipping the heap pages the visibility map marks.
             // `check_index_only`, which `enable_indexonlyscan = off` stops:
             // the path is then a plain index scan.
-            let only = self.index_only_scans() && read.iter().all(|f| ix.columns.contains(f));
+            let only =
+                self.index_only_scans() && read.iter().all(|f| index_returns(&ix.columns, f));
             if only {
                 ix.visible = pt.allvisfrac;
             }
@@ -8453,7 +8956,7 @@ impl PgHandler {
         if !exprs.is_empty() {
             let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
             selectivity *= expr_selectivity(exprs, pt.tuples, &lowered)?;
-            quals.extend(exprs.iter().map(expr_filter));
+            quals.extend(exprs.iter().flat_map(|q| q.cost_quals(&explain_pattern)));
         }
         let rows = costsize::clamp_row_est(pt.tuples * selectivity);
         let rel = costsize::Rel {
@@ -8483,7 +8986,7 @@ impl PgHandler {
         for p in &partials {
             let quals_p: Vec<(String, costsize::Qual)> = quals
                 .iter()
-                .filter(|(f, _)| !p.fields.contains(f))
+                .filter(|(f, q)| !p.drops(f, q))
                 .cloned()
                 .collect();
             let mut ix = p.index.clone();
@@ -8500,7 +9003,7 @@ impl PgHandler {
                     .chain(removed.iter())
                     .chain(exprs.iter().flat_map(|q| &q.fields))
                     .chain(named.iter().filter(|f| !p.fields.contains(f)))
-                    .all(|f| ix.columns.contains(f));
+                    .all(|f| index_returns(&ix.columns, f));
             if only {
                 ix.visible = pt.allvisfrac;
             }
@@ -8527,7 +9030,7 @@ impl PgHandler {
             let quals_b: Vec<(String, costsize::Qual)> = quals
                 .iter()
                 .map(|(f, q)| {
-                    let f = if p.fields.contains(f) {
+                    let f = if p.drops(f, q) {
                         String::new()
                     } else {
                         f.clone()
@@ -8544,7 +9047,9 @@ impl PgHandler {
             let clauses: Vec<usize> = quals_b
                 .iter()
                 .enumerate()
-                .filter(|(i, (f, q))| plain_ix.index_qual(f, q) || p.fields.contains(&quals[*i].0))
+                .filter(|(i, (f, q))| {
+                    plain_ix.index_qual(f, q) || p.drops(&quals[*i].0, &quals[*i].1)
+                })
                 .map(|(i, _)| i)
                 .collect();
             let bitmap = costsize::bitmap_index_path(&rel, &plain_ix, &quals_b, cs, rows, clauses)
@@ -8562,6 +9067,7 @@ impl PgHandler {
                 bitmap: None,
                 or_arms: Vec::new(),
                 predicate: p.predicate.clone(),
+                implied: p.implied.clone(),
             };
             if let Some(first) = want.order.first() {
                 match ix.columns.iter().position(|c| c == first) {
@@ -8807,6 +9313,7 @@ impl PgHandler {
                 bitmap: None,
                 or_arms: Vec::new(),
                 predicate: Vec::new(),
+                implied: Vec::new(),
             },
             Pick::Bitmap => {
                 let b = bitmap?;
@@ -8829,6 +9336,7 @@ impl PgHandler {
                         bitmap: Some((0.0, itotal, costsize::clamp_row_est(isel * pt.tuples), 0)),
                         or_arms: Vec::new(),
                         predicate: Vec::new(),
+                        implied: Vec::new(),
                     }
                 } else {
                     // A BitmapOr of one index scan per arm; anything else
@@ -8860,6 +9368,7 @@ impl PgHandler {
                         )),
                         or_arms: arms,
                         predicate: Vec::new(),
+                        implied: Vec::new(),
                     }
                 }
             }
@@ -9245,6 +9754,9 @@ impl PgHandler {
             read.extend(q.fields.iter().cloned());
         }
         read.extend(single_removed_reads(table, &self.lookup(table)?));
+        if self.jsonb_index_could_match(table, exprs) {
+            return None;
+        }
         let partial = std::cell::OnceCell::new();
         for r in relations.iter().filter(|r| r.table.name == table) {
             // An index keyed on one expression alone, with no predicate,
@@ -9314,9 +9826,10 @@ impl PgHandler {
         agg: &secantus_pgplan::Aggregate,
         tree: &mut explain::PlanNode,
         exprs: &[secantus_pgplan::ExprQual],
+        array_filter: Option<&Document>,
     ) {
         if !exprs.is_empty() {
-            self.merged_plain_agg(agg, tree, MergedQuals::Exprs(exprs), 0.0);
+            self.merged_plain_agg(agg, tree, MergedQuals::Exprs(exprs, array_filter), 0.0);
         }
     }
 
@@ -9371,7 +9884,7 @@ impl PgHandler {
                 }
                 // The scan the executor reads by, which the path kept
                 // replaces.
-                MergedQuals::Exprs(_) => {
+                MergedQuals::Exprs(..) => {
                     explain::is_relation_scan(&tree.children[0].children[0].name)
                 }
             };
@@ -9416,10 +9929,15 @@ impl PgHandler {
                 )
                 .map(|(path, _)| path),
             // The subquery filters by the expressions as its residual.
-            MergedQuals::Exprs(exprs) if sel.residual.is_some() => {
-                self.upper_scan_beside(&sel.table, &sel.filter, exprs, &reads, &PathWant::default())
-            }
-            MergedQuals::Exprs(_) => None,
+            MergedQuals::Exprs(exprs, array_filter) if sel.residual.is_some() => self
+                .upper_scan_beside(
+                    &sel.table,
+                    array_filter.unwrap_or(&sel.filter),
+                    exprs,
+                    &reads,
+                    &PathWant::default(),
+                ),
+            MergedQuals::Exprs(..) => None,
         };
         let Some((scan, index, _)) = path else {
             return;
@@ -9604,6 +10122,7 @@ impl PgHandler {
                 Vec::new()
             },
             floor: false,
+            any_nulls: false,
         };
         let (Some(((mut scan, index, ordered), floor)), Some(keyed)) = (
             self.init_plan_scan_path(&sel.table, &sel.filter, param_quals, &fields, &vars, &want),
@@ -9772,6 +10291,7 @@ impl PgHandler {
                     limit: want.limit,
                     order: want.order.clone(),
                     floor: true,
+                    any_nulls: false,
                 };
                 (paths(&floor)?, true)
             }
@@ -9941,7 +10461,11 @@ impl PgHandler {
         if !expr_quals.is_empty() {
             let lowered = |d: &Document| Some(self.where_selectivity(table, &pt, d, &count)?.0);
             sel *= expr_selectivity(expr_quals, pt.tuples, &lowered)?;
-            quals.extend(expr_quals.iter().map(expr_filter));
+            quals.extend(
+                expr_quals
+                    .iter()
+                    .flat_map(|q| q.cost_quals(&explain_pattern)),
+            );
         }
         let width = output_width(&pt.def, pt.analyzed.as_ref(), fields)?;
         let rel = costsize::Rel {
@@ -10332,7 +10856,7 @@ impl PgHandler {
                     .iter()
                     .chain(named.iter())
                     .chain(removed.iter())
-                    .all(|f| ix.columns.contains(f));
+                    .all(|f| index_returns(&ix.columns, f));
             if later || ranged || !w.bitmap_ors.is_empty() {
                 return None;
             }
@@ -10424,6 +10948,7 @@ impl PgHandler {
                     bitmap: None,
                     or_arms: Vec::new(),
                     predicate: Vec::new(),
+                    implied: Vec::new(),
                 })
             }
             // A bitmap heap scan over one index (`create_bitmap_subplan`):
@@ -10439,6 +10964,7 @@ impl PgHandler {
                     bitmap: Some((0.0, itotal, costsize::clamp_row_est(isel * tuples), 0)),
                     or_arms: Vec::new(),
                     predicate: Vec::new(),
+                    implied: Vec::new(),
                 })
             }
         };
@@ -11635,7 +12161,8 @@ pub(crate) fn series_scan_estimate(series: &secantus_pgplan::Series, columns: us
     let rows = nsteps.max(0.0);
     // clamp_row_est
     let rows = if rows <= 1.0 { 1.0 } else { rows.round() };
-    let startup = CPU_OPERATOR_COST;
+    // A pseudoconstant qual's cost too, once (RP-2138).
+    let startup = CPU_OPERATOR_COST + EXPLAIN_GATING_COST.with(std::cell::Cell::get);
     let width = if series.int8 { 8 } else { 4 } * columns as i64;
     (
         startup,
@@ -12005,6 +12532,9 @@ fn expr_ops(n: &pg_query::protobuf::Node, nparams: usize, calls: bool) -> Option
             Some((if reads { ops + procost } else { 0.0 }, reads))
         }
         N::AConst(_) => Some((0.0, false)),
+        // A COLLATE is a RelabelType, or a constant's collation: nothing of
+        // its own (RP-1971).
+        N::CollateClause(c) => expr_ops(c.arg.as_deref()?, nparams, calls),
         // An InitPlan's output parameter costs nothing to read, and is not
         // a constant `eval_const_expressions` folds: an operator over it
         // is evaluated for every row, as one over a column is (RP-1332).
@@ -12191,12 +12721,26 @@ pub(crate) fn const_entry_width(e: &secantus_pgplan::ColumnExpr) -> Option<i64> 
 pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Vec<String>)> {
     use secantus_pgplan::ColumnExpr;
     let (mut cost, mut width, mut fields) = (0.0, 0, Vec::new());
-    for (i, (_, field)) in sel.columns.iter().enumerate() {
-        match sel.casts.get(i).and_then(Option::as_ref) {
+    // The select list, then each resjunk entry a dropped pseudoconstant
+    // ORDER BY key still is (`Select::junk_keys`, RP-2061): the scan
+    // computes it, and its width counts.
+    let entries = sel
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, field))| (sel.casts.get(i).and_then(Option::as_ref), field.as_str()))
+        .chain(sel.junk_keys.iter().map(|e| (Some(e), "")));
+    for (entry, field) in entries {
+        let field = field.to_string();
+        match entry {
             None => fields.push(field.clone()),
             Some(ColumnExpr::Const { result_type, .. }) => {
                 width += type_width(result_type, -1);
             }
+            // A cast that comes back to the column's own type through
+            // RelabelTypes alone is the column (`b::text` over text,
+            // `applyRelabelType`), its width its statistics' (RP-1933).
+            Some(e @ ColumnExpr::Row { .. }) if noop_cast_entry(e) => fields.push(field.clone()),
             Some(e @ ColumnExpr::Row { .. }) => {
                 let (c, w) = row_entry_cost(e)?;
                 cost += c;
@@ -12220,10 +12764,74 @@ pub(crate) fn target_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64, Ve
                 cost += procost * costsize::CPU_OPERATOR_COST;
                 width += type_width(result_type, -1);
             }
+            // A chain of casts over the column (`a::text::int4`, RP-1933).
+            Some(ColumnExpr::Casts {
+                source: Some(source),
+                chain,
+            }) => {
+                let c = cast_chain(source, chain)?;
+                if c.noop {
+                    fields.push(field.clone());
+                } else {
+                    cost += c.ops * costsize::CPU_OPERATOR_COST;
+                    width += type_width(&c.pg_type, c.typmod);
+                }
+            }
             Some(_) => return None,
         }
     }
+    fields.extend(junk_key_fields(sel));
     Some((cost, width, fields))
+}
+
+/// The stored field of each ORDER BY key that is a resjunk entry of its
+/// own over a column (`OrderKey::junk`): the scan's target list holds it
+/// again, and its width counts again (`set_pathtarget_cost_width`, RP-1971).
+pub(crate) fn junk_key_fields(sel: &secantus_pgplan::Select) -> Vec<String> {
+    sel.order
+        .iter()
+        .filter(|k| k.junk)
+        .map(|k| k.field.clone())
+        .collect()
+}
+
+/// What a chain of casts over a column of declared type `source` costs
+/// `cost_qual_eval` per row, and what it yields.
+pub(crate) struct CastChain {
+    /// Each cast a cast function's `procost` or a CoerceViaIO's output and
+    /// input functions (1 each), a binary-coercible one a RelabelType that
+    /// costs nothing, and a type modifier its length-coercion function
+    /// (`coerce_type_typmod`) unless the value already has it.
+    pub(crate) ops: f64,
+    /// The last cast's type and modifier.
+    pub(crate) pg_type: String,
+    pub(crate) typmod: i32,
+    /// The chain comes back to the column's own type and modifier through
+    /// RelabelTypes alone, which `applyRelabelType` strips: the entry is
+    /// the column itself.
+    pub(crate) noop: bool,
+}
+
+pub(crate) fn cast_chain(source: &str, chain: &[String]) -> Option<CastChain> {
+    let oid = |t: &str| secantus_pgplan::pgtypes::oid_of_name(t).filter(|&oid| oid < 10000);
+    let (mut ty, mut typmod) = secantus_pgplan::declared_type_and_typmod(source)?;
+    let from = (ty.clone(), typmod);
+    let mut ops = 0usize;
+    for t in chain {
+        let (to, to_mod) = secantus_pgplan::declared_type_and_typmod(t)?;
+        let (a, b) = (oid(&ty)?, oid(&to)?);
+        ops += secantus_pgplan::pg_casts::coercion_cost(a, b)?;
+        if to_mod >= 0 && !(a == b && typmod == to_mod) {
+            ops += secantus_pgplan::pg_casts::length_coercion_cost(b);
+        }
+        (ty, typmod) = (to, to_mod);
+    }
+    Some(CastChain {
+        ops: ops as f64,
+        noop: ops == 0 && (ty.as_str(), typmod) == (from.0.as_str(), from.1),
+        pg_type: ty,
+        typmod,
+    })
 }
 
 /// What a GROUP BY's keys bring to its estimate (RP-440, RP-1310).
@@ -12331,6 +12939,47 @@ pub(crate) fn same_group_key(a: &secantus_pgplan::GroupKey, b: &secantus_pgplan:
     }
 }
 
+/// An entry's per-row operators as `cost_qual_eval` charges them over its
+/// typed tree (`secantus_pgplan::joins::row_entry_ops`): the coercions its
+/// operators and calls add and its casts of what reads the row, which the
+/// untyped [`expr_ops`] cannot see (`a || 'x'` is three, RP-1933). Only
+/// for an entry of the shapes [`expr_ops`] prices, with a cast of anything
+/// besides; `None` otherwise, and [`expr_ops`] answers.
+fn typed_entry_ops(
+    expr: &pg_query::protobuf::Node,
+    fields: &[secantus_pgplan::RowField],
+    params: &[bson::Bson],
+) -> Option<f64> {
+    fn shape(n: &pg_query::protobuf::Node) -> bool {
+        use pg_query::protobuf::node::Node as N;
+        if secantus_pgplan::init_plan_param(n).is_some() {
+            return false;
+        }
+        match n.node.as_ref() {
+            Some(N::AConst(_) | N::ParamRef(_)) => true,
+            Some(N::TypeCast(tc)) => tc.arg.as_deref().is_some_and(shape),
+            Some(N::FuncCall(f)) => {
+                secantus_pgplan::joins::plain_call_procost(f).is_some() && f.args.iter().all(shape)
+            }
+            Some(N::AExpr(e)) if e.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+                let unit = match e.name.last().and_then(|x| x.node.as_ref()) {
+                    Some(N::String(s)) => UNIT_COST_OPERATORS.contains(&s.sval.as_str()),
+                    _ => false,
+                };
+                unit && [e.lexpr.as_deref(), e.rexpr.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .all(shape)
+            }
+            _ => false,
+        }
+    }
+    if !shape(expr) {
+        return None;
+    }
+    secantus_pgplan::joins::row_entry_ops(expr, fields, params).map(f64::from)
+}
+
 /// `(per-row cost, width)` of one computed target entry over built-in
 /// types (RP-333): each operator one `cpu_operator_cost`, each built-in
 /// call its `procost` (RP-1036), the width its
@@ -12357,13 +13006,25 @@ fn row_entry_cost(e: &secantus_pgplan::ColumnExpr) -> Option<(f64, i64)> {
     // that comes to more than `make_sort_input_target`'s expensive bound
     // may be postponed above a Sort, which this target does not model:
     // declined, as before calls were priced.
-    let (ops, _) = expr_ops(expr, params.len(), true)?;
+    let ops = match typed_entry_ops(expr, read, params) {
+        Some(ops) => ops,
+        None => expr_ops(expr, params.len(), true)?.0,
+    };
     if ops > 10.0 && row_expr_ops(expr, params.len()).is_none() {
         return None;
     }
+    // A cast with a modifier is that modifier's width
+    // (`get_typavgwidth`: `b::varchar(3)` is 16, RP-1933).
+    let typmod = match expr.node.as_ref() {
+        Some(pg_query::protobuf::node::Node::TypeCast(tc)) => tc
+            .type_name
+            .as_ref()
+            .map_or(-1, |t| secantus_pgplan::type_name_and_typmod(t).1),
+        _ => -1,
+    };
     Some((
         ops * costsize::CPU_OPERATOR_COST,
-        type_width(result_type, -1),
+        type_width(result_type, typmod),
     ))
 }
 
@@ -12378,7 +13039,13 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
     let (mut cost, mut width) = (0.0, 0);
     for k in &sel.order {
         let Some(e) = &k.expr else { continue };
-        if sel.casts.iter().flatten().any(|c| same_row_expr(c, e)) {
+        if sel.casts.iter().flatten().any(|c| same_row_expr(c, e))
+            || sel
+                .columns
+                .iter()
+                .zip(&sel.casts)
+                .any(|((_, field), c)| c.as_ref().is_some_and(|c| cast_entry_is(c, field, e)))
+        {
             continue;
         }
         let secantus_pgplan::ColumnExpr::Row {
@@ -12398,7 +13065,14 @@ pub(crate) fn sort_key_cost(sel: &secantus_pgplan::Select) -> Option<(f64, i64)>
         {
             return None;
         }
-        let (ops, _) = expr_ops(expr, params.len(), true)?;
+        let ops = if relabelled_column(expr, params.len(), fields) {
+            0.0
+        } else {
+            match typed_entry_ops(expr, fields, params) {
+                Some(ops) => ops,
+                None => expr_ops(expr, params.len(), true)?.0,
+            }
+        };
         cost += ops * costsize::CPU_OPERATOR_COST;
         width += type_width(result_type, -1);
     }
@@ -12411,6 +13085,170 @@ pub(crate) fn keys_read_beside(sel: &secantus_pgplan::Select, fields: &[String])
         matches!(e, secantus_pgplan::ColumnExpr::Row { fields: read, .. }
             if read.iter().any(|(_, f, _)| !fields.contains(f)))
     })
+}
+
+/// Is `expr` a column of a string type cast to `text` or `varchar`, which
+/// is binary-coercible: a RelabelType, costing nothing (RP-1971)?
+fn relabelled_column(
+    expr: &pg_query::protobuf::Node,
+    nparams: usize,
+    fields: &[secantus_pgplan::RowField],
+) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    let Some(N::TypeCast(tc)) = expr.node.as_ref() else {
+        return false;
+    };
+    let Some(N::ParamRef(p)) = tc.arg.as_deref().and_then(|a| a.node.as_ref()) else {
+        return false;
+    };
+    let Some(column) = usize::try_from(p.number)
+        .ok()
+        .filter(|&i| i > nparams)
+        .and_then(|i| fields.get(i - nparams - 1))
+    else {
+        return false;
+    };
+    // `text` or `varchar`, by one name each.
+    let string = |t: &str| match t.trim_start_matches("pg_catalog.") {
+        "text" => Some("text"),
+        "varchar" | "character varying" => Some("varchar"),
+        _ => None,
+    };
+    let Some(target) = tc.type_name.as_ref() else {
+        return false;
+    };
+    let name = target
+        .names
+        .last()
+        .and_then(|n| match n.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    // A cast to the column's own type is no node at all.
+    target.typmods.is_empty()
+        && target.array_bounds.is_empty()
+        && string(name)
+            .zip(string(&column.2))
+            .is_some_and(|(to, from)| to != from)
+}
+
+/// The casts of a row expression that is casts alone over one column,
+/// innermost first: each its type and modifier, with the column's type.
+fn casts_over_column(e: &secantus_pgplan::ColumnExpr) -> Option<(String, Vec<(String, i32)>)> {
+    use pg_query::protobuf::node::Node as N;
+    let secantus_pgplan::ColumnExpr::Row {
+        expr,
+        fields,
+        params,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let [(_, _, column_type)] = fields.as_slice() else {
+        return None;
+    };
+    let mut casts = Vec::new();
+    let mut n: &pg_query::protobuf::Node = expr;
+    loop {
+        match n.node.as_ref()? {
+            N::TypeCast(tc) => {
+                let tn = tc.type_name.as_ref()?;
+                if !tn.array_bounds.is_empty() {
+                    return None;
+                }
+                casts.push(secantus_pgplan::type_name_and_typmod(tn));
+                n = tc.arg.as_deref()?;
+            }
+            N::ParamRef(p) if usize::try_from(p.number).ok()? == params.len() + 1 => break,
+            _ => return None,
+        }
+    }
+    casts.reverse();
+    Some((column_type.clone(), casts))
+}
+
+/// Is `e` casts over one column that come back to its own type through
+/// binary-coercible steps with no modifier, which `applyRelabelType`
+/// strips to the column itself?
+fn noop_cast_entry(e: &secantus_pgplan::ColumnExpr) -> bool {
+    let Some((column_type, casts)) = casts_over_column(e) else {
+        return false;
+    };
+    let oid = |t: &str| secantus_pgplan::pgtypes::oid_of_name(t).filter(|&o| o < 10000);
+    let mut from = column_type.as_str();
+    for (t, typmod) in &casts {
+        if *typmod >= 0 {
+            return false;
+        }
+        match oid(from).zip(oid(t)) {
+            Some((a, b)) if secantus_pgplan::pg_casts::coercion_cost(a, b) == Some(0) => from = t,
+            _ => return false,
+        }
+    }
+    !casts.is_empty() && from == column_type
+}
+
+/// Is the select-list entry `entry`, a chain of casts over the stored
+/// column `field`, the same expression as the row expression `key`
+/// (`select a::text ... order by a::text`, RP-1933)? The key is then the
+/// entry, already in the target list.
+fn cast_entry_is(
+    entry: &secantus_pgplan::ColumnExpr,
+    field: &str,
+    key: &secantus_pgplan::ColumnExpr,
+) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    let (
+        secantus_pgplan::ColumnExpr::Casts { chain, .. },
+        secantus_pgplan::ColumnExpr::Row {
+            expr,
+            fields,
+            params,
+            ..
+        },
+    ) = (entry, key)
+    else {
+        return false;
+    };
+    let [(_, f, _)] = fields.as_slice() else {
+        return false;
+    };
+    if f != field {
+        return false;
+    }
+    // The key's casts, outermost first, down to the column's parameter.
+    let mut names = Vec::new();
+    let mut n: &pg_query::protobuf::Node = expr;
+    loop {
+        match n.node.as_ref() {
+            Some(N::TypeCast(tc)) => {
+                let Some(t) = tc.type_name.as_ref() else {
+                    return false;
+                };
+                names.push(secantus_pgplan::type_name_and_typmod(t).0);
+                let Some(a) = tc.arg.as_deref() else {
+                    return false;
+                };
+                n = a;
+            }
+            Some(N::ParamRef(p)) => {
+                if usize::try_from(p.number).ok() != Some(params.len() + 1) {
+                    return false;
+                }
+                break;
+            }
+            _ => return false,
+        }
+    }
+    names.reverse();
+    let canon = |t: &str| secantus_pgplan::declared_type_and_typmod(t);
+    names.len() == chain.len()
+        && names
+            .iter()
+            .zip(chain)
+            .all(|(a, b)| canon(a).is_some() && canon(a) == canon(b))
 }
 
 /// `equal()` of two row expressions: the same tree over the same columns,
@@ -12522,6 +13360,29 @@ thread_local! {
     /// length with its NULL elements (RP-349).
     static EXPLAIN_IN_LENGTHS: std::cell::RefCell<Vec<(String, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The EXPLAIN being estimated: its WHERE's pseudoconstant conjuncts'
+    /// `cost_qual_eval` ([`secantus_pgplan::ExplainOptions::gating_qual`],
+    /// RP-2138), which a series' `cost_functionscan` charges at startup.
+    static EXPLAIN_GATING_COST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Holds an EXPLAIN's gating qual cost until it is dropped, then puts back
+/// the cost of the EXPLAIN around it, if any.
+pub(crate) struct GatingCostGuard(f64);
+
+impl Drop for GatingCostGuard {
+    fn drop(&mut self) {
+        EXPLAIN_GATING_COST.with(|c| c.set(self.0));
+    }
+}
+
+/// Make `cost` what this EXPLAIN's series scans charge at startup for the
+/// WHERE's pseudoconstant conjuncts, until the guard is dropped.
+pub(crate) fn explain_gating_cost(cost: f64) -> GatingCostGuard {
+    GatingCostGuard(EXPLAIN_GATING_COST.with(|c| c.replace(cost)))
 }
 
 /// Holds an EXPLAIN's `IN` list lengths until it is dropped.
@@ -12937,15 +13798,6 @@ pub(crate) fn explain_bpchar_bound(
             _ => None,
         }
     })
-}
-
-/// An expression comparison as a scan's cost model sees it: on no column
-/// an index holds, so a filter of each row the scan fetches.
-fn expr_filter(q: &secantus_pgplan::ExprQual) -> (String, costsize::Qual) {
-    (
-        String::new(),
-        costsize::Qual::Filter(f64::from(q.operators)),
-    )
 }
 
 /// An `IN` list's cost counts every element, NULLs included
@@ -14534,6 +15386,29 @@ fn param_selectivity(
                     _ => return None,
                 };
                 ne_operand(h, key_columns, &own)?.not_equal_non_const()
+            }
+            // Moved into the inner's scan, a restriction of it
+            // (`varRelid`): `examine_variable` takes the expression for the
+            // inner relation's, with no statistics, `get_variable_numdistinct`
+            // its tuples where fewer than `DEFAULT_NUM_DISTINCT`, else that
+            // default; `var_eq_const` one over that (RP-1946).
+            FilterKind::ExprConst { negate } => {
+                let count = h
+                    .storage
+                    .count_matching(h.db(), &leaf.table, &Document::new(), None)
+                    .ok()?;
+                let tuples = h.planner_table(&leaf.table, count)?.tuples;
+                let nd = if tuples > 0.0 && tuples < secantus_pgplan::colstats::DEFAULT_NUM_DISTINCT
+                {
+                    costsize::clamp_row_est(tuples)
+                } else {
+                    secantus_pgplan::colstats::DEFAULT_NUM_DISTINCT
+                };
+                if *negate {
+                    1.0 - 1.0 / nd
+                } else {
+                    1.0 / nd
+                }
             }
             _ => return None,
         };
@@ -16560,6 +17435,8 @@ fn merge_column(s: &HashSide) -> Option<secantus_pgplan::colstats::Column<'_>> {
         // unpriced, as it was.
         string: false,
         c_collation: false,
+        foreign_collation: false,
+        collation: None,
         actual: None,
         pad: 0,
         tuples: s.tuples,
@@ -17711,6 +18588,10 @@ fn joins_tables(e: &secantus_pgplan::ColumnExpr) -> bool {
 /// each of its other fields as a one-field document. `None` where an
 /// `$and` holds anything but documents.
 fn top_conjuncts(filter: &Document) -> Option<Vec<Document>> {
+    // One clause under another collation, its mark beside it (RP-1971).
+    if secantus_pgplan::collate_mark(filter) {
+        return Some(vec![filter.clone()]);
+    }
     let mut out = Vec::new();
     for (k, v) in filter {
         if k == "$and" {
@@ -17784,6 +18665,9 @@ fn scan_fields(filter: &Document, field: &dyn Fn(&str) -> Option<String>) -> Opt
                 .map(|i| Some(bson::Bson::Document(scan_fields(i.as_document()?, field)?)))
                 .collect::<Option<_>>()?;
             out.insert(k.clone(), items);
+        } else if k == "$comment" && secantus_pgplan::collate_mark(filter) {
+            // A clause's collation mark (RP-1971).
+            out.insert(k.clone(), v.clone());
         } else if k.starts_with('$') {
             return None;
         } else {
@@ -18162,4 +19046,13 @@ mod constant_in_class_tests {
             &Bson::String("2026-01-01".into())
         ));
     }
+}
+
+/// Whether an index keying `columns` returns stored field `f` to an
+/// index-only scan (`check_index_only`): a column it keys, never an
+/// expression index's hidden field, which holds an expression of columns
+/// the index does not return -- PostgreSQL pulls the expression's own
+/// columns from the query, and finds them in no index column (RP-1797).
+pub(crate) fn index_returns(columns: &[String], f: &str) -> bool {
+    !secantus_pgplan::is_expression_field(f) && columns.iter().any(|c| c == f)
 }

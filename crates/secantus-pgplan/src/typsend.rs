@@ -122,7 +122,7 @@ fn own_format(value: &Bson, ty: &str) -> Option<Result<Vec<u8>>> {
         }),
         // `tsquerysend`: the item count, then the items as PostgreSQL
         // stores them -- an operator, its right operand, then its left.
-        "tsquery" => fts::parse_query(&value_text(value)).map(|q| {
+        "tsquery" => fts::query_arg(value).map(|q| {
             fn items(q: &fts::Query, out: &mut Vec<u8>) -> u32 {
                 use fts::Query as Q;
                 match q {

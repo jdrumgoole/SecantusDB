@@ -264,8 +264,10 @@ pub(crate) fn open_ended_rank(r: u8) -> bool {
 }
 
 fn key(v: &Bson) -> Option<EndKey> {
+    // Ordered as the index the bounds are for orders it: under the query's
+    // collation, which is its index's (RM-094).
     Some(EndKey {
-        sort: encode_value(v, None).ok()?,
+        sort: crate::with_query_collation(|c| encode_value(v, c)).ok()?,
         value: v.clone(),
     })
 }
@@ -375,7 +377,9 @@ fn regex(pattern: &str, options: &str, desc: bool) -> Option<(Vec<Stretch>, bool
     let strings = rank_string();
     let mut broad = true;
     let mut text = Stretch::bracket(strings);
-    if let Some(prefix) = regex_prefix(pattern, options) {
+    // A collation's keys do not keep a prefix's strings together: under one
+    // the regex reads every string (RM-094).
+    if let Some(prefix) = regex_prefix(pattern, options).filter(|_| !crate::query_collated()) {
         let mut next: Vec<char> = prefix.chars().collect();
         let last = next.pop()?;
         let bumped = (last as u32 + 1..=char::MAX as u32).find_map(char::from_u32);

@@ -165,6 +165,22 @@ fn folds(e: &Bson, vars: &Vars) -> bool {
     is_constant_in(e, vars) && crate::aggregate::is_constant_expression(e, &bound)
 }
 
+/// `e` folded to its value as mongod's optimizer would, `None` when it reads
+/// a field or a variable (or fails to fold).
+pub fn folded_value(e: &Bson) -> Option<Bson> {
+    let vars = Vars::new();
+    if folds(e, &vars) {
+        evaluate_constant(e)
+    } else {
+        None
+    }
+}
+
+/// Whether mongod's optimizer folds `e` to a constant.
+pub fn folds_to_constant(e: &Bson) -> bool {
+    folds(e, &Vars::new())
+}
+
 fn evaluate_constant(e: &Bson) -> Option<Bson> {
     crate::expressions::evaluate(&Document::new(), e, &Vars::new()).ok()
 }

@@ -76,6 +76,31 @@ pub enum WhereClause {
     /// no plain index are of, costing the cast and the operator. Made from
     /// a comparison by [`coerced_columns`].
     Coerced(String, crate::colstats::Op, String),
+    /// `col IN (...)` (`true`) or `col NOT IN (...)` of this many
+    /// constants whose common type PostgreSQL casts the column to
+    /// (`transformAExprIn`, `select_common_type`: `a in (3.0, 3.5)` over
+    /// an integer `a` is `(a)::numeric = ANY ('{3.0,3.5}'::numeric[])`),
+    /// the type named: a ScalarArrayOpExpr over an expression with no
+    /// statistics, costing the cast and half an operator an element. Made
+    /// from an IN list by [`coerced_columns`] (RP-1937).
+    CoercedIn(String, usize, bool, String),
+    /// `col op constant` of a `jsonb` column and an operator whose
+    /// restriction estimator is `matchingsel` (`@>`, `<@`, `?`, `?|`,
+    /// `?&`, `@?`, `@@`), the operator named: the operator run over the
+    /// column's most common values and histogram
+    /// (`generic_restriction_selectivity`), costing the operator. Made from
+    /// a document the planner marked (`crate::MATCHING_MARK`) to be
+    /// estimated only; no index takes it here.
+    Matching(String, String, Bson),
+    /// A clause of a column under a collation other than the column's own
+    /// (`crate::COLLATE_MARK`, RP-1971), with the flag where the COLLATE
+    /// is on the column, a RelabelType: an expression of its own, paired
+    /// in a range only with a clause of the same collation. Its statistics
+    /// were gathered under the column's collation, so
+    /// `ineq_histogram_selectivity` counts the bounds the operator holds
+    /// for; no index of the column's collation takes it
+    /// (`IndexCollMatchesExprColl`); it costs the clause's operators.
+    Collated(Box<WhereClause>, String, bool),
 }
 
 /// The conjunction with each comparison of a boolean column with `true`
@@ -130,6 +155,8 @@ pub fn coerced_columns(
                     _ => WhereClause::Cmp(f, op, v),
                 }
             }
+            WhereClause::In(f, v) => coerced_list(f, v, true, type_of),
+            WhereClause::NotIn(f, v) => coerced_list(f, v, false, type_of),
             WhereClause::Or(arms) => WhereClause::Or(
                 arms.into_iter()
                     .map(|a| coerced_columns(a, type_of))
@@ -138,6 +165,37 @@ pub fn coerced_columns(
             c => c,
         })
         .collect()
+}
+
+/// `col IN (...)` (`any`) or `NOT IN` as [`coerced_columns`] leaves it: a
+/// [`WhereClause::CoercedIn`] where a numeric or float8 member makes the
+/// list's common type one PostgreSQL casts the column to.
+fn coerced_list(
+    f: String,
+    v: Vec<Bson>,
+    any: bool,
+    type_of: &dyn Fn(&str) -> Option<String>,
+) -> WhereClause {
+    // `select_common_type`: a float8 member wins over numeric.
+    let to = if v.iter().any(|x| matches!(x, Bson::Double(_))) {
+        Some("float8")
+    } else if v.iter().any(|x| matches!(x, Bson::Decimal128(_))) {
+        Some("numeric")
+    } else {
+        None
+    };
+    if let (Some(to), Some(column)) = (to, type_of(&f)) {
+        if crate::initplan::coercion(column.trim_start_matches("pg_catalog."), to)
+            == crate::Coercion::Column
+        {
+            return WhereClause::CoercedIn(f, v.len(), any, to.to_string());
+        }
+    }
+    if any {
+        WhereClause::In(f, v)
+    } else {
+        WhereClause::NotIn(f, v)
+    }
 }
 
 /// The conjunction a lowered WHERE holds (`lower_where`): `$and` arrays
@@ -248,6 +306,113 @@ fn boolean_test(doc: &Document) -> Option<WhereClause> {
     }
     let (field, _) = inner.iter().next()?;
     Some(WhereClause::BoolTest(field.clone(), kind))
+}
+
+/// A column's clause the planner marked as under another collation
+/// (`crate::COLLATE_MARK`): the clause, its collation and whether the
+/// COLLATE is on the column.
+fn collated(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
+    let mark = doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::COLLATE_MARK)?
+        .strip_prefix(' ')?;
+    let (side, name) = mark.split_once(' ')?;
+    let on_column = match side {
+        "column" => true,
+        "const" => false,
+        _ => return None,
+    };
+    let [inner] = doc.get_array("$and").ok()?.as_slice() else {
+        return None;
+    };
+    if doc.len() != 2 {
+        return None;
+    }
+    let mut clauses = lowered_clauses(inner.as_document()?, pattern)?;
+    let (Some(clause), None) = (clauses.pop(), clauses.pop()) else {
+        return None;
+    };
+    Some(WhereClause::Collated(
+        Box::new(clause),
+        name.to_string(),
+        on_column,
+    ))
+}
+
+/// A `jsonb` column's clause the planner marked for `matchingsel`
+/// (`crate::MATCHING_MARK`): its column, its operator and its constant.
+fn matching(doc: &Document) -> Option<WhereClause> {
+    let op = doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::MATCHING_MARK)?
+        .strip_prefix(' ')?;
+    if doc.len() != 2 {
+        return None;
+    }
+    let (field, value) = doc.iter().find(|(k, _)| *k != "$comment")?;
+    Some(WhereClause::Matching(
+        field.clone(),
+        op.to_string(),
+        value.clone(),
+    ))
+}
+
+/// Does `op` hold of the `jsonb` value whose statistics key is `key`
+/// and `constant`, as `generic_restriction_selectivity` runs the
+/// operator's function over a slot's value: `None` where the key is not
+/// a `jsonb`'s or the operator raises; a NULL result does not hold.
+pub fn matching_holds(op: &str, key: &[u8], constant: &Bson) -> Option<bool> {
+    let value = Bson::String(crate::json::jsonb_of_sort_key(key)?);
+    let result = match op {
+        // `jsonb_path_exists_opr` and `jsonb_path_match_opr`: the path
+        // function, silent.
+        "@?" | "@@" => {
+            let name = if op == "@?" {
+                "jsonb_path_exists"
+            } else {
+                "jsonb_path_match"
+            };
+            crate::jsonpath_call(
+                name,
+                &[
+                    value,
+                    constant.clone(),
+                    Bson::String("{}".into()),
+                    Bson::Boolean(true),
+                ],
+            )
+        }
+        _ => crate::json_operator(op, "jsonb", &value, constant),
+    };
+    match result.ok()? {
+        Bson::Boolean(b) => Some(b),
+        _ => Some(false),
+    }
+}
+
+/// A `char(n)` range bound the lowering marked with its datum as written
+/// (`crate::BPCHAR_BOUND_MARK`): its one comparison, of that datum, whose
+/// statistics key drops the blanks and whose datum keeps them (RP-1589).
+fn bpchar_bound(doc: &Document, pattern: &PatternOf) -> Option<WhereClause> {
+    let written = doc
+        .get_str("$comment")
+        .ok()?
+        .strip_prefix(crate::BPCHAR_BOUND_MARK)?
+        .strip_prefix(' ')?;
+    let [inner] = doc.get_array("$and").ok()?.as_slice() else {
+        return None;
+    };
+    if doc.len() != 2 {
+        return None;
+    }
+    let mut clauses = lowered_clauses(inner.as_document()?, pattern)?;
+    let (Some(WhereClause::Cmp(f, op, Bson::String(_))), None) = (clauses.pop(), clauses.pop())
+    else {
+        return None;
+    };
+    Some(WhereClause::Cmp(f, op, Bson::String(written.to_string())))
 }
 
 /// An IS [NOT] DISTINCT FROM the lowering marked (`crate::DISTINCT_MARK`):
@@ -431,6 +596,8 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
                 WhereClause::Cmp(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Param(_, _, coercion) => param_operators(*coercion),
                 WhereClause::Coerced(..) => param_operators(crate::Coercion::Column),
+                WhereClause::CoercedIn(_, n, ..) if *n >= crate::costsize::HASHED_SAOP => None,
+                WhereClause::CoercedIn(_, n, ..) => Some(1.0 + *n as f64 * 0.5),
                 WhereClause::In(_, v) | WhereClause::NotIn(_, v) if v.len() >= 9 => None,
                 WhereClause::In(f, v) | WhereClause::NotIn(f, v) => {
                     Some(v.len() as f64 * 0.5 + computed(f))
@@ -442,7 +609,12 @@ pub fn clause_operators(items: &[WhereClause]) -> Option<f64> {
                 WhereClause::BoolVar(..) | WhereClause::BoolTest(..) => Some(0.0),
                 WhereClause::Distinct(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::RowCompare(f, _, _, n, _) => Some(*n as f64 + computed(f)),
+                // `jsonb_contains` and its kin, `procost` 1.
+                WhereClause::Matching(f, ..) => Some(1.0 + computed(f)),
                 WhereClause::Or(arms) => arms.iter().map(|a| clause_operators(a)).sum(),
+                WhereClause::Collated(inner, ..) => {
+                    clause_operators(std::slice::from_ref(inner.as_ref()))
+                }
             }
         })
         .sum()
@@ -504,9 +676,12 @@ pub fn lowered_clauses(filter: &Document, pattern: &PatternOf) -> Option<Vec<Whe
         if doc.contains_key("$comment") {
             out.push(
                 boolean_test(doc)
+                    .or_else(|| bpchar_bound(doc, pattern))
                     .or_else(|| distinct(doc, pattern))
                     .or_else(|| row_compare(doc, pattern))
-                    .or_else(|| scalar_array(doc, pattern))?,
+                    .or_else(|| scalar_array(doc, pattern))
+                    .or_else(|| matching(doc))
+                    .or_else(|| collated(doc, pattern))?,
             );
             return Some(());
         }
@@ -699,6 +874,28 @@ pub fn pattern_clause(
 // A clause an index on its column could take as an index qual
 // (`match_clause_to_indexcol`): a comparison but `<>`, an `IN`, a
 // null test.
+/// The column a single clause reads (`None` for an OR).
+fn clause_field(c: &WhereClause) -> Option<&str> {
+    Some(match c {
+        WhereClause::Cmp(f, ..)
+        | WhereClause::In(f, _)
+        | WhereClause::Null(f, _)
+        | WhereClause::NotIn(f, _)
+        | WhereClause::Pattern(f, ..)
+        | WhereClause::Param(f, ..)
+        | WhereClause::ScalarArray(f, ..)
+        | WhereClause::BoolVar(f, _)
+        | WhereClause::BoolTest(f, _)
+        | WhereClause::Distinct(f, ..)
+        | WhereClause::RowCompare(f, ..)
+        | WhereClause::Coerced(f, ..)
+        | WhereClause::CoercedIn(f, ..)
+        | WhereClause::Matching(f, ..) => f,
+        WhereClause::Collated(inner, ..) => return clause_field(inner),
+        WhereClause::Or(_) => return None,
+    })
+}
+
 pub fn index_qual(c: &WhereClause) -> Option<(&str, Qual)> {
     match c {
         WhereClause::Cmp(f, op, _) if *op != Op::Ne => Some((
@@ -761,6 +958,22 @@ pub fn conjunction(
             ..columns[i].clone()
         })
         .collect();
+    // Each column under another collation, as a COLLATE on the column
+    // makes it (a RelabelType, paired with its own kind only) or on the
+    // constant (the column itself, read under that collation).
+    let mut collations: Vec<(usize, &str, bool)> = Vec::new();
+    for item in items {
+        if let WhereClause::Collated(inner, name, on_column) = item {
+            let i = at(clause_field(inner)?)?;
+            if !collations.contains(&(i, name.as_str(), *on_column)) {
+                collations.push((i, name.as_str(), *on_column));
+            }
+        }
+    }
+    let collated: Vec<colstats::Column> = collations
+        .iter()
+        .map(|&(i, name, _)| columns[i].collated(name))
+        .collect();
     let mut cmps: Vec<(&colstats::Column, Op, f64)> = Vec::new();
     let mut others: Vec<f64> = Vec::new();
     for item in items {
@@ -774,7 +987,12 @@ pub fn conjunction(
             WhereClause::Cmp(f, op, v) => {
                 let i = at(f)?;
                 let k = key(i, v)?;
-                let datum = written(f, *op, &k);
+                // A marked bound's value is its datum as written, which its
+                // key trims (`bpchar_bound`).
+                let datum = match v {
+                    Bson::String(s) if s.as_bytes() != k.as_slice() => Some(s.as_bytes().to_vec()),
+                    _ => written(f, *op, &k),
+                };
                 let datum = datum.as_deref().unwrap_or(&k);
                 let sel = columns[i].clause_sel_written(*op, &k, datum)?;
                 cmps.push((&columns[i], *op, sel));
@@ -793,6 +1011,18 @@ pub fn conjunction(
                 let i = at(f)?;
                 let j = casts.iter().position(|&(k, t)| k == i && t == to)?;
                 cmps.push((&exprs[j], *op, exprs[j].non_const_sel(*op)));
+            }
+            // `scalararraysel` of each element's operator over the cast
+            // column, an expression with no statistics.
+            WhereClause::CoercedIn(f, n, any, _) => {
+                let expr = colstats::Column {
+                    stats: None,
+                    unique: false,
+                    boolean: false,
+                    ..columns[at(f)?].clone()
+                };
+                let op = if *any { Op::Eq } else { Op::Ne };
+                others.push(scalararraysel(&vec![expr.non_const_sel(op); *n], op, *any));
             }
             WhereClause::Param(_, _, Coercion::Unknown) => return None,
             WhereClause::Param(f, op, _) => {
@@ -869,6 +1099,12 @@ pub fn conjunction(
                 sels.extend(std::iter::repeat_n(0.0, nulls));
                 others.push(scalararraysel(&sels, *op, *any));
             }
+            WhereClause::Matching(f, op, constant) => {
+                others.push(columns[at(f)?].matching_sel(
+                    &|k| matching_holds(op, k, constant),
+                    colstats::DEFAULT_MATCHING_SEL,
+                )?);
+            }
             WhereClause::Pattern(f, pattern, insensitive, negated, is_regex) => {
                 others.push(columns[at(f)?].pattern_sel(
                     pattern,
@@ -883,6 +1119,30 @@ pub fn conjunction(
                     .map(|a| conjunction(a, columns, at, key, written, None))
                     .collect::<Option<_>>()?;
                 others.push(colstats::or_sel(&sels));
+            }
+            WhereClause::Collated(inner, name, on_column) => {
+                let i = at(clause_field(inner)?)?;
+                let j = collations
+                    .iter()
+                    .position(|&(k, n, c)| k == i && n == name && c == *on_column)?;
+                let mut under = columns.to_vec();
+                under[i] = collated[j].clone();
+                let sel = conjunction(
+                    std::slice::from_ref(inner.as_ref()),
+                    &under,
+                    at,
+                    key,
+                    written,
+                    None,
+                )?;
+                // A range pairs a RelabelType with its own kind, a
+                // collated constant with the column (`addRangeClause`
+                // matches the expression).
+                match inner.as_ref() {
+                    WhereClause::Cmp(_, op, _) if *on_column => cmps.push((&collated[j], *op, sel)),
+                    WhereClause::Cmp(_, op, _) => cmps.push((&columns[i], *op, sel)),
+                    _ => others.push(sel),
+                }
             }
         }
     }
@@ -939,11 +1199,26 @@ pub fn cost_quals(clauses: &[WhereClause]) -> Option<Vec<(String, Qual)>> {
                     String::new(),
                     Qual::Filter(param_operators(Coercion::Column)?),
                 ),
+                WhereClause::CoercedIn(_, n, ..) if *n < crate::costsize::HASHED_SAOP => {
+                    (String::new(), Qual::Filter(1.0 + *n as f64 * 0.5))
+                }
+                WhereClause::CoercedIn(_, n, ..) => (String::new(), Qual::Hashed(1.0, *n)),
                 WhereClause::NotIn(f, v) => (f.clone(), Qual::NotIn(v.len())),
                 WhereClause::ScalarArray(f, .., n) if index_qual(c).is_none() => {
                     (f.clone(), Qual::Filter(*n as f64 * 0.5))
                 }
                 WhereClause::Pattern(f, ..) => (f.clone(), Qual::Filter(1.0)),
+                // No index of the column's collation takes it: a filter of
+                // its clause's operators (RP-1971).
+                WhereClause::Collated(inner, ..) => (
+                    clause_field(inner)?.to_string(),
+                    Qual::Filter(clause_operators(std::slice::from_ref(inner.as_ref()))?),
+                ),
+                // No index takes it here: a filter of its one operator.
+                WhereClause::Matching(f, ..) => (
+                    f.clone(),
+                    Qual::Filter(1.0 + crate::costsize::computed_ops(f)),
+                ),
                 WhereClause::BoolVar(f, _) | WhereClause::BoolTest(f, _) => {
                     (f.clone(), Qual::Filter(0.0))
                 }
@@ -987,6 +1262,23 @@ pub fn expr_selectivity(
         true => 1.0,
         false => comparison_selectivity(&comparisons, tuples)?,
     };
+    // The columns' clauses are one `clauselist_selectivity`, which pairs
+    // two bounds on one column as a range (`j >= x AND j < y`).
+    let (columns, clauses): (Vec<_>, Vec<_>) = clauses
+        .into_iter()
+        .partition(|q| matches!(q.clause, Some(crate::ExprClause::Column(_))));
+    let docs: Vec<Bson> = columns
+        .iter()
+        .filter_map(|q| match &q.clause {
+            Some(crate::ExprClause::Column(d)) => Some(Bson::Document(d.clone())),
+            _ => None,
+        })
+        .collect();
+    match docs.as_slice() {
+        [] => {}
+        [Bson::Document(one)] => sel *= lowered(one)?,
+        _ => sel *= lowered(&bson::doc! { "$and": docs })?,
+    }
     for q in &clauses {
         sel *= expr_clause_selectivity(q.clause.as_ref()?, tuples, lowered)?;
     }
@@ -1006,7 +1298,7 @@ pub fn expr_clause_selectivity(
     use crate::ExprClause;
     Some(match clause {
         ExprClause::Fixed(s) => *s,
-        ExprClause::Lowered(filter) => lowered(filter)?,
+        ExprClause::Lowered(filter) | ExprClause::Column(filter) => lowered(filter)?,
         ExprClause::Group { quals, negated } => {
             let s = expr_selectivity(quals, tuples, lowered)?;
             if *negated {
@@ -1022,6 +1314,26 @@ pub fn expr_clause_selectivity(
                 s1 = s1 + s2 - s1 * s2;
             }
             s1
+        }
+        // Each element's operator over an expression with no statistics
+        // (`var_eq_const` guessing `DEFAULT_NUM_DISTINCT`), combined.
+        ExprClause::ScalarArray { op, any, elements } => {
+            let expr = colstats::Column {
+                stats: None,
+                unique: false,
+                boolean: false,
+                numeric: false,
+                scalar: None,
+                ordered: false,
+                string: false,
+                c_collation: false,
+                foreign_collation: false,
+                collation: None,
+                actual: None,
+                pad: 0,
+                tuples,
+            };
+            scalararraysel(&vec![expr.non_const_sel(*op); *elements], *op, *any)
         }
     })
 }
@@ -1058,6 +1370,8 @@ fn comparison_selectivity(quals: &[crate::ExprQual], tuples: f64) -> Option<f64>
             ordered: false,
             string: false,
             c_collation: false,
+            foreign_collation: false,
+            collation: None,
             actual: None,
             pad: 0,
             tuples,

@@ -350,7 +350,7 @@ def test_a_function_scan_initplan_under_analyze(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2137")
+@pytest.mark.backlog_fixed("RP-2137")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -378,7 +378,7 @@ def test_a_function_answered_at_plan_time_draws_its_filter(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2138")
+@pytest.mark.backlog_fixed("RP-2138")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -412,13 +412,14 @@ def test_a_function_answered_at_plan_time_draws_its_filter(
 def test_a_qual_reading_no_column_gates_the_scan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The qual is the scan's `Filter`, or with no FROM is dropped
+    """The qual was the scan's `Filter`, or with no FROM was dropped
     (RP-2138); `create_gating_plan` puts a pseudo-constant qual in a
-    `Result` over the scan, or keeps it as the Result's."""
+    `Result` over the scan, or keeps it as the Result's. Over a table:
+    `tests/backlog/test_rp_gating_qual.py`."""
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2139")
+@pytest.mark.backlog_fixed("RP-2139")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -440,7 +441,7 @@ def test_a_qual_reading_no_column_gates_the_scan(
 def test_a_function_column_equated_with_a_constant_sorts_nothing(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """A `Sort` by `g` is drawn over the scan (RP-2139); the pathkey is
+    """A `Sort` by `g` was drawn over the scan (RP-2139); the pathkey is
     redundant (`pathkey_is_redundant`)."""
     assert _plan(rust_pg, query) == expected
 
@@ -686,7 +687,7 @@ def test_an_aggregate_over_a_series_reads_its_scan(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2144")
+@pytest.mark.backlog_fixed("RP-2144")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -729,9 +730,9 @@ def test_an_aggregate_over_a_series_reads_its_scan(
 def test_an_aggregate_over_a_function_reads_its_scan(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """The Aggregate is priced at zeros: over `unnest`, grouped or under
-    VERBOSE over a series, or over a series whose WHERE is not priced, which
-    reads it through a `Subquery Scan` (RP-2144)."""
+    """The Aggregate was priced at zeros: over `unnest`, grouped or under
+    VERBOSE over a series, or over a series whose WHERE was not priced, which
+    read it through a `Subquery Scan` (RP-2144)."""
     assert _plan(rust_pg, query) == expected
 
 
@@ -832,7 +833,7 @@ def test_an_empty_target_list_prints_no_output(
     assert _plan(rust_pg, query) == expected
 
 
-@pytest.mark.backlog("RP-2136")
+@pytest.mark.backlog_fixed("RP-2136")
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -861,7 +862,7 @@ def test_an_empty_target_list_prints_no_output(
 def test_a_select_list_initplan_is_drawn_verbose(
     query: str, expected: list[str], rust_pg: Any
 ) -> None:
-    """They print `Output: NULL::integer` / `NULL::boolean`: the select
+    """They printed `Output: NULL::integer` / `NULL::boolean`: the select
     list's constant, folded with the parameter's NULL stand-in, not the
     expression over `$0` (RP-2136)."""
     assert _plan(rust_pg, query) == expected

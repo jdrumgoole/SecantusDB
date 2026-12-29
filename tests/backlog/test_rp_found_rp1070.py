@@ -443,7 +443,7 @@ def test_analyze_records_an_icu_columns_collation(dsn: str) -> None:
     assert rows == [("en-x-icu", "en-x-icu", "en-x-icu")]
 
 
-@pytest.mark.backlog("RP-1806")
+@pytest.mark.backlog_fixed("RP-1806")
 def test_explain_prices_a_range_under_an_icu_collation(dsn: str) -> None:
     """A range over an ICU column is estimated from its histogram, in the
     collation's order, and served by its index."""
@@ -457,7 +457,7 @@ def test_explain_prices_a_range_under_an_icu_collation(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1807")
+@pytest.mark.backlog_fixed("RP-1807")
 def test_an_icu_index_does_not_serve_a_c_comparison(dsn: str) -> None:
     """An index is read only under its clause's collation
     (`IndexCollMatchesExprColl`): an ICU column's index does not serve
@@ -616,7 +616,7 @@ def test_explain_a_semi_join_of_two_collations(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1820")
+@pytest.mark.backlog_fixed("RP-1820")
 def test_explain_sort_key_names_a_non_default_collation(dsn: str) -> None:
     """A sort under a collation other than its type's default prints it
     (`show_sortorder_options`): `t COLLATE "C"`, and an expression's too."""
@@ -718,7 +718,7 @@ def test_explain_orders_an_array_equality_after_a_filter(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1815")
+@pytest.mark.backlog_fixed("RP-1815")
 def test_explain_prices_an_aggregate_over_an_array_key(dsn: str) -> None:
     """An Aggregate over an indexed array's `=` is priced over its Bitmap
     Heap Scan, with no Subquery Scan between."""
@@ -733,7 +733,7 @@ def test_explain_prices_an_aggregate_over_an_array_key(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1815")
+@pytest.mark.backlog_fixed("RP-1815")
 def test_explain_prices_a_sort_over_an_array_key(dsn: str) -> None:
     """A Sort over an indexed array's `=` ANDed with a filter is priced."""
     plan = _explain(
@@ -751,7 +751,7 @@ def test_explain_prices_a_sort_over_an_array_key(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1816")
+@pytest.mark.backlog_fixed("RP-1816")
 def test_explain_an_in_list_of_arrays_is_a_bitmap_or(dsn: str) -> None:
     """An `IN` list of arrays is an `OR` of `=` (there is no array of
     `integer[]` for a ScalarArrayOpExpr), each arm its own Bitmap Index
@@ -771,7 +771,7 @@ def test_explain_an_in_list_of_arrays_is_a_bitmap_or(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1817")
+@pytest.mark.backlog_fixed("RP-1817")
 def test_explain_a_two_dimensional_array_key(dsn: str) -> None:
     """`ARRAY[[1, 1]]` folds to one constant, `'{{1,1}}'::integer[]`, and
     an indexed `=` against it is an Index Scan."""
@@ -783,7 +783,7 @@ def test_explain_a_two_dimensional_array_key(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1818")
+@pytest.mark.backlog_fixed("RP-1818")
 def test_explain_prices_an_array_built_from_a_column(dsn: str) -> None:
     """`t = ARRAY[b, 1]` is no index qual; its Seq Scan is priced, the
     `=` estimated without a constant (`eqsel`'s non-constant branch)."""

@@ -254,12 +254,12 @@ def test_vacuum_with_nothing_dead_cleans_a_gin_index_up(
     assert got == pages
 
 
-@pytest.mark.backlog("RP-1518")
+@pytest.mark.backlog_fixed("RP-1518")
 def test_tied_elements_past_the_mcelem_cutoff_are_postgresqls(rust_pg: Any) -> None:
     """2,951 elements are each in one array, and ANALYZE keeps 1,000
     elements in all: which tied ones is the order PostgreSQL's hash table
     and `qsort` leave them in. Its `1234` is kept, so the estimate is 61
-    rows; here it is not, and the estimate is 60."""
+    rows; the server kept the least keys, and estimated 60."""
     with rust_pg.connect() as a:
         a.execute("create table rp1514_t (a int4[])")
         try:
@@ -271,3 +271,33 @@ def test_tied_elements_past_the_mcelem_cutoff_are_postgresqls(rust_pg: Any) -> N
         finally:
             a.execute("drop table rp1514_t")
     assert got == "Seq Scan on rp1514_t  (cost=0.00..60.50 rows=61 width=29)"
+
+
+@pytest.mark.backlog_fixed("RP-1518")
+def test_tied_elements_kept_are_postgresqls_whole_list(rust_pg: Any) -> None:
+    """Every one of the 1,000 elements ANALYZE keeps is PostgreSQL 15.20's:
+    the 50 shared ones, then 950 singletons in its hash table's order
+    (56, 62, 63, ..., 3000). Pinned by the digest of `most_common_elems`'
+    text as PostgreSQL printed it."""
+    import hashlib
+
+    with rust_pg.connect() as a:
+        a.execute("create table rp1518_t (a int4[])")
+        try:
+            a.execute(
+                "insert into rp1518_t select array[g % 50, g] from generate_series(1, 3000) g"
+            )
+            a.execute("analyze rp1518_t")
+            got = a.execute(
+                "select most_common_elems::text from pg_stats where tablename = 'rp1518_t'"
+            ).fetchone()[0]
+        finally:
+            a.execute("drop table rp1518_t")
+    elems = got.strip("{}").split(",")
+    assert len(elems) == 1000
+    assert elems[48:53] == ["48", "49", "56", "62", "63"]
+    assert elems[-3:] == ["2992", "2997", "3000"]
+    assert (
+        hashlib.sha256(got.encode()).hexdigest()
+        == "511ced56b98ebe38c4a031977a3a169684a19a938e1e6da8512fba55d5578fb7"
+    )

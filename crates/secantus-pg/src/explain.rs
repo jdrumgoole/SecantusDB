@@ -82,6 +82,9 @@ pub(crate) struct PlanNode {
     /// the WHERE's clauses equal to one are not checked against
     /// (`ScanIndex::predicate`, RP-1412).
     pub index_predicate: Vec<String>,
+    /// Its columns whose every clause the predicate implies through an
+    /// operator (`ScanIndex::implied`, RP-1949).
+    pub index_implied: Vec<String>,
     /// A LEFT or anti join's clause whose outer key the WHERE fixes, which
     /// orders the clauses the join prints (RP-1495).
     pub fixed_clause: Option<FixedClause>,
@@ -300,6 +303,7 @@ impl PlanNode {
             skip_cond_keeps_filter: false,
             implied_filters: Vec::new(),
             index_predicate: Vec::new(),
+            index_implied: Vec::new(),
             fixed_clause: None,
             filters_first: None,
             param_cond: None,
@@ -576,7 +580,11 @@ pub(crate) fn plan_tree(stmt: &Statement, scan: &ScanChooser<'_>) -> PlanNode {
             if let Some(f) = &sc.one_time_filter {
                 n.details.push(("One-Time Filter".into(), f.clone()));
             }
-            n
+            // A LIMIT or an OFFSET is a Limit over it (RP-2063).
+            match sc.limit {
+                Some(_) => PlanNode::over("Limit", n),
+                None => n,
+            }
         }
         Statement::ValuesConstant(_) => PlanNode::new("Values Scan on \"*VALUES*\""),
         Statement::Insert(ins) => {
@@ -739,11 +747,38 @@ pub(crate) fn result_output(n: &mut PlanNode, stmt: &Statement) {
     let Some(output) = &sc.output else {
         return;
     };
+    // A Limit over it prints the same list (RP-2063).
+    if sc.limit.is_some() && n.name == "Limit" && n.children.len() == 1 {
+        if n.details.iter().any(|(k, _)| k == "Output") {
+            return;
+        }
+        n.details.insert(0, ("Output".into(), output.join(", ")));
+        let child = &mut n.children[0];
+        if child.name == "Result" && !child.details.iter().any(|(k, _)| k == "Output") {
+            child
+                .details
+                .insert(0, ("Output".into(), output.join(", ")));
+        }
+        return;
+    }
     if n.name != "Result" || !n.children.is_empty() || n.details.iter().any(|(k, _)| k == "Output")
     {
         return;
     }
     n.details.insert(0, ("Output".into(), output.join(", ")));
+}
+
+/// A FROM-less SELECT's estimate (RP-325), on its `Result` and on the
+/// Limit over it (`adjust_limit_rows_costs`, RP-2063).
+pub(crate) fn price_select_constant(n: &mut PlanNode, sc: &secantus_pgplan::SelectConstant) {
+    let estimate = crate::scan_estimate::result_estimate(sc);
+    match sc.limit {
+        Some((offset, count)) if n.name == "Limit" && n.children.len() == 1 => {
+            n.children[0].estimate = estimate;
+            n.estimate = estimate.map(|e| crate::scan_estimate::limit_estimate(e, offset, count));
+        }
+        _ => n.estimate = estimate,
+    }
 }
 
 /// A ModifyTable over `child`: `<operation> on <table>`, naming its target
@@ -1013,6 +1048,13 @@ pub(crate) fn group_aggregate_over_sort(
                     .iter()
                     .find_map(|d| text.strip_suffix(d))
                     .unwrap_or(text);
+                // The Sort names a collation that is not the key's type's
+                // (`show_sortorder_options`); its Group Key does not
+                // (`show_grouping_keys`, RP-1820).
+                let bare = match bare.rfind(" COLLATE ") {
+                    Some(at) if bare[at + 9..].chars().all(|c| c != ' ' && c != ')') => &bare[..at],
+                    _ => bare,
+                };
                 group_keys.push(bare.to_string());
                 if !fixed(o.group_index) {
                     sort_keys.push(text.clone());
@@ -3279,6 +3321,10 @@ fn name_two_scans(
             .as_ref()
             .map(|ix| ix.predicate.clone())
             .unwrap_or_default();
+        scan.index_implied = index
+            .as_ref()
+            .map(|ix| ix.implied.clone())
+            .unwrap_or_default();
     }
 }
 
@@ -3338,7 +3384,7 @@ fn costs_text(n: &PlanNode) -> String {
 pub(crate) fn name_relations(n: &mut PlanNode, verbose: bool) {
     if let Some(i) = n.props.iter().position(|(k, _)| k == "Relation Name") {
         let key = n.props[i].1.clone();
-        let (schema, bare) = secantus_pgplan::schemas::split_key(&key);
+        let (schema, bare) = secantus_pgplan::schemas::relation_namespace(&key);
         let schema = if schema.starts_with("pg_temp_") {
             "pg_temp".to_string()
         } else {
@@ -4215,31 +4261,96 @@ pub(crate) fn attach_having_filter(root: &mut PlanNode, filter: &Option<String>)
     agg.details.insert(at, ("Filter".into(), filter.clone()));
 }
 
-/// A plain aggregate over a FROM `generate_series` (RP-2144): the
-/// executor reads the series as a FROM subquery, drawn as a `Subquery Scan
-/// on <alias>` over `Function Scan on generate_series <alias>_1`, both at
-/// zeros; PostgreSQL's Aggregate reads the Function Scan itself. Draws that
-/// scan, named by the alias and keeping its Filter, priced by
-/// `cost_functionscan` (the WHERE's quals and selectivity where
-/// `series_qual` gives them) and as wide as the series' column where an
-/// aggregate reads it, and the Aggregate over it. Leaves the tree as it is
-/// where any of that is not modelled.
-pub(crate) fn series_aggregate(
-    tree: &mut PlanNode,
+/// The series an aggregate reads through its FROM subquery (RP-2144):
+/// `(series, alias, whether a WHERE filters it, the Subquery Scans drawn
+/// over its Function Scan)`. A WHERE the series does not take is the
+/// executor's residual over a subquery that is the series alone, a second
+/// Subquery Scan: PostgreSQL's Function Scan filters by it.
+fn series_source(
     agg: &secantus_pgplan::Aggregate,
-    qual: Option<&secantus_pgplan::SeriesQual>,
-) {
-    use secantus_pgplan::OutputCol;
-    let Some(sub) = agg.sub.as_deref() else {
-        return;
-    };
+) -> Option<(&secantus_pgplan::Series, &str, bool, usize)> {
+    let sub = agg.sub.as_deref()?;
     let Statement::Select(sel) = sub.plan.as_ref() else {
-        return;
+        return None;
     };
-    let Some(series) = &sel.series else {
-        return;
+    if let Some(series) = &sel.series {
+        if !simple_series_sub(sel) {
+            return None;
+        }
+        let filters = !agg.filter.is_empty() || sel.residual.is_some() || !sel.filter.is_empty();
+        return Some((series, &sub.alias, filters, 1));
+    }
+    let inner = sel.sub.as_deref()?;
+    let Statement::Select(i) = inner.plan.as_ref() else {
+        return None;
     };
-    let plain = agg.group_by.is_empty()
+    let series = i.series.as_ref()?;
+    let wrapper_only = sel.join.is_none()
+        && sel.windows.is_empty()
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+        && sel.casts.iter().all(Option::is_none)
+        && sel.residual.is_some()
+        && sel.columns.iter().all(|(a, b)| a == b);
+    // The WHERE may split, the conjuncts that lower a filter beside the
+    // residual: the scan's Filter prints them all, and `series_qual` prices
+    // them.
+    let bare =
+        simple_series_sub(i) && i.sub.is_none() && i.residual.is_none() && agg.filter.is_empty();
+    (wrapper_only && bare).then_some((series, sub.alias.as_str(), true, 2))
+}
+
+/// The Function Scan over a series under `depth` Subquery Scans with
+/// nothing of their own, its details a Filter at most.
+fn series_scan_under(mut n: &PlanNode, depth: usize) -> Option<&PlanNode> {
+    for _ in 0..depth {
+        if !n.name.starts_with("Subquery Scan on ") || !n.details.is_empty() {
+            return None;
+        }
+        let [child] = n.children.as_slice() else {
+            return None;
+        };
+        n = child;
+    }
+    (n.children.is_empty()
+        && n.name.starts_with("Function Scan on generate_series")
+        && n.details.iter().all(|(k, _)| k == "Filter"))
+    .then_some(n)
+}
+
+/// A series' Function Scan as PostgreSQL names it, by its alias.
+fn series_scan_name(alias: &str) -> String {
+    if alias == "generate_series" {
+        "Function Scan on generate_series".to_string()
+    } else {
+        format!(
+            "Function Scan on generate_series {}",
+            secantus_pgplan::scalar::quote_identifier(alias)
+        )
+    }
+}
+
+/// A FROM subquery that is the series alone: no join, window, ordering,
+/// limit, DISTINCT or cast between it and the aggregate over it.
+fn simple_series_sub(sel: &secantus_pgplan::Select) -> bool {
+    sel.sub.is_none()
+        && sel.join.is_none()
+        && sel.windows.is_empty()
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
+        && sel.casts.iter().all(Option::is_none)
+}
+
+/// An aggregate with no grouping, ordering, limit or DISTINCT whose
+/// select list is its aggregates in order, each over a column or nothing:
+/// the plain Aggregate `cost_agg`'s AGG_PLAIN prices.
+fn plain_aggregate(agg: &secantus_pgplan::Aggregate) -> bool {
+    use secantus_pgplan::OutputCol;
+    agg.group_by.is_empty()
         && agg.grouping_sets.is_none()
         && agg.groupings.is_empty()
         && agg.having.is_none()
@@ -4255,16 +4366,67 @@ pub(crate) fn series_aggregate(
             .iter()
             .enumerate()
             .all(|(i, (_, c))| *c == OutputCol::Agg(i))
-        && agg.items.iter().all(|it| it.expr.is_none());
-    let simple_sub = sel.sub.is_none()
-        && sel.join.is_none()
-        && sel.windows.is_empty()
-        && sel.order.is_empty()
-        && sel.limit.is_none()
-        && sel.offset == 0
-        && matches!(sel.distinct, secantus_pgplan::Distinct::None)
-        && sel.casts.iter().all(Option::is_none);
-    if !plain || !simple_sub || tree.name != "Aggregate" || !tree.details.is_empty() {
+}
+
+/// A plain aggregate over a built-in FROM function answered at plan time
+/// (RP-2144): its Function Scan, priced (RP-2137), returns its columns only
+/// where an aggregate reads one (`use_physical_tlist` is refused under an
+/// Agg, so the scan's target list is what the aggregates read), and the
+/// Aggregate over it is `cost_agg`'s AGG_PLAIN. Leaves the tree as it is
+/// where the scan is not priced or the aggregates not modelled.
+pub(crate) fn function_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    shown: &str,
+) {
+    if !plain_aggregate(agg) || tree.name != "Aggregate" || !tree.details.is_empty() {
+        return;
+    }
+    let Some(clause) = crate::scan_estimate::agg_clause_costs_of(&agg.items) else {
+        return;
+    };
+    let [scan] = tree.children.as_mut_slice() else {
+        return;
+    };
+    if scan.name != shown || !scan.children.is_empty() {
+        return;
+    }
+    let Some(estimate) = scan.estimate.as_mut() else {
+        return;
+    };
+    if estimate.1 <= 0.0 {
+        return;
+    }
+    if agg
+        .items
+        .iter()
+        .all(|it| it.field.is_none() && it.expr.is_none())
+    {
+        estimate.3 = 0;
+    }
+    let input = *estimate;
+    tree.estimate = Some(crate::scan_estimate::plain_agg_estimate_of(input, &clause));
+}
+
+/// A plain aggregate over a FROM `generate_series` (RP-2144): the
+/// executor reads the series as a FROM subquery, drawn as a `Subquery Scan
+/// on <alias>` over `Function Scan on generate_series <alias>_1`, both at
+/// zeros; PostgreSQL's Aggregate reads the Function Scan itself. Draws that
+/// scan, named by the alias and keeping its Filter, priced by
+/// `cost_functionscan` (the WHERE's quals and selectivity where
+/// `series_qual` gives them) and as wide as the series' column where an
+/// aggregate reads it, and the Aggregate over it. Leaves the tree as it is
+/// where any of that is not modelled.
+pub(crate) fn series_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    qual: Option<&secantus_pgplan::SeriesQual>,
+) {
+    let Some((series, alias, filters, depth)) = series_source(agg) else {
+        return;
+    };
+    let plain = plain_aggregate(agg) && agg.items.iter().all(|it| it.expr.is_none());
+    if !plain || tree.name != "Aggregate" || !tree.details.is_empty() {
         return;
     }
     let Some(clause) = crate::scan_estimate::agg_clause_costs_of(&agg.items) else {
@@ -4273,21 +4435,13 @@ pub(crate) fn series_aggregate(
     let [wrapper] = tree.children.as_slice() else {
         return;
     };
-    let [scan] = wrapper.children.as_slice() else {
+    let Some(scan) = series_scan_under(wrapper, depth) else {
         return;
     };
-    if !wrapper.name.starts_with("Subquery Scan on ")
-        || !wrapper.details.is_empty()
-        || !scan.children.is_empty()
-        || !scan.name.starts_with("Function Scan on generate_series")
-        || scan.details.iter().any(|(k, _)| k != "Filter")
-    {
-        return;
-    }
     // The WHERE is the Aggregate's filter over the subquery's rows, which
     // the scan's Filter prints.
     let filtered = scan.details.iter().any(|(k, _)| k == "Filter");
-    if filtered != (!agg.filter.is_empty() || sel.residual.is_some() || !sel.filter.is_empty()) {
+    if filtered != filters {
         return;
     }
     // The scan returns the series' column only where an aggregate reads it.
@@ -4302,21 +4456,173 @@ pub(crate) fn series_aggregate(
         }
         (true, None) => return,
     };
-    let name = if sub.alias == "generate_series" {
-        "Function Scan on generate_series".to_string()
-    } else {
-        format!(
-            "Function Scan on generate_series {}",
-            secantus_pgplan::scalar::quote_identifier(&sub.alias)
-        )
-    };
-    let mut node = PlanNode::new(name);
+    let mut node = PlanNode::new(series_scan_name(alias));
     node.details = scan.details.clone();
     node.estimate = Some(estimate);
     tree.children = vec![node];
     tree.estimate = Some(crate::scan_estimate::plain_agg_estimate_of(
         estimate, &clause,
     ));
+}
+
+/// `estimate_num_groups` over a FROM function's column with no
+/// statistics: `get_variable_numdistinct` takes the relation's rows where
+/// fewer than `DEFAULT_NUM_DISTINCT`, else 200; a restriction keeping
+/// `rows` of its `tuples` scales that by `1 - ((tuples - rows) / tuples) ^
+/// (tuples / distinct)`, and the groups are at most the input's rows
+/// (PostgreSQL 15.20: `g < 100` over a series of 1,000 keeps 333 rows in
+/// 174 groups).
+fn no_stats_groups(tuples: f64, rows: f64) -> f64 {
+    let clamp = secantus_pgplan::costsize::clamp_row_est;
+    let mut distinct = if tuples < 200.0 { clamp(tuples) } else { 200.0 };
+    if distinct > tuples {
+        distinct = tuples;
+    }
+    if distinct > 0.0 && rows < tuples {
+        distinct *= 1.0 - ((tuples - rows) / tuples).powf(tuples / distinct);
+    }
+    clamp(distinct).ceil().min(rows).max(1.0)
+}
+
+/// A GROUP BY over a FROM `generate_series` (RP-2144): the executor reads
+/// the series as a FROM subquery, drawn as a HashAggregate over a `Subquery
+/// Scan` over `Function Scan on generate_series <alias>_1`, at zeros (a
+/// Sort over it under an ORDER BY of its keys). PostgreSQL's grouping reads
+/// the Function Scan itself, which computes an expression key
+/// (`make_group_input_target`); its groups are `estimate_num_groups`' with
+/// no statistics, and `add_paths_to_grouping_rel` weighs the HashAggregate
+/// (`cost_agg`'s AGG_HASHED) against a GroupAggregate over a Sort by the
+/// keys (`grouping_choice`), under the ORDER BY the hashed path with a Sort
+/// over it. Leaves the tree as it is where any of that is not modelled: a
+/// WHERE `series_qual` does not price, one under an ORDER BY (a constant
+/// may fix a key), a HAVING, grouping sets, a LIMIT.
+pub(crate) fn series_grouped_aggregate(
+    tree: &mut PlanNode,
+    agg: &secantus_pgplan::Aggregate,
+    qual: Option<&secantus_pgplan::SeriesQual>,
+    gucs: crate::scan_estimate::SortGucs,
+    sort_texts: Option<&[String]>,
+) {
+    use crate::scan_estimate as se;
+    use secantus_pgplan::costsize::{grouping_choice, presorted_group, AggCosts};
+    let Some((series, alias, filters, depth)) = series_source(agg) else {
+        return;
+    };
+    let keys = &agg.group_by;
+    let ordered = !agg.order.is_empty();
+    if keys.is_empty()
+        || agg.grouping_sets.is_some()
+        || !agg.groupings.is_empty()
+        || agg.having.is_some()
+        || !agg.exprs.is_empty()
+        || agg.limit.is_some()
+        || agg.offset != 0
+        || agg.with_ties
+        || agg.distinct
+        || agg.join.is_some()
+        || !se::grouped_select_is_plain(agg)
+        || (1..keys.len()).any(|i| keys[..i].iter().any(|k| se::same_group_key(k, &keys[i])))
+        || !agg.order.iter().enumerate().all(|(i, o)| {
+            o.group_index < keys.len()
+                && !agg.order[..i]
+                    .iter()
+                    .any(|p| p.group_index == o.group_index)
+        })
+    {
+        return;
+    }
+    let Some((calls, finals, _)) = se::agg_clause_costs(&agg.items) else {
+        return;
+    };
+    let Some(agg_width) = se::output_agg_width(agg) else {
+        return;
+    };
+    let Some(parts) = se::group_key_parts(keys, |f| Some(f.to_string())) else {
+        return;
+    };
+    let hash = if ordered {
+        if tree.name != "Sort" || tree.children.len() != 1 {
+            return;
+        }
+        &tree.children[0]
+    } else {
+        &*tree
+    };
+    if hash.name != "HashAggregate"
+        || hash.details.len() != 1
+        || hash.details[0].0 != "Group Key"
+        || hash.children.len() != 1
+    {
+        return;
+    }
+    let Some(scan) = series_scan_under(&hash.children[0], depth) else {
+        return;
+    };
+    let scan_details = scan.details.clone();
+    let filtered = !scan_details.is_empty();
+    if filtered != filters || (filtered && ordered) {
+        return;
+    }
+    let column_width = if series.int8 { 8 } else { 4 };
+    let all = se::series_scan_estimate(series, 1);
+    let mut scan = match (filtered, qual) {
+        (false, _) => all,
+        (true, Some(q)) => se::filtered_series_scan_estimate(series, q),
+        (true, None) => return,
+    };
+    let reads_column = !parts.plain.is_empty() || agg.items.iter().any(|it| it.field.is_some());
+    scan.3 = if reads_column { column_width } else { 0 } + parts.width;
+    scan.1 += parts.cost * scan.2;
+    let groups = no_stats_groups(all.2, scan.2);
+    if groups > 50_000.0 {
+        return;
+    }
+    let width = if parts.plain.is_empty() {
+        0
+    } else {
+        column_width
+    } + parts.width
+        + agg_width;
+    let (hs, ht, _, _) =
+        se::hashed_count_agg_estimate(scan, keys.len(), (calls, finals, 0), groups, 0);
+    let hashed = (hs, ht + parts.cost * groups, groups, width);
+    let sort = se::sort_estimate(scan, gucs);
+    let (gs, gt) = presorted_group(
+        sort.0,
+        sort.1,
+        scan.2,
+        groups,
+        keys.len(),
+        Some(AggCosts::simple(calls, finals)),
+    );
+    let grouped = (gs, gt + parts.cost * groups, groups, width);
+    let mut scan_node = PlanNode::new(series_scan_name(alias));
+    scan_node.details = scan_details;
+    scan_node.estimate = Some(scan);
+    if grouping_choice(
+        (hashed.0, hashed.1),
+        &[(grouped.0, grouped.1)],
+        groups,
+        ordered,
+    )
+    .is_some()
+    {
+        let mut node = group_aggregate_over_sort(agg, sort_texts, &[], scan_node);
+        node.children[0].estimate = Some(sort);
+        node.estimate = Some(grouped);
+        *tree = node;
+    } else {
+        let hash = if ordered {
+            &mut tree.children[0]
+        } else {
+            &mut *tree
+        };
+        hash.children = vec![scan_node];
+        hash.estimate = Some(hashed);
+        if ordered {
+            tree.estimate = Some(se::sort_estimate(hashed, gucs));
+        }
+    }
 }
 
 /// A FROM function answered at plan time is planned as its rows' VALUES
@@ -4753,6 +5059,74 @@ pub(crate) fn gate_scan(root: &mut PlanNode, falses: usize, scan_width: Option<i
     scan.children.push(child);
 }
 
+/// Gate a single-relation plan's scan with its pseudoconstant WHERE
+/// conjuncts (RP-2138): a `Result` directly over the scan, below any Sort,
+/// Limit, LockRows or Aggregate, printing them as its `One-Time Filter`
+/// (`create_gating_plan`). Their `cost_qual_eval` (`cost`) is a sequential
+/// or bitmap heap scan's startup and total too (`get_restriction_qual_cost`;
+/// an index scan's `extract_nonindex_conditions` skips it), so every node
+/// up to the root moves by it, unless the scan was priced with it
+/// (`charged`). The Result projects a computed select list
+/// (`projection` per row, which the scan's estimate carried), the scan
+/// returning the columns it reads; it carries the scan's estimate
+/// otherwise, and the top node's InitPlans where the scan was the top. A
+/// plan with more than one scan is left alone.
+pub(crate) fn gate_scan_qual(
+    root: &mut PlanNode,
+    filter: &str,
+    cost: f64,
+    projection: f64,
+    charged: bool,
+) {
+    fn count(n: &PlanNode) -> usize {
+        if is_scan_name(&n.name) {
+            return 1;
+        }
+        n.children.iter().map(count).sum()
+    }
+    fn shift(n: &mut PlanNode, cost: f64) {
+        if let Some(e) = n.estimate.as_mut() {
+            e.0 += cost;
+            e.1 += cost;
+        }
+    }
+    fn apply(n: &mut PlanNode, filter: &str, cost: f64, projection: f64) -> bool {
+        if is_scan_name(&n.name) {
+            shift(n, cost);
+            let mut scan = std::mem::replace(n, PlanNode::new("Result"));
+            n.estimate = scan.estimate;
+            if let Some(e) = scan.estimate.as_mut() {
+                e.1 -= projection * e.2;
+            }
+            n.init_plans = std::mem::take(&mut scan.init_plans);
+            n.details
+                .push(("One-Time Filter".into(), filter.to_string()));
+            n.children.push(scan);
+            return true;
+        }
+        for c in &mut n.children {
+            if apply(c, filter, cost, projection) {
+                shift(n, cost);
+                return true;
+            }
+        }
+        false
+    }
+    fn scan_name(n: &PlanNode) -> Option<&str> {
+        if is_scan_name(&n.name) {
+            return Some(&n.name);
+        }
+        n.children.iter().find_map(scan_name)
+    }
+    if count(root) != 1 {
+        return;
+    }
+    let charges = scan_name(root)
+        .is_some_and(|n| n.starts_with("Seq Scan on ") || n.starts_with("Bitmap Heap Scan on "));
+    let cost = if charged || !charges { 0.0 } else { cost };
+    apply(root, filter, cost, projection);
+}
+
 /// Gate the scan of one named relation with `falses` `false`
 /// pseudoconstants (RP-400): a LEFT join's nullable side whose ON made an
 /// equivalence class contradictory, as `create_gating_plan` builds it
@@ -4933,7 +5307,27 @@ fn ranked_quals_on_scan(
         .and_then(|(_, rel)| rel.rsplit(' ').next())
         .unwrap_or_default()
         .to_string();
-    let implied = |text: &String| scan.index_predicate.contains(&unqualify(text, &alias));
+    // And one the predicate implies through an operator (RP-1949): a
+    // comparison of a column with a constant, an `IS NOT NULL`, an `= ANY`
+    // or a `<> ALL` of a constant array, whose column and operator are
+    // among those `ScanIndex::implied` names.
+    let implied = |text: &String| {
+        let bare = unqualify(text, &alias);
+        let shape = secantus_pgplan::optimizer::predtest::compared_column(&bare)
+            .map(|(c, op)| format!("{c} {op}"))
+            .or_else(|| {
+                let body = bare.strip_prefix('(')?.strip_suffix(')')?;
+                if let Some(c) = body.strip_suffix(" IS NOT NULL") {
+                    return Some(format!("{c} IS NOT NULL"));
+                }
+                ["= ANY", "<> ALL"].into_iter().find_map(|op| {
+                    let (c, rest) = body.split_once(&format!(" {op} ("))?;
+                    (rest.starts_with('\'') && !c.contains([' ', '('])).then(|| format!("{c} {op}"))
+                })
+            });
+        scan.index_predicate.contains(&bare)
+            || shape.is_some_and(|s| scan.index_implied.contains(&s))
+    };
     let predicate = scan.index_predicate.clone();
     let (quals, ranks): (Vec<(String, Option<String>)>, Vec<usize>) = quals
         .iter()
@@ -5075,7 +5469,7 @@ fn index_key_left(text: &str, column: &str) -> String {
     };
     // An expression's key (an expression index's hidden field): the
     // constant written first, commuted onto the expression's right.
-    if column.starts_with("__sqlexpr_") {
+    if secantus_pgplan::is_expression_field(column) {
         if let Some(c) = commute_literal_first(text) {
             return c;
         }
@@ -5141,6 +5535,7 @@ pub(crate) fn index_path_node(
 ) {
     tree.name = index.node_name(table);
     tree.index_predicate = index.predicate.clone();
+    tree.index_implied = index.implied.clone();
     tree.props.retain(|(k, _)| k != "Index Name");
     tree.children.clear();
     match index.bitmap {
@@ -7936,6 +8331,88 @@ pub(crate) fn number_cte_relations(tree: &PlanNode, ctes: &mut [PlanNode]) {
 }
 
 /// Number each relation of the subplans `plans` after the query's own in
+/// How many InitPlans `node` holds at any depth, itself not counted.
+pub(crate) fn init_plans_within(node: &PlanNode) -> usize {
+    node.init_plans
+        .iter()
+        .chain(&node.children)
+        .map(|n| usize::from(n.subplan_name.is_some()) + init_plans_within(n))
+        .sum()
+}
+
+/// `text` with each Param `$n` mapped through `f`, outside a quoted
+/// literal and not inside a name (`a$1`).
+fn renumber_params(text: &str, f: &dyn Fn(usize) -> usize) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i, mut quoted) = (String::with_capacity(text.len()), 0, false);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' {
+            quoted = !quoted;
+        }
+        let named =
+            i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$');
+        if c == b'$' && !quoted && !named && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let end = (i + 1..b.len())
+                .find(|&j| !b[j].is_ascii_digit())
+                .unwrap_or(b.len());
+            match text[i + 1..end].parse::<usize>() {
+                Ok(n) => out.push_str(&format!("${}", f(n))),
+                Err(_) => out.push_str(&text[i..end]),
+            }
+            i = end;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("a char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Every subplan number printed in `node` and below mapped through `plan`
+/// and every Param through `param`, zero-based: `InitPlan k (returns
+/// $n)`, `SubPlan k` and each `$n` (RP-2073). A min/max aggregate's own
+/// InitPlans inside a select-list InitPlan are planned before it
+/// (`build_minmax_path` runs in the subquery's planning), so it and
+/// everything numbered after it move up by their count; its Params move
+/// the later Params even where the plain Aggregate won.
+pub(crate) fn renumber_subplans(
+    node: &mut PlanNode,
+    plan: &dyn Fn(usize) -> usize,
+    param: &dyn Fn(usize) -> usize,
+) {
+    if let Some(name) = node.subplan_name.as_mut() {
+        for kind in ["InitPlan ", "SubPlan "] {
+            if let Some(rest) = name.strip_prefix(kind) {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                if let Some(k) = rest[..end].parse::<usize>().ok().filter(|k| *k > 0) {
+                    let tail = renumber_params(&rest[end..], param);
+                    *name = format!("{kind}{}{tail}", plan(k - 1) + 1);
+                }
+                break;
+            }
+        }
+    }
+    let f = param;
+    for (_, v) in node.details.iter_mut().chain(node.props.iter_mut()) {
+        *v = renumber_params(v, f);
+    }
+    for v in node
+        .index_predicate
+        .iter_mut()
+        .chain(node.index_implied.iter_mut())
+    {
+        *v = renumber_params(v, f);
+    }
+    node.name = renumber_params(&node.name, f);
+    for n in node.init_plans.iter_mut().chain(node.children.iter_mut()) {
+        renumber_subplans(n, plan, param);
+    }
+}
+
 /// `tree` and every one of the subplans `earlier`, named already
 /// ([`number_cte_relations`]): a select list's InitPlans after the CTEs'
 /// (RP-1743), so a subquery's `e` beside the query's is `e_1`.
@@ -8134,6 +8611,19 @@ pub(crate) fn attach_verbose(
             .then_some((u, q, wrapped.len()))
         })
     };
+    // A key over a COLLATE or a relabelling cast (RP-1971): its plain
+    // text, then its direction.
+    let relabel = |key: &str| {
+        v.sort_relabels.iter().find(|r| {
+            key == r.plain
+                || key
+                    .strip_prefix(r.plain.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+        })
+    };
+    if v.prefixed && !v.sort_relabels.is_empty() {
+        return;
+    }
     let own = format!("{}.", v.refname);
     let mut texts: Vec<String> = Vec::new();
     let mut n: &PlanNode = root;
@@ -8147,7 +8637,12 @@ pub(crate) fn attach_verbose(
         texts = all.to_vec();
     }
     let mut keys: Vec<String> = Vec::new();
+    let mut relabels: Vec<&secantus_pgplan::ruleutils::SortRelabel> = Vec::new();
     for key in &texts {
+        if let Some(r) = relabel(key) {
+            relabels.push(r);
+            continue;
+        }
         if let Some((u, _, _)) = computed(key) {
             keys.push(u.clone());
             continue;
@@ -8166,7 +8661,26 @@ pub(crate) fn attach_verbose(
         }
         keys.push(col.to_string());
     }
-    if !is_scan_name(&n.name) || !n.children.is_empty() || !n.name.ends_with(&plain) {
+    // A dropped pseudoconstant key is a resjunk entry still, in its ORDER
+    // BY place among the others (RP-2061).
+    if !v.junk_keys.is_empty() {
+        for (u, _) in &v.junk_keys {
+            if !keys.contains(u) {
+                keys.push(u.clone());
+            }
+        }
+        let place = |k: &String| {
+            v.order_entries
+                .iter()
+                .position(|e| e == k)
+                .unwrap_or(usize::MAX)
+        };
+        keys.sort_by_key(place);
+    }
+    if !is_scan_name(&n.name)
+        || !(n.children.is_empty() || over_one_bitmap_index(n))
+        || !n.name.ends_with(&plain)
+    {
         return;
     }
     // Each entry unqualified, and as it prints: prefixed when the range
@@ -8198,27 +8712,36 @@ pub(crate) fn attach_verbose(
         }
     }
     // A node above the scan references each entry the scan computed, and
-    // prints it parenthesised.
-    let above: Vec<String> = output
+    // prints it parenthesised; a Const it keeps as itself
+    // (`set_dummy_tlist_references`, RP-2071).
+    let mut above: Vec<String> = output
         .iter()
-        .map(|(u, p)| {
-            if v.columns.contains(u) {
+        .enumerate()
+        .map(|(i, (u, p))| {
+            let junk_const = v.junk_keys.iter().any(|(k, c)| k == u && *c);
+            if v.columns.contains(u) || v.constants.get(i).copied().unwrap_or(false) || junk_const {
                 p.clone()
             } else {
                 format!("({p})")
             }
         })
         .collect();
-    let output: Vec<String> = output.into_iter().map(|(_, p)| p).collect();
+    let mut output: Vec<String> = output.into_iter().map(|(_, p)| p).collect();
+    // A relabelled key is an entry of its own, even beside its column.
+    for r in &relabels {
+        output.push(r.scan.clone());
+        above.push(r.above.clone());
+    }
     let mut root = root;
     while upper(root) {
         if let Some(d) = root.details.iter_mut().find(|(k, _)| k == "Sort Key") {
             d.1 =
                 d.1.split(", ")
-                    .map(|key| match computed(key) {
-                        Some((_, q, len)) => format!("({q}){}", &key[len..]),
-                        None if v.prefixed => key.to_string(),
-                        None => format!("{}.{key}", v.refname),
+                    .map(|key| match (relabel(key), computed(key)) {
+                        (Some(r), _) => format!("{}{}", r.sorted, &key[r.plain.len()..]),
+                        (None, Some((_, q, len))) => format!("({q}){}", &key[len..]),
+                        (None, None) if v.prefixed => key.to_string(),
+                        (None, None) => format!("{}.{key}", v.refname),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -8231,7 +8754,27 @@ pub(crate) fn attach_verbose(
     };
     root.name = format!("{head} on {}", v.relation);
     prefix_quals(root, &v.quals);
+    for index_scan in &mut root.children {
+        prefix_quals(index_scan, &v.quals);
+    }
     root.details.insert(0, ("Output".into(), output.join(", ")));
+    // `ExplainNode` prints a Function Scan's call after its target list
+    // (RP-2064).
+    if let Some(call) = &v.function_call {
+        root.details
+            .insert(1, ("Function Call".into(), call.clone()));
+    }
+}
+
+/// A Bitmap Heap Scan over a single Bitmap Index Scan. Under VERBOSE the
+/// heap scan prints its target list and its quals prefixed, and the
+/// index scan, which returns no tuples, its Index Cond prefixed
+/// (`show_scan_qual`). A BitmapAnd's or BitmapOr's arm is an arm of a
+/// conjunct, which is not one of the quals [`prefix_quals`] knows.
+fn over_one_bitmap_index(n: &PlanNode) -> bool {
+    n.name.starts_with("Bitmap Heap Scan on ")
+        && matches!(n.children.as_slice(), [index]
+            if index.name.starts_with("Bitmap Index Scan on ") && index.children.is_empty())
 }
 
 /// `EXPLAIN VERBOSE` of an aggregate over one relation (RP-1152): the
@@ -8315,9 +8858,21 @@ pub(crate) fn attach_verbose_agg(
     };
     let scan = &n.children[0];
     let plain = format!(" on {}", v.scan.plain);
-    if !is_scan_name(&scan.name) || !scan.children.is_empty() || !scan.name.ends_with(&plain) {
+    let bitmap = over_one_bitmap_index(scan);
+    if !is_scan_name(&scan.name)
+        || !(scan.children.is_empty() || bitmap)
+        || !scan.name.ends_with(&plain)
+    {
         return;
     }
+    // A bitmap scan whose path target is empty keeps it so
+    // (`use_physical_tlist`), which lets the executor skip heap fetches:
+    // it prints no Output.
+    let empty_target = match (&v.scan_output, &v.group_input) {
+        (None, Some(input)) => bitmap && input.is_empty(),
+        (None, None) if bitmap => return,
+        _ => false,
+    };
     let scan_output = match &v.scan_output {
         Some(out) => out.clone(),
         None => match scan
@@ -8368,8 +8923,20 @@ pub(crate) fn attach_verbose_agg(
     };
     scan.name = format!("{head} on {}", v.scan.relation);
     prefix_quals(scan, &v.scan.quals);
-    scan.details
-        .insert(0, ("Output".into(), scan_output.join(", ")));
+    for index_scan in &mut scan.children {
+        prefix_quals(index_scan, &v.scan.quals);
+    }
+    if !empty_target {
+        scan.details
+            .insert(0, ("Output".into(), scan_output.join(", ")));
+    }
+    // A Function Scan's call follows its target list (RP-2064).
+    if let Some(call) = &v.scan.function_call {
+        scan.details.insert(
+            usize::from(!empty_target),
+            ("Function Call".into(), call.clone()),
+        );
+    }
 }
 
 /// A key list read key by key from its start, each key the plain form of
@@ -8393,6 +8960,16 @@ fn reword_keys(
             .max_by_key(|(_, (plain, _))| plain.len())?;
         used.push(i);
         rest = &rest[plain.len()..];
+        // A Sort's key names a collation not its type's before its
+        // direction (`show_sortorder_options`, RP-1820).
+        let mut collation = "";
+        if directions {
+            if let Some(after) = rest.strip_prefix(" COLLATE ") {
+                let name = after.find([',', ' ']).map_or(after, |at| &after[..at]);
+                collation = &rest[.." COLLATE ".len() + name.len()];
+                rest = &rest[collation.len()..];
+            }
+        }
         let mut direction = "";
         if directions {
             for d in [" DESC NULLS LAST", " NULLS FIRST", " NULLS LAST", " DESC"] {
@@ -8403,7 +8980,7 @@ fn reword_keys(
             }
             rest = &rest[direction.len()..];
         }
-        out.push(format!("{verbose}{direction}"));
+        out.push(format!("{verbose}{collation}{direction}"));
         if rest.is_empty() {
             break;
         }
@@ -9927,9 +10504,10 @@ pub(crate) fn attach_verbose_nested_join(
     *root = drawn;
 }
 
-fn is_scan_name(name: &str) -> bool {
+pub(crate) fn is_scan_name(name: &str) -> bool {
     name.starts_with("Seq Scan on ")
         || name.starts_with("CTE Scan on ")
+        || name.starts_with("Function Scan on ")
         || name.starts_with("Bitmap Heap Scan on ")
         || name.starts_with("Index Scan using ")
         || name.starts_with("Index Only Scan using ")
@@ -10115,6 +10693,7 @@ mod heap_fetches_tests {
             class_ranks: Vec::new(),
             subquery_quals: Vec::new(),
             one_time_false: 0,
+            gating_qual: None,
             nullable_gate: None,
             dummy_sides: Vec::new(),
             dummy_relation: false,
@@ -10136,6 +10715,7 @@ mod heap_fetches_tests {
             function_scan: None,
             function_scan_call: None,
             function_scan_where: None,
+            function_scan_builtin: None,
         }
     }
 

@@ -641,3 +641,94 @@ def test_wedge_tolerance_still_raises_on_a_mid_run_hang(tmp_path: Path) -> None:
         _run_tolerating_teardown_wedge(
             [sys.executable, str(script)], cwd=tmp_path, env=dict(os.environ), timeout=5
         )
+
+
+def _run_nested_hang_watchdog(
+    tmp_path: Path, body: str, *, idle: str, timeout: str, fault_dir: Path
+) -> subprocess.CompletedProcess[str]:
+    """A serial nested session with the local (idle) wedge deadline armed.
+
+    Serial for the reason `test_healthy_session_is_untouched` gives: no xdist
+    shutdown wedge to blur the verdict. `SECANTUS_HANG_SECONDS` is removed, as
+    CI sets it and it selects the session deadline instead."""
+    (tmp_path / "conftest.py").write_text(_CONFTEST_UNDER_TEST.read_text())
+    (tmp_path / "test_nested.py").write_text(textwrap.dedent(body))
+    env = dict(os.environ)
+    env.pop("SECANTUS_HANG_SECONDS", None)
+    env["SECANTUS_HANG_IDLE_SECONDS"] = idle
+    env["SECANTUS_NO_TMP_REAP"] = "1"
+    env["SECANTUS_FAULTHANDLER_DIR"] = str(fault_dir)
+    cmd = [sys.executable, "-m", "pytest", str(tmp_path), "-p", "no:xdist"]
+    cmd += ["-p", "no:randomly", "-p", "no:cacheprovider", "-o", "addopts=", "-q"]
+    cmd += [f"--timeout={timeout}", "--timeout-method=thread"]
+    cmd += _isolated_basetemp_args(tmp_path)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=tmp_path, env=env)
+
+
+@pytest.mark.timeout(300)
+def test_a_session_longer_than_the_wedge_deadline_is_not_killed(tmp_path: Path) -> None:
+    """The local wedge deadline is re-armed as each test starts, so a run that
+    keeps starting tests is never killed for its length.
+
+    It used to be a deadline on the session's age (90 minutes), and a targeted
+    run of 13,750 tests on three workers takes 97: the workers still holding
+    the timer they armed at their first test hard-exited at 90 minutes, two at
+    once, as "node down: Not properly terminated" (2026-12-26). Here each test
+    has 3 s of budget plus 2 s of grace, and the session runs 8 s."""
+    result = _run_nested_hang_watchdog(
+        tmp_path,
+        """
+        import time
+
+
+        def test_a():
+            time.sleep(2)
+
+
+        def test_b():
+            time.sleep(2)
+
+
+        def test_c():
+            time.sleep(2)
+
+
+        def test_d():
+            time.sleep(2)
+        """,
+        idle="2",
+        timeout="3",
+        fault_dir=tmp_path / "faults",
+    )
+    assert result.returncode == 0, (
+        f"a progressing session was killed: {result.returncode}\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    assert "4 passed" in result.stdout, result.stdout
+
+
+@pytest.mark.timeout(300)
+def test_a_worker_that_stops_starting_tests_dies_naming_its_stack(tmp_path: Path) -> None:
+    """A test with no per-test timeout that never ends is what the wedge
+    deadline is for: the process exits, and the per-worker crash file names
+    the function it was stuck in."""
+    fault_dir = tmp_path / "faults"
+    result = _run_nested_hang_watchdog(
+        tmp_path,
+        """
+        import time
+
+
+        def test_never_returns():
+            time.sleep(60)
+        """,
+        idle="2",
+        timeout="0",
+        fault_dir=fault_dir,
+    )
+    assert result.returncode == 1, (
+        f"expected faulthandler's exit status 1, got {result.returncode}\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    dump = (fault_dir / "faulthandler-controller.log").read_text()
+    assert "Timeout" in dump and "test_never_returns" in dump, dump

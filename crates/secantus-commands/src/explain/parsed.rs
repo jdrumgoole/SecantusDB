@@ -301,6 +301,13 @@ pub(crate) fn parsed_match_stage(filter: &Document) -> Document {
     }
 }
 
+/// The filter optimised and sorted but not simplified: two partial filters are
+/// one where these are equal. `{$and: [x, x]}` is not `x` (measured 8.2.11,
+/// 2026-12-28).
+pub(crate) fn normalized(filter: &Document) -> Document {
+    sort_tree(parsed_match_stage(filter))
+}
+
 /// The query's tree as mongod's Boolean simplifier leaves it
 /// (`simplify`), where the simplifier changes it. It reads the tree the
 /// optimiser built and has not sorted (`match_as_written`), so the order

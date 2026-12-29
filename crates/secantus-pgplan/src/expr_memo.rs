@@ -276,7 +276,10 @@ pub(crate) fn null_type(
 /// non-Var members to: `compute` (`in_list_common_type`) answers it, once
 /// per resolution epoch, so a long list is not typed again for every row
 /// (RP-202's 200,000 members).
-pub(crate) fn in_list_type(e: &AExpr, compute: impl FnOnce() -> Option<String>) -> Option<String> {
+pub(crate) fn in_list_type(
+    e: &AExpr,
+    compute: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
     let addr = std::ptr::from_ref(e) as usize;
     let epoch = schemas::resolve_epoch();
     let known = with_current(|m| {
@@ -290,10 +293,10 @@ pub(crate) fn in_list_type(e: &AExpr, compute: impl FnOnce() -> Option<String>) 
     };
     if let Some((at, t)) = known {
         if at == epoch {
-            return t;
+            return Ok(t);
         }
     }
-    let t = compute();
+    let t = compute()?;
     with_current(|m| {
         let mut inner =
             m.0.lock()
@@ -301,7 +304,7 @@ pub(crate) fn in_list_type(e: &AExpr, compute: impl FnOnce() -> Option<String>) 
         inner.in_lists.insert(addr, Some((epoch, t.clone())));
         Some(())
     });
-    t
+    Ok(t)
 }
 
 /// Whether the operator `e` has none for its operands' types: `check`

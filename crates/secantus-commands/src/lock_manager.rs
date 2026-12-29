@@ -611,11 +611,7 @@ impl LockManager {
             // mongod's waiter checks its operation each time it wakes.
             secantus_core::deadline::count_check();
             if secantus_core::deadline::interrupted() {
-                return Err(crate::CommandError::new(
-                    11601,
-                    "Interrupted",
-                    "operation was interrupted",
-                ));
+                return Err(crate::ops::kill_error());
             }
             if secantus_core::deadline::expired() {
                 return Err(crate::CommandError::max_time_expired());
@@ -1538,6 +1534,13 @@ impl Drop for AdmissionScope {
     }
 }
 
+/// Admit the running operation to execution at exempt priority until the
+/// scope drops.
+pub(crate) fn exempt_admission() -> Option<crate::admission::ScopedPriority> {
+    let ctx = EXEC_ADMISSION.with(|c| c.borrow().clone())?;
+    Some(ctx.scoped_priority(crate::admission::Priority::Exempt))
+}
+
 /// Run `wait` with the running statement's execution ticket returned, and
 /// take one again after: what mongod's `getMore` does while it waits for
 /// data to arrive, its locks and ticket let go. A ticket that cannot be had again
@@ -2337,6 +2340,7 @@ pub struct CurrentScope(Option<std::sync::Arc<LockManager>>);
 
 /// Enter a statement: [`write_rounds`] takes its locks from `lm`.
 pub fn enter(lm: Option<&std::sync::Arc<LockManager>>) -> CurrentScope {
+    secantus_core::deadline::set_unticketed(Some(|wait| without_ticket(wait)));
     CurrentScope(CURRENT.with(|c| c.replace(lm.cloned())))
 }
 
@@ -2813,6 +2817,7 @@ impl LockManager {
         yielded: &[(Resource, Mode)],
     ) -> Result<(), MaxTimeMsExpired> {
         self.release_holds(owner, chain);
+        secantus_core::deadline::yield_pause();
         let mut taken = Ok(());
         for (resource, mode) in yielded {
             taken = self.acquire(owner, resource, *mode);
@@ -2864,6 +2869,7 @@ impl LockManager {
                 if held {
                     self.drop_ticket(who);
                 }
+                secantus_core::deadline::yield_pause();
                 self.take_ticket(who, *mode)?;
                 if !held {
                     self.drop_ticket(who);

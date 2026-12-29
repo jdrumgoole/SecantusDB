@@ -74,7 +74,7 @@ def test_an_assignment_of_a_mistyped_expression_is_refused(
     assert _answer(dsn, query) == ("error", "42804", position)
 
 
-@pytest.mark.backlog("RP-1840")
+@pytest.mark.backlog_fixed("RP-1840")
 @pytest.mark.parametrize(
     ("query", "sqlstate", "position"),
     [
@@ -89,7 +89,7 @@ def test_a_limit_with_a_variable_or_a_text_argument_is_refused(
     """PostgreSQL refuses a LIMIT that references a column as 42P10
     ("argument of LIMIT must not contain variables") and an OFFSET of type
     text as 42804 ("argument of OFFSET must be type bigint, not type
-    text"), each at the argument (`transformLimitClause`). Here they are
+    text"), each at the argument (`transformLimitClause`). They were
     0A000 "ColumnRef is not supported yet" and 22P02 with no position."""
     assert _answer(dsn, query) == ("error", sqlstate, position)
 
@@ -121,7 +121,7 @@ def test_a_case_when_condition_that_is_not_boolean_is_refused(dsn: str) -> None:
     assert _answer(dsn, "select case when a then 1 end from pt") == ("error", "42804", "18")
 
 
-@pytest.mark.backlog("RP-1843")
+@pytest.mark.backlog_fixed("RP-1843")
 @pytest.mark.parametrize(
     ("query", "position"),
     [
@@ -132,7 +132,7 @@ def test_a_case_when_condition_that_is_not_boolean_is_refused(dsn: str) -> None:
 )
 def test_integer_equals_text_is_an_undefined_operator(query: str, position: str, dsn: str) -> None:
     """PostgreSQL has no `integer = text` operator: each is 42883
-    ("operator does not exist: integer = text") at the operator. Here the
-    row comparison is 0A000, the IN list casts the text to integer (22P02),
-    and `= ANY` compares and returns no row."""
+    ("operator does not exist: integer = text") at the operator. The row
+    comparison was 0A000 here, the IN list cast the text to integer
+    (22P02), and `= ANY` compared and returned no row."""
     assert _answer(dsn, query) == ("error", "42883", position)

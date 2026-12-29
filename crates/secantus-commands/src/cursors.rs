@@ -33,16 +33,12 @@ use crate::{
 pub const DEFAULT_IDLE_TTL_SECONDS: f64 = 600.0;
 /// Idle TTL for tailable / change-stream cursors (legitimately idle longer).
 pub const TAILABLE_IDLE_TTL_SECONDS: f64 = 1800.0;
-/// Hard cap on simultaneous live cursors (OOM guard against cursor floods).
-pub const DEFAULT_MAX_CURSORS: usize = 10_000;
 
 /// A cursor-registry failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CursorError {
     /// No live cursor with this id (expired, killed, or never existed).
     NotFound(i64),
-    /// `register` would exceed `max_cursors`.
-    LimitExceeded(usize),
     /// Could not mint a unique id within the attempt budget (astronomically
     /// unlikely; surfaced rather than panicked).
     MintFailed,
@@ -607,6 +603,7 @@ pub(crate) fn note_reply(request: &Document, reply: &Document, ctx: &crate::Comm
 /// only that transaction, read the cursor on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorOwner {
+    /// The session's key (`session::session_key`).
     pub lsid: Vec<u8>,
     pub txn_number: Option<i64>,
 }
@@ -741,7 +738,6 @@ pub struct CursorRegistry {
     /// while the server runs.
     idle_ttl_seconds: std::sync::atomic::AtomicU64,
     tailable_idle_ttl_seconds: f64,
-    max_cursors: usize,
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
 }
 
@@ -759,7 +755,6 @@ impl CursorRegistry {
             Box::new(move || base.elapsed().as_secs_f64()),
             DEFAULT_IDLE_TTL_SECONDS,
             TAILABLE_IDLE_TTL_SECONDS,
-            DEFAULT_MAX_CURSORS,
         )
     }
 
@@ -768,7 +763,6 @@ impl CursorRegistry {
         clock: Box<dyn Fn() -> f64 + Send + Sync>,
         idle_ttl_seconds: f64,
         tailable_idle_ttl_seconds: f64,
-        max_cursors: usize,
     ) -> Self {
         CursorRegistry {
             inner: Mutex::new(Inner {
@@ -777,7 +771,6 @@ impl CursorRegistry {
             }),
             idle_ttl_seconds: std::sync::atomic::AtomicU64::new(idle_ttl_seconds.to_bits()),
             tailable_idle_ttl_seconds,
-            max_cursors,
             clock,
         }
     }
@@ -797,9 +790,6 @@ impl CursorRegistry {
     ) -> Result<i64, CursorError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.prune_locked(&mut inner);
-        if inner.cursors.len() >= self.max_cursors {
-            return Err(CursorError::LimitExceeded(self.max_cursors));
-        }
         let id = mint_id(&inner.cursors, false)?;
         let now = (self.clock)();
         inner.cursors.insert(
@@ -850,9 +840,6 @@ impl CursorRegistry {
     ) -> Result<i64, CursorError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.prune_locked(&mut inner);
-        if inner.cursors.len() >= self.max_cursors {
-            return Err(CursorError::LimitExceeded(self.max_cursors));
-        }
         let id = mint_id(&inner.cursors, true)?;
         let now = (self.clock)();
         inner.cursors.insert(
@@ -1347,20 +1334,16 @@ impl CursorRegistry {
             .retain(|_, e| e.owner.as_ref().is_none_or(|o| o.lsid != lsid));
     }
 
-    /// The sessions that have a cursor open, each once, with the `uid` of
-    /// the user who opened it: what the logical session cache refreshes as
-    /// in use.
-    pub fn sessions(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+    /// The keys of the sessions that have a cursor open, each once: what
+    /// the logical session cache looks up as in use.
+    pub fn sessions(&self) -> Vec<Vec<u8>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for e in inner.cursors.values() {
-            if let Some(owner) = &e.owner {
-                if !out.iter().any(|(id, _)| *id == owner.lsid) {
-                    out.push((owner.lsid.clone(), crate::session::user_digest(&e.users)));
-                }
-            }
-        }
-        out
+        let keys: std::collections::BTreeSet<&Vec<u8>> = inner
+            .cursors
+            .values()
+            .filter_map(|e| e.owner.as_ref().map(|o| &o.lsid))
+            .collect();
+        keys.into_iter().cloned().collect()
     }
 
     /// Kill every cursor of the sessions `lsids`, returning how many: the
@@ -1378,15 +1361,16 @@ impl CursorRegistry {
         before - inner.cursors.len()
     }
 
-    /// Kill every cursor whose session `matches(lsid, owner uid)` picks
-    /// (`killAllSessionsByPattern`). The owner is the user the cursor was
-    /// opened by; a cursor outside any session is left alone.
+    /// Kill every cursor whose session `matches(id, owner uid)` picks
+    /// (`killAllSessionsByPattern`); a cursor outside any session is left
+    /// alone.
     pub fn kill_matching(&self, matches: impl Fn(&[u8], &[u8]) -> bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.cursors.retain(|_, e| {
-            e.owner
-                .as_ref()
-                .is_none_or(|o| !matches(&o.lsid, &crate::session::user_digest(&e.users)))
+            e.owner.as_ref().is_none_or(|o| {
+                let (id, uid) = crate::session::key_parts(&o.lsid);
+                !matches(&id, &uid)
+            })
         });
     }
 
@@ -2545,7 +2529,7 @@ mod tests {
     #[test]
     fn idle_cursors_pruned_after_ttl() {
         let (clock, f) = manual_clock();
-        let reg = CursorRegistry::with_clock(f, 100.0, 200.0, 10_000);
+        let reg = CursorRegistry::with_clock(f, 100.0, 200.0);
         let id = reg.register("t.c", vec![enc(&doc! {"_id": 1})]).unwrap();
         // Advance past the TTL; the next operation prunes it.
         *clock.lock().unwrap_or_else(|e| e.into_inner()) = 1000.0;
@@ -2553,17 +2537,6 @@ mod tests {
         assert_eq!(
             reg.next_batch(id, 1, usize::MAX),
             Err(CursorError::NotFound(id))
-        );
-    }
-
-    #[test]
-    fn limit_exceeded() {
-        let reg = CursorRegistry::with_clock(Box::new(|| 0.0), 600.0, 1800.0, 2);
-        reg.register("t.c", vec![]).unwrap();
-        reg.register("t.c", vec![]).unwrap();
-        assert_eq!(
-            reg.register("t.c", vec![]),
-            Err(CursorError::LimitExceeded(2))
         );
     }
 

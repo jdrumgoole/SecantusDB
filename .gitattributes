@@ -9,3 +9,8 @@ crates/** text=auto eol=lf
 # Embedded by secantus-pgplan from outside the crates.
 tests/data/english_stems.txt text eol=lf
 crates/pgo/*.tar.gz binary
+# Shell scripts a Windows release job runs with Git Bash
+# (`scripts/build_pg_release.sh`, from release-pg-binaries.yml): a checkout
+# under core.autocrlf, the hosted Windows runner's default, gives them "\r\n",
+# and bash then reads `set -euo pipefail\r` as an invalid option.
+scripts/*.sh text eol=lf

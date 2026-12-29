@@ -95,8 +95,43 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 def _record(rec: dict) -> None:
     """Add `rec` to the report `tools/backlog.py verify` reads, if it asked."""
     if path := os.environ.get("SECANTUS_BACKLOG_REPORT"):
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+        _append(path, (json.dumps(rec) + "\n").encode("utf-8"))
+
+
+def _append(path: str, line: bytes) -> None:
+    """Add `line` to the file at `path`, whole, whatever other processes
+    are adding: every xdist worker writes its records to the one report.
+
+    POSIX makes one `write` to an `O_APPEND` file atomic. Windows does not:
+    its C runtime seeks to the end and then writes, so two workers that
+    seek together write over each other, and a record is lost or two are
+    run into one unreadable line (four processes adding 3,000 records each
+    left 9,877 of the 12,000, with 1,055 unreadable lines; on the Windows
+    CI runner, one test's record of 351, which verify rightly called
+    INCOMPLETE, 2026-12-25). There the append is made under a lock on the
+    file's first byte."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0))
+    try:
+        if sys.platform != "win32":
+            os.write(fd, line)
+            return
+        import msvcrt
+
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.0005)
+        try:
+            os.lseek(fd, 0, os.SEEK_END)
+            os.write(fd, line)
+        finally:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:

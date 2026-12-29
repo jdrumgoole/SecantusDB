@@ -423,6 +423,19 @@ pub fn routine_rank(written: &str, schema: &str, bare: &str, path: &[String]) ->
     }
 }
 
+/// A relation's storage key as `(namespace, name)`, the relation's own
+/// namespace (`get_rel_namespace`): [`split_key`]'s, but a bare key naming
+/// a `pg_catalog` relation is the catalog, whose namespace is `pg_catalog`
+/// -- a `public` relation of the name is keyed `public.name` (RP-1657,
+/// RP-2007).
+pub fn relation_namespace(key: &str) -> (String, String) {
+    let (schema, bare) = split_key(key);
+    if key == bare && public_shadows_catalog(&bare) {
+        return ("pg_catalog".to_string(), bare);
+    }
+    (schema, bare)
+}
+
 /// Split a catalog key into `(schema, name)`: `schema.name` when the prefix
 /// is a user schema, `pg_catalog` or `information_schema`, else `public`.
 pub fn split_key(key: &str) -> (String, String) {
@@ -524,7 +537,10 @@ pub fn visible_name(stored: &str) -> String {
     // A `public` relation a `pg_catalog` one's name hides (RP-1657).
     let hidden =
         schema == "public" && public_shadows_catalog(bare) && resolve_unqualified(bare) != stored;
-    if !hidden && (schema == "pg_catalog" || search_path().contains(&schema)) {
+    // The session's temp schema is searched first, written on the path
+    // or not (`recomputeNamespacePath`), so its relations are visible.
+    let own_temp = temp_schema().is_some_and(|t| t == schema);
+    if !hidden && (schema == "pg_catalog" || own_temp || search_path().contains(&schema)) {
         bare.to_string()
     } else {
         format!("{schema}.{bare}")
@@ -883,7 +899,8 @@ pub fn relation_visible_name(key: &str) -> String {
         Some((s, b)) => (s, b),
         None => ("public", key),
     };
-    if resolve_unqualified(bare) == key {
+    // The session's temp schema is searched first: all of it is visible.
+    if resolve_unqualified(bare) == key || temp_schema().is_some_and(|t| t == schema) {
         bare.to_string()
     } else {
         format!("{schema}.{bare}")
@@ -2125,7 +2142,9 @@ pub fn qualify(node: &mut N) -> Result<()> {
         }
         N::ViewStmt(v) => {
             if let Some(r) = v.view.as_mut() {
-                qualify_target(r)?;
+                // `DefineView` checks the namespace with no parse state, so
+                // its errors carry no position.
+                qualify_target(r).inspect_err(|_| crate::set_error_unpositioned())?;
                 target = Some(r as *const _);
             }
         }

@@ -1584,7 +1584,10 @@ pub(crate) fn pull_up_join_sides(query: &mut N, lookup: &dyn Fn(&str) -> Option<
     let N::SelectStmt(s) = query else {
         return;
     };
-    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 {
+    // No FROM item, no side to pull up. Said before the statement is
+    // copied: the copy of a 400,000-item list is a stretch no cancel can
+    // interrupt (RP-303).
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 || s.from_clause.is_empty() {
         return;
     }
     let pull_up = |from: &SelectStmt| {

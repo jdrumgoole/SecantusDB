@@ -148,8 +148,9 @@ def full() -> None:
             assert row == (2,), row
             print("PostgreSQL server OK:", server.dsn)
     else:
-        # Only the Windows wheel lacks it (no secantusd-pg release has a
-        # Windows archive yet), and there it must say so by name.
+        # Only a Windows wheel may lack it (a secantusd-pg release up to
+        # 0.1.0-beta.21 has no Windows archive), and there it must say so
+        # by name.
         assert sys.platform == "win32", "this wheel carries no secantusd-pg"
         try:
             PostgresServer().start()

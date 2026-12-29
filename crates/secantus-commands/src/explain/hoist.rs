@@ -1686,15 +1686,19 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             // A `$match` moves ahead of what it can pass wherever that
             // stands, behind any stage (measured 8.2.11, RM-1073:
             // `[$sample, $unwind, $sort, $match]` lists `$sample`, `$match`,
-            // `$sort`, `$unwind`); a `$skip` only within the leading run.
-            let led = out[..at].iter().all(leading);
+            // `$sort`, `$unwind`); a `$skip` only within the leading run,
+            // which is read for nothing else: a pipeline may have 1,000
+            // stages.
             // A `$sort` right behind an `$unwind` once a `$match` between
             // them has moved ([`sorts_move_ahead`]).
             if sort_passes_unwind(&out, at) {
                 out.swap(at - 1, at);
                 continue 'again;
             }
-            if led && is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) {
+            if is_skip(&out[at])
+                && transforms_one_by_one(&out[at - 1])
+                && out[..at].iter().all(leading)
+            {
                 out.swap(at - 1, at);
                 continue 'again;
             }
@@ -1806,7 +1810,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     // what `[$sort, {$limit: 4}, $project, {$skip: 2}]` does).
     let mut at = 1;
     while at < out.len() {
-        if out[..at].iter().all(leading) && is_skip(&out[at]) && transforms_one_by_one(&out[at - 1])
+        if is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) && out[..at].iter().all(leading)
         {
             out.swap(at - 1, at);
             at = (at - 1).max(1);
@@ -1823,13 +1827,13 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     merge_exclusions(&mut out);
     let mut at = 1;
     while at < out.len() {
-        let first = out[..at].iter().position(|s| plain_exclusion(s).is_some());
+        let first = || out[..at].iter().position(|s| plain_exclusion(s).is_some());
         let moves = paging(&out[at])
             && out[at..]
                 .iter()
                 .find(|s| !paging(s))
                 .is_some_and(|s| plain_exclusion(s).is_some())
-            && first.is_some_and(|first| {
+            && first().is_some_and(|first| {
                 front(&out[..first])
                     && !out[..first].iter().any(limit_passes)
                     && out[first..at].iter().all(|s| plain_exclusion(s).is_some())

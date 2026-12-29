@@ -296,21 +296,35 @@ def test_an_ungrouped_column_of_a_join_is_named_by_its_relation(query: str, pg: 
     )
 
 
-@pytest.mark.backlog("RP-1687")
+@pytest.mark.backlog_fixed("RP-1687")
 def test_a_joins_condition_is_analysed(pg: Any) -> None:
     """PostgreSQL 15.20 (a private cluster) refuses each of these;
-    `secantusd-pg` returns every row of the outer side (RP-1687)."""
+    `secantusd-pg` returned every row of the outer side (RP-1687). A
+    WHERE's reference to a column a FROM subquery does not output, and one
+    to a name its alias list replaced, were answered too."""
     _rp1106_tables(pg)
     answers = [
         pg_answer(pg, "select e.b from rp1106e e left join " + join)
         for join in (
             "(select distinct a from rp1106k) s on s.nosuch = e.a",
             "rp1106k k on k.a",
+            "(select a from rp1106k) s on s.a = e.a where s.nosuch = 1",
+            "(select a as z, b from rp1106k) s(y) on s.a = e.a",
         )
     ]
     answers.append(pg_answer(pg, "select e.b from rp1106e e natural left join (select 'x' as a) s"))
     assert answers == [
         ("err", "42703", "column s.nosuch does not exist"),
         ("err", "42804", "argument of JOIN/ON must be type boolean, not type integer"),
+        ("err", "42703", "column s.nosuch does not exist"),
+        ("err", "42703", "column s.a does not exist"),
         ("err", "42804", "JOIN/USING types integer and text cannot be matched"),
     ]
+    # What PostgreSQL accepts still runs.
+    assert pg_answer(
+        pg, "select e.b from rp1106e e join (select a as z, b from rp1106k) s(y) on s.y = e.a"
+    ) == ("ok", [("x",), ("y",)])
+    assert pg_answer(pg, "select e.b from rp1106e e natural join (select 1.5 as a) s") == (
+        "ok",
+        [],
+    )

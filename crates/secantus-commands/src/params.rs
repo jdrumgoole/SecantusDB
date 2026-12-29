@@ -243,6 +243,9 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // without waiting a minute.
     ("ttlMonitorEnabled", ParamKind::Bool),
     ("ttlMonitorSleepSecs", ParamKind::PositiveInt),
+    // Whether the primary's noop writer writes (RM-700); its interval is
+    // startup only.
+    (WRITE_PERIODIC_NOOPS, ParamKind::Bool),
     // The two registries' limits: `cursorTimeoutMillis` for an idle cursor,
     // `transactionLifetimeLimitSeconds` for an idle transaction. Each is
     // changed in the registry as well as stored here.
@@ -409,7 +412,7 @@ const MAX_LOG_LEVEL: i32 = 5;
 
 /// When a session was last used, and whose it is (the SHA-256 of
 /// `user@db`).
-pub type SessionUse = (bson::DateTime, Vec<u8>);
+pub type SessionUse = bson::DateTime;
 
 /// Server-wide store for the settable parameters' current values.
 ///
@@ -522,11 +525,10 @@ impl ServerParams {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A command came in the session `id`, run by the user whose digest is
-    /// `uid`.
-    pub fn note_session(&self, id: &[u8], uid: Vec<u8>) {
+    /// A command came in the session kept under `key` (`session::session_key`).
+    pub fn note_session(&self, key: &[u8]) {
         if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.insert(id.to_vec(), (bson::DateTime::now(), uid));
+            sessions.insert(key.to_vec(), bson::DateTime::now());
         }
     }
 
@@ -538,7 +540,10 @@ impl ServerParams {
             |sessions| {
                 sessions
                     .iter()
-                    .map(|(id, (used, uid))| (id.clone(), *used, uid.clone()))
+                    .map(|(key, used)| {
+                        let (id, uid) = crate::session::key_parts(key);
+                        (id, *used, uid)
+                    })
                     .collect()
             },
         )
@@ -553,11 +558,11 @@ impl ServerParams {
             .unwrap_or_default()
     }
 
-    /// Forget the sessions `ids` (`endSessions`).
-    pub fn forget_sessions(&self, ids: &[Vec<u8>]) {
+    /// Forget the sessions kept under `keys` (`endSessions`).
+    pub fn forget_sessions(&self, keys: &[Vec<u8>]) {
         if let Ok(mut sessions) = self.sessions.lock() {
-            for id in ids {
-                sessions.remove(id);
+            for key in keys {
+                sessions.remove(key);
             }
         }
     }
@@ -896,7 +901,15 @@ const STARTUP: &[(&str, bool)] = &[
     ("disableLogicalSessionCacheRefresh", true),
     ("localLogicalSessionTimeoutMinutes", false),
     ("logicalSessionRefreshMillis", false),
+    (WRITE_PERIODIC_NOOPS, true),
 ];
+
+/// Whether the primary's noop writer writes its `periodic noop` entries
+/// (mongod's `writePeriodicNoops`, default on, RM-700).
+pub const WRITE_PERIODIC_NOOPS: &str = "writePeriodicNoops";
+/// How often, in seconds, the primary's noop writer looks at the oplog:
+/// mongod's `periodicNoopIntervalSecs`, 1 to 10, default 10, startup only.
+pub const PERIODIC_NOOP_INTERVAL: &str = "periodicNoopIntervalSecs";
 
 /// Parse one `--setParameter name=value`, refusing as mongod 8.2.11 refuses
 /// at startup (measured 2026-10-27): a name it does not know is `Unknown
@@ -938,6 +951,21 @@ pub fn parse_startup_parameter(
         if n < 2 {
             return Err(bad(&format!(
                 "Invalid value for parameter {name}: {n} is not greater than or equal to 2"
+            )));
+        }
+        return Ok((name.to_string(), Bson::Int32(n)));
+    }
+    if name == PERIODIC_NOOP_INTERVAL {
+        // An int above 0 and at most 10 (mongod 8.2.11, 2026-12-28).
+        let n: i32 = startup_integer(value).map_err(bad)?;
+        if n <= 0 {
+            return Err(bad(&format!(
+                "Invalid value for parameter {name}: {n} is not greater than 0"
+            )));
+        }
+        if n > 10 {
+            return Err(bad(&format!(
+                "Invalid value for parameter {name}: {n} is not less than or equal to 10"
             )));
         }
         return Ok((name.to_string(), Bson::Int32(n)));

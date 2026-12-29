@@ -610,6 +610,34 @@ fn immutable_call_of_constants(f: &pg_query::protobuf::FuncCall) -> bool {
         })
 }
 
+/// The Const an operator tree over constants folds to
+/// ([`crate::int_fold::folded_const_op`]), as a literal cast to its
+/// result type (`'v1'::text`, `'3.0'::numeric`); a boolean as
+/// [`const_node`]. `None` where the tree does not fold or its type is not
+/// resolved.
+fn folded_operator_const(n: &pg_query::protobuf::Node) -> Option<pg_query::protobuf::Node> {
+    let v = crate::int_fold::folded_const_op(n)?;
+    let t = crate::ruleutils::constant_expr_type(n)?;
+    if let Bson::Boolean(b) = v {
+        return Some(const_node(if b {
+            ConstQual::True
+        } else {
+            ConstQual::False
+        }));
+    }
+    let text = match &v {
+        Bson::String(s) => s.clone(),
+        v => crate::typeout::iso_output_text(v, &t),
+    };
+    Some(pg_query::protobuf::Node {
+        node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+            arg: Some(Box::new(text_const(text))),
+            type_name: Some(crate::type_name_node(&t)),
+            location: -1,
+        }))),
+    })
+}
+
 fn int_const(v: i32) -> pg_query::protobuf::Node {
     pg_query::protobuf::Node {
         node: Some(N::AConst(pg_query::protobuf::AConst {
@@ -639,8 +667,22 @@ fn non_null_literal(n: &pg_query::protobuf::Node) -> bool {
 /// its boolean. True when anything changed.
 pub(crate) fn fold_calls(n: &mut pg_query::protobuf::Node) -> Result<bool> {
     use pg_query::protobuf::a_const::Val;
-    let mut changed = false;
+    let mut changed = inline_sql_calls(n, &mut Vec::new())?;
     walk_expr(n, &mut |x| {
+        // `simplify_function` of an operator: an immutable operator of the
+        // folded types over constants is run, and its result is the
+        // constant (`1.5 * 2` is `3.0`, `'v' || '1'` is `'v1'::text`,
+        // RP-1937). Integer arithmetic keeps its own fold (`int_fold`,
+        // RP-1391).
+        if matches!(x.node.as_ref(), Some(N::AExpr(_)))
+            && crate::int_fold::folded_int_op(x).is_none()
+        {
+            if let Some(folded) = folded_operator_const(x) {
+                *x = folded;
+                changed = true;
+                return Ok(());
+            }
+        }
         match x.node.as_mut() {
             Some(N::CoalesceExpr(c)) => {
                 let mut kept = Vec::new();
@@ -759,6 +801,85 @@ pub(crate) fn fold_calls(n: &mut pg_query::protobuf::Node) -> Result<bool> {
     Ok(changed)
 }
 
+/// `inline_function` throughout `n`: each call of a `LANGUAGE sql`
+/// function whose body is one expression is that body over the call's
+/// arguments (`nonnullable::inline_call`), its own calls inlined in turn
+/// with the function among `active`, so a recursive one is inlined once.
+/// The arguments are inlined first, as `simplify_function` simplifies them
+/// before it inlines. True when anything was inlined.
+fn inline_sql_calls(n: &mut pg_query::protobuf::Node, active: &mut Vec<String>) -> Result<bool> {
+    // Each inlined call is first a placeholder, replaced once the walk is
+    // done: the walk would otherwise descend into the body it put there
+    // and inline a call `active` had kept.
+    const MARK: &str = "\0inlined";
+    let mut bodies: Vec<pg_query::protobuf::Node> = Vec::new();
+    walk_expr(n, &mut |x| {
+        let Some(N::FuncCall(f)) = x.node.as_ref() else {
+            return Ok(());
+        };
+        let plain = f.over.is_none()
+            && f.agg_filter.is_none()
+            && f.agg_order.is_empty()
+            && !f.agg_star
+            && !f.agg_distinct;
+        let Some(name) = crate::func_name(f).filter(|_| plain) else {
+            return Ok(());
+        };
+        if crate::correlated::user_function_for(&name, &f.args)
+            .is_none_or(|u| u.inline_body.is_none())
+        {
+            return Ok(());
+        }
+        let mut call = f.clone();
+        for a in &mut call.args {
+            inline_sql_calls(a, active)?;
+        }
+        // One not inlined has its arguments inlined as the walk reaches them.
+        let Some((key, mut body)) = crate::nonnullable::inline_call(&name, &call, active) else {
+            return Ok(());
+        };
+        active.push(key);
+        let inner = inline_sql_calls(&mut body, active);
+        active.pop();
+        inner?;
+        *x = pg_query::protobuf::Node {
+            node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![pg_query::protobuf::Node {
+                    node: Some(N::String(pg_query::protobuf::String {
+                        sval: format!("{MARK}{}", bodies.len()),
+                    })),
+                }],
+                location: -1,
+            })),
+        };
+        bodies.push(body);
+        Ok(())
+    })?;
+    if bodies.is_empty() {
+        return Ok(false);
+    }
+    walk_expr(n, &mut |x| {
+        let Some(N::ColumnRef(c)) = x.node.as_ref() else {
+            return Ok(());
+        };
+        let index = match c.fields.as_slice() {
+            [f] => match f.node.as_ref() {
+                Some(N::String(s)) => s
+                    .sval
+                    .strip_prefix(MARK)
+                    .and_then(|i| i.parse::<usize>().ok()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(body) = index.and_then(|i| bodies.get(i)) {
+            *x = body.clone();
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
 /// Fold [`fold_calls`] into every JOIN's ON condition under `n`.
 fn fold_join_quals(n: &mut pg_query::protobuf::Node) -> Result<()> {
     if let Some(N::JoinExpr(j)) = n.node.as_mut() {
@@ -852,6 +973,173 @@ pub(crate) fn simplify_statement(
             false
         }
     })
+}
+
+/// The types whose `=` is strict and mergejoinable (in a btree opfamily),
+/// the only ones `process_equivalence` turns `x = x` into `x IS NOT NULL`
+/// for. `box`, `xid`, `json` and the other geometric types are not.
+const MERGEJOINABLE_EQ_TYPES: &[&str] = &[
+    "int2",
+    "int4",
+    "int8",
+    "float4",
+    "float8",
+    "numeric",
+    "text",
+    "varchar",
+    "bpchar",
+    "name",
+    "bool",
+    "char",
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "uuid",
+    "bytea",
+    "oid",
+    "inet",
+    "cidr",
+    "macaddr",
+    "macaddr8",
+    "money",
+    "bit",
+    "varbit",
+    "jsonb",
+    "tid",
+    "pg_lsn",
+];
+
+/// A column reference's fields, location aside.
+fn column_fields(n: &pg_query::protobuf::Node) -> Option<Vec<String>> {
+    let Some(N::ColumnRef(c)) = n.node.as_ref() else {
+        return None;
+    };
+    c.fields
+        .iter()
+        .map(|f| match f.node.as_ref() {
+            Some(N::String(s)) => Some(s.sval.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The type of a column a WHERE names, among the statement's tables: `None`
+/// when no table, or more than one, answers it.
+fn column_type(
+    fields: &[String],
+    rels: &[(String, String)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<String> {
+    let (qual, col) = match fields {
+        [c] => (None, c),
+        [t, c] => (Some(t), c),
+        _ => return None,
+    };
+    let mut found = None;
+    for (alias, rel) in rels {
+        if qual.is_some_and(|q| q != alias) {
+            continue;
+        }
+        if let Some(c) = lookup(rel).and_then(|t| t.column(col).map(|c| c.pg_type.clone())) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(c);
+        }
+    }
+    found
+}
+
+fn range_vars(n: &pg_query::protobuf::Node, out: &mut Vec<(String, String)>) {
+    match n.node.as_ref() {
+        Some(N::RangeVar(rv)) => out.push((
+            rv.alias
+                .as_ref()
+                .map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone()),
+            rv.relname.clone(),
+        )),
+        Some(N::JoinExpr(j)) => {
+            j.larg
+                .as_deref()
+                .into_iter()
+                .for_each(|l| range_vars(l, out));
+            j.rarg
+                .as_deref()
+                .into_iter()
+                .for_each(|r| range_vars(r, out));
+        }
+        _ => {}
+    }
+}
+
+/// `x = x` as `x IS NOT NULL`, when it is one of the WHERE's top-level
+/// conjuncts (RP-1632). PostgreSQL's `process_equivalence` finds a strict,
+/// mergejoinable equality of one expression with itself and replaces it
+/// with a null test, once for each time it is written.
+fn self_equality_null_test(
+    n: &pg_query::protobuf::Node,
+    rels: &[(String, String)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> Option<pg_query::protobuf::Node> {
+    let Some(N::AExpr(e)) = n.node.as_ref() else {
+        return None;
+    };
+    if e.kind != AExprKind::AexprOp as i32 || e.name.len() != 1 {
+        return None;
+    }
+    if !matches!(e.name[0].node.as_ref(), Some(N::String(s)) if s.sval == "=") {
+        return None;
+    }
+    let l = e.lexpr.as_deref()?;
+    let fields = column_fields(l)?;
+    if column_fields(e.rexpr.as_deref()?)? != fields {
+        return None;
+    }
+    let ty = column_type(&fields, rels, lookup)?;
+    if !MERGEJOINABLE_EQ_TYPES.contains(&ty.as_str()) {
+        return None;
+    }
+    Some(pg_query::protobuf::Node {
+        node: Some(N::NullTest(Box::new(pg_query::protobuf::NullTest {
+            xpr: None,
+            arg: Some(Box::new(l.clone())),
+            nulltesttype: pg_query::protobuf::NullTestType::IsNotNull as i32,
+            argisrow: false,
+            location: e.location,
+        }))),
+    })
+}
+
+/// Rewrite a SELECT's WHERE conjuncts `x = x` to `x IS NOT NULL`
+/// ([`self_equality_null_test`]).
+pub(crate) fn self_equalities(query: &mut N, lookup: &dyn Fn(&str) -> Option<TableDef>) {
+    let N::SelectStmt(s) = query else {
+        return;
+    };
+    if s.op != pg_query::protobuf::SetOperation::SetopNone as i32 {
+        return;
+    }
+    let mut rels = Vec::new();
+    for f in &s.from_clause {
+        range_vars(f, &mut rels);
+    }
+    let Some(w) = s.where_clause.as_deref_mut() else {
+        return;
+    };
+    let rewrite = |n: &mut pg_query::protobuf::Node| {
+        if let Some(t) = self_equality_null_test(n, &rels, lookup) {
+            *n = t;
+        }
+    };
+    match w.node.as_mut() {
+        Some(N::BoolExpr(b)) if b.boolop == pg_query::protobuf::BoolExprType::AndExpr as i32 => {
+            b.args.iter_mut().for_each(rewrite);
+        }
+        _ => rewrite(w),
+    }
 }
 
 #[cfg(test)]

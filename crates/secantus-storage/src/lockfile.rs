@@ -37,6 +37,8 @@ pub(crate) struct LockFile {
     file: File,
     path: String,
     clean: AtomicBool,
+    /// The process that took it.
+    pid: u32,
 }
 
 impl LockFile {
@@ -85,6 +87,7 @@ impl LockFile {
                 file,
                 path: shown,
                 clean: AtomicBool::new(false),
+                pid: std::process::id(),
             },
             record,
         ))
@@ -98,17 +101,30 @@ impl LockFile {
 
 impl Drop for LockFile {
     /// mongod's `clearPidAndUnlock`: empty the file, synced, so the next start
-    /// reads a clean shutdown; the lock goes with the handle. After an unclean
-    /// close the process id stays, and the next start warns of it. A failure
+    /// reads a clean shutdown, and unlock it. After an unclean close the
+    /// process id stays, and the next start warns of it. A failure
     /// to empty it can only be reported here: the next start will call the
     /// shutdown unclean, which is the safe reading.
+    ///
+    /// Closing the file is not enough to unlock it: a process this one is
+    /// starting shares the lock from its fork until its exec, and a store
+    /// reopened just then was refused as in use. A forked copy of this
+    /// value must do neither, since the lock is still its parent's.
     fn drop(&mut self) {
-        if !self.clean.load(Ordering::Acquire) {
+        if std::process::id() != self.pid {
             return;
         }
-        if let Err(e) = self.file.set_len(0).and_then(|()| self.file.sync_all()) {
+        if self.clean.load(Ordering::Acquire) {
+            if let Err(e) = self.file.set_len(0).and_then(|()| self.file.sync_all()) {
+                eprintln!(
+                    "secantus-storage: emptying the lock file {} failed: {e}",
+                    self.path
+                );
+            }
+        }
+        if let Err(e) = self.file.unlock() {
             eprintln!(
-                "secantus-storage: emptying the lock file {} failed: {e}",
+                "secantus-storage: unlocking the lock file {} failed: {e}",
                 self.path
             );
         }
@@ -152,6 +168,19 @@ mod tests {
         drop(lock); // never marked clean
         let (_again, record) = LockFile::acquire(h, "mongod.lock").unwrap();
         assert!(record.unclean);
+    }
+
+    /// A duplicate of the handle is what a forked child holds until it execs.
+    #[test]
+    fn a_copy_in_a_child_process_does_not_keep_it_locked() {
+        let dir = home();
+        let h = dir.path().to_str().unwrap();
+        let (lock, _) = LockFile::acquire(h, "mongod.lock").unwrap();
+        let _childs = lock.file.try_clone().unwrap();
+        lock.mark_clean();
+        drop(lock);
+        let (_again, record) = LockFile::acquire(h, "mongod.lock").unwrap();
+        assert!(!record.unclean);
     }
 
     #[test]

@@ -247,3 +247,18 @@ and `query/plan_yield_policy.cpp` at tag `r8.2.11`:
 - Slice 4: audited, nothing more to convert (see the backlog entry).
 - Still open: the scan's end after a yield (`explain/stream.rs`, the planner
   session's) and the single-document write's paged scan.
+
+### Progress, last PR (2026-12-29): single-document writes; the plan is done
+
+- A write's read (`Stream`, `explain/stream.rs`) offers a yield before each
+  work, for one document as for many. The store writes only the row that read
+  chose, on a transaction of its own; it no longer scans again under the lock.
+  A row that no longer matches: an unsorted write reads on, a sorted one
+  selects again (`write_selected`, `explain/order.rs`).
+- A read holding documents its write has yet to take stops before it yields
+  (`Cx::holding`): mongod's update stage writes each before the work that
+  finds the next. A batched delete does not, since mongod stages those.
+- After a yield the plan is checked: its collection dropped or renamed, or an
+  index it reads dropped, ends it with 175 and mongod's message.
+- `findAndModify` returns the document as it was when written, not as read.
+- A write in a user transaction holds `IX` too, for its statement.

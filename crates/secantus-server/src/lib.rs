@@ -38,6 +38,7 @@ pub use transport::{UnixSocketError, UnixSocketOptions};
 
 use bson::{doc, Bson, Document};
 use secantus_commands::logbuf::{LogBuffer, LogEntry};
+use secantus_commands::supervise::supervise;
 use secantus_commands::{
     dispatch, CommandContext, ConnectionAuth, ConnectionKiller, CursorRegistry, PendingBatch,
     Storage,
@@ -385,7 +386,9 @@ impl RunningServer {
         self.shared.server_params.wake();
         self.shared.accept_wake.wake();
         if let Some(handle) = self.accept.take() {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!("the accept loop panicked");
+            }
         }
         // Nothing listens now: the Unix socket's file goes, as mongod's does.
         drop(
@@ -440,22 +443,41 @@ impl Active {
 /// `stop` wakes it at once.
 #[derive(Default)]
 struct Naps {
-    over: Mutex<bool>,
+    state: Mutex<NapState>,
     wake: Condvar,
 }
 
+#[derive(Default)]
+struct NapState {
+    over: bool,
+    /// How often the sleepers were told to look at their periods again.
+    looks: u64,
+}
+
 impl Naps {
-    /// Sleep `time`, or until the server stops.
-    fn nap(&self, time: Duration) {
-        let over = self.over.lock().unwrap_or_else(|e| e.into_inner());
+    fn looks(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).looks
+    }
+
+    /// Sleep `time`, or until the server stops or [`Naps::look`]. `looks` is
+    /// what [`Naps::looks`] said before the period was read, so a change
+    /// between the two ends the sleep at once.
+    fn nap(&self, time: Duration, looks: u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
             .wake
-            .wait_timeout_while(over, time, |over| !*over)
+            .wait_timeout_while(state, time, |s| !s.over && s.looks == looks)
             .unwrap_or_else(|e| e.into_inner());
     }
 
+    /// A period may have changed: each sleeper reads its own again.
+    fn look(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).looks += 1;
+        self.wake.notify_all();
+    }
+
     fn end(&self) {
-        *self.over.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).over = true;
         self.wake.notify_all();
     }
 }
@@ -918,14 +940,17 @@ pub fn bind(
     let ftdc_guard = ConnGuard::new(shared.active.clone());
     let ftdc_shared = shared.clone();
     thread::spawn(move || {
-        ftdc_loop(ftdc_shared);
+        supervise("FTDC", || ftdc_loop(&ftdc_shared));
+        drop(ftdc_shared);
         drop(ftdc_guard);
     });
 
     let step = Instant::now();
     let accept_shared = shared.clone();
     start_periodic_jobs(&shared);
-    let accept = thread::spawn(move || accept_loop(listeners, accept_shared));
+    let accept = thread::spawn(move || {
+        supervise("accept", || accept_loop(&listeners, &accept_shared));
+    });
     times.start_up_transport_layer = step.elapsed();
     // mongod ends its start with a summary of each step's time (RM-305).
     times.total = start_of_start.elapsed();
@@ -1133,7 +1158,7 @@ fn step_up_collections(
 /// are read on every wake, and a change wakes it: a changed period moves the next sample to its
 /// own next boundary, and while sampling is off the boundaries pass with no
 /// sample taken (mongod's `FTDCController::doLoop`).
-fn ftdc_loop(shared: Arc<Shared>) {
+fn ftdc_loop(shared: &Arc<Shared>) {
     use secantus_commands::ftdc::{next_boundary, schedule};
     let now_ms = || bson::DateTime::now().timestamp_millis();
     let auth = Arc::new(Mutex::new(ConnectionAuth::new()));
@@ -1153,7 +1178,7 @@ fn ftdc_loop(shared: Arc<Shared>) {
         let now = now_ms();
         if now >= next {
             if enabled {
-                let mut ctx = make_context(0, &shared, &auth, &None);
+                let mut ctx = make_context(0, shared, &auth, &None);
                 shared.ftdc.collect(&mut ctx);
             }
             next = next_boundary(now_ms(), period);
@@ -1467,6 +1492,11 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     Ok((listeners, skipped))
 }
 
+/// A connection thread's stack: room for a document of
+/// `secantus_core::depth::MAX_BUILT` levels in a debug build. Only what a
+/// connection touches is ever resident.
+const CONNECTION_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// mongod's `PeriodicRunner` job: `run` every `period` until the server
 /// stops, on a thread of its own, so the accept loop only accepts. The
 /// period is read after each run, as `PeriodicJobAnchor::setPeriod` moves it.
@@ -1480,19 +1510,27 @@ fn spawn_periodic_job(
     // the job holds the storage until it exits.
     let guard = ConnGuard::new(shared.active.clone());
     let shared = shared.clone();
+    let job = name.to_string();
     let spawned = thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            let mut next = Instant::now() + period(&shared);
-            while !shared.stop.load(Ordering::SeqCst) {
-                let now = Instant::now();
-                if now < next {
-                    shared.naps.nap(next - now);
-                    continue;
+            supervise(&job, || {
+                // The period is read again at every look, so a parameter that
+                // changes it changes the wait already under way, as mongod's
+                // `PeriodicJob::setPeriod` does.
+                let mut last = Instant::now();
+                while !shared.stop.load(Ordering::SeqCst) {
+                    let looks = shared.naps.looks();
+                    let now = Instant::now();
+                    let next = last + period(&shared);
+                    if now < next {
+                        shared.naps.nap(next - now, looks);
+                        continue;
+                    }
+                    run(&shared);
+                    last = Instant::now();
                 }
-                run(&shared);
-                next = Instant::now() + period(&shared);
-            }
+            });
             drop(shared);
             drop(guard);
         });
@@ -1512,6 +1550,42 @@ const SEARCH_INDEX_LOG_ID: i32 = 1_000_100;
 /// `disableLogicalSessionCacheRefresh`. A failure is logged, as mongod logs
 /// it, and the next run tries again.
 fn start_periodic_jobs(shared: &Arc<Shared>) {
+    // A set member's noop writer (mongod's `NoopWriter`, RM-700): every
+    // `periodicNoopIntervalSecs` it writes `{msg: "periodic noop"}` to the
+    // oplog if nothing has moved it since the last look, so the oplog's
+    // newest time keeps up with the clock. Its first look only notes where
+    // the oplog stands (mongod's last known optime starts null), and
+    // `writePeriodicNoops: false` leaves it looking without writing.
+    if shared.config.replica_set_name.is_some() {
+        let known = std::sync::Mutex::new(0_u64);
+        spawn_periodic_job(
+            shared,
+            "NoopWriter",
+            |shared| {
+                let secs = shared
+                    .server_params
+                    .number(secantus_commands::params::PERIODIC_NOOP_INTERVAL, 10);
+                Duration::from_secs(secs.clamp(1, 10) as u64)
+            },
+            move |shared| {
+                let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                let last = shared.storage.latest_oplog_entry();
+                if last == *known
+                    && shared
+                        .server_params
+                        .flag(secantus_commands::params::WRITE_PERIODIC_NOOPS, true)
+                {
+                    if let Err(e) = shared
+                        .storage
+                        .append_oplog_note(bson::doc! { "msg": "periodic noop" })
+                    {
+                        eprintln!("the noop writer could not write a periodic noop: {e:?}");
+                    }
+                }
+                *known = shared.storage.latest_oplog_entry();
+            },
+        );
+    }
     // A transaction nobody ends is aborted when its lifetime runs out,
     // whether or not another request ever touches the registry: a writer
     // blocked on one of its documents is waiting for exactly that.
@@ -1622,7 +1696,7 @@ fn start_periodic_jobs(shared: &Arc<Shared>) {
     );
 }
 
-fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
+fn accept_loop(listeners: &[Listener], shared: &Arc<Shared>) {
     use secantus_commands::failpoints::{HANG_BEFORE_ACCEPT, HANG_DURING_ACCEPT};
     let pause = |name: &str| {
         if let Some(failpoints) = &shared.failpoints {
@@ -1691,28 +1765,35 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
                     // Detached: the thread exits on EOF or when the stop flag is set
                     // (its blocking reads use READ_POLL timeouts). `stop` waits on the
                     // count, not a JoinHandle.
-                    thread::spawn(move || {
-                        // mongod's connection-establishment rate limiter: a
-                        // connection over the rate waits its turn or is closed
-                        // unanswered (`ServerParams::admit_connection`); one
-                        // whose client goes while it waits is let go.
-                        if !conn_shared
-                            .server_params
-                            .admit_connection(stream.peer_ip(), &mut || {
-                                client_disconnected(&stream)
-                            })
-                        {
-                            refuse_unanswered(stream);
-                            drop(conn_shared);
+                    let spawned = thread::Builder::new()
+                        .stack_size(CONNECTION_STACK_BYTES)
+                        .spawn(move || {
+                            // mongod's connection-establishment rate limiter: a
+                            // connection over the rate waits its turn or is closed
+                            // unanswered (`ServerParams::admit_connection`); one
+                            // whose client goes while it waits is let go.
+                            if !conn_shared
+                                .server_params
+                                .admit_connection(stream.peer_ip(), &mut || {
+                                    client_disconnected(&stream)
+                                })
+                            {
+                                refuse_unanswered(stream);
+                                drop(conn_shared);
+                                drop(guard);
+                                return;
+                            }
+                            let _ = handle_connection(stream, conn_shared);
+                            // `conn_shared` (and every per-request storage clone) is now
+                            // dropped; only then decrement, so a zero count guarantees no
+                            // connection thread still references storage.
                             drop(guard);
-                            return;
-                        }
-                        let _ = handle_connection(stream, conn_shared);
-                        // `conn_shared` (and every per-request storage clone) is now
-                        // dropped; only then decrement, so a zero count guarantees no
-                        // connection thread still references storage.
-                        drop(guard);
-                    });
+                        });
+                    // The closure, and so the connection and its count, went
+                    // with the failed spawn: mongod closes one too.
+                    if let Err(e) = spawned {
+                        eprintln!("secantusd-mdb: cannot start a connection thread: {e}");
+                    }
                 }
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -1724,7 +1805,7 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
         // moment it arrives; this waits on their descriptors the same way,
         // waking for `stop`.
         if idle {
-            transport::wait_for_connection(&listeners, &shared.accept_wake, ACCEPT_WAIT);
+            transport::wait_for_connection(listeners, &shared.accept_wake, ACCEPT_WAIT);
         }
     }
 }
@@ -1908,6 +1989,8 @@ fn serve<S: Read + Write>(
             request_id: header.request_id,
             compressor: None,
             checksum: false,
+            op_query: false,
+            no_reply: false,
         };
         let _inflated_budget;
         let (header, body) = if header.op_code == OP_COMPRESSED {
@@ -1944,7 +2027,11 @@ fn serve<S: Read + Write>(
                 return Ok(());
             }
             req.checksum = body.first().is_some_and(|f| f & 1 != 0);
+            req.no_reply = body
+                .first()
+                .is_some_and(|f| u32::from(*f) & OP_MSG_FLAG_MORE_TO_COME != 0);
         }
+        req.op_query = header.op_code == secantus_wire::OP_QUERY;
         match secantus_wire::parse_body(header.op_code, &body) {
             Ok(Op::Msg(msg)) => {
                 let more_to_come = msg.flags & OP_MSG_FLAG_MORE_TO_COME != 0;
@@ -2372,6 +2459,11 @@ fn run_dispatch(
                 d
             });
     secantus_commands::seed_model::end(request, &reply);
+    // A periodic job's period is a server parameter, and a new one changes
+    // the wait already under way, as mongod's `PeriodicJob::setPeriod` does.
+    if request.keys().next().map(String::as_str) == Some("setParameter") {
+        shared.naps.look();
+    }
     // The slow-operation log: mongod writes one `Slow query` line for every
     // operation that ran for `slowms` or longer, at any profiling level. It is
     // the only record of WHERE a stall was -- a client sees one slow call and
@@ -2510,6 +2602,10 @@ struct Inbound {
     compressor: Option<Compressor>,
     /// The request carried an `OP_MSG` checksum, so the reply does too.
     checksum: bool,
+    /// The request was an `OP_QUERY`, answered with an `OP_REPLY`.
+    op_query: bool,
+    /// The request asked for no reply (`moreToCome`), a refusal included.
+    no_reply: bool,
 }
 
 /// Write one reply frame, compressed when the request was.
@@ -2884,8 +2980,9 @@ fn write_op_reply_flags<S: Write>(
     send_frame(stream, req, shared, &frame)
 }
 
-/// Reply to a malformed-body request with `{ok:0, code:2 BadValue}` so the
-/// connection survives (`server.py`'s `MalformedBodyError` path). The errmsg
+/// Refuse a request whose BSON cannot be read, keeping the connection: a
+/// document that is malformed or nested past mongod's limit as mongod does,
+/// anything else with `{ok:0, code:2 BadValue}` (`server.py`'s `MalformedBodyError` path). The errmsg
 /// carries "invalid BSON" to match what `tests/test_wire_malformed.py` asserts.
 fn send_bad_value<S: Write>(
     stream: &mut S,
@@ -2893,13 +2990,56 @@ fn send_bad_value<S: Write>(
     shared: &Arc<Shared>,
     err: &WireError,
 ) -> io::Result<()> {
-    let reply = doc! {
-        "ok": 0.0,
-        "errmsg": format!("invalid BSON in body: {err}"),
-        "code": 2,
-        "codeName": "BadValue",
+    // mongod says nothing to a request that asked for no reply; an answer
+    // would be read as the next request's.
+    if req.no_reply {
+        return Ok(());
+    }
+    let (code, name, message) = match err {
+        WireError::TooDeep(deep) => {
+            let id = printed_id(deep.id.as_deref());
+            (15, "Overflow", deep.message(id.as_deref()))
+        }
+        WireError::Malformed(fault) => {
+            let id = printed_id(fault.id.as_deref());
+            (22, "InvalidBSON", fault.message(id.as_deref()))
+        }
+        _ => (2, "BadValue", format!("invalid BSON in body: {err}")),
     };
-    write_op_msg(stream, req, shared, &reply, None)
+    // An `OP_QUERY` is answered in kind, whatever is wrong with it.
+    if req.op_query {
+        let refused = doc! {
+            "ok": 0.0,
+            "errmsg": format!("Client Error: bad object in message: {message}"),
+            "code": 22,
+            "codeName": "InvalidBSON",
+        };
+        return write_op_reply(stream, req, shared, &refused);
+    }
+    let refused = doc! {
+        "ok": 0.0,
+        "errmsg": message,
+        "code": code,
+        "codeName": name,
+    };
+    write_op_msg(stream, req, shared, &refused, None)
+}
+
+/// The `_id` of a document mongod refuses to read, printed as it prints a
+/// value (a UUID by name). `only`: a document of that one field.
+fn printed_id(only: Option<&[u8]>) -> Option<String> {
+    let id = only
+        .and_then(|one| secantus_commands::bsondoc::from_bytes(one).ok())
+        .and_then(|d| d.get("_id").cloned())
+        .map(|id| match &id {
+            Bson::Binary(b) if b.subtype == bson::spec::BinarySubtype::Uuid => match b.to_uuid() {
+                Ok(uuid) => format!("UUID(\"{uuid}\")"),
+                Err(_) => secantus_commands::bson_value_repr(&id),
+            },
+            _ => secantus_commands::bson_value_repr(&id),
+        });
+    // mongod escapes the value it prints.
+    id.map(|id| id.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Whether a failed read on a connection socket is only the poll ending

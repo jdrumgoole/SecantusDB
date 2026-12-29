@@ -56,6 +56,10 @@ pub struct RunningOp {
     /// Set by `killOp`; installed with `deadline` while the operation runs,
     /// so every scan's deadline poll sees it.
     killed: Arc<AtomicBool>,
+    /// Killed because its session's transaction outlived
+    /// `transactionLifetimeLimitSeconds`, which it answers with a code of
+    /// its own.
+    expired: AtomicBool,
     /// The session the operation runs on, if any: its `lsid` id and the
     /// user who owns it (`uid`), which the kill-session commands match
     /// (RM-313).
@@ -82,6 +86,9 @@ pub struct RunningOp {
     /// The yields of the thread running it, which its row's `numYields`
     /// lists as they happen.
     yields: Option<Arc<AtomicI64>>,
+    /// The write conflicts it has met, which its row lists once there are
+    /// any.
+    conflicts: Option<Arc<AtomicI64>>,
 }
 
 /// What a command's row reports of its locks: the lock manager its
@@ -320,6 +327,15 @@ impl RunningOp {
         out
     }
 
+    /// Kill the operation because the transaction it runs in expired. One
+    /// killed already keeps its reason, as mongod's `markKilled` does.
+    pub fn kill_expired(&self) {
+        if !self.killed() {
+            self.expired.store(true, Ordering::Release);
+            self.killed.store(true, Ordering::Release);
+        }
+    }
+
     /// Whether `killOp` has been sent for this operation.
     pub fn killed(&self) -> bool {
         self.killed.load(Ordering::Acquire)
@@ -424,7 +440,7 @@ impl RunningOp {
         out.insert("secs_running", Bson::Int64(elapsed.as_secs() as i64));
         out.insert("microsecs_running", Bson::Int64(elapsed.as_micros() as i64));
         out.insert("op", op);
-        out.insert("ns", ns);
+        out.insert("ns", ns.clone());
         out.insert("redacted", false);
         // A `getMore` runs its cursor's plan, made for the command that
         // opened it.
@@ -432,11 +448,20 @@ impl RunningOp {
             .and_then(|id| cursors?.listing(id))
             .and_then(|listing| listing.origin);
         let planned = origin.as_ref().unwrap_or(&command);
-        let plan = match storage {
-            Some(storage) => {
+        // An `update` or `delete` statement's row names the plan of its
+        // query and nothing else of it: no engine, no shape hash, no
+        // interrupt checks (measured 8.2.11, 2026-12-28, RM-216).
+        let statement = statement_plan_request(op, &ns, &command);
+        let plan = match (storage, &statement) {
+            (Some(storage), Some(find)) => crate::explain::summary::PlanInfo {
+                summary: crate::explain::summary::plan_info_unhashed(storage, &self.db, find)
+                    .summary,
+                ..Default::default()
+            },
+            (Some(storage), None) => {
                 crate::explain::summary::plan_info_unhashed(storage, &self.db, planned)
             }
-            None => Default::default(),
+            (None, _) => Default::default(),
         };
         out.insert("command", command.clone());
         if let Some(framework) = plan.framework {
@@ -460,6 +485,13 @@ impl RunningOp {
             block.insert("operationUsingCursorId", Bson::Int64(self.opid));
             out.insert("cursor", block);
         }
+        let conflicts = self
+            .conflicts
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Relaxed));
+        if conflicts > 0 {
+            out.insert("writeConflicts", crate::opdebug::append_number(conflicts));
+        }
         // The yields it has made so far; a thread with none counted lists
         // none made.
         let yields = self
@@ -476,7 +508,7 @@ impl RunningOp {
         {
             out.insert("delinquencyInfo", delinquency);
         }
-        if let Some(checks) = &self.checks {
+        if let Some(checks) = self.checks.as_ref().filter(|_| statement.is_none()) {
             out.insert("numInterruptChecks", checks.load(Ordering::Relaxed));
         }
         if let Some((ingress, execution)) = &self.admission {
@@ -486,7 +518,7 @@ impl RunningOp {
         }
         // mongod 8.2.11 lists it after the queues (measured 2026-12-09).
         // (a `getMore`'s row has none: measured 2026-12-13)
-        if cursor_id.is_none() {
+        if cursor_id.is_none() && statement.is_none() {
             if let Some(hash) = crate::query_shape::hash(&self.db, planned) {
                 out.insert("queryShapeHash", hash);
             }
@@ -730,6 +762,7 @@ impl OpRegistry {
                 started: Instant::now(),
             }),
             killed: Arc::new(AtomicBool::new(false)),
+            expired: AtomicBool::new(false),
             // The build's thread runs on no session: a kill of the
             // command's session interrupts the command, which aborts the
             // build with it (as `killOp` of the command does).
@@ -750,6 +783,7 @@ impl OpRegistry {
             locker: Mutex::default(),
             checks: None,
             yields: None,
+            conflicts: None,
         });
         self.ops
             .lock()
@@ -783,6 +817,7 @@ impl OpRegistry {
                 started: Instant::now(),
             }),
             killed: Arc::new(AtomicBool::new(false)),
+            expired: AtomicBool::new(false),
             session: None,
             users: Vec::new(),
             admission: None,
@@ -801,6 +836,7 @@ impl OpRegistry {
             locker: Mutex::default(),
             checks: None,
             yields: None,
+            conflicts: None,
         });
         self.ops
             .lock()
@@ -904,6 +940,58 @@ impl Drop for OpGuard {
     }
 }
 
+/// The `find` an `update` or `delete` statement's row is planned as: its
+/// query, `hint` and `collation` on its collection. `None` for any other
+/// row, and for a whole `update` / `delete` command not yet at a statement.
+fn statement_plan_request(op: &str, ns: &str, statement: &Document) -> Option<Document> {
+    if !matches!(op, "update" | "remove") || !statement.contains_key("q") {
+        return None;
+    }
+    let coll = ns.split_once('.').map_or(ns, |(_, c)| c);
+    let mut find = doc! {
+        "find": coll,
+        "filter": statement.get("q").cloned().unwrap_or_else(|| Bson::Document(Document::new())),
+    };
+    for key in ["hint", "collation"] {
+        if let Some(v) = statement.get(key) {
+            find.insert(key, v.clone());
+        }
+    }
+    Some(find)
+}
+
+/// The statement an `update` command's row lists while it runs, as mongod's
+/// `UpdateOpEntry` serializes it: in its field order, with `multi` and
+/// `upsert` spelled out (measured 8.2.11, 2026-12-28).
+pub(crate) fn listed_update_statement(spec: &Document) -> Document {
+    let mut out = Document::new();
+    for key in ["q", "u", "c", "arrayFilters", "hint"] {
+        if let Some(v) = spec.get(key) {
+            out.insert(key, v.clone());
+        }
+    }
+    out.insert("multi", spec.get_bool("multi").unwrap_or(false));
+    out.insert("upsert", spec.get_bool("upsert").unwrap_or(false));
+    for key in ["upsertSupplied", "collation", "sampleId"] {
+        if let Some(v) = spec.get(key) {
+            out.insert(key, v.clone());
+        }
+    }
+    out
+}
+
+/// The statement a `delete` command's row lists while it runs, as mongod's
+/// `DeleteOpEntry` serializes it (measured 8.2.11, 2026-12-28: `{q, limit}`).
+pub(crate) fn listed_delete_statement(spec: &Document) -> Document {
+    let mut out = Document::new();
+    for key in ["q", "limit", "hint", "collation", "sampleId"] {
+        if let Some(v) = spec.get(key) {
+            out.insert(key, v.clone());
+        }
+    }
+    out
+}
+
 /// mongod's `op` for a command.
 fn op_kind(name: &str) -> &'static str {
     match name {
@@ -944,14 +1032,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         .and_then(|a| a.lock().ok())
         .map(|g| (g.peer_address.clone(), g.client_metadata.clone()))
         .unwrap_or_default();
-    let session = doc
-        .get_document("lsid")
-        .ok()
-        .and_then(|lsid| crate::session::session_id(lsid, "lsid").ok())
-        .map(|id| {
-            let uid = crate::session::user_digest(&crate::session::authenticated(ctx));
-            (id, uid)
-        });
+    let session = crate::session::request_key(doc, ctx).map(|k| crate::session::key_parts(&k));
     let opid = registry.next_opid.fetch_add(1, Ordering::Relaxed);
     let running = Arc::new(RunningOp {
         opid,
@@ -965,6 +1046,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
             started: Instant::now(),
         }),
         killed: Arc::new(AtomicBool::new(false)),
+        expired: AtomicBool::new(false),
         session,
         users: crate::session::authenticated(ctx),
         build: None,
@@ -980,6 +1062,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         }),
         checks: Some(secantus_core::deadline::interrupt_check_counter()),
         yields: Some(secantus_core::deadline::yield_counter()),
+        conflicts: Some(secantus_core::deadline::conflict_counter()),
     });
     let killed = running.killed.clone();
     registry
@@ -1017,10 +1100,19 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
 /// the op's namespace, with the op as its `command` and its clock started
 /// at the op, under the command's opid (measured 2026-11-07, RM-324).
 /// `None` off-server, with no operation registered.
-pub fn list_current_as(op: &'static str, ns: String, command: Document) -> Option<ListingGuard> {
+pub fn list_current_as(
+    op: &'static str,
+    ns: String,
+    mut command: Document,
+) -> Option<ListingGuard> {
     CURRENT.with(|c| {
         let c = c.borrow();
         let running = c.as_ref()?.op.clone();
+        // A statement is listed with its command's `comment` (measured
+        // 8.2.11, 2026-12-29: `update`, `delete` and `bulkWrite`).
+        if let Some(comment) = running.listing_lock().command.get("comment") {
+            command.insert("comment", comment.clone());
+        }
         let previous = std::mem::replace(
             &mut *running.listing_lock(),
             Listing {
@@ -1032,6 +1124,27 @@ pub fn list_current_as(op: &'static str, ns: String, command: Document) -> Optio
         );
         Some(ListingGuard { running, previous })
     })
+}
+
+/// [`list_current_as`] for a statement of the command running on this
+/// thread, only when that command's own listing is op `parent`: an `update`
+/// command's statements, not the writes `$merge` makes through the same
+/// code (RM-216).
+pub fn list_statement_of(
+    parent: &str,
+    op: &'static str,
+    ns: String,
+    command: Document,
+) -> Option<ListingGuard> {
+    let current_is_parent = CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|cur| cur.op.listing_lock().op == parent)
+    });
+    if !current_is_parent {
+        return None;
+    }
+    list_current_as(op, ns, command)
 }
 
 /// Puts an operation's own listing back on drop.
@@ -1059,10 +1172,7 @@ pub(crate) fn lsid_document(id: &[u8], uid: &[u8]) -> Document {
 /// The `lsid` of `request`, run on `ctx`'s connection, as a `currentOp` row
 /// has it.
 pub(crate) fn request_lsid(request: &Document, ctx: &crate::CommandContext) -> Option<Document> {
-    let lsid = request.get_document("lsid").ok()?;
-    let id = crate::session::session_id(lsid, "lsid").ok()?;
-    let uid = crate::session::user_digest(&crate::session::authenticated(ctx));
-    Some(lsid_document(&id, &uid))
+    crate::session::request_key(request, ctx).map(|k| crate::session::logical_session_id(&k))
 }
 
 /// A statement of the operation running on this thread asks `locks` for a
@@ -1098,6 +1208,38 @@ pub(crate) fn note_locks_taken() {
             cur.op.op_locks().taken = crate::lock_manager::operation_lock_stats();
         }
     });
+}
+
+/// The operation running on this thread.
+pub(crate) fn current_op() -> Option<Arc<RunningOp>> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|cur| cur.op.clone()))
+}
+
+/// What the operation running on this thread answers for having been
+/// killed: 290 when its transaction expired under it (measured 8.2.11,
+/// 2026-12-29, with no `TransientTransactionError` label), else 11601.
+pub(crate) fn kill_reason() -> (i32, &'static str, &'static str) {
+    let expired = CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|cur| cur.op.expired.load(Ordering::Acquire))
+    });
+    if expired {
+        (
+            290,
+            "TransactionExceededLifetimeLimitSeconds",
+            "operation was interrupted because the transaction exceeded the configured \
+             'transactionLifetimeLimitSeconds'",
+        )
+    } else {
+        (11601, "Interrupted", "operation was interrupted")
+    }
+}
+
+/// [`kill_reason`] as the command's error.
+pub(crate) fn kill_error() -> crate::CommandError {
+    let (code, name, message) = kill_reason();
+    crate::CommandError::new(code, name, message)
 }
 
 /// Whether the operation running on this thread has been killed.

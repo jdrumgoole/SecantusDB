@@ -120,10 +120,28 @@ pub(crate) fn session_id(lsid: &Document, path: &str) -> Result<Vec<u8>, Command
             ));
         }
     }
-    if let Some(uid) = lsid.get("uid") {
-        if !matches!(uid, Bson::Binary(_) | Bson::Null) {
-            return Err(wrong_type(&format!("{path}.uid"), uid, "binData"));
+    match lsid.get("uid") {
+        None | Some(Bson::Null) => {}
+        Some(Bson::Binary(uid)) if uid.subtype != bson::spec::BinarySubtype::Generic => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "BSON field '{path}.uid' is the wrong binData type '{}', expected type \
+                     'general'",
+                    binary_subtype_name(uid.subtype)
+                ),
+            ));
         }
+        Some(Bson::Binary(uid)) if uid.bytes.len() != DIGEST_LEN => {
+            return Err(CommandError::new(
+                12,
+                "UnsupportedFormat",
+                format!("Unsupported SHA256Block hash length: {}", uid.bytes.len()),
+            ));
+        }
+        Some(Bson::Binary(_)) => {}
+        Some(uid) => return Err(wrong_type(&format!("{path}.uid"), uid, "binData")),
     }
     if lsid.contains_key("txnNumber") && !lsid.contains_key("txnUUID") {
         return Err(invalid_options(
@@ -131,6 +149,84 @@ pub(crate) fn session_id(lsid: &Document, path: &str) -> Result<Vec<u8>, Command
         ));
     }
     Ok(id.bytes.clone())
+}
+
+/// The bytes of a session's UUID and of its owner's SHA-256.
+const ID_LEN: usize = 16;
+const DIGEST_LEN: usize = 32;
+
+/// What this server keeps a session under: its id followed by the digest of
+/// the user it belongs to. mongod's `LogicalSessionId` is the pair, so two
+/// users naming one id have a session each, and neither can reach the
+/// other's transaction, retryable writes or cursors.
+pub(crate) fn session_key(id: &[u8], uid: &[u8]) -> Vec<u8> {
+    [id, uid].concat()
+}
+
+/// The id and the owner's digest a session key is made of. Bytes that are
+/// no key are an id of no user.
+pub(crate) fn key_parts(key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    if key.len() == ID_LEN + DIGEST_LEN {
+        let (id, uid) = key.split_at(ID_LEN);
+        (id.to_vec(), uid.to_vec())
+    } else {
+        (key.to_vec(), user_digest(&[]))
+    }
+}
+
+/// Whether the connection has access control on and nobody logged in:
+/// mongod gives such a command no session, whatever `lsid` it carries.
+fn nobody_logged_in(ctx: &CommandContext) -> bool {
+    ctx.require_auth && authenticated(ctx).is_empty()
+}
+
+/// The digest of the user the session `lsid` belongs to: the one it names,
+/// which `check_uid` has allowed, and otherwise the caller's.
+fn owner_digest(lsid: &Document, ctx: &CommandContext) -> Vec<u8> {
+    match lsid.get("uid") {
+        Some(Bson::Binary(uid)) if uid.bytes.len() == DIGEST_LEN && !nobody_logged_in(ctx) => {
+            uid.bytes.clone()
+        }
+        _ => user_digest(&authenticated(ctx)),
+    }
+}
+
+/// mongod's `makeLogicalSessionId`: a session id may name its owner when
+/// that is the caller, or when the caller may take `action` on the cluster.
+fn check_uid(lsid: &Document, ctx: &CommandContext, action: &str) -> Result<(), CommandError> {
+    let Some(Bson::Binary(uid)) = lsid.get("uid") else {
+        return Ok(());
+    };
+    if !ctx.require_auth || uid.bytes == user_digest(&authenticated(ctx)) {
+        return Ok(());
+    }
+    let allowed = crate::rbac::effective(ctx)?
+        .is_authorized(&crate::privileges::Resource::Cluster, &[action]);
+    if allowed {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        13,
+        "Unauthorized",
+        "Unauthorized to set user digest in LogicalSessionId",
+    ))
+}
+
+/// Refuse a command whose `lsid` names another user's session: after the
+/// command's parse and before its authorization, where mongod does
+/// (measured 8.2.11, 2026-12-29).
+pub(crate) fn check_owner(doc: &Document, ctx: &CommandContext) -> Result<(), CommandError> {
+    match doc.get("lsid") {
+        Some(Bson::Document(lsid)) if !nobody_logged_in(ctx) => check_uid(lsid, ctx, "impersonate"),
+        _ => Ok(()),
+    }
+}
+
+/// The key of the session a command runs in, if it names one.
+pub(crate) fn request_key(doc: &Document, ctx: &CommandContext) -> Option<Vec<u8>> {
+    let lsid = doc.get_document("lsid").ok()?;
+    let id = session_id(lsid, "lsid").ok()?;
+    Some(session_key(&id, &owner_digest(lsid, ctx)))
 }
 
 fn bool_field(doc: &Document, field: &str, command: &str) -> Result<Option<bool>, CommandError> {
@@ -284,16 +380,13 @@ pub(crate) fn run(
         }
     }
     let env = match parse(name, doc) {
-        Ok(env) => {
-            if let (Some(id), Some(server)) = (&env.lsid, &ctx.server_params) {
-                server.note_session(id, user_digest(&authenticated(ctx)));
+        Ok(mut env) => {
+            env.lsid = request_key(doc, ctx);
+            if let (Some(key), Some(server)) = (&env.lsid, &ctx.server_params) {
+                server.note_session(key);
             }
-            Ok(env)
+            env
         }
-        other => other,
-    };
-    let env = match env {
-        Ok(env) => env,
         Err(e) => return e.into_reply(),
     };
     let owner = env.lsid.clone().map(|lsid| CursorOwner {
@@ -310,15 +403,10 @@ pub(crate) fn run(
         .clone()
         .zip(env.txn_number)
         .filter(|_| env.in_txn)
-        .and_then(|(id, txn)| {
-            let lsid = doc! {
-                "id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: id },
-                "uid": bson::Binary {
-                    subtype: bson::spec::BinarySubtype::Generic,
-                    bytes: user_digest(&users),
-                },
-            };
-            crate::bsondoc::to_vec(&lsid).ok().map(|bytes| (bytes, txn))
+        .and_then(|(key, txn)| {
+            crate::bsondoc::to_vec(&logical_session_id(&key))
+                .ok()
+                .map(|bytes| (bytes, txn))
         });
     if let Some(s) = ctx.storage.as_ref() {
         s.set_oplog_session(txn_session);
@@ -355,10 +443,7 @@ fn run_checked(
         {
             match registry.check_out(lsid, crate::ops::current_killed) {
                 Some(out) => Some(out),
-                None => {
-                    return CommandError::new(11601, "Interrupted", "operation was interrupted")
-                        .into_reply()
-                }
+                None => return crate::ops::kill_error().into_reply(),
             }
         }
         _ => None,
@@ -434,7 +519,7 @@ fn run_checked(
     // The session's participant reads its history at its first checkout,
     // whatever command it is, a transaction's first statement included.
     if registry.first_checkout(lsid) && ctx.replica_set_name.is_some() {
-        let session = logical_session_id(lsid, &authenticated(ctx));
+        let session = logical_session_id(lsid);
         // A session the catalog has not seen but storage holds a row for (a
         // restart) refreshes through that row, a transaction's first
         // statement too (RM-355).
@@ -456,7 +541,6 @@ fn run_checked(
         Ok(t) => t,
         Err(reply) => return reply,
     };
-    registry.set_owner(lsid, user_digest(&authenticated(ctx)));
     note_statement(doc, ctx, env, &txn);
     let began = std::time::Instant::now();
     let reply = statement(name, handler, doc, ctx, env, &registry, &txn);
@@ -693,6 +777,31 @@ fn cursor_problem(doc: &Document, ctx: &CommandContext, env: &Envelope) -> Optio
         return Some(e);
     }
     let opened_by = ctx.cursors.as_ref()?.owner(id)?;
+    // With a user logged in, mongod checks the session as a privilege before
+    // it checks how the cursor was opened (measured 8.2.11, 2026-12-29).
+    let opened_in = opened_by.as_ref().map(|o| &o.lsid);
+    if ctx.require_auth && opened_in != env.lsid.as_ref() && !nobody_logged_in(ctx) {
+        match crate::rbac::effective(ctx) {
+            Ok(az) if az.is_authorized(&crate::privileges::Resource::Cluster, &["impersonate"]) => {
+            }
+            Ok(_) => {
+                let text = |key: Option<&Vec<u8>>| {
+                    key.map_or_else(|| "none".to_string(), |k| transactions::session_text(k))
+                };
+                return Some(CommandError::new(
+                    13,
+                    "Unauthorized",
+                    format!(
+                        "Cursor session id ({}) is not the same as the operation context's \
+                         session id ({})",
+                        text(opened_in),
+                        text(env.lsid.as_ref())
+                    ),
+                ));
+            }
+            Err(e) => return Some(e),
+        }
+    }
     let refuse = |code: i32, rest: String| {
         Some(CommandError::new(
             code,
@@ -1238,6 +1347,11 @@ fn statement(
     // document missed an index committed since.
     let changed = {
         let t = txn.lock().unwrap_or_else(|e| e.into_inner());
+        if t.state != crate::transactions::TxnState::InProgress {
+            let number = t.txn_number;
+            drop(t);
+            return ended_under_statement(registry, txn, number);
+        }
         let handle = t.handle.as_ref().expect("handle created above").as_ref();
         txn_write_targets(name, doc, &ctx.db_name)
             .into_iter()
@@ -1266,6 +1380,11 @@ fn statement(
         }
     } else {
         let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
+        if t.state != crate::transactions::TxnState::InProgress {
+            let number = t.txn_number;
+            drop(t);
+            return ended_under_statement(registry, txn, number);
+        }
         let locked = t.locked.clone();
         let handle = t.handle.as_mut().expect("handle created above").as_mut();
         // A cause left by an earlier statement is not this one's.
@@ -1352,6 +1471,24 @@ fn statement(
         }
     }
     result
+}
+
+/// What a statement answers whose transaction ended while it waited for its
+/// ticket or a lock: another command killed the session. The interrupt, when
+/// that reached the statement too, and otherwise that there is no such
+/// transaction any more.
+fn ended_under_statement(
+    registry: &crate::transactions::TransactionRegistry,
+    txn: &std::sync::Arc<std::sync::Mutex<crate::transactions::Transaction>>,
+    txn_number: i64,
+) -> Document {
+    let mut reply = if crate::ops::current_killed() {
+        crate::ops::kill_error().into_reply()
+    } else {
+        crate::transactions::transaction_aborted(txn_number)
+    };
+    crate::finish_txn_statement(registry, txn, &mut reply);
+    reply
 }
 
 /// The collections a write command in a transaction writes, `(db,
@@ -1612,7 +1749,7 @@ fn retryable_write(
             return parsed.unwrap_or(e).into_reply();
         }
     };
-    let session = logical_session_id(lsid, &authenticated(ctx));
+    let session = logical_session_id(lsid);
     // The first time the session catalog checks the session out, its
     // participant reads the session's history (`refreshFromStorageIfNeeded`).
     let first = registry.first_checkout(lsid);
@@ -1649,7 +1786,6 @@ fn retryable_write(
     crate::lock_manager::retryable_write_transition_lock(ctx.locks.as_ref());
     // The write's locks are held until its session's row is kept.
     let held = crate::lock_manager::hold_to_end();
-    registry.set_owner(lsid, user_digest(&authenticated(ctx)));
     // A retryable write names its session and statements in its oplog
     // entries, as mongod's do (RM-224); a `bulkWrite` names each op's
     // statement as it runs it (`bulkwrite::bulk_write`).
@@ -2083,17 +2219,12 @@ pub(crate) fn pin_operation_time(reply: &mut Document, member: bool, storage: &d
     }
 }
 
-/// The logical session mongod records a session's writes under: the id the
-/// client sent and the SHA-256 of `user@db` (of the empty string for no
-/// user, mongod 8.2.11).
-pub(crate) fn logical_session_id(id: &[u8], users: &[(String, String)]) -> Document {
-    doc! {
-        "id": bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: id.to_vec() },
-        "uid": bson::Binary {
-            subtype: bson::spec::BinarySubtype::Generic,
-            bytes: user_digest(users),
-        },
-    }
+/// The logical session mongod records a session's writes under, from its
+/// key: the id the client sent and the SHA-256 of `user@db` (of the empty
+/// string for no user, mongod 8.2.11).
+pub(crate) fn logical_session_id(key: &[u8]) -> Document {
+    let (id, uid) = key_parts(key);
+    crate::ops::lsid_document(&id, &uid)
 }
 
 /// A retryable `update` or `delete` on this thread: the session whose row
@@ -2679,11 +2810,14 @@ fn retry_find_and_modify(
 
 // ------------------------------------------------------------ session commands
 
-/// Check the list of sessions a session command names, returning their ids.
-/// `owner` and `entry` are how mongod names the command and one element of
+/// Check the list of sessions a session command names, returning their keys.
+/// A session of another user's is refused unless the caller may take
+/// `action` on the cluster. `owner` and `entry` are how mongod names the command and one element of
 /// the list in an error.
 pub(crate) fn listed_sessions(
     doc: &Document,
+    ctx: &CommandContext,
+    action: &str,
     command: &str,
     owner: &str,
     entry: &str,
@@ -2703,10 +2837,10 @@ pub(crate) fn listed_sessions(
         Some(Bson::Null) | None => return Ok(Vec::new()),
         Some(other) => return Err(wrong_type(&format!("{owner}.{command}"), other, "array")),
     };
-    let mut out = Vec::new();
+    let mut listed = Vec::new();
     for (i, item) in list.iter().enumerate() {
         match item {
-            Bson::Document(d) => out.push(session_id(d, entry)?),
+            Bson::Document(d) => listed.push((session_id(d, entry)?, d)),
             other => return Err(wrong_type(&format!("{entry}.{i}"), other, "object")),
         }
     }
@@ -2735,7 +2869,13 @@ pub(crate) fn listed_sessions(
             ));
         }
     }
-    Ok(out)
+    listed
+        .into_iter()
+        .map(|(id, lsid)| {
+            check_uid(lsid, ctx, action)?;
+            Ok(session_key(&id, &owner_digest(lsid, ctx)))
+        })
+        .collect()
 }
 
 /// A transaction statement the storage layer refused around it: after it ran,

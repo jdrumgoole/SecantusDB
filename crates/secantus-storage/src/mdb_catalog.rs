@@ -179,7 +179,7 @@ pub fn table_uri(ident: &str) -> String {
     format!("table:{ident}")
 }
 
-fn uuid_string(b: &[u8; 16]) -> String {
+pub(crate) fn uuid_string(b: &[u8; 16]) -> String {
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!(
         "{}-{}-{}-{}-{}",

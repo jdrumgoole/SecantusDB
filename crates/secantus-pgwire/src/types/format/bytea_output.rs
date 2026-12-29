@@ -13,10 +13,10 @@ pub enum ByteaOutput {
     Escape,
 }
 
-impl TryFrom<&str> for ByteaOutput {
-    type Error = PgWireError;
+impl std::str::FromStr for ByteaOutput {
+    type Err = PgWireError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_lowercase().as_ref() {
             BYTEA_OUTPUT_HEX => Ok(Self::Hex),
             BYTEA_OUTPUT_ESCAPE => Ok(Self::Escape),

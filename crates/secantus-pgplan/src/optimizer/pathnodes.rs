@@ -246,6 +246,9 @@ pub struct PlannerInfo {
     /// (`generate_base_implied_equalities_const`): the scan is gated by a
     /// Result whose One-Time Filter is `false`.
     pub one_time_false: bool,
+    /// The WHERE's pseudoconstant conjuncts gate the scan (RP-2138): a
+    /// Result over it, which the EXPLAIN prints them on.
+    pub gated: bool,
 }
 
 /// A plan node's estimates, as EXPLAIN prints them.

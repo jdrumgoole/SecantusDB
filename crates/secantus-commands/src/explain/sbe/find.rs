@@ -856,16 +856,17 @@ pub(super) fn unsorted(
 /// outer side is the covered projection, whose node is the last of the
 /// plan's. Nothing but the index scan and its projection is measured under
 /// a join: no skip, limit, key filter or computed field.
-pub(super) fn covered_under(uuid: &str, front: &Front, spec: &Document) -> Option<Under> {
+pub(super) fn covered_under(
+    uuid: &str,
+    front: &Front,
+    spec: &Document,
+    nothing: bool,
+) -> Option<Under> {
     let seek = front.seek.as_ref()?;
-    if front.skip > 0
-        || front.limit > 0
-        || seek.fetch_filter.is_some()
-        || projection(spec).is_none()
-    {
+    if seek.fetch_filter.is_some() || projection(spec).is_none() {
         return None;
     }
-    let plan = build_covered(uuid, front, spec)?;
+    let plan = covered(uuid, front, spec, nothing)?;
     let node = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
     Some(Under {
         plan,
@@ -889,6 +890,14 @@ pub(super) fn covered_under(uuid: &str, front: &Front, spec: &Document) -> Optio
 /// projection's, each the slot of the key field it names (measured
 /// 8.2.11, 2026-12-07).
 pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Option<Plan> {
+    covered(uuid, front, spec, false)
+}
+
+/// [`build_covered`], with `nothing`: a `$group` after a `$lookup` reads a
+/// field the projection drops, which the plan asks of it as its shared
+/// `Nothing` environment slot, taken after the key fields' and before the
+/// projection's own (measured 8.2.11, RM-10085).
+fn covered(uuid: &str, front: &Front, spec: &Document, nothing: bool) -> Option<Plan> {
     let seek = front.seek.as_ref()?;
     if seek.fetched || seek.keys.multikey {
         return None;
@@ -999,6 +1008,9 @@ pub(super) fn build_covered(uuid: &str, front: &Front, spec: &Document) -> Optio
         };
     }
     node += 1;
+    if nothing {
+        env.push((slots.next(), "Nothing (nothing)".to_string()));
+    }
     let result = slots.next();
     let (object, stage) = if plain.is_some() {
         let spec = Expr::AddSpec {
@@ -2355,7 +2367,7 @@ fn path_key(
 /// when a field is not a new top-level name, or a value not a scalar
 /// constant or a top-level field path of the scanned document.
 pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Option<Plan> {
-    let mut stages: Vec<Vec<(String, Arg)>> = Vec::new();
+    let mut stages: Vec<Vec<(String, Computed, Bson)>> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for add in adds {
         if add.is_empty() {
@@ -2367,31 +2379,49 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
             {
                 return None;
             }
-            match arg_of(v)? {
-                // A field an earlier stage set is not the scan's.
-                Arg::Field(f) if names.contains(&f) => return None,
-                a @ (Arg::Const(_) | Arg::Field(_)) => args.push((name.clone(), a)),
-                _ => return None,
+            // A field, a constant, or an `$add` / `$multiply` of fields and
+            // numbers (measured 8.2.11, RM-543).
+            let (value, text) = match arg_of(v) {
+                Some(a @ (Arg::Const(_) | Arg::Field(_))) => {
+                    let text = described(&a)?;
+                    (Computed::Arg(a), text)
+                }
+                _ => computed_value(v)?,
+            };
+            let reads: Vec<&Arg> = match &value {
+                Computed::Arg(a @ (Arg::Const(_) | Arg::Field(_))) => vec![a],
+                Computed::Add(xs) | Computed::Mul(xs) => xs.iter().collect(),
+                Computed::Arg(_) => return None,
+            };
+            // A field an earlier stage set is not the scan's.
+            if reads
+                .iter()
+                .any(|a| matches!(a, Arg::Field(f) if names.contains(f)))
+            {
+                return None;
             }
+            args.push((name.clone(), value, text));
         }
-        names.extend(args.iter().map(|(n, _)| n.clone()));
+        names.extend(args.iter().map(|(n, _, _)| n.clone()));
         stages.push(args);
     }
     if stages.is_empty() {
         return None;
     }
+    // The scan reads them in name order (measured 8.2.11: `[s3 = a, s4 = b]`
+    // for an `$add` of `$a` and `$b`).
     let fields: BTreeSet<String> = stages
         .iter()
         .flatten()
-        .filter_map(|(_, a)| match a {
+        .flat_map(|(_, v, _)| match v {
+            Computed::Arg(a) => std::slice::from_ref(a),
+            Computed::Add(xs) | Computed::Mul(xs) => xs.as_slice(),
+        })
+        .filter_map(|a| match a {
             Arg::Field(f) => Some(f.clone()),
             _ => None,
         })
         .collect();
-    // With two fields read, the order of their scan slots is not measured.
-    if fields.len() > 1 {
-        return None;
-    }
     let mut slots = Slots(0);
     let Scanned {
         mut root,
@@ -2401,32 +2431,42 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
         mut query_plan,
         ..
     } = scan(front, uuid, fields, &mut slots)?;
+    let slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
     let mut node = front.nodes();
     let mut values = Vec::new();
     for args in &stages {
         node += 1;
-        let mut consts = Vec::new();
+        let mut binds = Vec::new();
         let mut transform = Document::new();
-        for (name, a) in args {
-            match a {
-                Arg::Const(c) => {
-                    let s = slots.next();
-                    consts.push((s, Expr::Const(Some(c.clone()))));
-                    values.push(Expr::Slot(s));
-                    transform.insert(name.clone(), doc! { "$const": c.clone() });
-                }
-                Arg::Field(f) => {
-                    let s = scan_fields.iter().find(|(n, _)| n == f)?.1;
-                    values.push(Expr::Slot(s));
+        for (name, value, text) in args {
+            let bound = match value {
+                Computed::Arg(Arg::Field(f)) => {
+                    values.push(Expr::Slot(slot(f)?));
                     transform.insert(name.clone(), Bson::String(format!("${f}")));
+                    continue;
                 }
-                _ => return None,
-            }
+                Computed::Arg(Arg::Const(c)) => {
+                    transform.insert(name.clone(), doc! { "$const": c.clone() });
+                    Expr::Const(Some(c.clone()))
+                }
+                Computed::Arg(_) => return None,
+                Computed::Add(xs) => {
+                    transform.insert(name.clone(), text.clone());
+                    add_program(xs, &slot)?
+                }
+                Computed::Mul(xs) => {
+                    transform.insert(name.clone(), text.clone());
+                    mul_program(xs, &slot)?
+                }
+            };
+            let s = slots.next();
+            binds.push((s, bound));
+            values.push(Expr::Slot(s));
         }
-        if !consts.is_empty() {
+        if !binds.is_empty() {
             root = Stage::Project {
                 node,
-                binds: consts,
+                binds,
                 input: Box::new(root),
             };
         }

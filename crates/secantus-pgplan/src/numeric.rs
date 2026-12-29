@@ -384,6 +384,50 @@ pub fn numeric_of_sort_key(key: &[u8]) -> Option<f64> {
     Some(if neg { -value } else { value })
 }
 
+/// The canonical text of the number a [`numeric_sort_key`] holds, at its
+/// significant digits (the key keeps no scale: `1.50` reads back as
+/// `1.5`). `None` for bytes that are not such a key.
+pub fn numeric_text_of_sort_key(key: &[u8]) -> Option<String> {
+    let (class, rest) = key.split_first()?;
+    let (neg, rest) = match class {
+        b'5' => return Some("NaN".to_string()),
+        b'4' => return Some("Infinity".to_string()),
+        b'0' => return Some("-Infinity".to_string()),
+        b'2' => return Some("0".to_string()),
+        b'3' => (false, rest),
+        b'1' => (true, rest.strip_suffix(b"~")?),
+        _ => return None,
+    };
+    if rest.len() < 7 {
+        return None;
+    }
+    let digits = |d: &[u8]| -> Option<String> {
+        d.iter()
+            .map(|b| {
+                let n = b.checked_sub(b'0').filter(|n| *n <= 9)?;
+                Some(char::from(b'0' + if neg { 9 - n } else { n }))
+            })
+            .collect()
+    };
+    let (exp, sig) = rest.split_at(7);
+    let exponent = digits(exp)?.parse::<i64>().ok()? - 1_000_000;
+    let sig = digits(sig)?;
+    if sig.is_empty() {
+        return None;
+    }
+    // `0.<sig> x 10^exponent`.
+    let len = i64::try_from(sig.len()).ok()?;
+    let body = if exponent >= len {
+        format!("{sig}{}", "0".repeat(usize::try_from(exponent - len).ok()?))
+    } else if exponent > 0 {
+        let (int, frac) = sig.split_at(usize::try_from(exponent).ok()?);
+        format!("{int}.{frac}")
+    } else {
+        format!("0.{}{sig}", "0".repeat(usize::try_from(-exponent).ok()?))
+    };
+    Some(if neg { format!("-{body}") } else { body })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bracket {
     /// The constant IS this Decimal128.

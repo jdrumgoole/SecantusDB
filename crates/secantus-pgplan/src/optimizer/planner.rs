@@ -68,6 +68,11 @@ pub struct Analysed<'a> {
     /// expression `clause_selectivity` reads with no statistics of its own
     /// (`ExplainOptions::scan_expr_quals`); `None` where it has none.
     pub expr_quals: Option<&'a [crate::ExprQual]>,
+    /// `cost_qual_eval` of the WHERE's pseudoconstant conjuncts, taken out
+    /// of the statement planned (`ExplainOptions::gating_qual`, RP-2138):
+    /// a scan evaluates them once, at its startup, and is gated by a Result
+    /// that prints them. `None` where there are none.
+    pub gating_cost: Option<f64>,
 }
 
 /// Plan `select`, which [`super::routes`] took, over the catalog's picture
@@ -138,7 +143,8 @@ pub fn plan_select(
     let mut types = Vec::with_capacity(fields.len());
     for f in &fields {
         let c = column(f).ok_or_else(|| unmodelled("a column the WHERE reads"))?;
-        let ordered_keys = c.facts.numeric || (c.facts.string && c.facts.ordered);
+        let ordered_keys =
+            c.facts.numeric || (c.facts.string && (c.facts.ordered || c.collation.is_some()));
         let actual = (ordered_keys && leads_btree(f))
             .then(|| catalog.actual_range(table, f))
             .flatten();
@@ -196,17 +202,14 @@ pub fn plan_select(
     // Each expression clause filters the rows a path fetches: no index
     // holds an expression this plans (`get_relation_info` declines one),
     // so `cost_qual_eval` charges its operators per row as a qpqual.
-    quals.extend(
-        exprs
-            .iter()
-            .map(|q| (String::new(), Qual::Filter(f64::from(q.operators)))),
-    );
+    quals.extend(exprs.iter().flat_map(|q| q.cost_quals(pattern)));
 
     let mut info = PlannerInfo {
         rels: vec![None, None],
         tuple_fraction: 1.0,
         settings,
         one_time_false,
+        gated: analysed.gating_cost.is_some(),
         ..PlannerInfo::default()
     };
     info.quals = clauses
@@ -340,6 +343,10 @@ pub fn plan_select(
     let colsel = |f: &str| ColSel::Given(index_sel(f).unwrap_or(1.0));
 
     // `set_plain_rel_pathlist`: the scans, each kept or not by `add_path`.
+    // A pseudoconstant qual is evaluated once, at a sequential or bitmap
+    // heap scan's startup (`cost_qual_eval_walker`'s `pseudoconstant`
+    // RestrictInfo); an index scan charges none (RP-2138).
+    let pseudo = analysed.gating_cost.unwrap_or(0.0);
     let common = |cost: (f64, f64), pathkeys: Vec<PathKey>| PathCommon {
         parent: relid_set(RELID),
         rows,
@@ -376,7 +383,7 @@ pub fn plan_select(
         Path::SeqScan(common(
             disabled(
                 settings.enable_seqscan,
-                costsize::seq_scan_path(&rel, &quals),
+                costsize::seq_scan_path_gated(&rel, &quals, pseudo),
             ),
             Vec::new(),
         )),
@@ -535,7 +542,7 @@ pub fn plan_select(
             .find(|(p, _)| *p == pick)
             .map(|(_, n)| n.clone())
             .ok_or_else(|| unmodelled("a BitmapAnd"))?;
-        let cost = costsize::bitmap_heap(&rel, &pick, &quals);
+        let cost = costsize::bitmap_heap_gated(&rel, &pick, &quals, pseudo);
         add_path(
             &mut pathlist,
             Path::BitmapHeapScan {
@@ -582,11 +589,13 @@ pub fn plan_select(
     // `create_ordered_paths`.
     // The target list's width: each selected column, and once each ORDER
     // BY column the list does not select, its resjunk entry, which stays
-    // even when a WHERE fixes the key and no Sort reads it.
+    // even when a WHERE fixes the key and no Sort reads it. A key that is
+    // an entry of its own over a selected column (`OrderKey::junk`) is one
+    // more (RP-1971).
     let mut resjunk: Vec<&str> = Vec::new();
     for k in &select.order {
         let f = k.field.as_str();
-        if !select.columns.iter().any(|(_, g)| g == f) && !resjunk.contains(&f) {
+        if k.junk || (!select.columns.iter().any(|(_, g)| g == f) && !resjunk.contains(&f)) {
             resjunk.push(f);
         }
     }
@@ -697,12 +706,17 @@ fn fields_of(items: &[WhereClause], out: &mut Vec<String>) {
             | WhereClause::BoolTest(f, _)
             | WhereClause::Distinct(f, ..)
             | WhereClause::RowCompare(f, ..)
-            | WhereClause::Coerced(f, ..) => {
+            | WhereClause::Coerced(f, ..)
+            | WhereClause::CoercedIn(f, ..)
+            | WhereClause::Matching(f, ..) => {
                 if !out.contains(f) {
                     out.push(f.clone());
                 }
             }
             WhereClause::Or(arms) => arms.iter().for_each(|a| fields_of(a, out)),
+            WhereClause::Collated(inner, ..) => {
+                fields_of(std::slice::from_ref(inner.as_ref()), out)
+            }
         }
     }
 }
@@ -1042,7 +1056,7 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
     // Result with the scan's own costs and size.
     match path {
         Path::SeqScan(_) | Path::IndexScan { .. } | Path::BitmapHeapScan { .. }
-            if info.one_time_false =>
+            if info.one_time_false || info.gated =>
         {
             let costs = match &plan {
                 Plan::SeqScan { costs, .. }
@@ -1053,7 +1067,7 @@ fn create_plan(path: &Path, rel: &RelOptInfo, info: &PlannerInfo, width: i64) ->
             Plan::Result {
                 costs,
                 one_time_filter: Vec::new(),
-                one_time_false: true,
+                one_time_false: info.one_time_false,
                 input: Some(Box::new(plan)),
             }
         }
@@ -1228,6 +1242,7 @@ mod tests {
                     string: !numeric,
                     ..ColumnFacts::default()
                 },
+                collation: None,
                 unmodelled: false,
             };
             Ok(RelationInfo {
@@ -1271,6 +1286,7 @@ mod tests {
             order: order
                 .iter()
                 .map(|f| OrderKey {
+                    junk: false,
                     field: f.to_string(),
                     ascending: true,
                     nulls: Nulls::Last,
@@ -1287,6 +1303,7 @@ mod tests {
             lock_clauses: vec![],
             sort_input: vec![],
             order_targets: vec![],
+            junk_keys: vec![],
         }
     }
 
@@ -1339,6 +1356,7 @@ mod tests {
             &s,
             Analysed {
                 one_time_false: 1,
+                gating_cost: None,
                 ..Analysed::default()
             },
             &Never::new(),

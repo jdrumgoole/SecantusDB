@@ -194,7 +194,7 @@ This phase is open-ended. Time-box it after Phases 1 to 3.
 ## Not in this plan
 
 - RP-013's OpenSSL notes: a scope decision (Joe, 2026-11-25), not work.
-- RP-268: Windows.
+- RP-268: Windows (closed 2026-12-25, `tasks/plan-final.md` W6).
 - RP-1081 (a `CREATE TABLE` not visible to the next statement): seen on
   macOS, so not Linux-specific. Loop it here anyway while Phase 1's
   harnesses run: it is a visibility bug.

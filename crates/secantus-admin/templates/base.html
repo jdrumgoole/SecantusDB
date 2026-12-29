@@ -20,6 +20,9 @@
        "connecting…". ``setupModal`` / ``closeModal`` (modal-shell.js) are
        reached from ``x-init`` the same way. Guarded by
        tests/test_admin_asset_order.py. #}
+    {# htmx shows what it swaps in and attaches the handlers after this
+       delay, 20 ms unless set: a click between the two is lost. #}
+    <meta name="htmx-config" content='{"defaultSettleDelay": 0}' />
     <script src="/static/js/htmx.min.js" defer></script>
     <script src="/static/js/chart.umd.min.js" defer></script>
     <script src="/static/js/json-pretty.js" defer></script>

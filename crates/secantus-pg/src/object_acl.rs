@@ -218,7 +218,7 @@ impl PgHandler {
     }
 
     /// The bootstrap superuser's name (oid 10), owner of what initdb makes.
-    fn bootstrap_superuser(&self) -> String {
+    pub(crate) fn bootstrap_superuser(&self) -> String {
         self.roles()
             .ok()
             .and_then(|rs| rs.into_iter().find(|r| r.oid == 10).map(|r| r.name))

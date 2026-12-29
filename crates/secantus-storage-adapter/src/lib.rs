@@ -1192,6 +1192,10 @@ impl CmdStorage for StorageAdapter {
         secantus_storage::with_matched_rows(rows, f)
     }
 
+    fn matched_as(&self, recordid: &RecordId) -> Option<Vec<u8>> {
+        secantus_storage::matched_as(recordid)
+    }
+
     fn with_candidate_source(
         &self,
         source: &mut dyn FnMut(usize, usize, bool) -> secantus_commands::storage::Pulled,
@@ -1347,6 +1351,21 @@ impl CmdStorage for StorageAdapter {
 
     fn collection_exists(&self, db: &str, coll: &str) -> Result<bool, StorageError> {
         self.inner.collection_exists(db, coll).map_err(map_err)
+    }
+
+    fn collection_uuid_now(&self, db: &str, coll: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.collection_uuid_now(db, coll).map_err(map_err)
+    }
+
+    fn check_not_dropped(
+        &self,
+        db: &str,
+        coll: &str,
+        began: &Option<Vec<u8>>,
+    ) -> Result<(), StorageError> {
+        self.inner
+            .check_not_dropped(db, coll, began)
+            .map_err(map_err)
     }
 
     fn get_profile(&self, db: &str) -> Result<Document, StorageError> {
@@ -2290,6 +2309,10 @@ impl CmdStorage for StorageAdapter {
 
     fn latest_oplog_point(&self) -> u64 {
         self.inner.latest_oplog_point()
+    }
+
+    fn latest_oplog_entry(&self) -> u64 {
+        self.inner.latest_oplog_entry()
     }
 
     fn oplog_majority_reached(&self, point: u64) -> bool {

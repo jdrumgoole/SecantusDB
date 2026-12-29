@@ -242,9 +242,7 @@ The items where data or access may be wrong. Platform in brackets.
 | RP-848, RP-1652 | false SSI conflicts on GIN predicate locks | one cause is likely; `autovacuum_naptime = 1` under `stress-ng` [Linux] |
 | RP-1081, RP-1775, RP-2001, RP-495 | visibility: a new table not there for the next statement; a REPEATABLE READ write missing from a later index; the move's write window | forced interleavings, any platform; Linux first, where two of them were seen |
 | RP-1579 | a failed ALTER TABLE leaves its rows rewritten | [macOS] |
-| RM-843 | a write does not yield and re-read as mongod's does | finish `plan-rm843-write-yield.md` from slice 1 [macOS, M1] |
 | RM-318 | `--repair` leaves a resurrected duplicate | [macOS, M1] |
-| RM-004 | `--sync-on-commit` on Linux never hard-reboot tested through `secantusd-mdb` | droplet [Linux] L4 |
 | RM-10042 | the Windows service's answer to PRESHUTDOWN | a Windows VM that can be shut down and powered off on demand [Windows] W3 |
 
 Exit: each item fixed with its regression test, or (the not-reproduced
@@ -335,7 +333,7 @@ family 6's 36 items, started on `pg-batch` on 2026-12-20.
 | group | items | approach |
 | --- | --- | --- |
 | failing gap tests | RM-305, RM-827, RM-10084, RM-10085, RM-170, RM-10048 | first; ordinary fixes |
-| structural | RM-843 (write yield), RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, mongod's mechanism from the r8.2.11 source |
+| structural | RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, mongod's mechanism from the r8.2.11 source |
 | mongod's own answer varies | RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, RM-1082 | decision D3 |
 | needs an outside binary | RM-008 (mongocryptd), RM-358 (mongot) | decision D4 |
 | measurements | section 4, Phase 3 | |
@@ -404,9 +402,26 @@ lives.
   forced, not looped); RP-014 and RP-006 (psycopg timing); RP-1546's oid
   renumbering on `rp-1546-initdb-oid-shift`, which needs the three scope
   answers that branch is waiting for; RP-312 (CI disk) and RP-380.
+  Also `tests/backlog/test_rp_catalog_latency.py` in CI's
+  `pg-oracle (backlog-long)` lane, which missed a bound twice in the 40
+  runs to 2026-12-24 (hand-off from Windows, not reproduced there): RP-1765's
+  block of CREATE TABLEs at 400 tables, 6.7 ms against 5.8 ms where the
+  bound was 6.6 (run 51626825786, PR #3950), and on `main` the 16 in one
+  block, whose later statements took 12 to 54 ms against the first's 5
+  (job 157624939786). Loop the file on WSL2 with the server's own timing
+  of each statement logged, to tell a stall in the server from the runner.
+  And `test_rp_windows_build.py::test_a_finished_session_leaves_no_memory_behind`
+  in `pg-oracle (backlog)`, which Phase 0 closed as retention (6 of 6,
+  flat from 4,500 sessions): it missed its 10,240 KB bound twice on
+  2026-12-25 (hand-off from Windows, where it passed both dispatches of
+  `psycopg-windows.yml` that day): 10,632 KB on a dependabot PR (job
+  160079264270) and 27,524 KB on PR #3971 (job 160253001373), whose diff
+  adds nothing a session allocates. 18 KB a session is near what RP-2123's
+  leak was on Windows, so measure the slope again on WSL2 at 1x, 4x and
+  16x the sessions on current `main` before calling it retention.
 - **L4. Durability on Linux under `--sync-on-commit` through
-  `secantusd-mdb`** (RM-004): a droplet that can be hard-reset, as the
-  PostgreSQL server's test did. WSL2 cannot stand in for a power cut.
+  `secantusd-mdb`** (RM-004): done 2026-12-29 on a droplet, nothing lost
+  (`bench/results/hard-reset/`).
 - **L5. The Phase 3 campaign:** droplets for the published numbers, `perf`
   on WSL2 for the budgets.
 - **L6. Release check:** the x86_64 binaries (glibc 2.35), the `manylinux`
@@ -434,14 +449,47 @@ it left, and the PostgreSQL server's turn.
   release target, then the weekly lane's PG half stops skipping, the wheel carries it,
   and the PostgreSQL backlog's regression tests run there (#3835 started
   this). What fails is fixed as it is met.
-- **W5. RP-2116:** ordering under a libc collation is refused on Windows
-  (Joe, 2026-12-11: refuse now, build the comparator later). This is later.
-  PostgreSQL compares with `_wcscoll_l`, which is
+  Progress (2026-12-25, the Windows session): the release target is in
+  `release-pg-binaries.yml` with `dry_run` / `source_ref` inputs, and
+  `scripts/build_pg_release.sh` builds the three stages on Windows
+  (measured on the Windows machine: instrumented build 16 min, the final
+  fat-LTO build 33 min at two cargo jobs; 73 MB, no VC++ runtime DLL, smoke
+  5 of 5). The wheel builder already takes the archive when a release has
+  it. The kill loop's PG half and the binary's smoke test run weekly in
+  `psycopg-windows.yml`, where a `secantusd-pg.exe` is built. So do the
+  backlog's tests, against PostgreSQL 15.20's Windows build
+  (`.github/actions/pg15-windows`): on run 51790408240 (2026-12-25) 10,008
+  regression tests passed in 40 min, the latency file's 13 alone, and
+  `verify` read 185 OPEN, 34 UNCHECKED; the gauge started and reported
+  5,060; the whole job took 100 min.
+  Released (2026-12-26): `secantusd-pg-v0.1.0-beta.22` carries the Windows
+  `.zip` and `.tar.gz` built by Actions (run 51942706583). The published
+  `.zip` matched its `.sha256` on the Windows machine, the binary reports
+  the release commit's `crates/` tree, and it served psycopg a smoke
+  (priced EXPLAIN, COPY, a temporary view). Its crates are on crates.io: they waited on
+  the MongoDB line's beta.200 crates, whose publish had stopped at the new
+  `secantus-admin` crate until an owner created it by hand. The site's tag
+  and post are on `main`. Left: `invoke deploy` from a Mac (the Windows
+  machine has no AWS state), and the wheel (W8).
+- **W5. RP-2116:** done (2026-12-24). Ordering under a libc collation was
+  refused on Windows (Joe, 2026-12-11: refuse now, build the comparator
+  later). PostgreSQL compares with `_wcscoll_l`, which is
   `CompareStringEx(SORT_STRINGSORT)` tie-broken by the bytes, and no Windows
-  sort key matches it, so these collations get a comparator path beside the
-  byte keys, as the item says.
-- **W6. RP-268:** a COPY between two connections, seen once on a Windows
-  runner. Loop it on the machine under load with the wire logged.
+  sort key matches it, so these collations have a comparator path beside
+  the byte keys: #3944, then the grouped ORDER BY, `WITHIN GROUP`, `IN` over
+  arrays and partition bounds. W4 and D5 no longer wait on it.
+- **W6. RP-268:** closed under D2 (b) (2026-12-25). A COPY between two
+  connections failed 40001 once on a Windows runner and never again. Its
+  interleavings are forced through the storage's test hook
+  (`crates/secantus-pg/tests/embedded.rs`,
+  `a_copy_between_two_open_transactions_*`, which carries the history): each
+  row write of each statement held while the other connection runs each of
+  its own, and each block's move to a new snapshot held between its rollback
+  and its replay. None fails, and the two transactions write no row in
+  common. The Windows lane runs them, and the gauge's server now logs the
+  row and cause of any 40001 (`SECANTUS_PG_CONFLICT_LOG`). Found on the way
+  and fixed: a COPY FROM STDIN sent in the extended protocol never answered
+  its Sync.
 - **W7. RM-137:** the WiredTiger build cache does not cover Windows, which
   keeps the full lane weekly. Cache the built WiredTiger by its submodule
   sha and patch list. If the lane then fits a PR, Decision 6 of the Windows
@@ -470,7 +518,10 @@ A line here is a finding one platform or server session cannot fix itself
   `cache_pressure_error_for` answers WriteConflict when the transaction's
   `txn_bytes_dirty` is at most 0.75 of `cache_bytes_dirty_leaf`, so dirty
   bytes the transaction does not own (a non-logged oplog written on another
-  session is the first suspect) can decide it.
+  session is the first suspect) can decide it. Again in the logged lane
+  (`rust-storage (storage)`, run 51654537455 job 159668537763,
+  2026-12-24, on PR #3954, which changes only the PostgreSQL server):
+  "ended in the insert after 17 MB with WriteConflict".
 - MongoDB server, Linux CI (`mdb-binary (backlog)`, run 50587056796 job
   156092552547, 2026-12-20, on PR #3872, which changes only the PostgreSQL
   server; found by the Mac's PostgreSQL session): RM-711's regression test
@@ -479,6 +530,54 @@ A line here is a finding one platform or server session cannot fix itself
   21 buckets past the memory threshold. The rerun (job 156102257466) passed,
   so an expiry that depends on timing or on when the memory accounting
   (RM-710) is read.
+- MongoDB server, Linux CI (`mdb-binary (live)`, found by the Mac's
+  PostgreSQL session on PRs that change only the PostgreSQL server): the
+  yield and interrupt-check counts `tests/mongod_live/` compares with
+  mongod 8.2 differ by one or two now and then, a different test each
+  time. Run 51599120774 job 159483200870 (2026-12-24, PR #3949):
+  `test_yield_iterations.py::test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings[match_some-1000-1]`
+  counted 104 where mongod counted 106. Job 157399702751 (2026-12-22,
+  `pg-batch-ci`):
+  `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not[fam_in_one-3]`
+  25 against 23. Job 157624608433 (2026-12-22, `main`): an admission
+  count 0 against 1. Job 159520155450 (2026-12-24, PR #3951,
+  `mdb-binary (backlog)`): RM-355's
+  `test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks[True]`
+  REGRESSED, 15 interrupt checks where mongod counted 17. Run 51895202340
+  job 160445647417 (2026-12-26, PR #3977):
+  `test_yield_iterations.py::test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker[update_sorted-1]`
+  counted 187 interrupt checks where mongod counted 185. A rerun passes, so a count that depends on timing,
+  ours or mongod's. Run 51915417937 job 160510071555 (2026-12-26, PR #3979):
+  `test_yield_iterations.py::test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for`
+  counted 46 interrupt checks on the first command where mongod counted 47.
+  On the 12-core Mac too (2026-12-27, a three-worker targeted run of the
+  PostgreSQL session's RP-2063 branch): RM-355's
+  `test_rm_355_364.py::test_the_first_retryable_write_of_a_session_reads_its_history[insert]`
+  counted 27 interrupt checks where mongod 8.2.11 counted 26 -- the
+  reference's count moved, the one its parked journal flusher is meant to
+  pin (25 when the flusher ran free, CI run 49468422526). Three runs of it
+  alone passed.
+- MongoDB server, Linux CI (`mdb-binary (live)`, 2026-12-24; found by
+  the Mac's PostgreSQL session): `tests/mongod_live/test_yield_iterations.py`
+  counted one fewer yield or tracker ping than mongod, a different test
+  each run -- on `main` at 5b4852dad (run 51610016334,
+  `test_a_hash_join_pings_the_yield_policy_as_its_stages_do`, 28 against
+  29) and twice on PR #3951, which changes only the PostgreSQL server
+  (run 51620827773: `test_a_sub_pipeline_past_its_trial_or_first_load_pings_a_tracker_for_each`
+  365 against 366, then
+  `test_groups_read_through_a_cursor_stage_load_in_buffers` and one more,
+  12 against 13 and 157 against 158). Its third run passed. A count that
+  depends on timing, at the boundary of a yield interval.
+- MongoDB server, Linux CI (`mdb-binary (backlog)`, run 51768153782 job
+  160038926011, 2026-12-25, on PR #3961, which changes only the PostgreSQL
+  server; found by the Mac's PostgreSQL session): RM-216's regression test
+  `tests/backlog/test_rm_216_current_op_fields.py::test_a_running_writes_row_counts_its_yields_and_delinquency`
+  REGRESSED, `'delinquencyInfo' is not in list` -- a running update's
+  currentOp row with `numYields` but no `delinquencyInfo`, against
+  mongod 8.2.12; the traceback does not say whose row. Another PR's run of
+  the same job at the same time (51767977081) passed it, and the rerun
+  passed: a ticket held past the 50 ms delinquency interval or not, so a
+  shape that depends on timing.
 
 ## 7. Decisions (Joe, 2026-12-20)
 

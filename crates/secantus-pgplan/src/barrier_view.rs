@@ -265,7 +265,9 @@ pub(crate) fn barrier_join_of(
     let N::SelectStmt(s) = query else {
         return None;
     };
-    if !plain(s, true) {
+    // No FROM item, no view joined; said before the statement is copied
+    // (RP-303).
+    if !plain(s, true) || s.from_clause.is_empty() {
         return None;
     }
     let mut s = (**s).clone();

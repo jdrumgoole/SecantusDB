@@ -276,11 +276,11 @@ def test_a_null_range_bound_is_an_invalid_object_definition(dsn: str) -> None:
     )[-1] == ("42P17", "cannot specify NULL in range bound", None, None)
 
 
-@pytest.mark.backlog("RP-1755")
+@pytest.mark.backlog_fixed("RP-1755")
 def test_explicit_collations_conflict_below_an_operator(dsn: str) -> None:
     """`assign_collations_walker` carries an explicit collation up through
-    `||`, so two of them conflict wherever they meet; here only the two
-    operands of one comparison are looked at, and these run."""
+    `||`, so two of them conflict wherever they meet; only the two operands
+    of one comparison were looked at, and these ran."""
     message = 'collation mismatch between explicit collations "C" and "POSIX"'
     concat = "select 'a' collate \"C\" || 'b' collate \"POSIX\""
     nested = "select ('a' collate \"C\" || 'x') < ('b' collate \"POSIX\")"
@@ -290,11 +290,11 @@ def test_explicit_collations_conflict_below_an_operator(dsn: str) -> None:
     ]
 
 
-@pytest.mark.backlog("RP-1755")
+@pytest.mark.backlog_fixed("RP-1755")
 def test_a_stored_expressions_explicit_collations_conflict(dsn: str) -> None:
     """A column DEFAULT, a generated column and an index expression are
     refused at the conflicting clause, and a partition key with no
-    position; here each is created."""
+    position; each was created."""
     message = 'collation mismatch between explicit collations "C" and "POSIX"'
     default = "create table p1435 (a text default ('a' collate \"C\" || 'b' collate \"POSIX\"))"
     stored = (
@@ -309,4 +309,32 @@ def test_a_stored_expressions_explicit_collations_conflict(dsn: str) -> None:
         "CREATE TABLE",
         ("42P21", message, None, str(_at(index, "collate", 2))),
         ("42P21", message, None, None),
+    ]
+
+
+@pytest.mark.backlog_fixed("RP-1755")
+def test_a_conflict_cooked_with_no_query_text_has_no_position(dsn: str) -> None:
+    """A domain's CHECK and what ALTER TABLE adds are cooked with no query
+    text, so their 42P21 has no position; a table CHECK's has one."""
+    message = 'collation mismatch between explicit collations "C" and "POSIX"'
+    conflicting = "('a' collate \"C\" || 'b' collate \"POSIX\")"
+    check = 'create table q1435 (a text, check ((a collate "C" || \'x\') < (a collate "POSIX")))'
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("drop domain if exists d1435")
+    assert _run(
+        dsn,
+        [
+            "create domain d1435 as text"
+            ' check ((value collate "C" || \'x\') < (value collate "POSIX"))',
+            "create table p1435 (a text)",
+            f"alter table p1435 add column b text default {conflicting}",
+            f"alter table p1435 alter column a set default {conflicting}",
+            check,
+        ],
+    ) == [
+        ("42P21", message, None, None),
+        "CREATE TABLE",
+        ("42P21", message, None, None),
+        ("42P21", message, None, None),
+        ("42P21", message, None, str(_at(check, "collate", 2))),
     ]

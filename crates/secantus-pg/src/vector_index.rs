@@ -648,6 +648,7 @@ impl PgHandler {
             limit: None,
             order: Vec::new(),
             floor: false,
+            any_nulls: false,
         };
         let exprs = match &sel.residual {
             None => Some(Vec::new()),
@@ -870,7 +871,7 @@ impl PgHandler {
             }
             .option(),
         );
-        let index = Self::expression_index_doc(name, &options);
+        let index = Self::expression_index_doc(name, &key_spec, &options);
         let built = self.check_expr_keys(def, &index).and_then(|()| {
             if expressions.is_some() {
                 // The rows take their keys before the index is built from

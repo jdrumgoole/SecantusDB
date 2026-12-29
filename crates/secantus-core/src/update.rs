@@ -789,6 +789,9 @@ fn push_apply(arr: &mut Vec<Bson>, value: &Bson) -> R<()> {
             return Ok(());
         }
     };
+    if let Some((code, message)) = unprintable_push_modifier(m) {
+        return Err(Fallback::mongo(code, message));
+    }
     if let Some(problem) = push_modifier_error(m) {
         return Err(Fallback::mongo(2, problem));
     }
@@ -838,6 +841,16 @@ fn whole_number(v: &Bson) -> Option<i64> {
         Bson::Double(d) if d.fract() == 0.0 && d.abs() < 9.0e18 => Some(*d as i64),
         _ => None,
     }
+}
+
+/// A `$position` or `$slice` of a `$push` too deep for the message that would
+/// refuse it.
+fn unprintable_push_modifier(m: &Document) -> Option<(i32, String)> {
+    m.contains_key("$each").then_some(())?;
+    ["$position", "$slice"]
+        .iter()
+        .filter_map(|clause| m.get(clause))
+        .find_map(crate::depth::unprintable)
 }
 
 /// What mongod says about a `$push` value written with `$each`, or `None` when
@@ -1193,13 +1206,12 @@ fn apply_op(
                 // the standalone server reads as "$pop is not supported".
                 let dir_int = match crate::query::coerce_int64_argument(dir, path) {
                     None => {
-                        return Err(Fallback::mongo(
-                            9,
+                        return Err(crate::depth::quoting(dir, 9, || {
                             format!(
                                 "Expected a number in: {path}: {}",
                                 crate::query::bson_value_repr(dir)
-                            ),
-                        ));
+                            )
+                        }));
                     }
                     Some(Err(e)) => return Err(e),
                     Some(Ok(n)) => n,
@@ -1693,6 +1705,20 @@ fn apply_op(
     Ok(())
 }
 
+/// mongod's refusal (9) of an operator update that leaves one of its array
+/// filters unused, naming the identifier and quoting the update (measured
+/// 8.2.11, 2026-10-01).
+pub fn unused_array_filter_refusal(
+    array_filters: &[Document],
+    update: &Document,
+) -> Option<String> {
+    let unused = unused_array_filter(array_filters, update).filter(|_| is_operator_form(update))?;
+    Some(format!(
+        "The array filter for identifier '{unused}' was not used in the update {}",
+        render_shell(&Bson::Document(update.clone()))
+    ))
+}
+
 /// Apply an operator/replacement update document. `Err(Fallback::Defer)` => defer to
 /// the pure-Python `apply_update` (which also raises the right errors).
 pub fn apply_update(doc: &Document, update: &Document, is_upsert: bool) -> R<Document> {
@@ -1718,17 +1744,8 @@ pub fn apply_update_with(
     // *pipeline* is the genuine no-op, and is a different entry point.
     let has_op = is_operator_form(update);
     // A replacement uses no filter and is not asked to (measured 8.2.11).
-    if let Some(unused) = unused_array_filter(array_filters, update).filter(|_| has_op) {
-        // mongod names the identifier and quotes the update (measured 8.2.11,
-        // 2026-10-01); a Defer told the client "query uses a construct the
-        // Rust server does not support".
-        return Err(Fallback::mongo(
-            9,
-            format!(
-                "The array filter for identifier '{unused}' was not used in the update {}",
-                render_shell(&Bson::Document(update.clone()))
-            ),
-        ));
+    if let Some(refusal) = unused_array_filter_refusal(array_filters, update) {
+        return Err(Fallback::mongo(9, refusal));
     }
     if has_op && !array_filters_valid(array_filters, update) {
         return Err(Fallback::Defer); // invalid arrayFilters -> Python raises the exact code
@@ -1821,13 +1838,7 @@ pub fn apply_update_with(
                 }
             }
         }
-        if nesting_depth(&Bson::Document(result.clone()), 0) > MAX_NESTING_DEPTH {
-            return Err(Fallback::mongo(
-                15,
-                format!("Document exceeds maximum nesting depth of {MAX_NESTING_DEPTH}"),
-            )
-            .exec());
-        }
+        check_stored_depth(&result)?;
         Ok(result)
     } else {
         // A `$`-prefixed TOP-LEVEL key in a replacement is mongod's
@@ -1898,6 +1909,7 @@ pub fn apply_update_with(
             }
             new = ordered;
         }
+        check_stored_depth(&new)?;
         Ok(new)
     }
 }
@@ -1975,32 +1987,19 @@ fn dollar_field_error(
     }
 }
 
-/// The deepest a stored document may nest: documents and arrays inside one
-/// another, the document itself counting as one.
-const MAX_NESTING_DEPTH: usize = 180;
-
-/// How deep `value` nests, giving up once past the limit. A scalar is 0.
-fn nesting_depth(value: &Bson, above: usize) -> usize {
-    if above > MAX_NESTING_DEPTH {
-        return 0;
+/// Refuse an update whose result nests deeper than a stored document may.
+pub fn check_stored_depth(result: &Document) -> R<()> {
+    if crate::depth::exceeds_stored(result) {
+        return Err(Fallback::mongo(
+            15,
+            format!(
+                "Document exceeds maximum nesting depth of {}",
+                crate::depth::MAX_STORED
+            ),
+        )
+        .exec());
     }
-    match value {
-        Bson::Document(d) => {
-            1 + d
-                .values()
-                .map(|v| nesting_depth(v, above + 1))
-                .max()
-                .unwrap_or(0)
-        }
-        Bson::Array(a) => {
-            1 + a
-                .iter()
-                .map(|v| nesting_depth(v, above + 1))
-                .max()
-                .unwrap_or(0)
-        }
-        _ => 0,
-    }
+    Ok(())
 }
 
 /// Did a `$push` with `$sort` run over an array that holds anything?
@@ -2174,6 +2173,21 @@ pub const KNOWN_UPDATE_OPS: [&str; 15] = [
     "$bit",
 ];
 
+/// Whether an upsert's query holds `$expr` anywhere the parser reads it:
+/// at the top or under `$and` / `$or` / `$nor`.
+pub fn upsert_query_has_expr(query: &bson::Document) -> bool {
+    query.iter().any(|(key, value)| match key.as_str() {
+        "$expr" => true,
+        "$and" | "$or" | "$nor" => match value {
+            bson::Bson::Array(branches) => branches
+                .iter()
+                .any(|b| matches!(b, bson::Bson::Document(d) if upsert_query_has_expr(d))),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 /// The `(code, message)` mongod answers for a malformed update SPEC, or `None`
 /// if the spec's operators and paths are well formed. The parse-time half of
 /// update validation: mongod reports every one of these even when the filter
@@ -2282,6 +2296,16 @@ pub fn update_parse_error(update: &Document, array_filters: &[Document]) -> Opti
     }
 }
 
+/// mongod's message (10396001) for a field path of more than 255 components,
+/// in an update or an index key (measured 8.2.11, 2026-12-28).
+pub const TOO_MANY_DOTS: &str = "Field paths cannot contain more than 255 '.'";
+
+/// Whether mongod's `FieldRef` refuses the path for its length: at 255 dots,
+/// whatever the message says.
+pub fn path_has_too_many_dots(path: &str) -> bool {
+    crate::expr_parse::longer_than(path, 255)
+}
+
 /// The FIRST thing wrong with an update's operator paths, in document order.
 ///
 /// The empty-path and conflict checks share one walk because mongod interleaves
@@ -2329,6 +2353,19 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
             ));
         };
         for (field, value) in fields.iter() {
+            // Before anything the path or the operand is refused for.
+            let renamed = value.as_str().filter(|_| op == "$rename");
+            if path_has_too_many_dots(field) || renamed.is_some_and(path_has_too_many_dots) {
+                return Some(UpdatePathFault::Invalid(
+                    10_396_001,
+                    TOO_MANY_DOTS.to_string(),
+                ));
+            }
+            if let ("$push", Bson::Document(m)) = (op.as_str(), value) {
+                if let Some((code, message)) = unprintable_push_modifier(m) {
+                    return Some(UpdatePathFault::Invalid(code, message));
+                }
+            }
             if let Some(problem) = operator_argument_error(op, field, value) {
                 return Some(UpdatePathFault::Invalid(2, problem));
             }
@@ -2656,22 +2693,7 @@ pub fn path_not_viable_error(doc: &Document, update: &Document) -> Option<String
 /// `render_scalar` extended to arrays and sub-documents. mongod spaces the
 /// brackets — `[ 1 ]`, `{ a: 1 }` — in the `PathNotViable` message.
 fn render_value(v: &Bson) -> String {
-    match v {
-        Bson::Document(d) if d.is_empty() => "{}".to_string(),
-        Bson::Document(d) => {
-            let inner: Vec<String> = d
-                .iter()
-                .map(|(k, x)| format!("{k}: {}", render_value(x)))
-                .collect();
-            format!("{{ {} }}", inner.join(", "))
-        }
-        Bson::Array(a) if a.is_empty() => "[]".to_string(),
-        Bson::Array(a) => {
-            let inner: Vec<String> = a.iter().map(render_value).collect();
-            format!("[ {} ]", inner.join(", "))
-        }
-        _ => render_scalar(v),
-    }
+    render_scalar(v)
 }
 
 /// mongod's numeric domain for `$inc` / `$mul`: int32 / int64 / double /

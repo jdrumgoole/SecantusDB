@@ -284,7 +284,14 @@ impl<'p> Scope<'p> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if names.is_empty() && def.columns.len() == 1 {
+                        // A function that names its one column (a single
+                        // OUT parameter: `value` of
+                        // `jsonb_array_elements_text`) keeps that name under
+                        // the alias (`chooseScalarFunctionAlias`), the
+                        // alias its whole row (RP-2139).
+                        let own = crate::joins::range_function_call(rf)
+                            .and_then(crate::function_column_name);
+                        if names.is_empty() && def.columns.len() == 1 && own.is_none() {
                             def.columns[0].name = alias.clone();
                         }
                         for (c, n) in def.columns.iter_mut().zip(names) {
@@ -785,6 +792,152 @@ fn merge_using(
     out.extend(others(left));
     out.extend(others(right));
     Some((merged, out))
+}
+
+/// The FROM subqueries `items` holds, through unaliased joins, each with
+/// its alias and output names, where every name can be told from the text
+/// alone: an alias list, an `AS` name or a plain column reference
+/// (`FigureColname`'s other cases are not judged).
+fn derived_names(items: &[&pg_query::protobuf::Node], out: &mut Vec<(String, Vec<String>)>) {
+    for item in items {
+        match item.node.as_ref() {
+            Some(N::JoinExpr(j)) if j.alias.is_none() => {
+                let sides: Vec<&pg_query::protobuf::Node> =
+                    j.larg.iter().chain(j.rarg.iter()).map(|b| &**b).collect();
+                derived_names(&sides, out);
+            }
+            Some(N::RangeSubselect(rs)) => {
+                let Some(alias) = rs.alias.as_ref() else {
+                    continue;
+                };
+                let Some(N::SelectStmt(q)) = rs.subquery.as_deref().and_then(|n| n.node.as_ref())
+                else {
+                    continue;
+                };
+                if q.op != pg_query::protobuf::SetOperation::SetopNone as i32
+                    || !q.values_lists.is_empty()
+                {
+                    continue;
+                }
+                let aliased = names_of_list(&alias.colnames);
+                let mut names = Vec::new();
+                let mut known = true;
+                for (k, t) in q.target_list.iter().enumerate() {
+                    let name = match t.node.as_ref() {
+                        Some(N::ResTarget(rt)) if !rt.name.is_empty() => Some(rt.name.clone()),
+                        Some(N::ResTarget(rt)) => {
+                            match rt.val.as_deref().and_then(|v| v.node.as_ref()) {
+                                Some(N::ColumnRef(c)) => {
+                                    match c.fields.last().and_then(|f| f.node.as_ref()) {
+                                        Some(N::String(s)) => Some(s.sval.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    match aliased.get(k).cloned().or(name) {
+                        Some(n) => names.push(n),
+                        None => known = false,
+                    }
+                }
+                if known {
+                    out.push((alias.aliasname.clone(), names));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 42703 `column s.x does not exist` for the first reference in `clause`
+/// to a column a FROM subquery of `items` does not output
+/// (`scanNSItemForColumn` finding none). A name two items share, or a
+/// subquery whose names cannot all be told, is left to the planner.
+fn derived_columns_exist(
+    clause: &pg_query::protobuf::Node,
+    items: &[&pg_query::protobuf::Node],
+) -> Result<()> {
+    let mut derived = Vec::new();
+    derived_names(items, &mut derived);
+    if derived.is_empty() {
+        return Ok(());
+    }
+    let mut first: Option<Error> = None;
+    let mut c = clause.clone();
+    crate::walk_expr(&mut c, &mut |node| {
+        if first.is_some() {
+            return Ok(());
+        }
+        let Some(N::ColumnRef(c)) = node.node.as_ref() else {
+            return Ok(());
+        };
+        let [q, col] = c.fields.as_slice() else {
+            return Ok(());
+        };
+        let (Some(N::String(q)), Some(N::String(col))) = (q.node.as_ref(), col.node.as_ref())
+        else {
+            return Ok(());
+        };
+        let mut hits = derived.iter().filter(|(a, _)| *a == q.sval);
+        if let (Some((_, names)), None) = (hits.next(), hits.next()) {
+            if !names.contains(&col.sval) {
+                set_error_location(c.location);
+                first = Some(Error::Sqlstate(
+                    "42703",
+                    format!("column {}.{} does not exist", q.sval, col.sval),
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    first.map_or(Ok(()), Err)
+}
+
+/// `select_common_type` over each USING / NATURAL column pair of `j`, whose
+/// sides `on` holds (`buildMergedJoinVar`): two typed columns of different
+/// categories are 42804 `JOIN/USING types ... cannot be matched`. A side
+/// this cannot type is left to the planner.
+fn using_types_match(j: &pg_query::protobuf::JoinExpr, on: &Scope) -> Result<()> {
+    if !on.complete || on.tables.len() != side_leaves(j) {
+        return Ok(());
+    }
+    let mut leaves = on.tables.iter().map(|(_, d)| d);
+    let (Some(left), Some(right)) = (
+        j.larg.as_deref().and_then(|l| item_columns(l, &mut leaves)),
+        j.rarg.as_deref().and_then(|r| item_columns(r, &mut leaves)),
+    ) else {
+        return Ok(());
+    };
+    let names: Vec<String> = if j.is_natural {
+        left.iter()
+            .filter(|l| right.iter().any(|r| r.name == l.name))
+            .map(|l| l.name.clone())
+            .collect()
+    } else {
+        names_of_list(&j.using_clause)
+    };
+    for u in &names {
+        let (Some(l), Some(r)) = (
+            left.iter().find(|c| c.name == *u),
+            right.iter().find(|c| c.name == *u),
+        ) else {
+            continue;
+        };
+        let (Some(lc), Some(rc)) = (part_category(&l.pg_type), part_category(&r.pg_type)) else {
+            continue;
+        };
+        if lc != rc {
+            return Err(Error::DatatypeMismatch(format!(
+                "JOIN/USING types {} and {} cannot be matched",
+                display_type(&l.pg_type),
+                display_type(&r.pg_type)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How many FROM leaves a FROM item holds: one, or a join's sides' sum.
@@ -1354,6 +1507,37 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
                 && untyped(e.lexpr.as_deref())
                 && untyped(e.rexpr.as_deref())
                 && !user_ops::defines("||")
+            {
+                return Some("text".into());
+            }
+            // A type with its own `T || T` (`byteacat`, `bitcat`,
+            // `tsvector_concat`, `tsquery_or`, `jsonb_concat`): an untyped
+            // literal beside it takes the type (`binary_oper_exact`), and
+            // the result is the type, never text.
+            let own_concat = |t: &Option<String>| {
+                t.as_deref()
+                    .filter(|t| matches!(*t, "bytea" | "varbit" | "tsvector" | "tsquery" | "jsonb"))
+                    .map(str::to_string)
+            };
+            if op == "||" && !user_ops::defines("||") {
+                match (own_concat(&l), own_concat(&r)) {
+                    (Some(a), Some(b)) if a == b => return Some(a),
+                    (Some(a), None) if untyped(e.rexpr.as_deref()) => return Some(a),
+                    (None, Some(b)) if untyped(e.lexpr.as_deref()) => return Some(b),
+                    _ => {}
+                }
+            }
+            // An untyped literal beside a typed non-array operand resolves
+            // to `textanycat` / `anytextcat` (`'x' || 1` is text): the
+            // literal takes `text`, the other side `anynonarray`.
+            let nonarray = |t: &Option<String>| {
+                t.as_deref()
+                    .is_some_and(|t| !t.is_empty() && t != "unknown" && !t.ends_with("[]"))
+            };
+            if op == "||"
+                && !user_ops::defines("||")
+                && ((untyped(e.lexpr.as_deref()) && nonarray(&r))
+                    || (untyped(e.rexpr.as_deref()) && nonarray(&l)))
             {
                 return Some("text".into());
             }
@@ -2582,15 +2766,17 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
                     nonvars.push(item);
                 }
             }
+            crate::cancel::check()?;
             let target = match (e.lexpr.as_deref(), nonvars.len()) {
                 (Some(lexpr), n) if n > 1 => {
                     let mut parts = Vec::with_capacity(n + 1);
                     parts.push(lexpr);
                     parts.extend(nonvars.iter().copied());
-                    common_type(&parts, scope).map(crate::domain_base)
+                    common_type_cancellable(&parts, scope)?.map(crate::domain_base)
                 }
                 _ => Some(crate::domain_base(l.clone())),
             };
+            crate::cancel::check()?;
             if let Some(target) = target {
                 for (i, item) in nonvars.iter().enumerate() {
                     if i % 1024 == 1023 {
@@ -2714,6 +2900,23 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             }
             if let (Some(arg), Some(tn)) = (tc.arg.as_deref(), tc.type_name.as_ref()) {
                 let target = type_name_of(tn);
+                // `coerce_record_to_complex` pairs a ROW's fields with the
+                // composite's columns when the statement is analysed, so a
+                // ROW of the wrong width is 42846 before any planning --
+                // under EXPLAIN too, and over an empty table (RP-1972).
+                if let (Some(N::RowExpr(row)), Some((_, fields))) =
+                    (arg.node.as_ref(), user_composite(&target))
+                {
+                    if row.args.len() != fields.len() {
+                        let few = row.args.len() < fields.len();
+                        set_error_location(tc.location);
+                        return Err(Error::CannotCoerce(format!(
+                            "cannot cast type record to {}\nDetail: Input has too {} columns.",
+                            crate::display_type(&target),
+                            if few { "few" } else { "many" }
+                        )));
+                    }
+                }
                 if crate::vector::in_use() && !is_untyped_literal(arg) {
                     if let Some(e) = vector_operand_type(arg, scope)
                         .and_then(|s| crate::vector::cast_refused(&s, &target))
@@ -2918,25 +3121,45 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             // (`transformJoinOnClause` sets the namespace to the join's
             // own). In `FROM e, s JOIN k ON b = k.a`, `b` is `k.b`
             // alone, so the `text = integer` is judged (RP-416).
+            let mut on = Scope {
+                tables: Vec::new(),
+                complete: true,
+                unresolved: false,
+                parent: scope.parent,
+                lookup: Some(cx.lookup),
+                ctes: cx.ctes.clone(),
+                merged: Vec::new(),
+                using_aliases: Vec::new(),
+                rowtypes: Vec::new(),
+            };
+            for side in j.larg.iter().chain(j.rarg.iter()) {
+                on.add(side, &cx.ctes, cx.lookup);
+            }
+            // `buildMergedJoinVar`: each USING / NATURAL column pair is
+            // typed by `select_common_type`, 42804 when the two sides are
+            // not of one category (RP-1687).
+            if j.is_natural || !j.using_clause.is_empty() {
+                using_types_match(j, &on)?;
+            }
             if let Some(q) = j.quals.as_deref() {
-                let mut on = Scope {
-                    tables: Vec::new(),
-                    complete: true,
-                    unresolved: false,
-                    parent: scope.parent,
-                    lookup: Some(cx.lookup),
-                    ctes: cx.ctes.clone(),
-                    merged: Vec::new(),
-                    using_aliases: Vec::new(),
-                    rowtypes: Vec::new(),
-                };
-                for side in j.larg.iter().chain(j.rarg.iter()) {
-                    on.add(side, &cx.ctes, cx.lookup);
-                }
+                let sides: Vec<&pg_query::protobuf::Node> =
+                    j.larg.iter().chain(j.rarg.iter()).map(|b| &**b).collect();
+                derived_columns_exist(q, &sides)?;
                 walk(q, &on, cx)?;
                 // Judged in the whole FROM list's scope: a relation missing
                 // anywhere in it leaves the literal to the planner.
                 unknown_as_boolean(q, scope)?;
+                // `transformJoinOnClause` coerces the ON to boolean
+                // (RP-1687): `on k.a` over an int is 42804.
+                if let Some(t) = not_boolean(q, &on) {
+                    let loc = crate::srf_place::leftmost(q);
+                    if loc >= 0 {
+                        set_error_location(loc);
+                    }
+                    return Err(Error::DatatypeMismatch(format!(
+                        "argument of JOIN/ON must be type boolean, not type {t}"
+                    )));
+                }
             }
         }
         N::SubLink(sl) => {
@@ -3338,6 +3561,7 @@ fn check_select_values(
         if parent.is_none() {
             no_aggregate_in_where(w)?;
         }
+        derived_columns_exist(w, &s.from_clause.iter().collect::<Vec<_>>())?;
         walk(w, &scope, &cx)?;
         clause_is_boolean(w, &scope, "WHERE")?;
     }
@@ -4213,24 +4437,51 @@ fn nth_output_type(
 /// The type several branches share: their known types agreeing (numbers
 /// meeting as numeric), untyped literals ignored.
 fn common_type(parts: &[&pg_query::protobuf::Node], scope: &Scope) -> Option<String> {
+    common_type_with(parts, scope, &|| Ok(())).unwrap_or_default()
+}
+
+/// [`common_type`] of a list long enough to plan for a noticeable time (an
+/// `IN` list's members): a cancellation point every 1,024 members, as the
+/// loops around its one caller have (RP-303).
+fn common_type_cancellable(
+    parts: &[&pg_query::protobuf::Node],
+    scope: &Scope,
+) -> Result<Option<String>> {
+    common_type_with(parts, scope, &crate::cancel::check)
+}
+
+fn common_type_with(
+    parts: &[&pg_query::protobuf::Node],
+    scope: &Scope,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<String>> {
     use pg_query::protobuf::a_const::Val;
     let mut out: Option<String> = None;
-    for p in parts {
+    for (i, p) in parts.iter().enumerate() {
+        if i % 1024 == 1023 {
+            check()?;
+        }
         let t = match p.node.as_ref() {
             Some(N::AConst(c)) if c.isnull || matches!(c.val, Some(Val::Sval(_))) => continue,
-            _ => operand_type(p, scope)?,
+            _ => match operand_type(p, scope) {
+                Some(t) => t,
+                None => return Ok(None),
+            },
         };
         out = Some(match out {
             None => t,
-            Some(o) => select_common(&o, &t)?,
+            Some(o) => match select_common(&o, &t) {
+                Some(common) => common,
+                None => return Ok(None),
+            },
         });
     }
     // Every input an untyped literal (or NULL): `select_common_type`
     // resolves them as text.
-    match out {
+    Ok(match out {
         None if !parts.is_empty() => Some("text".into()),
         out => out,
-    }
+    })
 }
 
 /// A bare column in HAVING that no FROM item (nor an enclosing query) has is

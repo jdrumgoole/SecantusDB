@@ -130,8 +130,19 @@ fn validator_problem(v: &Document) -> Option<CommandError> {
     if let Some((code, name, msg)) = crate::find::json_schema_error_in_filter(v) {
         return Some(CommandError::new(code, name, msg));
     }
-    secantus_core::query::first_unknown_operator(v)
-        .map(|op| CommandError::new(2, "BadValue", format!("unknown operator: {op}")))
+    if let Some(op) = secantus_core::query::first_unknown_operator(v) {
+        return Some(CommandError::new(
+            2,
+            "BadValue",
+            format!("unknown operator: {op}"),
+        ));
+    }
+    let (code, why) = secantus_core::query::parse_refusal(v)?;
+    Some(CommandError::new(
+        code,
+        crate::util::error_code_name(code),
+        why,
+    ))
 }
 
 /// The operators a validator may not hold, anywhere in it: `$where`, `$text`
@@ -3443,6 +3454,33 @@ enum PartialProblem {
     /// An expression a partial index cannot hold, as mongod prints the
     /// offending node of its parsed tree.
     Unsupported(String),
+    /// Nested past [`MAX_PARTIAL_FILTER_DEPTH`].
+    TooDeep,
+}
+
+/// mongod's `internalPartialFilterExpressionMaxDepth`: the levels of a partial
+/// filter's parsed tree, its leaves among them (measured 8.2.11, 2026-12-28).
+const MAX_PARTIAL_FILTER_DEPTH: usize = 4;
+
+/// The operator barred from a partial filter altogether, wherever it stands:
+/// mongod parses the whole filter before it judges a node of it.
+fn barred_in_partial_filter(filter: &Document) -> Option<PartialProblem> {
+    filter.iter().find_map(|(key, value)| match key.as_str() {
+        "$expr" => Some(PartialProblem::NotAllowed(224, "Location224", "$expr")),
+        "$jsonSchema" => Some(PartialProblem::NotAllowed(
+            224,
+            "Location224",
+            "$jsonSchema",
+        )),
+        "$where" => Some(PartialProblem::NotAllowed(2, "BadValue", "$where")),
+        "$text" => Some(PartialProblem::NotAllowed(2, "BadValue", "$text")),
+        "$and" | "$or" | "$nor" => value
+            .as_array()?
+            .iter()
+            .filter_map(Bson::as_document)
+            .find_map(barred_in_partial_filter),
+        _ => None,
+    })
 }
 
 /// The first expression in `filter` a partial index does not support
@@ -3452,38 +3490,50 @@ enum PartialProblem {
 /// debug print of the node; it is reproduced for the single-value forms and
 /// approximated beyond them.
 fn partial_filter_problem(filter: &Document) -> Option<PartialProblem> {
-    let show = |v: &Bson| argtypes::render_stage_value(v);
+    barred_in_partial_filter(filter).or_else(|| unsupported_in_partial_filter(filter, 1))
+}
+
+/// [`partial_filter_problem`]'s walk of the parsed tree, `filter` at `level`.
+fn unsupported_in_partial_filter(filter: &Document, level: usize) -> Option<PartialProblem> {
+    let show = secantus_core::query::bson_value_repr;
+    if level > MAX_PARTIAL_FILTER_DEPTH {
+        return Some(PartialProblem::TooDeep);
+    }
+    // Several conditions are an `$and` of their own; one stands by itself.
+    let conditions: usize = filter
+        .iter()
+        .map(|(key, value)| match value {
+            Bson::Document(d) if !key.starts_with('$') => d
+                .keys()
+                .filter(|k| k.starts_with('$') && *k != "$options")
+                .count()
+                .max(1),
+            _ => 1,
+        })
+        .sum();
+    let level = level + usize::from(conditions > 1);
+    if level > MAX_PARTIAL_FILTER_DEPTH {
+        return Some(PartialProblem::TooDeep);
+    }
     for (key, value) in filter {
         match key.as_str() {
-            "$expr" => return Some(PartialProblem::NotAllowed(224, "Location224", "$expr")),
-            "$jsonSchema" => {
-                return Some(PartialProblem::NotAllowed(
-                    224,
-                    "Location224",
-                    "$jsonSchema",
-                ))
+            "$and" | "$or" => {
+                let clauses = value.as_array().into_iter().flatten();
+                if let Some(p) = clauses
+                    .filter_map(Bson::as_document)
+                    .find_map(|c| unsupported_in_partial_filter(c, level + 1))
+                {
+                    return Some(p);
+                }
             }
-            "$where" => return Some(PartialProblem::NotAllowed(2, "BadValue", "$where")),
-            "$text" => return Some(PartialProblem::NotAllowed(2, "BadValue", "$text")),
-            "$and" | "$or" | "$nor" => {
-                let clauses: Vec<&Document> = match value {
-                    Bson::Array(a) => a.iter().filter_map(Bson::as_document).collect(),
-                    _ => Vec::new(),
-                };
-                for clause in &clauses {
-                    if let Some(p) = partial_filter_problem(clause) {
-                        return Some(p);
+            "$nor" => {
+                let mut tree = String::from("$nor\n");
+                for clause in value.as_array().into_iter().flatten() {
+                    for (f, v) in clause.as_document().into_iter().flatten() {
+                        tree.push_str(&format!("    {f} $eq {}\n", show(v)));
                     }
                 }
-                if key == "$nor" {
-                    let mut tree = String::from("$nor\n");
-                    for clause in clauses {
-                        for (f, v) in clause {
-                            tree.push_str(&format!("    {f} $eq {}\n", show(v)));
-                        }
-                    }
-                    return Some(PartialProblem::Unsupported(tree));
-                }
+                return Some(PartialProblem::Unsupported(tree));
             }
             _ if key.starts_with('$') => {}
             field => {
@@ -3882,26 +3932,30 @@ fn undo_request(
 /// pattern's own shape, in the order it checks it, then a plugin it does not
 /// know. The spec is quoted as it was given.
 fn key_problem(spec: &Document) -> Option<CommandError> {
+    let problem = key_pattern_problem(spec.get_document("key").ok()?)?;
+    // Too many fields, or too long a path, does not quote the spec.
+    if matches!(problem.code, 13_103 | 10_396_001) {
+        return Some(problem);
+    }
     let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
-    let cannot = |why: &str| {
-        CommandError::new(
-            67,
-            "CannotCreateIndex",
-            format!("Error in specification {text} :: caused by :: {why}"),
-        )
-    };
-    let Some(Bson::Document(key)) = spec.get("key") else {
-        return None;
-    };
+    Some(CommandError::new(
+        problem.code,
+        crate::util::error_code_name(problem.code),
+        format!(
+            "Error in specification {text} :: caused by :: {}",
+            problem.errmsg
+        ),
+    ))
+}
+
+/// [`key_problem`] for the pattern alone.
+fn key_pattern_problem(key: &Document) -> Option<CommandError> {
+    let cannot = |why: &str| CommandError::new(67, "CannotCreateIndex", why.to_string());
     if key.is_empty() {
         return Some(cannot("Index keys cannot be empty."));
     }
     let coded = |code: i32, why: &str| {
-        CommandError::new(
-            code,
-            crate::util::error_code_name(code),
-            format!("Error in specification {text} :: caused by :: {why}"),
-        )
+        CommandError::new(code, crate::util::error_code_name(code), why.to_string())
     };
     // What kind of index it is comes first: a wildcard one when a wildcard
     // field's value is no string, else the LAST string the pattern holds.
@@ -4002,6 +4056,14 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
         }
         if field.is_empty() {
             return Some(cannot("Index keys cannot be an empty field."));
+        }
+        // The key's value has been read by then, and nothing else of its path.
+        if secantus_core::update::path_has_too_many_dots(field) {
+            return Some(CommandError::new(
+                10_396_001,
+                "Location10396001",
+                secantus_core::update::TOO_MANY_DOTS,
+            ));
         }
         if field == secantus_core::fts::TERM_FIELD && value.as_str() != Some("text") {
             return Some(cannot("Index key contains an illegal field name: '_fts'"));
@@ -4582,6 +4644,148 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
     None
 }
 
+/// A spec as mongod has filled it in once it has read the fields: a TTL out
+/// of range is the largest one, and the version is there.
+fn filled_index_spec(spec: &Document) -> Document {
+    let mut filled = spec.clone();
+    if let Some(ttl) = filled.get_mut("expireAfterSeconds") {
+        if !as_i64(ttl).is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n)) {
+            *ttl = Bson::Int32(i32::MAX);
+        }
+    }
+    if !filled.contains_key("v") {
+        filled.insert("v", 2_i32);
+    }
+    filled
+}
+
+/// What mongod refuses in a `create`'s `idIndex`, in its order (measured
+/// 8.2.11, 2026-12-28): the fields as `createIndexes` reads them but quoted
+/// without the spec, then the options, the key, the collation, the name.
+/// `default` is the collection's own collation; `None` when that is refused,
+/// which mongod says before it compares the two.
+pub(crate) fn id_index_problem(
+    spec: &Document,
+    default: Option<Option<&secantus_core::collation::Collation>>,
+) -> Option<CommandError> {
+    let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
+    let refuse =
+        |code: i32, name: &str, why: String| Some(CommandError::new(code, name.to_string(), why));
+    if !spec.contains_key("clustered") {
+        if let Some(unknown) = spec.keys().find(|k| {
+            !matches!(k.as_str(), "key" | "name") && !INDEX_SPEC_KNOWN_OPTIONS.contains(&k.as_str())
+        }) {
+            return refuse(
+                197,
+                "InvalidIndexSpecificationOption",
+                format!(
+                    "The field '{unknown}' is not valid for an index specification. \
+                     Specification: {text}"
+                ),
+            );
+        }
+    }
+    if let Some(mut e) = index_spec_fields_problem(spec) {
+        let prefix = format!("Error in specification {text} :: caused by :: ");
+        if let Some(why) = e.errmsg.strip_prefix(&prefix) {
+            e.errmsg = why.to_string();
+        }
+        return Some(e);
+    }
+    if matches!(spec.get("collation"), Some(Bson::Document(c)) if c.is_empty()) {
+        return refuse(
+            2,
+            "BadValue",
+            "The field 'collation' cannot be an empty object.".into(),
+        );
+    }
+    for field in ["key", "name"] {
+        if !spec.contains_key(field) {
+            return refuse(
+                9,
+                "FailedToParse",
+                format!("The '{field}' field is a required property of an index specification"),
+            );
+        }
+    }
+    let key = spec.get_document("key").ok()?;
+    let on = |option: &str| {
+        spec.get(option)
+            .is_some_and(|v| crate::util::truthy_number_or_bool(v) == Some(true))
+    };
+    let invalid = if on("unique") && on("prepareUnique") {
+        Some("cannot create an index with the 'unique' option and the 'prepareUnique' option")
+    } else if spec.contains_key("weights") && !key.values().any(|v| v.as_str() == Some("text")) {
+        Some("the field 'weights' can only be specified with text indexes")
+    } else {
+        None
+    };
+    if let Some(why) = invalid {
+        return refuse(
+            67,
+            "CannotCreateIndex",
+            format!("Invalid index specification {text}; {why}"),
+        );
+    }
+    let mut filled = filled_index_spec(spec);
+    if let Some(option) = spec
+        .keys()
+        .find(|k| !matches!(k.as_str(), "key" | "name" | "v" | "ns" | "collation"))
+    {
+        return refuse(
+            197,
+            "InvalidIndexSpecificationOption",
+            format!(
+                "The field '{option}' is not valid for an _id index specification. \
+                 Specification: {}",
+                argtypes::render_stage_value(&Bson::Document(filled))
+            ),
+        );
+    }
+    if key.len() != 1 || key.get("_id").and_then(as_i64) != Some(1) {
+        return refuse(
+            2,
+            "BadValue",
+            format!(
+                "The field 'key' for an _id index must be {{_id: 1}}, but got {}",
+                crate::ddl_checks::spaced_value(&Bson::Document(key.clone()))
+            ),
+        );
+    }
+    let default = default?;
+    let own = match crate::util::requested_collation(spec) {
+        Ok(requested) => requested.named(),
+        Err(e) => return Some(e),
+    };
+    let same = match (&own, default) {
+        (None, _) | (Some(None), None) => true,
+        (Some(Some(own)), Some(default)) => own.same(default),
+        _ => false,
+    };
+    if !same {
+        return refuse(
+            2,
+            "BadValue",
+            "'idIndex' must have the same collation as the collection.".into(),
+        );
+    }
+    if spec.get_str("name") == Ok("") {
+        filled.remove("collation");
+        if let Some(default) = default {
+            filled.insert("collation", default.spec().clone());
+        }
+        return refuse(
+            67,
+            "CannotCreateIndex",
+            format!(
+                "Error in specification {} :: caused by :: index name cannot be empty",
+                argtypes::render_stage_value(&Bson::Document(filled))
+            ),
+        );
+    }
+    None
+}
+
 /// Why mongod refuses an index spec before building anything, or `None`.
 /// Each message is what 8.2.11 answered (2026-10-10); all of these specs
 /// used to be accepted and an index built from them.
@@ -4660,6 +4864,20 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
                 ),
             ));
         }
+        if matches!(spec.get("collation"), Some(Bson::Document(c)) if c.is_empty()) {
+            return Some(in_spec(
+                2,
+                "BadValue",
+                &text,
+                "The field 'collation' cannot be an empty object.",
+            ));
+        }
+        if spec.contains_key("weights") {
+            return Some(cannot(&format!(
+                "Invalid index specification {text}; the field 'weights' can only be specified \
+                 with text indexes"
+            )));
+        }
         if let Some(option) = spec
             .keys()
             .find(|k| !matches!(k.as_str(), "key" | "name" | "v" | "ns" | "collation"))
@@ -4669,7 +4887,8 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
                 "InvalidIndexSpecificationOption",
                 format!(
                     "The field '{option}' is not valid for an _id index specification. \
-                     Specification: {versioned_text}"
+                     Specification: {}",
+                    argtypes::render_stage_value(&Bson::Document(filled_index_spec(spec)))
                 ),
             ));
         }
@@ -4867,12 +5086,32 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
                     &format!("{op} is not allowed in this context"),
                 ))
             }
+            // Parsed whole before what it holds is judged.
+            _ if secantus_core::query::parse_refusal(filter).is_some() => {
+                let (code, why) = secantus_core::query::parse_refusal(filter)?;
+                return Some(in_spec(
+                    code,
+                    &crate::util::error_code_name(code),
+                    &text,
+                    &why,
+                ));
+            }
             Some(PartialProblem::Unsupported(tree)) => {
                 return Some(in_spec(
                     67,
                     "CannotCreateIndex",
                     &versioned_text,
                     &format!("Expression not supported in partial index: {tree}"),
+                ))
+            }
+            Some(PartialProblem::TooDeep) => {
+                return Some(in_spec(
+                    67,
+                    "CannotCreateIndex",
+                    &versioned_text,
+                    &format!(
+                        "partialFilterExpression depth may not exceed {MAX_PARTIAL_FILTER_DEPTH}"
+                    ),
                 ))
             }
             None => {}
@@ -4973,6 +5212,19 @@ pub(crate) const COLLMOD_FIELDS: &[&str] = &[
     "timeseriesBucketsMayHaveMixedSchemaData",
 ];
 
+/// Whether `system.{rest}` is one of the collections mongod keeps its own
+/// state in, which a client may write too (measured 8.2.11, 2026-12-29).
+fn internal_system_collection(db: &str, rest: &str) -> bool {
+    match db {
+        "config" => matches!(
+            rest,
+            "sessions" | "indexBuilds" | "preimages" | "sharding_ddl_coordinators"
+        ),
+        "local" => matches!(rest, "replset" | "healthlog"),
+        _ => false,
+    }
+}
+
 /// mongod's refusal of a collection name it will not create (measured 8.2.11,
 /// 2026-10-01). These used to be created.
 fn invalid_collection_name(db: &str, coll: &str) -> Option<CommandError> {
@@ -4993,7 +5245,8 @@ fn invalid_collection_name(db: &str, coll: &str) -> Option<CommandError> {
         let allowed = matches!(
             rest,
             "views" | "profile" | "js" | "users" | "roles" | "version"
-        ) || rest.starts_with("buckets.");
+        ) || rest.starts_with("buckets.")
+            || internal_system_collection(db, rest);
         if !allowed {
             return err(format!("Invalid system namespace: {db}.{coll}"));
         }
@@ -5021,7 +5274,7 @@ pub(crate) fn invalid_write_namespace(db: &str, coll: &str) -> Option<CommandErr
             "js" | "users" => {}
             "roles" | "version" if db == "admin" => {}
             "views" | "profile" => return err(format!("cannot write to {db}.{coll}")),
-            _ if rest.starts_with("buckets.") => {}
+            _ if rest.starts_with("buckets.") || internal_system_collection(db, rest) => {}
             _ => return err(format!("Invalid system namespace: {db}.{coll}")),
         }
     }
@@ -5125,6 +5378,15 @@ fn index_options(spec: &Document) -> Document {
         // `sparse: 1.0` is the same index as `sparse: true`.
         .map(|(k, v)| match k.as_str() {
             "sparse" => (k.clone(), Bson::Boolean(true)),
+            // Two filters that parse alike are one filter: `{a: 1}` and
+            // `{$and: [{a: {$eq: 1}}]}` (measured 8.2.11, 2026-12-28).
+            "partialFilterExpression" => match v {
+                Bson::Document(f) => (
+                    k.clone(),
+                    Bson::Document(crate::explain::parsed::normalized(f)),
+                ),
+                _ => (k.clone(), v.clone()),
+            },
             _ => (k.clone(), v.clone()),
         })
         .collect()

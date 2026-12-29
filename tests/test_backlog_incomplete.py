@@ -63,6 +63,43 @@ def test_a_lost_worker_or_no_collection_is_incomplete() -> None:
     assert read("")[1] == ["pytest did not finish collecting"]
 
 
+def test_an_unreadable_record_is_incomplete() -> None:
+    passed = {"nodeid": "a", "outcome": "passed"}
+    text = _report({"collected": ["a"]}, passed) + '\n{"nodeid": "b", "outco'
+    results, problems = _backlog().read_report(text)
+    assert results == {"a": passed}
+    assert problems == ['an unreadable record: {"nodeid": "b", "outco']
+
+
+WRITER = """
+import sys
+import conftest
+
+for i in range(1500):
+    conftest._record({"nodeid": f"{sys.argv[1]}-{i}", "pad": "x" * (i % 97)})
+"""
+
+
+def test_records_written_by_several_processes_at_once_all_arrive(tmp_path: Path) -> None:
+    """Every xdist worker appends to the one report. On Windows an append is
+    a seek and then a write, and four workers lost records to each other
+    (one test of 351 on the CI runner, 2026-12-25: verify called the run
+    INCOMPLETE, as it should). Run where it matters: Windows."""
+    (tmp_path / "conftest.py").write_text((ROOT / "tests/backlog/conftest.py").read_text())
+    (tmp_path / "writer.py").write_text(WRITER)
+    report = tmp_path / "report.json"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "SECANTUS_"))}
+    env |= {"SECANTUS_BACKLOG_REPORT": str(report), "PYTHONPATH": str(ROOT)}
+    writers = [
+        subprocess.Popen([sys.executable, "writer.py", f"w{k}"], cwd=tmp_path, env=env)
+        for k in range(4)
+    ]
+    assert [w.wait(timeout=120) for w in writers] == [0, 0, 0, 0]
+    results, problems = _backlog().read_report(report.read_text())
+    assert problems == ["pytest did not finish collecting"]
+    assert len(results) == 4 * 1500
+
+
 @pytest.mark.parametrize("workers", ["0", "2"])
 @pytest.mark.parametrize("die", [False, True])
 def test_a_killed_test_is_seen_in_a_real_run(tmp_path: Path, workers: str, die: bool) -> None:

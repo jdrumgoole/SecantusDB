@@ -187,6 +187,7 @@ pub(crate) fn filter_selectivity(
         FilterKind::NotEqual(l, r) => 1.0 - 1.0 / nd_of(l)?.max(nd_of(r)?).max(1.0),
         // `var_eq_const`: one value of the column's distinct ones.
         FilterKind::EqualsConst(k, _) => 1.0 / nd_of(k)?.max(1.0),
+        FilterKind::ExprConst { negate } => secantus_pgplan::joins::expr_const_selectivity(*negate),
         FilterKind::Or(arms) => {
             let mut s = 0.0;
             for a in arms {

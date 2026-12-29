@@ -281,9 +281,10 @@ pub(super) fn build(
         && projection.is_some()
         && sort.is_none()
         && group.is_none()
-        && collation.is_none()
-        && !nothing;
-    if joins.is_empty() || (front.seek.as_ref().is_some_and(|s| !s.fetched) && !covered) {
+        && collation.is_none();
+    if joins.is_empty()
+        || (front.seek.as_ref().is_some_and(|s| !s.fetched) && !covered && group.is_none())
+    {
         return None;
     }
     // Under a collation a query is built with a filter, paging and a sort
@@ -329,7 +330,7 @@ pub(super) fn build(
         collator: under_collator,
     } = match (sort, group) {
         (None, None) if covered => {
-            let under = super::find::covered_under(uuid, front, projection?)?;
+            let under = super::find::covered_under(uuid, front, projection?, nothing)?;
             slots = Slots(
                 under
                     .plan
@@ -345,23 +346,20 @@ pub(super) fn build(
         // A `$group` in front: the joins read its groups, `newObj`s, from
         // the node after it. Over a plain scan, nothing else in front.
         (None, Some(g)) => {
-            if front.filter.is_some()
-                || front.skip > 0
+            if front.skip > 0
                 || front.limited()
-                || front.seek.is_some()
                 || collation.is_some()
-                || projection.is_some()
                 || (super::group::reads(g).is_none() && !super::group::reads_document(g))
             {
                 return None;
             }
-            let plan = super::group::build(g, uuid, false, front, None)?;
+            let plan = super::group::build_with(g, uuid, false, front, None, nothing, projection)?;
             let node = u32::try_from(plan.query_plan.get_i32("planNodeId").ok()?).ok()?;
             slots = Slots(plan.result);
             Under {
                 plan,
                 node,
-                frames: 0,
+                frames: super::group::frames_taken(g, front)?,
                 collator: None,
             }
         }
