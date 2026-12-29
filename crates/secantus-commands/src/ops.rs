@@ -894,6 +894,14 @@ fn coauthorized(users: &[(String, String)], caller: &[(String, String)]) -> bool
     (users.is_empty() && caller.is_empty()) || users.iter().any(|u| caller.contains(u))
 }
 
+/// Whether a `currentOp` asks for the caller's operations only. The one
+/// reading of `$ownOps`, for the privilege check and for the rows: while each
+/// had its own, `0.5` passed the check as true and listed everyone's
+/// operations as false.
+pub(crate) fn own_ops(command: &Document) -> bool {
+    command.get("$ownOps").is_some_and(crate::util::true_value)
+}
+
 /// `makeSessionFilterForAuthenticatedUsers`: the sessions of the caller's
 /// one user, by the digest their `uid` carries, and with no user a pattern
 /// that matches no session. `None` when every session is listed.
