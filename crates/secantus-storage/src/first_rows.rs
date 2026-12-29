@@ -66,7 +66,70 @@ pub struct FirstRows<'a> {
     pub budget: usize,
 }
 
+/// What [`Storage::rows_by_index`] found.
+pub enum IndexRows {
+    /// No index answers the filter.
+    NoIndex,
+    /// More rows than were asked for.
+    TooMany,
+    Rows(Vec<Vec<u8>>),
+}
+
 impl Storage {
+    /// `coll`'s documents matching `filter`, found through an index and in
+    /// RecordId order, read on the current session (inside
+    /// `with_user_transaction`, that transaction's).
+    pub fn rows_by_index(
+        &self,
+        db: &str,
+        coll: &str,
+        filter: &Document,
+        most: usize,
+    ) -> Result<IndexRows> {
+        if filter.is_empty() || overlay_for(db, coll).is_some() || self.is_oplog_rs(db, coll) {
+            return Ok(IndexRows::NoIndex);
+        }
+        let in_sets = secantus_core::query::InSets::prepare(filter);
+        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+        let session = self.op_session()?;
+        let mut ids = match self.try_index_id_keys(&session, db, coll, filter)? {
+            Some(ids) => ids,
+            None => match self.try_or_index_id_keys(&session, db, coll, filter)? {
+                Some(ids) => ids,
+                None => return Ok(IndexRows::NoIndex),
+            },
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        let cur = match open_doc_cursor(&session, db, coll, None) {
+            Ok(c) => c,
+            Err(e) if e.is_missing_table() => return Ok(IndexRows::Rows(Vec::new())),
+            Err(e) => return Err(e.into()),
+        };
+        let vars = Vars::new();
+        let mut rows = Vec::new();
+        for id in ids {
+            cur.reset()?;
+            cur.set_key_ssq(db, coll, &id);
+            match cur.search() {
+                Ok(()) => {}
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e.into()),
+            }
+            let value = cur.get_value_u()?;
+            let blob = value.as_slice();
+            let raw =
+                bson::RawDocument::from_bytes(blob).map_err(|_| StorageError::QueryUnsupported)?;
+            if secantus_core::query::matches_raw(raw, filter, &vars, None).map_err(query_fault)? {
+                if rows.len() == most {
+                    return Ok(IndexRows::TooMany);
+                }
+                rows.push(blob.to_vec());
+            }
+        }
+        Ok(IndexRows::Rows(rows))
+    }
+
     /// The first rows of `coll` in the order of a field, read through an
     /// index that field leads, or follows columns the filter holds to one
     /// value (`user_id = 7 order by created_at`, on both); in the index's

@@ -2181,6 +2181,8 @@ jobs:
           # schemas. Binary only.
           files="$files tests/test_rust_pg_catalog_key_log.py"
           files="$files tests/test_rust_pgserver_relation_names.py"
+          # One snapshot per statement while another session commits. Binary only.
+          files="$files tests/test_rust_pg_statement_snapshot.py"
           files="$files tests/test_rust_pg_type_keyed.py"
           # A `bpchar` PRIMARY KEY keyed trimmed, its row's value as
           # written (RP-693), with 15.19's answers written in. Binary only.

@@ -270,6 +270,8 @@ jobs:
           files="tests/test_rust_pgserver_slice.py"
           files="$files tests/test_rust_pg_catalog_key_log.py"
           files="$files tests/test_rust_pgserver_relation_names.py"
+          # One snapshot per statement while another session commits. Binary only.
+          files="$files tests/test_rust_pg_statement_snapshot.py"
           files="$files tests/test_rust_pg_type_keyed.py"
           files="$files tests/test_rust_pg_bpchar_key.py"
           files="$files tests/test_rust_pgserver_case_colname.py"
