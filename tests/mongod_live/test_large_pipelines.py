@@ -393,17 +393,14 @@ def test_a_refused_sort_of_a_lookup_says_whether_its_plan_was_on_trial(
         db.outer.drop()
         db.outer.insert_many([{"_id": i, "n": n} for i, n in enumerate([1, 1, 1, 9, 1])])
         db.command({"planCacheClear": "c"})
-    for coll, pipeline, disk in runs:
-        more = {"batchSize": batch} if batch else {}
-        answers = []
-        for db in loaded:
-            with budget(db.client, 5_000_000):
-                answers.append(
-                    mongo_answer(
-                        lambda db=db: list(
-                            db[coll].aggregate(pipeline, allowDiskUse=disk, **more)
-                        )
-                    )
-                )
-        ours, theirs = answers
+    more = {"batchSize": batch} if batch else {}
+
+    def answer(db: Any, coll: str, pipeline: list, disk: bool) -> Any:
+        with budget(db.client, 5_000_000):
+            return mongo_answer(
+                lambda: list(db[coll].aggregate(pipeline, allowDiskUse=disk, **more))
+            )
+
+    for run in runs:
+        ours, theirs = (answer(db, *run) for db in loaded)
         assert (ours[0], str(ours)[:600]) == (theirs[0], str(theirs)[:600])
