@@ -18200,6 +18200,19 @@ impl Storage {
     /// `local.oplog.rs` reports the synthetic capped shape mongod uses. The
     /// stored `uuid` stays a BSON Binary (the command layer decodes it). Mirrors
     /// `storage.get_collection_options`.
+    /// What keeps `doc` out of `coll`, when that is a time-series
+    /// collection's buckets.
+    fn bucket_key_problem(&self, db: &str, coll: &str, doc: &Document) -> Option<(i32, String)> {
+        let base = coll.strip_prefix("system.buckets.")?;
+        let options = self.get_collection_options(db, base).ok()?;
+        let time = options
+            .get_document("timeseries")
+            .ok()?
+            .get_str("timeField")
+            .ok()?;
+        secantus_core::buckets::key_problem(doc, time).map(|(code, why)| (code, why.to_string()))
+    }
+
     pub fn get_collection_options(&self, db: &str, coll: &str) -> Result<Document> {
         if self.enable_oplog && db == "local" && coll == "oplog.rs" {
             let mut o = Document::new();
@@ -25818,6 +25831,13 @@ impl Storage {
                         }
                     }
                     let id = new.get("_id").cloned().unwrap();
+                    if let Some((code, errmsg)) = self.bucket_key_problem(db, coll, &new) {
+                        return Err(StorageError::QueryError {
+                            code,
+                            errmsg,
+                            exec: true,
+                        });
+                    }
                     if let Some((code, errmsg)) = geo_key_problem(&new, &descs, self.mongod_keys())
                     {
                         return Err(StorageError::QueryError {

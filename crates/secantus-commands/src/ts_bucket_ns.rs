@@ -159,15 +159,15 @@ fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
         out.insert("name", name.clone());
     }
     if let Ok(filter) = ix.get_document("partialFilterExpression") {
-        out.insert(
-            "partialFilterExpression",
-            crate::timeseries::index_bucket_filter(
-                filter,
-                &layout.time,
-                layout.meta.as_deref(),
-                layout.span_ms,
-            ),
-        );
+        // `createIndexes` refuses a filter that has none.
+        if let Ok(over_buckets) = crate::timeseries::index_bucket_filter(
+            filter,
+            &layout.time,
+            layout.meta.as_deref(),
+            layout.span_ms,
+        ) {
+            out.insert("partialFilterExpression", over_buckets);
+        }
     }
     for (k, v) in &ix {
         let skip = matches!(k.as_str(), "v" | "key" | "name" | "partialFilterExpression")
@@ -254,9 +254,13 @@ fn insert(
     let validator = ts_buckets::validator(&layout.time);
     // A validator no interrupt reaches (RM-313).
     let _opaque = secantus_core::deadline::opaque();
+    let bypass = crate::util::bool_field(doc, "bypassDocumentValidation", false);
     let passes: Vec<bool> = documents
         .iter()
         .map(|d| {
+            if bypass {
+                return secantus_core::buckets::key_problem(d, &layout.time).is_none();
+            }
             secantus_core::query::matches(d, &validator, &secantus_core::vars::Vars::new(), None)
                 .unwrap_or(true)
         })
@@ -274,11 +278,18 @@ fn insert(
             kept_index.push(index);
             continue;
         }
-        errors.push(doc! {
-            "index": index as i32,
-            "code": 121_i32,
-            "errmsg": "Document failed validation",
-            "errInfo": crate::crud::validation_error_info(&validator, d),
+        errors.push(match secantus_core::buckets::key_problem(d, &layout.time) {
+            Some((code, why)) if bypass => doc! {
+                "index": index as i32,
+                "code": code,
+                "errmsg": why,
+            },
+            _ => doc! {
+                "index": index as i32,
+                "code": 121_i32,
+                "errmsg": "Document failed validation",
+                "errInfo": crate::crud::validation_error_info(&validator, d),
+            },
         });
         if ordered {
             break;

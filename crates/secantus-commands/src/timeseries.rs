@@ -11,6 +11,8 @@
 //! measured against `mongod` 8.2.11 on 2026-10-11
 //! (`tools/probes/time_series.py`).
 
+use std::cell::Cell;
+
 use bson::{doc, Bson, Document};
 
 use crate::CommandError;
@@ -701,19 +703,107 @@ pub(crate) fn is_a_view(ns: &str) -> CommandError {
 /// bucket span; a predicate on the meta field is kept, renamed `meta`. A
 /// predicate it can derive nothing from (null, an array or a document, a
 /// `$ne`, another type on the time field) bounds nothing and is left out.
+/// `extended` is whether the collection holds dates a bucket `_id` cannot
+/// order ([`crate::ts_store::extended_range`]).
 pub(crate) fn bucket_filter(
     filter: &Document,
     time: &str,
     meta: Option<&str>,
     span_secs: i64,
-) -> Document {
+    extended: bool,
+) -> Result<Document, CommandError> {
     let fields = BucketFields {
         time,
         meta,
-        span_ms: span_secs * 1000,
+        span_ms: span_secs.saturating_mul(1000),
         index: false,
+        extended,
+        overflow: Cell::new(None),
     };
-    and_of(fields.clauses(filter))
+    let out = and_of(fields.clauses(filter));
+    fields.checked(out)
+}
+
+/// [`bucket_filter`] of a read, whose errors are its pipeline's.
+pub(crate) fn read_bucket_filter(
+    filter: &Document,
+    time: &str,
+    meta: Option<&str>,
+    span_secs: i64,
+    extended: bool,
+) -> Result<Document, CommandError> {
+    bucket_filter(filter, time, meta, span_secs, extended).map_err(|mut e| {
+        e.errmsg = format!("Failed to optimize pipeline :: caused by :: {}", e.errmsg);
+        e
+    })
+}
+
+/// Refuse a read of `db.coll` by `filter` as mongod's optimizer does, when it
+/// is a time-series collection and a bound on its buckets is no date
+/// ([`bucket_filter`]): for the reads that do not go to the buckets by it.
+pub(crate) fn check_dates(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) -> Result<(), CommandError> {
+    if filter.is_empty() {
+        return Ok(());
+    }
+    let Some(layout) = crate::ts_store::layout_of(storage, db, coll) else {
+        return Ok(());
+    };
+    let (meta, span) = (layout.meta.as_deref(), layout.span_ms / 1000);
+    read_bucket_filter(filter, &layout.time, meta, span, true).map(|_| ())
+}
+
+/// [`check_dates`] for what a `$lookup` or `$graphLookup` reads: its
+/// `restrictSearchWithMatch`, or the `$match`es its pipeline starts with
+/// unless one takes a value from `let`, which keeps them above the
+/// unpacking (measured 8.2.11, 2026-12-29).
+pub(crate) fn check_join_dates(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    spec: &Document,
+) -> Result<(), CommandError> {
+    let Ok(from) = spec.get_str("from") else {
+        return Ok(());
+    };
+    if let Ok(filter) = spec.get_document("restrictSearchWithMatch") {
+        return check_dates(storage, db, from, filter);
+    }
+    let filters: Vec<Bson> = spec
+        .get_array("pipeline")
+        .into_iter()
+        .flatten()
+        .map_while(|s| s.as_document()?.get_document("$match").ok())
+        .map(|m| Bson::Document(m.clone()))
+        .collect();
+    if filters.is_empty() {
+        return Ok(());
+    }
+    let filters = Bson::Array(filters);
+    let names = spec
+        .get_document("let")
+        .into_iter()
+        .flat_map(Document::keys);
+    if names.into_iter().any(|name| takes(&filters, name)) {
+        return Ok(());
+    }
+    check_dates(storage, db, from, &doc! {"$and": filters})
+}
+
+/// Whether `value` holds the variable `name`, or a path into it.
+fn takes(value: &Bson, name: &str) -> bool {
+    match value {
+        Bson::String(s) => s
+            .strip_prefix("$$")
+            .and_then(|s| s.strip_prefix(name))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.')),
+        Bson::Array(items) => items.iter().any(|v| takes(v, name)),
+        Bson::Document(d) => d.values().any(|v| takes(v, name)),
+        _ => false,
+    }
 }
 
 /// A partial index's filter on a time-series collection as mongod keeps it
@@ -727,14 +817,17 @@ pub(crate) fn index_bucket_filter(
     time: &str,
     meta: Option<&str>,
     span_ms: i64,
-) -> Document {
+) -> Result<Document, CommandError> {
     let fields = BucketFields {
         time,
         meta,
         span_ms,
         index: true,
+        extended: true,
+        overflow: Cell::new(None),
     };
-    fields.index_clauses(filter)
+    let out = fields.index_clauses(filter);
+    fields.checked(out)
 }
 
 /// An `$expr` that compares a field path with a constant, as `(path, the
@@ -787,13 +880,43 @@ struct BucketFields<'a> {
     span_ms: i64,
     /// A partial index's filter rather than a query's.
     index: bool,
+    /// The collection holds dates outside what a bucket `_id` orders.
+    extended: bool,
+    /// The first bound no date can hold: the span added, and what it came to.
+    overflow: Cell<Option<(i64, i64)>>,
+}
+
+/// The last millisecond an ObjectId's unsigned 32-bit seconds hold exactly.
+const LAST_ID_MS: i64 = u32::MAX as i64 * 1000;
+
+/// The predicate no bucket passes, as mongod's optimizer leaves it.
+fn never() -> Document {
+    doc! { "$alwaysFalse": 1 }
+}
+
+fn is_never(d: &Document) -> bool {
+    d.contains_key("$alwaysFalse")
 }
 
 fn and_of(clauses: Vec<Document>) -> Document {
+    if clauses.iter().any(is_never) {
+        return never();
+    }
     match clauses.len() {
         0 => Document::new(),
         1 => clauses.into_iter().next().expect("one"),
         _ => doc! { "$and": clauses.into_iter().map(Bson::Document).collect::<Vec<_>>() },
+    }
+}
+
+/// The `$or` of non-empty `branches`: one that never holds adds nothing, and
+/// a single branch stands for itself (measured 8.2.11, 2026-12-29).
+fn any_of(mut branches: Vec<Document>) -> Document {
+    branches.retain(|b| !is_never(b));
+    match branches.len() {
+        0 => never(),
+        1 => branches.remove(0),
+        _ => doc! { "$or": branches.into_iter().map(Bson::Document).collect::<Vec<_>>() },
     }
 }
 
@@ -853,8 +976,7 @@ impl BucketFields<'_> {
                     // A branch that bounds nothing leaves the `$or` bounding
                     // nothing.
                     if !branches.is_empty() && branches.iter().all(|b| !b.is_empty()) {
-                        let list: Vec<Bson> = branches.into_iter().map(Bson::Document).collect();
-                        out.push(doc! { "$or": list });
+                        out.push(any_of(branches));
                     }
                 }
                 ("$expr", Bson::Document(e)) => out.extend(self.expr_clauses(e)),
@@ -946,11 +1068,7 @@ impl BucketFields<'_> {
                 if branches.is_empty() || branches.iter().any(Document::is_empty) {
                     return Vec::new();
                 }
-                if branches.len() == 1 {
-                    return branches;
-                }
-                let list: Vec<Bson> = branches.into_iter().map(Bson::Document).collect();
-                vec![doc! { "$or": list }]
+                vec![any_of(branches)]
             }
             "$exists" if crate::util::truthy(arg) => vec![
                 pred(
@@ -1007,66 +1125,121 @@ impl BucketFields<'_> {
     }
 
     /// The time field's: the bucket's own bounds, which lie within one span
-    /// of the measurement's, and its `_id`, whose ObjectId carries the time
-    /// the bucket starts at.
-    fn time_bounds(&self, op: &str, at: i64, max: &str, min: &str) -> Vec<Document> {
-        let date = |ms: i64| Bson::DateTime(bson::DateTime::from_millis(ms));
-        let id = |ms: i64, fill: u8| {
-            let mut bytes = [fill; 12];
-            let secs = ms.div_euclid(1000) as u32;
-            bytes[..4].copy_from_slice(&secs.to_be_bytes());
-            Bson::ObjectId(bson::oid::ObjectId::from_bytes(bytes))
-        };
-        let (at_low, at_high) = (at - self.span_ms, at + self.span_ms);
-        let mut out = self.time_bounds_with_id(op, at, at_low, at_high, max, min, &date, &id);
-        if self.index {
-            out.retain(|p| !p.contains_key("_id"));
+    /// of the measurement's, and its `_id`, whose ObjectId carries the second
+    /// the bucket starts at as an unsigned 32-bit number (measured 8.2.11,
+    /// 2026-12-29). In a collection whose dates all fit one, a constant that
+    /// does not fit decides the predicate by itself, and so does the end of
+    /// a bucket's span that would not. A collection with other dates
+    /// (`extended`) has no `_id` bound, since its `_id`s do not order them.
+    fn checked(&self, filter: Document) -> Result<Document, CommandError> {
+        match self.overflow.get() {
+            None => Ok(filter),
+            Some((span, sum)) => Err(CommandError::new(
+                159,
+                "DurationOverflow",
+                format!("Overflow while adding {span}ms to {sum}ms"),
+            )),
         }
-        out
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn time_bounds_with_id(
-        &self,
-        op: &str,
-        at: i64,
-        at_low: i64,
-        at_high: i64,
-        max: &str,
-        min: &str,
-        date: &dyn Fn(i64) -> Bson,
-        id: &dyn Fn(i64, u8) -> Bson,
-    ) -> Vec<Document> {
-        match op {
+    fn time_bounds(&self, op: &str, at: i64, max: &str, min: &str) -> Vec<Document> {
+        let date = |ms: i64| Bson::DateTime(bson::DateTime::from_millis(ms));
+        let bound = |span: i64| {
+            at.checked_add(span).unwrap_or_else(|| {
+                let sum = at.wrapping_add(span);
+                self.overflow.set(self.overflow.get().or(Some((span, sum))));
+                sum
+            })
+        };
+        let (low, high) = (bound(-self.span_ms), bound(self.span_ms));
+        if self.index {
+            // As the index catalog keeps it: `control.min` ahead of
+            // `control.max` where the operator bounds both from above.
+            return match op {
+                "$gt" => vec![
+                    pred(max, "$_internalExprGt", date(at)),
+                    pred(min, "$_internalExprGt", date(low)),
+                ],
+                "$gte" => vec![
+                    pred(max, "$_internalExprGte", date(at)),
+                    pred(min, "$_internalExprGte", date(low)),
+                ],
+                "$lt" => vec![
+                    pred(min, "$_internalExprLt", date(at)),
+                    pred(max, "$_internalExprLt", date(high)),
+                ],
+                "$lte" => vec![
+                    pred(min, "$_internalExprLte", date(at)),
+                    pred(max, "$_internalExprLte", date(high)),
+                ],
+                _ => vec![
+                    pred(min, "$_internalExprLte", date(at)),
+                    pred(min, "$_internalExprGte", date(low)),
+                    pred(max, "$_internalExprGte", date(at)),
+                    pred(max, "$_internalExprLte", date(high)),
+                ],
+            };
+        }
+        if !self.extended && !(0..=LAST_ID_MS).contains(&at) {
+            let holds = match op {
+                "$gt" | "$gte" => at < 0,
+                "$lt" | "$lte" => at > LAST_ID_MS,
+                _ => false,
+            };
+            return if holds { Vec::new() } else { vec![never()] };
+        }
+        let id = |op: &str, secs: i64, fill: u8| {
+            let mut bytes = [fill; 12];
+            let secs = u32::try_from(secs).expect("a bound within the range");
+            bytes[..4].copy_from_slice(&secs.to_be_bytes());
+            let oid = bson::oid::ObjectId::from_bytes(bytes);
+            (!self.extended).then(|| pred("_id", op, Bson::ObjectId(oid)))
+        };
+        // The first second a bucket holding `at` can start at, and the last
+        // one, rounded up as mongod rounds it.
+        let first = |op: &str, fill: u8| match low {
+            _ if self.extended => None,
+            ..0 => id(op, 0, 0),
+            _ => id(op, low / 1000, fill),
+        };
+        let last = |op: &str, fill: u8| match at {
+            _ if self.extended => None,
+            _ => id(op, (at + 999) / 1000, fill),
+        };
+        let min_from = |op: &str| (self.extended || low >= 0).then(|| pred(min, op, date(low)));
+        let max_to =
+            |op: &str| (self.extended || high <= LAST_ID_MS).then(|| pred(max, op, date(high)));
+        let clauses = match op {
             "$gt" => vec![
-                pred("_id", "$gt", id(at_low, 0xff)),
-                pred(max, "$_internalExprGt", date(at)),
-                pred(min, "$_internalExprGt", date(at_low)),
+                first("$gt", 0xff),
+                Some(pred(max, "$_internalExprGt", date(at))),
+                min_from("$_internalExprGt"),
             ],
             "$gte" => vec![
-                pred("_id", "$gte", id(at_low, 0)),
-                pred(max, "$_internalExprGte", date(at)),
-                pred(min, "$_internalExprGte", date(at_low)),
+                first("$gte", 0),
+                Some(pred(max, "$_internalExprGte", date(at))),
+                min_from("$_internalExprGte"),
             ],
             "$lt" => vec![
-                pred("_id", "$lt", id(at, 0)),
-                pred(max, "$_internalExprLt", date(at_high)),
-                pred(min, "$_internalExprLt", date(at)),
+                last("$lt", 0),
+                max_to("$_internalExprLt"),
+                Some(pred(min, "$_internalExprLt", date(at))),
             ],
             "$lte" => vec![
-                pred("_id", "$lte", id(at, 0xff)),
-                pred(max, "$_internalExprLte", date(at_high)),
-                pred(min, "$_internalExprLte", date(at)),
+                last("$lte", 0xff),
+                max_to("$_internalExprLte"),
+                Some(pred(min, "$_internalExprLte", date(at))),
             ],
             _ => vec![
-                pred("_id", "$lte", id(at, 0xff)),
-                pred("_id", "$gte", id(at_low, 0)),
-                pred(max, "$_internalExprGte", date(at)),
-                pred(min, "$_internalExprGte", date(at_low)),
-                pred(max, "$_internalExprLte", date(at_high)),
-                pred(min, "$_internalExprLte", date(at)),
+                last("$lte", 0xff),
+                first("$gte", 0),
+                Some(pred(max, "$_internalExprGte", date(at))),
+                min_from("$_internalExprGte"),
+                max_to("$_internalExprLte"),
+                Some(pred(min, "$_internalExprLte", date(at))),
             ],
-        }
+        };
+        clauses.into_iter().flatten().collect()
     }
 }
 
@@ -1099,7 +1272,8 @@ pub(crate) fn check_hint(
         ts.get_str("metaField").ok(),
         crate::util::as_i64(ts.get("bucketMaxSpanSeconds").unwrap_or(&Bson::Int32(3600)))
             .unwrap_or(3600),
-    );
+        crate::ts_store::extended_range(storage, db, coll)?,
+    )?;
     let simple = doc! {"locale": "simple"};
     let query = crate::explain::CanonicalQuery {
         collation: Some(&simple),
@@ -1126,6 +1300,8 @@ mod tests {
                 meta: Some("m"),
                 span_ms: 3_600_000,
                 index: false,
+                extended: false,
+                overflow: Cell::new(None),
             };
             fields.clauses(&doc! {"$expr": e})
         };
@@ -1159,7 +1335,7 @@ mod tests {
     /// (RM-548).
     #[test]
     fn index_filters_on_the_buckets() {
-        let f = |filter: Document| index_bucket_filter(&filter, "t", Some("m"), 3_600_000);
+        let f = |filter: Document| index_bucket_filter(&filter, "t", Some("m"), 3_600_000).unwrap();
         assert_eq!(f(doc! {"m": "a"}), doc! {"meta": {"$eq": "a"}});
         assert_eq!(f(doc! {"m": {"$gt": 1}}), doc! {"meta": {"$gt": 1}});
         assert_eq!(
@@ -1405,7 +1581,9 @@ mod tests {
     fn bucket_filters_print_as_mongod_planned_them() {
         use crate::explain::debug_string::debug_string;
         let at = bson::DateTime::from_millis(1672531200000);
-        let tree = |f: Document, span: i64| debug_string(&bucket_filter(&f, "t", Some("m"), span));
+        let tree = |f: Document, span: i64| {
+            debug_string(&bucket_filter(&f, "t", Some("m"), span, false).unwrap())
+        };
         assert_eq!(tree(doc! {}, 3600), "$and\n");
         assert_eq!(
             tree(doc! {"t": {"$gt": at}}, 3600),

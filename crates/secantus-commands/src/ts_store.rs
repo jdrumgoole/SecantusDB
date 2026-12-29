@@ -11,6 +11,7 @@
 
 use bson::spec::BinarySubtype;
 use bson::{doc, Bson, Document};
+use secantus_core::bsoncolumn::DecodeError;
 use secantus_core::collation::Collation;
 use secantus_core::vars::Vars;
 
@@ -60,6 +61,53 @@ pub(crate) fn create_buckets(
     Ok(())
 }
 
+/// Whether `db.coll` holds dates its buckets' `_id`s do not order: a bucket
+/// that starts before 1970, or after January 2038, where the ObjectId's
+/// seconds have their high bit set. mongod keeps this as a flag of the
+/// collection in memory (`requiresTimeseriesExtendedRangeSupport`), found at
+/// startup from the last bucket and set by a write; it stays set when the
+/// bucket goes (measured 8.2.11, 2026-12-29). The last bucket is read here
+/// each time, so no way of writing one can leave the flag behind.
+pub(crate) fn extended_range(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+) -> Result<bool, CommandError> {
+    let ns = buckets_ns(coll);
+    if !storage
+        .collection_exists(db, &ns)
+        .map_err(crate::util::command_error)?
+    {
+        return Ok(false);
+    }
+    let uuid = storage
+        .collection_uuid(db, &ns)
+        .map_err(crate::util::command_error)?;
+    let catalog = storage.bucket_catalog();
+    if catalog.is_some_and(|c| c.is_extended(&uuid)) {
+        return Ok(true);
+    }
+    let last = match storage
+        .records_after(db, &ns, None, 1, true)
+        .map_err(crate::util::command_error)?
+    {
+        Some(rows) => rows.into_iter().next().map(|(_, raw)| raw),
+        None => stored_bucket_bytes(storage, db, coll)?.pop(),
+    };
+    let extended = match last {
+        Some(raw) => {
+            matches!(decode(&raw)?.get("_id"), Some(Bson::ObjectId(o)) if o.bytes()[0] >= 0x80)
+        }
+        None => false,
+    };
+    if extended {
+        if let Some(c) = catalog {
+            c.set_extended(&uuid);
+        }
+    }
+    Ok(extended)
+}
+
 /// The stored bucket documents of `db.coll`, as bytes, in `_id` order.
 pub(crate) fn stored_bucket_bytes(
     storage: &dyn Storage,
@@ -102,72 +150,218 @@ pub(crate) fn stored_buckets(
 
 /// A bucket's measurements, as `mongod`'s `BucketUnpacker` gives them: the
 /// time field, the meta value, then the other data fields in the order the
-/// bucket holds them; a skip in a column leaves the field out.
-pub(crate) fn unpack(bucket: &Document, layout: &Layout) -> Result<Vec<Document>, CommandError> {
-    let corrupt = |what: &str| {
-        CommandError::new(
-            8,
-            "UnknownError",
-            format!("time-series bucket {:?}: {what}", bucket.get("_id")),
+/// bucket holds them; a skip in a column leaves the field out. They are made
+/// one at a time: a bucket written by hand can stand for more of them than
+/// memory holds. `ns` is the collection its errors name (measured 8.2.11,
+/// 2026-12-29).
+pub(crate) fn unpack(
+    bucket: &Document,
+    layout: &Layout,
+    ns: (&str, &str),
+) -> Result<Unpacked, CommandError> {
+    let why = UnpackError(format!(
+        "Executor error during aggregate command on namespace: {}.{} :: caused by :: ",
+        ns.0, ns.1
+    ));
+    let version = bucket
+        .get_document("control")
+        .ok()
+        .and_then(|c| c.get("version"))
+        .and_then(crate::util::as_i64);
+    if !matches!(version, Some(1..=3)) {
+        return Err(why.of(5857900, "Invalid bucket version"));
+    }
+    let empty = || {
+        let id = bucket.get("_id").map_or_else(String::new, |id| {
+            format!("_id: {}", crate::bson_value_repr(id))
+        });
+        why.of(
+            5346509,
+            &format!("A bucket with _id {id} contains an empty data region"),
         )
     };
-    let data = bucket
-        .get_document("data")
-        .map_err(|_| corrupt("no data"))?;
-    let meta = layout.meta.as_ref().and_then(|_| bucket.get("meta"));
-    let mut columns: Vec<(&str, Vec<Option<Bson>>)> = Vec::new();
-    for (name, v) in data {
-        let values = match v {
-            Bson::Binary(b) if b.subtype == BinarySubtype::Column => {
-                secantus_core::bsoncolumn::decode(&b.bytes)
-                    .map_err(|e| corrupt(e.message))?
-                    .into_iter()
-                    .map(|v| v.map(|v| value_of(&v)).transpose())
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            // An uncompressed column (a bucket written by hand): an object
-            // keyed by position.
-            Bson::Document(d) => {
-                let mut out: Vec<Option<Bson>> = Vec::new();
-                for (k, v) in d {
-                    let Ok(i) = k.parse::<usize>() else { continue };
-                    if out.len() <= i {
-                        out.resize(i + 1, None);
-                    }
-                    out[i] = Some(v.clone());
-                }
-                out
-            }
-            _ => return Err(corrupt("a data field is not a column")),
-        };
-        columns.push((name.as_str(), values));
+    let data = match bucket.get_document("data") {
+        Ok(d) if !d.is_empty() => d,
+        _ => return Err(empty()),
+    };
+    let Some(time) = data.get(&layout.time) else {
+        return Err(why.of(
+            5346700,
+            "The $_internalUnpackBucket stage requires the data region to have a timeField object",
+        ));
+    };
+    let column = |name: &str, v: &Bson| match (version, v) {
+        // Uncompressed: an object, or an array, of values by row.
+        (Some(1), Bson::Document(d)) => Ok(Column::Rows(
+            d.iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .peekable(),
+        )),
+        (Some(1), Bson::Array(a)) => Ok(Column::Rows(
+            a.iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v.clone()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .peekable(),
+        )),
+        (Some(1), _) => Err(why.of(
+            10065,
+            &format!("invalid parameter: expected an object ({name})"),
+        )),
+        (_, Bson::Binary(b)) if b.subtype == BinarySubtype::Column => Ahead::new(b.bytes.clone())
+            .map(|v| Column::Compressed(Box::new(v)))
+            .map_err(|e| why.of(e.code, e.message)),
+        _ => Err(why.of(5857700, "Invalid BSON type for column")),
+    };
+    let none = match time {
+        // The rows are counted from the object's size, eleven bytes to a
+        // date.
+        Bson::Document(d) if version == Some(1) => encode(d)?.len() < 5 + 11,
+        Bson::Binary(b) => b.bytes == [0],
+        _ => false,
+    };
+    let time = column(&layout.time, time)?;
+    if none {
+        return Err(empty());
     }
-    let count = columns
+    let columns = data
         .iter()
-        .find(|(n, _)| *n == layout.time)
-        .map_or(0, |(_, v)| v.len());
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let mut m = Document::new();
-        if let Some((_, values)) = columns.iter().find(|(n, _)| *n == layout.time) {
-            if let Some(Some(t)) = values.get(i) {
-                m.insert(layout.time.clone(), t.clone());
-            }
+        .filter(|(name, _)| **name != layout.time)
+        .map(|(name, v)| Ok((name.clone(), column(name, v)?)))
+        .collect::<Result<Vec<_>, CommandError>>()?;
+    Ok(Unpacked {
+        time_field: layout.time.clone(),
+        time,
+        meta: layout.meta.clone().zip(bucket.get("meta").cloned()),
+        columns,
+        why,
+        given: 0,
+        done: false,
+    })
+}
+
+/// How a bucket's errors are worded: the executor's prefix.
+struct UnpackError(String);
+
+impl UnpackError {
+    fn of(&self, code: i32, message: &str) -> CommandError {
+        CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            format!("{}{message}", self.0),
+        )
+    }
+}
+
+/// One data field of a bucket.
+enum Column {
+    /// An uncompressed bucket's: values by row name.
+    Rows(std::iter::Peekable<std::vec::IntoIter<(String, Bson)>>),
+    Compressed(Box<Ahead>),
+}
+
+/// A compressed column read as mongod's iterator reads it: standing on a
+/// value, so that taking it decodes the one after and reports what is wrong
+/// with that one.
+struct Ahead {
+    values: secantus_core::bsoncolumn::Values<Vec<u8>>,
+    at: Option<Option<secantus_core::bsoncolumn::Value>>,
+}
+
+impl Ahead {
+    fn new(bytes: Vec<u8>) -> Result<Self, DecodeError> {
+        let mut values = secantus_core::bsoncolumn::Values::new(bytes)?;
+        let at = values.next().transpose()?;
+        Ok(Ahead { values, at })
+    }
+
+    /// The value it stands on, or `None` at the end.
+    fn take(&mut self) -> Result<Option<Option<secantus_core::bsoncolumn::Value>>, DecodeError> {
+        let next = self.values.next().transpose()?;
+        Ok(std::mem::replace(&mut self.at, next))
+    }
+}
+
+/// A bucket's measurements, made as they are asked for ([`unpack`]).
+pub(crate) struct Unpacked {
+    time_field: String,
+    time: Column,
+    meta: Option<(String, Bson)>,
+    columns: Vec<(String, Column)>,
+    why: UnpackError,
+    given: usize,
+    done: bool,
+}
+
+/// How many measurements are made between checks for an interrupt: more
+/// than a bucket `mongod` wrote holds, whose reads check between buckets.
+const ROWS_PER_CHECK: usize = 4096;
+
+impl Unpacked {
+    fn row(&mut self) -> Result<Option<Document>, CommandError> {
+        self.given += 1;
+        if self.given.is_multiple_of(ROWS_PER_CHECK) {
+            secantus_core::deadline::check_now()?;
         }
-        if let (Some(field), Some(meta)) = (&layout.meta, meta) {
+        let taken = |why: &UnpackError, column: &mut Ahead| {
+            column.take().map_err(|e| why.of(e.code, e.message))
+        };
+        let (row, time) = match &mut self.time {
+            Column::Rows(rows) => match rows.next() {
+                Some((k, v)) => (Some(k), Some(v)),
+                None => return Ok(None),
+            },
+            Column::Compressed(values) => match taken(&self.why, values)? {
+                Some(v) => (None, v.as_ref().map(value_of).transpose()?),
+                None => return Ok(None),
+            },
+        };
+        let mut m = Document::new();
+        if let Some(t) = time {
+            m.insert(self.time_field.clone(), t);
+        }
+        if let Some((field, meta)) = &self.meta {
             m.insert(field.clone(), meta.clone());
         }
-        for (name, values) in &columns {
-            if *name == layout.time {
-                continue;
-            }
-            if let Some(Some(v)) = values.get(i) {
-                m.insert((*name).to_string(), v.clone());
+        for (name, column) in &mut self.columns {
+            let v = match column {
+                // Read in step with the time field: a value whose row has
+                // not come yet waits for it.
+                Column::Rows(rows) => rows
+                    .next_if(|(k, _)| Some(k) == row.as_ref())
+                    .map(|(_, v)| v),
+                Column::Compressed(values) => match taken(&self.why, values)? {
+                    Some(v) => v.as_ref().map(value_of).transpose()?,
+                    None => {
+                        return Err(self.why.of(
+                            6067601,
+                            "Bucket unexpectedly contained fewer values than count",
+                        ))
+                    }
+                },
+            };
+            if let Some(v) = v {
+                m.insert(name.clone(), v);
             }
         }
-        out.push(m);
+        Ok(Some(m))
     }
-    Ok(out)
+}
+
+impl Iterator for Unpacked {
+    type Item = Result<Document, CommandError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let row = self.row();
+        self.done = !matches!(row, Ok(Some(_)));
+        row.transpose()
+    }
 }
 
 /// A decoded column value as BSON.
@@ -199,12 +393,13 @@ pub(crate) fn measurements(
     let Some(layout) = layout_of(storage, db, coll) else {
         return Ok(Vec::new());
     };
-    let bucket_filter = crate::timeseries::bucket_filter(
+    let bucket_filter = crate::timeseries::read_bucket_filter(
         filter,
         &layout.time,
         layout.meta.as_deref(),
         layout.span_ms / 1000,
-    );
+        extended_range(storage, db, coll)?,
+    )?;
     let mut out = Vec::new();
     let mut buckets = stored_buckets(storage, db, coll)?;
     if backward {
@@ -215,7 +410,8 @@ pub(crate) fn measurements(
         {
             continue;
         }
-        for m in unpack(&bucket, &layout)? {
+        for m in unpack(&bucket, &layout, (db, coll))? {
+            let m = m?;
             if filter.is_empty()
                 || secantus_core::query::matches(&m, filter, vars, collation)
                     .map_err(match_error)?
@@ -495,12 +691,14 @@ pub(crate) fn meta_sorted_buckets(
     } else {
         Document::new()
     };
-    let filter = crate::timeseries::bucket_filter(
+    let filter = crate::timeseries::read_bucket_filter(
         ask.filter,
         &layout.time,
         layout.meta.as_deref(),
         layout.span_ms / 1000,
-    );
+        extended_range(storage, ask.db, ask.coll).ok()?,
+    )
+    .ok()?;
     Some((buckets_ns(ask.coll), filter, on_buckets))
 }
 
@@ -556,12 +754,13 @@ fn by_meta(
     let Some(layout) = layout_of(storage, ask.db, ask.coll) else {
         return Ok(Vec::new());
     };
-    let bucket_filter = crate::timeseries::bucket_filter(
+    let bucket_filter = crate::timeseries::read_bucket_filter(
         ask.filter,
         &layout.time,
         layout.meta.as_deref(),
         layout.span_ms / 1000,
-    );
+        extended_range(storage, ask.db, ask.coll)?,
+    )?;
     let mut buckets = stored_buckets(storage, ask.db, ask.coll)?;
     if backward {
         buckets.reverse();
@@ -598,7 +797,8 @@ fn by_meta(
     .map_err(match_error)?;
     let mut out = Vec::new();
     for bucket in sorted {
-        for m in unpack(&bucket, &layout)? {
+        for m in unpack(&bucket, &layout, (ask.db, ask.coll))? {
+            let m = m?;
             if ask.filter.is_empty()
                 || secantus_core::query::matches(&m, ask.filter, ask.vars, ask.collation)
                     .map_err(match_error)?
@@ -855,7 +1055,8 @@ pub(crate) fn delete(
         &layout.time,
         layout.meta.as_deref(),
         layout.span_ms / 1000,
-    );
+        extended_range(storage, db, coll)?,
+    )?;
     let uuid = storage.collection_uuid(db, &ns).ok();
     let mut deleted = Vec::new();
     for bucket in stored_buckets(storage, db, coll)? {
@@ -871,7 +1072,8 @@ pub(crate) fn delete(
         };
         let mut kept = Vec::new();
         let mut gone = Vec::new();
-        for m in unpack(&bucket, &layout)? {
+        for m in unpack(&bucket, &layout, (db, coll))? {
+            let m = m?;
             let hit = (!just_one || gone.is_empty())
                 && (filter.is_empty()
                     || secantus_core::query::matches(&m, filter, vars, collation)
@@ -1069,7 +1271,7 @@ pub(crate) fn sync_bucket_indexes(
                         &layout.time,
                         layout.meta.as_deref(),
                         layout.span_ms,
-                    );
+                    )?;
                     if over_buckets.is_empty() {
                         continue;
                     }

@@ -5045,6 +5045,21 @@ fn apply_storage_stage(
             ));
         }
     }
+    // Optimized for each outer document, what a join reads of a time-series
+    // collection fails as the executor's error.
+    if matches!(name, "$lookup" | "$graphLookup") && !docs.is_empty() {
+        if let Some(join) = spec.and_then(Bson::as_document) {
+            crate::timeseries::check_join_dates(storage, db, join).map_err(|mut e| {
+                e.errmsg = format!(
+                    "Executor error during aggregate command on namespace: {db}.{} :: caused by \
+                     :: {}",
+                    coll.unwrap_or_default(),
+                    e.errmsg
+                );
+                e
+            })?;
+        }
+    }
     match name {
         "$lookup" => {
             // The pipeline is optimized for each outer document, so a constant

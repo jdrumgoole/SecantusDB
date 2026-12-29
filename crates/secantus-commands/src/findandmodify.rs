@@ -486,6 +486,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                 .get("validator")
                 .and_then(Bson::as_document)
                 .cloned()
+                .or_else(|| crate::ts_buckets::validator_of(storage, &ctx.db_name, &coll))
         }
     };
 

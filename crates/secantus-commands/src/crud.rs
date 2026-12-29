@@ -2642,6 +2642,12 @@ pub(crate) fn update_in(
             opts.get("validator").and_then(Bson::as_document).cloned()
         }
     };
+    // The buckets of a time-series collection carry a validator of their own.
+    let validator = if bool_field(doc, "bypassDocumentValidation", false) {
+        validator
+    } else {
+        validator.or_else(|| crate::ts_buckets::validator_of(storage, db_name, &coll))
+    };
     // `validationLevel: "moderate"` applies the validator to inserts and to
     // updates of documents that ALREADY satisfy it, but exempts documents that
     // were already invalid when the validator was introduced — the level exists
