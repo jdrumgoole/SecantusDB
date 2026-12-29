@@ -1719,7 +1719,7 @@ impl Storage {
         ident: &str,
         stopped: &dyn Fn() -> bool,
     ) -> Result<()> {
-        let check = |i: usize| match i % 1024 == 0 && stopped() {
+        let check = |i: usize| match i.is_multiple_of(1024) && stopped() {
             true => Err(StorageError::MaxTimeExpired),
             false => Ok(()),
         };

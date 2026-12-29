@@ -2369,7 +2369,19 @@ impl Written {
     fn in_memory(self) -> u64 {
         4 * self.bytes + 2000 * self.entries
     }
+
+    /// What its commit takes on top of what it holds by then: its log entries
+    /// go into the cache, and into the record of its writes, which then has
+    /// each row twice and may be copied as it grows. Measured 2026-12-29,
+    /// `COPY` of 98 MB: 340 MB.
+    fn at_commit(self) -> u64 {
+        self.bytes * 7 / 2
+    }
 }
+
+/// A commit of a transaction that wrote less than this is not worth a look at
+/// what memory there is.
+const AT_COMMIT_FROM: u64 = 8 << 20;
 
 /// Cache for transactions larger than the store's own
 /// (`StorageOptions::transaction_memory`): PostgreSQL has no limit on what one
@@ -15484,6 +15496,14 @@ impl Storage {
         if handle.doomed {
             self.rollback_user_transaction(handle)?;
             return Err(StorageError::WriteConflict);
+        }
+        // Refused while it still can be: the engine asks for memory in the
+        // middle of a commit without a way back.
+        if handle.written.bytes > AT_COMMIT_FROM
+            && !secantus_core::process_memory::room_for(handle.written.at_commit() as usize)
+        {
+            self.rollback_user_transaction(handle)?;
+            return Err(StorageError::TransactionTooLargeForCache);
         }
         // Whatever the outcome, the registry others see may change here --
         // moved on AFTER the commit call (the guard drops last).
@@ -32144,6 +32164,12 @@ fn stamp_oplog_session(entry: OplogEntry, lsid: &Document, txn: i64) -> Result<O
                 .is_ok_and(|op| matches!(op, "i" | "u" | "d" | "c"))
             {
                 let lsid_raw = secantus_core::bsondoc::to_raw(lsid)
+                    .map_err(|e| StorageError::Bson(e.to_string()))?;
+                // Held until the commit, so with no more room than it takes:
+                // grown by an append it would have as much again.
+                let mut bytes = buf.into_bytes();
+                bytes.reserve_exact(lsid_raw.as_bytes().len() + 32);
+                buf = bson::RawDocumentBuf::from_bytes(bytes)
                     .map_err(|e| StorageError::Bson(e.to_string()))?;
                 buf.append("lsid", bson::RawBson::Document(lsid_raw));
                 buf.append("txnNumber", bson::RawBsonRef::Int64(txn).to_raw_bson());

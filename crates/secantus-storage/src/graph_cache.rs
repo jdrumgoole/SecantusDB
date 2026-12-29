@@ -357,9 +357,9 @@ impl Nodes {
     pub(crate) fn rows(&self, id: NodeId, out: &mut Vec<i64>) -> bool {
         let (kind, at) = place(id, self.base);
         read(self.rows[kind].get(at), out, |halves, out| {
-            let halves = halves.chunks_exact(2);
-            out.extend(halves.map(|h| {
-                let [low, high] = [0, 1].map(|i| i64::from(h[i].load(Ordering::Relaxed)));
+            let (halves, _) = halves.as_chunks::<2>();
+            out.extend(halves.iter().map(|h| {
+                let [low, high] = h.each_ref().map(|n| i64::from(n.load(Ordering::Relaxed)));
                 high << 32 | low
             }));
         })
@@ -512,7 +512,7 @@ impl Kept {
     /// [`Self::keep_list`]: `None` during a change.
     pub(crate) fn since(&self) -> Option<u64> {
         let now = *hold(&self.changes);
-        (now % 2 == 0).then_some(now)
+        now.is_multiple_of(2).then_some(now)
     }
 
     /// Keep in `nodes` a list read in a snapshot taken after `since`.
