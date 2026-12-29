@@ -241,6 +241,11 @@ fn newest_index(store: &dyn ObjectStore, volume: &str, upto: u64) -> Result<Opti
 }
 
 /// The segments after `from`, up to `upto`: consecutive numbers.
+///
+/// A listing is not taken at one moment. Made while a writer creates N and
+/// then N+1, it may have passed N's place before N was there and still name
+/// N+1. A number it leaves out is asked for by name: a segment is created only
+/// once the one before it is durable, so it is there by now or it is gone.
 fn tail(store: &dyn ObjectStore, volume: &str, from: u64, upto: u64) -> Result<Vec<u64>> {
     let mut out: Vec<u64> = Vec::new();
     let mut next = from;
@@ -256,11 +261,16 @@ fn tail(store: &dyn ObjectStore, volume: &str, from: u64, upto: u64) -> Result<V
             if n > upto {
                 return Ok(out);
             }
-            if n != next + 1 {
-                return Err(Error::Corrupt(format!(
-                    "volume {volume} has segment {n} but not {}",
-                    next + 1
-                )));
+            for skipped in next + 1..n {
+                match store.get_range(&segment_key(volume, skipped), 0, 1) {
+                    Ok(_) => out.push(skipped),
+                    Err(Error::NotFound(_)) => {
+                        return Err(Error::Corrupt(format!(
+                            "volume {volume} has segment {n} but not {skipped}"
+                        )))
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             out.push(n);
             next = n;
@@ -649,6 +659,14 @@ impl Volume {
         }
     }
 
+    /// Why this volume can keep nothing more, if it cannot: the store did not
+    /// take a segment for too long, or another writer has the volume. It does
+    /// not get better, and one closed on purpose is not lost.
+    pub fn lost(&self) -> Option<Error> {
+        let inner = self.shared.lock();
+        inner.failed.clone().filter(|_| !inner.stop)
+    }
+
     /// Wake the sending thread, starting it the first time: a volume that is
     /// only read never has one.
     fn send(&self) -> Result<()> {
@@ -670,6 +688,7 @@ impl Volume {
     /// The volume can only be dropped after it.
     pub fn abandon(&self) -> Result<u64> {
         let mut inner = self.shared.lock();
+        inner.stop = true;
         inner.failed = Some(Error::Io("the volume was closed".to_string()));
         let left = Left {
             head: inner.durable,
@@ -678,7 +697,7 @@ impl Volume {
         drop(inner);
         self.stop();
         if left.head == left.index {
-            self.shared.cache().close(&self.shared.name, left)?;
+            self.shared.cache().close(&self.shared.name, left);
         }
         Ok(left.head)
     }
@@ -693,7 +712,7 @@ impl Volume {
         self.stop();
         self.shared
             .cache()
-            .close(&self.shared.name, Left { head, index: head })?;
+            .close(&self.shared.name, Left { head, index: head });
         Ok(head)
     }
 
@@ -798,7 +817,7 @@ impl Shared {
         }
         // The volume's own place in the table of ancestors is in the root, so
         // the close keeps the root under a fixed one.
-        let cache = self.cache();
+        let mut cache = self.cache();
         let mut bytes = Vec::new();
         for piece in 0.. {
             let key = Key {
@@ -807,7 +826,7 @@ impl Shared {
                 seq: left.index,
                 piece,
             };
-            match cache.get(&key)? {
+            match cache.get(&key) {
                 Some(part) => {
                     let last = part.len() < PIECE as usize;
                     bytes.extend_from_slice(&part);
@@ -876,7 +895,7 @@ impl Shared {
                     }
                     state.apply(op, *seq)?;
                 }
-                self.cache().put_object(Kind::Segment, own, *seq, &bytes)?;
+                self.cache().put_object(Kind::Segment, own, *seq, &bytes);
             }
         }
         let head = tail.last().copied().unwrap_or(base);
@@ -925,7 +944,7 @@ impl Shared {
                     seq,
                     piece: piece as u32,
                 };
-                cache.put(key, part)?;
+                cache.put(key, part);
             }
         }
         Ok(state)
@@ -996,7 +1015,7 @@ impl Shared {
                 seq,
                 piece,
             };
-            if !self.cache().read(&key, within, part)? {
+            if !self.cache().read(&key, within, part) {
                 let bytes =
                     self.store
                         .get_range(object, piece as u64 * PIECE as u64, PIECE as usize)?;
@@ -1005,7 +1024,7 @@ impl Shared {
                     .get(within as usize..within as usize + n)
                     .ok_or_else(|| Error::Corrupt(format!("{object} ends early")))?;
                 part.copy_from_slice(found);
-                self.cache().put(key, &bytes)?;
+                self.cache().put(key, &bytes);
             }
             done += n;
         }
@@ -1041,7 +1060,9 @@ impl Shared {
             let sent = self.send_one(seq, &bytes);
             let own = (self.lock().state.volumes.len() - 1) as u16;
             // Into the cache before it can leave memory.
-            let sent = sent.and_then(|()| self.cache().put_object(Kind::Segment, own, seq, &bytes));
+            if sent.is_ok() {
+                self.cache().put_object(Kind::Segment, own, seq, &bytes);
+            }
             let mut inner = self.lock();
             let index = match sent {
                 Ok(()) => {
@@ -1143,8 +1164,8 @@ impl Shared {
                 .get(4..4 + root)
                 .ok_or_else(|| Error::Corrupt(format!("{key} ends early")))?;
             let mut cache = self.cache();
-            cache.put_object(Kind::Index, own, seq, bytes)?;
-            cache.put_root(seq, root)?;
+            cache.put_object(Kind::Index, own, seq, bytes);
+            cache.put_root(seq, root);
             Ok(held.is_some())
         });
         let mut inner = self.lock();

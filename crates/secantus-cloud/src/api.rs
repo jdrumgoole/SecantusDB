@@ -94,7 +94,7 @@ pub async fn listen(shared: Arc<Shared>, listener: TcpListener) {
         tokio::spawn(async move {
             let service = service_fn(|request| {
                 let shared = shared.clone();
-                async move { Ok::<_, std::convert::Infallible>(respond(&shared, request).await) }
+                async move { Ok::<_, std::convert::Infallible>(finish(shared, request).await) }
             });
             let served = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -105,6 +105,18 @@ pub async fn listen(shared: Arc<Shared>, listener: TcpListener) {
             }
         });
     }
+}
+
+/// Answer a request in a task of its own: what it began is finished even if
+/// whoever asked has stopped waiting.
+async fn finish(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    let answered = tokio::spawn(async move { respond(&shared, request).await });
+    answered.await.unwrap_or_else(|e| {
+        log::error!("an API request: {e}");
+        let mut response = Response::new(Full::new(Bytes::from("{\"error\": \"it failed\"}\n")));
+        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        response
+    })
 }
 
 async fn respond(shared: &Shared, request: Request<Incoming>) -> Response<Full<Bytes>> {

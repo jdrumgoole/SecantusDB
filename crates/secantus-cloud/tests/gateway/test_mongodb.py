@@ -12,10 +12,11 @@ import time
 import bson
 import pymongo
 import pytest
-from conftest import wait_for, with_port
 from pymongo import monitoring
 from pymongo.cursor import CursorType
 from pymongo.errors import OperationFailure
+
+from conftest import wait_for, with_port
 
 
 class Raw:
@@ -277,10 +278,9 @@ def test_what_a_client_has_open_keeps_its_database_awake(start):
         assert len(list(cursor)) == 499
         gateway.wait_until(database, "asleep")
 
-        with client.start_session() as session:
-            with session.start_transaction():
-                client.t.c.insert_one({"_id": -1}, session=session)
-                refused("1 open transactions")
+        with client.start_session() as session, session.start_transaction():
+            client.t.c.insert_one({"_id": -1}, session=session)
+            refused("1 open transactions")
         assert client.t.c.count_documents({"_id": -1}) == 1
 
         with client.t.c.watch(max_await_time_ms=2000) as stream:
@@ -369,7 +369,9 @@ def test_what_belongs_to_the_service_is_refused(gateway):
                 client.admin.command(command)
             assert error.value.code == 13
         status = client.admin.command("connectionStatus")
-        assert status["authInfo"]["authenticatedUsers"] == [{"user": owner(database), "db": "admin"}]
+        assert status["authInfo"]["authenticatedUsers"] == [
+            {"user": owner(database), "db": "admin"}
+        ]
         assert client.server_info()["version"].startswith("8.2")
 
 

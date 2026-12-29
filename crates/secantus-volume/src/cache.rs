@@ -1,7 +1,9 @@
 //! What this host keeps of a volume's objects: a bounded file of recently
 //! used pieces, thrown away whole whenever it cannot be trusted.
 //!
-//! Nothing here is the only copy of anything, so nothing is synced. The file
+//! Nothing here is the only copy of anything, so nothing is synced, and a
+//! piece this host's disk has no room for, or cannot give back, is one that is
+//! not here. The file
 //! outlives the process that wrote it only through the map a clean close
 //! leaves beside it, and a map from before the host last started is ignored:
 //! the pages behind it may never have reached the disk.
@@ -55,13 +57,15 @@ pub(crate) struct Cache {
     start: u64,
     end: u64,
     budget: u64,
+    /// The disk failed the last time it was asked for something.
+    failing: bool,
 }
 
-fn boot_id() -> Result<String> {
+fn boot_id() -> std::io::Result<String> {
     match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
         Ok(id) => Ok(id.trim().to_string()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -99,6 +103,7 @@ impl Cache {
             start: 0,
             end: 0,
             budget: budget.max(4 * PIECE as u64),
+            failing: false,
         };
         let Some((left, start, end, pieces)) = restored else {
             return Ok((cache, None));
@@ -112,46 +117,60 @@ impl Cache {
         Ok((cache, Some(left)))
     }
 
-    pub(crate) fn get(&self, key: &Key) -> Result<Option<Vec<u8>>> {
-        let Some(&(at, len)) = self.pieces.get(key) else {
-            return Ok(None);
-        };
+    pub(crate) fn get(&mut self, key: &Key) -> Option<Vec<u8>> {
+        let &(at, len) = self.pieces.get(key)?;
         let mut out = vec![0; len as usize];
-        self.file.read_exact_at(&mut out, at)?;
-        Ok(Some(out))
+        let read = self.file.read_exact_at(&mut out, at);
+        self.did(read).then_some(out)
     }
 
     /// Copy part of a piece into `out`; false if the piece is not here or is
     /// shorter than that.
-    pub(crate) fn read(&self, key: &Key, from: u32, out: &mut [u8]) -> Result<bool> {
+    pub(crate) fn read(&mut self, key: &Key, from: u32, out: &mut [u8]) -> bool {
         match self.pieces.get(key) {
             Some(&(at, len)) if from as usize + out.len() <= len as usize => {
-                self.file.read_exact_at(out, at + from as u64)?;
-                Ok(true)
+                let read = self.file.read_exact_at(out, at + from as u64);
+                self.did(read)
             }
-            _ => Ok(false),
+            _ => false,
         }
     }
 
-    pub(crate) fn put(&mut self, key: Key, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn put(&mut self, key: Key, bytes: &[u8]) {
         if self.pieces.contains_key(&key) {
-            return Ok(());
+            return;
         }
-        self.file.write_all_at(bytes, self.end)?;
-        self.pieces.insert(key, (self.end, bytes.len() as u32));
-        self.order.push_back(key);
-        self.end += bytes.len() as u64;
-        self.trim()
+        let written = self.file.write_all_at(bytes, self.end);
+        if self.did(written) {
+            self.pieces.insert(key, (self.end, bytes.len() as u32));
+            self.order.push_back(key);
+            self.end += bytes.len() as u64;
+        }
+        self.trim();
+    }
+
+    /// Whether the disk did what it was asked. That it stops, and that it
+    /// works again, is said once.
+    fn did(&mut self, done: std::io::Result<()>) -> bool {
+        let failing = done.is_err();
+        if failing != self.failing {
+            self.failing = failing;
+            match &done {
+                Err(e) => eprintln!(
+                    "secantus-volume: {}: {e}; going on without it",
+                    self.dir.join(DATA).display()
+                ),
+                Ok(()) => eprintln!(
+                    "secantus-volume: {}: works again",
+                    self.dir.join(DATA).display()
+                ),
+            }
+        }
+        !failing
     }
 
     /// Keep a whole object.
-    pub(crate) fn put_object(
-        &mut self,
-        kind: Kind,
-        vol: u16,
-        seq: u64,
-        bytes: &[u8],
-    ) -> Result<()> {
+    pub(crate) fn put_object(&mut self, kind: Kind, vol: u16, seq: u64, bytes: &[u8]) {
         for (piece, chunk) in bytes.chunks(PIECE as usize).enumerate() {
             let key = Key {
                 kind,
@@ -159,16 +178,15 @@ impl Cache {
                 seq,
                 piece: piece as u32,
             };
-            self.put(key, chunk)?;
+            self.put(key, chunk);
         }
-        Ok(())
     }
 
     /// Keep the root of the index saved at `seq` where an open looks first. The
     /// last piece is always short of [`PIECE`], which is how its end is known.
-    pub(crate) fn put_root(&mut self, seq: u64, root: &[u8]) -> Result<()> {
+    pub(crate) fn put_root(&mut self, seq: u64, root: &[u8]) {
         let vol = crate::volume::ROOT;
-        self.put_object(Kind::Index, vol, seq, root)?;
+        self.put_object(Kind::Index, vol, seq, root);
         if root.len().is_multiple_of(PIECE as usize) {
             let piece = (root.len() / PIECE as usize) as u32;
             let kind = Kind::Index;
@@ -180,13 +198,12 @@ impl Cache {
                     piece,
                 },
                 &[],
-            )?;
+            );
         }
-        Ok(())
     }
 
     /// Drop the oldest pieces past the budget and give their blocks back.
-    fn trim(&mut self) -> Result<()> {
+    fn trim(&mut self) {
         let was = self.start;
         while self.end - self.start > self.budget {
             let Some(key) = self.order.pop_front() else {
@@ -197,13 +214,19 @@ impl Cache {
             }
         }
         if self.start / 4096 > was / 4096 {
-            punch(&self.file, was / 4096 * 4096, self.start / 4096 * 4096)?;
+            let punched = punch(&self.file, was / 4096 * 4096, self.start / 4096 * 4096);
+            self.did(punched);
         }
-        Ok(())
     }
 
-    /// Leave the map that makes the file usable by the next open.
-    pub(crate) fn close(&self, volume: &str, left: Left) -> Result<()> {
+    /// Leave the map that makes the file usable by the next open. Without one
+    /// it starts from the store.
+    pub(crate) fn close(&mut self, volume: &str, left: Left) {
+        let mapped = self.write_map(volume, left);
+        self.did(mapped);
+    }
+
+    fn write_map(&self, volume: &str, left: Left) -> std::io::Result<()> {
         let boot = boot_id()?;
         let mut out = Vec::with_capacity(128 + self.order.len() * 27);
         out.extend_from_slice(MAGIC);
@@ -266,7 +289,7 @@ fn decode_map(bytes: &[u8], volume: &str, boot: &str) -> Result<Restored> {
 }
 
 #[cfg(target_os = "linux")]
-fn punch(file: &File, from: u64, to: u64) -> Result<()> {
+fn punch(file: &File, from: u64, to: u64) -> std::io::Result<()> {
     // SAFETY: a plain system call on a file this struct owns.
     let done = unsafe {
         libc::fallocate(
@@ -283,11 +306,11 @@ fn punch(file: &File, from: u64, to: u64) -> Result<()> {
     match e.raw_os_error() {
         // A file system without holes keeps the blocks until the cache goes.
         Some(libc::EOPNOTSUPP) => Ok(()),
-        _ => Err(e.into()),
+        _ => Err(e),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn punch(_file: &File, _from: u64, _to: u64) -> Result<()> {
+fn punch(_file: &File, _from: u64, _to: u64) -> std::io::Result<()> {
     Ok(())
 }

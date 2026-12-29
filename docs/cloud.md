@@ -44,7 +44,7 @@ Everything is one HTTP API, with the token as its bearer:
 | `POST /v1/databases/{id}/branches` `{"at": "2026-12-28T21:00:00Z"}` | a new database that starts as this one is, or as it was then |
 | `POST /v1/databases/{id}/password` | a new password in place of the old one, and the connection string with it |
 | `POST /v1/databases/{id}/sleep` | puts it to sleep now |
-| `DELETE /v1/databases/{id}` | deletes it; its branches go first |
+| `DELETE /v1/databases/{id}` | deletes it, even if nobody waits for the answer; its branches go first |
 | `GET /v1/stats` | how many are awake, how long wakes take, what failed |
 
 A branch copies nothing, so it takes as long for a large database as for a
@@ -70,6 +70,10 @@ the server or the whole host loses none that was. To replace a host, start
 `secantusd-cloud` on another with the same `--store` and an empty `--data-dir`:
 it serves every database there at once, and lists them all once `/v1/stats`
 says `"complete": true`. The one it replaces notices and stops.
+
+A store that takes no writes for 30 seconds ends the databases that were
+writing to it: their clients get an error for what was not acknowledged, and
+the next connection opens each again from what the store holds.
 
 With object storage that means tens of milliseconds for each commit on one
 connection. Concurrent commits share a wait.
