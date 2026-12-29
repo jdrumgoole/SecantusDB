@@ -12623,6 +12623,17 @@ impl Storage {
         } else {
             0
         };
+        // A standalone's checkpoint holds every write that was committed as
+        // it was taken, those after the position it is replayed from among
+        // them ([`unstable_checkpoint`]), so an older write is replayed over a
+        // newer one of the same key. WiredTiger takes no write at a timestamp
+        // before the key's last, so all of them commit at the newest entry's.
+        let newest = if self.timestamped && !self.member.load(Ordering::Acquire) {
+            newest_entry_at_or_below(&self.conn.open_session()?, &self.oplog_uri, i64::MAX as u64)?
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let result = loop {
             let rows = match self.read_oplog(next, 2000) {
                 Ok(r) => r,
@@ -12650,7 +12661,7 @@ impl Storage {
                     continue;
                 }
                 // The replayed write commits at its entry's own timestamp.
-                REPLAY_TS.with(|c| c.set(if self.timestamped { ts } else { 0 }));
+                REPLAY_TS.with(|c| c.set(if self.timestamped { ts.max(newest) } else { 0 }));
                 // One operation at a time: an `applyOps` entry (a batch, a
                 // transaction) holds several.
                 let mut unchanged = 0u64;
@@ -25554,6 +25565,15 @@ impl Storage {
             let _c = lock.lock_ix();
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
+                if !upsert && !collection_registered(&session, db, coll)? {
+                    // Only an upsert makes the collection it writes to.
+                    return Ok(UpdateOutcome {
+                        matched: 0,
+                        modified: 0,
+                        upserted_id: None,
+                        post_image: None,
+                    });
+                }
                 self.create_for_write(&session, db, coll)?;
                 let ns = format!("{db}.{coll}");
                 let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
