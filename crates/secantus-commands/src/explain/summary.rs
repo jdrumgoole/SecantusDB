@@ -644,6 +644,7 @@ pub(crate) fn find_examined_marks(
             None => (None, None),
         },
         rids: None,
+        whole: None,
         failed: None,
         vars: None,
         docs: &docs,

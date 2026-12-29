@@ -195,6 +195,7 @@ pub fn apply_pipeline(
                 before,
                 source,
                 computed,
+                true,
                 vars,
                 stores.take(),
                 &read_stores,
@@ -1041,6 +1042,8 @@ pub struct WindowSort {
     computed: bool,
     /// What the pipeline reads of each document it scans.
     scanned: Option<std::collections::BTreeSet<String>>,
+    /// No query layer is there to run the sort of a `$facet`'s pipeline.
+    in_facet: bool,
 }
 
 impl WindowSort {
@@ -1070,7 +1073,15 @@ impl WindowSort {
             source,
             computed,
             scanned: group::downstream_fields(pipeline),
+            in_facet: false,
         }))
+    }
+
+    /// It sorts in a `$facet`, whose documents are of the fields all its
+    /// pipelines read: `None`, all of them.
+    pub fn in_facet(&mut self, reads: Option<std::collections::BTreeSet<String>>) {
+        self.scanned = reads;
+        self.in_facet = true;
     }
 
     /// What each of `docs` counts for the sort and for the window's cache,
@@ -1098,6 +1109,7 @@ impl WindowSort {
             &self.before,
             Some(self.source),
             self.computed,
+            !self.in_facet,
             vars,
             stores,
             &read,
@@ -1269,6 +1281,7 @@ fn window_storage(
     before: &[Bson],
     source: Option<crate::sorter::SortSource>,
     computed: bool,
+    hoists: bool,
     vars: &Vars,
     stores: Option<Vec<docstore::Stored>>,
     read_stores: &dyn Fn(&[Document]) -> Vec<docstore::Stored>,
@@ -1280,7 +1293,7 @@ fn window_storage(
         .filter(|by| !is_constant_expression(by, &[]));
     let sort_by = spec.get_document("sortBy").ok();
     let sorts = by.is_some() || sort_by.is_some();
-    let hoisted = !computed && hoists_to_front(before, by, sort_by);
+    let hoisted = hoists && !computed && hoists_to_front(before, by, sort_by);
     let pipeline_sort = sorts
         && !hoisted
         && matches!(

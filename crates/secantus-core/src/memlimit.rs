@@ -326,6 +326,12 @@ pub struct Budgets {
     pub sort: usize,
     /// `internalDocumentSourceBucketAutoMaxMemoryBytes`: `$bucketAuto`'s sort.
     pub bucket_auto: usize,
+    /// `internalDocumentSourceGraphLookupMaxMemoryBytes`: what a
+    /// `$graphLookup` has found for one document.
+    pub graph: usize,
+    /// `internalGraphLookupStageIntermediateDocumentMaxSizeBytes`: the array
+    /// it makes of that.
+    pub graph_document: usize,
     /// `internalQuerySpillingMinAvailableDiskSpaceBytes`: what a stage must
     /// find free on the disk to spill to it ([`room_to_spill`]).
     pub spill_room: usize,
@@ -345,6 +351,8 @@ impl Default for Budgets {
             facet: MAX_BYTES,
             sort: MAX_BYTES,
             bucket_auto: MAX_BYTES,
+            graph: MAX_BYTES,
+            graph_document: MAX_BYTES,
             spill_room: SPILL_ROOM,
         }
     }
@@ -352,7 +360,9 @@ impl Default for Budgets {
 
 impl Budgets {
     /// The parameter names, each with the field it sets.
-    pub const PARAMETERS: [&'static str; 12] = [
+    pub const PARAMETERS: [&'static str; 14] = [
+        "internalDocumentSourceGraphLookupMaxMemoryBytes",
+        "internalGraphLookupStageIntermediateDocumentMaxSizeBytes",
         "internalQuerySpillingMinAvailableDiskSpaceBytes",
         "internalQueryMaxBlockingSortMemoryUsageBytes",
         "internalDocumentSourceBucketAutoMaxMemoryBytes",
@@ -384,6 +394,8 @@ impl Budgets {
             "internalQueryMaxBlockingSortMemoryUsageBytes" => &mut self.sort,
             "internalDocumentSourceBucketAutoMaxMemoryBytes" => &mut self.bucket_auto,
             "internalQuerySpillingMinAvailableDiskSpaceBytes" => &mut self.spill_room,
+            "internalDocumentSourceGraphLookupMaxMemoryBytes" => &mut self.graph,
+            "internalGraphLookupStageIntermediateDocumentMaxSizeBytes" => &mut self.graph_document,
             _ => return false,
         };
         *slot = bytes;
@@ -423,7 +435,9 @@ thread_local! {
         facet: MAX_BYTES,
         sort: MAX_BYTES,
         bucket_auto: MAX_BYTES,
-        spill_room: SPILL_ROOM,
+        graph: MAX_BYTES,
+            graph_document: MAX_BYTES,
+            spill_room: SPILL_ROOM,
     }) };
     static ALLOW_DISK_USE: Cell<bool> = const { Cell::new(true) };
     static REPORT: RefCell<SpillReport> = RefCell::new(SpillReport::default());
@@ -454,6 +468,16 @@ pub struct SpillReport {
     pub sort_total_data_size: i64,
     /// The keys the sorts sorted (mongod's `keysSorted`).
     pub keys_sorted: i64,
+    /// The place of the row at which a sort that may not spill had more
+    /// than it may hold.
+    pub sort_refused_at: Option<i64>,
+    /// A `$graphLookup`'s search went past its budget.
+    pub graph_over: bool,
+    /// What `$bucketAuto`'s sorter wrote.
+    pub bucket_spills: i64,
+    pub bucket_spilled_records: i64,
+    pub bucket_spilled_bytes: i64,
+    pub bucket_spilled_data_storage_size: i64,
     /// Each `$group` that finished, in the order they did (RM-328).
     pub groups: Vec<GroupStats>,
     /// Each `$setWindowFields` that finished, in the order they did.
@@ -504,6 +528,13 @@ impl SpillReport {
                 - before.sort_spilled_data_storage_size,
             sort_total_data_size: self.sort_total_data_size - before.sort_total_data_size,
             keys_sorted: self.keys_sorted - before.keys_sorted,
+            sort_refused_at: self.sort_refused_at,
+            graph_over: self.graph_over && !before.graph_over,
+            bucket_spills: self.bucket_spills - before.bucket_spills,
+            bucket_spilled_records: self.bucket_spilled_records - before.bucket_spilled_records,
+            bucket_spilled_bytes: self.bucket_spilled_bytes - before.bucket_spilled_bytes,
+            bucket_spilled_data_storage_size: self.bucket_spilled_data_storage_size
+                - before.bucket_spilled_data_storage_size,
             groups: self.groups[before.groups.len().min(self.groups.len())..].to_vec(),
             windows: self.windows[before.windows.len().min(self.windows.len())..].to_vec(),
         }
@@ -647,11 +678,29 @@ pub(crate) fn record_sort_spill(records: i64, bytes: i64, storage: i64, chunks: 
 /// chunks as every sorter's (mongod 8.2.11: `metrics.query.sort` counts
 /// what the sorter's file writer writes, whichever stage it sorts for).
 pub(crate) fn record_bucket_auto_spill(records: i64, bytes: i64, storage: i64, chunks: i64) {
-    REPORT.with(|r| r.borrow_mut().used_disk = true);
+    REPORT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.used_disk = true;
+        r.bucket_spills += 1;
+        r.bucket_spilled_records += records;
+        r.bucket_spilled_bytes += bytes;
+        r.bucket_spilled_data_storage_size += storage;
+    });
     if metered() {
         BUCKET_AUTO_METRICS.add(1, records, bytes, storage);
     }
     count_sorter_file(chunks, storage);
+}
+
+/// A `$graphLookup`'s search went past its budget, where mongod's writes
+/// what it holds to disk.
+pub fn note_graph_over() {
+    REPORT.with(|r| r.borrow_mut().graph_over = true);
+}
+
+/// A sort that may not spill had more than it may hold at the row at `at`.
+pub(crate) fn note_sort_refused(at: i64) {
+    REPORT.with(|r| r.borrow_mut().sort_refused_at = Some(at));
 }
 
 /// `$setWindowFields` spilled its partition cache.
@@ -818,6 +867,30 @@ fn metered() -> bool {
 /// make: none of what they sort and spill is counted, for the operation or
 /// for the server.
 pub fn rehearsed<T>(f: impl FnOnce() -> T) -> T {
+    rehearsal(f).0
+}
+
+/// [`rehearsed`], `f` being the next batch of a cursor whose earlier ones an
+/// explain took a report of: a stage's own counts come with its last
+/// document, and a report of a cursor is of all its batches.
+pub fn rehearsed_on<T>(f: impl FnOnce() -> T) -> T {
+    let (out, more) = rehearsal(f);
+    REPORT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.groups.extend(more.groups);
+        r.windows.extend(more.windows);
+        r.graph_over |= more.graph_over;
+        if more.bucket_spills > r.bucket_spills {
+            r.bucket_spills = more.bucket_spills;
+            r.bucket_spilled_records = more.bucket_spilled_records;
+            r.bucket_spilled_bytes = more.bucket_spilled_bytes;
+            r.bucket_spilled_data_storage_size = more.bucket_spilled_data_storage_size;
+        }
+    });
+    out
+}
+
+fn rehearsal<T>(f: impl FnOnce() -> T) -> (T, SpillReport) {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -828,7 +901,7 @@ pub fn rehearsed<T>(f: impl FnOnce() -> T) -> T {
     // A stage run apart from those after it holds more of each document than
     // it does in the pipeline: whether it may is the pipeline's to say.
     let _spills = allow_disk_use(true);
-    captured(f).0
+    captured(f)
 }
 
 /// Whether an explain is taking what the stages report ([`captured`]).
@@ -1226,6 +1299,27 @@ pub fn made(bytes: usize) -> Result<(), crate::fallback::Fallback> {
     })
 }
 
+thread_local! {
+    /// The `$lookup` that runs makes no array that mongod holds to a limit.
+    static JOINS_UNHELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What [`joins_held`] put in place of what there was.
+pub struct JoinsHeld(bool);
+
+/// While it lives, whether what a `$lookup` joins to one document is `held`
+/// to a limit: an `$unwind` behind it takes each match as it is found, and a
+/// hash join has the whole collection (measured 8.2.11, 2026-12-29).
+pub fn joins_held(held: bool) -> JoinsHeld {
+    JoinsHeld(JOINS_UNHELD.with(|j| j.replace(!held)))
+}
+
+impl Drop for JoinsHeld {
+    fn drop(&mut self) {
+        JOINS_UNHELD.with(|j| j.set(self.0));
+    }
+}
+
 /// One more document in a `$lookup`'s result. The classic stage
 /// (`DocumentSourceLookUp`) checks the total BEFORE this document is added
 /// (4568), so the document that crosses 100 MiB is still taken and only the
@@ -1238,6 +1332,10 @@ pub fn lookup_add(
     doc: &Document,
     from: &str,
 ) -> Result<(), crate::fallback::Fallback> {
+    if JOINS_UNHELD.with(Cell::get) {
+        *used += document_size(doc);
+        return Ok(());
+    }
     let max = budgets().lookup;
     if crate::sbe::active() {
         let elem = SBE_VALUE + bson_len(doc);

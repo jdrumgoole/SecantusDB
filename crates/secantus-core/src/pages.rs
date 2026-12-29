@@ -84,7 +84,7 @@ impl Drop for File {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.path) {
             eprintln!(
-                "secantus: could not remove a $setWindowFields file {}: {e}",
+                "secantus: could not remove a file of spilled documents {}: {e}",
                 self.path.display()
             );
         }
@@ -93,7 +93,7 @@ impl Drop for File {
 
 /// Documents on pages.
 #[derive(Default)]
-pub(crate) struct Pages {
+pub struct Pages {
     pages: Vec<Page>,
     len: usize,
     /// The bytes of the pages not in the file.
@@ -108,20 +108,26 @@ pub(crate) struct Pages {
 fn failed(what: &str, path: &Path, e: &dyn std::fmt::Display) -> Fallback {
     Fallback::mongo(
         1,
-        format!(
-            "$setWindowFields could not {what} its file {}: {e}",
-            path.display()
-        ),
+        format!("a stage could not {what} its file {}: {e}", path.display()),
     )
 }
 
 impl Pages {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The one at `place`.
+    pub fn document(&self, place: usize) -> R<Document> {
+        Ok(self.at(place)?.clone())
+    }
+
     /// Put `doc` after the last.
-    pub(crate) fn push(&mut self, doc: &Document) -> R<()> {
+    pub fn push(&mut self, doc: &Document) -> R<()> {
         let full = match self.pages.last() {
             Some(Page {
                 bytes: Bytes::Held(b),
@@ -174,7 +180,7 @@ impl Pages {
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| failed("create the directory for", &dir, &e))?;
                 let path = dir.join(format!(
-                    "secantus-window-{}-{}.pages",
+                    "secantus-{}-{}.pages",
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));

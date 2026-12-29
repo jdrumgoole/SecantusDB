@@ -6474,6 +6474,16 @@ impl AggStream {
                     let ticks: Vec<Pull> = items.iter().map(|(_, t)| t.clone()).collect();
                     let docs = items.into_iter().map(|(d, _)| d).collect();
                     let mut one = vec![self.stages[i].clone()];
+                    if stage_name(&one[0]) == "$lookup" {
+                        // In the engine it is of, which has a limit of its own.
+                        let engine = self.stages[..i]
+                            .iter()
+                            .rfind(|s| stage_name(s) == secantus_core::sbe::ENGINE_STAGE);
+                        one.splice(0..0, engine.cloned());
+                        if crate::pipe::unwound_join(&self.stages, i).is_some() {
+                            crate::aggregate::unwound_next();
+                        }
+                    }
                     let made = self.run_stages(storage, docs, &mut one, i)?;
                     // The counted stages pass each document on.
                     if made.len() != ticks.len() {
@@ -6715,6 +6725,7 @@ impl AggStream {
             collation: self.collation.clone(),
             command: self.command.clone(),
             budgets: self.budgets,
+            facet: None,
         };
         // What is left of the pipeline, its `$skip`s and `$limit`s counted
         // down.

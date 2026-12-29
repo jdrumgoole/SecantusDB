@@ -194,7 +194,7 @@ fn sized_key(keys: &[Bson], source: SortSource) -> usize {
 /// A sort past its budget that may not spill. mongod's sorter with a limit
 /// has words of its own after the ones they share (measured 8.2.11,
 /// 2026-12-29).
-fn refused(budget: usize, limited: bool) -> Fallback {
+pub fn refused(budget: usize, limited: bool) -> Fallback {
     let more = if limited {
         " Aborting operation. Pass allowDiskUse:true to opt in."
     } else {
@@ -1246,6 +1246,15 @@ impl<'a> Sorter<'a> {
     /// Take the next document. `size`: what it counts, its key aside, when
     /// that is not read off it.
     pub fn add(&mut self, key: Vec<Bson>, body: Body, size: Option<usize>) -> R<()> {
+        let at = self.n;
+        let taken = self.take(key, body, size);
+        if taken.is_err() && !memlimit::disk_allowed() {
+            memlimit::note_sort_refused(at);
+        }
+        taken
+    }
+
+    fn take(&mut self, key: Vec<Bson>, body: Body, size: Option<usize>) -> R<()> {
         let item = (key, body, self.n);
         self.n += 1;
         if let Hold::One(k, best) = &mut self.hold {

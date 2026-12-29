@@ -724,6 +724,8 @@ pub(crate) struct Docs<'a> {
     pub docs: Cow<'a, [Document]>,
     /// Per document, whether the query matches it (`Env::known`).
     pub known: Option<Cow<'a, [bool]>>,
+    /// The documents with every field (`Env::whole`).
+    pub whole: Option<&'a dyn super::exec::Unheld>,
     pub collation: Option<&'a Collation>,
     /// The works these documents serve: within that many, each plan reads
     /// only documents held here, so it does what it would over the whole
@@ -744,6 +746,7 @@ impl Docs<'_> {
         Env {
             ends: (None, None),
             rids: None,
+            whole: self.whole,
             docs: &self.docs,
             collation: self.collation,
             skip: 0,

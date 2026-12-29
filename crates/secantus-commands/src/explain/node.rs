@@ -761,9 +761,7 @@ impl Node {
                 out.insert("stage", "SORT");
                 counted(&mut out);
                 out.insert("sortPattern", pattern.clone());
-                // The budget in force (RM-315).
-                let budget = secantus_core::memlimit::budgets().sort;
-                out.insert("memLimit", i32::try_from(budget).unwrap_or(i32::MAX));
+                out.insert("memLimit", mem_limit());
                 if let Some(n) = limit {
                     out.insert("limitAmount", num(*n));
                 }
@@ -955,4 +953,9 @@ impl Node {
         }
         out
     }
+}
+
+/// The `memLimit` of a sort: the budget in force (RM-315).
+pub(super) fn mem_limit() -> i32 {
+    i32::try_from(secantus_core::memlimit::budgets().sort).unwrap_or(i32::MAX)
 }

@@ -98,6 +98,7 @@ pub(crate) fn scan_values(
     let env = Env {
         ends: (None, None),
         rids: None,
+        whole: None,
         failed: None,
         vars: None,
         docs: &docs,

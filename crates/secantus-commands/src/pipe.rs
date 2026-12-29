@@ -48,7 +48,12 @@ pub(crate) struct Env {
     pub collation: Option<Collation>,
     pub command: Document,
     pub budgets: secantus_core::memlimit::Budgets,
+    /// What the pipelines of the `$facet` it is one of read together.
+    pub facet: Option<Reads>,
 }
+
+/// The top-level fields read of each document; `None`: all of them.
+pub(crate) type Reads = Option<BTreeSet<String>>;
 
 /// The documents ahead of the pipeline's first stage, some at a time; `None`
 /// once there are no more.
@@ -129,6 +134,12 @@ enum Parts {
         nested: Box<Nested>,
         /// How many it gave.
         at: usize,
+    },
+    /// What a `$graphLookup` found for it, as [`Parts::Joined`].
+    Found {
+        outer: Document,
+        as_field: String,
+        found: Box<crate::graph_lookup::Found>,
     },
 }
 
@@ -227,19 +238,22 @@ pub(crate) fn multiplies(stage: &Bson) -> bool {
     matches!(name_of(stage), "$unwind" | "$lookup" | "$graphLookup")
 }
 
-/// Where the `$unwind` is that takes apart what the `$lookup` at `at` joins.
-fn unwound_join(stages: &[Bson], at: usize) -> Option<usize> {
+/// Where the `$unwind` is that takes apart what the `$lookup` or
+/// `$graphLookup` at `at` joins.
+pub(crate) fn unwound_join(stages: &[Bson], at: usize) -> Option<usize> {
     let as_field = spec_of(stages.get(at)?).as_document()?.get_str("as").ok();
+    if !matches!(name_of(&stages[at]), "$lookup" | "$graphLookup") {
+        return None;
+    }
     let next = stages[at + 1..]
         .iter()
         .position(|s| name_of(s) != secantus_core::sbe::ENGINE_STAGE)?
         + at
         + 1;
-    let path = match (name_of(&stages[at]), spec_of(&stages[next])) {
-        ("$lookup", Bson::Document(unwind)) if name_of(&stages[next]) == "$unwind" => {
-            unwind.get_str("path").ok()
-        }
-        ("$lookup", Bson::String(path)) if name_of(&stages[next]) == "$unwind" => Some(&**path),
+    let path = match spec_of(&stages[next]) {
+        _ if name_of(&stages[next]) != "$unwind" => None,
+        Bson::Document(unwind) => unwind.get_str("path").ok(),
+        Bson::String(path) => Some(&**path),
         _ => None,
     };
     let unwound = path.and_then(|p| p.strip_prefix('$'));
@@ -688,10 +702,20 @@ impl<'e> Cx<'e, '_> {
         let order = match name_of(stage) {
             "$sort" => Sort::of_stage(self.stages, at, leading, sbe)
                 .map_err(|f| self.fault(of_plan(f, leading)))?
-                .map(Order::Sort),
+                .map(|mut sort| {
+                    if let Some(reads) = &self.env.facet {
+                        sort.in_facet(reads.clone());
+                    }
+                    Order::Sort(sort)
+                }),
             "$setWindowFields" => WindowSort::of_stage(self.stages, at, leading)
                 .map_err(|f| self.fault(f))?
-                .map(Order::Window),
+                .map(|mut sort| {
+                    if let Some(reads) = &self.env.facet {
+                        sort.in_facet(reads.clone());
+                    }
+                    Order::Window(sort)
+                }),
             "$bucketAuto" => Some(Order::Buckets(
                 BucketAuto::parse(spec_of(stage)).map_err(|f| self.fault(f))?,
             )),
@@ -1074,13 +1098,34 @@ impl<'e> Cx<'e, '_> {
                 };
                 (doc, first)
             }
+            Parts::Found {
+                outer,
+                as_field,
+                found,
+            } => {
+                let first = found.given();
+                let docs = found.next()?;
+                let doc = (first == 0 || !docs.is_empty()).then(|| {
+                    let mut doc = outer.clone();
+                    let docs = docs.into_iter().map(Bson::Document).collect();
+                    crate::aggregate::set_field_path(&mut doc, as_field, Bson::Array(docs));
+                    doc
+                });
+                // One that found nothing has an empty array, once.
+                if first == 0 && found.given() == 0 {
+                    let doc = doc.map(|doc| VecDeque::from([doc])).unwrap_or_default();
+                    *part = Parts::Docs(doc);
+                    return Ok(None);
+                }
+                (doc, first)
+            }
         };
         let Some(doc) = doc else {
             parts.pop();
             return Ok(None);
         };
-        // Where it can be taken apart: an `$unwind`, or a `$lookup` that one
-        // unwinds.
+        // Where it can be taken apart: an `$unwind`, or a `$lookup` or
+        // `$graphLookup` that one unwinds.
         let split = (from..end).find(|at| {
             name_of(&self.stages[*at]) == "$unwind" || unwound_join(self.stages, *at).is_some()
         });
@@ -1120,11 +1165,25 @@ impl<'e> Cx<'e, '_> {
         Ok(None)
     }
 
-    /// `outer` for the `$lookup` at `at`, with what it joins read as the
-    /// `$unwind` behind it takes it.
+    /// `outer` for the `$lookup` or `$graphLookup` at `at`, with what it joins
+    /// read as the `$unwind` behind it takes it.
     fn joined_parts(&self, at: usize, outer: Document) -> R<Parts> {
         let env = self.env;
         let spec = spec_of(&self.stages[at]);
+        if name_of(&self.stages[at]) == "$graphLookup" {
+            let mut searches = crate::graph_lookup::Searches::of(
+                Some(spec),
+                &env.db,
+                &env.vars,
+                self.storage,
+                env.collation.as_ref(),
+            )?;
+            return Ok(Parts::Found {
+                found: Box::new(searches.search(&outer)?),
+                as_field: searches.as_field().to_string(),
+                outer,
+            });
+        }
         let as_field = spec.as_document().and_then(|d| d.get_str("as").ok());
         let (outer, nested) = crate::aggregate::open_lookup(
             spec,
@@ -1197,17 +1256,28 @@ impl Cx<'_, '_> {
     /// The document the `$facet` at `at` makes of what `ahead` gives.
     fn facets(&mut self, at: usize, ahead: &mut [Op]) -> R<Vec<u8>> {
         let pipelines = crate::aggregate::facet_pipelines(Some(spec_of(&self.stages[at])))?;
+        // mongod reads the fields that they all read together, and each is
+        // given those (measured 8.2.11, 2026-12-29).
+        let reads = secantus_core::pulled::fields_read(&self.stages[at..=at]);
+        let env = Env {
+            facet: Some(reads.clone()),
+            ..self.env.clone()
+        };
         let mut facets = Vec::new();
         for (name, stages) in pipelines {
             if let Some(problem) = crate::aggregate::facet_pipeline_problem(stages) {
                 return Err(problem);
             }
-            let pipe = Pipe::new(self.env.clone(), stages, None, None);
+            let mut pipe = Pipe::new(env.clone(), stages, None, None);
             let blocks = pipe
                 .ops
                 .iter()
                 .position(|op| matches!(op.kind, Kind::Blocking { .. }))
                 .unwrap_or(pipe.ops.len());
+            // What it is given as it was read.
+            for op in pipe.ops.iter_mut().take(blocks + 1) {
+                op.reads = reads.clone();
+            }
             facets.push(Facet {
                 name: name.to_string(),
                 pipe,
@@ -1217,11 +1287,9 @@ impl Cx<'_, '_> {
         }
         // The size of the document being built (RM-211).
         let mut used = 0usize;
-        self.feed(&mut facets, &mut used, ahead)?;
-        // The last of them to take its input finds that there is no more, and
-        // is the first to go on.
-        let last = facets.len() - 1;
-        for i in std::iter::once(last).chain(0..last) {
+        let first = self.feed(&mut facets, &mut used, reads.as_ref(), ahead)?;
+        let among = facets.len();
+        for i in (first..among).chain(0..first) {
             let facet = &mut facets[i];
             let before = secantus_core::memlimit::sorted_so_far();
             let Pipe {
@@ -1242,7 +1310,7 @@ impl Cx<'_, '_> {
                     facet.docs.push(doc);
                 }
             }
-            if last > 0 && i == last {
+            if among > 1 && i == among - 1 {
                 secantus_core::memlimit::count_sorted_since_again(before);
             }
         }
@@ -1270,10 +1338,17 @@ impl Cx<'_, '_> {
         Ok(out)
     }
 
-    /// Give every facet the whole input, each up to its first blocking stage.
-    fn feed(&mut self, facets: &mut [Facet], used: &mut usize, ahead: &mut [Op]) -> R<()> {
+    /// Give every facet the whole input, each up to its first blocking stage:
+    /// which of them finds first that there is no more, and goes on.
+    fn feed(
+        &mut self,
+        facets: &mut [Facet],
+        used: &mut usize,
+        reads: Option<&BTreeSet<String>>,
+        ahead: &mut [Op],
+    ) -> R<usize> {
         let storage = self.storage;
-        let last = facets.len() - 1;
+        let among = facets.len();
         let mut sides = Vec::with_capacity(facets.len());
         for facet in facets.iter_mut() {
             let Pipe {
@@ -1316,23 +1391,35 @@ impl Cx<'_, '_> {
         // What a window that sorts nothing is given.
         let mut held: Vec<VecDeque<Document>> = sides.iter().map(|_| VecDeque::new()).collect();
         // mongod reads 100 MB of input at a time, and each facet in turn
-        // takes all of it: which of two errors is met first goes by that, and
-        // how large the document says it has grown.
+        // takes all of it; the last to have done so reads the next, and is
+        // the first to take that. Which of two errors is met first goes by
+        // that, and how large the document says it has grown.
+        let mut turns: Vec<usize> = (0..among).collect();
+        // Past its `$limit`, so that no more input can add to its answer.
+        let mut done = vec![false; among];
         let mut given = 0;
         let mut sizes: Vec<Vec<usize>> = sides.iter().map(|_| Vec::new()).collect();
         let mut failed: Option<CommandError> = None;
-        let mut active = sides.len();
         let mut over = false;
+        // What did not go into the last 100 MB.
+        let mut rest = None;
         loop {
-            let chunk = self.pull(ahead)?;
+            let chunk = match rest.take() {
+                None => self.pull(ahead)?,
+                rest => rest,
+            };
             let ended = chunk.is_none();
-            let mut full = true;
-            if let Some(chunk) = chunk {
-                given += chunk.approximate();
+            if let Some(whole) = chunk {
+                let chunk;
+                (chunk, rest) = whole.upto(&mut given, reads)?;
                 let mut chunk = Some(chunk);
-                for i in 0..active {
+                let mut behind = turns.len();
+                for (nth, &i) in turns.iter().enumerate() {
+                    if done[i] {
+                        continue;
+                    }
                     let (env, stages, before, block, docs) = &mut sides[i];
-                    let given = if i + 1 == active {
+                    let given = if nth + 1 == turns.len() {
                         chunk.take()
                     } else {
                         chunk.clone()
@@ -1364,20 +1451,22 @@ impl Cx<'_, '_> {
                     };
                     if let Err(e) = fed() {
                         failed = Some(e);
-                        active = i;
+                        done[i] = true;
+                        behind = nth + 1;
                         break;
                     }
-                    // No more input can add to the answer of one past its
-                    // `$limit`.
-                    full &= before
+                    done[i] = before
                         .iter()
                         .any(|op| matches!(op.kind, Kind::Page { limit: Some(0), .. }));
                 }
+                // Those behind one that failed take no more.
+                turns.truncate(behind);
             }
+            let full = failed.is_none() && done.iter().all(|done| *done);
             if ended || full || given >= FACET_BUFFER {
                 if over {
                     let mut sum = *used - sizes.iter().flatten().sum::<usize>();
-                    for size in sizes.iter().flatten() {
+                    for size in turns.iter().flat_map(|&i| &sizes[i]) {
                         sum += size;
                         secantus_core::memlimit::facet_fits(sum).map_err(|f| self.fault(f))?;
                     }
@@ -1385,9 +1474,14 @@ impl Cx<'_, '_> {
                 if let Some(e) = failed {
                     return Err(e);
                 }
+                if given > 0 {
+                    let last = turns[turns.len() - 1];
+                    turns = (last..among).chain(0..last).collect();
+                }
                 if ended || full {
                     break;
                 }
+                turns.retain(|&i| !done[i]);
                 given = 0;
                 sizes.iter_mut().for_each(Vec::clear);
             }
@@ -1403,7 +1497,7 @@ impl Cx<'_, '_> {
             });
             // mongod counts the last of two or more facets' sorts twice
             // (measured 8.2.11, RM-1086).
-            if last > 0 && i == last {
+            if among > 1 && i == among - 1 {
                 secantus_core::memlimit::count_sorted_since_again(before);
             }
         }
@@ -1421,7 +1515,7 @@ impl Cx<'_, '_> {
                 *made = Some(now);
             }
         }
-        Ok(())
+        Ok(turns[0])
     }
 
     /// `chunk` as a facet lists it, each document with what it adds to the
@@ -1445,16 +1539,62 @@ impl Cx<'_, '_> {
 const FACET_BUFFER: usize = 100 << 20;
 
 impl Chunk {
-    /// What its documents come to, as mongod reckons those it read.
-    fn approximate(&self) -> usize {
-        let read = |len| Stored::read(len).approximate();
-        match self {
-            Chunk::Raw(blobs) => blobs.iter().map(|b| read(b.len())).sum(),
-            Chunk::Docs(docs, _) => docs
-                .iter()
-                .map(|d| read(secantus_core::memlimit::bson_len(d)))
-                .sum(),
+    /// The first of its documents, of which it reads `reads`: those it takes
+    /// for `given` to pass 100 MB, and those left. mongod sizes each as it
+    /// comes.
+    fn upto(
+        mut self,
+        given: &mut usize,
+        reads: Option<&BTreeSet<String>>,
+    ) -> R<(Chunk, Option<Chunk>)> {
+        use secantus_core::memlimit::{document_size, fields_size, DOCUMENT_OVERHEAD};
+        let of = |doc: &Document| match reads {
+            Some(fields) => fields_size(doc, fields),
+            None => document_size(doc),
+        };
+        if let (Chunk::Raw(blobs), Some(fields)) = (&mut self, reads) {
+            let docs = crate::util::decode_docs_minimal(std::mem::take(blobs), fields)?;
+            self = Chunk::Docs(docs, None);
         }
+        let mut taken = 0;
+        let mut takes = |size| {
+            let more = *given < FACET_BUFFER;
+            if more {
+                *given += size;
+                taken += 1;
+            }
+            more
+        };
+        match &self {
+            Chunk::Raw(blobs) => {
+                for blob in blobs {
+                    if !takes(blob.len() + DOCUMENT_OVERHEAD) {
+                        break;
+                    }
+                }
+            }
+            Chunk::Docs(docs, stores) => {
+                for (i, doc) in docs.iter().enumerate() {
+                    let size = match stores.as_ref().and_then(|s| s.get(i)) {
+                        Some(store) => store.approximate(),
+                        None => of(doc),
+                    };
+                    if !takes(size) {
+                        break;
+                    }
+                }
+            }
+        }
+        let rest = match &mut self {
+            Chunk::Raw(blobs) => Chunk::Raw(blobs.split_off(taken)),
+            Chunk::Docs(docs, stores) => Chunk::Docs(
+                docs.split_off(taken),
+                stores.as_mut().map(|s| s.split_off(taken)),
+            ),
+        };
+        let left = !matches!(&rest, Chunk::Raw(b) if b.is_empty())
+            && !matches!(&rest, Chunk::Docs(d, _) if d.is_empty());
+        Ok((self, left.then_some(rest)))
     }
 }
 
@@ -1539,6 +1679,7 @@ impl Nested {
             collation: collation.cloned(),
             command: Document::new(),
             budgets: secantus_core::memlimit::budgets(),
+            facet: None,
         };
         let reading = |docs: Vec<Vec<u8>>, stream: Option<Box<Stream>>| Reading {
             docs: docs.into(),
@@ -1846,6 +1987,7 @@ pub(crate) fn open(ctx: &mut crate::CommandContext, large: Large) -> R<Document>
         collation: read.collation.cloned(),
         command: large.command.clone(),
         budgets: crate::aggregate::budgets_of(ctx),
+        facet: None,
     };
     let cursor = PipeCursor {
         pipe: Pipe::new(env, large.stages, large.leading, counted.project),
@@ -1905,6 +2047,7 @@ pub(crate) fn open_held(ctx: &mut crate::CommandContext, held: Expanded) -> R<Do
         collation: held.collation,
         command: held.command.clone(),
         budgets: crate::aggregate::budgets_of(ctx),
+        facet: None,
     };
     let cursor = PipeCursor {
         pipe: Pipe::new(env, held.stages, held.leading, None),

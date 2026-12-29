@@ -13,7 +13,10 @@ use crate::aggregate::SortPlan;
 pub use crate::aggregate::WindowSort;
 use crate::docstore::Stored;
 use crate::fallback::Fallback;
-pub use crate::group::{bucket_stages, BucketAuto, Bucketing, Buckets, Grouping, Groups};
+pub use crate::group::{
+    bucket_stages, gkey, BucketAuto, Bucketing, Buckets, GKey, Grouping, Groups,
+};
+pub use crate::pages::Pages;
 use crate::recordid::RecordId;
 use crate::sorter::{Body, Sizing, SortKeys, SortSource, Sorted, Sorter};
 pub use crate::windowfields::Windowed;
@@ -83,6 +86,12 @@ impl Sort {
                 .cloned(),
             after_group,
         }))
+    }
+
+    /// It sorts in a `$facet`, whose documents are of the fields all its
+    /// pipelines read: `None`, all of them.
+    pub fn in_facet(&mut self, reads: Option<BTreeSet<String>>) {
+        self.fields = reads;
     }
 
     /// The query layer's blocking sort of documents. `members`: it holds

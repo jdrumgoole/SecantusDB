@@ -2266,6 +2266,54 @@ pub fn downstream_fields(stages: &[Bson]) -> Option<std::collections::BTreeSet<S
                 }
             }
             "$unset" | "$skip" | "$limit" | crate::sbe::ENGINE_STAGE => {}
+            // Its partition, its order and its functions' arguments; what it
+            // writes is there for the stages after it to read.
+            "$setWindowFields" | "$_internalSetWindowFields" => {
+                let spec = spec.as_document()?;
+                if let Some(by) = spec.get("partitionBy") {
+                    collect_fields(by, &mut fields).then_some(())?;
+                }
+                if let Some(by) = spec.get("sortBy") {
+                    fields.extend(by.as_document()?.keys().map(|k| top(k)));
+                }
+                for output in spec.get_document("output").ok()?.values() {
+                    let functions = output.as_document()?.iter();
+                    for (name, arg) in functions.filter(|(name, _)| *name != "window") {
+                        // It ranks by the sort key, metadata that stays with
+                        // a whole document alone.
+                        if matches!(name.as_str(), "$rank" | "$denseRank" | "$documentNumber") {
+                            return None;
+                        }
+                        // A `sortBy` in one names its fields bare.
+                        if arg.as_document().is_some_and(|d| d.contains_key("sortBy")) {
+                            return None;
+                        }
+                        collect_fields(arg, &mut fields).then_some(())?;
+                    }
+                }
+            }
+            "$bucketAuto" => {
+                let spec = spec.as_document()?;
+                collect_fields(spec.get("groupBy")?, &mut fields).then_some(())?;
+                if let Some(output) = spec.get("output") {
+                    for acc in output.as_document()?.values() {
+                        let (op, arg) = acc.as_document()?.iter().next()?;
+                        if !SIMPLE_ACCUMULATORS.contains(&op.as_str())
+                            || !collect_fields(arg, &mut fields)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                return Some(fields);
+            }
+            // What its pipelines read, together.
+            "$facet" => {
+                for facet in spec.as_document()?.values() {
+                    fields.extend(downstream_fields(facet.as_array()?)?);
+                }
+                return Some(fields);
+            }
             _ => return None,
         }
     }
@@ -2732,6 +2780,9 @@ pub struct Grouping<'a> {
     /// Its input may be of any size: it spills when the process is short of
     /// memory too ([`memlimit::spill_for_memory`]).
     large: bool,
+    /// What the `$first` of each group shares with its document, kept while
+    /// an explain takes what a large stage counts.
+    shared: Option<Vec<Vec<SharedField>>>,
 }
 
 /// What an accumulator is to [`crate::sbe_hashagg`].
@@ -2768,6 +2819,7 @@ impl<'a> Grouping<'a> {
         let (id_expr, accumulators) = group_parts(spec)?;
         let mut grouping = Self::new(id_expr, &accumulators, vars)?;
         grouping.large = true;
+        grouping.shared = memlimit::capturing().then(Vec::new);
         Ok(grouping)
     }
 
@@ -2816,6 +2868,7 @@ impl<'a> Grouping<'a> {
             // SBE checks its table as mongod's `HashAggStage` does (RM-612).
             sbe_check: crate::sbe_hashagg::MemoryCheck::default(),
             large: false,
+            shared: None,
             compiled,
         })
     }
@@ -2910,6 +2963,9 @@ impl<'a> Grouping<'a> {
             self.acc_mem[j] = self.acc_mem[j] - before + acc_memory(acc) + shared;
             self.acc_max[j] = self.acc_max[j].max(self.acc_mem[j]);
         }
+        if let Some(shared) = self.shared.as_mut().filter(|_| began) {
+            shared.push(store.map_or_else(Vec::new, |st| shared_by(st, &self.compiled)));
+        }
         // SBE holds its hash table to its own budget
         // (`internalQuerySlotBasedExecutionHashAggApproxMemoryUseInBytesBeforeSpill`,
         // 100 MiB by default); the classic engine to
@@ -2956,6 +3012,9 @@ impl<'a> Grouping<'a> {
             self.mem = 0;
             self.acc_mem.iter_mut().for_each(|m| *m = 0);
             self.first_of.clear();
+            if let Some(shared) = &mut self.shared {
+                shared.clear();
+            }
         }
         Ok(())
     }
@@ -2964,11 +3023,45 @@ impl<'a> Grouping<'a> {
     pub fn finish(mut self) -> R<Groups> {
         ROW_STORE.with(|r| *r.borrow_mut() = None);
         let fields: Vec<String> = self.compiled.iter().map(|c| c.field.to_string()).collect();
+        let tally = self.shared.take().map(|firsts| {
+            let held = !self.sbe && self.spills.is_empty();
+            let shared = firsts
+                .into_iter()
+                .zip(&self.states)
+                .filter(|_| held)
+                .map(|(fields, accs)| {
+                    fields
+                        .into_iter()
+                        .map(|(name, held, ..)| (name, Share::Beside(held)))
+                        .chain(
+                            pushed_by(&self.compiled, accs)
+                                .map(|(name, size)| (name, Share::Whole(size))),
+                        )
+                        .collect()
+                })
+                .collect();
+            Tally {
+                id_expr: self.id_expr.clone(),
+                accs: self
+                    .compiled
+                    .iter()
+                    .map(|c| (c.field.to_string(), c.op.to_string(), c.arg.clone()))
+                    .collect(),
+                most: std::mem::take(&mut self.acc_max),
+                shared,
+                spilled: !self.spills.is_empty(),
+                given: 0,
+                size: 0,
+            }
+        });
         if self.spills.is_empty() {
-            return Ok(Groups(Made::Held {
-                groups: self.ids.into_iter().zip(self.states),
-                fields,
-            }));
+            return Ok(Groups {
+                made: Made::Held {
+                    groups: self.ids.into_iter().zip(self.states),
+                    fields,
+                },
+                tally,
+            });
         }
         // What is still in memory is spilled too, and every group comes out
         // of the merge, in key order.
@@ -2978,13 +3071,64 @@ impl<'a> Grouping<'a> {
             .iter()
             .map(|c| (c.field.to_string(), c.op.to_string(), c.arg.clone()))
             .collect();
-        crate::group_spill::Merged::of(self.spills, accs, self.shape, self.vars)
-            .map(|m| Groups(Made::Merged(m)))
+        crate::group_spill::Merged::of(self.spills, accs, self.shape, self.vars).map(|m| Groups {
+            made: Made::Merged(m),
+            tally,
+        })
     }
 }
 
 /// The groups a [`Grouping`] made, handed out one at a time.
-pub struct Groups(Made);
+pub struct Groups {
+    made: Made,
+    tally: Option<Tally>,
+}
+
+/// What a group's output field is counted at: the value's own size and what it
+/// shares beside it, the whole, or what it is once a spill gave it back.
+#[derive(Clone, Copy)]
+enum Share {
+    Beside(usize),
+    Whole(usize),
+    Restored,
+}
+
+/// What an explain is told of a large `$group` once it has given its last
+/// group.
+struct Tally {
+    id_expr: Bson,
+    /// Each accumulator's field, operator and argument.
+    accs: Vec<(String, String, Bson)>,
+    most: Vec<usize>,
+    shared: Vec<Vec<(String, Share)>>,
+    spilled: bool,
+    given: usize,
+    size: usize,
+}
+
+impl Tally {
+    fn compiled(&self) -> Vec<Compiled<'_>> {
+        let of = |(field, op, arg)| Compiled { field, op, arg };
+        self.accs.iter().map(|(f, o, a)| of((f, o, a))).collect()
+    }
+
+    fn gave(&mut self, group: &Document) {
+        let (fields, spilled) = (self.shared.get(self.given), self.spilled);
+        let size = output_size(&self.id_expr, &self.compiled(), group, |name| {
+            if spilled {
+                return Some(Share::Restored);
+            }
+            let (_, share) = fields?.iter().find(|(field, _)| field == name)?;
+            Some(*share)
+        });
+        self.size += size;
+        self.given += 1;
+    }
+
+    fn record(self) {
+        memlimit::record_group(|| group_stats(&self.compiled(), &self.most, self.size));
+    }
+}
 
 enum Made {
     Held {
@@ -2998,7 +3142,21 @@ impl Groups {
     /// The next group; `None` after the last. The engine the `$group` ran in
     /// is the one it is asked in.
     pub fn next_group(&mut self) -> R<Option<Document>> {
-        match &mut self.0 {
+        let group = self.next_made()?;
+        match (&group, &mut self.tally) {
+            (_, None) => {}
+            (Some(group), Some(tally)) => tally.gave(group),
+            (None, tally) => {
+                if let Some(tally) = tally.take() {
+                    tally.record();
+                }
+            }
+        }
+        Ok(group)
+    }
+
+    fn next_made(&mut self) -> R<Option<Document>> {
+        match &mut self.made {
             Made::Held { groups, fields } => groups
                 .next()
                 .map(|(id, accs)| {
@@ -3035,19 +3193,7 @@ fn run_group(
         pushed = grouping
             .states
             .iter()
-            .map(|accs| {
-                grouping
-                    .compiled
-                    .iter()
-                    .zip(accs)
-                    .filter_map(|(c, acc)| match acc {
-                        Acc::Push(list) => {
-                            Some((c.field.to_string(), memlimit::RC_VECTOR + list.mem))
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
+            .map(|accs| pushed_by(&grouping.compiled, accs).collect())
             .collect();
     }
     let compiled = accumulators
@@ -3072,32 +3218,17 @@ fn run_group(
             }
         }
     }
-    let shared_of = |at: usize, name: &str| -> usize {
-        shared
-            .get(at)
-            .and_then(|f| f.iter().find(|(n, ..)| n == name))
-            .map_or(0, |(_, m, ..)| *m)
-    };
-    let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-    memlimit::record_group(|| memlimit::GroupStats {
-        max_accumulator_memory: compiled
-            .iter()
-            .zip(&acc_max)
-            .map(|(c, m)| (c.field.to_string(), wide(*m)))
-            .collect(),
-        total_output_data_size: out
-            .iter()
-            .enumerate()
-            .map(|(at, d)| {
-                wide(memlimit::built_document_size_with(
-                    d,
-                    |name, v| match pushed_size(&shared, at, name) {
-                        Some(size) => size,
-                        None => output_held(id_expr, &compiled, name, v) + shared_of(at, name),
-                    },
-                ))
+    memlimit::record_group(|| {
+        let size = |(at, d): (usize, &Document)| {
+            output_size(id_expr, &compiled, d, |name| {
+                if spilled {
+                    return Some(Share::Restored);
+                }
+                let (_, held, _, whole) = shared.get(at)?.iter().find(|(n, ..)| n == name)?;
+                Some(whole.map_or(Share::Beside(*held), Share::Whole))
             })
-            .sum(),
+        };
+        group_stats(&compiled, &acc_max, out.iter().enumerate().map(size).sum())
     });
     OUTPUT_SHARED.with(|o| *o.borrow_mut() = shared);
     Ok(out)
@@ -3148,13 +3279,45 @@ impl Drop for InputStores {
     }
 }
 
-/// What the group `at` counted its `$push` array `name` at, when it did.
-fn pushed_size(shared: &[Vec<SharedField>], at: usize, name: &str) -> Option<usize> {
-    shared
-        .get(at)?
-        .iter()
-        .find(|(n, ..)| n == name)
-        .and_then(|(.., size)| *size)
+/// What a group's `$push` arrays were counted at, by field.
+fn pushed_by<'a>(
+    compiled: &'a [Compiled],
+    accs: &'a [Acc],
+) -> impl Iterator<Item = (String, usize)> + 'a {
+    compiled.iter().zip(accs).filter_map(|(c, acc)| match acc {
+        Acc::Push(list) => Some((c.field.to_string(), memlimit::RC_VECTOR + list.mem)),
+        _ => None,
+    })
+}
+
+/// The size of the document of a `group`, as `totalOutputDataSizeBytes` counts
+/// it.
+fn output_size(
+    id_expr: &Bson,
+    compiled: &[Compiled],
+    group: &Document,
+    share: impl Fn(&str) -> Option<Share>,
+) -> usize {
+    memlimit::built_document_size_with(group, |name, v| match share(name) {
+        Some(Share::Whole(size)) => size,
+        Some(Share::Restored) if restores(id_expr, compiled, name) => restored_held(v),
+        Some(Share::Beside(held)) => output_held(id_expr, compiled, name, v) + held,
+        _ => output_held(id_expr, compiled, name, v),
+    })
+}
+
+/// A finished `$group`'s counts: each accumulator's `most`, and the `size` of
+/// what it returned.
+fn group_stats(compiled: &[Compiled], most: &[usize], size: usize) -> memlimit::GroupStats {
+    let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    memlimit::GroupStats {
+        max_accumulator_memory: compiled
+            .iter()
+            .zip(most)
+            .map(|(c, m)| (c.field.to_string(), wide(*m)))
+            .collect(),
+        total_output_data_size: wide(size),
+    }
 }
 
 /// A group's output field that is the first document's own `Value`: what
@@ -3177,21 +3340,27 @@ fn shared_metadata(
     first
         .iter()
         .map(|&at| {
-            compiled
-                .iter()
-                .filter(|c| c.op == "$first")
-                .filter_map(|c| {
-                    let st = stores.get(at)?;
-                    if crate::docstore::is_root(c.arg) {
-                        let (held, root) = st.root_value();
-                        return Some((c.field.to_string(), held, Some(root), None));
-                    }
-                    let field = c.arg.as_str()?.strip_prefix('$')?;
-                    let held = st.held_extra(field);
-                    (!field.contains('.') && held > 0 && st.shared_value(field).is_some())
-                        .then(|| (c.field.to_string(), held, st.shared_value(field), None))
-                })
-                .collect()
+            stores
+                .get(at)
+                .map_or_else(Vec::new, |st| shared_by(st, compiled))
+        })
+        .collect()
+}
+
+/// [`shared_metadata`] of a group that began with the document `st` stores.
+fn shared_by(st: &crate::docstore::Stored, compiled: &[Compiled]) -> Vec<SharedField> {
+    compiled
+        .iter()
+        .filter(|c| c.op == "$first")
+        .filter_map(|c| {
+            if crate::docstore::is_root(c.arg) {
+                let (held, root) = st.root_value();
+                return Some((c.field.to_string(), held, Some(root), None));
+            }
+            let field = c.arg.as_str()?.strip_prefix('$')?;
+            let held = st.held_extra(field);
+            (!field.contains('.') && held > 0 && st.shared_value(field).is_some())
+                .then(|| (c.field.to_string(), held, st.shared_value(field), None))
         })
         .collect()
 }
@@ -3278,6 +3447,37 @@ fn output_held(id_expr: &Bson, compiled: &[Compiled], name: &str, v: &Bson) -> u
             s.approximate()
         }
         _ => held(v),
+    }
+}
+
+/// Whether the output field `name` is a value as a spill gave it back: an
+/// `_id` of several fields, and a `$mergeObjects`, are made of what it did.
+fn restores(id_expr: &Bson, compiled: &[Compiled], name: &str) -> bool {
+    match name {
+        "_id" => id_fields(id_expr).is_none(),
+        name => compiled
+            .iter()
+            .all(|c| c.field != name || c.op != "$mergeObjects"),
+    }
+}
+
+/// What a value that came back from a spill holds beyond its `Value`: a
+/// document is built again field by field, not kept as the BSON it was read
+/// in (measured 8.2.11, 2026-12-29).
+fn restored_held(v: &Bson) -> usize {
+    match v {
+        Bson::Document(d) => {
+            let mut s = crate::docstore::Stored::reserved(d.len());
+            for (name, value) in d {
+                s.add_field(name, restored_held(value));
+            }
+            s.approximate()
+        }
+        Bson::Array(items) => {
+            let held = |v| memlimit::VALUE + restored_held(v);
+            memlimit::RC_VECTOR + items.iter().map(held).sum::<usize>()
+        }
+        v => crate::docstore::held(v),
     }
 }
 
@@ -4654,6 +4854,26 @@ fn render(v: &Bson) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn what_a_spill_gave_back_is_built_again() {
+        let doc = |n: usize, len: usize| {
+            let mut d = bson::doc! { "_id": 1 };
+            for i in 0..n {
+                d.insert(format!("f{i}"), "x".repeat(len));
+            }
+            super::restored_held(&bson::Bson::Document(d))
+        };
+        // Each less the 237 of the group's own document.
+        let sizes = [
+            doc(0, 0),
+            doc(1, 10),
+            doc(1, 1000),
+            doc(3, 100),
+            doc(6, 100),
+        ];
+        assert_eq!(sizes, [205, 237, 1261, 673, 1141]);
+    }
 
     #[test]
     fn a_group_reading_the_root_names_the_fields_read_beside_it() {

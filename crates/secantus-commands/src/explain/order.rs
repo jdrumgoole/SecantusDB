@@ -433,6 +433,7 @@ fn env_for<'a>(
     Env {
         ends: (None, None),
         rids: None,
+        whole: None,
         failed: None,
         vars: Some(vars),
         docs,
@@ -470,6 +471,7 @@ fn merge_ranks(
     let env = Env {
         ends: (None, None),
         rids: None,
+        whole: None,
         failed: None,
         vars: Some(ask.vars),
         docs: &docs,
@@ -631,6 +633,7 @@ impl Lazy<'_> {
 
     fn all<'s>(&'s self, loaded: &'s Loaded) -> plan::Docs<'s> {
         plan::Docs {
+            whole: None,
             vars: Some(self.ask.vars),
             docs: Cow::Borrowed(loaded.0.as_slice()),
             known: loaded.1.as_deref().map(Cow::Borrowed),
@@ -718,6 +721,7 @@ impl Lazy<'_> {
             None
         };
         Ok(Some(plan::Docs {
+            whole: None,
             vars: Some(self.ask.vars),
             docs: Cow::Owned(docs),
             known: known.map(Cow::Owned),
@@ -770,6 +774,7 @@ impl plan::Whole for Lazy<'_> {
                     let docs = loaded.0.len();
                     let known = loaded.1.map(Cow::Owned);
                     Some(plan::Docs {
+                        whole: None,
                         vars: Some(self.ask.vars),
                         docs: Cow::Owned(loaded.0),
                         known,
@@ -2135,6 +2140,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         let env = Env {
             ends: (None, None),
             rids: None,
+            whole: None,
             failed: None,
             vars: Some(ask.vars),
             docs: &docs,

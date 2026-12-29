@@ -906,6 +906,16 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::Int64(104_857_600),
         ),
         (
+            "internalDocumentSourceGraphLookupMaxMemoryBytes",
+            true,
+            Bson::Int64(104_857_600),
+        ),
+        (
+            "internalGraphLookupStageIntermediateDocumentMaxSizeBytes",
+            true,
+            Bson::Int64(104_857_600),
+        ),
+        (
             "internalQuerySpillingMinAvailableDiskSpaceBytes",
             true,
             Bson::Int64(524_288_000),

@@ -60,9 +60,18 @@ pub(crate) struct Env<'a> {
     /// documents over in is made of. `None`: they are numbered from 1, as in
     /// a collection nothing was deleted from.
     pub rids: Option<&'a [i64]>,
+    /// The documents with every field, where `docs` may hold only those a
+    /// plan reads.
+    pub whole: Option<&'a dyn Unheld>,
     /// The command's `min` and `max`, which bound the hinted index's scan
     /// by its keys: `min` within them, `max` past them.
     pub ends: (Option<&'a Document>, Option<&'a Document>),
+}
+
+/// Documents of which only some fields are held.
+pub(crate) trait Unheld {
+    /// The documents at `rows` with every field; `None`: they are held so.
+    fn read(&self, rows: &[usize]) -> Option<Vec<Document>>;
 }
 
 impl Env<'_> {
@@ -2185,14 +2194,14 @@ pub(crate) fn sort_stats(
     keys: Option<Vec<KeyMember>>,
     keeps_metadata: bool,
     env: &Env,
-) {
+) -> Option<usize> {
     // A sort by the text score sorts by a number the document's size does
     // not hold.
     let (scored, by_score) = crate::text::sort_by_score(pattern);
     let clause = by_score.then(|| super::node::scored_by(input)).flatten();
     let pattern = if clause.is_some() { &scored } else { pattern };
     if !crate::explain::order::plain_sort(pattern) {
-        return;
+        return None;
     }
     let top = limit.and_then(|n| usize::try_from(n).ok());
     if let (
@@ -2229,7 +2238,7 @@ pub(crate) fn sort_stats(
         if ran.is_ok() {
             sort_extra(extra, &report);
         }
-        return;
+        return None;
     }
     if let Some(members) = keys {
         // In the order they came, each index's id its place among those
@@ -2268,9 +2277,10 @@ pub(crate) fn sort_stats(
         if ran.is_ok() {
             sort_extra(extra, &report);
         }
-        return;
+        return None;
     }
-    if keeps_metadata && !matches!(input, Node::Projection { .. }) {
+    let member = keeps_metadata && !matches!(input, Node::Projection { .. });
+    if member && clause.is_some() {
         // A `default` sort of the documents read: RID_AND_OBJ members, each
         // row's place standing for its RecordId, as `key_members`' do.
         let docs = rows
@@ -2296,38 +2306,62 @@ pub(crate) fn sort_stats(
         if ran.is_ok() {
             sort_extra(extra, &report);
         }
-        return;
+        return None;
     }
-    // A projection below the sort: it sorts the projected documents.
-    let docs: Result<Vec<Document>, _> = rows
-        .iter()
-        .map(|&r| match input {
-            Node::Projection { spec, .. } => {
-                secantus_core::projection::apply_projection(&env.docs[r], spec, env.query)
-            }
-            _ => Ok(env.docs[r].clone()),
+    let sort = |spills: bool| {
+        secantus_core::memlimit::captured(|| {
+            let _disk = secantus_core::memlimit::allow_disk_use(spills);
+            sort_each(pattern, top, member, rows, input, env)
         })
-        .collect();
-    let Ok(docs) = docs else {
-        return;
     };
-    let sizing = secantus_core::sorter::Sizing {
-        made: None,
-        beside: None,
-        sizes: None,
-        source: secantus_core::sorter::SortSource::QueryLayer,
-        fields: None,
-        budget: secantus_core::memlimit::budgets().sort,
-        added: None,
-    };
-    let (ran, report) = secantus_core::memlimit::captured(|| {
-        let _disk = secantus_core::memlimit::allow_disk_use(true);
-        secantus_core::sorter::sort_documents(docs, &Bson::Document(pattern.clone()), &sizing, top)
-    });
-    if ran.is_err() {
-        return;
+    let (sorted, report) = sort(true);
+    if sorted.is_ok() {
+        sort_extra(extra, &report);
     }
-    sort_extra(extra, &report);
+    if secantus_core::memlimit::disk_allowed() {
+        return None;
+    }
+    sort(false).0.err()
+}
+
+/// Sort `rows` as the query layer's sort by `pattern` does, each document
+/// taken as it is come to: past what a sort may hold it is on disk. The place
+/// of the row it failed at, if it did.
+fn sort_each(
+    pattern: &Document,
+    top: Option<usize>,
+    member: bool,
+    rows: &[usize],
+    input: &Node,
+    env: &Env,
+) -> Result<(), usize> {
+    let sort = secantus_core::pulled::Sort::of_query(pattern, top, member).map_err(|_| 0_usize)?;
+    let compare = |a: &[Bson], b: &[Bson]| sort.compare(a, b);
+    let mut sorting = secantus_core::pulled::Sorting::new(&sort, &compare);
+    let mut at = 0_usize;
+    for some in rows.chunks(500) {
+        let mut read = env
+            .whole
+            .and_then(|whole| whole.read(some))
+            .map(Vec::into_iter);
+        for &row in some {
+            let doc = match read.as_mut().and_then(Iterator::next) {
+                Some(doc) => std::borrow::Cow::Owned(doc),
+                None => std::borrow::Cow::Borrowed(&env.docs[row]),
+            };
+            let added = match input {
+                _ if member => sorting.add_member(&doc, &record_id_of(env, row)),
+                Node::Projection { spec, .. } => {
+                    secantus_core::projection::apply_projection(&doc, spec, env.query)
+                        .and_then(|doc| sorting.add(vec![doc], None))
+                }
+                _ => sorting.add(vec![doc.into_owned()], None),
+            };
+            added.map_err(|_| at)?;
+            at += 1;
+        }
+    }
+    sorting.finish().map(|_| ()).map_err(|_| rows.len())
 }
 
 /// Each sort field's direction: descending or not.
@@ -2584,6 +2618,7 @@ mod clustered_tests {
         Env {
             ends: (None, None),
             rids: None,
+            whole: None,
             failed: None,
             docs,
             collation: None,

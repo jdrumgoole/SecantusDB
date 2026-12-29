@@ -114,15 +114,18 @@ def test_a_value_met_again_takes_no_room(rust_mongo: Any, mongod: Any) -> None:
             )
         client.large_distinct.command({"create": "v", "viewOn": "c", "pipeline": []})
         view = client.large_distinct.v
+        grouped = lambda v=view: v.distinct("n.q")  # noqa: E731
         for read in (
             lambda c=coll: c.distinct("v"),
             lambda c=coll: c.distinct("n.q"),
             lambda c=coll: c.distinct("v", {"_id": {"$gte": 9_000}}),
             lambda c=coll: c.distinct("_id"),
-            lambda v=view: v.distinct("n.q"),
+            grouped,
         ):
             answer = mongo_answer(read)
-            answers.append((answer[0], [repr(x) for x in answer[1]]))
+            values = [repr(x) for x in answer[1]]
+            # A view's come from a `$group`, in its hash table's order.
+            answers.append((answer[0], values if read != grouped else sorted(values)))
         client.large_distinct.v.drop()
         coll.drop()
     assert answers[:5] == answers[5:]

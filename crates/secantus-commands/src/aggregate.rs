@@ -4669,6 +4669,17 @@ pub(crate) fn run_segmented(
     )
 }
 
+thread_local! {
+    /// Set by [`unwound_next`].
+    static UNWOUND_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The caller's next [`run_segmented`] ends with a `$lookup` whose matches
+/// the stage behind it, an `$unwind`, takes apart.
+pub(crate) fn unwound_next() {
+    UNWOUND_NEXT.with(|n| n.set(true));
+}
+
 /// [`run_segmented`], for stages whose documents go on to the stages
 /// `later`, which decide what is kept of each.
 #[allow(clippy::too_many_arguments)]
@@ -4691,6 +4702,7 @@ pub(crate) fn run_segmented_ahead(
     let ns = COMMAND_NS
         .with(|n| n.borrow().clone())
         .unwrap_or_else(|| format!("{db}.{}", coll.unwrap_or("")));
+    let unwound_next = UNWOUND_NEXT.with(|n| n.replace(false));
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(vars);
     // The target of the stage that writes is made ready first, as mongod does.
     let place = crate::agg_write::Place {
@@ -4715,8 +4727,9 @@ pub(crate) fn run_segmented_ahead(
         .then(secantus_core::aggregate::keep_left_stores);
     let mut buffer: Vec<Bson> = Vec::new();
     // Whether the stage now at is one the slot-based engine runs, as the
-    // markers [`secantus_core::sbe::mark`] put in the pipeline say.
-    let mut in_sbe = false;
+    // markers [`secantus_core::sbe::mark`] put in the pipeline say, or the
+    // caller that took them out.
+    let mut in_sbe = secantus_core::sbe::active();
     // The stages a `$lookup` ran as it went.
     let mut ran = 0usize;
     for (at, stage) in pipeline.iter().enumerate() {
@@ -4866,6 +4879,13 @@ pub(crate) fn run_segmented_ahead(
             let can_go = name == "$lookup"
                 && behind > 0
                 && (!counted_as_built || secantus_core::process_memory::limited());
+            let _held = (name == "$lookup").then(|| {
+                let unwound = crate::pipe::unwound_join(pipeline, at).is_some()
+                    || at + 1 == pipeline.len() && unwound_next;
+                let held =
+                    !unwound && !(in_sbe && passes_by_hash(storage, db, spec.as_ref(), collation));
+                secantus_core::memlimit::joins_held(held)
+            });
             let mut onward = Onward {
                 run: can_go.then(|| {
                     let stages = &pipeline[at + 1..=at + behind];
@@ -5531,7 +5551,7 @@ pub(crate) fn budgets_of(ctx: &CommandContext) -> secantus_core::memlimit::Budge
 
 /// What a storage-backed stage meets as it runs, a memory budget it cannot
 /// spill among them (RM-211): mongod's error, under the executor prefix of the command running it.
-fn budget_error(f: secantus_core::fallback::Fallback) -> CommandError {
+pub(crate) fn budget_error(f: secantus_core::fallback::Fallback) -> CommandError {
     let Some((code, msg)) = f.as_mongo() else {
         return bad_value("aggregation memory budget exceeded");
     };
@@ -5603,7 +5623,7 @@ impl<'a, 'b> Joins<'a, 'b> {
         self.bytes += bytes;
         // A document held takes more than its bytes.
         let held = bytes + joined_docs * 256;
-        JOINED.with(|j| j.set(j.get() + held));
+        add_joined(held);
         secantus_core::memlimit::made(held).map_err(budget_error)?;
         if self.bytes > HANDED_ON {
             if let Some(run) = self.onward.run.as_mut() {
@@ -5645,7 +5665,7 @@ struct Pools {
 /// `foreignField`, as mongod's hash join has them: what an outer document can
 /// match, for [`lookup_joined`] to look at instead of every document.
 #[derive(Default)]
-struct JoinIndex {
+pub(crate) struct JoinIndex {
     places: std::collections::HashMap<Vec<u8>, Vec<u32>>,
     /// The documents whose value only a comparison can tell.
     others: Vec<u32>,
@@ -5657,7 +5677,7 @@ const INDEXED_FROM: usize = 64;
 impl JoinIndex {
     /// The index of `foreign` by `field`, kept while the pools are; `None`
     /// when `outer` documents are too few to be worth one.
-    fn of(
+    pub(crate) fn of(
         (db, from): (&str, &str),
         foreign: &[Document],
         field: &str,
@@ -5702,6 +5722,22 @@ impl JoinIndex {
             }
         });
         Some(index)
+    }
+
+    /// The places of the documents that have one of `values`, a missing one
+    /// counted as null, and of those only a comparison can tell; `None`: any
+    /// can.
+    pub(crate) fn all<'a>(
+        &self,
+        values: impl Iterator<Item = &'a Bson>,
+    ) -> Option<(Vec<u32>, &[u32])> {
+        let mut sure = Vec::new();
+        for value in values {
+            if let Some(found) = self.places.get(&join_key(value)?) {
+                sure.extend_from_slice(found);
+            }
+        }
+        Some((sure, &self.others))
     }
 
     /// The places of the documents that can match `doc` by its
@@ -5773,6 +5809,11 @@ thread_local! {
     static POOLS: std::cell::RefCell<Option<Pools>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The stages joined `bytes` more to their documents ([`take_joined`]).
+pub(crate) fn add_joined(bytes: usize) {
+    JOINED.with(|j| j.set(j.get() + bytes));
+}
+
 /// The bytes joined on this thread since this was last asked.
 pub(crate) fn take_joined() -> usize {
     JOINED.with(|j| j.replace(0))
@@ -5805,7 +5846,7 @@ fn first_read(db: &str, from: &str, as_field: &str) -> bool {
 }
 
 /// Every document of `from`, read once while the pools are kept.
-fn pool_of(
+pub(crate) fn pool_of(
     storage: &dyn crate::storage::Storage,
     db: &str,
     from: &str,
@@ -6051,6 +6092,30 @@ pub(crate) fn in_lookup() -> impl Drop {
     InSubPipeline::enter(SubPipeline::Lookup)
 }
 
+/// Whether the join by `spec` could make an array past mongod's limit, but
+/// that it is by hash, which has none.
+fn passes_by_hash(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    spec: Option<&Bson>,
+    collation: Option<&Collation>,
+) -> bool {
+    let Some(Bson::Document(spec)) = spec else {
+        return false;
+    };
+    let Ok(sizes) = spec
+        .get_str("from")
+        .map(|c| storage.collection_sizes(db, c))
+    else {
+        return false;
+    };
+    let most = secantus_core::memlimit::budgets().lookup / 2;
+    // Without the disk to spill to it is by nested loops.
+    secantus_core::memlimit::disk_allowed()
+        && sizes.is_ok_and(|s| usize::try_from(s.data_size).is_ok_and(|n| n > most))
+        && crate::explain::joins_by_hash(storage, db, spec, collation)
+}
+
 /// The documents a `$lookup` joins to one outer document, held to mongod's
 /// 100 MiB for one result (RM-211). Answers what they come to.
 fn lookup_budget(joined: &[Document], from: &str) -> Result<usize, CommandError> {
@@ -6098,7 +6163,7 @@ fn apply_storage_stage(
             }
             apply_lookup(spec, docs, db, vars, storage, collation, onward)
         }
-        "$graphLookup" => apply_graph_lookup(spec, docs, db, vars, storage),
+        "$graphLookup" => crate::graph_lookup::apply(spec, docs, db, vars, storage, collation),
         "$facet" => apply_facet(spec, docs, db, coll, vars, storage, collation),
         "$sample" => apply_sample(spec, docs),
         "$collStats" => apply_coll_stats(spec, db, coll, storage),
@@ -6634,110 +6699,6 @@ fn foreign_field_has_leading_index(
     Ok(false)
 }
 
-/// `$graphLookup` — recursive graph traversal of a foreign collection. Mirrors
-/// `aggregate._stage_graph_lookup`: for each input doc, evaluate `startWith`,
-/// then breadth-first walk the foreign collection matching `connectFromField`
-/// (the value to chase) against `connectToField`, collecting matched docs into
-/// `as`. `maxDepth` (default 100, matching mongod) bounds recursion; `depthField`
-/// (when set) records the BFS depth as a `NumberLong`; `restrictSearchWithMatch`
-/// (a query filter) limits which docs are traversed. We materialise the foreign
-/// collection and walk it in Rust — correctness-identical to the Python path.
-fn apply_graph_lookup(
-    spec: Option<&Bson>,
-    docs: Vec<Document>,
-    db: &str,
-    vars: &Vars,
-    storage: &dyn crate::storage::Storage,
-) -> Result<Vec<Document>, CommandError> {
-    let spec = spec
-        .and_then(Bson::as_document)
-        .ok_or_else(|| bad_value("$graphLookup requires a document spec"))?;
-    let strs_err =
-        || bad_value("$graphLookup requires from/connectFromField/connectToField/as as strings");
-    let from = spec.get_str("from").map_err(|_| strs_err())?;
-    let connect_from = spec.get_str("connectFromField").map_err(|_| strs_err())?;
-    let connect_to = spec.get_str("connectToField").map_err(|_| strs_err())?;
-    let as_field = spec.get_str("as").map_err(|_| strs_err())?;
-    let start_with = spec
-        .get("startWith")
-        .ok_or_else(|| bad_value("$graphLookup requires 'startWith'"))?;
-    // Default maxDepth=100 (mongod's behaviour) so a self-referencing collection
-    // can't blow the frontier up to O(N^2).
-    let max_depth: i64 = match spec.get("maxDepth") {
-        None => 100,
-        Some(b) => as_i64(b).ok_or_else(|| bad_value("$graphLookup maxDepth must be numeric"))?,
-    };
-    let depth_field = spec.get_str("depthField").ok();
-    let restrict = spec
-        .get("restrictSearchWithMatch")
-        .and_then(Bson::as_document);
-
-    // Each walk queries the foreign collection for `connectToField` equal to
-    // the values it chases, within `restrictSearchWithMatch`.
-    if let Some(first) = docs.first() {
-        if let Ok(seed) = secantus_core::expressions::evaluate(first, start_with, vars) {
-            let wanted = match seed {
-                Bson::Array(values) => doc! { connect_to: { "$in": values } },
-                value => doc! { connect_to: value },
-            };
-            let filter = match restrict.filter(|r| !r.is_empty()) {
-                Some(r) => doc! { "$and": [wanted, r.clone()] },
-                None => wanted,
-            };
-            crate::notablescan::check_foreign(
-                storage,
-                db,
-                &crate::notablescan::Read {
-                    coll: from,
-                    filter: &filter,
-                    sort: None,
-                    hint: None,
-                    collation: None,
-                    shown: Default::default(),
-                },
-            )?;
-        }
-    }
-    let foreign: Vec<Document> = collection_documents(storage, db, from, &Document::new(), None)?;
-
-    let mut out = Vec::with_capacity(docs.len());
-    let mut searches = GraphSearches::default();
-    for doc in docs {
-        let seed = secantus_core::expressions::evaluate(&doc, start_with, vars)
-            .map_err(|_| bad_value("$graphLookup startWith expression not supported"))?;
-        // mongod counts an access of `from` for each search it makes.
-        for _ in 0..searches.walk(
-            &foreign,
-            &seed,
-            connect_from,
-            connect_to,
-            max_depth,
-            restrict,
-            vars,
-        ) {
-            drop(crate::topstats::read(db, from));
-        }
-        let walked = graph_walk(
-            &foreign,
-            &seed,
-            connect_from,
-            connect_to,
-            max_depth,
-            depth_field,
-            restrict,
-            vars,
-        )?;
-        let mut new = doc;
-        set_field_path(
-            &mut new,
-            as_field,
-            Bson::Array(walked.into_iter().map(Bson::Document).collect()),
-        );
-        out.push(new);
-    }
-    Ok(out)
-}
-
 /// `$facet` at the command layer: run each named sub-pipeline through
 /// `run_segmented` (not the storage-free core engine) so storage-backed stages
 /// like `$lookup` / `$graphLookup` work inside a facet. Each sub-pipeline sees a
@@ -7015,177 +6976,6 @@ pub(crate) fn open_union(
     }
     secantus_core::aggregate::set_left_stores(None);
     Ok(Union::Held(foreign))
-}
-
-/// BFS over `foreign` from `seed`, chasing `connect_from` → `connect_to`.
-/// Dedups by `_id` (a doc is collected at most once, at its shallowest depth).
-/// The searches mongod 8.2.11's `$graphLookup` makes of its `from`
-/// collection (`DocumentSourceGraphLookUp::performSearch`): a walk goes a
-/// depth at a time, and each depth queries, in one search, the values of its
-/// frontier that the stage's cache does not hold. The cache keeps, across
-/// input documents, each document a search found under its `connectToField`
-/// values; a value no document matched is not kept, so it is searched again.
-#[derive(Default)]
-struct GraphSearches {
-    cache: std::collections::HashMap<Vec<u8>, Vec<usize>>,
-}
-
-impl GraphSearches {
-    /// A value's cache key: numbers that compare equal share one.
-    fn key(value: &Bson) -> Vec<u8> {
-        let number = match value {
-            Bson::Int32(i) => Some(f64::from(*i)),
-            Bson::Int64(i) => Some(*i as f64),
-            Bson::Double(d) => Some(*d),
-            _ => None,
-        };
-        match number {
-            // `+ 0.0` folds -0 into 0.
-            Some(n) => graph_id_key(Some(&Bson::Double(n + 0.0))),
-            None => graph_id_key(Some(value)),
-        }
-    }
-
-    fn values(value: &Bson) -> Vec<Bson> {
-        match value {
-            Bson::Array(items) => items.clone(),
-            other => vec![other.clone()],
-        }
-    }
-
-    /// The searches one input document's walk from `seed` makes.
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &mut self,
-        foreign: &[Document],
-        seed: &Bson,
-        connect_from: &str,
-        connect_to: &str,
-        max_depth: i64,
-        restrict: Option<&Document>,
-        vars: &Vars,
-    ) -> usize {
-        let mut searches = 0;
-        let mut visited: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        let mut frontier = Self::values(seed);
-        let mut depth = 0;
-        while !frontier.is_empty() && depth <= max_depth {
-            let mut found: Vec<usize> = Vec::new();
-            let mut queried: Vec<Bson> = Vec::new();
-            let mut seen_keys = std::collections::HashSet::new();
-            for value in frontier.drain(..) {
-                let key = Self::key(&value);
-                if !seen_keys.insert(key.clone()) {
-                    continue;
-                }
-                match self.cache.get(&key) {
-                    Some(hits) => found.extend(hits),
-                    None => queried.push(value),
-                }
-            }
-            if !queried.is_empty() {
-                searches += 1;
-                for (i, fdoc) in foreign.iter().enumerate() {
-                    if let Some(r) = restrict {
-                        if !secantus_core::query::matches(fdoc, r, vars, None).unwrap_or(false) {
-                            continue;
-                        }
-                    }
-                    let target = secantus_core::get_path(fdoc, connect_to);
-                    if queried.iter().any(|v| graph_values_match(v, target)) {
-                        let keys = target.map(Self::values).unwrap_or_default();
-                        for k in keys {
-                            let slot = self.cache.entry(Self::key(&k)).or_default();
-                            if !slot.contains(&i) {
-                                slot.push(i);
-                            }
-                        }
-                        found.push(i);
-                    }
-                }
-            }
-            for i in found {
-                if visited.insert(graph_id_key(foreign[i].get("_id"))) {
-                    if let Some(next) = secantus_core::get_path(&foreign[i], connect_from) {
-                        frontier.extend(Self::values(next));
-                    }
-                }
-            }
-            depth += 1;
-        }
-        searches
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn graph_walk(
-    foreign: &[Document],
-    seed: &Bson,
-    connect_from: &str,
-    connect_to: &str,
-    max_depth: i64,
-    depth_field: Option<&str>,
-    restrict: Option<&Document>,
-    vars: &Vars,
-) -> Result<Vec<Document>, CommandError> {
-    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let mut out: Vec<Document> = Vec::new();
-    let mut frontier: std::collections::VecDeque<(Bson, i64)> = std::collections::VecDeque::new();
-    frontier.push_back((seed.clone(), 0));
-    while let Some((value, depth)) = frontier.pop_front() {
-        if depth > max_depth {
-            continue;
-        }
-        for fdoc in foreign {
-            // restrictSearchWithMatch (mongod): only traverse matching docs.
-            if let Some(r) = restrict {
-                if !secantus_core::query::matches(fdoc, r, vars, None).unwrap_or(false) {
-                    continue;
-                }
-            }
-            let id_key = graph_id_key(fdoc.get("_id"));
-            if seen.contains(&id_key) {
-                continue;
-            }
-            let target = secantus_core::get_path(fdoc, connect_to);
-            if graph_values_match(&value, target) {
-                seen.insert(id_key);
-                secantus_core::deadline::check_memory()?;
-                let mut nd = fdoc.clone();
-                if let Some(df) = depth_field {
-                    nd.insert(df, Bson::Int64(depth));
-                }
-                out.push(nd);
-                if let Some(next_value) = secantus_core::get_path(fdoc, connect_from) {
-                    frontier.push_back((next_value.clone(), depth + 1));
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// A hashable dedup key for a `_id` value (BSON-encoded; `None` for a missing
-/// `_id`, mirroring Python's `set` of `_id`s where a missing `_id` is `None`).
-fn graph_id_key(id: Option<&Bson>) -> Vec<u8> {
-    match id {
-        None => Vec::new(),
-        Some(v) => crate::bsondoc::to_vec(&doc! { "k": v.clone() }).unwrap_or_default(),
-    }
-}
-
-/// `$graphLookup` connect-value equality, mirroring `aggregate._values_match`:
-/// array↔array (any common element), array↔scalar membership, else Python `==`
-/// (numeric-aware via `expressions::py_eq`). A missing target never matches.
-fn graph_values_match(a: &Bson, target: Option<&Bson>) -> bool {
-    let Some(b) = target else { return false };
-    let eq = |x: &Bson, y: &Bson| secantus_core::expressions::py_eq(x, y).unwrap_or(false);
-    match (a, b) {
-        (Bson::Array(xs), Bson::Array(ys)) => xs.iter().any(|x| ys.iter().any(|y| eq(x, y))),
-        (Bson::Array(xs), _) => xs.iter().any(|x| eq(x, b)),
-        (_, Bson::Array(ys)) => ys.iter().any(|y| eq(a, y)),
-        _ => eq(a, b),
-    }
 }
 
 /// Set `path` (dotted) in `doc` to `value`, creating intermediate documents —
@@ -9646,9 +9436,13 @@ mod malformed_pipeline_tests {
 
     fn joins(local: Document, path: &str, foreign: Document) -> bool {
         let filter = lookup_filter(&local, path, "b");
-        !lookup_joined(&[foreign], None, &filter, None)
-            .unwrap()
-            .is_empty()
+        let joined = lookup_joined(std::slice::from_ref(&foreign), None, &filter, None).unwrap();
+        // By the index of a collection held, the same.
+        let held = vec![foreign; INDEXED_FROM];
+        let index = JoinIndex::of(("d", "c"), &held, "b", 4, None).unwrap();
+        let found = lookup_joined(&held, index.places(&local, path), &filter, None).unwrap();
+        assert_eq!(found.len(), joined.len() * held.len(), "{local} {held:?}");
+        !joined.is_empty()
     }
 
     #[test]

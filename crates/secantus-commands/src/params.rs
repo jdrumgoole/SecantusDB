@@ -363,6 +363,14 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::Int32AtLeast(0),
     ),
     ("internalQueryMaxPushBytes", ParamKind::IntAbove(0, true)),
+    (
+        "internalDocumentSourceGraphLookupMaxMemoryBytes",
+        ParamKind::IntAbove(0, false),
+    ),
+    (
+        "internalGraphLookupStageIntermediateDocumentMaxSizeBytes",
+        ParamKind::Int64AtLeast(16_793_600),
+    ),
     // What a stage must find free on the disk to spill to it, 0 for none
     // (measured 8.2.11, 2026-12-29).
     (

@@ -64,6 +64,7 @@ pub mod distinct;
 mod doc_size;
 mod explain;
 mod generic;
+mod graph_lookup;
 mod hybrid;
 mod index_build_locker;
 mod index_builds;

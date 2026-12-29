@@ -279,7 +279,7 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
         }
         // A window reads its partition, its order and its functions'
         // arguments, and writes its outputs (measured 8.2.11, 2026-12-29).
-        ("$setWindowFields", Bson::Document(spec)) => {
+        ("$setWindowFields" | "$_internalSetWindowFields", Bson::Document(spec)) => {
             let outputs = spec.get_document("output").cloned().unwrap_or_default();
             let functions: Vec<(&String, &Bson)> = outputs
                 .values()
@@ -287,17 +287,37 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
                 .flatten()
                 .filter(|(name, _)| *name != "window")
                 .collect();
-            let ordered = |arg: &Bson| arg.as_document().is_some_and(|d| d.contains_key("sortBy"));
-            if functions.iter().any(|(_, arg)| ordered(arg)) {
-                return Step::Unknown;
+            // One that ranks reads the sort key kept beside the document,
+            // and asks for all of it.
+            if functions.iter().any(|(name, _)| {
+                matches!(name.as_str(), "$rank" | "$denseRank" | "$documentNumber")
+            }) {
+                return Step::Whole;
             }
+            // `$top` and the like order by fields named, not read as
+            // expressions.
+            let mut read_by = |arg: &Bson| -> Option<()> {
+                let Some(arg) = arg.as_document().filter(|d| d.contains_key("sortBy")) else {
+                    return deps.expr(arg);
+                };
+                for (name, value) in arg {
+                    match value {
+                        Bson::Document(by) if name == "sortBy" => {
+                            deps.read(by.keys().cloned().collect());
+                        }
+                        value => deps.expr(value)?,
+                    }
+                }
+                Some(())
+            };
+            let functions = functions.iter().try_for_each(|(_, arg)| read_by(arg));
             if let Ok(by) = spec.get_document("sortBy") {
                 deps.read(by.keys().cloned().collect());
             }
             let read = spec
                 .get("partitionBy")
                 .map_or(Some(()), |by| deps.expr(by))
-                .and_then(|()| functions.iter().try_for_each(|(_, arg)| deps.expr(arg)));
+                .and(functions);
             if read.is_none() {
                 return Step::Whole;
             }

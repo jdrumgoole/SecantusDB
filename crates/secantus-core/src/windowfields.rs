@@ -906,16 +906,17 @@ fn window_fields_each(
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut keys: Vec<Bson> = Vec::new();
     let mut key_index: HashMap<Vec<u8>, usize> = HashMap::new();
-    let mut last_key: Option<Vec<u8>> = None;
+    let mut last_key: Option<(Bson, Vec<u8>)> = None;
     for (i, doc) in docs.iter().enumerate() {
         let (key_val, key) = window.partition_of(doc, vars)?;
         if presorted {
             // A partition ends where the key changes.
-            if last_key.as_ref() != Some(&key) {
+            let of = (key_val, key);
+            if !last_key.is_some_and(|last| same_partition(&last, &of)) {
                 partitions.push(Vec::new());
-                keys.push(key_val);
-                last_key = Some(key);
+                keys.push(of.0.clone());
             }
+            last_key = Some(of);
             partitions.last_mut().expect("pushed above").push(i);
             continue;
         }
@@ -936,9 +937,18 @@ fn window_fields_each(
         let mut by_key: Vec<usize> = (0..partitions.len()).collect();
         by_key.sort_by(|&a, &b| order::cmp(&keys[a], &keys[b]));
         let mut taken: Vec<Option<Vec<usize>>> = partitions.into_iter().map(Some).collect();
+        // Keys that compare equal are one partition's: `1` and `1.0`, two
+        // NaNs, `{a: 1}` and `{a: 1.0}` (measured 8.2.11, 2026-12-29).
         partitions = by_key
-            .iter()
-            .map(|&i| taken[i].take().unwrap_or_default())
+            .chunk_by(|&a, &b| order::cmp(&keys[a], &keys[b]) == Ordering::Equal)
+            .map(|of| {
+                let mut members: Vec<usize> = of
+                    .iter()
+                    .flat_map(|&i| taken[i].take().unwrap_or_default())
+                    .collect();
+                members.sort_unstable();
+                members
+            })
             .collect();
     }
 
@@ -946,6 +956,7 @@ fn window_fields_each(
     let cached = cache_fields(window.spec, &window.fields, downstream);
     let sizer = window.sizer(sizes, metadata.as_deref(), cached.as_ref(), vars);
     let mut spill = CacheSpill::default();
+    spill.fields = cached.clone();
     let docs = Docs::Held(&docs);
 
     // mongod emits PARTITION BY PARTITION, in partition-key order (above),
@@ -1138,17 +1149,14 @@ impl Windowed {
                 break;
             };
             let next_of = window.partition_of(&next, vars)?;
-            let same = match window.presorted {
-                true => next_of.1 == of.1,
-                false => next_of.1 == of.1 || same_partition(&next_of.0, &of.0),
-            };
-            if !same {
+            if !same_partition(&next_of, &of) {
                 self.ahead = Some((next, next_size));
                 break;
             }
             (doc, size) = (next, next_size);
         }
         let cached = cache_fields(window.spec, &window.fields, self.downstream.as_ref());
+        spill.fields = cached.clone();
         let sizer = window.sizer(
             sizes.as_deref().map(|s| (s, None)),
             metadata.as_deref(),
@@ -1933,6 +1941,8 @@ impl FunctionMemory {
 #[derive(Default)]
 struct CacheSpill {
     to: Option<SpillTo>,
+    /// The fields of each document the cache holds, and writes; `None`: all.
+    fields: Option<std::collections::BTreeSet<String>>,
     /// The record ids the current partition's spills have used: they start
     /// over at each partition, whose start truncates the table, as mongod's
     /// `SpillableDeque::clear` does.
@@ -1992,7 +2002,12 @@ impl CacheSpill {
             let (mut records, mut some) = (Vec::new(), 0i64);
             for i in &mut *places {
                 let mut buf = Vec::new();
-                crate::bsondoc::write(&*docs.at(i)?, &mut buf)
+                let doc = docs.at(i)?;
+                let kept = self.fields.as_ref().map(|fields| {
+                    let kept = doc.iter().filter(|(name, _)| fields.contains(*name));
+                    kept.map(|(name, v)| (name.clone(), v.clone())).collect()
+                });
+                crate::bsondoc::write(kept.as_ref().unwrap_or(&doc), &mut buf)
                     .map_err(|e| io("encode a document for", &e))?;
                 some += buf.len() as i64 + 32;
                 written += 1;
@@ -2603,9 +2618,11 @@ fn compute_ranks(slots: &[usize], docs: Docs, keys: &RankKeys) -> R<Ranks> {
     })
 }
 
-/// Whether two partition keys are one to mongod's sort and its comparator.
-fn same_partition(a: &Bson, b: &Bson) -> bool {
-    order::is_comparable(a) && order::is_comparable(b) && order::cmp(a, b) == Ordering::Equal
+/// Whether two documents' keys ([`Window::partition_of`]) are one to mongod's
+/// sort and its comparator.
+fn same_partition((a, of_a): &(Bson, Vec<u8>), (b, of_b): &(Bson, Vec<u8>)) -> bool {
+    of_a == of_b
+        || order::is_comparable(a) && order::is_comparable(b) && order::cmp(a, b) == Ordering::Equal
 }
 
 /// Inclusive `(low, high)` document-window indices into the sorted partition for

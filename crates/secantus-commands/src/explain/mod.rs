@@ -36,6 +36,7 @@ pub(crate) mod order;
 mod parsed;
 mod plan;
 pub(crate) mod plan_cache;
+mod reads;
 mod sbe;
 pub(crate) mod shape;
 mod simplify;
@@ -932,6 +933,11 @@ pub(crate) fn pipeline_canonical(coll: &str, pipeline: &[Bson]) -> PipelineQuery
 struct Target {
     exists: bool,
     docs: std::cell::OnceCell<Vec<Document>>,
+    /// The fields the request may read, when every one can be told: only
+    /// they are held of a large collection's documents.
+    reads: Option<std::collections::BTreeSet<String>>,
+    /// Where each of the documents is, when only [`Self::reads`] is held.
+    ids: std::cell::OnceCell<Vec<crate::storage::RecordId>>,
     catalog: Vec<Arc<IndexInfo>>,
     db: String,
     coll: String,
@@ -944,7 +950,9 @@ impl Target {
         if let Some(docs) = self.docs.get() {
             return Ok(docs);
         }
-        let docs = if self.exists {
+        let docs = if let Some(docs) = self.streamed(storage)? {
+            docs
+        } else if self.exists {
             let raw = storage
                 .find_collated(
                     &self.db,
@@ -962,6 +970,62 @@ impl Target {
         };
         Ok(self.docs.get_or_init(|| docs))
     }
+
+    /// The documents of a large collection, each decoded as it is read, if
+    /// the process has the memory for them; `None`: it is not one.
+    fn streamed(
+        &self,
+        storage: &dyn crate::storage::Storage,
+    ) -> Result<Option<Vec<Document>>, CommandError> {
+        /// More than this is not held twice, as BSON and decoded.
+        const LARGE: i64 = 16 << 20;
+        /// How many are read at a time.
+        const CHUNK: usize = 1_000;
+        let (db, coll) = (&self.db, &self.coll);
+        if !self.exists || !storage.can_stream(db, coll).map_err(command_error)? {
+            return Ok(None);
+        }
+        let sizes = storage.collection_sizes(db, coll).map_err(command_error)?;
+        if sizes.data_size < LARGE {
+            return Ok(None);
+        }
+        if self.reads.is_none() {
+            secantus_core::deadline::check_memory_for(sizes.data_size as usize)?;
+        }
+        let (mut docs, mut after, mut ids) = (Vec::new(), None, Vec::new());
+        while let Some(read) = storage
+            .records_after(db, coll, after.take(), CHUNK, false)
+            .map_err(command_error)?
+        {
+            let Some((last, _)) = read.last() else {
+                if self.reads.is_some() {
+                    let _ = self.ids.set(ids);
+                }
+                return Ok(Some(docs));
+            };
+            secantus_core::deadline::check()?;
+            after = Some(last.clone());
+            let Some(reads) = &self.reads else {
+                docs.extend(decode_docs(read.into_iter().map(|(_, doc)| doc).collect())?);
+                continue;
+            };
+            ids.extend(read.iter().map(|(id, _)| id.clone()));
+            for doc in decode_docs(read.into_iter().map(|(_, doc)| doc).collect())? {
+                let kept = |name: &str| {
+                    reads.contains(name) || name.contains('.') || name.starts_with('$')
+                };
+                docs.push(doc.into_iter().filter(|(name, _)| kept(name)).collect());
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether the process has the memory for a copy of `docs`. If not, the
+/// command is refused for it, whatever it goes on to answer.
+fn held_again(docs: &[Document]) -> bool {
+    let bytes = docs.iter().map(secantus_core::memlimit::bson_len).sum();
+    secantus_core::deadline::check_memory_for(bytes).is_ok()
 }
 
 fn target(ctx: &CommandContext, coll: &str) -> Result<Target, CommandError> {
@@ -984,6 +1048,8 @@ fn target_in(
     Ok(Target {
         exists,
         docs: std::cell::OnceCell::new(),
+        reads: None,
+        ids: std::cell::OnceCell::new(),
         catalog,
         db: db.to_string(),
         coll: coll.to_string(),
@@ -1165,6 +1231,18 @@ impl<'a> Held<'a> {
     }
 }
 
+impl exec::Unheld for Held<'_> {
+    fn read(&self, rows: &[usize]) -> Option<Vec<Document>> {
+        let ids = self.t.ids.get()?;
+        let ids: Option<Vec<_>> = rows.iter().map(|&row| ids.get(row).cloned()).collect();
+        let read = self
+            .storage
+            .records_by_id(&self.t.db, &self.t.coll, &ids?)
+            .ok()??;
+        decode_docs(read.into_iter().collect::<Option<Vec<_>>>()?).ok()
+    }
+}
+
 impl plan::Whole for Held<'_> {
     fn docs(&self, _plans: &[&Node], _works: i64) -> Option<plan::Docs<'_>> {
         let docs = match self.t.docs(self.storage) {
@@ -1175,6 +1253,7 @@ impl plan::Whole for Held<'_> {
             }
         };
         Some(plan::Docs {
+            whole: Some(self),
             vars: None,
             docs: std::borrow::Cow::Borrowed(docs),
             known: None,
@@ -2799,6 +2878,32 @@ pub(super) fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlim
             stage.insert("spilledBytes", spilled.group_spilled_bytes);
             stage.insert("spilledRecords", spilled.group_spilled_records);
         }
+        Some("$bucketAuto") => {
+            stage.insert("usedDisk", spilled.bucket_spills > 0);
+            stage.insert("spills", spilled.bucket_spills);
+            stage.insert(
+                "spilledDataStorageSize",
+                spilled.bucket_spilled_data_storage_size,
+            );
+            stage.insert("spilledBytes", spilled.bucket_spilled_bytes);
+            stage.insert("spilledRecords", spilled.bucket_spilled_records);
+        }
+        // How often mongod's search spills past its budget is not known here:
+        // the counts are left out then, not given as none.
+        Some("$graphLookup") if spilled.graph_over => {
+            stage.insert("usedDisk", true);
+        }
+        Some("$graphLookup") => {
+            stage.insert("usedDisk", false);
+            for name in [
+                "spills",
+                "spilledDataStorageSize",
+                "spilledBytes",
+                "spilledRecords",
+            ] {
+                stage.insert(name, 0_i64);
+            }
+        }
         Some("$_internalSetWindowFields") => {
             let window = spilled.windows.last().cloned().unwrap_or_default();
             // In the order of the functions' names (mongod's map).
@@ -2933,6 +3038,7 @@ fn each_through(
         "aggregate": target.clone(),
         "pipeline": stages,
         "cursor": { "batchSize": i32::MAX },
+        "allowDiskUse": secantus_core::memlimit::disk_allowed(),
     };
     if let Some(c) = options.get("collation") {
         cmd.insert("collation", c.clone());
@@ -2979,7 +3085,7 @@ fn each_through(
         let more = doc! { "getMore": id, "collection": coll, "batchSize": i32::MAX };
         // What its plan sorted and spilled is reported by the first batch's
         // run, and each `getMore` would report it again.
-        let reply = secantus_core::memlimit::rehearsed(|| {
+        let reply = secantus_core::memlimit::rehearsed_on(|| {
             order::uncounted(|| crate::cursors::get_more_inline(&more, ctx))
         });
         let Ok(mut reply) = reply else {
@@ -3287,6 +3393,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         std::mem::take(&mut t.catalog),
     );
     t.catalog = catalog;
+    t.reads = reads::fields(r, &t.catalog);
     let grouped = distinct_group(s, &canonical, collation.as_ref(), &t, ctx)?;
     let pushed_down = match grouped {
         Some(_) => None,
@@ -3515,6 +3622,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 let groups: Vec<Document> = t
                     .docs(storage)
                     .ok()
+                    .filter(|docs| held_again(docs))
                     .and_then(|docs| {
                         secantus_core::aggregate::apply_pipeline(
                             docs.to_vec(),
@@ -3987,7 +4095,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             Kind::Delete { multi, returns } => (*multi, false, *returns, false),
             _ => (true, false, false, false),
         };
+        let held = Held::new(&t, storage, collation.as_ref());
         let env = exec::Env {
+            whole: Some(&held),
             ends: match s.min_max {
                 Some(_) => (
                     s.options.get_document("min").ok(),
@@ -4016,6 +4126,9 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             .map_or(0, |w| w.works);
         // A computed projection that fails on a document stops the run
         // there, and the explain reports the error (RM-898).
+        let _disk_use = secantus_core::memlimit::allow_disk_use(
+            r.echo.get_bool("allowDiskUse").unwrap_or(true),
+        );
         let failing = (s.rest.is_empty() && !union::nested())
             .then(|| trial::failed_through(&plan, &env, tried_works))
             .flatten();
@@ -4101,7 +4214,17 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 }
                 if let Some(n) = stage_counts.get(i) {
                     let input = &r.pipeline[..taken + i];
-                    sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed);
+                    let behind =
+                        sub_stages::Behind::of(stage, &s.rest[i + 1..], &stage_counts[i + 1..]);
+                    sub_stages::fill(
+                        ctx,
+                        &source,
+                        input,
+                        &s.options,
+                        stage,
+                        &mut listed,
+                        behind.as_ref(),
+                    );
                     counted(&mut listed, *n);
                 }
                 stages.push(Bson::Document(listed));
@@ -5225,7 +5348,7 @@ fn lookup_joins(
         {
             return None;
         }
-        let docs = t.docs(storage).ok()?;
+        let docs = t.docs(storage).ok().filter(|docs| held_again(docs))?;
         // Without an index to seek, mongod joins by hash when the command
         // allows disk and the collection is small (10,000 documents,
         // 100 MiB), else by a nested loop over a scan, or by a dynamic
@@ -5343,6 +5466,30 @@ pub(crate) fn lookup_hash_pings(
     plan.hash_join_pings(rows.unwrap_or(local), demand)
 }
 
+/// Whether the slot-based engine joins by `spec` with a hash table, as
+/// [`lookup_joins`] finds it, of a foreign collection it need not read.
+pub(crate) fn joins_by_hash(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    spec: &Document,
+    collation: Option<&Collation>,
+) -> bool {
+    let (Ok(from), Ok(foreign)) = (spec.get_str("from"), spec.get_str("foreignField")) else {
+        return false;
+    };
+    let (Ok(t), Ok(sizes)) = (
+        target_in(storage, db, from),
+        storage.collection_sizes(db, from),
+    ) else {
+        return false;
+    };
+    t.exists
+        && !spec.contains_key("pipeline")
+        && !lookup_index(&t.catalog, foreign, collation).is_some_and(|ix| ix.seekable)
+        && sizes.records <= 10_000
+        && sizes.data_size < 100 * 1024 * 1024
+}
+
 /// The index an indexed loop join of a `$lookup` on `foreign` seeks, as
 /// mongod picks it (`determineForeignIndexForRightSideOfLookupPushdown`):
 /// of the indexes that lead with the field and are btree or hashed, not
@@ -5455,6 +5602,72 @@ struct Pushed<'a> {
     trials: Option<Vec<Bson>>,
 }
 
+/// What the sort and the `$group`s of a slot-based plan spilled in the
+/// pipeline's own run, put on the stages they are, the last `$group`
+/// outermost.
+fn sbe_spills(stats: &mut Document, s: &Shape, p: &Pushed<'_>) {
+    let mut spilled = s.rest[..p.pushed]
+        .iter()
+        .zip(p.stage_spills)
+        .filter(|(stage, _)| {
+            ["$group", "$count", "$sortByCount", "$bucket"]
+                .iter()
+                .any(|name| stage.contains_key(name))
+        })
+        .map(|(_, report)| report)
+        .rev();
+    // The query's own sort ran in the run of the first stage.
+    let mut sorted = p.stage_spills.first().filter(|r| r.sort_spills > 0);
+    let mut at = stats.get_document_mut("executionStages").ok();
+    while let Some(stage) = at {
+        if stage.get_str("stage") == Ok("sort") {
+            if let Some(report) = sorted.take() {
+                stage.insert("totalDataSizeSorted", num(report.sort_total_data_size));
+                stage.insert("usedDisk", true);
+                stage.insert("spills", num(report.sort_spills));
+                stage.insert(
+                    "spilledDataStorageSize",
+                    num(report.sort_spilled_data_storage_size),
+                );
+                stage.insert("spilledBytes", num(report.sort_spilled_bytes));
+                stage.insert("spilledRecords", num(report.sort_spilled_records));
+            }
+        }
+        if stage.get_str("stage") == Ok("group") {
+            let Some(report) = spilled.next() else {
+                return;
+            };
+            if report.group_spills > 0 {
+                stage.insert("usedDisk", true);
+                stage.insert("spills", num(report.group_spills));
+                stage.insert("spilledBytes", num(report.group_spilled_bytes));
+                stage.insert("spilledRecords", num(report.group_spilled_records));
+                stage.insert(
+                    "spilledDataStorageSize",
+                    num(report.group_spilled_data_storage_size),
+                );
+            }
+        }
+        let input = ["inputStage", "outerStage"]
+            .into_iter()
+            .find(|name| stage.contains_key(name));
+        at = input.and_then(|name| stage.get_document_mut(name).ok());
+    }
+}
+
+/// The slot-based plan's own `executionStats` and how many documents it
+/// returned, with what it spilled in the pipeline's own run.
+fn sbe_stats(s: &Shape, p: &Pushed<'_>, pull: sbe::Pull, all_plans: bool) -> (Document, i64) {
+    let refused = p.stage_spills.first().and_then(|r| r.sort_refused_at);
+    let refused = refused
+        .filter(|_| s.sort.is_some())
+        .and_then(|at| usize::try_from(at).ok());
+    let (mut stats, n) =
+        sbe::refusing_sort(refused, || p.plan.execution_stats(p.docs, pull, all_plans));
+    sbe_spills(&mut stats, s, p);
+    (stats, n)
+}
+
 /// The reply for a pipeline mongod runs in SBE: `explainVersion` "2", the
 /// slot-based `winningPlan`, and the plan's own `executionStats`; under a
 /// `$cursor` when classic stages follow it.
@@ -5490,7 +5703,7 @@ fn sbe_reply(
             } else {
                 sbe::Pull::Whole
             };
-            let (mut stats, _) = p.plan.execution_stats(p.docs, pull, all_plans);
+            let (mut stats, _) = sbe_stats(s, p, pull, all_plans);
             if let Some(trials) = p.trials.as_ref().filter(|_| all_plans) {
                 stats.insert("allPlansExecution", trials.clone());
             }
@@ -5522,10 +5735,8 @@ fn sbe_reply(
             .filter(|_| p.tail.is_empty())
             .and_then(|st| st.get("$limit"))
             .and_then(as_i64);
-        let (stats, produced) =
-            p.plan
-                .execution_stats(p.docs, sbe::Pull::Batches { limit, handed }, all_plans);
-        let mut stats = stats;
+        let (mut stats, produced) =
+            sbe_stats(s, p, sbe::Pull::Batches { limit, handed }, all_plans);
         // A stage after the `$cursor` pulls its documents inside the
         // pipeline's own run, so an error in the pushed plan fails the
         // command; it is the plan's own `executionSuccess: false` only when
@@ -5535,7 +5746,7 @@ fn sbe_reply(
             if let (Ok(code), Ok(message)) =
                 (stats.get_i32("errorCode"), stats.get_str("errorMessage"))
             {
-                return Err(CommandError::new(code, format!("Location{code}"), message));
+                return Err(err(code, &crate::util::error_code_name(code), message));
             }
         }
         if let Some(trials) = p.trials.as_ref().filter(|_| all_plans) {
@@ -5577,7 +5788,17 @@ fn sbe_reply(
             }
             if let Some(n) = p.stage_counts.get(i) {
                 let input = &r.pipeline[..taken + i];
-                sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed);
+                let behind =
+                    sub_stages::Behind::of(stage, &s.rest[i + 1..], &p.stage_counts[i + 1..]);
+                sub_stages::fill(
+                    ctx,
+                    &source,
+                    input,
+                    &s.options,
+                    stage,
+                    &mut listed,
+                    behind.as_ref(),
+                );
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));
@@ -6171,6 +6392,8 @@ fn aggregate(
     ctx: &mut CommandContext,
 ) -> HandlerResult {
     let outer = RUN_FAILED.with(|failed| failed.replace(false));
+    let _disk_use =
+        secantus_core::memlimit::allow_disk_use(inner.get_bool("allowDiskUse").unwrap_or(true));
     let listed = listed_aggregate(inner, echo, inline, verbosity, ctx);
     let failed = RUN_FAILED.with(|failed| failed.replace(outer));
     // A plan that ran the whole pipeline in the slot-based engine says so
@@ -6634,7 +6857,17 @@ fn own_source_reply(
             }
             if let Some(n) = counts.get(offset + i) {
                 let input = &run[..run_head.len() + i];
-                sub_stages::fill(ctx, target, input, &Document::new(), stage, &mut listed);
+                let behind =
+                    sub_stages::Behind::of(stage, &after[i + 1..], &counts[offset + i + 1..]);
+                sub_stages::fill(
+                    ctx,
+                    target,
+                    input,
+                    &Document::new(),
+                    stage,
+                    &mut listed,
+                    behind.as_ref(),
+                );
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));
