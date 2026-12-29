@@ -14,12 +14,12 @@ use secantus_core::query::bson_type_name;
 use crate::agg_meta::mentions;
 use crate::search_index::{failed, Vectors};
 use crate::storage::{Storage, VectorField, VectorQuery, VectorSimilarity};
-use crate::text_pipeline::{err, hide_from_root, stage, TextRead, REPLACES};
+use crate::text_pipeline::{err, stage, TextRead, REPLACES};
 use crate::util::command_error;
 use crate::CommandError;
 
 /// The field a document's score is handed to the pipeline under.
-pub(crate) const SCORE: &str = "__secantus_meta_vectorSearchScore";
+pub(crate) const SCORE: &str = secantus_core::aggregate::SEARCH_SCORE;
 
 pub(crate) const STAGE: &str = "$vectorSearch";
 pub(crate) const LIST_STAGE: &str = "$listSearchIndexes";
@@ -531,11 +531,11 @@ impl Search {
 }
 
 /// `stages`, those behind a `$vectorSearch`, less the `$sort`s by its score
-/// they begin with: it hands its documents on in that order (measured
-/// 8.2.11, 2026-12-29).
+/// they begin with, a window's among them: it hands its documents on in that
+/// order (measured 8.2.11, 2026-12-29).
 pub(crate) fn without_own_sorts(mut stages: &[Bson]) -> &[Bson] {
     let own = |s: &Bson| {
-        matches!(stage(s), Some(("$sort", Bson::Document(by)))
+        matches!(stage(s), Some(("$sort" | crate::explain::shape::WINDOW_SORT, Bson::Document(by)))
         if by.len() == 1 && by.values().all(|v| {
             *v == Bson::Document(doc! { "$meta": "vectorSearchScore" })
         }))
@@ -594,91 +594,356 @@ pub(crate) fn explained(
 /// The stage mongod reads the documents a search names with.
 pub(crate) const ID_LOOKUP: &str = "$_internalSearchIdLookup";
 
-/// Whether a stage behind the search reads its score.
-fn reads_score(v: &Bson) -> bool {
-    ["vectorSearchScore", "score", "sortKey"]
-        .iter()
-        .any(|kind| mentions(v, kind))
+/// The field `{$meta: "score"}` is read from behind a `$unionWith`, whose
+/// documents may bring the score a `$score` or a fusion set.
+const GIVEN: &str = "__secantus_meta_searchGiven";
+
+/// The stages that hand each document on, which mongod moves into both
+/// sides of a `$unionWith` in front (measured 8.2.11, 2026-12-29).
+pub(crate) const SWAPS_WITH_UNION: &[&str] = &[
+    "$match",
+    "$project",
+    "$addFields",
+    "$set",
+    "$unset",
+    "$replaceRoot",
+    "$replaceWith",
+    "$_secantusCarry",
+    "$unionWith",
+];
+
+/// The mark of a document that takes its metadata with it into another.
+const HELD: &str = secantus_core::aggregate::HELD;
+
+/// What the documents of a `$unionWith` a stage is run over alone lack.
+#[derive(Clone, Copy, Default)]
+struct Lacking {
+    score: bool,
+    /// No search found them, behind which `$geoNear`'s metadata is unset
+    /// rather than refused.
+    near: bool,
 }
 
-/// The sort key a search gives a document: its score, which a `$sort` behind
-/// the search leaves (measured 8.2.11, 2026-12-29).
-fn sort_key() -> Bson {
-    let score = format!("${SCORE}");
-    Bson::Document(doc! { "$cond": [
-        { "$eq": [{ "$type": &score }, "missing"] },
-        "$$REMOVE",
-        [&score],
-    ] })
-}
-
-/// Whether a window stage's output ranks its documents.
-fn ranks(window: &Bson) -> bool {
-    let output = window
-        .as_document()
-        .and_then(|w| w.get_document("output").ok());
-    output.is_some_and(|o| {
-        o.values()
-            .filter_map(Bson::as_document)
-            .any(|f| f.contains_key("$rank") || f.contains_key("$denseRank"))
-    })
-}
-
-/// `by` with each sort by one of `kinds` a sort by the score, highest first.
-fn sort_by_score(by: &mut Document, given: bool) {
-    crate::agg_meta::sort_by_field(by, "vectorSearchScore", SCORE, -1);
-    if given {
-        crate::agg_meta::sort_by_field(by, "score", SCORE, -1);
+/// The pipeline of a `$unionWith`'s `spec`; the stage is given one when it
+/// has none.
+fn union_pipeline(spec: &mut Bson) -> Option<&mut Vec<Bson>> {
+    if let Bson::String(coll) = spec {
+        *spec = Bson::Document(doc! { "coll": coll.as_str() });
     }
+    let spec = spec.as_document_mut()?;
+    if !spec.contains_key("pipeline") {
+        spec.insert("pipeline", Vec::<Bson>::new());
+    }
+    spec.get_array_mut("pipeline").ok()
+}
+
+/// Whether the documents `pipeline` ends with have the score of a search or
+/// of a stage that sets one. `None`: nothing in it sets one.
+fn has_score(pipeline: &[Bson]) -> Option<bool> {
+    let searched = leads(pipeline) || crate::text_pipeline::leads(pipeline);
+    let mut has = searched.then_some(true);
+    for (name, _) in pipeline.iter().filter_map(stage) {
+        if ENDS.contains(&name) {
+            has = searched.then_some(false);
+        } else if crate::hybrid::sets_score(name) || name == "$_secantusSetMetadata" {
+            has = Some(true);
+        }
+    }
+    has
+}
+
+/// Has each `$unionWith` behind a `$vectorSearch` hand on the score its
+/// documents have, where a later stage reads one: the metadata of the
+/// documents a sub-pipeline ends with comes with them (measured 8.2.11,
+/// 2026-12-29). Before the stages that set a score are desugared. `read`: a
+/// stage of the pipeline this one is in reads the score. Whether documents
+/// of `pipeline` have one under [`GIVEN`].
+pub(crate) fn hand_on_scores(pipeline: &mut [Bson], read: bool) -> bool {
+    let led = leads(pipeline);
+    let mut given = false;
+    for at in 0..pipeline.len() {
+        let behind = &pipeline[at + 1..];
+        // A score a later stage sets, or an end of it, is what is read.
+        let last = has_score(behind).is_none();
+        let read = (read && last) || (led && behind.iter().any(|s| mentions(s, "score")));
+        let Some(Bson::Document(join)) = pipeline[at]
+            .as_document_mut()
+            .and_then(|d| d.get_mut("$unionWith"))
+        else {
+            continue;
+        };
+        let Ok(sub) = join.get_array_mut("pipeline") else {
+            continue;
+        };
+        let own = has_score(sub);
+        let nested = hand_on_scores(sub, read && own.is_none());
+        if !read {
+            continue;
+        }
+        let from = match own {
+            Some(true) => doc! { "$meta": "score" }.into(),
+            None if nested => Bson::from(format!("${GIVEN}")),
+            _ => continue,
+        };
+        sub.push(Bson::Document(doc! { "$set": { GIVEN: from } }));
+        given = true;
+    }
+    given
+}
+
+/// `stages` of a pipeline no search leads, where a `$unionWith` may bring
+/// documents with a score a later stage reads.
+pub(crate) fn united(stages: Vec<Bson>, ns: &str) -> Result<Vec<Bson>, CommandError> {
+    if searches(&stages) {
+        return Ok(stages);
+    }
+    let brings = |at: usize| {
+        let Some(("$unionWith", union)) = stage(&stages[at]) else {
+            return false;
+        };
+        let given = union
+            .as_document()
+            .and_then(|u| u.get_array("pipeline").ok())
+            .is_some_and(|sub| handed_on(sub).any(|field| field == GIVEN));
+        let later = &stages[at + 1..];
+        given || later.iter().any(|s| mentions(s, "vectorSearchScore"))
+    };
+    let mut held = stages.clone();
+    let holds = hold(&mut held, false);
+    if holds || (0..stages.len()).any(brings) {
+        return carry(&held, ns, false, holds);
+    }
+    Ok(stages)
+}
+
+/// The stage that takes the metadata out of the documents [`hold`] put it in.
+pub(crate) const RELEASE: &str = "$_secantusRelease";
+
+/// Whether `stages` end by taking the metadata out of documents that hold it.
+pub(crate) fn releases(stages: &[Bson]) -> bool {
+    stages
+        .iter()
+        .filter_map(stage)
+        .any(|(name, _)| name == RELEASE)
+}
+
+/// Whether `written` makes a field of each document the document itself.
+pub(crate) fn unwraps(written: &Bson) -> bool {
+    let inner = match stage(written) {
+        Some(("$_secantusCarry", Bson::Document(carried))) => carried.get("stage"),
+        _ => Some(written),
+    };
+    let path =
+        |root: &Bson| matches!(root, Bson::String(p) if p.starts_with('$') && !p.starts_with("$$"));
+    match inner.and_then(stage) {
+        Some(("$replaceRoot", Bson::Document(spec))) => spec.get("newRoot").is_some_and(path),
+        Some(("$replaceWith", root)) => path(root),
+        _ => false,
+    }
+}
+
+/// A document put whole into a field of another takes its metadata with it,
+/// and one made the root again has it again (measured 8.2.11, 2026-12-29:
+/// `[{$vectorSearch}, {$group: {_id: "$of", best: {$first: "$$ROOT"}}},
+/// {$replaceRoot: {newRoot: "$best"}}]`, and so a `$rankFusion`, still reads
+/// `vectorSearchScore`). Has `stages` do so where a later stage reads that
+/// metadata, and take the hidden fields out again at the end. `found`: a
+/// search found the documents they are run over. Whether they do.
+fn hold(stages: &mut Vec<Bson>, found: bool) -> bool {
+    // The stages a whole document may be put into a field by, and how; in any
+    // other place the metadata would show.
+    fn puts(written: &Bson) -> Option<bool> {
+        fn whole(v: &Bson) -> bool {
+            matches!(v, Bson::String(s) if s == "$$ROOT" || s == "$$CURRENT")
+        }
+        fn uses(v: &Bson) -> bool {
+            match v {
+                Bson::Document(d) => d.values().any(uses),
+                Bson::Array(items) => items.iter().any(uses),
+                v => whole(v),
+            }
+        }
+        let Some((name, spec)) = stage(written) else {
+            return Some(false);
+        };
+        let fields = match (name, spec) {
+            ("$_secantusCarry", Bson::Document(carried)) => {
+                return carried.get("stage").map_or(Some(false), puts)
+            }
+            ("$unionWith", _) => return Some(false),
+            ("$replaceRoot", Bson::Document(spec)) => spec.get("newRoot"),
+            (_, spec) => Some(spec),
+        };
+        let Some(Bson::Document(fields)) = fields else {
+            return if uses(spec) { None } else { Some(false) };
+        };
+        let mut put = false;
+        for (field, value) in fields {
+            let into = match (name, value) {
+                ("$group", _) if field == "_id" => false,
+                ("$group", Bson::Document(d)) => {
+                    d.iter().next().is_some_and(|(how, arg)| match arg {
+                        Bson::Document(arg)
+                            if how.starts_with("$top") || how.starts_with("$bottom") =>
+                        {
+                            arg.get("output").is_some_and(whole)
+                                && !arg.get("sortBy").is_some_and(uses)
+                        }
+                        arg => matches!(how.as_str(), "$first" | "$last" | "$push") && whole(arg),
+                    })
+                }
+                ("$addFields" | "$set" | "$project" | "$replaceRoot", value) => whole(value),
+                _ => false,
+            };
+            if !into && uses(value) {
+                return None;
+            }
+            put |= into;
+        }
+        Some(put)
+    }
+    let reads = |s: &Bson| {
+        ["vectorSearchScore", "sortKey"]
+            .iter()
+            .any(|kind| mentions(s, kind))
+            || crate::agg_meta::reads_sort_key(s)
+    };
+    let ends = |s: &Bson| stage(s).is_some_and(|(name, _)| ENDS.contains(&name));
+    // Behind the last one that makes a field the root, and is read behind.
+    let Some(end) = (1..stages.len()).rev().find(|at| {
+        unwraps(&stages[*at])
+            && stages[..*at].iter().any(ends)
+            && stages[*at + 1..].iter().any(reads)
+    }) else {
+        return false;
+    };
+    // `stages` with their documents marked where they are first put into a
+    // field. `None`: one is used in a way that would show the metadata.
+    fn marked(stages: &[Bson]) -> Option<Vec<Bson>> {
+        let mut out = Vec::with_capacity(stages.len() + 1);
+        let mut put = false;
+        for s in stages {
+            if puts(s)? && !put {
+                out.push(Bson::Document(doc! { "$set": { HELD: true } }));
+                put = true;
+            }
+            let mut s = s.clone();
+            let union = s.as_document_mut().and_then(|d| d.get_mut("$unionWith"));
+            let union = union.and_then(Bson::as_document_mut);
+            if let Some(sub) = union.and_then(|u| u.get_array_mut("pipeline").ok()) {
+                *sub = marked(sub)?;
+            }
+            out.push(s);
+        }
+        Some(out)
+    }
+    // A search's documents always have some; others a key where a stage in
+    // front of the first that ends it asks for one.
+    fn has_any(stages: &[Bson]) -> bool {
+        let first_end = stages
+            .iter()
+            .position(|s| stage(s).is_some_and(|(name, _)| ENDS.contains(&name)))
+            .unwrap_or(stages.len());
+        leads(stages)
+            || stages[..first_end].iter().any(|s| {
+                crate::agg_meta::reads_sort_key(s)
+                    || crate::aggregate::sub_pipelines(s)
+                        .iter()
+                        .any(|(name, sub, _)| *name == "$unionWith" && has_any(sub))
+            })
+    }
+    if !found && !has_any(&stages[..end]) {
+        return false;
+    }
+    let Some(mut out) = marked(&stages[..end]) else {
+        return false;
+    };
+    out.extend_from_slice(&stages[end..]);
+    let writes = matches!(out.last().and_then(stage), Some(("$out" | "$merge", _)));
+    let at = out.len() - usize::from(writes);
+    out.insert(at, Bson::Document(doc! { RELEASE: {} }));
+    *stages = out;
+    true
 }
 
 /// `stages`, which take documents that hold their score under [`SCORE`],
 /// with each read of the score a read of the field, and the field off again
-/// at the end. `ns`: the collection the command reads.
-fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
+/// at the end. `ns`: the collection the command reads. `found`: a search
+/// found the documents; without it, only a `$unionWith` brings some of one.
+/// `held`: a document may bring its metadata back ([`hold`]).
+fn carry(stages: &[Bson], ns: &str, found: bool, held: bool) -> Result<Vec<Bson>, CommandError> {
+    carry_from(stages, ns, found, found.then_some(SCORE), held)
+}
+
+/// [`carry`], with `given` the field the documents have their
+/// `{$meta: "score"}` in.
+fn carry_from<'a>(
+    stages: &'a [Bson],
+    ns: &str,
+    found: bool,
+    mut given: Option<&'a str>,
+    held: bool,
+) -> Result<Vec<Bson>, CommandError> {
     let mut out: Vec<Bson> = Vec::with_capacity(stages.len() + 1);
-    // `given`: `{$meta: "score"}` is the search's, until a `$score` sets
-    // another. `united`: documents of another collection are among them,
-    // without one.
-    let (mut live, mut given, mut united) = (true, true, false);
-    let mut sorted = false;
-    for written in stages {
+    // `given`: the field `{$meta: "score"}` is read from, until a `$score`
+    // sets another. `lacking`: mongod runs the stage over a `$unionWith`'s
+    // documents alone, which have no score.
+    let (mut live, mut lacking) = (found, None::<Lacking>);
+    for (at, written) in stages.iter().enumerate() {
         let Some((name, spec)) = stage(written) else {
             out.push(written.clone());
             continue;
         };
         let name = name.to_string();
         let mut spec = spec.clone();
+        let mut fields: Vec<&str> = Vec::new();
+        if live {
+            fields.push(SCORE);
+            fields.extend(given.filter(|g| *g != SCORE));
+        }
         let replace = |v: &mut Bson| {
             crate::agg_meta::replace(v, "vectorSearchScore", SCORE);
-            if given {
-                crate::agg_meta::replace(v, "score", SCORE);
+            // Metadata mongod sees may come of a search, and finds unset.
+            if found {
+                for kind in ["geoNearDistance", "geoNearPoint"] {
+                    crate::agg_meta::replace_with(v, kind, &Bson::from("$$REMOVE"));
+                }
             }
-            if live {
-                crate::agg_meta::replace_with(v, "sortKey", &sort_key());
-                hide_from_root(v, SCORE);
+            match given {
+                Some(given) => {
+                    crate::agg_meta::replace(v, "score", given);
+                }
+                None if found && !live => {
+                    crate::agg_meta::replace_with(v, "score", &Bson::from("$$REMOVE"));
+                }
+                None => {}
             }
         };
-        // A rank by the sort key, which is the score where no `$sort` came
-        // between.
-        if live && !sorted && ranks(&spec) && name == "$_internalSetWindowFields" {
-            out.push(Bson::Document(doc! { "$_secantusSortKey": {
-                "into": crate::agg_meta::SORT_KEY,
-                "by": { SCORE: -1 },
-            } }));
+        lacking = lacking.filter(|_| SWAPS_WITH_UNION.contains(&name.as_str()));
+        if let Some(lacks) = lacking.filter(|_| name != "$unionWith") {
+            let problem = [
+                (lacks.score && given.is_some(), "score", "score"),
+                (lacks.near && found, "geoNearDistance", "$geoNear distance"),
+                (lacks.near && found, "geoNearPoint", "$geoNear point"),
+            ]
+            .into_iter()
+            .find(|(lacks, kind, _)| *lacks && mentions(&spec, kind));
+            if let Some((_, _, wanted)) = problem {
+                return Err(err(
+                    40218,
+                    format!(
+                        "Executor error during aggregate command on namespace: {ns} :: caused by \
+                         :: query requires {wanted} metadata, but it is not available"
+                    ),
+                ));
+            }
         }
-        sorted |= name == "$sort";
-        // A sub-pipeline over another collection has a score of its own.
-        let own_reads = !matches!(name.as_str(), "$lookup" | "$unionWith" | "$facet");
-        if own_reads && united && given && mentions(&spec, "score") {
-            return Err(err(
-                40218,
-                format!(
-                    "Executor error during aggregate command on namespace: {ns} :: caused by :: \
-                     query requires score metadata, but it is not available"
-                ),
-            ));
-        }
+        let sort = |by: &mut Document| {
+            crate::agg_meta::sort_by_field(by, "vectorSearchScore", SCORE, -1);
+            if let Some(given) = given {
+                crate::agg_meta::sort_by_field(by, "score", given, -1);
+            }
+        };
         match (name.as_str(), &mut spec) {
             // A filter reads the metadata its own query supplies (measured
             // 8.2.11): none.
@@ -687,11 +952,14 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
                     return Err(err(code, message));
                 }
             }
-            ("$sort", Bson::Document(by)) => sort_by_score(by, given),
-            ("$setWindowFields" | "$_internalSetWindowFields", Bson::Document(window)) => {
+            ("$sort", Bson::Document(by)) => sort(by),
+            (
+                "$setWindowFields" | "$_internalSetWindowFields" | "$fill",
+                Bson::Document(window),
+            ) => {
                 for (part, value) in window.iter_mut() {
                     match value {
-                        Bson::Document(by) if part == "sortBy" => sort_by_score(by, given),
+                        Bson::Document(by) if part == "sortBy" => sort(by),
                         value => replace(value),
                     }
                 }
@@ -699,7 +967,7 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
             ("$facet", Bson::Document(facets)) => {
                 for (_, facet) in facets.iter_mut() {
                     if let Bson::Array(stages) = facet {
-                        *stages = carry(stages, ns)?;
+                        *stages = carry_from(stages, ns, live, given, held)?;
                     }
                 }
             }
@@ -708,40 +976,116 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
                     replace(bound);
                 }
             }
-            ("$unionWith", _) => united = true,
+            ("$unionWith", spec) => {
+                let later = |kind| stages[at + 1..].iter().any(|s| mentions(s, kind));
+                let (by_search, by_score) = (later("vectorSearchScore"), later("score"));
+                let near = later("geoNearDistance") || later("geoNearPoint");
+                if let Some(sub) = union_pipeline(spec) {
+                    if by_score || near {
+                        let was = lacking.unwrap_or_default();
+                        lacking = Some(Lacking {
+                            score: was.score || has_score(sub).is_none(),
+                            near: was.near || !leads(sub),
+                        });
+                    }
+                    if by_search && !crate::hybrid::is_input(sub) {
+                        let score = doc! { SCORE: { "$meta": "vectorSearchScore" } };
+                        sub.push(Bson::Document(doc! { "$set": score }));
+                    }
+                    if given.is_none() && handed_on(sub).any(|field| field == GIVEN) {
+                        given = Some(GIVEN);
+                    }
+                }
+                if by_score && given == Some(SCORE) {
+                    let score = doc! { GIVEN: format!("${SCORE}") };
+                    out.push(Bson::Document(doc! { "$set": score }));
+                    given = Some(GIVEN);
+                }
+                live = true;
+            }
             (_, spec) => replace(spec),
         }
-        if let ("$project", true, Bson::Document(fields)) = (name.as_str(), live, &mut spec) {
-            if crate::agg_meta::is_inclusion(fields) {
-                fields.insert(SCORE, 1);
+        if let ("$project", Bson::Document(kept)) = (name.as_str(), &mut spec) {
+            if crate::agg_meta::is_inclusion(kept) {
+                kept.extend(fields.iter().map(|f| ((*f).to_string(), Bson::Int32(1))));
             }
         }
         out.push(match (name.as_str(), &mut spec) {
             // One that carries the score a `$score` set.
             ("$_secantusCarry", Bson::Document(carried)) if live => {
-                carried.insert("fields", vec![SCORE]);
+                carried.insert("fields", fields);
                 Bson::Document(doc! { "$_secantusCarry": spec })
             }
             (name, _) if live && REPLACES.contains(&name) => {
                 let made = doc! { name: spec };
-                Bson::Document(doc! { "$_secantusCarry": { "stage": made, "fields": [SCORE] } })
+                Bson::Document(doc! { "$_secantusCarry": { "stage": made, "fields": fields } })
             }
             _ => Bson::Document(doc! { name.as_str(): spec }),
         });
         if ENDS.contains(&name.as_str()) {
-            (live, given) = (false, false);
+            (live, given) = (false, None);
+        } else if held && !live && unwraps(written) {
+            live = true;
         }
-        given &= !crate::hybrid::sets_score(&name);
+        given = given.filter(|_| !crate::hybrid::sets_score(&name));
     }
-    if live {
-        // Off before a closing `$out` / `$merge`, which would store it.
+    if live && !(held && !releases(stages)) {
+        // Off before a closing `$out` / `$merge`, which would store it; not
+        // where a `$unionWith` is handed them.
         let at = match out.last().and_then(stage) {
             Some(("$out" | "$merge", _)) => out.len() - 1,
             _ => out.len(),
         };
-        out.insert(at, Bson::Document(doc! { "$unset": SCORE }));
+        let off: Vec<&str> = [SCORE, GIVEN]
+            .into_iter()
+            .filter(|f| !handed_on(&out).any(|handed| handed == *f))
+            .collect();
+        if !off.is_empty() {
+            out.insert(at, Bson::Document(doc! { "$unset": off }));
+        }
     }
     Ok(out)
+}
+
+/// The hidden fields `stages` end by setting for a `$unionWith` to hand on.
+pub(crate) fn handed_on(stages: &[Bson]) -> impl Iterator<Item = &str> {
+    let hidden = |field: &&String| field.starts_with("__secantus_meta_");
+    let ends = stages.iter().rev().filter_map(stage);
+    ends.map_while(move |(name, spec)| match (name, spec) {
+        ("$set", Bson::Document(set)) if set.keys().all(|f| hidden(&f)) => Some(Some(set)),
+        // What takes the other hidden fields off behind them.
+        ("$unset", Bson::Array(_)) | (RELEASE, _) => Some(None),
+        _ => None,
+    })
+    .flatten()
+    .flat_map(Document::keys)
+    .map(String::as_str)
+}
+
+/// The stages behind a search, over the documents it found: each has its
+/// score as the sort key, which a `$sort` behind it leaves (measured 8.2.11,
+/// 2026-12-29).
+fn behind(rest: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
+    let mut rest = rest.to_vec();
+    let held = hold(&mut rest, true);
+    let mut stages = carry(&rest, ns, true, held)?;
+    let holds = |s: &Bson| *s == Bson::Document(doc! { "$set": { HELD: true } });
+    if stages.iter().any(holds) || crate::agg_meta::needs_sort_metadata(&stages) {
+        stages.insert(0, search_key());
+    }
+    Ok(stages)
+}
+
+fn search_key() -> Bson {
+    Bson::Document(doc! { "$_secantusSortKey": {
+        "into": crate::agg_meta::SORT_KEY,
+        "by": { SCORE: -1 },
+    } })
+}
+
+/// Whether `stage` is the one that gives what a search found its sort key.
+pub(crate) fn is_search_key(stage: &Bson) -> bool {
+    *stage == search_key()
 }
 
 /// The read of `pipeline`, when it begins with a `$vectorSearch` or a
@@ -774,29 +1118,21 @@ pub(crate) fn read(
     if coll == crate::explain::DRY {
         // `explain` checks the stages behind it; what it lists of the
         // search asks the index ([`explained`]).
-        return Ok(found(Vec::new(), carry(&rest, ns)?));
+        return Ok(found(Vec::new(), behind(&rest, ns)?));
     }
     crate::search_index::view_problem(storage, db, coll)?;
-    let rest = without_own_sorts(&rest).to_vec();
     let rows = Search::parse(spec)
         .map_err(|e| failed(ns, e))?
         .run(storage, db, coll, ns)?;
-    let scored = rest.iter().any(|s| {
-        // The window that ranks an input of a fusion.
-        let window =
-            |(name, spec): (&str, &Bson)| name == "$_internalSetWindowFields" && ranks(spec);
-        reads_score(s) || stage(s).is_some_and(window)
-    });
+    if rest.is_empty() {
+        let docs = rows.into_iter().map(|(d, _)| d).collect();
+        return Ok(found(docs, rest));
+    }
+    // mongod's documents carry the score whether or not a stage reads it,
+    // which the memory a sort counts for them shows.
     let docs = rows.into_iter().map(|(mut d, score)| {
-        if scored {
-            d.insert(SCORE, score);
-        }
+        d.insert(SCORE, score);
         d
     });
-    let docs = docs.collect();
-    Ok(if scored {
-        found(docs, carry(&rest, ns)?)
-    } else {
-        found(docs, rest)
-    })
+    Ok(found(docs.collect(), behind(&rest, ns)?))
 }

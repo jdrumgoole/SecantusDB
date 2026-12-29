@@ -28,6 +28,10 @@ pub(crate) const NO_SORT_KEY: &str = secantus_core::NO_SORT_KEY_FIELD;
 /// The fields a `$geoNear` leaves its distance and point in.
 pub(crate) const GEO_DISTANCE: &str = "__secantus_meta_geoNearDistance";
 pub(crate) const GEO_POINT: &str = "__secantus_meta_geoNearPoint";
+const GEO_FIELDS: [(&str, &str); 2] = [
+    ("geoNearDistance", GEO_DISTANCE),
+    ("geoNearPoint", GEO_POINT),
+];
 
 /// The stages a document's sort key and `$geoNear` metadata pass through
 /// (measured 8.2.11: `$match`, `$limit`, `$skip`, `$addFields`, `$project`,
@@ -65,7 +69,18 @@ const KEEPS_SORT_METADATA: &[&str] = &[
     secantus_core::sbe::ENGINE_STAGE,
     // Passes each document on as it is.
     secantus_core::aggregate::INHIBIT_OPTIMIZATION,
+    // Each hands its documents on with the key they came with, the score one
+    // sets beside it (8.2.11, 2026-12-29).
+    "$sample",
+    "$_secantusSetMetadata",
+    "$_secantusScore",
+    "$densify",
+    crate::vector_pipeline::RELEASE,
 ];
+
+/// The stages that make documents of their own out of the ones they read,
+/// their key among the rest (measured 8.2.11, 2026-12-29).
+const GATHERS: &[&str] = &["$group", "$bucket", "$bucketAuto", "$sortByCount", "$count"];
 
 /// The `$_secantusSortKey` that writes the key of the `$sort` mongod runs a
 /// `$setWindowFields` behind, on its partition and then its `sortBy` (a
@@ -112,33 +127,11 @@ fn window_sort_key(spec: &Bson) -> Option<Bson> {
 }
 
 /// The `$_secantusSortKey` for a `$fill`: mongod runs one that fills an
-/// output by a `method` as a `$setWindowFields` on its `partitionBy` (or
-/// `partitionByFields`, as `{f: "$f", ...}`) and `sortBy`, which sets that
-/// window's key; a `$fill` of values only is an `$addFields` and keeps the
-/// key it is handed (measured 8.2.11, 2026-11-23, RM-632).
+/// output by a `method` as a `$setWindowFields`, which sets that window's
+/// key; a `$fill` of values only is an `$addFields` and keeps the key it is
+/// handed (measured 8.2.11, 2026-11-23, RM-632).
 fn fill_sort_key(spec: &Bson) -> Option<Bson> {
-    let spec = spec.as_document()?;
-    let output = spec.get_document("output").ok()?;
-    let windowed = output
-        .values()
-        .any(|o| o.as_document().is_some_and(|o| o.contains_key("method")));
-    if !windowed {
-        return None;
-    }
-    let mut window = Document::new();
-    if let Some(by) = spec.get("partitionBy") {
-        window.insert("partitionBy", by.clone());
-    } else if let Ok(fields) = spec.get_array("partitionByFields") {
-        let mut by = Document::new();
-        for f in fields {
-            let f = f.as_str()?;
-            by.insert(f, format!("${f}"));
-        }
-        window.insert("partitionBy", by);
-    }
-    if let Some(by) = spec.get("sortBy") {
-        window.insert("sortBy", by.clone());
-    }
+    let window = secantus_core::fill::window(spec.as_document()?)?;
     window_sort_key(&Bson::Document(window))
 }
 
@@ -256,6 +249,7 @@ pub(crate) fn settle_missing(pipeline: &mut [Bson], whole: &[Bson]) {
     let near = whole.first().is_some_and(|s| name(s) == "$geoNear");
     let set = Set {
         text: searches,
+        search: crate::vector_pipeline::leads(whole),
         vector: crate::vector_pipeline::leads(whole),
         near,
     };
@@ -266,23 +260,33 @@ pub(crate) fn settle_missing(pipeline: &mut [Bson], whole: &[Bson]) {
 #[derive(Clone, Copy)]
 struct Set {
     text: bool,
+    /// A `$vectorSearch`.
+    search: bool,
+    /// The score of one may be in reach.
     vector: bool,
     near: bool,
 }
 
-fn settle_missing_in(pipeline: &mut [Bson], have: Set) {
-    // What an order by which is an order by nothing.
-    let unset = |kind: &str| !(have.vector && kind == "vectorSearchScore");
+fn settle_missing_in(pipeline: &mut [Bson], mut have: Set) {
     let mut dropped = false;
     for stage in pipeline {
         let name = name(stage).to_string();
+        // What an order by which is an order by nothing. A `$unionWith` may
+        // bring documents a search found (`vector_pipeline::united`).
+        have.vector |= name == "$unionWith";
+        let unset = |kind: &str| match kind {
+            "vectorSearchScore" => !have.vector,
+            // Behind a search it parses, and nothing sets it.
+            "geoNearDistance" => have.search && !have.near,
+            _ => true,
+        };
         match name.as_str() {
             "$group" | "$bucket" | "$bucketAuto" | "$sortByCount" | "$count" => dropped = true,
             "$sort" => {
                 if let Some(Bson::Document(by)) =
                     stage.as_document_mut().and_then(|d| d.get_mut("$sort"))
                 {
-                    for kind in ["searchScore", "vectorSearchScore", "randVal"] {
+                    for kind in UNSET_ORDERS {
                         if unset(kind) && (dropped || kind != "randVal") {
                             sort_by_field(by, kind, UNSET, 1);
                         }
@@ -293,7 +297,7 @@ fn settle_missing_in(pipeline: &mut [Bson], have: Set) {
                 for (kind, _) in REQUIRED {
                     let set = match kind {
                         "textScore" => have.text,
-                        "score" => have.text || have.vector,
+                        "score" => have.text || have.search,
                         "scoreDetails" => false,
                         _ => have.near,
                     };
@@ -302,11 +306,8 @@ fn settle_missing_in(pipeline: &mut [Bson], have: Set) {
                     }
                 }
             }
-            "$setWindowFields" => {
-                for kind in ["searchScore", "vectorSearchScore", "randVal"]
-                    .into_iter()
-                    .filter(|kind| unset(kind))
-                {
+            "$setWindowFields" | "$fill" => {
+                for kind in UNSET_ORDERS.into_iter().filter(|kind| unset(kind)) {
                     window_order(stage, kind, UNSET, 1);
                 }
             }
@@ -336,6 +337,14 @@ fn settle_missing_in(pipeline: &mut [Bson], have: Set) {
         }
     }
 }
+
+/// The metadata an order may be by that a pipeline may not set.
+const UNSET_ORDERS: [&str; 4] = [
+    "searchScore",
+    "vectorSearchScore",
+    "randVal",
+    "geoNearDistance",
+];
 
 /// A field no document has.
 const UNSET: &str = "__secantus_meta_unset";
@@ -374,11 +383,14 @@ pub(crate) fn sort_by_any_field(spec: &mut Bson) {
     }
 }
 
-/// [`sort_by_field`] for the `sortBy` of a `$setWindowFields`.
+/// [`sort_by_field`] for the `sortBy` of a `$setWindowFields` or a `$fill`.
 pub(crate) fn window_order(stage: &mut Bson, kind: &str, field: &str, direction: i32) {
-    if let Some(Bson::Document(sort)) = stage
+    let spec = stage
         .as_document_mut()
-        .and_then(|d| d.get_mut("$setWindowFields"))
+        .and_then(|d| d.iter_mut().next())
+        .filter(|(name, _)| matches!(name.as_str(), "$setWindowFields" | "$fill"))
+        .map(|(_, spec)| spec);
+    if let Some(Bson::Document(sort)) = spec
         .and_then(Bson::as_document_mut)
         .and_then(|d| d.get_mut("sortBy"))
     {
@@ -551,6 +563,31 @@ pub(crate) fn reads_sort_key(stage: &Bson) -> bool {
     })
 }
 
+/// Whether `stage` has the pipeline it is in give its documents a sort key.
+/// What a `$unionWith`'s or a `$lookup`'s own pipeline reads is asked of
+/// that one.
+fn asks_for_sort_key(stage: &Bson) -> bool {
+    let spec = stage.as_document().and_then(|d| d.values().next());
+    let spec = spec.and_then(Bson::as_document);
+    match name(stage) {
+        "$unionWith" => false,
+        "$lookup" => spec
+            .and_then(|spec| spec.get("let"))
+            .is_some_and(|bound| mentions(bound, "sortKey")),
+        "$setWindowFields" => {
+            let output = spec.and_then(|spec| spec.get_document("output").ok());
+            let ranks = |f: &Document| {
+                let by_key = ["$rank", "$denseRank", "$documentNumber"];
+                by_key.iter().any(|how| f.contains_key(how))
+            };
+            mentions(stage, "sortKey")
+                || output
+                    .is_some_and(|o| o.values().filter_map(Bson::as_document).any(ranks))
+        }
+        _ => reads_sort_key(stage),
+    }
+}
+
 /// Whether `stage` is a `$_internalSetWindowFields` whose output reads each
 /// document's sort key to number it: `$rank`, `$denseRank`, and
 /// `$documentNumber`, which mongod refuses as they do with no key at all
@@ -590,6 +627,7 @@ pub(crate) fn needs_sort_metadata(stages: &[Bson]) -> bool {
                 .iter()
                 .any(|k| mentions(s, k))
     }) || ranks_with_no_sort_key(stages)
+        || stages.iter().any(is_loose_hand_on)
 }
 
 /// Whether the documents `$unionWith` at `stages[at]` adds reach a rank
@@ -620,7 +658,90 @@ fn union_adds_no_sort_key(stages: &[Bson], at: usize) -> bool {
     // `[{$unionWith: {coll, pipeline: [{$addFields: {m: {$meta:
     // "sortKey"}}}]}}, rank]` ties).
     let read = |s: &Bson| mentions(s, "sortKey");
+    // A search gives them one (measured 8.2.11, 2026-12-29).
+    if !sub_drops && crate::vector_pipeline::leads(sub) {
+        return false;
+    }
     sub_drops || !(between.iter().any(read) || sub.iter().any(read))
+}
+
+/// Whether the documents a `$unionWith` adds come with a sort key a stage of
+/// its pipeline set (measured 8.2.11, 2026-12-29).
+fn union_sets_key(stage: &Bson) -> bool {
+    let sub = stage
+        .as_document()
+        .and_then(|d| d.get_document("$unionWith").ok())
+        .and_then(|spec| spec.get_array("pipeline").ok());
+    let Some(sub) = sub else { return false };
+    // Its documents have the empty one, at least.
+    if sub.iter().any(asks_for_sort_key) {
+        return true;
+    }
+    sub.iter().enumerate().any(|(at, s)| match name(s) {
+        // The one the query layer runs.
+        "$sort" | "$densify" => sub[..at].iter().all(|s| name(s) == "$match"),
+        "$geoNear" | "$unionWith" => true,
+        "$setWindowFields" | "$fill" => sets_own_key(s),
+        other => other == crate::vector_pipeline::STAGE,
+    })
+}
+
+/// The `$sort` mongod runs a `$densify` behind, on its partition and then its
+/// field.
+fn densify_sort(stage: &Bson) -> Option<Document> {
+    let spec = stage.as_document()?.get_document("$densify").ok()?;
+    let field = spec.get_str("field").ok();
+    let field = field.filter(|f| !f.is_empty() && !f.starts_with('$'))?;
+    let partition = spec.get_array("partitionByFields").into_iter().flatten();
+    let mut by: Document = partition
+        .filter_map(|f| Some((f.as_str()?.to_string(), Bson::Int32(1))))
+        .collect();
+    by.insert(field, 1);
+    Some(by)
+}
+
+/// The `$sort` mongod's query layer runs of `pipeline` over `coll`, that of a
+/// `$densify` among them.
+pub(crate) fn query_sort(coll: &str, pipeline: &[Bson]) -> Option<Document> {
+    let own = pipeline
+        .iter()
+        .enumerate()
+        .find_map(|(at, s)| Some((at, densify_sort(s)?)));
+    let Some((at, by)) = own else {
+        return crate::explain::pipeline_canonical(coll, pipeline).sort;
+    };
+    let mut pipeline = pipeline[..at].to_vec();
+    pipeline.push(Bson::Document(bson::doc! { "$sort": by }));
+    crate::explain::pipeline_canonical(coll, &pipeline).sort
+}
+
+/// Whether `stage` runs behind a sort of its own, whose key its documents
+/// then carry ([`window_sort_key`], [`fill_sort_key`]).
+fn sets_own_key(stage: &Bson) -> bool {
+    let spec = |name| stage.as_document().and_then(|d| d.get(name));
+    let window = spec("$setWindowFields").and_then(window_sort_key);
+    window
+        .or_else(|| spec("$fill").and_then(fill_sort_key))
+        .is_some()
+}
+
+/// Replace each `{$meta: kind}` the stage reads of its own documents with
+/// `with`: a `$lookup`'s `let`, which its pipeline reads its variables from
+/// and not their metadata (RM-521), and nothing of a `$unionWith`.
+fn replace_reads(stage: &mut Bson, kind: &str, with: &Bson) {
+    match name(stage) {
+        "$unionWith" => {}
+        "$lookup" => {
+            let spec = stage.as_document_mut().and_then(|d| d.get_mut("$lookup"));
+            let bound = spec
+                .and_then(Bson::as_document_mut)
+                .and_then(|d| d.get_mut("let"));
+            if let Some(bound) = bound {
+                replace_with(bound, kind, with);
+            }
+        }
+        _ => replace_with(stage, kind, with),
+    }
 }
 
 /// Whether no stage writes a sort key because mongod's dependency analysis
@@ -671,11 +792,11 @@ fn mark_union_documents(stage: &mut Bson) {
 
 /// Give the documents `$unionWith` adds the sort key their sub-pipeline
 /// leaves them, as mongod passes it on to a later `{$meta: "sortKey"}`
-/// (8.2.11, 2026-11-18, RM-630): the key of a `$sort` that leads it (behind
-/// `$match` stages only, so mongod's query layer runs it) when every stage
-/// after keeps the key, and the empty key otherwise. A sub-pipeline that
-/// makes new documents leaves them none.
-fn key_union_documents(stage: &mut Bson) {
+/// (8.2.11, 2026-11-18, RM-630): the key of the `$sort` its query layer runs,
+/// of a window or of a search, and none behind a stage that makes new
+/// documents. Where nothing set one a document has none; `inside`, it gives
+/// the empty key, as the read at the sub-pipeline's end does.
+fn key_union_documents(stage: &mut Bson, inside: bool) {
     let Some(outer) = stage.as_document_mut() else {
         return;
     };
@@ -697,31 +818,33 @@ fn key_union_documents(stage: &mut Bson) {
     let Some(Bson::Array(sub)) = spec.get_mut("pipeline") else {
         return;
     };
-    if sub.iter().any(|s| DROPS_SORT_KEY.contains(&name(s))) {
-        return;
-    }
-    let lead = sub.iter().position(|s| name(s) != "$match");
-    let sorted = lead.filter(|&at| {
-        name(&sub[at]) == "$sort"
-            && sub[at + 1..]
-                .iter()
-                .all(|s| KEEPS_SORT_METADATA.contains(&name(s)))
+    sub.push(if inside {
+        strict_hand_on()
+    } else {
+        loose_hand_on()
     });
-    match sorted.and_then(|at| {
-        sub[at]
-            .as_document()
-            .and_then(|d| d.get_document("$sort").ok())
-            .cloned()
-            .map(|by| (at, by))
-    }) {
-        Some((at, by)) => sub.insert(
-            at + 1,
-            Bson::Document(bson::doc! { "$_secantusSortKey": { "into": SORT_KEY, "by": by } }),
-        ),
-        None => sub.push(Bson::Document(
-            bson::doc! { "$set": { SORT_KEY: { "$literal": [] } } },
-        )),
-    }
+}
+
+/// The stage that ends a sub-pipeline by handing on its documents' sort
+/// keys, the empty one for a document nothing gave one.
+fn strict_hand_on() -> Bson {
+    Bson::Document(bson::doc! { "$set": { SORT_KEY: { "$meta": "sortKey" } } })
+}
+
+/// The stage that ends a sub-pipeline by handing on the sort keys its
+/// documents have, and none for a document without one.
+fn loose_hand_on() -> Bson {
+    Bson::Document(bson::doc! { "$set": { SORT_KEY: format!("${SORT_KEY}") } })
+}
+
+fn is_loose_hand_on(stage: &Bson) -> bool {
+    *stage == loose_hand_on()
+}
+
+/// Whether `stages` end by handing their documents' sort key on
+/// ([`key_union_documents`]).
+fn hands_on_sort_key(stages: &[Bson]) -> bool {
+    crate::vector_pipeline::handed_on(stages).any(|field| field == SORT_KEY)
 }
 
 /// Replace each `{$meta: kind}` in `v` with `with`.
@@ -761,78 +884,6 @@ pub(crate) fn is_inclusion(spec: &Document) -> bool {
     })
 }
 
-/// Rewrites each pipeline of a `$facet` for the metadata in reach as it
-/// starts: a `{$meta: "sortKey"}` reads the key the documents carry, or
-/// `[]` in `$addFields`, `$set` and `$group` when they carry none, and is
-/// missing in `$match` and `$redact`. A `$sort` in the facet sets no key,
-/// and the metadata ends at its first stage outside
-/// [`KEEPS_SORT_METADATA`], where the hidden fields come off (RM-625).
-fn rewrite_facet_metadata(stage: &mut Bson, sort_live: bool, geo_live: bool) {
-    let Some(Bson::Document(facets)) = stage.as_document_mut().and_then(|d| d.get_mut("$facet"))
-    else {
-        return;
-    };
-    let mut live: Vec<&str> = Vec::new();
-    if sort_live {
-        live.push(SORT_KEY);
-    }
-    if geo_live {
-        live.extend([GEO_DISTANCE, GEO_POINT]);
-    }
-    for (_, sub) in facets.iter_mut() {
-        let Bson::Array(stages) = sub else { continue };
-        let mut out: Vec<Bson> = Vec::with_capacity(stages.len() + 1);
-        let (mut sort_on, mut geo_on) = (sort_live, geo_live);
-        for mut s in std::mem::take(stages) {
-            let n = name(&s).to_string();
-            let keeps = KEEPS_SORT_METADATA.contains(&n.as_str());
-            if matches!(n.as_str(), "$match" | "$redact") {
-                replace_with(&mut s, "sortKey", &Bson::String("$$REMOVE".into()));
-            }
-            if keeps || n == "$group" {
-                if sort_on {
-                    replace_with(&mut s, "sortKey", &sort_key_read());
-                } else if matches!(
-                    n.as_str(),
-                    "$addFields" | "$set" | "$group" | "$project" | "$replaceRoot" | "$replaceWith"
-                ) {
-                    replace_with(
-                        &mut s,
-                        "sortKey",
-                        &Bson::Document(bson::doc! { "$literal": [] }),
-                    );
-                }
-                if geo_on {
-                    replace(&mut s, "geoNearDistance", GEO_DISTANCE);
-                    replace(&mut s, "geoNearPoint", GEO_POINT);
-                }
-            }
-            if (sort_on || geo_on) && !keeps {
-                if n != "$group" {
-                    out.push(Bson::Document(bson::doc! { "$unset": live.clone() }));
-                }
-                sort_on = false;
-                geo_on = false;
-            } else if (sort_on || geo_on) && n == "$project" {
-                if let Some(Bson::Document(spec)) =
-                    s.as_document_mut().and_then(|d| d.get_mut("$project"))
-                {
-                    if is_inclusion(spec) {
-                        for f in &live {
-                            spec.insert(*f, 1);
-                        }
-                    }
-                }
-            }
-            out.push(s);
-        }
-        if sort_on || geo_on {
-            out.push(Bson::Document(bson::doc! { "$unset": live.clone() }));
-        }
-        *stages = out;
-    }
-}
-
 /// `{$meta: "sortKey"}`, `"geoNearDistance"` and `"geoNearPoint"`, which
 /// mongod keeps from a `$sort` or a `$geoNear` through the stages in
 /// [`KEEPS_SORT_METADATA`] and into a `$group`. Each is rewritten into a read
@@ -864,17 +915,59 @@ pub(crate) fn rewrite_sort_metadata(
         return;
     }
     // The query layer's sort, until the `$sort` that is it has run.
-    let mut query_sort = query_sort();
+    rewrite_reads(stages, query_sort(), Reach::default());
+}
+
+/// The metadata in reach of the first stage of a pipeline.
+#[derive(Clone, Copy, Default)]
+struct Reach {
+    /// The hidden fields in place: the sort key's, and the `$geoNear`'s.
+    sort_live: bool,
+    geo_live: bool,
+    /// The `$geoNear`'s end at a stage ahead.
+    geo_ended: bool,
+    /// No document has a sort key at all (behind a stage in
+    /// `DROPS_SORT_KEY`).
+    keyless: bool,
+    /// The pipeline is one of a `$facet`'s in one whose documents may bring
+    /// their metadata back: it stays on them.
+    held: bool,
+    /// A search found the documents: a `$redact` keeps their metadata, and
+    /// reads it (measured 8.2.11, 2026-12-29).
+    found: bool,
+}
+
+/// [`rewrite_sort_metadata`] of `stages`, whose documents come with `reach`.
+/// A `$facet`'s pipelines continue from the reach of the `$facet`: a
+/// `{$meta: "sortKey"}` there reads the key the documents carry (mongod
+/// 8.2.11, 2026-11-18, RM-625).
+fn rewrite_reads(stages: &mut Vec<Bson>, mut query_sort: Option<Document>, reach: Reach) {
     let mut out: Vec<Bson> = Vec::with_capacity(stages.len() + 4);
-    // The hidden fields in place, and so the metadata in reach.
-    let (mut sort_live, mut geo_live) = (false, false);
-    let mut geo_ended = false;
-    // No document has a sort key at all (behind a stage in
-    // `DROPS_SORT_KEY`), and the ones a `$unionWith` added carry
-    // `NO_SORT_KEY` (RM-522).
-    let (mut keyless, mut marked) = (false, false);
+    let within = reach.held;
+    let Reach {
+        mut sort_live,
+        mut geo_live,
+        mut geo_ended,
+        mut keyless,
+        mut found,
+        held: _,
+    } = reach;
+    // The documents a `$unionWith` added carry `NO_SORT_KEY` (RM-522).
+    let mut marked = false;
     let n = stages.len();
-    let all = std::mem::take(stages);
+    let mut all = std::mem::take(stages);
+    // A sort gives its documents their key where a stage of the same
+    // pipeline asks for it, and the documents have the empty one there
+    // without a sort; one behind a `$unionWith` asks for no key of its
+    // sub-pipeline's (measured 8.2.11, 2026-12-29).
+    let asked = within
+        || crate::vector_pipeline::releases(&all)
+        || all.iter().any(|s| !is_loose_hand_on(s) && asks_for_sort_key(s));
+    if !asked {
+        query_sort = None;
+    } else if let Some(last) = all.iter_mut().find(|s| is_loose_hand_on(s)) {
+        *last = strict_hand_on();
+    }
     if sort_key_unrequested(&all) {
         keyless = true;
     }
@@ -885,10 +978,21 @@ pub(crate) fn rewrite_sort_metadata(
     let all_ranks_ahead: Vec<bool> = (0..all.len())
         .map(|i| all[i + 1..].iter().any(ranks_by_sort_key))
         .collect();
-    for (i, stage) in all.into_iter().enumerate() {
-        let mut stage = stage;
+    let all_reads: Vec<bool> = all
+        .iter()
+        .map(|s| mentions(s, "sortKey") || is_loose_hand_on(s))
+        .collect();
+    // What a stage behind one that makes documents of its own may bring back.
+    let held = within || crate::vector_pipeline::releases(&all);
+    let all_loose: Vec<bool> = all.iter().map(is_loose_hand_on).collect();
+    let swap = crate::vector_pipeline::SWAPS_WITH_UNION;
+    let all_swap: Vec<bool> = all.iter().map(|s| swap.contains(&name(s))).collect();
+    let handed = within || hands_on_sort_key(&all);
+    for (i, stage) in all.iter().enumerate() {
+        let mut stage = stage.clone();
         let name = name(&stage).to_string();
-        let keeps = KEEPS_SORT_METADATA.contains(&name.as_str());
+        let keeps = KEEPS_SORT_METADATA.contains(&name.as_str())
+            || (found && matches!(name.as_str(), "$redact"));
         // The `$sort` a `$setWindowFields` parses into writes each document's
         // sort key itself (`outputSortKeyMetadata`), so a window `explain` runs
         // behind `$_internalInhibitOptimization` as its two stages still ranks
@@ -906,6 +1010,7 @@ pub(crate) fn rewrite_sort_metadata(
         // ([`key_union_documents`]) is in place behind it, for a reader
         // mongod moved into the sub-pipeline (RM-1007).
         if name == "$_secantusSortKey" && !keyless {
+            found |= crate::vector_pipeline::is_search_key(&stage);
             out.push(stage);
             sort_live = true;
             continue;
@@ -915,18 +1020,38 @@ pub(crate) fn rewrite_sort_metadata(
         // `$sort` too; and a rank is refused, for which the documents are
         // marked as they reach it (mongod 8.2.11, RM-522).
         if keyless {
-            // Not into a `$lookup`'s sub-pipeline, which reads its own
-            // documents' key, nor a `$setWindowFields`, which holds it off.
-            let own = !matches!(name.as_str(), "$lookup" | "$unionWith" | "$setWindowFields");
-            if (keeps && own) || name == "$group" {
-                replace_with(&mut stage, "sortKey", &Bson::String("$$REMOVE".into()));
+            if (keeps || GATHERS.contains(&name.as_str())) && !sets_own_key(&stage) {
+                let none = Bson::String("$$REMOVE".into());
+                replace_reads(&mut stage, "sortKey", &none);
             }
             if ranks_by_sort_key(&stage) {
                 out.push(Bson::Document(bson::doc! { "$set": { NO_SORT_KEY: true } }));
             }
         }
-        if name == "$unionWith" && sort_live && !keyless {
-            key_union_documents(&mut stage);
+        if name == "$unionWith" && !keyless {
+            let read = all_reads[i + 1..].iter().position(|reads| *reads);
+            if let Some(read) = read {
+                // mongod reads it in the sub-pipeline, where a document with
+                // no key gives the empty one; behind any other stage, one it
+                // added with none gives nothing (measured 8.2.11,
+                // 2026-12-29).
+                let loose = all_loose[i + 1 + read];
+                let inside = !loose && all_swap[i + 1..=i + 1 + read].iter().all(|swaps| *swaps);
+                let keyed = union_sets_key(&stage);
+                if !sort_live && (keyed || !inside) {
+                    // The documents ahead of it read as they do with no key.
+                    if !loose {
+                        let none = bson::doc! { SORT_KEY: { "$literal": [] } };
+                        out.push(Bson::Document(bson::doc! { "$set": none }));
+                    }
+                    sort_live = true;
+                }
+                if sort_live && (keyed || inside) {
+                    key_union_documents(&mut stage, inside);
+                }
+            } else if sort_live {
+                key_union_documents(&mut stage, false);
+            }
         }
         if unions[i] && !keyless {
             mark_union_documents(&mut stage);
@@ -944,38 +1069,18 @@ pub(crate) fn rewrite_sort_metadata(
         }
         // `$match` and `$redact` never see a sort key: there it is MISSING,
         // after a `$sort` too (mongod 8.2.11, 2026-10-22; RM-252).
-        if matches!(name.as_str(), "$match" | "$redact") {
+        if name == "$match" || (name == "$redact" && !keeps) {
             replace_with(&mut stage, "sortKey", &Bson::String("$$REMOVE".into()));
         }
-        // A `$lookup`'s sub-pipeline reads its own documents' metadata
-        // (RM-521). A `$setWindowFields` reads the key of the `$sort` it
-        // runs behind, or the one it was handed (RM-621); with none in
-        // reach its `$meta` is left to refuse.
-        let reads_here = !matches!(name.as_str(), "$lookup" | "$unionWith");
-        // A sorting one sets the key itself, in front of it (below).
-        let window_keys = name == "$setWindowFields"
-            && stage
-                .as_document()
-                .and_then(|d| d.get("$setWindowFields"))
-                .and_then(window_sort_key)
-                .is_some();
-        let key_here = sort_live || window_keys;
-        let reads_sort_here = name != "$setWindowFields" || key_here;
-        if (keeps && reads_here) || name == "$group" {
-            if !reads_sort_here {
-                // Left as it is.
-            } else if key_here {
-                replace_with(&mut stage, "sortKey", &sort_key_read());
-            } else if matches!(
-                name.as_str(),
-                "$addFields" | "$set" | "$group" | "$project" | "$replaceRoot" | "$replaceWith"
-            ) {
-                replace_with(
-                    &mut stage,
-                    "sortKey",
-                    &Bson::Document(bson::doc! { "$literal": [] }),
-                );
-            }
+        // A window that sorts sets the key itself, in front of it (below);
+        // any other stage reads the one it is handed (RM-621), the empty key
+        // when nothing set one.
+        let sorts_itself = sets_own_key(&stage);
+        let key_here = sort_live || sorts_itself;
+        if keeps || GATHERS.contains(&name.as_str()) {
+            let empty = || Bson::Document(bson::doc! { "$literal": [] });
+            let read = if key_here { sort_key_read() } else { empty() };
+            replace_reads(&mut stage, "sortKey", &read);
             if geo_live {
                 if let Some(Bson::Document(by)) =
                     stage.as_document_mut().and_then(|d| d.get_mut("$sort"))
@@ -983,8 +1088,9 @@ pub(crate) fn rewrite_sort_metadata(
                     sort_by_field(by, "geoNearDistance", GEO_DISTANCE, -1);
                 }
                 window_order(&mut stage, "geoNearDistance", GEO_DISTANCE, -1);
-                replace(&mut stage, "geoNearDistance", GEO_DISTANCE);
-                replace(&mut stage, "geoNearPoint", GEO_POINT);
+                for (kind, field) in GEO_FIELDS {
+                    replace_reads(&mut stage, kind, &Bson::String(format!("${field}")));
+                }
             }
         }
         if name == "$redact" && geo_live {
@@ -997,11 +1103,24 @@ pub(crate) fn rewrite_sort_metadata(
             }
         }
         let mut unset_behind: Option<Vec<&str>> = None;
-        // A `$facet` pipeline continues from the documents' metadata: the
-        // query layer's sort key reads there, and with none it is `[]`, its
-        // own `$sort` setting none (mongod 8.2.11, 2026-11-18, RM-625).
-        if name == "$facet" && !keyless {
-            rewrite_facet_metadata(&mut stage, sort_live, geo_live);
+        if name == "$facet" {
+            let reach = Reach {
+                sort_live,
+                geo_live,
+                geo_ended,
+                keyless,
+                found,
+                held,
+            };
+            let facets = stage.as_document_mut().and_then(|d| d.get_mut("$facet"));
+            let facets = facets.and_then(Bson::as_document_mut);
+            for (_, sub) in facets.into_iter().flat_map(Document::iter_mut) {
+                if let Bson::Array(sub) = sub {
+                    if sort_live || geo_live || needs_sort_metadata(sub) {
+                        rewrite_reads(sub, None, reach);
+                    }
+                }
+            }
         }
         let live: Vec<&str> = [
             (sort_live, SORT_KEY),
@@ -1018,7 +1137,7 @@ pub(crate) fn rewrite_sort_metadata(
             } else if name == "$redact" && geo_live {
                 // It reads them, and the next stage does not.
                 unset_behind = Some(live.clone());
-            } else if name != "$group" {
+            } else if !GATHERS.contains(&name.as_str()) {
                 // The metadata ends here; take its fields off first.
                 out.push(Bson::Document(bson::doc! { "$unset": live.clone() }));
             }
@@ -1128,38 +1247,41 @@ pub(crate) fn rewrite_sort_metadata(
             // none at all: `{$meta: "sortKey"}` is missing on them and a
             // rank refuses them (2026-11-18, RM-631).
             "$densify" => {
-                let field = stage
-                    .as_document()
-                    .and_then(|d| d.get_document("$densify").ok())
-                    .and_then(|spec| match spec.get("field") {
-                        Some(Bson::String(f)) if !f.is_empty() && !f.starts_with('$') => {
-                            Some(f.clone())
-                        }
-                        _ => None,
-                    });
-                if let Some(field) = field {
+                // Its `$sort` sets one where the query layer runs it; else
+                // the documents keep theirs, the empty one where nothing set
+                // any (measured 8.2.11, 2026-12-29).
+                let sort = densify_sort(&stage).filter(|by| query_sort.as_ref() == Some(by));
+                if let Some(field) = sort.and_then(|by| by.keys().last().cloned()) {
+                    query_sort = None;
                     out.push(Bson::Document(bson::doc! {
                         "$_secantusSortKey": { "into": SORT_KEY, "by": { field: 1 } }
                     }));
-                    out.push(stage);
-                    if all_ranks_ahead[i] {
-                        out.push(Bson::Document(bson::doc! { "$set": { NO_SORT_KEY: {
-                            "$cond": [
-                                { "$eq": [{ "$type": format!("${SORT_KEY}") }, "missing"] },
-                                true,
-                                "$$REMOVE",
-                            ]
-                        } } }));
-                        marked = true;
-                    }
-                    sort_live = true;
+                } else if asked && !sort_live && !keyless {
+                    let none = bson::doc! { SORT_KEY: { "$literal": [] } };
+                    out.push(Bson::Document(bson::doc! { "$set": none }));
+                }
+                out.push(stage);
+                if keyless {
                     continue;
                 }
+                if all_ranks_ahead[i] {
+                    out.push(Bson::Document(bson::doc! { "$set": { NO_SORT_KEY: {
+                        "$cond": [
+                            { "$eq": [{ "$type": format!("${SORT_KEY}") }, "missing"] },
+                            true,
+                            "$$REMOVE",
+                        ]
+                    } } }));
+                    marked = true;
+                }
+                sort_live = true;
+                continue;
             }
             "$setWindowFields" => {
                 if let Some(key) = stage
                     .as_document()
                     .and_then(|d| d.get("$setWindowFields"))
+                    .filter(|_| asked)
                     .and_then(window_sort_key)
                 {
                     out.push(key);
@@ -1170,6 +1292,7 @@ pub(crate) fn rewrite_sort_metadata(
                 if let Some(key) = stage
                     .as_document()
                     .and_then(|d| d.get("$fill"))
+                    .filter(|_| asked)
                     .and_then(fill_sort_key)
                 {
                     out.push(key);
@@ -1183,7 +1306,13 @@ pub(crate) fn rewrite_sort_metadata(
         if let Some(fields) = unset_behind {
             out.push(Bson::Document(bson::doc! { "$unset": fields }));
         }
-        if DROPS_SORT_KEY.contains(&name.as_str()) {
+        if sorts_itself {
+            // Its documents have a key again (measured 8.2.11, 2026-12-29).
+            (keyless, marked) = (false, false);
+        } else if keyless && held && crate::vector_pipeline::unwraps(&all[i]) {
+            // A document the metadata went into another with.
+            (keyless, sort_live) = (false, true);
+        } else if DROPS_SORT_KEY.contains(&name.as_str()) && !keeps {
             keyless = true;
             marked = false;
         } else if ranks {
@@ -1193,7 +1322,7 @@ pub(crate) fn rewrite_sort_metadata(
         }
         if i + 1 == n && (sort_live || geo_live) {
             let live: Vec<&str> = [
-                (sort_live, SORT_KEY),
+                (sort_live && !handed, SORT_KEY),
                 (geo_live, GEO_DISTANCE),
                 (geo_live, GEO_POINT),
             ]
@@ -1201,12 +1330,14 @@ pub(crate) fn rewrite_sort_metadata(
             .filter(|(on, _)| *on)
             .map(|(_, f)| *f)
             .collect();
-            out.push(Bson::Document(bson::doc! { "$unset": live }));
+            if !live.is_empty() {
+                out.push(Bson::Document(bson::doc! { "$unset": live }));
+            }
         }
     }
     // A pipeline ending on a `$sort` or `$geoNear` leaves its fields set.
     let tail_live: Vec<&str> = [
-        (sort_live, SORT_KEY),
+        (sort_live && !handed, SORT_KEY),
         (geo_live, GEO_DISTANCE),
         (geo_live, GEO_POINT),
     ]

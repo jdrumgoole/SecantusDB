@@ -160,7 +160,8 @@ fn fusion_inputs(inner: &Document) -> Vec<Option<FusionInput>> {
     if !crate::hybrid::mentions_hybrid(pipeline) {
         return Vec::new();
     }
-    let Ok(prepared) = crate::hybrid::prepare_for_explain(pipeline.clone(), Some(coll)) else {
+    let Ok(prepared) = crate::hybrid::prepare_for_explain(pipeline.clone(), Some(coll), None)
+    else {
         return Vec::new();
     };
     fusion_inputs_of(&prepared)

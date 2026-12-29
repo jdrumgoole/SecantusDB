@@ -3753,6 +3753,11 @@ const NO_WRITE_CONCERN: &[&str] = &[
     "getDefaultRWConcern",
     // Measured 2026-10-20.
     "setClusterParameter",
+    // Measured 2026-12-29.
+    "createSearchIndexes",
+    "updateSearchIndex",
+    "dropSearchIndex",
+    "listSearchIndexes",
 ];
 
 fn refuse_write_concern(doc: &Document, name: &str) -> Result<(), CommandError> {

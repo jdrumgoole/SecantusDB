@@ -36,6 +36,8 @@ pub(crate) struct IndexInfo {
     /// A text index as the catalog holds it, which a query without a `$text`
     /// reads only when hinted, and then whole.
     pub whole_text: Option<Arc<secantus_core::fts::TextSpec>>,
+    /// A text index a document has two terms or more in: it has no paths.
+    pub text_multikey: bool,
     /// The entry stands for the collection's clustered key (the table is
     /// keyed by `_id`, so no index of its own): the name the collection
     /// was created with, which a hint names. mongod's planner reads it as
@@ -159,8 +161,7 @@ impl IndexInfo {
     }
 
     pub fn is_multikey(&self) -> bool {
-        // A text index is from its first day (measured 8.2.11).
-        self.is_text() || self.multikey_paths.iter().any(|p| !p.is_empty())
+        self.text_multikey || self.multikey_paths.iter().any(|p| !p.is_empty())
     }
 
     pub fn fields(&self) -> Vec<(&str, i64)> {

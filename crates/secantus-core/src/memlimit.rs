@@ -769,6 +769,11 @@ pub fn captured<T>(f: impl FnOnce() -> T) -> (T, SpillReport) {
     (out, inner)
 }
 
+/// Whether an explain is taking what the stages report ([`captured`]).
+pub fn capturing() -> bool {
+    STAGE_STATS.with(Cell::get)
+}
+
 /// A `$group` finished (RM-328).
 pub(crate) fn record_group(stats: impl FnOnce() -> GroupStats) {
     if STAGE_STATS.with(Cell::get) {
@@ -861,9 +866,15 @@ pub(crate) fn value_len(v: &Bson) -> usize {
     }
 }
 
-/// mongod's size of a document (`Document::getApproximateSize`).
+/// mongod's size of a document (`Document::getApproximateSize`), the hidden
+/// fields that stand for its metadata left out.
 pub fn document_size(doc: &Document) -> usize {
-    bson_len(doc) + DOCUMENT_OVERHEAD
+    let hidden: usize = doc
+        .iter()
+        .filter(|(name, _)| crate::docstore::is_metadata(name))
+        .map(|(name, v)| element_len(name, v))
+        .sum();
+    bson_len(doc) - hidden + DOCUMENT_OVERHEAD
 }
 
 /// The bytes the top-level field `name` holding `v` takes in its document's
@@ -911,7 +922,7 @@ pub fn built_document_size_reserved(
 pub fn fields_size(doc: &Document, fields: &std::collections::BTreeSet<String>) -> usize {
     5 + doc
         .iter()
-        .filter(|(k, _)| fields.contains(k.as_str()))
+        .filter(|(k, _)| fields.contains(k.as_str()) && !crate::docstore::is_metadata(k))
         .map(|(k, v)| 2 + k.len() + value_len(v))
         .sum::<usize>()
         + DOCUMENT_OVERHEAD

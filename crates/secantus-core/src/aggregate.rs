@@ -98,6 +98,26 @@ pub fn apply_pipeline(
             stores = Some(group::output_stores(spec, &docs));
         }
     }
+    // What a `$vectorSearch` found, each read whole and carrying the search's
+    // metadata, its sort key the score (measured 8.2.11, 2026-12-29: 271
+    // bytes a document over its own).
+    if stores.is_none()
+        && !docs.is_empty()
+        && docs.iter().all(|d| d.contains_key(SEARCH_SCORE))
+        && (counts_storage(pipeline)
+            || keeps_stores()
+            || pipeline.iter().any(|st| stage_name_of(st) == "$group"))
+    {
+        stores = Some(
+            docs.iter()
+                .map(|d| {
+                    let mut s = docstore::Stored::read_whole(d);
+                    s.set_sort_key(d.get(SEARCH_SCORE).cloned().into_iter().collect());
+                    s
+                })
+                .collect(),
+        );
+    }
     let read_stores = |docs: &[Document]| -> Vec<docstore::Stored> {
         docs.iter()
             .map(|d| {
@@ -418,12 +438,16 @@ pub fn apply_pipeline(
             // `$sort` is the query layer's: mongod drops the sort in front
             // of it (measured 8.2.11: `[{$unwind: "$t"}, {$sort: {n: -1}},
             // {$setWindowFields: {sortBy: {n: 1}, ...}}]` lists no `$sort`).
-            let leads = before.iter().all(|st| {
-                matches!(
-                    stage_name_of(st),
-                    "$match" | "$sort" | crate::sbe::ENGINE_STAGE
-                )
-            });
+            // A `$match` leads only where the query took the sort behind it
+            // (measured 8.2.11, 2026-12-29: a `$limit` in front keeps both).
+            let resorts = before.iter().any(|st| stage_name_of(st) == "$sort");
+            let leads = (resorts || leading.is_some())
+                && before.iter().all(|st| {
+                    matches!(
+                        stage_name_of(st),
+                        "$match" | "$sort" | crate::sbe::ENGINE_STAGE
+                    )
+                });
             if pipeline_sort && !leads && is_window_sort(spec) {
                 let fields = sort_fields(spec)?;
                 let st = stores.get_or_insert_with(|| read_stores(&docs));
@@ -624,6 +648,9 @@ pub fn apply_pipeline(
                 .is_some_and(|inc| inc.computed());
         let changes = builds_root
             || computes
+            // A `$match` the query took is none of the pipeline's: only
+            // one with no sort behind it in the query is (`leading`).
+            || (name == "$match" && leading.is_none())
             || matches!(
                 name.as_str(),
                 "$unwind" | "$addFields" | "$set" | "$_secantusSetMetadata"
@@ -880,6 +907,7 @@ fn apply_stage(
         }),
         "$sort" => sort_stage(docs, spec),
         "$_secantusSortKey" => sort_key_stage(docs, spec, vars),
+        "$_secantusRelease" => Ok(docs.into_iter().map(released).collect()),
         "$_secantusScore" => crate::hybrid::score_stage(docs, spec, vars),
         "$_secantusSetMetadata" => crate::hybrid::set_metadata_stage(docs, spec, vars),
         // A one-for-one stage that makes new documents (`$replaceRoot`),
@@ -1236,7 +1264,7 @@ fn hoists_to_front(before: &[Bson], by: Option<&Bson>, sort_by: Option<&Document
 fn holds_root(name: &str, spec: &Bson) -> bool {
     fn holds(value: &Bson) -> bool {
         match value {
-            Bson::String(s) => s == "$$ROOT" || s == "$$CURRENT",
+            root if docstore::is_root(root) => true,
             Bson::Array(a) => a.iter().any(holds),
             Bson::Document(d) => {
                 !d.keys().next().is_some_and(|k| k.starts_with('$')) && d.values().any(holds)
@@ -1318,6 +1346,14 @@ fn stored_stage(
         ("$project", None) => spec.as_document().and_then(exclusion_paths),
         _ => None,
     };
+    // The fields a `$match` reads by name; it takes the whole document when it
+    // reads anything else.
+    let matched = (name == "$match")
+        .then(|| {
+            let mut fields = std::collections::BTreeSet::new();
+            group::collect_match_fields(spec, &mut fields).then_some(fields)
+        })
+        .flatten();
     let mut out = Vec::with_capacity(docs.len());
     let mut kept = Vec::with_capacity(docs.len());
     let mut each = Vec::with_capacity(docs.len());
@@ -1396,6 +1432,16 @@ fn stored_stage(
                 if let [o] = one.as_slice() {
                     kept.push(replaced_storage(name, spec, &d, s, o));
                 }
+            }
+            // mongod matches the BSON of the fields the filter names, each read
+            // into the document's cache for it (`documentToBsonWithDeps`;
+            // measured 8.2.11, 2026-12-29).
+            "$match" => {
+                let mut s = s;
+                for f in matched.iter().flatten() {
+                    s.read_field(&d, f);
+                }
+                kept.extend(std::iter::repeat_n(s, one.len()));
             }
             _ => kept.extend(std::iter::repeat_n(s, one.len())),
         }
@@ -1528,7 +1574,7 @@ fn replaced_storage(
     }
     let metadata = (s.metadata(), s.sort_key().cloned());
     let found = match root {
-        Some(Bson::String(p)) if p == "$$ROOT" || p == "$$CURRENT" => return s,
+        Some(root) if docstore::is_root(root) => return s,
         Some(Bson::String(p)) if p.starts_with('$') && !p.starts_with("$$") => {
             s.root(input, &p[1..])
         }
@@ -1545,7 +1591,7 @@ fn replaced_storage(
     st.restore_sort_key(metadata.1);
     // `copyMetaDataFrom` writes to the new root, which a storage the input
     // still holds is cloned for.
-    if matches!(root, Some(Bson::String(p)) if p != "$$ROOT" && p != "$$CURRENT") {
+    if matches!(root, Some(path @ Bson::String(_)) if !docstore::is_root(path)) {
         st.mark_modified();
     }
     st
@@ -2718,7 +2764,8 @@ fn facet_stage(
         // as it would with no `$facet` (measured 8.2.11, RM-1080).
         FACET_AHEAD.with(|a| a.borrow_mut().clone_from(&ahead));
         let before = crate::memlimit::sorted_so_far();
-        let result = apply_pipeline(input, sub_pipeline, vars, coll)?;
+        let mut result = apply_pipeline(input, sub_pipeline, vars, coll)?;
+        drop_metadata(&mut result);
         // mongod counts the last of two or more facets' sorts twice
         // (measured 8.2.11, RM-1086).
         if n > 1 && i + 1 == n {
@@ -3394,7 +3441,7 @@ fn unset_paths(spec: &Bson) -> R<Vec<String>> {
     }
 }
 
-fn add_fields_one(mut doc: Document, spec: &Document, vars: &Vars) -> R<Document> {
+pub(crate) fn add_fields_one(mut doc: Document, spec: &Document, vars: &Vars) -> R<Document> {
     // Every field is evaluated against the ORIGINAL doc (matching Python — a
     // computed field doesn't see another set in the same stage), so evaluate all
     // expressions first, then mutate `doc` in place rather than cloning it.
@@ -3643,10 +3690,66 @@ fn carried_root(name: &str, spec: &Bson) -> Option<(String, Bson, Vec<String>)> 
             windowfields::NO_SORT_KEY_FIELD,
             crate::hybrid::SCORE,
             crate::hybrid::SCORE_DETAILS,
+            SEARCH_SCORE,
         ]
         .map(str::to_string),
     );
     built.then(|| (inner_name.clone(), inner_spec.clone(), fields))
+}
+
+/// The hidden field a document a `$vectorSearch` found carries its score in.
+pub const SEARCH_SCORE: &str = "__secantus_meta_vectorSearchScore";
+
+/// The hidden field of a document that takes its hidden fields with it where
+/// `$$ROOT` puts it into another, as mongod's take their metadata.
+pub const HELD: &str = "__secantus_meta_held";
+
+/// Take the hidden fields off `docs`, the ones a `$facet` pipeline ends with:
+/// their metadata is no part of what the facet lists, but where it is held
+/// for a later stage to bring back.
+pub fn drop_metadata(docs: &mut [Document]) {
+    for d in docs {
+        if d.contains_key(HELD) || !d.keys().any(|k| crate::docstore::is_metadata(k)) {
+            continue;
+        }
+        let kept = std::mem::take(d).into_iter();
+        *d = kept
+            .filter(|(k, _)| !crate::docstore::is_metadata(k))
+            .collect();
+    }
+}
+
+/// `d` without the hidden fields the documents in it hold, and the mark
+/// [`HELD`] itself.
+fn released(mut d: Document) -> Document {
+    fn holds(v: &Bson) -> bool {
+        match v {
+            Bson::Document(d) => d.iter().any(|(k, v)| k == HELD || holds(v)),
+            Bson::Array(items) => items.iter().any(holds),
+            _ => false,
+        }
+    }
+    fn release(v: &mut Bson) {
+        match v {
+            Bson::Document(d) => {
+                if d.contains_key(HELD) {
+                    *d = std::mem::take(d)
+                        .into_iter()
+                        .filter(|(k, _)| !k.starts_with("__secantus_meta_"))
+                        .collect();
+                }
+                d.iter_mut().for_each(|(_, v)| release(v));
+            }
+            Bson::Array(items) => items.iter_mut().for_each(release),
+            _ => {}
+        }
+    }
+    d.remove(HELD);
+    // A document mostly holds none, and is left as it is encoded.
+    if d.values().any(holds) {
+        d.iter_mut().for_each(|(_, v)| release(v));
+    }
+    d
 }
 
 /// The sort key mongod's query layer attaches to each document it hands

@@ -39,7 +39,9 @@ fn counted(stage: &mut Document, n: i64) {
 }
 
 /// The stages of `stages` listed, each with the count and memory of a run
-/// of `head` and the stages as far as it.
+/// of `head` and the stages as far as it. With `pulls`, a `$limit` among them
+/// stops the ones before it, and what it has them take of the documents
+/// `head` hands over is returned ([`super::pulled_counts`]).
 fn listed_runs(
     ctx: &mut CommandContext,
     target: &Bson,
@@ -47,30 +49,39 @@ fn listed_runs(
     stages: &[Document],
     options: &Document,
     db: &str,
-) -> Vec<Bson> {
+    pulls: bool,
+) -> (Vec<Bson>, Option<i64>) {
     let full = [head, stages].concat();
     let mut before = if head.is_empty() {
         secantus_core::memlimit::SpillReport::default()
     } else {
         super::count_and_spills(ctx, target, head, options).1
     };
-    let mut out = Vec::new();
-    for (i, stage) in stages.iter().enumerate() {
+    let (mut counts, mut spills) = (Vec::new(), Vec::new());
+    for i in 0..stages.len() {
         let through = super::run_through(&full, head.len() + i);
         let (n, report) = super::count_and_spills(ctx, target, &through, options);
-        let spilled = report.less(&before);
+        spills.push(report.less(&before));
         before = report;
+        counts.push(n);
+    }
+    let taken = pulls
+        .then(|| super::pulled_counts(ctx, target, &full, head.len(), options, &mut counts))
+        .flatten();
+    let mut out = Vec::new();
+    for ((stage, n), spilled) in stages.iter().zip(counts).zip(spills) {
         for mut listed in shape::listed_stage(stage, db) {
             super::spill_fields(&mut listed, &spilled);
             counted(&mut listed, n);
             out.push(Bson::Document(listed));
         }
     }
-    out
+    (out, taken)
 }
 
-/// mongod's tee hands each facet what the stage took; each stage after it
-/// counts what it returned.
+/// mongod's tee hands each facet what the stage took, or as much of it as a
+/// `$limit` in the facet has it read (measured 8.2.11, 2026-12-29); each
+/// stage after it counts what it returned.
 fn facet(
     ctx: &mut CommandContext,
     target: &Bson,
@@ -105,10 +116,11 @@ fn facet(
                     _ => None,
                 })
                 .collect();
+        let (listed_stages, pulled) = listed_runs(ctx, target, &head, &stages, options, db, true);
         let mut tee = doc! { "$internalFacetTeeConsumer": {} };
-        counted(&mut tee, taken);
+        counted(&mut tee, pulled.unwrap_or(taken));
         let mut pipeline = vec![Bson::Document(tee)];
-        pipeline.extend(listed_runs(ctx, target, &head, &stages, options, db));
+        pipeline.extend(listed_stages);
         // A fusion input's `$unionWith` is explained as an aggregate of its
         // own, as at the top level (RM-10012).
         super::union::explain_facet_unions(
@@ -175,7 +187,8 @@ fn union_with(
         .into_iter()
         .map(Bson::Document)
         .collect();
-    listed_pipeline.extend(listed_runs(ctx, &target, &head, &stages[1..], options, db));
+    let (after, _) = listed_runs(ctx, &target, &head, &stages[1..], options, db, false);
+    listed_pipeline.extend(after);
     out.insert("pipeline", listed_pipeline);
 }
 

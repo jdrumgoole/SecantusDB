@@ -662,6 +662,28 @@ pub(super) fn constified(v: &Bson) -> Bson {
         Bson::Document(d) if d.len() == 1 && d.contains_key("$sigmoid") => constified(
             &secantus_core::expressions::sigmoid_form(d.get("$sigmoid").unwrap_or(&Bson::Null)),
         ),
+        // Its shorthand, a field's name, reads the document itself (8.2.11,
+        // measured 2026-12-29).
+        Bson::Document(d) if d.len() == 1 && d.contains_key("$getField") => {
+            let list = |v: &Bson| match v {
+                Bson::Array(items) => Bson::Array(items.iter().map(constified).collect()),
+                v => constified(v),
+            };
+            let arg = d.get("$getField").unwrap_or(&Bson::Null);
+            let long = arg
+                .as_document()
+                .filter(|a| !a.keys().next().is_some_and(|k| k.starts_with('$')));
+            let spec = match long {
+                Some(a) => a
+                    .get("field")
+                    .into_iter()
+                    .map(|field| ("field".to_string(), list(field)))
+                    .chain(a.get("input").map(|i| ("input".to_string(), constified(i))))
+                    .collect(),
+                None => doc! { "field": list(arg), "input": "$$CURRENT" },
+            };
+            Bson::Document(doc! { "$getField": spec })
+        }
         // mongod parses a `$toX` shorthand over a non-constant input into
         // the `$convert` it stands for, and prints that (8.2.11, RM-1071).
         Bson::Document(d) if d.len() == 1 && to_shorthand(d).is_some() => {
@@ -814,7 +836,15 @@ pub(crate) fn desugared_window(spec: &Document) -> Vec<Document> {
                 internal.insert("partitionBy", by.clone());
             }
             None => {
-                before = Some(doc! { "$addFields": { PARTITION_KEY: by.clone() } });
+                // An object is a value here, not more of the stage's fields
+                // (measured 8.2.11, 2026-12-29).
+                let by = match by {
+                    Bson::Document(d) if !d.keys().any(|k| k.starts_with('$')) => {
+                        Bson::from(doc! { "$expr": d.clone() })
+                    }
+                    by => by.clone(),
+                };
+                before = Some(doc! { "$addFields": { PARTITION_KEY: by } });
                 sort.insert(PARTITION_KEY, 1);
                 internal.insert("partitionBy", format!("${PARTITION_KEY}"));
                 after = Some(doc! { "$project": { PARTITION_KEY: false, "_id": true } });
@@ -840,22 +870,32 @@ pub(crate) fn desugared_window(spec: &Document) -> Vec<Document> {
     out
 }
 
-/// `pipeline` with each `$setWindowFields` as the stages mongod parses it
-/// into ([`desugared_window`]).
+/// `pipeline` with each `$setWindowFields` and `$fill` as the stages mongod
+/// parses it into ([`desugared_window`], [`desugared_fill`]).
 pub(crate) fn desugared(pipeline: &[Bson]) -> Vec<Bson> {
     pipeline
         .iter()
-        .flat_map(|stage| match stage.as_document() {
-            Some(d) if d.len() == 1 => match d.get("$setWindowFields") {
-                Some(Bson::Document(spec)) => desugared_window(spec)
-                    .into_iter()
-                    .map(Bson::Document)
-                    .collect(),
-                _ => vec![stage.clone()],
-            },
-            _ => vec![stage.clone()],
+        .flat_map(|stage| {
+            let stages = match stage.as_document().and_then(|d| d.iter().next()) {
+                Some((name, Bson::Document(spec))) if name == "$setWindowFields" => {
+                    desugared_window(spec)
+                }
+                Some((name, Bson::Document(spec))) if name == "$fill" => desugared_fill(spec),
+                _ => return vec![stage.clone()],
+            };
+            stages.into_iter().map(Bson::Document).collect()
         })
         .collect()
+}
+
+/// A `$fill` as the stages mongod parses it into: the window of the outputs
+/// a `method` fills, then an `$addFields` of those a `value` does (measured
+/// 8.2.11, 2026-12-29).
+fn desugared_fill(spec: &Document) -> Vec<Document> {
+    let window = secantus_core::fill::window(spec);
+    let mut out = window.map_or_else(Vec::new, |window| desugared_window(&window));
+    out.extend(secantus_core::fill::values(spec).map(|values| doc! { "$addFields": values }));
+    out
 }
 
 /// The window functions that take no window, which mongod lists without one.
@@ -976,8 +1016,14 @@ fn listed_window_output(spec: &Document) -> Document {
 fn listed_internal_window(spec: &Document) -> Document {
     let mut out = Document::new();
     for key in ["partitionBy", "sortBy"] {
-        if let Some(v) = spec.get(key) {
-            out.insert(key, v.clone());
+        match spec.get(key) {
+            Some(Bson::Document(by)) if key == "sortBy" => {
+                out.insert(key, super::plan::sort_pattern(by));
+            }
+            Some(v) => {
+                out.insert(key, v.clone());
+            }
+            None => {}
         }
     }
     let mut output = Document::new();
@@ -1172,7 +1218,7 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
             one(doc! { "$sort": { "sortKey": super::plan::sort_pattern(spec) } })
         }
         (WINDOW_SORT, Bson::Document(spec)) => one(doc! { "$sort": {
-            "sortKey": spec.clone(),
+            "sortKey": super::plan::sort_pattern(spec),
             "outputSortKeyMetadata": true,
         } }),
         ("$setWindowFields", Bson::Document(spec)) => desugared_window(spec)

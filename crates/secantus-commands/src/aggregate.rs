@@ -345,8 +345,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         Err(_) => crate::topstats::reads(Vec::new),
     };
     // `$score`, `$rankFusion` and `$scoreFusion`, as the stages that run them.
+    let mut pipeline = pipeline;
+    crate::vector_pipeline::hand_on_scores(&mut pipeline, false);
+    let let_names: Vec<String> = match doc.get("let") {
+        Some(Bson::Document(d)) => d.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
     let pipeline = if crate::hybrid::mentions_hybrid(&pipeline) {
-        match crate::hybrid::prepare(pipeline, coll.as_deref()) {
+        match crate::hybrid::prepare(pipeline, coll.as_deref(), Some(&let_names)) {
             Ok(p) => p,
             Err(e) => return Ok(e.into_reply()),
         }
@@ -383,17 +389,18 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // unknown operator names.
     // Every expression and projection is parsed as mongod parses it, before
     // any document is read; the checks after this one are narrower.
-    let let_names: Vec<String> = match doc.get("let") {
-        Some(Bson::Document(d)) => d.keys().cloned().collect(),
-        _ => Vec::new(),
-    };
     if let Err(e) = validate_parse_in(&pipeline, Some(&let_names)) {
         return Ok(e.into_reply());
     }
     if let Err(e) = validate_stage_expr_args(&pipeline) {
         return Ok(e.into_reply());
     }
-    if let Some(e) = pushed_project_sort_key_problem(&pipeline) {
+    let asked_ns = format!(
+        "{}.{}",
+        ctx.db_name,
+        coll.as_deref().unwrap_or("$cmd.aggregate")
+    );
+    if let Some(e) = pushed_project_sort_key_problem(&asked_ns, &pipeline) {
         return Ok(e.into_reply());
     }
     // A genuinely unknown expression operator inside a `$project` spec is
@@ -563,7 +570,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     // The stages a `$rankFusion` stands for, as mongod runs them (RM-830);
     // `explain` above lists the stages it made of them.
-    let pipeline = crate::hybrid::expand(pipeline);
+    let mut pipeline = crate::hybrid::expand(pipeline);
+    crate::hybrid::unite(&mut pipeline, &asked_ns)?;
+    let pipeline = crate::vector_pipeline::united(pipeline, &asked_ns)?;
 
     // The stages that hold pipelines are parsed, and refuse what those
     // pipelines hold, before the pipeline itself is checked as a whole
@@ -635,6 +644,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         return Err(problem);
     }
 
+    if let Some(problem) = crate::changestream::not_permitted(&pipeline) {
+        return Err(problem);
+    }
+
     // `$changeStream` anywhere but first, and the split stage without it.
     for (i, stage) in pipeline.iter().enumerate() {
         let Some(d) = stage.as_document() else {
@@ -645,7 +658,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 return Ok(e.into_reply());
             }
         }
-        const FIRST_ONLY: [&str; 5] = [
+        const FIRST_ONLY: [&str; 6] = [
+            "$documents",
             "$collStats",
             "$indexStats",
             "$planCacheStats",
@@ -1562,7 +1576,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // stage that sets them: the sort key from the `$sort` mongod's
                 // query layer runs (RM-523).
                 crate::agg_meta::rewrite_sort_metadata(&mut remaining, || {
-                    crate::explain::pipeline_canonical(c, &read_pipeline).sort
+                    crate::agg_meta::query_sort(c, &read_pipeline)
                 });
                 let record_ids = if metas.record_id {
                     let refs: Vec<&[u8]> = reduced.iter().map(Vec::as_slice).collect();
@@ -3106,23 +3120,50 @@ pub(crate) fn recognized_stage(name: &str) -> bool {
 /// `{$meta: "sortKey"}` in that projection with no sort, before reading any
 /// document and on a missing collection too (RM-634, measured 2026-11-23).
 /// A `$project` behind any other stage is not pushed down and reads `[]`.
-fn pushed_project_sort_key_problem(pipeline: &[Bson]) -> Option<CommandError> {
-    let first = pipeline.iter().find(|s| {
-        let Some(d) = s.as_document() else {
-            return true;
+///
+/// The same goes for the sub-pipeline of a `$unionWith`, which takes a
+/// `$project` behind it: refused as that pipeline runs (measured 8.2.11,
+/// 2026-12-29).
+///
+/// The `$project` is moved in front of a `$unionWith` too, where it is the
+/// command's own.
+fn pushed_project_sort_key_problem(ns: &str, pipeline: &[Bson]) -> Option<CommandError> {
+    fn refused(pipeline: &[Bson]) -> bool {
+        let passes = |s: &&Bson| {
+            s.as_document().is_some_and(|d| {
+                let skip = d.get("$skip");
+                d.contains_key("$match")
+                    || d.contains_key("$unionWith")
+                    || skip.is_some_and(|n| matches!(n, Bson::Int32(0) | Bson::Int64(0)))
+            })
         };
-        !(d.contains_key("$match")
-            || d.get("$skip")
-                .is_some_and(|n| matches!(n, Bson::Int32(0) | Bson::Int64(0))))
-    })?;
-    let spec = first.as_document()?.get("$project")?;
-    crate::agg_meta::mentions(spec, "sortKey").then(|| {
-        CommandError::new(
-            2,
-            "BadValue",
-            "Failed to determine whether query system can provide a DISTINCT_SCAN grouping \
-             :: caused by :: cannot use sortKey $meta projection without a sort",
-        )
+        let first = pipeline.iter().find(|s| !passes(s));
+        let project = first.and_then(|s| s.as_document()?.get("$project"));
+        project.is_some_and(|spec| crate::agg_meta::mentions(spec, "sortKey"))
+    }
+    fn refused_in_a_union(pipeline: &[Bson]) -> bool {
+        pipeline.iter().enumerate().any(|(at, stage)| {
+            let Some(union) = stage.as_document().and_then(|d| d.get("$unionWith")) else {
+                return false;
+            };
+            let sub = union.as_document();
+            let sub = sub.and_then(|spec| spec.get_array("pipeline").ok());
+            let mut whole = sub.cloned().unwrap_or_default();
+            whole.extend_from_slice(&pipeline[at + 1..]);
+            refused(&whole) || refused_in_a_union(&whole)
+        })
+    }
+    const PROBLEM: &str = "Failed to determine whether query system can provide a DISTINCT_SCAN \
+                           grouping :: caused by :: cannot use sortKey $meta projection without a \
+                           sort";
+    if refused(pipeline) {
+        return Some(CommandError::new(2, "BadValue", PROBLEM));
+    }
+    refused_in_a_union(pipeline).then(|| {
+        let message = format!(
+            "Executor error during aggregate command on namespace: {ns} :: caused by :: {PROBLEM}"
+        );
+        CommandError::new(2, "BadValue", message)
     })
 }
 
@@ -3327,6 +3368,13 @@ pub(crate) fn validate_parse_in(
                 (false, s.get("newRoot").map_or(Ok(()), expr_parse::operand))
             }
             ("$match", Bson::Document(filter)) => (false, filter_parse(filter, bound)),
+            ("$_secantusScore", Bson::Document(s)) => {
+                (false, scored_parse(s.get("score"), bound, None))
+            }
+            ("$_secantusFuse", Bson::Document(s)) => {
+                let names = s.get_array("names").ok();
+                (false, scored_parse(s.get("expression"), bound, names))
+            }
             // `$text` is refused as the argument is read; the rest of what
             // does not belong there is the stage's own to refuse.
             ("$geoNear", Bson::Document(s))
@@ -3423,6 +3471,29 @@ pub(crate) fn validate_parse_in(
         }
     }
     Ok(())
+}
+
+/// The expression of a `$score`, or of a `$scoreFusion` that combines the
+/// scores of the pipelines `names` with one (measured 8.2.11, 2026-12-29).
+fn scored_parse(
+    expr: Option<&Bson>,
+    bound: Option<&[String]>,
+    names: Option<&Vec<Bson>>,
+) -> Result<(), Fallback> {
+    let Some(expr) = expr else { return Ok(()) };
+    secantus_core::expr_parse::operand(expr)?;
+    let Some(bound) = bound else { return Ok(()) };
+    let mut bound = bound.to_vec();
+    bound.extend(
+        names
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_string)),
+    );
+    match argtypes::expression_problem(expr, &bound) {
+        Some((code, message)) => Err(Fallback::mongo(code, message)),
+        None => Ok(()),
+    }
 }
 
 /// A stage's filter, each `$expr` in its place: an operator the query
@@ -4811,8 +4882,8 @@ fn nested_stage_problem(pipeline: &[Bson]) -> Option<CommandError> {
                 }
                 let search = stages
                     .iter()
-                    .map(stage_name)
-                    .find(|s| name == "$lookup" && *s == crate::vector_pipeline::STAGE);
+                    .find(|s| name == "$lookup" && searches_in_lookup(s))
+                    .map(stage_name);
                 if let Some(found) = search.or_else(|| writer(stages)) {
                     let (code, errmsg) = if name == "$lookup" {
                         (
@@ -4894,16 +4965,18 @@ fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandE
 /// The first stage of a facet's pipeline that may not run inside a
 /// `$facet` (40600, mongod 8.2.11): one that writes, reads an index or a
 /// catalog of its own, another `$facet`, or a `$documents` -- named as
-/// itself, or as "`$documents` inside of" the `$lookup` / `$unionWith`
-/// reading no collection that holds one, however deep (RM-530).
+/// itself, or as "inside of" the `$lookup` / `$unionWith` that holds it,
+/// however deep (RM-530, [`source_holder`]).
 fn facet_pipeline_problem(stages: &[Bson]) -> Option<CommandError> {
     stages.iter().find_map(|stage| {
         let name = stage_name(stage);
         let found = match name {
-            "$out" | "$merge" | "$geoNear" | "$facet" | "$documents" | "$vectorSearch"
-            | "$listSearchIndexes" => name.to_string(),
-            crate::list_catalog::STAGE => name.to_string(),
-            _ => format!("$documents inside of {}", documents_holder(stage)?),
+            "$out" | "$merge" | "$facet" | "$documents" => name.to_string(),
+            name if OWN_SOURCE.contains(&name) => name.to_string(),
+            _ => {
+                let (found, holder) = source_holder(stage)?;
+                format!("{found} inside of {holder}")
+            }
         };
         Some(CommandError::new(
             40600,
@@ -4913,23 +4986,48 @@ fn facet_pipeline_problem(stages: &[Bson]) -> Option<CommandError> {
     })
 }
 
-/// The `$lookup` or `$unionWith`, in `stage` or the pipelines it holds, that
-/// reads no collection and runs a `$documents`: the outermost such stage
-/// that holds one itself, as mongod 8.2.11 names it. A `$documents` under a
-/// stage that reads a collection is refused there first (73), and one in a
-/// nested `$facet` by that `$facet`.
-fn documents_holder(stage: &Bson) -> Option<&str> {
+/// The stages that read an index, a catalog or a search of their own, which
+/// a `$facet` may not hold (measured 8.2.11, 2026-12-29).
+const OWN_SOURCE: &[&str] = &[
+    "$geoNear",
+    "$indexStats",
+    "$collStats",
+    "$planCacheStats",
+    crate::list_catalog::STAGE,
+    crate::vector_pipeline::STAGE,
+    crate::vector_pipeline::LIST_STAGE,
+];
+
+/// The first stage no `$facet` may hold in the pipelines `stage` holds, and
+/// the `$lookup` or `$unionWith` that runs it: the outermost one that holds
+/// such a stage itself, as mongod 8.2.11 names it. A `$documents` counts
+/// under a stage that reads no collection: one that reads a collection
+/// refuses it first (73), and a nested `$facet` refuses its own.
+fn source_holder(stage: &Bson) -> Option<(&str, &str)> {
     sub_pipelines(stage)
         .into_iter()
         .filter(|(kind, _, _)| *kind != "$facet")
         .find_map(|(kind, stages, reads)| {
-            let holds = stages.iter().any(|s| stage_name(s) == "$documents");
-            if holds && reads == Some(false) {
-                Some(kind)
-            } else {
-                stages.iter().find_map(documents_holder)
-            }
+            let own = stages.iter().map(stage_name).find(|s| match *s {
+                "$documents" => reads == Some(false),
+                s => OWN_SOURCE.contains(&s),
+            });
+            own.map(|s| (s, kind))
+                .or_else(|| stages.iter().find_map(source_holder))
         })
+}
+
+/// Whether a stage of a `$lookup`'s pipeline runs a `$vectorSearch`, itself
+/// or in a `$unionWith`: mongod refuses it by the name of the stage there
+/// (measured 8.2.11, 2026-12-29).
+fn searches_in_lookup(stage: &Bson) -> bool {
+    match stage_name(stage) {
+        crate::vector_pipeline::STAGE => true,
+        "$unionWith" => sub_pipelines(stage)
+            .iter()
+            .any(|(_, stages, _)| stages.iter().any(searches_in_lookup)),
+        _ => false,
+    }
 }
 
 /// The kind of stage a sub-pipeline runs under.
@@ -5089,8 +5187,8 @@ pub(crate) fn budgets_of(ctx: &CommandContext) -> secantus_core::memlimit::Budge
         .unwrap_or_default()
 }
 
-/// A storage-backed stage over a memory budget it cannot spill (RM-211):
-/// mongod's error, under the executor prefix of the command running it.
+/// What a storage-backed stage meets as it runs, a memory budget it cannot
+/// spill among them (RM-211): mongod's error, under the executor prefix of the command running it.
 fn budget_error(f: secantus_core::fallback::Fallback) -> CommandError {
     let Some((code, msg)) = f.as_mongo() else {
         return bad_value("aggregation memory budget exceeded");
@@ -5341,7 +5439,7 @@ fn apply_lookup(
         let mut stages = sub.clone();
         crate::agg_meta::rewrite_sort_metadata(&mut stages, || {
             let (base, whole) = resolve_view(storage, db, from?, sub.clone()).ok()?;
-            crate::explain::pipeline_canonical(&base, &whole).sort
+            crate::agg_meta::query_sort(&base, &whole)
         });
         stages
     });
@@ -5355,7 +5453,10 @@ fn apply_lookup(
                 // stored `undefined` among them, or MISSING, which the
                 // sub-pipeline reads as mongod's EOO `Value` does (RM-763).
                 let v = secantus_core::expressions::evaluate_field(doc, expr, vars)
-                    .map_err(|_| bad_value("$lookup let expression not supported"))?;
+                    .map_err(|f| match f.as_mongo() {
+                        Some(_) => budget_error(f),
+                        None => bad_value("$lookup let expression not supported"),
+                    })?;
                 sub_vars.insert(k.clone(), v);
             }
         }
@@ -5518,12 +5619,21 @@ fn apply_lookup(
         None => None,
     };
     if searched.is_some() && local_field.is_some() && foreign_field.is_some() {
+        // The join's own `$match` comes first.
+        let lists = sub_pipeline.is_some_and(|sub| crate::vector_pipeline::searches(sub));
+        let (code, reason) = if lists {
+            let name = crate::vector_pipeline::LIST_STAGE;
+            let reason = format!("{name} is only valid as the first stage in a pipeline");
+            (40602, reason)
+        } else {
+            let reason = "$match with $text is only allowed as the first pipeline stage";
+            (17313, reason.to_string())
+        };
         return Err(CommandError::new(
-            17313,
-            "Location17313",
+            code,
+            format!("Location{code}"),
             format!(
-                "Executor error during aggregate command on namespace: {} :: caused by :: $match \
-                 with $text is only allowed as the first pipeline stage",
+                "Executor error during aggregate command on namespace: {} :: caused by :: {reason}",
                 command_namespace(db)
             ),
         ));
@@ -5755,7 +5865,7 @@ fn apply_facet(
         // Each sub-pipeline runs over its own copy of the input docs.
         let _ahead = secantus_core::aggregate::facet_ahead(&ahead);
         let before = secantus_core::memlimit::sorted_so_far();
-        let res = run_segmented(
+        let mut res = run_segmented(
             docs.clone(),
             sub_pipeline,
             db,
@@ -5771,6 +5881,7 @@ fn apply_facet(
         if n > 1 && i + 1 == n {
             secantus_core::memlimit::count_sorted_since_again(before);
         }
+        secantus_core::aggregate::drop_metadata(&mut res);
         for d in &res {
             secantus_core::memlimit::facet_add(&mut used, d).map_err(budget_error)?;
         }
@@ -5911,10 +6022,10 @@ fn apply_union_with(
         // `{$meta: "sortKey"}` and `$_internalSetWindowFields` ranks read, as
         // a `$lookup`'s does (mongod 8.2.11, RM-624): the one the read of
         // `from` takes, a view's stages in front.
-        let mut rewritten = sub.clone();
+        let mut rewritten = crate::vector_pipeline::united(sub.clone(), &format!("{db}.{from}"))?;
         crate::agg_meta::rewrite_sort_metadata(&mut rewritten, || {
             let (base, whole) = resolve_view(storage, db, from, sub.clone()).ok()?;
-            crate::explain::pipeline_canonical(&base, &whole).sort
+            crate::agg_meta::query_sort(&base, &whole)
         });
         // mongod plans the sub-pipeline as a query of its own, so it has its
         // own pushdown into SBE (measured 8.2.11: `$mod` by zero in a
@@ -8909,6 +9020,9 @@ fn reduce_raw_prefix(
                 Bson::Int64(n) if *n > 0 => bytes.truncate(*n as usize),
                 _ => break,
             },
+            // The fields it reads are in the memory an explain reports of a
+            // later sort (measured 8.2.11, 2026-12-29): the stage counts them.
+            "$match" if secantus_core::memlimit::capturing() => break,
             "$match" => {
                 let Some(filter) = arg.as_document() else {
                     break;

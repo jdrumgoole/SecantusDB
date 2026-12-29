@@ -2753,6 +2753,9 @@ fn run_group(
             // The `$first` of a whole field holds the `Value` the document
             // kept it in, which shares its storage (RM-1100).
             let shared = match (&input_stores, began, c.op, c.arg.as_str()) {
+                (Some(st), true, "$first", _) if crate::docstore::is_root(c.arg) => {
+                    st[at].root_value().0
+                }
                 (Some(st), true, "$first", Some(f)) if !f.contains('.') => {
                     f.strip_prefix('$').map_or(0, |f| st[at].held_extra(f))
                 }
@@ -2967,8 +2970,12 @@ fn shared_metadata(
                 .iter()
                 .filter(|c| c.op == "$first")
                 .filter_map(|c| {
-                    let field = c.arg.as_str()?.strip_prefix('$')?;
                     let st = stores.get(at)?;
+                    if crate::docstore::is_root(c.arg) {
+                        let (held, root) = st.root_value();
+                        return Some((c.field.to_string(), held, Some(root), None));
+                    }
+                    let field = c.arg.as_str()?.strip_prefix('$')?;
                     let held = st.held_extra(field);
                     (!field.contains('.') && held > 0 && st.shared_value(field).is_some())
                         .then(|| (c.field.to_string(), held, st.shared_value(field), None))

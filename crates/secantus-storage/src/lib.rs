@@ -2894,6 +2894,8 @@ struct IndexDesc {
     sparse: bool,
     /// Hidden from the query planner; maintained like any other index.
     hidden: bool,
+    /// The catalog flags it multikey already.
+    multikey: bool,
     /// The collation the entries are keyed by (see [`COLLATION_KEYS`]). Such
     /// an index enforces uniqueness by the collation and is passed over by
     /// the planner, whose bounds are plain value keys.
@@ -3070,10 +3072,14 @@ impl IndexDesc {
     /// document holds an array under it (its own entries say where).
     fn multikey_paths_of(&self, doc: &Document) -> (bool, Vec<Vec<String>>) {
         let mut paths: Vec<Vec<String>> = vec![Vec::new(); self.key_spec.len()];
-        if self.text.is_some() || self.vector.is_some() {
-            // A text index is multikey from its creation on, with no paths;
-            // a vector index never is.
+        if self.vector.is_some() {
             return (false, paths);
+        }
+        if let Some(text) = &self.text {
+            // A text index is once a document has two terms, with no paths
+            // (measured 8.2.11, 2026-12-29).
+            let makes = !self.multikey && text.keys(doc).is_ok_and(|keys| keys.len() > 1);
+            return (makes, paths);
         }
         if let Some(g) = &self.geo_2d {
             // Several locations make the index multikey; the trailing fields
@@ -4943,6 +4949,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         key_spec,
         sparse: secantus_core::index_keys::spec_flag(opts, "sparse"),
         hidden: opts.get_bool("hidden").unwrap_or(false),
+        multikey: opts.get_bool("multikey").unwrap_or(false),
         collation: index_key_collation(opts),
         unique: opts.get_bool("unique").unwrap_or(false),
         prepare_unique: opts.get_bool("prepareUnique").unwrap_or(false),
@@ -6850,6 +6857,8 @@ pub struct Storage {
     vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
     /// Held by whoever builds a search index's graphs.
     search_build: Mutex<()>,
+    /// The search index it is building the graph of.
+    search_building: Mutex<Option<String>>,
     /// Some graph of a search index may not be built.
     search_unbuilt: AtomicBool,
     /// The entries of each search graph that have died since its last
@@ -10169,6 +10178,7 @@ impl Storage {
             index_names: Mutex::new(None),
             vector_states: Mutex::default(),
             search_build: Mutex::default(),
+            search_building: Mutex::default(),
             search_unbuilt: AtomicBool::new(!unbuilt_graphs.is_empty()),
             search_dead: Mutex::default(),
             snapshots: Arc::default(),
@@ -19963,9 +19973,7 @@ impl Storage {
             }
             out
         } else if let Some(text) = TextSpec::parse(key_spec, options) {
-            // mongod's catalog calls a text index multikey from its creation
-            // on, with no paths.
-            stored_options.insert("multikey", Bson::Boolean(true));
+            let mut multikey = false;
             let desc = index_desc_from(name.to_string(), key_spec.clone(), stored_options);
             let shape = desc.shape();
             let mut out: Vec<EntryKey> = Vec::new();
@@ -19982,7 +19990,9 @@ impl Storage {
                 if let Some((code, why)) = text.problem(&d) {
                     return Err(scan_stopped(scanned, code, &why));
                 }
-                for (kb, values) in desc.key_values(&d, desc.sparse)? {
+                let keys = desc.key_values(&d, desc.sparse)?;
+                multikey |= keys.len() > 1;
+                for (kb, values) in keys {
                     if desc.unique && !seen.insert(kb.clone()) {
                         return Err(StorageError::DuplicateKey(Box::new(
                             UniqueConflict::new(
@@ -19998,6 +20008,9 @@ impl Storage {
                     }
                     out.push(shape.entry(&values, &rid)?);
                 }
+            }
+            if multikey {
+                stored_options.insert("multikey", Bson::Boolean(true));
             }
             out
         } else {
@@ -21740,7 +21753,9 @@ impl Storage {
                     Bson::Array(parts.iter().cloned().map(Bson::String).collect()),
                 );
             }
-            opts.insert(MULTIKEY_PATHS, recorded);
+            if desc.text.is_none() {
+                opts.insert(MULTIKEY_PATHS, recorded);
+            }
             payload.insert("options", Bson::Document(opts));
             let blob = encode_doc(&payload)?;
             let wcur = session.open_cursor(IDX_TABLE, None)?;
@@ -22768,6 +22783,7 @@ impl Storage {
                 name: ID_INDEX_NAME.to_string(),
                 key_spec: bson::doc! {"_id": 1},
                 sparse: false,
+                multikey: false,
                 hidden: false,
                 collation: Some(collation),
                 unique: false,
@@ -25376,8 +25392,7 @@ impl Storage {
             && key_spec
                 .values()
                 .all(|kind| matches!(kind.as_str(), Some("2d" | "2dsphere")));
-        // A text index is flagged multikey from its creation on, and mongod
-        // records no paths for it.
+        // mongod records no paths for a text index.
         let recorded = geo_alone
             || secantus_core::fts::is_text_key(key_spec)
             || row_opts

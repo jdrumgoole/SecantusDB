@@ -64,12 +64,24 @@ const EMPTY_BSON: usize = 5;
 
 /// Whether a top-level field is one of the hidden fields the server carries
 /// a document's metadata in (`__secantus_meta_score`, `..._sortKey`, ...).
-fn is_metadata(name: &str) -> bool {
+pub(crate) fn is_metadata(name: &str) -> bool {
     name.starts_with("__secantus_meta_")
 }
 
 fn align(n: usize) -> usize {
     n.div_ceil(8) * 8
+}
+
+/// Whether `expr` is the document itself: `$$ROOT`, or that less a hidden
+/// field that stands for its metadata.
+pub(crate) fn is_root(expr: &Bson) -> bool {
+    match expr {
+        Bson::String(p) => p == "$$ROOT" || p == "$$CURRENT",
+        Bson::Document(d) if d.len() == 1 => d.get_document("$unsetField").is_ok_and(|spec| {
+            spec.get_str("field").is_ok_and(is_metadata) && spec.get("input").is_some_and(is_root)
+        }),
+        _ => false,
+    }
 }
 
 /// What a cached field's value holds beyond its own `Value`.
@@ -238,6 +250,17 @@ impl Stored {
             modified: false,
             value_only: false,
         }
+    }
+
+    /// `doc`, read as BSON. The hidden fields that stand for its metadata are
+    /// none of its bytes.
+    pub fn read_whole(doc: &Document) -> Self {
+        let hidden: usize = doc
+            .iter()
+            .filter(|(name, _)| is_metadata(name))
+            .map(|(name, v)| memlimit::element_len(name, v))
+            .sum();
+        Stored::read(memlimit::bson_len(doc) - hidden)
     }
 
     /// A document built field by field (`MutableDocument()`).
@@ -490,6 +513,23 @@ impl Stored {
         }
     }
 
+    /// This document as the `Value` a `$$ROOT` is. One still as it was read
+    /// counts its BSON and metadata alone, however many of its fields were
+    /// read ([`Stored::value_only`]).
+    fn as_value(&self) -> Rc<RefCell<Stored>> {
+        let mut root = self.clone();
+        root.value_only = !root.modified;
+        Rc::new(RefCell::new(root))
+    }
+
+    /// What this document carries beyond its BSON as the `Value` a `$$ROOT`
+    /// is, and that `Value`.
+    pub fn root_value(&self) -> (usize, SharedValue) {
+        let root = self.as_value();
+        let beyond = root.borrow().approximate() - Stored::read(self.bson).approximate();
+        (beyond, SharedValue(Held::Document(root)))
+    }
+
     /// The `Value` the cached field `name` holds, to be set on another
     /// document ([`Stored::add_shared`]): a copy of it, which shares a
     /// sub-document's storage.
@@ -551,6 +591,7 @@ impl Stored {
 
     fn produced_reading(&self, expr: &Bson, v: &Bson) -> Held {
         match (expr, v) {
+            (p, Bson::Document(_)) if is_root(p) => Held::Document(self.as_value()),
             (Bson::String(p), _) if p.starts_with('$') && !p.starts_with("$$") => self
                 .held_at(&p[1..])
                 .unwrap_or_else(|| Held::Bytes(held(v))),
@@ -735,7 +776,7 @@ fn produced(expr: &Bson, v: &Bson) -> Held {
 /// storage, which the built document then holds (RM-893).
 fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> Held {
     match (expr, v) {
-        (Bson::String(p), Bson::Document(_)) if p == "$$ROOT" || p == "$$CURRENT" => match root {
+        (p, Bson::Document(_)) if is_root(p) => match root {
             Some(r) => Held::Document(Rc::clone(r)),
             None => Held::Bytes(held(v)),
         },
@@ -766,9 +807,7 @@ fn produced_over(expr: &Bson, v: &Bson, root: Option<&Rc<RefCell<Stored>>>) -> H
             };
             for arg in args {
                 let from = match (arg, root) {
-                    (Bson::String(p), Some(r)) if p == "$$ROOT" || p == "$$CURRENT" => {
-                        Some(Rc::clone(r))
-                    }
+                    (p, Some(r)) if is_root(p) => Some(Rc::clone(r)),
                     (Bson::String(p), Some(r)) if p.starts_with('$') && !p.starts_with("$$") => {
                         r.borrow().shared(&p[1..])
                     }
@@ -1002,7 +1041,9 @@ impl Inclusion {
             } else {
                 return None;
             };
-            root.insert(key, expr);
+            if !is_metadata(key) {
+                root.insert(key, expr);
+            }
             included = true;
         }
         if !included && id != Some(true) {
@@ -1061,7 +1102,7 @@ impl Inclusion {
     /// computed one (measured 8.2.11).
     pub fn apply(&self, input: &Document, s: &Stored, out: &Document, vars: &Vars) -> Stored {
         let mut built = if !self.computed() && !s.modified() {
-            Stored::read(memlimit::bson_len(out))
+            Stored::read_whole(out)
         } else {
             // Copying a field caches it in the input (the field iterator's
             // `constructInCache`), and what the computed fields read is

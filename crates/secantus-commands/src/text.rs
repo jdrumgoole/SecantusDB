@@ -141,9 +141,11 @@ pub(crate) fn bind(
     else {
         return Ok(filter.clone());
     };
+    let name = spec.get_str("name").unwrap_or_default();
     let index = doc! {
         "mark": mark(),
-        "name": spec.get_str("name").unwrap_or_default(),
+        "name": name,
+        "multikey": storage.index_is_multikey(db, coll, name),
         "key": spec.get_document("key").cloned().unwrap_or_default(),
         "options": spec.clone(),
         "scored": scored,
@@ -355,6 +357,7 @@ pub(crate) struct Access {
     pub key: Document,
     pub unique: bool,
     pub sparse: bool,
+    pub multikey: bool,
     pub partial: Option<Document>,
     /// The key's fields ahead of the text's, each with the predicate that
     /// gives its value.
@@ -456,6 +459,7 @@ pub(crate) fn access(
         name: index.get_str("name").unwrap_or_default().to_string(),
         unique: options.get_bool("unique").unwrap_or(false),
         sparse: secantus_core::index_keys::spec_flag(options, "sparse"),
+        multikey: index.get_bool("multikey").unwrap_or(false),
         partial: options
             .get_document("partialFilterExpression")
             .ok()

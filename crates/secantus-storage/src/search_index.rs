@@ -643,29 +643,43 @@ impl Storage {
     }
 
     /// Build the graphs that are not, one after another; with `only`, those
-    /// of that search index, unless a build is running. `stop` ends it early, and what is left waits
-    /// for the next call.
+    /// of that search index, unless one of another is being built. `stop` ends
+    /// it early, and what is left waits for the next call.
     pub fn build_search_graphs(&self, only: Option<&str>, stop: &Arc<AtomicBool>) -> Result<()> {
-        let _one = match self.search_build.try_lock() {
-            Ok(one) => one,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            // A command does not wait for the build of another index.
-            Err(std::sync::TryLockError::WouldBlock) if only.is_some() => {
+        let _one = loop {
+            match self.search_build.try_lock() {
+                Ok(one) => break one,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            let Some(id) = only else {
+                break self.search_build.lock().unwrap_or_else(|e| e.into_inner());
+            };
+            // A command waits for the background's build of its own index,
+            // not for that of another.
+            let building = self.search_building.lock();
+            let building = building.unwrap_or_else(|e| e.into_inner()).clone();
+            if building.is_some_and(|other| other != id) {
                 self.search_unbuilt.store(true, Ordering::SeqCst);
                 return Ok(());
             }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                self.search_build.lock().unwrap_or_else(|e| e.into_inner())
-            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         };
         if only.is_none() && !self.search_unbuilt.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
         let built = self.build_search_graphs_in(only, stop);
+        self.note_search_build(None);
         if built.is_err() || stop.load(Ordering::SeqCst) {
             self.search_unbuilt.store(true, Ordering::SeqCst);
         }
         built
+    }
+
+    /// The search index whose graph is being built from here on.
+    fn note_search_build(&self, id: Option<&str>) {
+        let building = self.search_building.lock();
+        *building.unwrap_or_else(|e| e.into_inner()) = id.map(str::to_string);
     }
 
     fn build_search_graphs_in(&self, only: Option<&str>, stop: &Arc<AtomicBool>) -> Result<()> {
@@ -692,6 +706,7 @@ impl Storage {
             if stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            self.note_search_build(owner_of(&name).map(|(id, _)| id));
             if let Err(e) = self.build_search_graph((&db, &coll), &name, &index, stop) {
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());

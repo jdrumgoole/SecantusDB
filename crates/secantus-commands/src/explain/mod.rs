@@ -1098,8 +1098,11 @@ fn catalog(
                 Some(_) => Some("_id_".to_string()),
                 None => None,
             });
+        let text_multikey =
+            secantus_core::fts::is_text_key(key) && storage.index_is_multikey(db, coll, &name);
         catalog.push(Arc::new(IndexInfo {
             text: None,
+            text_multikey,
             whole_text: secantus_core::fts::TextSpec::parse(key, spec).map(Arc::new),
             clustered,
             wildcard,
@@ -2986,8 +2989,10 @@ fn pulled_counts(
     let mut demand = limit;
     for j in (from..at).rev() {
         let before = full_before(ctx, j, counts);
-        // Asked for no fewer than it has: it reads everything, to the end.
-        if demand >= counts[j] {
+        // Asked for more than it has: it reads everything, to the end. Asked
+        // for as many, it stops at the last of them (measured 8.2.11,
+        // 2026-12-29).
+        if demand > counts[j] {
             demand = before;
             continue;
         }
@@ -3016,6 +3021,10 @@ fn pulled_counts(
             }
         }
         demand = lo;
+    }
+    if at == 0 {
+        // The limit itself may ask for more than there is.
+        demand = demand.min(full_before(ctx, 0, counts));
     }
     if from == 0 {
         Some(demand)
@@ -6247,7 +6256,11 @@ fn aggregate(
     if let Some(coll) = &target_coll {
         let staged: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
         if crate::hybrid::mentions_hybrid(&staged) && !crate::views::is_view(storage, &db, coll) {
-            pipeline = crate::hybrid::prepare_for_explain(staged, Some(coll))?
+            let vars = inner
+                .get_document("let")
+                .map(|d| d.keys().cloned().collect());
+            let vars: Vec<String> = vars.unwrap_or_default();
+            pipeline = crate::hybrid::prepare_for_explain(staged, Some(coll), Some(&vars))?
                 .into_iter()
                 .filter_map(|s| match s {
                     Bson::Document(d) => Some(d),
@@ -6396,8 +6409,15 @@ fn own_source_reply(
             if let (Ok(spec), Bson::String(coll)) =
                 (source.get_document(crate::vector_pipeline::STAGE), target)
             {
-                after = crate::vector_pipeline::without_own_sorts(&after).to_vec();
-                head = crate::vector_pipeline::explained(ctx.storage()?, &db, coll, spec, &after)?;
+                // The pipeline a `$unionWith` has run is listed as it was
+                // given (measured 8.2.11, 2026-12-29).
+                let given = wanted && union::nested();
+                if !given {
+                    after = crate::vector_pipeline::without_own_sorts(&after).to_vec();
+                }
+                after = hybrid::rank_sorts(&after);
+                let behind = if given { &[][..] } else { &after };
+                head = crate::vector_pipeline::explained(ctx.storage()?, &db, coll, spec, behind)?;
             }
             if source.contains_key("$listLocalSessions") {
                 let caller = crate::session::authenticated(ctx);

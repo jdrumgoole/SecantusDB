@@ -1622,6 +1622,7 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: Option<&str>) -> Arc<IndexInfo> 
     Arc::new(IndexInfo {
         text: None,
         whole_text: None,
+        text_multikey: false,
         clustered: None,
         name: index.name.clone(),
         key,
@@ -3621,6 +3622,7 @@ fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static 
                         prefix: found.prefix.clone(),
                     })),
                     whole_text: None,
+                    text_multikey: found.multikey,
                     clustered: None,
                 }),
                 bounds: Vec::new(),

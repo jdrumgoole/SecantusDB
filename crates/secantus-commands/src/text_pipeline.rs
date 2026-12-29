@@ -159,7 +159,7 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
         }
         match (name.as_str(), &mut spec) {
             ("$sort", Bson::Document(by)) => *by = crate::text::sort_by_score(by).0,
-            ("$setWindowFields", Bson::Document(window)) => {
+            ("$setWindowFields" | "$fill", Bson::Document(window)) => {
                 for (part, value) in window.iter_mut() {
                     match value {
                         Bson::Document(by) if part == "sortBy" => {

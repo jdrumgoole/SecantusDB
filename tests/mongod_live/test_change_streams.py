@@ -187,3 +187,70 @@ def test_split_large_event_matches_mongod(rust_mongo: Any, mongod_rs: Any) -> No
     # Not vacuous: the reference did split the second event.
     assert any(e["splitEvent"] for e in theirs), theirs
     same(_split(rust_mongo), theirs)
+
+
+BAD: dict[str, dict[str, Any]] = {
+    "group": {"$group": {"_id": 1}},
+    "collStats": {"$collStats": {}},
+    "indexStats": {"$indexStats": {}},
+    "planCacheStats": {"$planCacheStats": {}},
+    "listSearchIndexes": {"$listSearchIndexes": {}},
+    "documents": {"$documents": []},
+    "text": {"$match": {"$text": {"$search": "a"}}},
+    "geoNear": {"$geoNear": {}},
+}
+
+
+@pytest.mark.parametrize("name", BAD)
+def test_a_stage_no_stream_runs(name: str, rust_mongo: Any, mongod_rs: Any) -> None:
+    """A stage that is not permitted is refused before one that stands in the
+    wrong place, wherever it is."""
+    from tests.mongod_live.conftest import mongo_answer
+
+    stream, stage = {"$changeStream": {}}, BAD[name]
+    for pipeline in (
+        [stream, stage],
+        [stream, {"$match": {"a": 1}}, stage],
+        [stream, BAD["group"], stage],
+        [stream, stage, BAD["group"]],
+        [stream, stream, stage],
+        [stream, stage, stream],
+    ):
+        command = {"aggregate": "c", "pipeline": pipeline, "cursor": {}}
+        answers = [
+            mongo_answer(lambda c=client, p=command: c["live_cs_bad"].command(p)["ok"])
+            for client in (rust_mongo, mongod_rs)
+        ]
+        same(*answers)
+
+
+STAGES: dict[str, list[dict[str, Any]]] = {
+    "score": [
+        {"$score": {"score": {"$add": ["$fullDocument.n", 1]}}},
+        {"$addFields": {"s": {"$meta": "score"}}},
+    ],
+    # Each fails on the insert's document, which ends the stream.
+    "divide": [{"$addFields": {"x": {"$divide": [1, "$fullDocument.n"]}}}],
+    "match": [{"$match": {"$expr": {"$eq": [{"$divide": [1, "$fullDocument.n"]}, 1]}}}],
+    "failing score": [{"$score": {"score": {"$divide": [1, "$fullDocument.n"]}}}],
+    "redact": [{"$redact": "$fullDocument.n"}],
+    "abs": [{"$project": {"q": {"$abs": "$operationType"}}}],
+}
+
+
+@pytest.mark.parametrize("name", STAGES)
+def test_what_a_stage_makes_of_an_event(name: str, rust_mongo: Any, mongod_rs: Any) -> None:
+    from tests.mongod_live.conftest import mongo_answer
+
+    def read(client: Any) -> Any:
+        db = _fresh(client, "live_cs_stage")
+        db.create_collection("c")
+        with db.c.watch(STAGES[name], max_await_time_ms=200) as stream:
+            db.c.insert_one({"_id": 1, "n": 0})
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                if (event := stream.try_next()) is not None:
+                    return {k: v for k, v in event.items() if k not in _PER_SERVER}
+        return None
+
+    same(*(mongo_answer(lambda c=client: read(c)) for client in (rust_mongo, mongod_rs)))

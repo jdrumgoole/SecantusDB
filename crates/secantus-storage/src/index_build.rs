@@ -146,6 +146,10 @@ impl BuildIndex {
     /// `d` makes the index multikey: flag it, and add the array components
     /// on its key paths to what the catalog will record.
     fn note_multikey(&self, d: &Document) {
+        if self.desc.text.is_some() && self.multikey.load(Ordering::Relaxed) {
+            // It records no paths: there is nothing more to learn.
+            return;
+        }
         let (makes, doc_paths) = self.desc.multikey_paths_of(d);
         if !makes {
             return;
@@ -945,7 +949,9 @@ impl Storage {
                         let mut stored = ix.stored.clone();
                         if ix.multikey.load(Ordering::Relaxed) {
                             stored.insert("multikey", Bson::Boolean(true));
-                            stored.insert(crate::MULTIKEY_PATHS, ix.recorded_paths());
+                            if ix.desc.text.is_none() {
+                                stored.insert(crate::MULTIKEY_PATHS, ix.recorded_paths());
+                            }
                         }
                         let mut payload = Document::new();
                         payload.insert("key", Bson::Document(ix.key.clone()));
@@ -1915,10 +1921,10 @@ impl Storage {
     }
 }
 
-/// A geo or text index's catalog options as the one-step build records them:
-/// always multikey, and a `2dsphere` index's format version.
+/// A geo index's catalog options as the one-step build records them: always
+/// multikey, and a `2dsphere` index's format version.
 fn with_geo_options(mut stored: Document, key: &Document, options: &Document) -> Document {
-    if parse_geo_2d(key, options).is_some() || secantus_core::fts::is_text_key(key) {
+    if parse_geo_2d(key, options).is_some() {
         stored.insert("multikey", Bson::Boolean(true));
     }
     if parse_geo_sphere(key, options).is_some() {
