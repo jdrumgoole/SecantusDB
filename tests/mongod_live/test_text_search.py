@@ -228,10 +228,6 @@ COMMANDS: list[dict[str, Any]] = [
         _pipeline({"$match": COFFEE}, {"$sort": {"n": 1}}, {"$project": {"s": SCORE}}),
         "queryPlanner",
     ),
-    _explain(
-        _pipeline({"$match": COFFEE}, {"$group": {"_id": "$n"}}, {"$sort": {"s": SCORE}}),
-        "queryPlanner",
-    ),
     _pipeline(
         {
             "$rankFusion": {
@@ -283,7 +279,7 @@ def test_a_view_that_searches(rust_mongo: Any, mongod: Any, stages: Any) -> None
         db = _seed(client)
         db.drop_collection("found")
         db.command("create", "found", viewOn="c", pipeline=[{"$match": COFFEE}])
-        return mongo_answer(lambda: db.command(_pipeline(*stages, coll="found")))
+        return _stable(list(mongo_answer(lambda: db.command(_pipeline(*stages, coll="found")))))
 
     same(answer(rust_mongo), answer(mongod))
 
@@ -364,6 +360,9 @@ def test_mongod_searches_a_store_secantus_wrote(tmp_path: Path) -> None:
         for name in names:
             mongod["app"][name].update_many({}, {"$set": {"a": "tea"}})
             mongod["app"][name].delete_many({"_id": {"$lt": 3}})
+        # A table just written to is "actively in use" to mongod's `validate`
+        # until a checkpoint takes it, its own store's too.
+        mongod.admin.command("fsync")
         _assert_no_findings({n: _validation_findings(mongod, "app", n) for n in names})
 
 

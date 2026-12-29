@@ -31,8 +31,19 @@ fn put(st: &Storage, d: Document) {
         .unwrap();
 }
 
-fn text_index(st: &Storage, key: Document) {
-    st.create_index("app", "c", "t", &key, &doc! {}).unwrap();
+/// The key and options the catalog keeps for a text index over `a`, which
+/// the command layer hands the store.
+fn over_a(version: i32) -> (Document, Document) {
+    (
+        doc! {"_fts": "text", "_ftsx": 1},
+        doc! {"weights": {"a": 1}, "default_language": "english",
+        "language_override": "language", "textIndexVersion": version},
+    )
+}
+
+fn text_index(st: &Storage) {
+    let (key, options) = over_a(3);
+    st.create_index("app", "c", "t", &key, &options).unwrap();
 }
 
 fn entries(st: &Storage) -> usize {
@@ -90,11 +101,11 @@ fn an_index_over_documents_holds_what_one_kept_by_writes_does() {
         let mut out = Vec::new();
         with_db(|st| {
             if before {
-                text_index(st, doc! {"a": "text"});
+                text_index(st);
             }
             docs().into_iter().for_each(|d| put(st, d));
             if !before {
-                text_index(st, doc! {"a": "text"});
+                text_index(st);
             }
             assert_consistent(st);
             out = st.index_entries("app", "c", "t").unwrap();
@@ -109,7 +120,7 @@ fn an_index_over_documents_holds_what_one_kept_by_writes_does() {
 #[test]
 fn updates_and_deletes_move_the_entries() {
     with_db(|st| {
-        text_index(st, doc! {"a": "text"});
+        text_index(st);
         put(st, doc! {"_id": 1, "a": "coffee shop"});
         put(st, doc! {"_id": 2, "a": "tea shop"});
         assert_eq!(entries(st), 4);
@@ -142,7 +153,7 @@ fn updates_and_deletes_move_the_entries() {
 #[test]
 fn a_search_adds_the_scores_of_its_terms() {
     with_db(|st| {
-        text_index(st, doc! {"a": "text"});
+        text_index(st);
         put(st, doc! {"_id": 1, "a": "coffee shop"});
         put(st, doc! {"_id": 2, "a": "tea shop"});
         put(st, doc! {"_id": 3, "a": "milk"});
@@ -155,13 +166,14 @@ fn a_search_adds_the_scores_of_its_terms() {
 #[test]
 fn a_search_reads_the_running_transactions_writes() {
     with_db(|st| {
-        text_index(st, doc! {"a": "text"});
+        text_index(st);
         put(st, doc! {"_id": 1, "a": "coffee"});
         let mut txn = st.begin_user_transaction().unwrap();
         st.with_user_transaction(&mut txn, || {
             put(st, doc! {"_id": 2, "a": "coffee"});
             assert_eq!(found(st, &["coffe"]), vec![(1, 1.0), (2, 1.0)]);
-        });
+        })
+        .unwrap();
         st.rollback_user_transaction(&mut txn).unwrap();
         assert_eq!(found(st, &["coffe"]), vec![(1, 1.0)]);
         assert_consistent(st);
@@ -172,7 +184,9 @@ fn a_search_reads_the_running_transactions_writes() {
 fn a_text_index_is_kept_across_a_restart_and_dropped_with_its_entries() {
     let home = temp_home();
     let st = Storage::open(home.to_str().unwrap()).unwrap();
-    text_index(&st, doc! {"n": 1, "a": "text", "m": -1});
+    let key = doc! {"n": 1, "_fts": "text", "_ftsx": 1, "m": -1};
+    st.create_index("app", "c", "t", &key, &over_a(3).1)
+        .unwrap();
     put(&st, doc! {"_id": 1, "a": "coffee", "n": 1, "m": 2});
     drop(st);
     let st = Storage::open(home.to_str().unwrap()).unwrap();
@@ -190,14 +204,9 @@ fn a_text_index_is_kept_across_a_restart_and_dropped_with_its_entries() {
 fn versions_1_and_2_are_refused_by_name() {
     with_db(|st| {
         for version in [1, 2] {
+            let (key, options) = over_a(version);
             let refused = st
-                .create_index(
-                    "app",
-                    "c",
-                    "t",
-                    &doc! {"a": "text"},
-                    &doc! {"textIndexVersion": version},
-                )
+                .create_index("app", "c", "t", &key, &options)
                 .unwrap_err();
             assert!(
                 matches!(&refused, StorageError::CreateIndexUnsupported(m)

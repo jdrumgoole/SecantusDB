@@ -1034,6 +1034,7 @@ dependencies = [
  "fancy-regex",
  "geo",
  "libc",
+ "md-5",
  "rand",
  "regex",
  "regex-automata",

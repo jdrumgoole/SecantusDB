@@ -7,7 +7,7 @@ exclusions, orders by relevance with `{$meta: "textScore"}`, and runs in every
 command that takes a filter.
 
 The index is `mongod`'s own, on disk too: a store with a text index opens in
-either server. Nothing else to install or run beside the database.
+either server.
 
 #### Added
 
@@ -41,3 +41,7 @@ either server. Nothing else to install or run beside the database.
   `$group` runs, ordering by a value no document has.
 - The profile entry of an `update` or `findAndModify` that sorts says
   `hasSortStage`, and a `findAndModify` with `fields` lists its stages.
+- `explain` of a plan over an `$or` or a multikey index: adjoining bounds are
+  printed as one, `alreadyHasObj` counts the documents a `FETCH` was handed
+  already read, a `$not` branch is planned in `mongod`'s order, and a
+  predicate a covered index scan checks is shown on the `IXSCAN`.
