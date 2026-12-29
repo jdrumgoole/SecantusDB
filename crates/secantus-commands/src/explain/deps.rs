@@ -171,7 +171,25 @@ pub(crate) fn projection(rest: &[Document]) -> Option<Document> {
 /// when it needs only some fields, the query projects those and the
 /// exclusion stays in the pipeline (measured 8.2.11, 2026-11-30, RM-827).
 /// `None`: `after` has a stage whose reads are not modelled.
+///
+/// A `$sample` behind stages that keep each document moves ahead of them and
+/// of the exclusion, which stays behind it (measured 8.2.11, 2026-12-29).
 pub(crate) fn takes_exclusion(after: &[Document]) -> Option<bool> {
+    let keeps = |stage: &&Document| {
+        stage.keys().next().is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "$lookup" | "$addFields" | "$set" | "$project" | "$unset"
+            )
+        })
+    };
+    if after
+        .iter()
+        .find(|stage| !keeps(stage))
+        .is_some_and(|stage| stage.contains_key("$sample"))
+    {
+        return Some(false);
+    }
     match reads(after) {
         Reads::Fields(_) => Some(false),
         Reads::Whole => Some(true),
@@ -667,7 +685,8 @@ mod tests {
         ] {
             assert_eq!(after(stage.clone()), Some(false), "{stage}");
         }
-        assert_eq!(after(doc! { "$sample": { "size": 1 } }), None);
+        // A `$sample` behind the join goes ahead of the exclusion.
+        assert_eq!(after(doc! { "$sample": { "size": 1 } }), Some(false));
     }
 
     /// A `$lookup` with a `pipeline` reads only its `let` and `localField`

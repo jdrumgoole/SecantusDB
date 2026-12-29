@@ -209,7 +209,7 @@ pub(crate) fn union(mut list: Vec<Interval>) -> Vec<Interval> {
         if let Some(last) = out.last_mut() {
             let touch = match cmp(&i.lo, &last.hi) {
                 Ordering::Less => true,
-                Ordering::Equal => i.lo_incl && last.hi_incl,
+                Ordering::Equal => i.lo_incl || last.hi_incl,
                 Ordering::Greater => false,
             };
             if touch {

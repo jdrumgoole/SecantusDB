@@ -2487,7 +2487,7 @@ fn or_access_as(
     };
     // Per index, in catalog order: the single-predicate branches reading it,
     // each its scan, whether its bounds decide it, and the branch.
-    type Branch = (IxScan, bool, Document);
+    type Branch = (IxScan, Tight, Document);
     let mut shared: Vec<(usize, Vec<Branch>)> = Vec::new();
     let mut own = Vec::new();
     let mut rechecked: Vec<bool> = outer.iter().map(|c| c.contains_key("$or")).collect();
@@ -2817,7 +2817,11 @@ fn or_access_as(
                         .skip(1)
                         .all(|l| l.len() == 1 && l[0].is_all()) =>
             {
-                let exact = access.fetch_filter.is_none() && ix.filter.is_none();
+                let exact = match (&access.fetch_filter, &ix.filter) {
+                    (Some(_), _) => Tight::FetchFilter,
+                    (None, Some(_)) => Tight::IndexFilter,
+                    (None, None) => Tight::Exact,
+                };
                 match shared.iter_mut().find(|(i, _)| *i == at) {
                     Some((_, list)) => list.push((ix, exact, doc.clone())),
                     None => shared.push((at, vec![(ix, exact, doc.clone())])),
@@ -2840,12 +2844,9 @@ fn or_access_as(
         .into_iter()
         .map(|(at, mut list)| {
             list.sort_by(|(_, _, a), (_, _, b)| secantus_core::residual_cmp(a, b));
-            let inexact: Vec<Bson> = list
-                .iter()
-                .filter(|(_, exact, _)| !exact)
-                .map(|(_, _, doc)| Bson::Document(doc.clone()))
-                .collect();
-            let filter = (!inexact.is_empty()).then(|| {
+            let loose = |tight: Tight| list.iter().any(|(_, t, _)| *t == tight);
+            let fetch = loose(Tight::FetchFilter);
+            let mut filter = (fetch || loose(Tight::IndexFilter)).then(|| {
                 let all: Vec<Bson> = list
                     .iter()
                     .map(|(_, _, doc)| Bson::Document(doc.clone()))
@@ -2866,7 +2867,10 @@ fn or_access_as(
                 joined.extend(other.bounds[0].iter().cloned());
                 scan.bounds[0] = union(joined);
             }
-            scan.filter = None;
+            // Rechecked on the keys where they answer every branch
+            // (measured 8.2.11, 2026-12-29: `{$or: [{m: 1}, {m: {$type:
+            // "string"}}]}` filters its IXSCAN).
+            scan.filter = if fetch { None } else { filter.take() };
             (at, (Node::IxScan(scan), filter))
         })
         .collect();
@@ -3027,8 +3031,24 @@ fn tag_cmp(a: &TagNode, b: &TagNode) -> std::cmp::Ordering {
 /// c: {$lt: 0}}], b: 2}` over `b_1` reads the third branch first, the
 /// first second, and so collapses no two scans).
 fn branch_tag(own: &[Document], pushed: &[Document], indexes: &[(usize, &IndexInfo)]) -> TagNode {
-    let leaf = |c: &Document| {
+    fn leaf(c: &Document, indexes: &[(usize, &IndexInfo)]) -> TagNode {
         let (kind, path, _) = secantus_core::clause_rank(c);
+        // A `$not` is a node of its own over the predicate the index is
+        // assigned to: no path, and its child's index at position 0
+        // (`tagForSort`; measured 8.2.11, 2026-12-29: `{$or: [{q: 1, m:
+        // {$ne: 2}}, {q: 1, m: {$gt: 5}}]}` over `q_1_m_1` reads the `$ne`'s
+        // branch first).
+        if let Some((_, Bson::Document(pred))) = c.iter().next() {
+            if let (1, Some(inner)) = (pred.len(), pred.get("$not")) {
+                let under = leaf(&doc! { path: inner.clone() }, indexes);
+                return TagNode {
+                    tag: under.tag.map(|(at, _)| (at, 0)),
+                    path: String::new(),
+                    kind,
+                    children: vec![under],
+                };
+            }
+        }
         let searches = c.contains_key("$text");
         let tag = indexes.iter().find_map(|(at, ix)| {
             ix.fields()
@@ -3042,8 +3062,8 @@ fn branch_tag(own: &[Document], pushed: &[Document], indexes: &[(usize, &IndexIn
             kind,
             children: Vec::new(),
         }
-    };
-    let mut leaves: Vec<TagNode> = own.iter().map(leaf).collect();
+    }
+    let mut leaves: Vec<TagNode> = own.iter().map(|c| leaf(c, indexes)).collect();
     if let ([only], true) = (leaves.as_slice(), pushed.is_empty()) {
         let _ = only;
         return leaves.pop().expect("one leaf");
@@ -3058,7 +3078,7 @@ fn branch_tag(own: &[Document], pushed: &[Document], indexes: &[(usize, &IndexIn
             })
     };
     let own_tag = lowest(&leaves);
-    let pushed_leaves: Vec<TagNode> = pushed.iter().map(leaf).collect();
+    let pushed_leaves: Vec<TagNode> = pushed.iter().map(|c| leaf(c, indexes)).collect();
     let tag = if own.len() == 1 {
         own_tag
             .or_else(|| lowest(&pushed_leaves))
@@ -5123,6 +5143,12 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     };
     let node = match unfetched(wrap(access(&bare, catalog, cluster.as_ref()), &bare)) {
         Node::IxScan(ix) if ix.filter.is_none() && ix.single_range().is_some() => {
+            // The planner returns the plan that counts keys alone
+            // (`turnIxscanIntoCount`): nothing was tried against it
+            // (measured 8.2.11, 2026-12-29).
+            if let Some(trial) = q.trial {
+                trial.ranked.borrow_mut().clear();
+            }
             Node::CountScan(ix)
         }
         other => other,
