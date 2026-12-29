@@ -62,6 +62,12 @@ SPECS: list[Any] = [
         for index in ("i", "_id", "a", "b", "b.a", "b.i", "b.c.d", "b.a.x", "a.k", "a.0")
         for keep in (False, True)
     ),
+    "a\x00ff",
+    "$a\x00ff",
+    {"path": "$a..\x00", "includeArrayIndex": "b\x00ff"},
+    {"path": "$a", "includeArrayIndex": "b\x00ff"},
+    {"path": "$a", "includeArrayIndex": "$b\x00ff"},
+    {"path": "$a\x00", "x": 1},
     {"path": "$a..", "includeArrayIndex": ""},
     {"includeArrayIndex": "b.", "path": "$a."},
     {"includeArrayIndex": "b.", "path": "a"},

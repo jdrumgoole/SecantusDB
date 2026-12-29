@@ -160,7 +160,14 @@ impl Pool {
         if self.size > 0 {
             self.cold_starts.fetch_add(1, Ordering::Relaxed);
         }
-        self.make().await
+        match self.make().await {
+            // It, or the one it is a copy of, was killed: the next need not be.
+            Err(e @ WorkerError::Died) => {
+                log::warn!("{} worker: {e}; starting another", self.engine.name());
+                self.make().await
+            }
+            made => made,
+        }
     }
 
     /// Replace what was taken. Asked for once the wake it was taken for is

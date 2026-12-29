@@ -3567,9 +3567,16 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
             Some(Bson::Array(arr)) => {
                 if arr.is_empty() {
                     if preserve_null {
-                        paths::unset_path(&mut doc, &path);
+                        // The index may be written where the array was, and
+                        // then has its place among the fields.
                         if let Some(idx) = &include_index {
+                            set_nested(&mut doc, &path, Bson::Undefined);
                             set_nested(&mut doc, idx, Bson::Null);
+                        }
+                        if include_index.is_none()
+                            || matches!(nested(&doc, &path), Some(Bson::Undefined))
+                        {
+                            paths::unset_path(&mut doc, &path);
                         }
                         out.push(doc);
                     }

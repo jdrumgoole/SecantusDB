@@ -4343,6 +4343,13 @@ fn validate_unwind(spec: Option<&Bson>) -> Result<(), CommandError> {
             format!("path option to $unwind stage should be prefixed with a '$': {path}"),
         ));
     };
+    if path.contains('\0') {
+        return Err(CommandError::new(
+            16419,
+            "Location16419",
+            "field path must not contain embedded null characters",
+        ));
+    }
     // Both are a `FieldPath`: no name in them is empty or begins with a `$`,
     // so a variable is no path either (measured 8.2.11, 2026-12-29).
     match [Some(field), index]

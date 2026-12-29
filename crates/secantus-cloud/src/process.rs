@@ -51,6 +51,170 @@ impl Process {
 
 #[cfg(target_os = "linux")]
 pub use copied::{adopt_orphans, Copied};
+#[cfg(target_os = "linux")]
+pub use left::end_those_left;
+
+/// The processes a gateway that was killed has left behind.
+#[cfg(target_os = "linux")]
+mod left {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// How long the kernel may take to end a killed process.
+    const ENDS_WITHIN: Duration = Duration::from_secs(30);
+
+    /// Kill every process that runs one of `programs` in a directory below
+    /// `dir`, and wait until it has ended. Returns how many there were.
+    ///
+    /// They would end by themselves, once they are ready to hear that their
+    /// gateway has gone. Until then they write in directories that are to be
+    /// removed, and a worker may still be copying itself.
+    pub fn end_those_left(dir: &Path, programs: &[&Path]) -> io::Result<usize> {
+        // What the kernel says of a directory has no symbolic links.
+        let dir = dir.canonicalize()?;
+        let programs: Vec<_> = programs.iter().filter_map(|p| p.file_name()).collect();
+        let mut ended = 0;
+        loop {
+            let mut found = false;
+            for entry in std::fs::read_dir("/proc")? {
+                let entry = entry?;
+                let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                    continue;
+                };
+                if !is_left(&entry.path(), &dir, &programs) {
+                    continue;
+                }
+                let Some(process) = open(pid)? else {
+                    continue;
+                };
+                // Asked again: from here the number cannot become another's.
+                if is_left(&entry.path(), &dir, &programs) {
+                    end(&process)?;
+                    (found, ended) = (true, ended + 1);
+                }
+            }
+            // One that was killed may have made another before it was.
+            if !found {
+                return Ok(ended);
+            }
+        }
+    }
+
+    fn is_left(process: &Path, dir: &Path, programs: &[&OsStr]) -> bool {
+        // Neither can be read of a process that has ended, or is not ours.
+        let link = |name| std::fs::read_link(process.join(name)).ok();
+        let below = link("cwd").is_some_and(|cwd| cwd != dir && cwd.starts_with(dir));
+        below
+            && link("exe").is_some_and(|exe| {
+                // What it says of a program that has since been replaced.
+                let exe = exe.to_string_lossy();
+                let exe = PathBuf::from(exe.strip_suffix(" (deleted)").unwrap_or(&exe));
+                exe.file_name().is_some_and(|name| programs.contains(&name))
+            })
+    }
+
+    /// `None` if it has ended.
+    fn open(pid: libc::pid_t) -> io::Result<Option<OwnedFd>> {
+        // SAFETY: takes no pointer.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return ended(io::Error::last_os_error()).map(|()| None);
+        }
+        // SAFETY: a new descriptor, which nothing else has.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    fn end(process: &OwnedFd) -> io::Result<()> {
+        let fd = process.as_raw_fd();
+        // SAFETY: `fd` is open; the signal carries nothing.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent != 0 {
+            return ended(io::Error::last_os_error());
+        }
+        let until = Instant::now() + ENDS_WITHIN;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let mut exits = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `exits` outlives the call.
+            match unsafe { libc::poll(&mut exits, 1, left.as_millis() as i32) } {
+                1 => return Ok(()),
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "a worker of the gateway before this one does not end",
+                    ))
+                }
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// No error if there is no such process any more.
+    fn ended(e: io::Error) -> io::Result<()> {
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            _ => Err(e),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::{Child, Command};
+
+        fn sleep(dir: &Path) -> Child {
+            Command::new("sleep")
+                .arg("100")
+                .current_dir(dir)
+                .spawn()
+                .unwrap()
+        }
+
+        #[test]
+        fn only_the_programs_below_the_directory_end() {
+            let home = tempfile::tempdir().unwrap();
+            let run = home.path().join("run");
+            let (own, beside) = (run.join("p1"), home.path().join("running"));
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::create_dir_all(&beside).unwrap();
+            let mut left = [sleep(&own), sleep(&own)];
+            let mut others = [sleep(&run), sleep(&beside)];
+            let program = std::fs::read_link(format!("/proc/{}/exe", left[0].id())).unwrap();
+
+            // Another program in a worker's directory: somebody looking.
+            assert_eq!(end_those_left(&run, &[Path::new("/x/worker")]).unwrap(), 0);
+            assert!(left.iter_mut().all(|c| c.try_wait().unwrap().is_none()));
+
+            assert_eq!(end_those_left(&run, &[&program]).unwrap(), 2);
+            assert!(left.iter_mut().all(|c| c.try_wait().unwrap().is_some()));
+            assert!(others.iter_mut().all(|c| c.try_wait().unwrap().is_none()));
+            for mut other in others {
+                other.kill().unwrap();
+                other.wait().unwrap();
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod copied {

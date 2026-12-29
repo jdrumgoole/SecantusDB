@@ -4,6 +4,7 @@ import ctypes
 import itertools
 import os
 import random
+import signal
 import threading
 import time
 from pathlib import Path
@@ -228,6 +229,23 @@ def test_a_stop_leaves_no_process(start):
         except OSError:
             continue
     assert left == []
+
+
+def test_a_gateway_starts_over_the_workers_of_one_that_was_killed(start):
+    """They write in its directories still, being made ready."""
+    gateway = start("--pool-size", "4")
+    rng = random.Random(7)
+    for _ in range(25):
+        time.sleep(rng.uniform(0, 0.6))
+        assert gateway.stop(signal.SIGKILL) == -signal.SIGKILL
+        gateway.start()
+    database = gateway.create("postgresql")
+    with gateway.pg(database) as connection:
+        assert connection.execute("select 1").fetchone() == (1,)
+    # Nothing of the storage engine's: no worker lost its files.
+    log = gateway.log.read_text()
+    assert "WT_VERB" not in log and "panic" not in log
+    assert "of the gateway before this one ended" in log
 
 
 def exchange(one: Path, other: Path) -> None:
