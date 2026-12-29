@@ -5252,6 +5252,8 @@ pub(crate) const INDEX_CATALOG_ONLY: &[&str] = &[
     "buildSeq",
     "binDataOrder",
     "multikeyPaths",
+    // The PostgreSQL server's, on its UNIQUE timestamp keys.
+    "keyTail",
 ];
 
 fn index_options(spec: &Document) -> Document {

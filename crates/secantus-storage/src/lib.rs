@@ -4282,6 +4282,19 @@ fn index_serves_this_thread(opts: &Document) -> bool {
 /// (`indisready` / `indisvalid` false, RP-1454). Absent means ready.
 pub const INDEX_READY_OPT: &str = "ready";
 
+/// The option naming fields an index's key ends with that its `key` as
+/// `listIndexes` answers it leaves out: the PostgreSQL server keys a UNIQUE
+/// timestamp's microseconds, which are a hidden field of their own.
+pub const KEY_TAIL_OPT: &str = "keyTail";
+
+fn key_tail(options: &Document) -> impl Iterator<Item = &str> {
+    options
+        .get_array(KEY_TAIL_OPT)
+        .into_iter()
+        .flatten()
+        .filter_map(Bson::as_str)
+}
+
 /// Whether an index is ready: built, maintained and usable
 /// ([`INDEX_READY_OPT`]).
 pub fn index_ready(opts: &Document) -> bool {
@@ -18881,6 +18894,17 @@ impl Storage {
         key_spec: &Document,
         options: &Document,
     ) -> Result<bool> {
+        let tailed;
+        let key_spec = if options.contains_key(KEY_TAIL_OPT) {
+            let mut key = key_spec.clone();
+            for f in key_tail(options) {
+                key.insert(f, 1_i32);
+            }
+            tailed = key;
+            &tailed
+        } else {
+            key_spec
+        };
         // One operation (RM-746), as the other DDL.
         let _op = self.ddl_scope();
         // Planner writes made here are released once they are visible.
@@ -19877,7 +19901,10 @@ impl Storage {
         } else {
             vec![id_idx]
         };
-        for (name, key_spec, opts) in self.iter_indexes(session, db, coll)? {
+        for (name, mut key_spec, opts) in self.iter_indexes(session, db, coll)? {
+            for f in key_tail(&opts) {
+                key_spec.remove(f);
+            }
             let mut e = Document::new();
             e.insert("v", 2i32);
             e.insert("key", Bson::Document(key_spec));

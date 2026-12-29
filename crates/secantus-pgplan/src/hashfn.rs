@@ -697,7 +697,7 @@ pub(crate) fn call_collated(
         "hash_range" => range::range_element(ty)
             .ok_or_else(|| Error::Unsupported(format!("hash_range({ty})")))
             .and_then(|(element, _)| {
-                let r = range::from_text(&value_text(&args[0]), ty)?;
+                let r = range::of_value(&value_text(&args[0]), ty)?;
                 range_hash(&r, &element, h)
             }),
         "hash_multirange" => (|| {
@@ -706,7 +706,7 @@ pub(crate) fn call_collated(
             let (element, _) = range::range_element(&member)
                 .ok_or_else(|| Error::Unsupported(format!("hash_multirange({ty})")))?;
             let mut result: u64 = 1;
-            for r in range::multirange_from_text(&value_text(&args[0]), ty)? {
+            for r in range::multirange_of_value(&value_text(&args[0]), ty)? {
                 let rh = range_hash(&r, &element, h)?;
                 result = match h {
                     H::Plain => u64::from(
