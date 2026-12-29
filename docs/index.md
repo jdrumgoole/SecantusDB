@@ -112,7 +112,7 @@ member, sharding and elections on the MongoDB side; streaming replication
 and hot standby on the PostgreSQL side.
 
 Not implemented on the MongoDB server: server-side JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas
-Search, and authentication mechanisms beyond SCRAM and MONGODB-X509 (LDAP,
+Search (`$search`), and authentication mechanisms beyond SCRAM and MONGODB-X509 (LDAP,
 Kerberos, MONGODB-AWS, MONGODB-OIDC).
 
 A feature a server does not implement is refused with the error the real

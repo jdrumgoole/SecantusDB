@@ -444,6 +444,10 @@ pub(crate) fn reads_text_score(rest: &[Bson]) -> bool {
     needs(rest, &crate::text::reads_score)
 }
 
+fn meta(kind: &str) -> Bson {
+    Bson::Document(bson::doc! { "$meta": kind })
+}
+
 /// Whether a stage of `rest` reads what `reads` looks for, ahead of one that
 /// hands on none of it. What a `$redact` reads is not asked for.
 fn needs(rest: &[Bson], reads: &dyn Fn(&Bson) -> bool) -> bool {
@@ -462,16 +466,21 @@ fn needs(rest: &[Bson], reads: &dyn Fn(&Bson) -> bool) -> bool {
                 });
             }
             "$redact" => return false,
-            "$rankFusion" => return true,
+            // Its rank window reads the sort key, and no other metadata; what
+            // it groups hands on none.
+            "$rankFusion" => return reads(&meta("sortKey")),
             // A `$rankFusion` a `$facet`'s pipeline holds is listed here
-            // as the stages it expands into, its rank window among them.
+            // as the stages it expands into.
             "$_secantusFusePrep"
                 if arg
                     .as_document()
                     .is_some_and(|p| p.get_str("kind") == Ok("rank")) =>
             {
-                return true
+                return reads(&meta("sortKey"))
             }
+            // The stages of a `$score` read the one its first sets (measured
+            // 8.2.11, 2026-12-29).
+            "$_secantusScore" if reads(&meta("score")) => return true,
             _ => {}
         }
         if reads(arg) {

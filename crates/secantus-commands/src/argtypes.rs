@@ -3985,7 +3985,8 @@ pub(crate) fn window_stage_field_type_problem(
         _ => return None,
     };
     let actual = match value {
-        Bson::Null => return None,
+        // Null is no field, but for this one (measured 8.2.11, 2026-12-29).
+        Bson::Null if (name, field) != ("$fill", "partitionBy") => return None,
         Bson::Document(_) => "object",
         Bson::String(_) => "string",
         Bson::Array(_) => "array",

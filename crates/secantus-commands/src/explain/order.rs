@@ -3288,6 +3288,7 @@ fn counted_tried(
             wildcard: None,
             text: None,
             whole_text: None,
+            text_multikey: false,
             clustered: None,
         })];
     }

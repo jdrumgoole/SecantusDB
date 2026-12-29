@@ -1552,6 +1552,10 @@ fn expr(v: &Bson, wrap: bool) -> Option<Bson> {
             if op == "$literal" || op == "$const" {
                 return constant(arg, wrap);
             }
+            // The expression it holds (measured 8.2.11, 2026-12-29).
+            if op == "$expr" {
+                return expr(arg, wrap);
+            }
             if NARY.contains(&op) && !(op == "$cond" && arg.as_document().is_some()) {
                 return nary(op, arg);
             }
@@ -2361,6 +2365,8 @@ fn window_stages(
     let mut order = Document::new();
     let computed = match partition {
         None => None,
+        // A constant is no partition (measured 8.2.11, 2026-12-29).
+        Some(Partition::By(by)) if crate::explain::is_no_partition(by) => None,
         Some(Partition::By(Bson::String(path)))
             if path.starts_with('$') && !path.starts_with("$$") =>
         {
@@ -2411,8 +2417,14 @@ fn finish(
         Some(s) => Some(sort_shape(s)?),
         None => None,
     };
-    if let Some(s) = &sort {
-        order.extend(s.clone());
+    // A `$meta` key is named for its place in this sort, the partition ahead
+    // of it (measured 8.2.11, 2026-12-29).
+    for (field, by) in sort.iter().flatten() {
+        let field = match by {
+            Bson::Document(_) => format!("$computed{}", order.len()),
+            _ => field.clone(),
+        };
+        order.insert(field, by.clone());
     }
     let mut internal = Document::new();
     if let Some(p) = partition {
@@ -2810,7 +2822,7 @@ fn valid_field_name(name: &str) -> bool {
 /// order mongod desugars them in), each checked as
 /// `hybrid_scoring_util::isSelectionPipeline` checks it. A pipeline
 /// mongod would refuse, or one using a stage this server cannot run
-/// (`$search`, `$vectorSearch`), has no shape.
+/// (`$search`), has no shape.
 fn fusion_inputs(input: &Document) -> Option<std::collections::BTreeMap<&str, &Vec<Bson>>> {
     let mut out = std::collections::BTreeMap::new();
     let pipelines = input.get_document("pipelines").ok()?;
@@ -2823,7 +2835,7 @@ fn fusion_inputs(input: &Document) -> Option<std::collections::BTreeMap<&str, &V
         if !valid_field_name(name) || stages.is_empty() {
             return None;
         }
-        for stage in stages {
+        for (at, stage) in stages.iter().enumerate() {
             let stage = stage.as_document()?;
             let (op, spec) = stage.iter().next()?;
             let selection = match op.as_str() {
@@ -2838,8 +2850,9 @@ fn fusion_inputs(input: &Document) -> Option<std::collections::BTreeMap<&str, &V
                     let spec = spec.as_document()?;
                     !spec.contains_key("distanceField") && !spec.contains_key("includeLocs")
                 }
+                "$vectorSearch" => at == 0,
                 // A nested hybrid search is refused (10473002, 10473003);
-                // the search stages need mongot.
+                // the other search stages need mongot.
                 _ => false,
             };
             if !selection {
@@ -2881,13 +2894,14 @@ fn has_text(filter: &Document) -> bool {
 
 /// Whether a pipeline's `$match` with `$text` makes it produce a `score`
 /// (`Pipeline::generatesMetadataType(kScore)` over the selection stages
-/// [`fusion_inputs`] admits).
+/// [`fusion_inputs`] admits), as a `$vectorSearch` does.
 fn generates_score(stages: &[Bson]) -> bool {
-    stages.iter().any(|s| {
-        s.as_document()
-            .and_then(|d| d.get_document("$match").ok())
-            .is_some_and(has_text)
-    })
+    first_stage(stages) == Some("$vectorSearch")
+        || stages.iter().any(|s| {
+            s.as_document()
+                .and_then(|d| d.get_document("$match").ok())
+                .is_some_and(has_text)
+        })
 }
 
 /// `hybrid_scoring_util::validateWeights`: each weight a non-negative
@@ -2941,7 +2955,8 @@ fn rank_fusion(db: &str, coll: &str, spec: &Document) -> Option<Vec<Document>> {
         // `rankFusionBsonPipelineValidator`: no `$score`, and ranked -- an
         // implicitly ranked first stage or a `$sort`.
         if has_stage(stages, "$score")
-            || !(first_stage(stages) == Some("$geoNear") || has_stage(stages, "$sort"))
+            || !(matches!(first_stage(stages), Some("$geoNear" | "$vectorSearch"))
+                || has_stage(stages, "$sort"))
         {
             return None;
         }
@@ -3134,13 +3149,14 @@ fn score_fusion(db: &str, coll: &str, spec: &Document) -> Option<Vec<Document>> 
     let mut out = Vec::new();
     for (at, (name, stages)) in inputs.iter().enumerate() {
         // `scoreFusionBsonPipelineValidator`: scored -- a first `$match`
-        // with `$text`, or a `$score`.
+        // with `$text`, a first `$vectorSearch`, or a `$score`.
         let text_first = stages
             .first()
             .and_then(Bson::as_document)
             .and_then(|d| d.get_document("$match").ok())
             .is_some_and(has_text);
-        if !text_first && !has_stage(stages, "$score") {
+        let searched = text_first || first_stage(stages) == Some("$vectorSearch");
+        if !searched && !has_stage(stages, "$score") {
             return None;
         }
         let mut shaped: Vec<Document> = pipeline_shape(db, coll, stages)?
@@ -3558,6 +3574,25 @@ fn stage_shape(db: &str, coll: &str, stage: &Document) -> Option<Vec<Document>> 
         }
         "$merge" => vec![doc! { "$merge": merge(db, coll, spec)? }],
         "$geoNear" => vec![doc! { "$geoNear": geo_near(spec.as_document()?)? }],
+        // Its filter and its index alone (measured 8.2.11, 2026-12-29).
+        "$vectorSearch" => {
+            let spec = spec.as_document()?;
+            let mut out = Document::new();
+            if let Ok(filter) = spec.get_document("filter") {
+                out.insert("filter", filter_shape(filter)?);
+            }
+            if let Ok(index) = spec.get_str("index") {
+                out.insert("index", ident(index));
+            }
+            vec![doc! { "$vectorSearch": out }]
+        }
+        "$listSearchIndexes" => {
+            let mut out = Document::new();
+            for (name, value) in spec.as_document()? {
+                out.insert(name.clone(), ident(value.as_str()?));
+            }
+            vec![doc! { "$listSearchIndexes": out }]
+        }
         "$collStats" => vec![doc! { "$collStats": coll_stats(spec.as_document()?)? }],
         "$changeStream" => vec![doc! { "$changeStream": change_stream(spec.as_document()?)? }],
         "$changeStreamSplitLargeEvent" if spec.as_document()?.is_empty() => {

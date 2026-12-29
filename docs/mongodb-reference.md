@@ -29,7 +29,7 @@ operation and silently does something else.
 | `$where` | 6108304 | `no globalScriptEngine in $where parsing` |
 | `$function` | 31325 | `Unknown expression $function` |
 | `$text` with no text index | 27 `IndexNotFound` | `text index required for $text query` |
-| `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` | 31082 | `...requires additional configuration. Please connect to Atlas...` |
+| `$search`, `$searchMeta` | 31082 | `...requires additional configuration. Please connect to Atlas...` |
 
 ## Not supported
 
@@ -37,7 +37,7 @@ operation and silently does something else.
 | --- | --- | --- |
 | Topology | Replica sets of more than one member, sharding, elections | Single-node by design. The server answers `hello` as the primary of a one-member replica set named `secantus`, so change streams and transactions work. |
 | JavaScript | `$where`, `$function`, `$accumulator`, `mapReduce` with JS functions | There is no JavaScript engine; the server answers as `mongod --noscripting` does. |
-| Atlas | `$search`, `$searchMeta`, `$vectorSearch`, search indexes | Atlas services, as on a self-managed `mongod`. |
+| Atlas Search | `$search`, `$searchMeta`, search indexes of the type `search` | Atlas services, as on a self-managed `mongod`. |
 | Sharding stages | `$shardedDataDistribution`, `$listClusterCatalog` | No cluster. |
 | Authentication | LDAP, Kerberos (GSSAPI), `MONGODB-AWS`, `MONGODB-OIDC`, keyfile cluster auth | SCRAM-SHA-256, SCRAM-SHA-1 and `MONGODB-X509` are supported. |
 | Encryption | Queryable Encryption (`encryptedFields` on `create`) | Not implemented: `create` refuses the field (40415). |
@@ -58,7 +58,7 @@ The 126 commands `listCommands` reports.
 | Server administration | `shutdown`, `fsync`, `fsyncUnlock`, `logRotate`, `rotateCertificates`, `profile`, `killOp`, `dropConnections`, `releaseMemory`, `setParameter`, `getParameter`, `setClusterParameter`, `getClusterParameter`, `setDefaultRWConcern`, `getDefaultRWConcern`, `setFeatureCompatibilityVersion`, `setUserWriteBlockMode`, `dbCheck`, `applyOps`, `appendOplogNote` |
 | Query plans and settings | `planCacheClear`, `planCacheSetFilter`, `planCacheListFilters`, `planCacheClearFilters`, `setQuerySettings`, `removeQuerySettings` |
 | Replica-set commands (of the one-member set) | `replSetGetStatus`, `replSetGetConfig`, `replSetInitiate`, `replSetReconfig`, `replSetResizeOplog`, `replSetStepDown`, `replSetFreeze`, `replSetMaintenance`, `replSetGetRBID` |
-| Search indexes (answer as a `mongod` without Atlas) | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex`, `listSearchIndexes` |
+| Search indexes, of the type `vectorSearch` | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex`, `listSearchIndexes` |
 | SecantusDB's own | `secantusAdmin.backupArchive`, `secantusAdmin.restoreArchive`, `secantusAdmin.archiveBaseSnapshot`, `secantusAdmin.pruneOplog`, `secantusAdmin.pruneTtl` (see [Backup and recovery](recovery.md)) |
 
 ## Query operators
@@ -96,11 +96,12 @@ The 126 commands `listCommands` reports.
 | Joins and unions | `$lookup`, `$graphLookup`, `$unionWith` |
 | Window and gaps | `$setWindowFields`, `$densify` (numeric and date fields), `$fill` |
 | Output | `$out`, `$merge` |
+| Search | `$vectorSearch`, `$listSearchIndexes` |
 | Geospatial | `$geoNear` |
 | Sources | `$documents`, `$collStats`, `$indexStats`, `$planCacheStats`, `$listCatalog`, `$currentOp`, `$listSessions`, `$listLocalSessions`, `$listSampledQueries`, `$querySettings`, `$queryStats` |
 | Change streams | `$changeStream`, `$changeStreamSplitLargeEvent` (see [Change streams](change-streams.md)) |
 | Ranking (new in 8.2) | `$rankFusion`, `$scoreFusion`, `$score` |
-| Refused | `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` (31082); `$shardedDataDistribution`, `$listClusterCatalog` (40324) |
+| Refused | `$search`, `$searchMeta` (31082); `$shardedDataDistribution`, `$listClusterCatalog` (40324) |
 
 ## `$group` accumulators
 

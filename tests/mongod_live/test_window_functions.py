@@ -49,6 +49,13 @@ def _swf(output: dict, *, sort: dict | None = None, partition: bool = True) -> l
 
 
 CASES: dict[str, list] = {
+    **{
+        f"fill, a null {field}": [
+            {"$fill": {"sortBy": {"t": 1}, "output": {"y": {"method": "locf"}}, field: None}},
+            {"$sort": {"_id": 1}},
+        ]
+        for field in ("partitionBy", "partitionByFields", "sortBy", "output")
+    },
     "sum running": _swf({"r": {"$sum": "$x", "window": _DOCS}}),
     "sum sliding": _swf({"r": {"$sum": "$x", "window": _SLIDE}}),
     "avg sliding": _swf({"r": {"$avg": "$x", "window": _SLIDE}}),

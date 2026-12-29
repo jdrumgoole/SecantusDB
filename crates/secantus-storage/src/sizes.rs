@@ -77,6 +77,10 @@ pub(crate) const PRIVATE_CFG: &str = "key_format=u,value_format=u";
 /// The marker row's key in [`PRIVATE_TABLE`]: no ident URI has this form.
 const MARKER_KEY: &[u8] = b"secantus:cleanClose";
 
+/// The `_id` of this server's last record in `local.startup_log`
+/// ([`crate::adopt::note_startup`]), which a clean close leaves.
+pub(crate) const STARTUP_KEY: &[u8] = b"secantus:startup";
+
 /// The ident URI of `_mdb_catalog`, as its size-storer row is keyed.
 const CATALOG_KEY: &str = crate::mdb_catalog::CATALOG_TABLE;
 
@@ -713,7 +717,10 @@ impl SizeStorer {
             let private = session.open_cursor(PRIVATE_TABLE, None)?;
             let mut stale = Vec::new();
             while private.next()? {
-                stale.push(private.get_key_u()?);
+                let key = private.get_key_u()?;
+                if key != STARTUP_KEY {
+                    stale.push(key);
+                }
             }
             for key in stale {
                 private.reset()?;

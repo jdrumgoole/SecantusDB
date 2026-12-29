@@ -92,8 +92,9 @@ The Rust MongoDB server passes 99.5% of pymongo's suite. The remaining *feature*
 - **Server-side JavaScript** — `$where`, `$function`, `$accumulator` and
   `mapReduce` with JavaScript functions; the server answers as
   `mongod --noscripting` does (error 31264).
-- **Atlas features** — `$search`, `$vectorSearch` and search indexes (error
-  31082, as a self-managed `mongod`).
+- **Atlas Search** — `$search`, `$searchMeta` and indexes of the type
+  `search` (error 31082, as a self-managed `mongod`). `$vectorSearch` and its
+  indexes work.
 - **Authentication** beyond SCRAM-SHA-256, SCRAM-SHA-1 and `MONGODB-X509`
   (no LDAP, Kerberos, AWS or OIDC).
 - **Point-in-time restore over the wire** — there is no wire command; restore

@@ -130,11 +130,9 @@ pub(crate) fn walk(
                     need(needs, target, &["planCacheRead"]);
                 }
             }
-            "$listSearchIndexes" => {
-                if let Some(target) = own() {
-                    need(needs, target, &["listSearchIndexes"]);
-                }
-            }
+            // mongod 8.2.11 asks for it on the whole database, a role that
+            // has it on the collection alone being refused (2026-12-29).
+            "$listSearchIndexes" => need(needs, ns(db, ""), &["listSearchIndexes"]),
             "$currentOp" => {
                 let all = spec.as_document().and_then(|d| d.get("allUsers"));
                 if truthy(all) {
@@ -179,7 +177,8 @@ pub(crate) fn walk(
 }
 
 /// What an `aggregate` needs: `find` on its collection unless the first
-/// stage reads something else (`$collStats`, `$indexStats`), nothing for
+/// stage reads something else (`$collStats`, `$indexStats`,
+/// `$listSearchIndexes`), nothing for
 /// the collection-less `aggregate: 1`, and then what every stage needs.
 pub(crate) fn aggregate(doc: &Document, db: &str) -> Vec<Need> {
     let collection = doc.get_str("aggregate").ok();
@@ -196,11 +195,15 @@ pub(crate) fn aggregate(doc: &Document, db: &str) -> Vec<Need> {
             .and_then(|s| s.keys().next())
             .map(String::as_str);
         let action = match first {
-            Some("$collStats") => "collStats",
-            Some("$indexStats") => "indexStats",
-            _ => "find",
+            Some("$collStats") => Some("collStats"),
+            Some("$indexStats") => Some("indexStats"),
+            // It reads no document (mongod 8.2.11, 2026-12-29).
+            Some("$listSearchIndexes") => None,
+            _ => Some("find"),
         };
-        need(&mut needs, ns(db, coll), &[action]);
+        if let Some(action) = action {
+            need(&mut needs, ns(db, coll), &[action]);
+        }
     }
     walk(pipeline, db, collection, bypass, &mut needs);
     needs

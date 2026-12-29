@@ -166,13 +166,14 @@ impl<'a> Stage<'a> {
         })
     }
 
-    /// Every computed projection in the tree evaluates its documents.
-    fn evaluate_projections(&mut self) {
+    /// Every computed projection in the tree evaluates its documents, and
+    /// an error of a filter's on one is the stage's.
+    fn evaluate(&mut self) {
         self.evaluates = true;
-        self.inputs.iter_mut().for_each(Stage::evaluate_projections);
+        self.inputs.iter_mut().for_each(Stage::evaluate);
     }
 
-    /// The error a projection in the tree failed with.
+    /// The error a projection or a filter in the tree failed with.
     fn failure(&self) -> Option<&(i32, String)> {
         self.error
             .as_ref()
@@ -234,11 +235,19 @@ impl<'a> Stage<'a> {
         } else {
             self.step(env)
         };
+        if self.evaluates && self.failure().is_none() {
+            // The stage whose filter it was is the first to come back here.
+            let failed = env.failed.and_then(|f| f.borrow().clone());
+            self.error = failed
+                .as_ref()
+                .and_then(secantus_core::fallback::Fallback::as_mongo)
+                .map(|(code, message)| (code, message.to_string()));
+        }
         self.works += 1;
         match out {
             Work::Advanced(_) => self.returned += 1,
             Work::Eof => self.ended = true,
-            // A projection that failed, and each stage over it, answers no
+            // A stage that failed, and each stage over it, answers no
             // NEED_TIME: its error ends the run.
             Work::NeedTime if !self.evaluates || self.failure().is_none() => self.need_time += 1,
             Work::NeedTime => {}
@@ -1100,14 +1109,19 @@ pub(crate) fn worked_through(plan: &Node, env: &Env, tried: i64) -> Option<Stats
 }
 
 /// [`worked_through`] with each computed projection evaluated on the
-/// documents it returns: where one fails on a document, the stages' counts
-/// up to that document and the error, `(code, message)`, as mongod's
-/// executor stops there (RM-898). `None`: nothing failed, or a plan the
-/// trial does not step.
+/// documents it returns, and an error of a filter's kept: where one fails on
+/// a document, the stages' counts up to that document and the error, `(code,
+/// message)`, as mongod's executor stops there (RM-898). `None`: nothing
+/// failed, or a plan the trial does not step.
 pub(crate) fn failed_through(plan: &Node, env: &Env, tried: i64) -> Option<(Stats, (i32, String))> {
+    let failed = std::cell::RefCell::new(None);
+    let env = &Env {
+        failed: Some(&failed),
+        ..*env
+    };
     let mut cache = Entries::new();
     let mut stage = Stage::new(plan, env, &mut cache)?;
-    stage.evaluate_projections();
+    stage.evaluate();
     while stage.failure().is_none()
         && (!matches!(stage.work(env), Work::Eof) || stage.works <= tried)
     {}

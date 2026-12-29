@@ -512,6 +512,80 @@ pub type OpObserverFn = Box<dyn Fn(ObservedOp<'_>) + Send + Sync>;
 /// statement commits: `Err((code, errmsg))` refuses the write.
 pub type OpCheckFn = Box<dyn Fn(&[u8]) -> Result<(), (i32, String)> + Send + Sync>;
 
+/// How a search index compares the vectors of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorSimilarity {
+    Cosine,
+    DotProduct,
+    Euclidean,
+}
+
+/// A field of vectors a search index's definition names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorField {
+    pub path: String,
+    pub similarity: VectorSimilarity,
+    pub dimensions: usize,
+    /// The graph's `maxEdges` and `numEdgeCandidates`; `None` for a field
+    /// whose `indexingMethod` is `flat`.
+    pub graph: Option<(usize, usize)>,
+}
+
+/// A search index to create.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSearchIndex {
+    pub id: String,
+    pub name: String,
+    /// Its `type`.
+    pub kind: String,
+    pub definition: Document,
+    pub fields: Vec<VectorField>,
+}
+
+/// A search index, as the storage keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchIndex {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    /// Its definitions, oldest first: one, and while an update is built the
+    /// one it replaces before it.
+    pub versions: Vec<SearchIndexVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchIndexVersion {
+    pub number: i64,
+    pub created: bson::DateTime,
+    pub definition: Document,
+    /// Searches can use it.
+    pub built: bool,
+}
+
+impl SearchIndex {
+    /// The definition searches use: the newest that is built.
+    pub fn serving(&self) -> Option<&SearchIndexVersion> {
+        self.versions.iter().rev().find(|v| v.built)
+    }
+}
+
+/// A search for the documents nearest to a vector.
+pub struct VectorQuery<'a> {
+    /// The search index's id.
+    pub index: &'a str,
+    pub field: &'a VectorField,
+    /// The query vector, as the payload of a BSON binary vector.
+    pub vector: &'a [u8],
+    /// The candidates to consider; `None` for an exact search.
+    pub candidates: Option<usize>,
+    pub limit: usize,
+    pub filter: &'a Document,
+}
+
+fn no_search_indexes() -> StorageError {
+    StorageError::Internal("this storage has no search indexes".into())
+}
+
 /// The storage operations the command handlers depend on. Bytes at the seam:
 /// documents go in/out as `bson::encode` bytes, as they come off the WT cursor.
 pub trait Storage: Send + Sync {
@@ -1394,6 +1468,77 @@ pub trait Storage: Send + Sync {
         _name: &str,
     ) -> Result<Vec<Vec<Bson>>, StorageError> {
         Ok(Vec::new())
+    }
+
+    /// Note the `_id` of the record this server made of its start in
+    /// `local.startup_log`, which tells its starts from a mongod's.
+    fn note_startup(&self, _id: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// The search indexes of a collection, in the order they were made.
+    fn search_indexes(&self, _db: &str, _coll: &str) -> Result<Vec<SearchIndex>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Create search indexes, all or none. `Some`: the name that is taken.
+    fn create_search_indexes(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _new: &[NewSearchIndex],
+    ) -> Result<Option<String>, StorageError> {
+        Err(no_search_indexes())
+    }
+
+    /// Give the search index `id` a new definition; `false` when there is
+    /// no such index.
+    fn update_search_index(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _id: &str,
+        _definition: &Document,
+        _fields: &[VectorField],
+    ) -> Result<bool, StorageError> {
+        Err(no_search_indexes())
+    }
+
+    /// Drop the search index `id`; `false` when there is none.
+    fn drop_search_index(&self, _db: &str, _coll: &str, _id: &str) -> Result<bool, StorageError> {
+        Err(no_search_indexes())
+    }
+
+    /// Build the search index `id`, or every one that waits to be, unless
+    /// `stop` is set first.
+    fn build_search_indexes(
+        &self,
+        _id: Option<&str>,
+        _stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// What the search indexes need now and then: the builds that wait and
+    /// the vacuums that are due. `first`: nothing has been done since the
+    /// store opened.
+    fn tend_search_indexes(
+        &self,
+        _first: bool,
+        _stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// The documents nearest to a vector, nearest first, each with its
+    /// score.
+    fn search_vectors(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _query: &VectorQuery,
+    ) -> Result<Vec<(Vec<u8>, f64)>, StorageError> {
+        Err(no_search_indexes())
     }
 
     /// Drop an entire database (all its collections + indexes).

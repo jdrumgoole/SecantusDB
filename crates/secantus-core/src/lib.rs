@@ -72,7 +72,7 @@ pub use decimal::{decimal_as_exact_double, decimal_to_i64_exact, decimal_to_i64_
 mod densify;
 mod explain;
 pub mod expr_rewrite;
-mod fill;
+pub mod fill;
 mod group;
 mod group_spill;
 pub mod hashed;

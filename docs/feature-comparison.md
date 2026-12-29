@@ -58,7 +58,7 @@ gets error 59 (`CommandNotFound`). The differences from `mongod`:
 | --- | --- | --- |
 | `mapReduce` | ⚠️ deprecated | ❌ with JavaScript functions: error 31264, as `mongod --noscripting` |
 | `replSetGetStatus`, `replSetStepDown` and the other `replSet*` commands | ✅ | ⚠️ answer for the one-member set |
-| Atlas Search index commands (`createSearchIndexes`, …) | Atlas only | ❌ answer as a `mongod` without Atlas |
+| Vector search index commands (`createSearchIndexes`, …) | Needs `mongot` | ✅ of the type `vectorSearch`; `search` answers as a `mongod` without Atlas |
 | Sharding commands | ✅ | ❌ error 59 |
 | `secantusAdmin.*` (backup archives, oplog and TTL pruning; SecantusDB's own) | n/a | ✅ see [Backup and recovery](recovery.md) |
 
@@ -90,7 +90,8 @@ has notes on the ones with options worth knowing.
 
 | Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
-| `$search` / `$searchMeta` / `$vectorSearch` / `$listSearchIndexes` | Atlas only | ❌ error 31082, as a `mongod` without Atlas |
+| `$vectorSearch` / `$listSearchIndexes` | Needs `mongot` | ✅ |
+| `$search` / `$searchMeta` | Needs `mongot` | ❌ error 31082, as a `mongod` without Atlas |
 | `$shardedDataDistribution` / `$listClusterCatalog` | ✅ | ❌ error 40324 |
 | `$densify` over a numeric field | ✅ | ✅ |
 | `$densify` over a date field (`range.unit`) | ✅ | ✅ |
@@ -210,7 +211,7 @@ speaks no SQL. See [SQL / PostgreSQL interface](sql.md).
 Anything that depends on a cluster is out of scope: replica sets of more than
 one member, elections, sharding, a cross-node oplog. Not implemented:
 server-side JavaScript (`$where`, `$function`, `$accumulator`, `mapReduce`
-with JavaScript functions), Atlas Search and Vector Search, and LDAP / Kerberos / AWS / OIDC authentication. See
+with JavaScript functions), Atlas Search, and LDAP / Kerberos / AWS / OIDC authentication. See
 [Compatibility](compatibility.md) for the error each one gets and
 [the validation reports](validation-summary.md) for the machine-checked
 conformance numbers.

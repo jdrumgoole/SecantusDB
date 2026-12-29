@@ -63,7 +63,7 @@ pub(crate) use plan::{
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
 use secantus_core::query::bson_type_name;
-pub(crate) use shape::tailable_hint;
+pub(crate) use shape::{is_no_partition, tailable_hint};
 use shape::{Kind, Shape};
 use std::sync::Arc;
 
@@ -1098,8 +1098,11 @@ fn catalog(
                 Some(_) => Some("_id_".to_string()),
                 None => None,
             });
+        let text_multikey =
+            secantus_core::fts::is_text_key(key) && storage.index_is_multikey(db, coll, &name);
         catalog.push(Arc::new(IndexInfo {
             text: None,
+            text_multikey,
             whole_text: secantus_core::fts::TextSpec::parse(key, spec).map(Arc::new),
             clustered,
             wildcard,
@@ -2819,7 +2822,20 @@ pub(super) fn spill_fields(stage: &mut Document, spilled: &secantus_core::memlim
 
 /// A namespace that does not exist: a command is run against it for its
 /// argument checks, so nothing in the real collection can fail the run.
-const DRY: &str = "explain.dry.run";
+pub(crate) const DRY: &str = "explain.dry.run";
+
+thread_local! {
+    /// A run of an explained pipeline's stages failed, so the command may.
+    static RUN_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The checks of an explained pipeline are running, over no documents.
+    static CHECKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether what runs is the check of an explained pipeline, which reads no
+/// document of any collection.
+pub(crate) fn checking() -> bool {
+    CHECKING.with(std::cell::Cell::get)
+}
 
 /// How many documents come out of `pipeline` over `target` (the
 /// `aggregate` argument: a collection's name, or `1`).
@@ -2892,7 +2908,7 @@ fn documents_through(
                         Bson::Document(doc! { "$project": { field: true, "_id": false } }),
                     ]
                 }
-                _ => vec![Bson::Document(stage.clone())],
+                _ => vec![Bson::Document(shape::runnable(stage))],
             }
         })
         .collect();
@@ -2918,8 +2934,14 @@ fn documents_through(
     } else {
         run()
     };
-    let Ok(reply) = reply else {
-        return Vec::new();
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(_) => {
+            if target.as_str() != Some(DRY) {
+                RUN_FAILED.with(|failed| failed.set(true));
+            }
+            return Vec::new();
+        }
     };
     let Ok(cursor) = reply.get_document("cursor") else {
         return Vec::new();
@@ -2986,8 +3008,10 @@ fn pulled_counts(
     let mut demand = limit;
     for j in (from..at).rev() {
         let before = full_before(ctx, j, counts);
-        // Asked for no fewer than it has: it reads everything, to the end.
-        if demand >= counts[j] {
+        // Asked for more than it has: it reads everything, to the end. Asked
+        // for as many, it stops at the last of them (measured 8.2.11,
+        // 2026-12-29).
+        if demand > counts[j] {
             demand = before;
             continue;
         }
@@ -3016,6 +3040,10 @@ fn pulled_counts(
             }
         }
         demand = lo;
+    }
+    if at == 0 {
+        // The limit itself may ask for more than there is.
+        demand = demand.min(full_before(ctx, 0, counts));
     }
     if from == 0 {
         Some(demand)
@@ -3973,6 +4001,13 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     });
     if let Some(e) = &executed {
         near_stages_into_plan(&mut planner, e);
+    }
+    if failure.is_some() {
+        // A run that failed is cached under no key (measured 8.2.11,
+        // 2026-12-29).
+        for key in ["queryHash", "planCacheShapeHash", "planCacheKey"] {
+            planner.remove(key);
+        }
     }
     let mut reply = doc! { "explainVersion": "1" };
     if s.rest.is_empty() && !union::nested() && r.geo_near.is_none() {
@@ -6072,7 +6107,64 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     reply_for(&request, verbosity, ctx)
 }
 
+/// mongod runs the pipeline for `executionStats`, and a stage's error on a
+/// document is then the command's, not an explain document (measured 8.2.11,
+/// 2026-12-29).
 fn aggregate(
+    inner: &Document,
+    echo: Document,
+    inline: bool,
+    verbosity: Verbosity,
+    ctx: &mut CommandContext,
+) -> HandlerResult {
+    let outer = RUN_FAILED.with(|failed| failed.replace(false));
+    let listed = listed_aggregate(inner, echo, inline, verbosity, ctx);
+    let failed = RUN_FAILED.with(|failed| failed.replace(outer));
+    if failed && verbosity != Verbosity::QueryPlanner && listed.is_ok() {
+        let mut run = inner.clone();
+        run.remove("explain");
+        if let Some(Bson::Array(stages)) = run.get_mut("pipeline") {
+            stages.retain(|s| {
+                s.as_document()
+                    .is_some_and(|s| !s.contains_key("$out") && !s.contains_key("$merge"))
+            });
+        }
+        run_for_its_error(run, ctx)?;
+    }
+    listed
+}
+
+/// Runs `command`, an `aggregate`, for the error it ends with: the
+/// executor's own, without the "Executor error during aggregate command" a
+/// run of it says (measured 8.2.11).
+fn run_for_its_error(mut command: Document, ctx: &mut CommandContext) -> Result<(), CommandError> {
+    command.insert("cursor", doc! { "batchSize": i32::MAX });
+    let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&command, ctx)).map_err(
+        |mut e| {
+            if let Some((_, cause)) = e
+                .errmsg
+                .strip_prefix("Executor error during aggregate command on namespace: ")
+                .and_then(|rest| rest.split_once(" :: caused by :: "))
+            {
+                e.errmsg = cause.to_string();
+            }
+            e
+        },
+    )?;
+    let cursor = reply.get_document("cursor").ok();
+    if let Some(id) = cursor
+        .and_then(|c| c.get("id"))
+        .and_then(as_i64)
+        .filter(|id| *id != 0)
+    {
+        if let Ok(cursors) = ctx.cursors() {
+            cursors.kill(&[id]);
+        }
+    }
+    Ok(())
+}
+
+fn listed_aggregate(
     inner: &Document,
     mut echo: Document,
     inline: bool,
@@ -6155,7 +6247,10 @@ fn aggregate(
         None => None,
     };
     let outcome = naming_the_namespace(problem, || {
-        validate(crate::aggregate::aggregate, &checked, ctx)
+        let outer = CHECKING.with(|c| c.replace(true));
+        let checked = validate(crate::aggregate::aggregate, &checked, ctx);
+        CHECKING.with(|c| c.set(outer));
+        checked
     });
     match outcome {
         // The dry run's namespace is not there, which is all a `$collStats`
@@ -6199,33 +6294,7 @@ fn aggregate(
             "aggregate",
             inner.get("aggregate").cloned().unwrap_or(Bson::Null),
         );
-        run.insert("cursor", doc! { "batchSize": i32::MAX });
-        // The error is the executor's own, without the aggregate's
-        // "Executor error during aggregate command" wrapper (measured
-        // 8.2.11).
-        let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&run, ctx)).map_err(
-            |mut e| {
-                if let Some((_, cause)) = e
-                    .errmsg
-                    .strip_prefix("Executor error during aggregate command on namespace: ")
-                    .and_then(|rest| rest.split_once(" :: caused by :: "))
-                {
-                    e.errmsg = cause.to_string();
-                }
-                e
-            },
-        )?;
-        if let Some(id) = reply
-            .get_document("cursor")
-            .ok()
-            .and_then(|c| c.get("id"))
-            .and_then(as_i64)
-            .filter(|id| *id != 0)
-        {
-            if let Ok(cursors) = ctx.cursors() {
-                cursors.kill(&[id]);
-            }
-        }
+        run_for_its_error(run, ctx)?;
     }
     let db = ctx.db_name.clone();
     if inline {
@@ -6238,6 +6307,27 @@ fn aggregate(
         .is_some_and(|s| s.contains_key("$changeStream"))
     {
         return change_stream::reply(inner, &pipeline, echo, verbosity, ctx);
+    }
+    let storage = ctx.storage()?;
+    // `$score`, `$rankFusion` and `$scoreFusion` as the stages that run
+    // them, which `explain` lists as the stages mongod desugars them into
+    // (RM-200).
+    let mut pipeline = pipeline;
+    if let Some(coll) = &target_coll {
+        let staged: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+        if crate::hybrid::mentions_hybrid(&staged) && !crate::views::is_view(storage, &db, coll) {
+            let vars = inner
+                .get_document("let")
+                .map(|d| d.keys().cloned().collect());
+            let vars: Vec<String> = vars.unwrap_or_default();
+            pipeline = crate::hybrid::prepare_for_explain(staged, Some(coll), Some(&vars))?
+                .into_iter()
+                .filter_map(|s| match s {
+                    Bson::Document(d) => Some(d),
+                    _ => None,
+                })
+                .collect();
+        }
     }
     // `$planCacheStats` reads the collection's plan cache, not its
     // documents, through no view (measured 8.2.11).
@@ -6254,18 +6344,18 @@ fn aggregate(
     if let Some(vars) = inner.get("let") {
         s.options.insert("let", vars.clone());
     }
-    let storage = ctx.storage()?;
     let request = if crate::views::is_view(storage, &db, &coll) {
-        through_view(&s, pipeline, false, ctx)?
+        let request = through_view(&s, pipeline, false, ctx)?;
+        // A view a search defines.
+        if request.pipeline.first().is_some_and(shape::own_source) {
+            let target = Bson::String(request.shape.coll);
+            return own_source_reply(&target, &request.pipeline, request.echo, verbosity, ctx);
+        }
+        request
     } else {
         // The pipeline as mongod reorders it, which the per-stage counts
-        // run a prefix of: `$score`, `$rankFusion` and `$scoreFusion` as the
-        // stages that run them, which `explain` lists as the stages mongod
-        // desugars them into (RM-200).
-        let mut staged: Vec<Bson> = pipeline.into_iter().map(Bson::Document).collect();
-        if crate::hybrid::mentions_hybrid(&staged) {
-            staged = crate::hybrid::prepare_for_explain(staged, Some(&coll))?;
-        }
+        // run a prefix of.
+        let staged: Vec<Bson> = pipeline.into_iter().map(Bson::Document).collect();
         let pipeline: Vec<Document> = hoist::hoist_matches(&shape::desugared(&staged))
             .into_iter()
             .filter_map(|b| match b {
@@ -6298,6 +6388,20 @@ fn aggregate(
             geo_near,
         }
     };
+    let whole: Vec<Bson> = (request.pipeline.iter().cloned())
+        .map(Bson::Document)
+        .collect();
+    let storage = ctx.storage()?;
+    crate::aggregate::nested_meta_sort_problem(storage, &db, &request.shape.coll, &whole, None)?;
+    if let Err(e) = crate::aggregate::union_meta_sort_problem(storage, &db, &whole) {
+        if verbosity == Verbosity::QueryPlanner {
+            return Err(e);
+        }
+        // Run, a `$unionWith` a `$limit` never reaches is not opened.
+        let mut run = checked.clone();
+        run.insert("aggregate", coll.clone());
+        run_for_its_error(run, ctx)?;
+    }
     reply_for(&request, verbosity, ctx)
 }
 
@@ -6376,6 +6480,19 @@ fn own_source_reply(
                 }
                 after = taken.rest;
             }
+            if let (Ok(spec), Bson::String(coll)) =
+                (source.get_document(crate::vector_pipeline::STAGE), target)
+            {
+                // The pipeline a `$unionWith` has run is listed as it was
+                // given (measured 8.2.11, 2026-12-29).
+                let given = wanted && union::nested();
+                if !given {
+                    after = crate::vector_pipeline::without_own_sorts(&after).to_vec();
+                }
+                after = hybrid::rank_sorts(&after);
+                let behind = if given { &[][..] } else { &after };
+                head = crate::vector_pipeline::explained(ctx.storage()?, &db, coll, spec, behind)?;
+            }
             if source.contains_key("$listLocalSessions") {
                 let caller = crate::session::authenticated(ctx);
                 for stage in &mut head {
@@ -6438,6 +6555,12 @@ fn own_source_reply(
                 _ => first,
             };
             if let Some(n) = n {
+                if let Ok(read) = listed.get_document_mut(crate::vector_pipeline::ID_LOOKUP) {
+                    read.insert("totalDocsExamined", n);
+                    read.insert("totalKeysExamined", n);
+                    // The search reads the documents it names as they are.
+                    read.insert("numDocsFilteredByIdLookup", 0_i64);
+                }
                 counted(&mut listed, n);
             }
         }

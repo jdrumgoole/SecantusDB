@@ -6,7 +6,8 @@ Key facts:
 
 - Single-node by design: no replication, sharding or failover. The MongoDB server answers `hello` as a one-member replica set named `secantus`, so change streams and transactions work.
 - An unsupported feature is refused with the real product's error (MongoDB: e.g. 59 CommandNotFound, 40324 unknown stage; PostgreSQL: SQLSTATE 0A000). Nothing is accepted and ignored.
-- Not supported on the MongoDB server: text indexes and `$text`, server-side JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas Search and vector search, LDAP / Kerberos / AWS / OIDC authentication.
+- Search on the MongoDB server: by words with text indexes and `$text`, by meaning with `$vectorSearch` and `vectorSearch` indexes, and both together with `$rankFusion` / `$scoreFusion`.
+- Not supported on the MongoDB server: server-side JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas Search (`$search`), LDAP / Kerberos / AWS / OIDC authentication.
 - PostgreSQL extensions available: plpgsql, hstore, citext, pgcrypto, pg_trgm, btree_gin, btree_gist, postgis.
 - Defaults: `secantusd-mdb` listens on 127.0.0.1:27017 and stores in ./secantus-data; `secantusd-pg` listens on 127.0.0.1:25434 and stores in ./secantus-pg-data, user `postgres` with no password, database `postgres`.
 - One server per data directory at a time.

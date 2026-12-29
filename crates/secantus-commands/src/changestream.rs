@@ -39,6 +39,7 @@ const CHANGE_STREAM_PIPELINE_STAGES: &[&str] = &[
     "$redact",
     "$unset",
     "$changeStreamSplitLargeEvent",
+    "$score",
     secantus_core::aggregate::INHIBIT_OPTIMIZATION,
 ];
 
@@ -165,7 +166,11 @@ impl CursorProducer for ChangeStreamProducer {
                 let mut events = if self.pipeline.is_empty() {
                     batch.events
                 } else {
-                    let (events, bad_token) = apply_event_pipeline(batch.events, &self.pipeline);
+                    let applied = apply_event_pipeline(batch.events, &self.pipeline);
+                    let (events, bad_token) = applied.unwrap_or_else(|problem| {
+                        self.fatal_error = Some(problem);
+                        (Vec::new(), None)
+                    });
                     if let Some((expected, found)) = bad_token {
                         // mongod tags this fatal change-stream error
                         // NonResumableChangeStreamError so drivers don't retry it.
@@ -918,46 +923,64 @@ fn unreadable_token_error(tok: &Document, scope: &ChangeStreamScope) -> CommandE
 /// unsupported construct never tears the stream down.
 type BadToken = Option<(Option<Bson>, Option<Bson>)>;
 
-fn apply_event_pipeline(events: Vec<Vec<u8>>, pipeline: &[Bson]) -> (Vec<Vec<u8>>, BadToken) {
-    let raw = events.clone();
-    let Ok(decoded) = decode_docs(events) else {
-        return (raw, None);
-    };
+///
+/// An error one of its stages meets on an event ends the stream (mongod
+/// 8.2.11, 2026-12-29).
+fn apply_event_pipeline(
+    events: Vec<Vec<u8>>,
+    pipeline: &[Bson],
+) -> Result<(Vec<Vec<u8>>, BadToken), CommandError> {
+    let decoded = decode_docs(events)?;
     // The resume tokens going in, to compare against what comes out.
     let tokens_in: Vec<Option<Bson>> = decoded.iter().map(|d| d.get("_id").cloned()).collect();
-    match secantus_core::aggregate::apply_pipeline(
-        decoded,
-        pipeline,
-        &secantus_core::vars::Vars::new(),
-        None,
-    ) {
-        Ok(out) => {
-            // mongod allows "only transformations that retain the unmodified
-            // `_id`" — so a pipeline that *changes* the resume token is as
-            // fatal as one that drops it (libmongoc drives both:
-            // `{$project: {_id: 0}}` removes, `{_id: {$literal: 1}}` rewrites).
-            // An event filtered out entirely (e.g. by `$match`) is fine; only a
-            // surviving event with a missing or altered `_id` trips it. The
-            // pipeline may reorder or drop events, so match each output against
-            // the input carrying the same token rather than by position.
-            // Report the offending pair, not just a flag: mongod's message
-            // names the token it expected and the one it found.
-            let invalid_id = out.iter().enumerate().find_map(|(i, d)| {
-                let found = d.get("_id").cloned();
-                let bad = match &found {
-                    None => true,
-                    Some(tok) => !tokens_in.iter().any(|t| t.as_ref() == Some(tok)),
-                };
-                if bad {
-                    Some((tokens_in.get(i).cloned().flatten(), found))
-                } else {
-                    None
-                }
-            });
-            (encode_docs(out).unwrap_or(raw), invalid_id)
+    let vars = secantus_core::vars::Vars::new();
+    // The engine names a `$redact`'s failure from the documents it was given.
+    let redacts = pipeline
+        .iter()
+        .any(|s| s.as_document().is_some_and(|s| s.contains_key("$redact")));
+    let given = redacts.then(|| decoded.clone());
+    // mongod reads the whole event, whatever the stages use of it.
+    let out = secantus_core::aggregate::with_whole_input_documents(|| {
+        secantus_core::aggregate::apply_pipeline(decoded, pipeline, &vars, None)
+    })
+    .map_err(|f| {
+        let redact = given.filter(|_| f.as_mongo().is_none()).and_then(|docs| {
+            secantus_core::aggregate::redact_runtime_error(&docs, pipeline, &vars, None)
+        });
+        let named = redact
+            .as_ref()
+            .map(|(code, cause)| (*code, cause.as_str()))
+            .or_else(|| f.as_mongo());
+        let (code, cause) = named.unwrap_or((
+            2,
+            "a stage of the $changeStream pipeline is not supported by the Rust server",
+        ));
+        let message = format!("Executor error during getMore :: caused by :: {cause}");
+        CommandError::new(code, crate::util::error_code_name(code), message)
+    })?;
+    // mongod allows "only transformations that retain the unmodified
+    // `_id`" — so a pipeline that *changes* the resume token is as
+    // fatal as one that drops it (libmongoc drives both:
+    // `{$project: {_id: 0}}` removes, `{_id: {$literal: 1}}` rewrites).
+    // An event filtered out entirely (e.g. by `$match`) is fine; only a
+    // surviving event with a missing or altered `_id` trips it. The
+    // pipeline may reorder or drop events, so match each output against
+    // the input carrying the same token rather than by position.
+    // Report the offending pair, not just a flag: mongod's message
+    // names the token it expected and the one it found.
+    let invalid_id = out.iter().enumerate().find_map(|(i, d)| {
+        let found = d.get("_id").cloned();
+        let bad = match &found {
+            None => true,
+            Some(tok) => !tokens_in.iter().any(|t| t.as_ref() == Some(tok)),
+        };
+        if bad {
+            Some((tokens_in.get(i).cloned().flatten(), found))
+        } else {
+            None
         }
-        Err(_) => (raw, None),
-    }
+    });
+    Ok((encode_docs(out)?, invalid_id))
 }
 
 /// Extract + validate the user pipeline stages after `$changeStream`. Each must
@@ -1007,12 +1030,8 @@ fn extract_change_stream_pipeline(doc: &Document) -> Result<Vec<Bson>, CommandEr
         if !CHANGE_STREAM_PIPELINE_STAGES.contains(&name) {
             // A stage mongod knows is "not permitted"; one it does not know is
             // unrecognised (the drivers' "invalid aggregation stage" test).
-            if crate::api_v1_agg_stage(name) || KNOWN_STAGES.contains(&name) {
-                return Err(CommandError::new(
-                    20,
-                    "IllegalOperation",
-                    format!("{name} is not permitted in a $changeStream pipeline"),
-                ));
+            if let Some(problem) = stage_not_permitted(name) {
+                return Err(problem);
             }
             return Err(CommandError::new(
                 40324,
@@ -1049,7 +1068,40 @@ fn extract_change_stream_pipeline(doc: &Document) -> Result<Vec<Bson>, CommandEr
         }
         out.push(stage.clone());
     }
+    // A `$score`, as the stages that run it.
+    if crate::hybrid::mentions_hybrid(&out) {
+        return crate::hybrid::prepare(out, None, None);
+    }
     Ok(out)
+}
+
+/// The refusal of a stage mongod knows and runs in no change stream.
+fn stage_not_permitted(name: &str) -> Option<CommandError> {
+    let known = crate::api_v1_agg_stage(name)
+        || KNOWN_STAGES.contains(&name)
+        || name == crate::vector_pipeline::LIST_STAGE;
+    (known && !CHANGE_STREAM_PIPELINE_STAGES.contains(&name)).then(|| {
+        CommandError::new(
+            20,
+            "IllegalOperation",
+            format!("{name} is not permitted in a $changeStream pipeline"),
+        )
+    })
+}
+
+/// The first stage behind the `$changeStream` that `pipeline`, whose stages
+/// have all parsed, begins with that may not be there. mongod looks for one
+/// before it looks at where any stage stands (measured 8.2.11, 2026-12-29).
+pub(crate) fn not_permitted(pipeline: &[Bson]) -> Option<CommandError> {
+    let mut names = pipeline
+        .iter()
+        .filter_map(|s| s.as_document()?.keys().next());
+    if names.next().is_none_or(|first| first != "$changeStream") {
+        return None;
+    }
+    names
+        .filter(|name| *name != "$changeStream")
+        .find_map(|name| stage_not_permitted(name))
 }
 
 /// The first genuinely-unknown query operator in a `$match` filter — an unknown

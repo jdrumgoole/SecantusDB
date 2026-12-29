@@ -754,7 +754,8 @@ fn stage_refusal(pipeline: &[Bson]) -> Option<CommandError> {
         };
         let message = match name.as_str() {
             "$out" | "$merge" => format!("{name} cannot be used in a transaction"),
-            "$changeStream" | "$listLocalSessions" | "$listSessions" => format!(
+            "$changeStream" | "$listLocalSessions" | "$listSessions" | "$vectorSearch"
+            | "$listSearchIndexes" => format!(
                 "Operation not permitted in transaction :: caused by :: Aggregation stage \
                  {name} cannot run within a multi-document transaction."
             ),

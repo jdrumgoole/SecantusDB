@@ -341,6 +341,39 @@ def _searched(client: pymongo.MongoClient) -> dict[str, Any]:
     return out
 
 
+@pytest.mark.parametrize("key", [[("t", "text")], [("p", 1), ("t", "text"), ("q", 1)]], ids=repr)
+def test_an_index_is_multikey_from_two_terms(rust_mongo: Any, mongod: Any, key: Any) -> None:
+    """From the first document with two terms on, whether the index is built
+    over it or written to, and after it is gone."""
+
+    def marks(client: Any) -> list[Any]:
+        coll = client["text_multikey"]["c"]
+        out = []
+
+        def look() -> None:
+            [listed] = coll.aggregate([{"$listCatalog": {}}])
+            md = listed["md"]["indexes"][-1]
+            out.append({k: v for k, v in md.items() if "multikey" in k.lower()})
+
+        for built_first in (True, False):
+            for words in ("w", "w x", None):
+                coll.drop()
+                if built_first:
+                    coll.create_index(key)
+                if words is not None:
+                    coll.insert_many([{"t": words} for _ in range(3)])
+                if not built_first:
+                    coll.create_index(key)
+                look()
+                coll.insert_one({"t": "a b c"})
+                look()
+                coll.delete_many({})
+                look()
+        return out
+
+    same(marks(rust_mongo), marks(mongod))
+
+
 def test_mongod_searches_a_store_secantus_wrote(tmp_path: Path) -> None:
     """mongod finds its own text indexes in the store: every key validates,
     and each search finds the same documents with the same scores."""

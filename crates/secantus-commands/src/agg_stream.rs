@@ -109,9 +109,9 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
     // views `from` names, then its own, all of the classic engine's counted
     // ones.
     let (base, view) = resolve_from(storage, db, from)?;
-    // One that searches for text is read whole.
+    // One that is a search is read whole.
     let first = view.first().or(user.first());
-    if first.is_some_and(|s| crate::text_pipeline::leads(std::slice::from_ref(s))) {
+    if first.is_some_and(|s| crate::text_pipeline::searches(std::slice::from_ref(s))) {
         return None;
     }
     let counted = |s: &Bson| COUNTED_STAGES.contains(&stage_name(s));
@@ -662,8 +662,8 @@ fn pipeline_lookup<'a>(
     // and the lookup's, which are ones whose calls are counted, or a `$sort`
     // the query layer takes with the `$match` before it (RM-1101).
     let mut pipeline: Vec<Bson> = view.clone();
-    // One that searches for text is read whole.
-    if crate::text_pipeline::leads(if view.is_empty() { user } else { &view }) {
+    // One that is a search is read whole.
+    if crate::text_pipeline::searches(if view.is_empty() { user } else { &view }) {
         return None;
     }
     if joins.is_some() {
@@ -5921,13 +5921,17 @@ impl AggStream {
             }
             _ => (from, pipeline),
         };
+        if let Some(from) = from {
+            let ns = Some(self.ns.as_str());
+            crate::aggregate::nested_meta_sort_problem(storage, &self.db, from, &pipeline, ns)?;
+        }
         // A default collation or a time-series collection is read as the
         // whole pipeline reads it.
         // Under `notablescan` too, whose check of the read is the whole
         // pipeline's.
-        // One that searches for text is read whole.
+        // One that is a search is read whole.
         let plain = self.notablescan.is_none()
-            && !crate::text_pipeline::leads(&pipeline)
+            && !crate::text_pipeline::searches(&pipeline)
             && from.is_some_and(|c| {
                 storage
                     .get_collection_options(&self.db, c)

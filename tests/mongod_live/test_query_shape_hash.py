@@ -368,6 +368,34 @@ STAGES: list[list] = [
         }
     ],
     [{"$setWindowFields": {"partitionBy": {"$mod": ["$x", 2]}, "output": {"s": {"$push": "$x"}}}}],
+    # A `$meta` key of the sort is named for its place in it, the partition
+    # counted (measured 8.2.11, 2026-12-29).
+    *(
+        [
+            {
+                "$setWindowFields": {
+                    "partitionBy": by,
+                    "sortBy": sort,
+                    "output": {"s": {"$push": "$x"}},
+                }
+            }
+        ]
+        for by in ("$y", {"$mod": ["$x", 2]}, None)
+        for sort in (
+            {"r": {"$meta": "randVal"}},
+            {"x": 1, "r": {"$meta": "randVal"}},
+            {"r": {"$meta": "randVal"}, "x": 1},
+        )
+    ),
+    [
+        {
+            "$fill": {
+                "partitionByFields": ["y"],
+                "sortBy": {"r": {"$meta": "randVal"}},
+                "output": {"z": {"method": "locf"}},
+            }
+        }
+    ],
     [
         {
             "$setWindowFields": {

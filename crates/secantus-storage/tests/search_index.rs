@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 use bson::spec::BinarySubtype;
 use bson::{doc, Binary, Bson, Document};
-use secantus_storage::search_index::{NewSearchIndex, SearchIndex};
-use secantus_storage::vector_index::VectorIndex;
+use secantus_storage::search_index::{
+    NewSearchIndex, SearchIndex, Similarity, VectorField, VectorQuery,
+};
+use secantus_storage::vector_index::{Element, VectorIndex};
 use secantus_storage::{Storage, StorageOptions};
 use secantus_vector::hnsw::Metric;
 
@@ -413,6 +415,211 @@ fn a_kill_leaves_an_unbuilt_graph_to_be_built_again() {
         assert!(check.missing.is_empty(), "{:?}", check.missing);
         assert!(check.faults.is_empty(), "{:?}", check.faults);
         assert!(check.nodes >= 100 + kept as u64);
+    }
+    drop(st);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A mongod says in `local.startup_log` that it started. What it wrote is in
+/// no graph, though it left the catalog as this server had it.
+#[test]
+fn a_graph_is_built_again_once_a_mongod_has_run_on_the_store() {
+    let home = temp_home();
+    let started = |st: &Storage, id: &str| {
+        let row = bson::to_vec(&doc! { "_id": id }).unwrap();
+        let (_, errors) = st.insert("local", "startup_log", vec![row], true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    {
+        let st = open(&home);
+        insert(&st, 0..50);
+        create(&st, "x");
+        build(&st);
+        started(&st, "host-1");
+        st.note_startup("host-1").unwrap();
+    }
+    {
+        let st = open(&home);
+        assert!(!st.search_graphs_wait());
+        started(&st, "host-2");
+    }
+    {
+        let st = open(&home);
+        assert!(st.search_graphs_wait());
+        build(&st);
+        agrees(&st, "c", |_| 0, 0..50);
+    }
+    assert!(!open(&home).search_graphs_wait());
+}
+
+/// The ids a search finds, with their scores.
+fn search(
+    st: &Storage,
+    field: &VectorField,
+    (element, vector): (Element, &[u8]),
+    candidates: Option<usize>,
+    filter: Document,
+) -> Vec<(i64, f64)> {
+    let query = VectorQuery {
+        index: "id-ix",
+        field,
+        element,
+        vector,
+        candidates,
+        limit: 10,
+        filter: &filter,
+    };
+    st.search_vectors("d", "c", &query)
+        .unwrap()
+        .into_iter()
+        .map(|(row, score)| {
+            let row = bson::RawDocument::from_bytes(&row).unwrap();
+            (row.get_i64("_id").unwrap(), score)
+        })
+        .collect()
+}
+
+#[test]
+fn searches_find_what_a_scan_does_under_a_filter() {
+    let home = temp_home();
+    let st = open(&home);
+    let rows = (0..3000i64).map(|i| {
+        let v = array(&vector(i, 0));
+        bson::to_vec(&doc! {"_id": i, "a": {"v": v}, "n": i % 100, "big": i}).unwrap()
+    });
+    let (_, errors) = st.insert("d", "c", rows.collect(), true).unwrap();
+    assert!(errors.is_empty());
+    let field = VectorField {
+        path: "a.v".into(),
+        similarity: Similarity::Euclidean,
+        dimensions: DIM,
+        graph: Some((16, 100)),
+    };
+    let new = new_index("ix", field.graphs());
+    assert_eq!(new.graphs.len(), 3);
+    assert_eq!(st.create_search_indexes("d", "c", &[new]).unwrap(), None);
+    build(&st);
+    let q = secantus_vector::distance::to_bytes(&vector(7, 0));
+    let q = (Element::Float32, q.as_slice());
+    // From most of them down to one, and none.
+    for filter in [
+        doc! {},
+        doc! {"n": {"$lt": 50}},
+        doc! {"n": 7},
+        doc! {"big": {"$gt": 2995}},
+        doc! {"big": 12},
+        doc! {"big": -1},
+    ] {
+        let exact = search(&st, &field, q, None, filter.clone());
+        let near = search(&st, &field, q, Some(200), filter.clone());
+        assert_eq!(near.len(), exact.len(), "{filter}");
+        let same = near.iter().filter(|n| exact.contains(n)).count();
+        assert!(same + 1 >= exact.len(), "{filter}: {near:?} {exact:?}");
+        assert!(near.windows(2).all(|w| w[0].1 >= w[1].1), "{near:?}");
+    }
+    let found = search(&st, &field, q, Some(50), doc! {});
+    assert_eq!(found[0], (7, 1.0));
+    drop(st);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn scores_follow_the_documented_formulas() {
+    let home = temp_home();
+    let st = open(&home);
+    let f32s = secantus_vector::distance::to_bytes;
+    let one = |i: i64, v: Bson| bson::to_vec(&doc! {"_id": i, "v": v}).unwrap();
+    let mut far = [0.0f32; 8];
+    (far[0], far[1]) = (3.0, 4.0);
+    let mut int8 = [0u8; 8];
+    (int8[0], int8[1]) = (3, (-4i8) as u8);
+    let rows = vec![
+        one(1, array(&far)),
+        one(
+            2,
+            binary(0x27, &f32s(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])),
+        ),
+        one(3, binary(0x03, &int8)),
+        one(4, binary(0x10, &[0b1111_0000])),
+        // Not vectors of this field: another size, nothing, a zero vector.
+        one(5, array(&[1.0, 2.0])),
+        one(6, Bson::String("x".into())),
+        one(7, array(&[0.0; 8])),
+    ];
+    let (_, errors) = st.insert("d", "c", rows, true).unwrap();
+    assert!(errors.is_empty());
+    let unit = {
+        let mut u = [0.0f32; 8];
+        u[0] = 1.0;
+        f32s(&u)
+    };
+    let mut byte = [0u8; 8];
+    byte[0] = 1;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    for (similarity, element, query, want) in [
+        // cos = 3/5, and 1.
+        (
+            Similarity::Cosine,
+            Element::Float32,
+            &unit[..],
+            vec![(2, 1.0), (1, 0.8)],
+        ),
+        // dot = 3, and 1; a zero vector has a dot product.
+        (
+            Similarity::DotProduct,
+            Element::Float32,
+            &unit[..],
+            vec![(1, 2.0), (2, 1.0), (7, 0.5)],
+        ),
+        // distances 0, 1 and sqrt(4 + 16).
+        (
+            Similarity::Euclidean,
+            Element::Float32,
+            &unit[..],
+            vec![(2, 1.0), (7, 0.5), (1, 1.0 / (1.0 + 20f64.sqrt()))],
+        ),
+        (Similarity::Cosine, Element::Int8, &byte[..], vec![(3, 0.8)]),
+        (
+            Similarity::DotProduct,
+            Element::Int8,
+            &byte[..],
+            vec![(3, 0.5 + 3.0 / (8.0 * 32768.0))],
+        ),
+        (
+            Similarity::Euclidean,
+            Element::Int8,
+            &byte[..],
+            vec![(3, 1.0 / (1.0 + 20f64.sqrt()))],
+        ),
+        // Two bits apart.
+        (
+            Similarity::Euclidean,
+            Element::Bit,
+            &[0b1100_0000][..],
+            vec![(4, 1.0 / (1.0 + 2f64.sqrt()))],
+        ),
+        (Similarity::Cosine, Element::Bit, &[1][..], vec![]),
+    ] {
+        let field = VectorField {
+            path: "v".into(),
+            similarity,
+            dimensions: 8,
+            graph: Some((16, 100)),
+        };
+        let new = new_index("ix", field.graphs());
+        assert_eq!(st.create_search_indexes("d", "c", &[new]).unwrap(), None);
+        build(&st);
+        for candidates in [None, Some(20)] {
+            let got = search(&st, &field, (element, query), candidates, doc! {});
+            assert_eq!(got.len(), want.len(), "{similarity:?} {element:?} {got:?}");
+            for (g, w) in got.iter().zip(&want) {
+                assert!(
+                    g.0 == w.0 && near(g.1, w.1),
+                    "{similarity:?} {got:?} {want:?}"
+                );
+            }
+        }
+        assert!(st.drop_search_index("d", "c", "id-ix").unwrap());
     }
     drop(st);
     std::fs::remove_dir_all(&home).unwrap();
