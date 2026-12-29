@@ -48351,7 +48351,8 @@ pub fn catalog_param_types_opt(
         // The statement's own tables, for a parameter compared with (or
         // assigned to) a column: `where id = $1` is `id`'s type.
         let relation_key = |r: &pg_query::protobuf::RangeVar| match r.schemaname.as_str() {
-            "" | "public" => r.relname.clone(),
+            // A catalog is known by its bare name.
+            "" | "public" | "pg_catalog" => r.relname.clone(),
             schema => format!("{schema}.{}", r.relname),
         };
         let tables: Vec<(String, String)> = parsed
@@ -48587,18 +48588,6 @@ pub fn catalog_param_types_opt(
                     for i in results.iter().filter_map(|a| param_index(a)) {
                         if let Some(slot @ None) = inferred.get_mut(i) {
                             *slot = Some(t.clone());
-                        }
-                    }
-                }
-                // `transformLimitClause` coerces both counts to bigint.
-                pg_query::NodeRef::SelectStmt(sel) => {
-                    for i in [sel.limit_count.as_deref(), sel.limit_offset.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(param_index)
-                    {
-                        if let Some(slot @ None) = inferred.get_mut(i) {
-                            *slot = Some("bigint".into());
                         }
                     }
                 }

@@ -790,3 +790,35 @@ fn an_open_reads_little() {
     assert_eq!(v.stats().store_reads, 0);
     assert_eq!(v.abandon().unwrap(), last);
 }
+
+/// Deleting leaves no empty directory behind, and takes none from under a
+/// write to the same place.
+#[test]
+fn a_file_store_removes_the_directories_it_empties() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("s");
+    let store = FileStore::new(&root).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let store = &store;
+            s.spawn(move || {
+                for n in 0..200 {
+                    let key = format!("v/seg/{t}-{n}");
+                    if n % 2 == 0 {
+                        store.put(&key, b"x").unwrap();
+                    } else {
+                        assert_eq!(store.create(&key, b"x").unwrap(), Created::Yes);
+                    }
+                    assert_eq!(store.get(&key).unwrap().as_deref(), Some(&b"x"[..]));
+                    store.delete(&key).unwrap();
+                }
+            });
+        }
+    });
+    let left: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [".tmp"]);
+    assert_eq!(std::fs::read_dir(root.join(".tmp")).unwrap().count(), 0);
+}

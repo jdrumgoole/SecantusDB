@@ -129,6 +129,34 @@ LOOSE = [
 ]
 
 
+# What a driver asks the catalogs, whose parameters it sends as the server
+# describes them: tokio-postgres reads a type it does not know with the first.
+CATALOG = [
+    "select t.typname, t.typtype, t.typelem, r.rngsubtype, t.typbasetype, n.nspname, t.typrelid"
+    " from pg_catalog.pg_type t left outer join pg_catalog.pg_range r on r.rngtypid = t.oid"
+    " inner join pg_catalog.pg_namespace n on t.typnamespace = n.oid where t.oid = $1",
+    "select attname, atttypid from pg_catalog.pg_attribute where attrelid = $1"
+    " and not attisdropped and attnum > 0 order by attnum",
+    "select enumlabel from pg_catalog.pg_enum where enumtypid = $1 order by enumsortorder",
+    "select typname from pg_type where typname = $1 and typlen = $2 and typbyval = $3",
+    "select c.oid from pg_catalog.pg_class c join pg_catalog.pg_namespace n"
+    " on n.oid = c.relnamespace where c.relname = $1 and n.nspname = $2 and c.relkind = $3",
+    "select conname from pg_catalog.pg_constraint where conrelid = $1 and contype = $2",
+    "select column_name from information_schema.columns where table_name = $1"
+    " and ordinal_position = $2",
+    "select indexrelid from pg_catalog.pg_index where indrelid = $1 and indisprimary = $2",
+]
+
+
+def _described(conn: Any, sql: str) -> list[int]:
+    conn.pgconn.prepare(b"d", sql.encode())
+    described = conn.pgconn.describe_prepared(b"d")
+    assert not described.error_message, described.error_message
+    kinds = [described.param_type(i) for i in range(described.nparams)]
+    conn.execute("deallocate d")
+    return kinds
+
+
 def _answer(conn: Any, sql: str, params: list[str], prepare: bool) -> list[Any]:
     try:
         cur = conn.execute(sql, params, prepare=prepare)
@@ -186,6 +214,11 @@ def test_an_untyped_parameter_elsewhere_is_an_unknown_literal(
     assert _answer(conn, sql, params, False) == recorded
 
 
+@pytest.mark.parametrize("sql", CATALOG)
+def test_a_parameter_of_a_catalog_query_is_described_with_its_column(conn: Any, sql: str) -> None:
+    assert _described(conn, sql) == json.loads(RECORDED.read_text())["catalog"][sql]
+
+
 def _record(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as admin:
         admin.execute("drop database if exists untyped")
@@ -196,6 +229,7 @@ def _record(dsn: str) -> None:
                 "version": c.execute("show server_version").fetchone()[0],
                 "columns": {f"{t} {v}": _answers(c, t, v) for t, vs in TYPES.items() for v in vs},
                 "loose": {sql: _answer(c, sql, params, False) for sql, params in LOOSE},
+                "catalog": {sql: _described(c, sql) for sql in CATALOG},
             }
         admin.execute("drop database untyped")
     RECORDED.write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")

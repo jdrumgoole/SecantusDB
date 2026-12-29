@@ -92,20 +92,56 @@ impl FileStore {
         place: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let dir = path.parent().unwrap_or(&self.root);
-        match place(tmp, path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(dir)?;
-                // Each directory just made is a name in the one above it.
-                let mut up = dir;
-                while let Some(parent) = up.parent().filter(|p| p.starts_with(&self.root)) {
-                    File::open(parent)?.sync_all()?;
-                    up = parent;
+        let mut tries = 0;
+        loop {
+            match place(tmp, path) {
+                // A delete may take the directory away again before the file
+                // is in it.
+                Err(e) if e.kind() == ErrorKind::NotFound && tries < 100 => {
+                    tries += 1;
+                    match self.make(dir) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        made => made?,
+                    }
                 }
-                place(tmp, path)?;
+                other => {
+                    other?;
+                    return match File::open(dir) {
+                        // The file has been deleted since, and its directory.
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                        dir => dir?.sync_all(),
+                    };
+                }
             }
-            other => other?,
         }
-        File::open(dir)?.sync_all()
+    }
+
+    fn make(&self, dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        // Each directory just made is a name in the one above it.
+        let mut up = dir;
+        while let Some(parent) = up.parent().filter(|p| p.starts_with(&self.root)) {
+            match File::open(parent) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                parent => parent?.sync_all()?,
+            }
+            up = parent;
+        }
+        Ok(())
+    }
+
+    /// Remove the directories that held `path` and now hold nothing.
+    fn prune(&self, path: &Path) -> std::io::Result<()> {
+        let mut dir = path.parent();
+        while let Some(empty) = dir.filter(|d| *d != self.root && d.starts_with(&self.root)) {
+            match fs::remove_dir(empty) {
+                Ok(()) => dir = empty.parent(),
+                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -199,10 +235,12 @@ impl ObjectStore for FileStore {
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        match fs::remove_file(self.path(key)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(store_error(key, e)),
-            _ => Ok(()),
+        let path = self.path(key);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => self.prune(&path),
         }
+        .map_err(|e| store_error(key, e))
     }
 }
 

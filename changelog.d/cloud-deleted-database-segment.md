@@ -1,7 +1,8 @@
-### Agent cloud: a deleted database could leave a file behind for ever
+### Agent cloud: a deleted database leaves nothing behind
 
 #### Fixed
 
-- Deleting a database stops its process first, but what the process had asked
-  of the store last could still arrive after the database's files were listed
-  and removed. The gateway waits for it.
+- With its storage on a local disk, every deleted database left its empty
+  directories there. A directory now goes with the last file in it.
+- Deleting a database waits for what its stopped process had last asked of the
+  store, which could otherwise arrive after the database's files were removed.
