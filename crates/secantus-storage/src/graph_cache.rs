@@ -136,56 +136,65 @@ impl Budget {
     }
 }
 
-/// A table of values by small numbers, filled once each and never emptied.
-struct Dense<T> {
-    top: Box<[OnceLock<Middle<T>>]>,
-}
-type Leaf<T> = Box<[OnceLock<T>]>;
-type Middle<T> = Box<[OnceLock<Leaf<T>>]>;
+/// A table of values by number, below [`NUMBERS`], filled once each and
+/// never emptied: a tree of tables, so that a few values take little.
+struct Dense<T>(Table<Table<Table<Table<T>>>>);
+type Table<T> = Box<[OnceLock<T>]>;
 
 const LEAF: u64 = 32;
-const MIDDLE: u64 = 1024;
-const TOP: u64 = 2048;
+const BRANCH: u64 = 512;
+const ROOT: u64 = 8;
+const NUMBERS: u64 = ROOT * BRANCH * BRANCH * LEAF;
 
-fn empty<T>(n: u64) -> Box<[OnceLock<T>]> {
+fn empty<T>(n: u64) -> Table<T> {
     (0..n).map(|_| OnceLock::new()).collect()
+}
+
+/// The table at `at` in `of`, made if there is none, and then counted.
+fn grow<'a, T>(of: &'a Table<Table<T>>, at: u64, n: u64, made: &mut usize) -> &'a Table<T> {
+    of[at as usize].get_or_init(|| {
+        *made += n as usize * size_of::<OnceLock<T>>() + OVERHEAD;
+        empty(n)
+    })
 }
 
 impl<T> Dense<T> {
     fn new() -> Self {
-        Dense { top: empty(TOP) }
+        Dense(empty(ROOT))
+    }
+
+    #[inline]
+    fn leaf(&self, at: u64) -> Option<&OnceLock<T>> {
+        let top = self
+            .0
+            .get((at / (LEAF * BRANCH * BRANCH)) as usize)?
+            .get()?;
+        let middle = top[(at / (LEAF * BRANCH) % BRANCH) as usize].get()?;
+        let leaf = middle[(at / LEAF % BRANCH) as usize].get()?;
+        Some(&leaf[(at % LEAF) as usize])
     }
 
     #[inline]
     fn get(&self, at: u64) -> Option<&T> {
-        let middle = self.top.get((at / (LEAF * MIDDLE)) as usize)?.get()?;
-        let leaf = middle[(at / LEAF % MIDDLE) as usize].get()?;
-        leaf[(at % LEAF) as usize].get()
+        self.leaf(at)?.get()
     }
 
     /// Ask for the slot [`Self::get`] reads to be brought near.
     #[inline]
     fn prefetch(&self, at: u64) {
-        let middle = self.top.get((at / (LEAF * MIDDLE)) as usize);
-        let leaf = middle.and_then(|m| m.get()?[(at / LEAF % MIDDLE) as usize].get());
-        if let Some(leaf) = leaf {
-            prefetch(&raw const leaf[(at % LEAF) as usize]);
+        if let Some(slot) = self.leaf(at) {
+            prefetch(&raw const *slot);
         }
     }
 
     /// The slot of `at`, `None` past the last; `made` counts what it took.
     fn slot(&self, at: u64, made: &mut usize) -> Option<&OnceLock<T>> {
-        let middle = self
-            .top
-            .get((at / (LEAF * MIDDLE)) as usize)?
-            .get_or_init(|| {
-                *made += MIDDLE as usize * size_of::<OnceLock<Leaf<T>>>();
-                empty(MIDDLE)
-            });
-        let leaf = middle[(at / LEAF % MIDDLE) as usize].get_or_init(|| {
-            *made += LEAF as usize * size_of::<OnceLock<T>>();
-            empty(LEAF)
-        });
+        if at >= NUMBERS {
+            return None;
+        }
+        let top = grow(&self.0, at / (LEAF * BRANCH * BRANCH), BRANCH, made);
+        let middle = grow(top, at / (LEAF * BRANCH) % BRANCH, BRANCH, made);
+        let leaf = grow(middle, at / LEAF % BRANCH, LEAF, made);
         Some(&leaf[(at % LEAF) as usize])
     }
 }
@@ -402,6 +411,8 @@ impl Nodes {
         if now % 2 == 0 || slots.len() < values.len() {
             return;
         }
+        // Whoever reads one of these finds the count odd, or moved on.
+        fence(Ordering::Release);
         for (slot, value) in slots.iter().zip(values) {
             slot.store(*value, Ordering::Relaxed);
         }
@@ -440,9 +451,7 @@ fn forget(list: Option<&List>) {
     if let Some(count) = list.and_then(|l| l.first()) {
         let now = count.load(Ordering::Relaxed);
         if now % 2 == 0 {
-            count.store(now.wrapping_add(1), Ordering::Relaxed);
-            // Before any value that a later `keep` stores.
-            fence(Ordering::Release);
+            count.store(now.wrapping_add(1), Ordering::Release);
         }
     }
 }
@@ -611,6 +620,24 @@ mod tests {
         let since = kept.since().unwrap();
         kept.keep_list(&nodes, since, (a, 0), &[], 4);
         assert_eq!(list(&nodes, a, 0), Some(vec![]));
+    }
+
+    #[test]
+    fn values_are_found_where_they_were_put() {
+        let of = Dense::new();
+        let mut made = 0;
+        let at = |n: u64| [n, NUMBERS / ROOT * n, NUMBERS - 1 - n * 7919];
+        for (i, at) in (0..8).flat_map(at).enumerate() {
+            let slot = of.slot(at, &mut made).unwrap();
+            assert!(slot.set(i).is_ok() || i == 1);
+        }
+        for (i, at) in (0..8).flat_map(at).enumerate().filter(|(i, _)| *i != 1) {
+            assert_eq!(of.get(at), Some(&i), "{at}");
+        }
+        assert_eq!(of.get(9), None);
+        assert_eq!((of.get(NUMBERS), of.slot(NUMBERS, &mut made)), (None, None));
+        // What a few values take is not much.
+        assert!(made < 2 << 20, "{made}");
     }
 
     #[test]

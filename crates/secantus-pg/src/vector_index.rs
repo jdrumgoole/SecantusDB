@@ -14,8 +14,7 @@ use secantus_pgcatalog::TableDef;
 use secantus_pgplan::costsize::index_pages_fetched;
 use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
 use secantus_pgplan::vector::{
-    normalised, residual_quals, row_expression_sql, Distance, IndexParameters,
-    NearestOrder,
+    normalised, residual_quals, row_expression_sql, Distance, IndexParameters, NearestOrder,
 };
 use secantus_pgplan::{Distinct, Nulls, OrderKey, Select, Statement};
 use secantus_storage::vector_index::{
