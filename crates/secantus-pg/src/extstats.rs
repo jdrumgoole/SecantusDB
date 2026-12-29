@@ -30,6 +30,9 @@ pub(crate) const STATEXT_DATA_COLLECTION: &str = "__sql_statext_data__";
 /// sample (`build_sorted_items`).
 const WIDTH_THRESHOLD: usize = 1024;
 
+/// Rows sampled, and the rows their table is estimated to hold.
+type Sample = (Vec<Document>, f64);
+
 /// The subtype of what stands for a wide value in ANALYZE's sample.
 const WIDTH_ONLY: bson::spec::BinarySubtype = bson::spec::BinarySubtype::UserDefined(0xfd);
 
@@ -363,7 +366,7 @@ impl PgHandler {
         table: &str,
         targrows: usize,
         with_wide: bool,
-    ) -> PgWireResult<(Vec<Document>, f64)> {
+    ) -> PgWireResult<Sample> {
         let virtual_rows = self.virtual_rows_checked(table, &Document::new())?;
         let ctid = |d: &Document| crate::heap::ctid_of(d).unwrap_or(0);
         // Each row's place in the heap, and its number in the stored order.
@@ -453,7 +456,7 @@ impl PgHandler {
         &self,
         table: &str,
         def: &TableDef,
-        sample: &(Vec<Document>, f64),
+        sample: &Sample,
         columns: &[String],
         target: usize,
     ) -> PgWireResult<()> {
@@ -504,7 +507,7 @@ impl PgHandler {
             // tree's, built as inherited statistics. A partitioned table has
             // no rows of its own: its statistics are its tree's.
             let partitioned = crate::partition::is_partitioned(def);
-            let mut variants: Vec<(Cow<(Vec<Document>, f64)>, bool, String)> =
+            let mut variants: Vec<(Cow<Sample>, bool, String)> =
                 vec![(Cow::Borrowed(sample), partitioned, name.clone())];
             let descendants = secantus_pgplan::inherit::descendants(table);
             if !partitioned && !descendants.is_empty() {
