@@ -135,6 +135,86 @@ impl File for Open {
     }
 }
 
+/// [`Memory`], and every state a kill can leave: at each write to the log, the
+/// files with that write cut short wherever a record of it can end.
+#[derive(Clone, Default)]
+struct Cut {
+    files: Memory,
+    states: Arc<Mutex<Option<Vec<Memory>>>>,
+}
+
+struct CutFile {
+    of: Cut,
+    name: String,
+    file: Box<dyn File>,
+}
+
+impl FileSystem for Cut {
+    fn list(&self, directory: &str, prefix: &str) -> io::Result<Vec<String>> {
+        self.files.list(directory, prefix)
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.files.exists(name)
+    }
+
+    fn open(&self, name: &str, kind: FileKind, create: bool) -> io::Result<Box<dyn File>> {
+        Ok(Box::new(CutFile {
+            of: self.clone(),
+            name: name.to_string(),
+            file: self.files.open(name, kind, create)?,
+        }))
+    }
+
+    fn remove(&self, name: &str, durable: bool) -> io::Result<()> {
+        self.files.remove(name, durable)
+    }
+
+    fn rename(&self, from: &str, to: &str, durable: bool) -> io::Result<()> {
+        self.files.rename(from, to, durable)
+    }
+
+    fn size(&self, name: &str) -> io::Result<u64> {
+        self.files.size(name)
+    }
+}
+
+impl File for CutFile {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.file.read_at(offset, out)
+    }
+
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_at(offset, bytes)?;
+        if let Some(states) = &mut *self.of.states.lock().unwrap() {
+            // A log record starts at a multiple of 128 bytes.
+            let records = match self.name.contains("WiredTigerLog.") {
+                true => bytes.len().div_ceil(128),
+                false => 0,
+            };
+            for cut in (0..records).map(|r| r * 128) {
+                let state = self.of.files.copy();
+                let log = state.get(&self.name)?;
+                log.write().unwrap()[offset as usize + cut..][..bytes.len() - cut].fill(0);
+                states.push(state);
+            }
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.file.size()
+    }
+
+    fn truncate(&self, size: u64) -> io::Result<()> {
+        self.file.truncate(size)
+    }
+
+    fn sync(&self, wait: bool) -> io::Result<()> {
+        self.file.sync(wait)
+    }
+}
+
 static HOMES: AtomicU64 = AtomicU64::new(0);
 
 /// The home of one open: it holds nothing the next one needs.
@@ -178,12 +258,16 @@ const MODES: [Mode; 3] = [
 ];
 
 fn open(files: &Memory, mode: Mode) -> (Storage, Home) {
+    open_on(Arc::new(files.clone()), mode)
+}
+
+fn open_on(files: Arc<dyn FileSystem>, mode: Mode) -> (Storage, Home) {
     let home = Home::new();
     let storage = Storage::open_with_options(
         home.0.to_str().unwrap(),
         &StorageOptions {
             durable: Some(true),
-            files: Some(Files(Arc::new(files.clone()))),
+            files: Some(Files(files)),
             data_nonlogged: Some(mode.data_nonlogged),
             replica_set: mode.member,
             checkpoint_seconds: Some(1),
@@ -412,6 +496,43 @@ fn a_standalone_copied_while_one_document_changes_opens() {
             assert_eq!(copied.collection_sizes("app", "one").unwrap().records, 1);
         }
     });
+}
+
+/// WiredTiger logs a table's creation and its drop as several records each: a
+/// kill can leave a table without its file. The store opens, and what is left
+/// of the table goes.
+#[test]
+fn a_store_killed_while_a_table_is_made_or_dropped_opens() {
+    for mode in MODES {
+        let files = Cut::default();
+        let (st, _home) = open_on(Arc::new(files.clone()), mode);
+        *files.states.lock().unwrap() = Some(Vec::new());
+        let doc = bson::to_vec(&doc! {"_id": 1}).unwrap();
+        st.insert_one("app", "c", &doc).unwrap();
+        let table = st.collection_table_name("app", "c").unwrap().unwrap();
+        st.drop_collection("app", "c").unwrap();
+        for _ in 0..200 {
+            st.reap_dropped_tables();
+            if !st.wt_table_names().unwrap().contains(&table) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!st.wt_table_names().unwrap().contains(&table), "{mode:?}");
+        let states = files.states.lock().unwrap().take().unwrap();
+        assert!(states.len() > 10, "{mode:?}: {}", states.len());
+        for (n, state) in states.iter().enumerate() {
+            let (left, _home) = open(state, mode);
+            let what = format!("{mode:?}, state {n} of {}", states.len());
+            check(&left, &what);
+            if left.collection_exists("app", "c").unwrap() {
+                let held = left.collection_sizes("app", "c").unwrap().records;
+                assert!((0..=1).contains(&held), "{what}: {held}");
+            } else {
+                assert!(!left.wt_table_names().unwrap().contains(&table), "{what}");
+            }
+        }
+    }
 }
 
 /// A table dropped while the store runs is gone after a crash too, wherever

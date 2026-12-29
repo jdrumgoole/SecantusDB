@@ -1,4 +1,4 @@
-### Storage: an unclean open no longer reads the whole store, and four recovery fixes
+### Storage: an unclean open no longer reads the whole store, and five recovery fixes
 
 A store opened on files of the caller's own (`StorageOptions::files`, as the
 agent cloud's workers do) keeps each collection's sizes with the transactions
@@ -28,3 +28,6 @@ database was in use, no longer counts every document and index entry again.
   collection or index was dropped could refuse to open: the dropped table was
   gone before the drop was part of what recovery goes back to. It now stays
   until then (`a_dropped_table_outlives_the_moment_a_crash_goes_back_to`).
+- A store killed while a collection's or an index's table was being made or
+  dropped could refuse to open with "No such file or directory"
+  (`a_store_killed_while_a_table_is_made_or_dropped_opens`).

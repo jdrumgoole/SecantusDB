@@ -19017,16 +19017,10 @@ impl Storage {
             .sizes
             .load(&session, fingerprint, &placements, &self.oplog_uri)?;
         if self.files.is_none() {
-            // Nothing will keep the table in step.
-            match session.open_cursor(kept_sizes::TABLE, None) {
-                Ok(cur) => {
-                    drop(cur);
-                    session.drop_table(kept_sizes::TABLE, None)?;
-                    kept_sizes::set_oplog_size(&session, None)?;
-                }
-                Err(e) if e.is_not_found() || e.is_missing_table() => {}
-                Err(e) => return Err(e.into()),
-            }
+            // Nothing will keep the table in step. `force`: it may not be
+            // there, or be what a kill left of it.
+            kept_sizes::set_oplog_size(&session, None)?;
+            session.drop_table(kept_sizes::TABLE, Some("force=true"))?;
         }
         let mut kept_oplog = None;
         if self.files.is_some() {
@@ -30232,7 +30226,9 @@ fn reconcile_idents(session: &Session) -> Result<()> {
         }
     }
     for uri in orphans {
-        session.drop_table(&uri, None)?;
+        // `force`: a drop is several records of WiredTiger's log, and a kill
+        // between them left this one without its file.
+        session.drop_table(&uri, Some("force=true"))?;
     }
     Ok(())
 }
