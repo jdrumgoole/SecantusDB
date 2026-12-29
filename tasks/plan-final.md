@@ -242,7 +242,6 @@ The items where data or access may be wrong. Platform in brackets.
 | RP-848, RP-1652 | false SSI conflicts on GIN predicate locks | one cause is likely; `autovacuum_naptime = 1` under `stress-ng` [Linux] |
 | RP-1081, RP-1775, RP-2001, RP-495 | visibility: a new table not there for the next statement; a REPEATABLE READ write missing from a later index; the move's write window | forced interleavings, any platform; Linux first, where two of them were seen |
 | RP-1579 | a failed ALTER TABLE leaves its rows rewritten | [macOS] |
-| RM-843 | a write does not yield and re-read as mongod's does | finish `plan-rm843-write-yield.md` from slice 1 [macOS, M1] |
 | RM-318 | `--repair` leaves a resurrected duplicate | [macOS, M1] |
 | RM-10042 | the Windows service's answer to PRESHUTDOWN | a Windows VM that can be shut down and powered off on demand [Windows] W3 |
 
@@ -334,7 +333,7 @@ family 6's 36 items, started on `pg-batch` on 2026-12-20.
 | group | items | approach |
 | --- | --- | --- |
 | failing gap tests | RM-305, RM-827, RM-10084, RM-10085, RM-170, RM-10048 | first; ordinary fixes |
-| structural | RM-843 (write yield), RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, mongod's mechanism from the r8.2.11 source |
+| structural | RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, mongod's mechanism from the r8.2.11 source |
 | mongod's own answer varies | RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, RM-1082 | decision D3 |
 | needs an outside binary | RM-008 (mongocryptd), RM-358 (mongot) | decision D4 |
 | measurements | section 4, Phase 3 | |

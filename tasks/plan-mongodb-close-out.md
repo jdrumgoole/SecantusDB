@@ -8,7 +8,7 @@ D1-D8 still hold; where the two differ about MongoDB, this file is newer.
 **Status, 2026-12-29.** Phase 1 is done: #4007, released as
 `secantus-mdb` 0.5.3-beta.201, and its 53 issues are closed, each with its
 own measurement on the released binary. Phase 2: #3849, #3850, #3813, #2078,
-#1227 and #1786 are fixed (#4009); RM-843 is built and in test; RM-004,
+#1227 and #1786 are fixed (#4009); RM-843 is done; RM-004,
 RM-765 and RM-099 are open. The seven Python-server issues are closed: two
 (#1226, #1747) affected the Rust server and were fixed in #4009. Phases 3
 to 6 have not started.
