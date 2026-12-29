@@ -225,6 +225,7 @@ impl StoreOptions {
 
 /// [`open_storage`] with everything [`StoreOptions`] can say.
 pub fn open_storage_with(home: &str, options: &StoreOptions) -> secantus_storage::Result<Storage> {
+    secantus_pgplan::cancel::ask_for_memory(secantus_core::process_memory::room_for);
     let force = std::env::var("SECANTUS_FORCE_DURABLE").as_deref() == Ok("1");
     let fast = std::env::var("SECANTUS_TEST_FAST_STORAGE").as_deref() == Ok("1");
     // The same engine knobs as `Storage::open`'s default config, with only

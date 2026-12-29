@@ -1345,7 +1345,9 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         "repeat" => {
             need(2)?;
             let n = as_i64(&arg(1)).unwrap_or(0).max(0) as usize;
-            Ok(Bson::String(s(0).repeat(n)))
+            let subject = s(0);
+            crate::cancel::text_of(subject.len().saturating_mul(n))?;
+            Ok(Bson::String(subject.repeat(n)))
         }
         "reverse" => {
             need(1)?;
@@ -1568,6 +1570,9 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
             if fill.is_empty() {
                 return Ok(Bson::String(subject.iter().collect()));
             }
+            // Each character may take the encoding's longest.
+            let longest = crate::server_encoding::max_length();
+            crate::cancel::text_of(width.saturating_mul(longest))?;
             let pad: String = fill.iter().cycle().take(width - subject.len()).collect();
             let body: String = subject.iter().collect();
             Ok(Bson::String(if name == "lpad" {

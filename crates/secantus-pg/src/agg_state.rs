@@ -463,8 +463,8 @@ impl TransState {
                         t.len()
                     }
                     Some(text) => {
-                        text.push_str(sep);
-                        text.push_str(t);
+                        append(text, sep)?;
+                        append(text, t)?;
                         sep.len() + t.len()
                     }
                 });
@@ -479,8 +479,8 @@ impl TransState {
                         part.len() + 1
                     }
                     Some(text) => {
-                        text.push_str(", ");
-                        text.push_str(&part);
+                        append(text, ", ")?;
+                        append(text, &part)?;
                         part.len() + 2
                     }
                 });
@@ -946,6 +946,30 @@ impl SortedInput {
         }
         state.value(item, interrupts)
     }
+}
+
+/// `appendBinaryStringInfo`: the buffer doubles, asking for the memory first,
+/// up to the most one allocation may be.
+fn append(text: &mut String, more: &str) -> PgWireResult<()> {
+    if more.len() > text.capacity() - text.len() {
+        if text.len() + more.len() >= secantus_pgplan::cancel::MAX_ALLOC_SIZE {
+            let mut info = ErrorInfo::new("ERROR".into(), "54000".into(), "out of memory".into());
+            info.detail = Some(format!(
+                "Cannot enlarge string buffer containing {} bytes by {} more bytes.",
+                text.len(),
+                more.len()
+            ));
+            return Err(PgWireError::UserError(Box::new(info)));
+        }
+        // The old one is still there while it is copied. Small ones are left
+        // to the row's own look.
+        let copied = text.len() + more.len();
+        if copied >= 1 << 20 {
+            secantus_pgplan::cancel::memory_for(copied).map_err(|e| PgHandler::err(&e))?;
+        }
+    }
+    text.push_str(more);
+    Ok(())
 }
 
 fn sort_error(e: String) -> PgWireError {
