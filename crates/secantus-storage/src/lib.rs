@@ -8780,10 +8780,10 @@ fn roll_back_to_replay_position(conn: &Connection) -> Result<()> {
     let position = {
         let session = conn.open_session()?;
         if stored_data_logging(&session)? != Some(true)
-            || conn
+            || !conn
                 .query_timestamp("get=recovery")?
                 .trim_start_matches('0')
-                != ""
+                .is_empty()
             || sizes::SizeStorer::clean_close_marker(&session)?.is_some()
         {
             return Ok(());
@@ -29242,16 +29242,12 @@ impl Storage {
             return Ok(None);
         }
         // The best index: most columns of one value, then a closed range.
-        let mut best: Option<(
-            (usize, bool),
-            Option<IndexDesc>,
-            Vec<Bson>,
-            Option<scan_bounds::Bounds>,
-        )> = None;
+        type Route = (Option<IndexDesc>, Vec<Bson>, Option<scan_bounds::Bounds>);
+        let mut best: Option<((usize, bool), Route)> = None;
         let on_id = scan_bounds::for_filter(filter, "_id", false).filter(|b| !b.broad);
         if let Some(b) = on_id {
             let score = (usize::from(b.one_value().is_some()), b.closed());
-            best = Some((score, None, Vec::new(), Some(b)));
+            best = Some((score, (None, Vec::new(), Some(b))));
         }
         for desc in self.planner_descs(session, db, coll)? {
             if desc.sparse
@@ -29297,10 +29293,10 @@ impl Storage {
                 bounds.as_ref().is_some_and(scan_bounds::Bounds::closed),
             );
             if best.as_ref().is_none_or(|(have, ..)| score > *have) {
-                best = Some((score, Some(desc), prefix, bounds));
+                best = Some((score, (Some(desc), prefix, bounds)));
             }
         }
-        let Some((score, desc, prefix, bounds)) = best else {
+        let Some((score, (desc, prefix, bounds))) = best else {
             return Ok(None);
         };
         if !last && score == (0, false) {

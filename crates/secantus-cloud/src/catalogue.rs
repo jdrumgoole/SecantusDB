@@ -342,6 +342,7 @@ impl Catalogue {
         Ok(records)
     }
 
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> Result2<u64> {
         Ok(self.db.begin_read()?.open_table(DATABASES)?.len()?)
     }
@@ -505,7 +506,7 @@ pub(crate) mod tests {
             assert_eq!(c.get(&changed.id).unwrap(), Some(newer));
             assert_eq!(c.get(&other.id).unwrap(), Some(other.clone()));
             let ids = vec![gone.id.clone(), other.id.clone()];
-            assert_eq!(c.unknown(ids).unwrap(), [gone.id.clone()]);
+            assert_eq!(c.unknown(ids).unwrap(), std::slice::from_ref(&gone.id));
             c.set_complete().await.unwrap();
         }
         let c = Catalogue::open(&path).unwrap();

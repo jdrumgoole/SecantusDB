@@ -450,7 +450,7 @@ fn a_store_copied_while_collections_come_and_go_opens() {
                 for coll in copied.list_collections("app").unwrap() {
                     let all = copied.count_matching("app", &coll, &doc! {}, None);
                     let held = copied.collection_sizes("app", &coll).unwrap().records;
-                    assert_eq!(all.unwrap() as i64, held as i64, "{coll} of copy {n}");
+                    assert_eq!(all.unwrap() as i64, held, "{coll} of copy {n}");
                 }
             }
         });
