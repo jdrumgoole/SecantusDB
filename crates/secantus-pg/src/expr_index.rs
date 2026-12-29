@@ -89,9 +89,45 @@ pub(crate) struct ExprIndex {
     /// trailing blanks trimmed (`bcTruelen`), as `bpcharcmp` compares
     /// (RP-693).
     bpchar: Vec<bool>,
+    /// Per expression that keys a vector, the vector itself, and the
+    /// dimensions of those the index holds (0 for none yet).
+    vectors: Vec<Option<VectorKey>>,
     predicate: Option<secantus_pgplan::ColumnExpr>,
     /// `NULLS NOT DISTINCT`: a NULL value is a key like any other.
     nulls_not_distinct: bool,
+}
+
+/// A key of a btree's `vector_ops`. `vector_cmp` compares two vectors of the
+/// same dimensions only, so an index never holds two that differ.
+struct VectorKey {
+    column: secantus_pgplan::ColumnExpr,
+    dims: std::cell::Cell<usize>,
+}
+
+impl VectorKey {
+    fn check(&self, key: &Bson) -> PgWireResult<()> {
+        let dims = key_dims(key);
+        if dims == 0 {
+            return Ok(());
+        }
+        match self.dims.replace(dims) {
+            held if held != 0 && held != dims => Err(PgHandler::user_error(
+                "22000",
+                format!("different vector dimensions {held} and {dims}"),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The dimensions of the vector a `__vector_sortkey` is of; 0 for a NULL's.
+/// The index holds it as every `bytea` key: its hex digits, then a `\x01`.
+fn key_dims(key: &Bson) -> usize {
+    match key {
+        Bson::Binary(b) => b.bytes.len() / 4,
+        Bson::String(s) => s.split('\u{1}').next().map_or(0, str::len) / 8,
+        _ => 0,
+    }
 }
 
 impl ExprIndex {
@@ -112,8 +148,11 @@ impl ExprIndex {
         // NULL may still error (RP-1458).
         let mut no_key = false;
         let mut values = Vec::with_capacity(self.exprs.len());
-        for (e, bpchar) in self.exprs.iter().zip(&self.bpchar) {
+        for ((e, bpchar), vector) in self.exprs.iter().zip(&self.bpchar).zip(&self.vectors) {
             let v = secantus_pgplan::apply_row_expr(e, row).map_err(|e| PgHandler::err(&e))?;
+            if let Some(vector) = vector {
+                vector.check(&v)?;
+            }
             let v = match v {
                 Bson::String(s) if *bpchar => Bson::String(s.trim_end_matches(' ').to_string()),
                 v => v,
@@ -167,7 +206,9 @@ impl PgHandler {
             .map(|ix| {
                 ix.exprs
                     .iter()
-                    .map(|e| {
+                    .zip(&ix.vectors)
+                    .map(|(e, vector)| {
+                        let e = vector.as_ref().map_or(e, |v| &v.column);
                         secantus_pgplan::apply_row_expr(e, row).map_err(|e| PgHandler::err(&e))
                     })
                     .collect()
@@ -190,9 +231,59 @@ impl PgHandler {
             .iter()
             .filter(|ix| secantus_storage::index_ready(ix))
         {
-            out.extend(Self::plan_expr_index(def, ix)?);
+            let Some(planned) = Self::plan_expr_index(def, ix)? else {
+                continue;
+            };
+            if planned.vectors.iter().any(Option::is_some) {
+                self.read_vector_dims(def, ix.get_str("name").unwrap_or_default(), &planned)?;
+            }
+            out.push(planned);
         }
         Ok(out)
+    }
+
+    /// The dimensions of the vectors the index `name` holds, from one entry:
+    /// its last, or its first where the last is a NULL.
+    fn read_vector_dims(&self, def: &TableDef, name: &str, ix: &ExprIndex) -> PgWireResult<()> {
+        let failed = |e| Self::storage_err("could not read an index", e);
+        for backward in [true, false] {
+            let edge = self
+                .storage
+                .index_entries_from(
+                    self.db(),
+                    &def.name,
+                    name,
+                    secantus_storage::IndexPos::Edge,
+                    None,
+                    1,
+                    backward,
+                )
+                .map_err(failed)?;
+            let Some(entry) = edge.first() else {
+                return Ok(());
+            };
+            let page = self
+                .storage
+                .index_keys_page(self.db(), &def.name, name, &entry.resume, false, 1)
+                .map_err(failed)?;
+            let Some(key) = page
+                .and_then(|p| p.keys.into_iter().next())
+                .and_then(|k| k.values.into_iter().next())
+            else {
+                return Ok(());
+            };
+            for (i, vector) in ix.vectors.iter().enumerate() {
+                let Some(vector) = vector else { continue };
+                let dims = match &key {
+                    Bson::Document(d) => d.get(i.to_string()).map_or(0, key_dims),
+                    key => key_dims(key),
+                };
+                if vector.dims.get() == 0 {
+                    vector.dims.set(dims);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The index `ix` describes, planned; `None` for one without
@@ -215,6 +306,7 @@ impl PgHandler {
                         check_only: true,
                         exprs: Vec::new(),
                         bpchar: Vec::new(),
+                        vectors: Vec::new(),
                         predicate: Some(plan_predicate(p)?),
                         nulls_not_distinct: false,
                     })
@@ -237,12 +329,30 @@ impl PgHandler {
             .zip(&planned)
             .map(|(sql, e)| is_bpchar_key(def, sql, e))
             .collect();
+        let vectors = exprs
+            .iter()
+            .map(|sql| {
+                let Some(column) = sql
+                    .strip_prefix("__vector_sortkey(")
+                    .and_then(|s| s.strip_suffix(')'))
+                else {
+                    return Ok(None);
+                };
+                let column = secantus_pgplan::plan_check_expression(column, def)
+                    .map_err(|e| Self::err(&e))?;
+                Ok(Some(VectorKey {
+                    column,
+                    dims: std::cell::Cell::new(0),
+                }))
+            })
+            .collect::<PgWireResult<Vec<_>>>()?;
         let predicate = sql_predicate.map(plan_predicate).transpose()?;
         Ok(Some(ExprIndex {
             field: Self::expression_index_field(&name),
             check_only: false,
             exprs: planned,
             bpchar,
+            vectors,
             predicate,
             nulls_not_distinct: crate::nulls_not_distinct(ix),
         }))

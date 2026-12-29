@@ -77,6 +77,8 @@ thread_local! {
     /// Whether a poll has failed in the running command (see [`tripped`]):
     /// an interrupt some caller turned into a value is still its answer.
     static TRIPPED: Cell<bool> = const { Cell::new(false) };
+    /// Whether it was killed for want of memory (see [`out_of_memory`]).
+    static OUT_OF_MEMORY: Cell<bool> = const { Cell::new(false) };
     /// The running operation's interrupt checks (see [`check_for_interrupt`]).
     /// Shared so that `currentOp` can read a running operation's count
     /// from another thread, as mongod's row lists it.
@@ -242,7 +244,7 @@ pub fn start_yield_clock() {
 /// a cursor's check-in -- and its count is theirs (RM-360).
 pub fn check_for_interrupt() -> Result<(), MaxTimeMsExpired> {
     bump_checks();
-    if interrupted() || expired() {
+    if interrupted() || expired() || kill_for_memory() {
         return Err(trip());
     }
     Ok(())
@@ -545,6 +547,28 @@ pub fn tripped() -> bool {
     TRIPPED.with(Cell::get)
 }
 
+/// Kill the running operation if the process has no memory left for it. A
+/// host would end a mongod whole.
+fn kill_for_memory() -> bool {
+    if !crate::process_memory::exhausted() {
+        return false;
+    }
+    // One no kill can reach (a background job's) is not ended by this either.
+    INTERRUPT.with(|c| {
+        c.borrow().as_ref().is_some_and(|flag| {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            OUT_OF_MEMORY.with(|o| o.set(true));
+            true
+        })
+    })
+}
+
+/// Whether the running operation was killed because the process had no memory
+/// left for it.
+pub fn out_of_memory() -> bool {
+    OUT_OF_MEMORY.with(Cell::get)
+}
+
 fn trip() -> MaxTimeMsExpired {
     TRIPPED.with(|t| t.set(true));
     MaxTimeMsExpired
@@ -626,6 +650,7 @@ impl Drop for TripScope {
 
 /// Start counting failed polls for one command (see [`tripped`]).
 pub fn trip_scope() -> TripScope {
+    OUT_OF_MEMORY.with(|o| o.set(false));
     TripScope {
         outer: TRIPPED.with(|t| t.replace(false)),
     }

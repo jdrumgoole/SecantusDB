@@ -423,6 +423,8 @@ pub struct ServerParams {
     /// exists -- deleting every user does not reopen it until a restart
     /// (measured 8.2.11, 2026-09-30).
     users_seen: std::sync::atomic::AtomicBool,
+    /// How many times a parameter was set, and whoever waits for the next.
+    changes: Changes,
     /// Bumped by every user and role command, so that a connection's cached
     /// effective privileges (`rbac::effective`) are recomputed after one.
     user_cache_generation: std::sync::atomic::AtomicU64,
@@ -465,6 +467,20 @@ pub struct ServerParams {
     query_stats: std::sync::Arc<crate::query_stats::QueryStatsStore>,
     /// The `dbCheck` runs in progress, and the queue they wait in.
     db_checks: std::sync::Arc<crate::db_check::DbCheckRuns>,
+}
+
+/// See [`ServerParams::changes`].
+#[derive(Default)]
+struct Changes {
+    count: Mutex<u64>,
+    more: std::sync::Condvar,
+}
+
+impl Changes {
+    fn note(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.more.notify_all();
+    }
 }
 
 impl ServerParams {
@@ -784,6 +800,27 @@ impl ServerParams {
             }
             guard.insert(name.to_string(), value);
         }
+        self.changes.note();
+    }
+
+    /// How many times a parameter was set.
+    pub fn changes(&self) -> u64 {
+        *self.changes.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sleep `time`, or until [`Self::changes`] is no longer `seen`.
+    pub fn wait_for_change(&self, seen: u64, time: std::time::Duration) {
+        let count = self.changes.count.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .changes
+            .more
+            .wait_timeout_while(count, time, |count| *count == seen)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// End every [`Self::wait_for_change`], as the server stops.
+    pub fn wake(&self) {
+        self.changes.note();
     }
 
     /// Apply a value `set` stored to execution control (mongod's
@@ -855,6 +892,7 @@ const STARTUP: &[(&str, bool)] = &[
     (crate::accepted::PARAMETER, true),
     (BATCH_USER_DELETES, true),
     ("TransactionRecordMinimumLifetimeMinutes", false),
+    (crate::ftdc::ENABLED_PARAMETER, true),
     ("disableLogicalSessionCacheRefresh", true),
     ("localLogicalSessionTimeoutMinutes", false),
     ("logicalSessionRefreshMillis", false),

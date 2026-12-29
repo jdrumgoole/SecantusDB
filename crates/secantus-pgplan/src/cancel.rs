@@ -98,6 +98,58 @@ pub(crate) fn check() -> Result<()> {
     }
 }
 
+/// Whether the process can give a statement this many bytes more.
+static ROOM: std::sync::OnceLock<fn(usize) -> bool> = std::sync::OnceLock::new();
+
+/// Ask `room` before a statement takes memory: PostgreSQL's allocator refuses
+/// a statement what there is no memory for, where Rust's ends the process.
+pub fn ask_for_memory(room: fn(usize) -> bool) {
+    // Every server of a process asks the same.
+    let _ = ROOM.set(room);
+}
+
+/// Refuse, as `palloc` does, to go on with no memory for `bytes` more.
+pub fn memory_for(bytes: usize) -> Result<()> {
+    match ROOM.get() {
+        Some(room) if !room(bytes) => Err(Error::Sqlstate("53200", "out of memory".into())),
+        _ => Ok(()),
+    }
+}
+
+/// [`memory_for`] of nothing more, for what every row evaluates: it looks at
+/// each 64th call.
+pub(crate) fn memory() -> Result<()> {
+    thread_local!(static CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) });
+    let n = CALLS.with(|c| {
+        c.set(c.get().wrapping_add(1));
+        c.get()
+    });
+    if n.is_multiple_of(64) {
+        memory_for(0)
+    } else {
+        Ok(())
+    }
+}
+
+/// Refuse a text of `bytes`, before it is made: PostgreSQL's functions that
+/// make one of a length asked for check it against `MaxAllocSize`.
+pub(crate) fn text_of(bytes: usize) -> Result<()> {
+    if bytes.saturating_add(4) > MAX_ALLOC_SIZE {
+        return Err(Error::Sqlstate(
+            "54000",
+            "requested length too large".into(),
+        ));
+    }
+    // A small one is not worth a look.
+    if bytes >= 1 << 20 {
+        memory_for(bytes)?;
+    }
+    Ok(())
+}
+
+/// `MaxAllocSize`: 1 GB less one byte.
+pub const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+
 thread_local! {
     /// Whether the expression walks are cancellation points too
     /// (`with_walk_checks`), and how many nodes they have visited.

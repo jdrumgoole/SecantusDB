@@ -343,10 +343,12 @@ where
                                 let status = socket.transaction_status();
                                 send_ready_for_query(socket, status).await?
                             } else {
-                                // In the extended protocol (at least as
-                                // implemented by rust-postgres) we get a Sync
-                                // after the CopyDone, so we should let the
-                                // on_sync handler send the ReadyForQuery.
+                                // SecantusDB patch: the copy is over, and the
+                                // Sync that follows the CopyDone is answered
+                                // as any other. Left in copy mode, it was
+                                // ignored, and rust-postgres's `copy_in`
+                                // waited for ever.
+                                socket.set_state(PgWireConnectionState::ReadyForQuery);
                             }
                         }
                         err => return err,

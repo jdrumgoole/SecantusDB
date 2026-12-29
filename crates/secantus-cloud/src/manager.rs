@@ -191,6 +191,9 @@ pub struct Manager {
     pub counters: Counters,
     pools: [Arc<Pool>; 2],
     awake: Mutex<HashMap<DbId, Arc<Instance>>>,
+    /// How many connections are logged in to each database that has any,
+    /// asleep or not.
+    seats: Mutex<HashMap<DbId, usize>>,
     slots: Arc<Semaphore>,
     stopping: AtomicBool,
     clock: Instant,
@@ -213,6 +216,24 @@ pub struct Attached {
     pub instance: Arc<Instance>,
     pub busy: Busy,
     pub stream: UnixStream,
+}
+
+/// One connection's place among those one database may have.
+pub struct Seat {
+    manager: Arc<Manager>,
+    database: DbId,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut seats = locked(&self.manager.seats);
+        if let Some(taken) = seats.get_mut(&self.database) {
+            *taken -= 1;
+            if *taken == 0 {
+                seats.remove(&self.database);
+            }
+        }
+    }
 }
 
 enum Closing {
@@ -247,6 +268,7 @@ impl Manager {
             volumes,
             counters: Counters::default(),
             awake: Mutex::default(),
+            seats: Mutex::default(),
             stopping: AtomicBool::new(false),
             clock: Instant::now(),
             wakes: Mutex::default(),
@@ -271,6 +293,26 @@ impl Manager {
             at_ms: crate::config::now_ms(),
             error,
         });
+    }
+
+    /// A place for one more connection to a database, or `None` when it has
+    /// as many as it may.
+    pub fn seat(self: &Arc<Self>, id: &DbId) -> Option<Seat> {
+        let mut seats = locked(&self.seats);
+        let taken = seats.entry(id.clone()).or_default();
+        if *taken >= self.config.max_connections {
+            return None;
+        }
+        *taken += 1;
+        Some(Seat {
+            manager: self.clone(),
+            database: id.clone(),
+        })
+    }
+
+    /// The connections logged in to a database.
+    pub fn seated(&self, id: &DbId) -> usize {
+        locked(&self.seats).get(id).copied().unwrap_or(0)
     }
 
     pub fn last_trouble(&self, id: &DbId) -> Option<Trouble> {

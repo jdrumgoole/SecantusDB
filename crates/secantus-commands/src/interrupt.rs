@@ -30,9 +30,16 @@ use bson::{doc, Bson, Document};
 use crate::CommandContext;
 
 /// mongod's error for an interrupted operation: 11601 for a kill, 50 for a
-/// spent budget.
+/// spent budget; and this server's own, for one that would have taken more
+/// memory than the server may use.
 fn error_of(killed: bool) -> (i32, &'static str, &'static str) {
-    if killed {
+    if killed && secantus_core::deadline::out_of_memory() {
+        (
+            146,
+            "ExceededMemoryLimit",
+            "the server has no memory left for this operation",
+        )
+    } else if killed {
         (11601, "Interrupted", "operation was interrupted")
     } else {
         use secantus_core::deadline::MaxTimeMsExpired as E;

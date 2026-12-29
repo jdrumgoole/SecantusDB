@@ -714,6 +714,27 @@ impl PgHandler {
         }
     }
 
+    /// [`tree_objects`] of each expression over the relation `from` (its FROM
+    /// item's text), as the catalog in `cat` resolves its operators and
+    /// functions; nothing for one the analysis does not transcribe.
+    pub(crate) fn expression_objects(
+        &self,
+        cat: &Catalog,
+        from: &str,
+        expr: &str,
+    ) -> Vec<(i64, i64)> {
+        let ctx = secantus_pgplan::nodetostring::AnalysisContext {
+            catalog: cat,
+            search_path: self.rule_search_path(cat),
+            temp_namespace: self.rule_temp_namespace(cat),
+            allow_system_table_mods: false,
+        };
+        let source = format!("SELECT {expr} FROM {from}");
+        secantus_pgplan::nodetostring::select_tree(&ctx, &source)
+            .map(|t| tree_objects(&t))
+            .unwrap_or_default()
+    }
+
     fn statement_rule_trees_inner(
         &self,
         kind: char,
@@ -846,6 +867,27 @@ impl PgHandler {
         }
         out
     }
+}
+
+/// The functions, operators and constants' types a tree names, as
+/// `find_expr_references` records them, by `(class, oid)`.
+pub(crate) fn tree_objects(tree: &str) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut words = tree.split_ascii_whitespace();
+    while let Some(w) = words.next() {
+        let class = match w {
+            ":funcid" | ":aggfnoid" | ":winfnoid" => 1255,
+            ":opno" => 2617,
+            ":consttype" => 1247,
+            _ => continue,
+        };
+        if let Some(oid) = words.next().and_then(|n| n.parse().ok()) {
+            if !out.contains(&(class, oid)) {
+                out.push((class, oid));
+            }
+        }
+    }
+    out
 }
 
 /// Every constraint oid a stored tree's queries list in `constraintDeps`.

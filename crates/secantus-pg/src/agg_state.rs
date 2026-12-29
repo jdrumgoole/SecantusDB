@@ -190,6 +190,10 @@ pub(crate) enum TransState {
     Interval(i64, Option<Bson>),
     /// `sum(money)`: the cents, NULL until a value arrives (`cash_pl`).
     Money(Option<i64>),
+    /// `sum(vector)`: `vector_add`'s total.
+    VectorSum(Option<Bson>),
+    /// `avg(vector)`: `vector_accum`'s count and sums.
+    VectorAvg(Box<secantus_pgplan::vector::AvgState>),
     /// The variance family over floats, and over integers and numerics.
     FloatVariance(aggregates::Variance),
     NumericVariance(Box<secantus_pgplan::numeric::NumericVariance>),
@@ -323,6 +327,12 @@ impl TransState {
             AggFunc::Avg if number => TransState::Avg(Box::default()),
             // `cash_pl` over the cents; PostgreSQL has no `avg(money)`.
             AggFunc::Sum if ty == Some("money") => TransState::Money(None),
+            AggFunc::Sum if ty.is_some_and(secantus_pgplan::vector::is_vector_type) => {
+                TransState::VectorSum(None)
+            }
+            AggFunc::Avg if ty.is_some_and(secantus_pgplan::vector::is_vector_type) => {
+                TransState::VectorAvg(Box::default())
+            }
             AggFunc::Sum | AggFunc::Avg => return None,
             AggFunc::VarSamp | AggFunc::VarPop | AggFunc::StddevSamp | AggFunc::StddevPop => {
                 if float {
@@ -453,8 +463,8 @@ impl TransState {
                         t.len()
                     }
                     Some(text) => {
-                        text.push_str(sep);
-                        text.push_str(t);
+                        append(text, sep)?;
+                        append(text, t)?;
                         sep.len() + t.len()
                     }
                 });
@@ -469,8 +479,8 @@ impl TransState {
                         part.len() + 1
                     }
                     Some(text) => {
-                        text.push_str(", ");
-                        text.push_str(&part);
+                        append(text, ", ")?;
+                        append(text, &part)?;
                         part.len() + 2
                     }
                 });
@@ -533,6 +543,21 @@ impl TransState {
             }
             TransState::Sum(s) => s.add(false, value),
             TransState::Avg(s) => s.add(true, value),
+            TransState::VectorSum(total) => {
+                let before = total.as_ref().map_or(0, stream_join::value_mem_bytes);
+                let next = secantus_pgplan::vector::sum_step(total.take(), value)
+                    .map_err(|e| PgHandler::err(&e))?;
+                let after = stream_join::value_mem_bytes(&next);
+                *total = Some(next);
+                return Ok(after.saturating_sub(before));
+            }
+            TransState::VectorAvg(s) => {
+                let before = s.mem_bytes();
+                if let Some(v) = secantus_pgplan::vector::data(value) {
+                    s.add(v).map_err(|e| PgHandler::err(&e))?;
+                }
+                return Ok(s.mem_bytes() - before);
+            }
             TransState::Money(total) => {
                 let cents = secantus_pgplan::money::cents_of(value).ok_or_else(|| {
                     PgHandler::err(&PlanError::Internal(format!("{value:?} is no money")))
@@ -640,6 +665,8 @@ impl TransState {
             }
             TransState::Sum(s) => s.sum(item)?,
             TransState::Avg(s) => s.avg()?,
+            TransState::VectorSum(total) => total.unwrap_or(Bson::Null),
+            TransState::VectorAvg(s) => s.result().map_err(|e| PgHandler::err(&e))?,
             TransState::Money(cents) => cents.map_or(Bson::Null, secantus_pgplan::money::to_bson),
             TransState::Interval(_, None) => Bson::Null,
             TransState::Interval(count, Some(total)) if item.func == AggFunc::Avg => {
@@ -921,8 +948,32 @@ impl SortedInput {
     }
 }
 
+/// `appendBinaryStringInfo`: the buffer doubles, asking for the memory first,
+/// up to the most one allocation may be.
+fn append(text: &mut String, more: &str) -> PgWireResult<()> {
+    if more.len() > text.capacity() - text.len() {
+        if text.len() + more.len() >= secantus_pgplan::cancel::MAX_ALLOC_SIZE {
+            let mut info = ErrorInfo::new("ERROR".into(), "54000".into(), "out of memory".into());
+            info.detail = Some(format!(
+                "Cannot enlarge string buffer containing {} bytes by {} more bytes.",
+                text.len(),
+                more.len()
+            ));
+            return Err(PgWireError::UserError(Box::new(info)));
+        }
+        // The old one is still there while it is copied. Small ones are left
+        // to the row's own look.
+        let copied = text.len() + more.len();
+        if copied >= 1 << 20 {
+            secantus_pgplan::cancel::memory_for(copied).map_err(|e| PgHandler::err(&e))?;
+        }
+    }
+    text.push_str(more);
+    Ok(())
+}
+
 fn sort_error(e: String) -> PgWireError {
-    PgHandler::user_error("XX000", format!("could not sort: {e}"))
+    crate::external_sort::error(e)
 }
 
 /// Whether `item` reads a timestamp whose microseconds are a companion's.
@@ -1204,12 +1255,17 @@ impl<'a> HashTable<'a> {
         interrupts: Interrupts<'_>,
     ) -> PgWireResult<(Groups, Vec<crate::grace_join::Spool>)> {
         let agg = self.agg;
+        let order = crate::vector_group_order(&self.keys)?;
         let groups = self
             .keys
             .into_iter()
             .zip(self.states)
             .map(|(key, states)| Ok((key, state_values(agg, states, interrupts)?)))
             .collect::<PgWireResult<Vec<_>>>()?;
+        let groups = match order {
+            Some(order) => crate::in_order(groups, &order),
+            None => groups,
+        };
         let spilled = self
             .spill
             .unwrap_or_default()

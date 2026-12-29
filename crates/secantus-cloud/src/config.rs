@@ -43,6 +43,8 @@ OPTIONS:
     --worker-processors N    The most processors it may use, such as 0.5 or 2
                              (default: no more than its share when others want
                              them)
+    --max-connections N      The most connections logged in to one database
+                             (default 500)
     --keep-history-days N    How far back a database can be branched
                              (default 7)
     --open-timeout-seconds S How long a store may take to open (default 60)
@@ -74,6 +76,8 @@ pub struct Config {
     pub cache_mb: u32,
     pub worker_memory_mb: u32,
     pub worker_processors: Option<f64>,
+    /// To one database.
+    pub max_connections: usize,
     pub keep_history: Duration,
     pub open_timeout: Duration,
     pub sleep_timeout: Duration,
@@ -128,6 +132,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let (mut mongodb_worker, mut postgresql_worker) = (None, None);
     let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 256_u32);
     let (mut worker_memory_mb, mut worker_processors) = (1024, None);
+    let mut max_connections = 500;
     let mut keep_days: u32 = 7;
     let mut idle = Duration::from_secs(60);
     let mut open_timeout = Duration::from_secs(60);
@@ -170,6 +175,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                         .ok_or_else(|| format!("{flag} takes a number such as 0.5, not {s:?}"))?,
                 );
             }
+            "--max-connections" => max_connections = number(&flag, &value()?)?,
             "--keep-history-days" => keep_days = number(&flag, &value()?)?,
             "--idle-seconds" => idle = seconds(&flag, &value()?)?,
             "--open-timeout-seconds" => open_timeout = seconds(&flag, &value()?)?,
@@ -198,8 +204,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     if tls.is_none() && (tls_require || domain.is_some()) {
         return Err("--tls-require and --domain need --tls-cert-file and --tls-key-file".into());
     }
-    if max_awake == 0 {
-        return Err("--max-awake must be at least 1".into());
+    for (flag, n) in [
+        ("--max-awake", max_awake),
+        ("--max-connections", max_connections),
+    ] {
+        if n == 0 {
+            return Err(format!("{flag} must be at least 1"));
+        }
     }
     if worker_memory_mb < cache_mb.saturating_add(128) {
         return Err(format!(
@@ -238,6 +249,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         cache_mb,
         worker_memory_mb,
         worker_processors,
+        max_connections,
         keep_history: Duration::from_secs(86_400 * u64::from(keep_days)),
         open_timeout,
         sleep_timeout: Duration::from_secs(60),

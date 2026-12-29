@@ -449,6 +449,7 @@ pub(crate) fn extension_description(name: &str) -> Option<&'static str> {
     Some(match name {
         "plpgsql" => "PL/pgSQL procedural language",
         "hstore" => "data type for storing sets of (key, value) pairs",
+        "vector" => "vector data type and ivfflat and hnsw access methods",
         "pg_trgm" => "text similarity measurement and index searching based on trigrams",
         "pgcrypto" => "cryptographic functions",
         "btree_gist" => "support for indexing common datatypes in GiST",
@@ -1475,6 +1476,23 @@ impl PgHandler {
         } else {
             Vec::new()
         };
+        // The base types a user or an extension made, `(oid, typlen,
+        // typstorage)`.
+        let base_types: Vec<(i64, i32, String)> = if name == "pg_attribute" {
+            self.type_catalog_docs(Self::BASE_TYPE_COLLECTION)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|d| {
+                    Some((
+                        d.get("oid").and_then(crate::bson_i64)?,
+                        d.get_i32("typlen").ok()?,
+                        d.get_str("typstorage").ok()?.to_string(),
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let parents: Vec<String> = if name == "pg_class" {
             tables
                 .iter()
@@ -1718,6 +1736,14 @@ impl PgHandler {
                                         Bson::Int32(4)
                                     } else {
                                         Bson::String("p".into())
+                                    }
+                                } else if let Some((_, len, storage)) =
+                                    base_types.iter().find(|(o, ..)| *o == base)
+                                {
+                                    if c == "attlen" {
+                                        Bson::Int32(*len)
+                                    } else {
+                                        Bson::String(storage.clone())
                                     }
                                 } else {
                                     crate::pg_type_facts::builtin(base, column).unwrap_or_else(

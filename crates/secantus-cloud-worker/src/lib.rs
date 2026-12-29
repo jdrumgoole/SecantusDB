@@ -296,6 +296,23 @@ fn end_with_the_gateway() -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// How much of its memory, in MB, is not for operations to take: what one
+/// takes between two looks, and what ending it takes.
+#[cfg(target_os = "linux")]
+const MEMORY_LEFT: u32 = 96;
+
+/// What the allocator keeps for later goes back to the host.
+#[cfg(target_os = "linux")]
+fn give_memory_back() {
+    extern "C" {
+        /// mimalloc's, which both workers' programs allocate with.
+        fn mi_collect(force: bool);
+    }
+    use mimalloc as _;
+    // SAFETY: it may be called on any thread at any time.
+    unsafe { mi_collect(true) }
+}
+
 /// Set to 1, a worker serves without giving up what it does not need.
 const UNCONFINED: &str = "SECANTUS_CLOUD_UNCONFINED";
 
@@ -315,6 +332,14 @@ fn open(
     }
     let listener = UnixListener::bind(&listen)
         .map_err(|e| refusal(format!("{}: {e}", listen.display()), false))?;
+    // Past what is given, the host ends this process, and every connection.
+    // One operation is told first, while the rest can still go on.
+    #[cfg(target_os = "linux")]
+    secantus_core::process_memory::watch(
+        u64::from(memory_mb.saturating_sub(MEMORY_LEFT)) << 20,
+        give_memory_back,
+    )
+    .map_err(|e| refusal(format!("its own memory: {e}"), false))?;
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
     if address.starts_with("unix://") {
         end_with_the_gateway().map_err(|e| refusal(format!("a thread: {e}"), false))?;

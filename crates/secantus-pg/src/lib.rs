@@ -3028,7 +3028,9 @@ impl plpgsql_fn::Host for PlHost<'_> {
         let [field] = fields.as_slice() else {
             return None;
         };
-        secantus_pgplan::pgtypes::type_name_of_oid(i64::from(field.datatype().oid()))
+        let oid = field.datatype().oid();
+        secantus_pgplan::pgtypes::type_name_of_oid(i64::from(oid))
+            .or_else(|| self.h.user_type_name_for_oid(oid))
     }
 
     fn output_domains(&self, sql: &str, types: &[String]) -> Vec<Option<String>> {
@@ -3200,6 +3202,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
             .iter()
             .map(|f| {
                 let ty = secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
+                    .or_else(|| self.h.user_type_name_for_oid(f.datatype().oid()))
                     .unwrap_or_else(|| "text".to_string());
                 (f.name().to_string(), ty)
             })
@@ -3543,11 +3546,24 @@ fn join_text_hash(v: &str) -> String {
 fn unique_needs_expression(def: &TableDef, col: &str) -> bool {
     def.column(col).is_some_and(|c| {
         (c.pg_type == "bpchar" && c.typmod <= 4)
+            || secantus_pgplan::vector::is_vector_type(&c.pg_type)
             || c.pg_type.ends_with("[]")
             || matches!(c.pg_type.as_str(), "int2vector" | "oidvector")
     }) || def
         .field_of(col)
         .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
+}
+
+/// The SQL an expression index keys the column `col` by: itself, or a
+/// vector's sort key.
+fn column_key(def: &TableDef, col: &str) -> String {
+    let quoted = quote_ident(col);
+    match def.column(col) {
+        Some(c) if secantus_pgplan::vector::is_vector_type(&c.pg_type) => {
+            format!("__vector_sortkey({quoted})")
+        }
+        _ => quoted,
+    }
 }
 
 /// Whether a `numeric` column can hold a value too wide for Decimal128,
@@ -3590,6 +3606,28 @@ fn field_ident_type<'a>(def: &'a TableDef, field: &str) -> &'a str {
         .map_or("", |c| c.pg_type.as_str())
 }
 
+/// The order PostgreSQL's sort leaves these groups in when a key is a
+/// vector (`vector::compare_keys`); `None` when no key is one.
+fn vector_group_order(keys: &[Vec<Option<Bson>>]) -> PgWireResult<Option<Vec<usize>>> {
+    use secantus_pgplan::vector;
+    if !keys.iter().flatten().flatten().any(vector::is_vector) {
+        return Ok(None);
+    }
+    let order = tuplesort::sort((0..keys.len()).collect(), None, &mut |a: &usize, b| {
+        vector::compare_keys(&keys[*a], &keys[*b])
+    });
+    match vector::take_sort_error() {
+        Some(e) => Err(PgHandler::err(&e)),
+        None => Ok(Some(order)),
+    }
+}
+
+/// `items` in the order `order` lists their positions.
+fn in_order<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order.iter().filter_map(|&i| slots[i].take()).collect()
+}
+
 /// Group slim rows (keys and inputs in flat fields) in memory, in
 /// first-seen order, as the materialised path groups.
 #[allow(clippy::type_complexity)]
@@ -3627,6 +3665,10 @@ fn group_slim_rows(
             }
         };
         buckets[at].push(pos);
+    }
+    if let Some(order) = vector_group_order(&keys)? {
+        keys = in_order(keys, &order);
+        buckets = in_order(buckets, &order);
     }
     keys.into_iter()
         .zip(buckets)
@@ -3684,6 +3726,9 @@ fn sub_row(fields: &[Option<(String, &Column)>], cells: Vec<Option<Bson>>) -> Do
 /// `'ab'::bpchar` are one group on PostgreSQL 15.19 (RP-725). The value the
 /// group prints stays its first row's, blanks and all.
 fn typed_ident(v: &Option<Bson>, ty: &str) -> Option<Bson> {
+    if let Some(d) = v.as_ref().and_then(secantus_pgplan::vector::data) {
+        return Some(secantus_pgplan::vector::identity(d));
+    }
     if ty == "jsonb" {
         jsonb_ident(v)
     } else if secantus_pgplan::blank_insensitive_type(ty) {
@@ -7737,10 +7782,16 @@ impl PgHandler {
         secantus_pgplan::set_installed_extensions(self.extension_schemas());
         secantus_pgplan::misc_alter::install_opclasses(system_catalogs::builtin_opclasses);
         secantus_pgplan::pgtypes::install_catalog_composites(system_catalogs::builtin_composites);
+        self.publish_extension_operators();
         secantus_pgplan::misc_alter::set_user_access_methods(
             self.user_access_methods()
                 .into_iter()
-                .map(|a| (a.name, a.kind))
+                .map(|a| (a.name, a.kind, a.oid))
+                .chain(
+                    self.extension_access_methods()
+                        .into_iter()
+                        .map(|(name, kind, oid, _)| (name, kind, oid)),
+                )
                 .collect(),
         );
         // An index the open block created is a relation in that block (its
@@ -9247,7 +9298,7 @@ impl PgHandler {
                 for (i, v) in series.values().into_iter().enumerate() {
                     // A cancellation point every so many rows, as PostgreSQL's
                     // executor checks for interrupts row by row (RP-129).
-                    if i % 65_536 == 65_535 {
+                    if i % 1_024 == 1_023 {
                         self.check_cancel()?;
                     }
                     let mut d = Document::new();
@@ -9525,6 +9576,13 @@ impl PgHandler {
             }
         }
 
+        if agg.grouping_sets.is_none() {
+            if let Some(order) = vector_group_order(&keys)? {
+                keys = in_order(keys, &order);
+                buckets = in_order(buckets, &order);
+            }
+        }
+
         // (group key, computed aggregates) per group. Kept POSITIONAL:
         // `SELECT count(*), count(n)` yields two columns both named
         // `count`, so a name-keyed row silently drops one.
@@ -9716,6 +9774,14 @@ impl PgHandler {
         (rows, trailing_rows): (usize, bool),
         shape: &GroupingShape,
     ) -> Option<Vec<usize>> {
+        // A type with no hash operator class: the groups are sorted already
+        // (`vector_group_order`).
+        if key_cols
+            .iter()
+            .any(|(_, ty)| secantus_pgplan::vector::is_vector_type(ty))
+        {
+            return None;
+        }
         let stored = filter;
         let planned = self.planner_filter(table, filter);
         let filter: &Document = &planned;
@@ -11666,6 +11732,9 @@ impl PgHandler {
                         };
                         Some(s.len() + pad)
                     }
+                    Some(v) if secantus_pgplan::vector::is_vector(v) => {
+                        secantus_pgplan::vector::varlena_data(v)
+                    }
                     Some(Bson::Binary(b)) => Some(b.bytes.len()),
                     Some(a @ Bson::Array(_)) => match c.pg_type.strip_suffix("[]") {
                         Some(elem) => Some(heap::array_datum_len(elem, c.typmod, a)? - 4),
@@ -12992,7 +13061,7 @@ impl PgHandler {
                 for i in candidates {
                     // A cancellation point every so many pairs (RP-129).
                     pairs += 1;
-                    if pairs.is_multiple_of(65_536) {
+                    if pairs.is_multiple_of(1_024) {
                         self.check_cancel()?;
                     }
                     let d = combine(Some(l), Some(&rrows[i]));
@@ -13419,7 +13488,7 @@ impl PgHandler {
                 for r in rights {
                     // A cancellation point every so many pairs (RP-129).
                     pairs += 1;
-                    if pairs.is_multiple_of(65_536) {
+                    if pairs.is_multiple_of(1_024) {
                         self.check_cancel()?;
                     }
                     let mut doc = Document::new();
@@ -17235,6 +17304,8 @@ impl PgHandler {
             // Trigram similarity: functions and operators, no types.
             "pg_trgm" => Some(("1.6", true, &[])),
             "postgis" => Some(("3.4.6", false, &["geometry"])),
+            // pgvector (measured on PostgreSQL 16 with 0.6.0).
+            "vector" => Some(("0.6.0", true, &["vector"])),
             _ => None,
         }
     }
@@ -22100,7 +22171,9 @@ impl PgHandler {
             let display = match e
                 .strip_prefix("__coll_key(")
                 .and_then(|rest| rest.rsplit_once(", "))
-                .map(|(_, col)| col.trim_end_matches(')'))
+                .map(|(_, col)| col)
+                .or_else(|| e.strip_prefix("__vector_sortkey("))
+                .map(|col| col.trim_end_matches(')'))
             {
                 Some(col) => {
                     let inner = secantus_pgplan::plan_check_expression(col, def)
@@ -25724,6 +25797,10 @@ impl PgHandler {
                 .as_ref()
                 .filter(|t| !secantus_pgplan::vectors::is_vector(t))
                 .map(|t| format!("{t}[]")),
+            AggFunc::Sum | AggFunc::Avg => item
+                .source_type
+                .clone()
+                .filter(|t| secantus_pgplan::vector::is_vector_type(t)),
             _ => None,
         };
         user.and_then(|t| self.user_wire_type(&t))
@@ -25859,7 +25936,12 @@ impl PgHandler {
             || self.enums()?.iter().any(|(n, _, _)| n == element)
             // A domain may be over a composite, a table's row type
             // included (PostgreSQL 11 on).
-            || self.composites()?.iter().any(|(n, _, _)| n == element);
+            || self.composites()?.iter().any(|(n, _, _)| n == element)
+            // An extension's or a user's base type.
+            || self
+                .base_types()?
+                .iter()
+                .any(|b| Self::type_resolution(&b.schema, &b.name) == element);
         if !known {
             return Err(Self::undefined_domain(&d.base));
         }
@@ -31032,6 +31114,39 @@ impl PgHandler {
                     }
                     out
                 };
+                // A domain over a type someone made is represented as that
+                // type's own row says (`DefineDomain`).
+                for i in 0..rows.len() {
+                    if rows[i].get_str(f("typtype")) != Ok("d") {
+                        continue;
+                    }
+                    let base = rows[i].get(f("typbasetype")).cloned();
+                    let Some(base) = rows
+                        .iter()
+                        .position(|r| base.is_some() && r.get(f("oid")) == base.as_ref())
+                    else {
+                        continue;
+                    };
+                    for column in crate::pg_type_facts::COLUMNS {
+                        let io = match column {
+                            "typinput" => Some("domain_in"),
+                            "typreceive" => Some("domain_recv"),
+                            _ => None,
+                        };
+                        let column = f(column);
+                        if let Some(io) = io {
+                            rows[i].insert(column, self.regproc_bson(io));
+                            continue;
+                        }
+                        let own = rows[i].get(&column);
+                        if own.is_some_and(|v| *v != Bson::Null) {
+                            continue;
+                        }
+                        if let Some(v) = rows[base].get(&column).cloned() {
+                            rows[i].insert(column, v);
+                        }
+                    }
+                }
                 let mut arrays = Vec::new();
                 for d in &rows {
                     let (Some(Bson::Int64(oid)), Some(Bson::Int64(array))) =
@@ -33821,7 +33936,10 @@ impl PgHandler {
             .iter()
             .map(|c| match c.strip_prefix(mark) {
                 Some(e) => normalize(e),
-                None => normalize(&quote_ident(c)),
+                None => normalize(&match &def {
+                    Some(def) => column_key(def, c),
+                    None => quote_ident(c),
+                }),
             })
             .collect();
         want.sort();
@@ -33986,7 +34104,7 @@ impl PgHandler {
                     .iter()
                     .map(|c| secantus_pgplan::scalar::quote_identifier(c))
                     .collect();
-                let exprs: Vec<String> = uq.columns.iter().map(|c| quote_ident(c)).collect();
+                let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
                 let field = Self::expression_index_field(&uq.name);
                 let mut options = bson::doc! {
                     "unique": true,
@@ -37775,6 +37893,12 @@ impl PgHandler {
         let ext = be32(buffer, 15).ok_or_else(bad)?;
         let mut pos = 19 + usize::try_from(ext.max(0)).unwrap_or(0);
         let tz = self.session_timezone();
+        // A type of the database's own (`vector`, an enum) by its oid.
+        let wire: Vec<Type> = state
+            .types
+            .iter()
+            .map(|ty| self.user_wire_type(ty).unwrap_or_else(|| wire_type(ty)))
+            .collect();
         let mut rows = Vec::new();
         loop {
             // The end of the data where a tuple would start is the end of the
@@ -37811,7 +37935,7 @@ impl PgHandler {
                 let typmod = state.typmods.get(i).copied().unwrap_or(-1);
                 let value = decode_parameter(
                     Some(&Bytes::copy_from_slice(raw)),
-                    Some(&wire_type(ty)),
+                    Some(wire.get(i).unwrap_or(&Type::TEXT)),
                     true,
                     &tz,
                     self.client_encoding(),
@@ -39121,6 +39245,7 @@ impl PgHandler {
                 if *cascade {
                     self.drop_column_dependents(table, before, name)?;
                 }
+                self.drop_column_indexes(table, before, name)?;
                 self.move_column_grants(table, name, None)?;
                 // The field goes with the column, so re-adding the name later
                 // starts empty rather than finding the old values.
@@ -39133,6 +39258,7 @@ impl PgHandler {
             A::AlterType {
                 column,
                 pg_type,
+                typmod,
                 using: Some(sql),
                 domain,
                 ..
@@ -39163,6 +39289,7 @@ impl PgHandler {
                         v => secantus_pgplan::cast_value_with_tz(v, &ty, &tz)
                             .map_err(|e| PgHandler::err(&e))?,
                     };
+                    let v = Self::fit_retyped(v, pg_type, *typmod, domain.is_some())?;
                     Self::move_retyped(def, d, &from, &field, v);
                     Ok(())
                 })
@@ -39171,6 +39298,7 @@ impl PgHandler {
             A::AlterType {
                 column,
                 pg_type,
+                typmod,
                 domain,
                 ..
             } => {
@@ -39214,6 +39342,7 @@ impl PgHandler {
                         (v, _) => v,
                     };
                     if as_written && matches!(v, Bson::String(_)) {
+                        let v = Self::fit_retyped(v, pg_type, *typmod, domain.is_some())?;
                         Self::move_retyped(def, d, &from, &field, v);
                         return Ok(());
                     }
@@ -39225,6 +39354,7 @@ impl PgHandler {
                     // each leave the catalog lying about what the rows are.
                     let cast = secantus_pgplan::cast_value_with_tz(v, &ty, &tz)
                         .map_err(|e| PgHandler::err(&e))?;
+                    let cast = Self::fit_retyped(cast, pg_type, *typmod, domain.is_some())?;
                     Self::move_retyped(def, d, &from, &field, cast);
                     Ok(())
                 };
@@ -39611,6 +39741,9 @@ impl PgHandler {
                     Bson::String(s) if column.is_some_and(|c| c.pg_type == "bpchar") => {
                         Bson::String(s.trim_end_matches(' ').to_string())
                     }
+                    v if column.is_some_and(|c| c.is_written_bpchar_key()) => {
+                        secantus_pgcatalog::key_of_value(&v)
+                    }
                     v => v,
                 };
                 if composite {
@@ -39885,6 +40018,17 @@ impl PgHandler {
     /// an unsized `bpchar`, or stops being one, changes fields
     /// (`Column::set_key_field`): its old one goes, and the key follows the
     /// new value.
+    /// The new column's own modifier over a value an `ALTER COLUMN TYPE`
+    /// converted, coerced as an assignment (`coerce_to_target_type`): a
+    /// `varchar(2)` refuses `abc` (22001), a `numeric(5,2)` rounds, a
+    /// `vector(3)` checks its dimensions. A domain's is the domain's cast's.
+    fn fit_retyped(v: Bson, pg_type: &str, typmod: i32, domain: bool) -> PgWireResult<Bson> {
+        if domain || typmod < 0 {
+            return Ok(v);
+        }
+        secantus_pgplan::fit_assigned_length(v, pg_type, typmod).map_err(|e| Self::err(&e))
+    }
+
     fn move_retyped(def: &TableDef, d: &mut Document, from: &str, to: &str, value: Bson) {
         if from != to {
             d.remove(from);
@@ -42586,6 +42730,12 @@ impl PgHandler {
                 ));
             }
             return Err(Self::query_canceled());
+        }
+        // Where PostgreSQL's allocator is refused memory.
+        if secantus_core::process_memory::take_refused()
+            || secantus_core::process_memory::exhausted_often()
+        {
+            return Err(Self::user_error("53200", "out of memory".into()));
         }
         let expired = self
             .backend
@@ -47775,7 +47925,7 @@ impl PgHandler {
                 for (i, v) in series.values().into_iter().enumerate() {
                     // A cancellation point every so many rows, as PostgreSQL's
                     // executor checks for interrupts row by row (RP-129).
-                    if i % 65_536 == 65_535 {
+                    if i % 1_024 == 1_023 {
                         self.check_cancel()?;
                     }
                     let mut d = Document::new();
@@ -47983,6 +48133,10 @@ impl PgHandler {
                     kept_keys.push(values);
                 }
             }
+            if let Some(order) = vector_group_order(&kept_keys)? {
+                kept = in_order(kept, &order);
+                kept_keys = in_order(kept_keys, &order);
+            }
             // PostgreSQL plans a DISTINCT as a HashAggregate over the select
             // list and returns its rows in that table's order (RP-028): here
             // for bare columns of one table read whole.
@@ -48070,9 +48224,7 @@ impl PgHandler {
                 match self.spilled_sort(sel, &def, &docs, bound) {
                     Some((work_mem, tuple)) => {
                         docs = external_sort::tuplesorted(docs, &sel.order, work_mem, &tuple)
-                            .map_err(|e| {
-                                Self::user_error("XX000", format!("could not sort: {e}"))
-                            })?;
+                            .map_err(external_sort::error)?;
                     }
                     None => {
                         docs = tuplesort::sort(docs, bound, &mut |a, b| {
@@ -48099,6 +48251,24 @@ impl PgHandler {
                     .collect();
                 if seen.insert(ident) {
                     kept.push(d);
+                }
+            }
+            // With no ORDER BY the Unique's Sort is by the keys alone.
+            if sel.order.is_empty() {
+                let by_keys: Vec<OrderKey> = keys
+                    .iter()
+                    .map(|k| OrderKey {
+                        field: k.clone(),
+                        ascending: true,
+                        nulls: secantus_pgplan::Nulls::Last,
+                        jsonb: field_ident_type(&def, k) == "jsonb",
+                        bpchar: false,
+                        expr: None,
+                    })
+                    .collect();
+                kept.sort_by(|a, b| compare_rows(a, b, &by_keys));
+                if let Some(e) = secantus_pgplan::vector::take_sort_error() {
+                    return Err(Self::err(&e));
                 }
             }
             docs = kept;
@@ -49241,7 +49411,9 @@ impl PgHandler {
             row.iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    if jsonb_cols.get(i).copied().unwrap_or(false) {
+                    if let Some(d) = v.as_ref().and_then(secantus_pgplan::vector::data) {
+                        Some(secantus_pgplan::vector::identity(d))
+                    } else if jsonb_cols.get(i).copied().unwrap_or(false) {
                         jsonb_ident(v)
                     } else if is_bpchar(i) {
                         set_op_ident(&unpadded(i, v.as_ref()))
@@ -49256,6 +49428,11 @@ impl PgHandler {
             secantus_pgplan::SetOpKind::Union => {
                 out.extend(left);
                 out.extend(right);
+                if !set.all {
+                    if let Some(order) = vector_group_order(&out)? {
+                        out = in_order(out, &order);
+                    }
+                }
             }
             secantus_pgplan::SetOpKind::Intersect | secantus_pgplan::SetOpKind::Except => {
                 // A SetOp returns one row per group, as often as the group
@@ -49305,6 +49482,9 @@ impl PgHandler {
                         Ordering::Equal
                     };
                     let rows = tuplesort::sort(tagged, None, &mut cmp);
+                    if let Some(e) = secantus_pgplan::vector::take_sort_error() {
+                        return Err(Self::err(&e));
+                    }
                     let mut i = 0;
                     while i < rows.len() {
                         let k = ident(&rows[i].1);
@@ -50513,9 +50693,14 @@ impl PgHandler {
                 | Statement::Merge(_)
         );
         let _statement = self.enter_statement(&stmt);
-        let out = xids::writing_catalogs(&self.storage, pid, || {
+        let mut out = xids::writing_catalogs(&self.storage, pid, || {
             self.execute_statement_here(stmt, max_rows)
         });
+        // An evaluation that was refused memory, and whose caller took that
+        // for an answer, is not one.
+        if secantus_core::process_memory::take_refused() && out.is_ok() {
+            out = Err(Self::user_error("53200", "out of memory".into()));
+        }
         // `heap_update` and `heap_delete` take the xid before they wait for
         // the row's holder, which this conflict leads to; a row lock's wait
         // comes before its xid (`heap_lock_tuple`). A unique, exclusion or
@@ -50946,7 +51131,10 @@ impl PgHandler {
     fn execute_inner(&self, stmt: Statement, max_rows: usize) -> PgWireResult<Vec<Response>> {
         let _deletion = dependency::Deletion::enter(&stmt);
         schema_rows::reset_keep_qualified();
-        self.execute_inner_keys(stmt, max_rows)
+        let done = self.execute_inner_keys(stmt, max_rows);
+        // What a sort in memory raised (`vector_cmp`).
+        let raised = secantus_pgplan::vector::take_sort_error();
+        done.and_then(|r| raised.map_or(Ok(r), |e| Err(Self::err(&e))))
             .map_err(|e| self.unqualify_error(e))
     }
 
@@ -51340,16 +51528,18 @@ impl PgHandler {
                         {
                             return Ok(column);
                         }
-                        let pg_type = internal_type_name(f.datatype()).ok_or_else(|| {
-                            PgWireError::UserError(Box::new(ErrorInfo::new(
-                                "ERROR".into(),
-                                "0A000".into(), // feature_not_supported
-                                format!(
+                        let pg_type = internal_type_name(f.datatype())
+                            .or_else(|| self.user_type_name_for_oid(f.datatype().oid()))
+                            .ok_or_else(|| {
+                                PgWireError::UserError(Box::new(ErrorInfo::new(
+                                    "ERROR".into(),
+                                    "0A000".into(), // feature_not_supported
+                                    format!(
                                     "CREATE TABLE AS over a column of type {} is not supported yet",
                                     f.datatype().name()
                                 ),
-                            )))
-                        })?;
+                                )))
+                            })?;
                         // The query's own modifier (`exprTypmod`): `2.5::numeric(5,2)`
                         // makes a `numeric(5,2)` column, as `intorel_startup`
                         // copies the query's tuple descriptor (RP-489).
@@ -58701,6 +58891,19 @@ impl PgHandler {
                             "typispreferred": false,
                         });
                     }
+                    if *ty == "vector" {
+                        doc.extend(bson::doc! {
+                            "typlen": -1_i32,
+                            "typbyval": false,
+                            "typalign": "i",
+                            "typstorage": "e",
+                            "typcategory": "U",
+                            "typispreferred": false,
+                            "typreceive": "vector_recv",
+                            "typsend": "vector_send",
+                            "typmodin": "vector_typmod_in",
+                        });
+                    }
                     self.insert_type_doc(Self::BASE_TYPE_COLLECTION, &key, doc)?;
                     made.push((ty.to_string(), oid));
                 }
@@ -59025,103 +59228,12 @@ impl PgHandler {
                             ))?;
                         }
                     }
-                    // A column typed with one of the extension's types
-                    // depends on it: RESTRICT refuses with 2BP01, one DETAIL
-                    // line per column (measured on 16). CASCADE would drop
-                    // the columns, which this server cannot do yet.
+                    self.drop_extension_dependents(name, cascade)?;
                     let owned: Vec<BaseType> = self
                         .base_types()?
                         .into_iter()
                         .filter(|b| b.extension.as_deref() == Some(name))
                         .collect();
-                    let mut dependents = Vec::new();
-                    let mut columns: Vec<(String, String)> = Vec::new();
-                    for def in self.shared_table_defs()?.iter() {
-                        for col in &def.columns {
-                            let element = col.pg_type.strip_suffix("[]").unwrap_or(&col.pg_type);
-                            if owned
-                                .iter()
-                                .any(|b| Self::type_resolution(&b.schema, &b.name) == element)
-                            {
-                                dependents
-                                    .push(format!("column {} of table {}", col.name, def.name));
-                                columns.push((def.name.clone(), col.name.clone()));
-                            }
-                        }
-                    }
-                    if !dependents.is_empty() {
-                        if cascade {
-                            // CASCADE drops each dependent column, as an
-                            // ALTER TABLE ... DROP COLUMN would.
-                            if let [only] = dependents.as_slice() {
-                                self.notice("00000", format!("drop cascades to {only}"), None);
-                            } else {
-                                self.notice(
-                                    "00000",
-                                    format!("drop cascades to {} other objects", dependents.len()),
-                                    Some(
-                                        dependents
-                                            .iter()
-                                            .map(|d| format!("drop cascades to {d}"))
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    ),
-                                );
-                            }
-                            // One ALTER per table (see `drop_domains`).
-                            let mut by_table: Vec<(String, Vec<String>)> = Vec::new();
-                            for (table, column) in columns {
-                                match by_table.iter_mut().find(|(t, _)| *t == table) {
-                                    Some((_, cols)) => cols.push(column),
-                                    None => by_table.push((table, vec![column])),
-                                }
-                            }
-                            for (table, cols) in by_table {
-                                self.execute_inner(
-                                    Statement::AlterTable {
-                                        table,
-                                        missing_ok: false,
-                                        actions: cols
-                                            .into_iter()
-                                            .map(|name| {
-                                                secantus_pgplan::AlterTableAction::DropColumn {
-                                                    name,
-                                                    if_exists: true,
-                                                    cascade: true,
-                                                }
-                                            })
-                                            .collect(),
-                                    },
-                                    0,
-                                )?;
-                            }
-                            for b in &owned {
-                                let key = Self::type_resolution(&b.schema, &b.name);
-                                self.delete_type_doc(Self::BASE_TYPE_COLLECTION, &key)?;
-                            }
-                            self.drop_extension_members(name)?;
-                            self.delete_type_doc(Self::EXTENSION_COLLECTION, name)?;
-                            continue;
-                        }
-                        let mut info = ErrorInfo::new(
-                            "ERROR".into(),
-                            "2BP01".into(), // dependent_objects_still_exist
-                            format!(
-                                "cannot drop extension {name} because other objects depend on it"
-                            ),
-                        );
-                        info.detail = Some(
-                            dependents
-                                .iter()
-                                .map(|d| format!("{d} depends on type {}", owned[0].name))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        );
-                        info.hint = Some(
-                            "Use DROP ... CASCADE to drop the dependent objects too.".to_string(),
-                        );
-                        return Err(PgWireError::UserError(Box::new(info)));
-                    }
                     for b in &owned {
                         let key = Self::type_resolution(&b.schema, &b.name);
                         self.delete_type_doc(Self::BASE_TYPE_COLLECTION, &key)?;
@@ -63313,29 +63425,39 @@ fn extension_element_of_array(ty: &Type) -> Option<secantus_pgplan::ExtensionTyp
     }
 }
 
-/// An extension value's binary send form, from the canonical text this
-/// server stores: `hstore_send` (count + length-prefixed pairs) and PostGIS's
-/// EWKB (the stored hex, decoded).
-fn extension_binary(ext: secantus_pgplan::ExtensionType, text: &str) -> Option<Vec<u8>> {
-    match ext {
-        secantus_pgplan::ExtensionType::Hstore => secantus_pgplan::hstore::parse(text)
-            .ok()
-            .map(|pairs| secantus_pgplan::hstore::to_binary(&pairs)),
-        secantus_pgplan::ExtensionType::Geometry => secantus_pgplan::geometry::unhex(text),
+/// An extension value's binary send form, from the value this server
+/// stores: `hstore_send` (count + length-prefixed pairs), PostGIS's EWKB
+/// (the stored hex, decoded) and `vector_send`.
+fn extension_binary(ext: secantus_pgplan::ExtensionType, v: &Bson) -> Option<Vec<u8>> {
+    match (ext, v) {
+        (secantus_pgplan::ExtensionType::Vector, v) => {
+            secantus_pgplan::vector::data(v).map(secantus_pgplan::vector::send)
+        }
+        (secantus_pgplan::ExtensionType::Hstore, Bson::String(text)) => {
+            secantus_pgplan::hstore::parse(text)
+                .ok()
+                .map(|pairs| secantus_pgplan::hstore::to_binary(&pairs))
+        }
+        (secantus_pgplan::ExtensionType::Geometry, Bson::String(text)) => {
+            secantus_pgplan::geometry::unhex(text)
+        }
+        _ => None,
     }
 }
 
-/// An extension value from its binary recv form, to the canonical text this
-/// server stores.
+/// An extension value from its binary recv form, to the value this server
+/// stores.
 fn extension_from_binary(
     ext: secantus_pgplan::ExtensionType,
     bytes: &[u8],
-) -> Result<String, secantus_pgplan::Error> {
+) -> Result<Bson, secantus_pgplan::Error> {
     match ext {
         secantus_pgplan::ExtensionType::Hstore => secantus_pgplan::hstore::from_binary(bytes)
-            .map(|pairs| secantus_pgplan::hstore::render(&secantus_pgplan::hstore::unique(pairs))),
+            .map(|pairs| secantus_pgplan::hstore::render(&secantus_pgplan::hstore::unique(pairs)))
+            .map(Bson::String),
         secantus_pgplan::ExtensionType::Geometry => secantus_pgplan::geometry::from_ewkb(bytes)
-            .map(|g| secantus_pgplan::geometry::to_hex(&g)),
+            .map(|g| Bson::String(secantus_pgplan::geometry::to_hex(&g))),
+        secantus_pgplan::ExtensionType::Vector => secantus_pgplan::vector::recv(bytes),
     }
 }
 
@@ -63705,8 +63827,8 @@ fn encode_binary(enc: &mut DataRowEncoder, ty: &Type, v: Option<&Bson>) -> PgWir
     }
     // An extension type: its own send function, from the stored text.
     if let Some(ext) = extension_of_type(ty) {
-        let text = as_text(v).ok_or_else(|| bad("this value"))?;
-        let binary = extension_binary(ext, &text).ok_or_else(|| bad("this value"))?;
+        let binary = extension_binary(ext, v).ok_or_else(|| bad("this value"))?;
+        let text = secantus_pgplan::value_text(v);
         return enc.encode_field(&RawField { binary, text });
     }
     if let postgres_types::Kind::Array(inner) = ty.kind() {
@@ -64625,6 +64747,7 @@ fn encode_field_value_inner(
                 inner.kind(),
                 postgres_types::Kind::Composite(_) | postgres_types::Kind::Enum(_)
             )
+            || extension_of_type(inner) == Some(secantus_pgplan::ExtensionType::Vector)
         {
             // A MULTIDIMENSIONAL one is its whole text, sent as plain TEXT:
             // the element-wise encoder would quote each sub-array as one
@@ -64967,6 +65090,9 @@ fn encode_value(enc: &mut DataRowEncoder, v: Option<&Bson>) -> PgWireResult<()> 
                 enc.encode_field(&v)
             }
         },
+        Some(v) if secantus_pgplan::vector::is_vector(v) => {
+            enc.encode_field(&Some(secantus_pgplan::vector::value_text(v)))
+        }
         // A `bytea` renders as its `\x…` hex text in the text format.
         Some(Bson::Binary(b)) => {
             enc.encode_field(&Some(secantus_pgplan::bytea::render_hex(&b.bytes).as_str()))
@@ -65580,6 +65706,9 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
             if values.is_empty() {
                 return Bson::Null;
             }
+            if values[0].element_type() == bson::spec::ElementType::Binary {
+                return interval_or_error(secantus_pgplan::vector::avg(&values));
+            }
             if let Some(mean) = secantus_pgplan::interval_aggregate(&values, true) {
                 return interval_or_error(mean);
             }
@@ -65642,6 +65771,9 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                     }
                 }
                 return secantus_pgplan::money::to_bson(total);
+            }
+            if values[0].element_type() == bson::spec::ElementType::Binary {
+                return interval_or_error(secantus_pgplan::vector::sum(&values));
             }
             // Intervals add component by component. They are documents,
             // which the numeric paths below read as zero.
@@ -67088,10 +67220,7 @@ fn element_binary(v: &Bson, elem: &Type) -> Option<Vec<u8>> {
     }
     // An extension element: its own send form.
     if let Some(ext) = extension_of_type(elem) {
-        return match v {
-            Bson::String(text) => extension_binary(ext, text),
-            _ => None,
-        };
+        return extension_binary(ext, v);
     }
     // A user ENUM element: its label's bytes, as the scalar arm sends them.
     if matches!(elem.kind(), postgres_types::Kind::Enum(_)) {
@@ -67271,6 +67400,7 @@ fn record_field_type(v: &Bson) -> Type {
         Bson::Double(_) => Type::FLOAT8,
         Bson::Decimal128(_) => Type::NUMERIC,
         v if secantus_pgplan::is_wide_numeric(v) => Type::NUMERIC,
+        v if secantus_pgplan::vector::is_vector(v) => wire_type("vector"),
         Bson::Binary(_) => Type::BYTEA,
         // `unknown` (705): an untyped string literal. psycopg decodes it to
         // bytes, which is what its own record-binary tests expect.
@@ -68088,14 +68218,12 @@ fn decode_parameter(
                 binary_array(bytes, tz, cenc, None)
             }
             // An extension type (`hstore`, `geometry`): its recv function,
-            // to the canonical text this server stores. Its ARRAY carries
+            // to the value this server stores. Its ARRAY carries
             // the element oid `Type::from_oid` does not know, so the
             // declared element type is handed down.
             Some(_) if ty.and_then(extension_of_type).is_some() => {
                 let ext = ty.and_then(extension_of_type).expect("checked");
-                extension_from_binary(ext, bytes)
-                    .map(Bson::String)
-                    .map_err(|e| PgHandler::err(&e))
+                extension_from_binary(ext, bytes).map_err(|e| PgHandler::err(&e))
             }
             Some(_) if ty.and_then(extension_element_of_array).is_some() => {
                 let inner = match ty.map(Type::kind) {
@@ -69397,6 +69525,7 @@ impl ExtendedQueryHandler for PgHandler {
                             // not know; only a real varchar keeps that.
                             (t != Type::VARCHAR || matches!(name, "varchar" | "character varying"))
                                 .then_some(t)
+                                .or_else(|| self.user_wire_type(name))
                         })
                         // What analysis leaves unresolved is `text` once it
                         // succeeds (`select $1`, `$1 = $2`): PostgreSQL
@@ -72005,15 +72134,13 @@ impl PgHandler {
         }
         scanned?;
         if let Some(e) = sort_err {
-            return Err(Self::user_error("XX000", format!("could not sort: {e}")));
+            return Err(external_sort::error(e));
         }
         let Some(runs) = runs else {
             let docs = small.into_iter().map(|(d, _)| d).collect();
             return Ok(Some(Bounded::Small(docs)));
         };
-        let mut sorted = runs
-            .finish(0, None, None)
-            .map_err(|e| Self::user_error("XX000", format!("could not sort: {e}")))?;
+        let mut sorted = runs.finish(0, None, None).map_err(external_sort::error)?;
         let mut groups: Vec<(Vec<Option<Bson>>, Vec<Bson>)> = Vec::new();
         // (the group's key, its identity)
         #[allow(clippy::type_complexity)]
@@ -72050,9 +72177,7 @@ impl PgHandler {
         };
         loop {
             self.check_cancel()?;
-            let row = sorted
-                .next_row()
-                .map_err(|e| Self::user_error("XX000", e))?;
+            let row = sorted.next_row().map_err(crate::external_sort::error)?;
             let Some(mut d) = row else { break };
             for i in 0..agg.group_by.len() {
                 d.remove(format!("__grpk{i}"));

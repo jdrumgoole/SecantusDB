@@ -30,6 +30,7 @@ libc = "0.2"
 mimalloc = "0.1"
 secantus-mdb = { version = "=0.5.3-beta.200", path = "../secantusdb", default-features = false, optional = true }
 secantus-pg = { version = "=0.1.0-beta.21", path = "../secantus-pg", default-features = false, optional = true }
+secantus-core = { version = "=0.5.3-beta.200", path = "../secantus-core" }
 secantus-storage = { version = "=0.5.3-beta.200", path = "../secantus-storage" }
 secantus-volume = { path = "../secantus-volume" }
 secantus-wt = { version = "=0.5.3-beta.200", path = "../secantus-wt" }

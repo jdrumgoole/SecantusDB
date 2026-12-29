@@ -125,9 +125,38 @@ against the server weekly; their pass rates are in the validation reports
 | `pg_trgm` | trigram similarity functions and operators |
 | `btree_gin`, `btree_gist` | GIN and GiST operator classes over the scalar types |
 | `postgis` | the `geometry` type |
+| `vector` | pgvector's `vector` type, distances and exact search ([below](#vector-search)) |
 
 Any other name is refused: `extension "ltree" is not available` (SQLSTATE
 `0A000`).
+
+### Vector search
+
+`CREATE EXTENSION vector` installs [pgvector](https://github.com/pgvector/pgvector)
+0.6.0's type: `vector(n)` columns up to 16,000 dimensions, the operators `<->`
+(Euclidean distance), `<#>` (negative inner product), `<=>` (cosine distance),
+`+`, `-` and `*`, the comparison operators and their `btree` operator class,
+the casts to and from arrays, `avg` and `sum`, and the functions
+`l2_distance`, `inner_product`, `cosine_distance`, `l1_distance`,
+`vector_dims` and `vector_norm`. Text, binary and `COPY` formats are
+pgvector's, so its client libraries work unchanged:
+
+```python
+import numpy as np
+import psycopg
+from pgvector.psycopg import register_vector
+
+with psycopg.connect("postgresql://postgres@127.0.0.1:5432/postgres", autocommit=True) as conn:
+    conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    register_vector(conn)
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, embedding vector(3))")
+    conn.execute("INSERT INTO items VALUES (1, %s), (2, %s)", (np.array([1, 2, 3]), np.array([4, 5, 6])))
+    print(conn.execute("SELECT id FROM items ORDER BY embedding <-> %s LIMIT 1", (np.array([4, 4, 4]),)).fetchone())  # (2,)
+```
+
+A search reads every row and is exact. The approximate indexes, `USING hnsw`
+and `USING ivfflat`, are not served yet: `CREATE INDEX` refuses them with
+SQLSTATE `0A000`.
 
 ## When something is not supported
 

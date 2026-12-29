@@ -116,6 +116,15 @@ pub(crate) fn check_numeric_junk(sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// `vector(x)` is the cast of a string, or of a vector; the extension's
+/// function of that name takes three arguments.
+fn vector_cast(name: &str, arg: &pg_query::protobuf::Node) -> bool {
+    vector::is_vector_type(name)
+        && !matches!(arg.node.as_ref(), Some(N::AArrayExpr(_)))
+        && !matches!(arg.node.as_ref(), Some(N::TypeCast(tc))
+            if tc.type_name.as_ref().is_some_and(|t| !t.array_bounds.is_empty()))
+}
+
 /// The type a `name(arg)` call casts to, when it is a function-style cast:
 /// one plain argument, a name that is a type, and no function of that name.
 fn cast_target(f: &pg_query::protobuf::FuncCall) -> Option<pg_query::protobuf::TypeName> {
@@ -159,7 +168,7 @@ fn cast_target(f: &pg_query::protobuf::FuncCall) -> Option<pg_query::protobuf::T
         _ => true,
     };
     if (name == "pg_lsn" && !string_arg)
-        || scalar::is_scalar(name)
+        || (scalar::is_scalar(name) && !vector_cast(name, &f.args[0]))
         || correlated::user_function_named(name)
         || aggregate_func(name, false).is_some()
         || !column_type_exists(name)

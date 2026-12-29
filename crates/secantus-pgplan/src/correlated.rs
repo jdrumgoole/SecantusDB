@@ -3300,6 +3300,28 @@ pub(crate) fn call_user_function(
     } else {
         args
     };
+    // An untyped literal given for a `vector` (or an array of them) is one.
+    let read;
+    let unread = |a: &Bson, ty: &str| {
+        matches!(a, Bson::String(_))
+            && (crate::vector::is_vector_type(ty)
+                || ty
+                    .strip_suffix("[]")
+                    .is_some_and(crate::vector::is_vector_type))
+    };
+    let args = if args.iter().zip(&u.arg_types).any(|(a, ty)| unread(a, ty)) {
+        read = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match u.arg_types.get(i) {
+                Some(ty) if unread(a, ty) => crate::cast_value(a.clone(), ty),
+                _ => Ok(a.clone()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        &read[..]
+    } else {
+        args
+    };
     // A VARIADIC call packs its trailing arguments into the last parameter's
     // array, unless it passed that array itself (`VARIADIC ARRAY[...]`).
     let packed;

@@ -113,8 +113,13 @@ a control group of its own (`crates/secantus-cloud/src/limits.rs`): at most
 `--worker-memory-mb`, one database's share of the processor however many
 threads it runs, and at most `--worker-processors` if that is given. The gateway needs
 control groups given to it (root, or `Delegate=yes`); without them memory alone
-is bounded. Not done yet: a user per worker, and limits on what it writes and on
-its connections.
+is bounded. `--max-connections` bounds how many connections are logged in to one
+database. Not done yet: a user per worker, and a limit on what it writes.
+
+**An awake database that nobody uses should cost its memory and nothing else.**
+Its background threads sleep until their next run instead of looking at a flag
+(`changelog.d/idle-server-sleeps.md`), and mongod's once-a-second diagnostic
+sample is off in the cloud's workers.
 
 ## One gateway to a store
 

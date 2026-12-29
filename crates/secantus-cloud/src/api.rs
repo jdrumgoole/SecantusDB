@@ -209,6 +209,7 @@ fn describe(shared: &Shared, record: &Record) -> Result<Value, Error> {
         "name": record.name,
         "engine": record.engine,
         "state": manager.state(&record.id),
+        "connections": manager.seated(&record.id),
         "created": time(record.created_ms),
         "last_wake_ms": manager.catalogue.last_wake_us(&record.id)?.map(|us| us as f64 / 1e3),
     });

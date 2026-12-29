@@ -389,7 +389,7 @@ fn display_type(t: &str) -> String {
     match t {
         "bpchar" => "bpchar".into(),
         "bpchar[]" => "bpchar[]".into(),
-        other => crate::display_type(other),
+        other => crate::format_type_be(other),
     }
 }
 
@@ -1063,6 +1063,9 @@ impl<'a> Printer<'a> {
                         .iter()
                         .map(|a| self.typ(a))
                         .collect::<Option<Vec<String>>>()?;
+                    if let Some(t) = crate::vector::declared_result(&name, &types) {
+                        return Some(t.into());
+                    }
                     return crate::funcsig::selected_result_type(&name, &types)
                         .or_else(|| crate::funcsig::resolved_result_type(&name, &types))
                         .or_else(|| crate::funcsig::session_reader_result_type(&name, types.len()))
@@ -1290,6 +1293,16 @@ impl<'a> Printer<'a> {
     /// An arithmetic or string operator: `(left coerced to, right coerced
     /// to, result)`, empty meaning "as is".
     fn arith_result(op: &str, l: &str, r: &str) -> Option<(String, String, String)> {
+        // An operator of the `vector` extension: an untyped literal beside a
+        // vector is one.
+        if crate::vector::is_vector_type(l) || crate::vector::is_vector_type(r) {
+            let result = crate::vector::static_operator_type(op, Some(l), Some(r))?;
+            let side = |own: &str, other: &str| match own {
+                "unknown" => other.to_string(),
+                _ => String::new(),
+            };
+            return Some((side(l, r), side(r, l), result.into()));
+        }
         if op == "||" {
             // Arrays: `anyarray || anyarray`, `anyarray || anyelement`,
             // `anyelement || anyarray` -- the element types must agree.
@@ -1898,6 +1911,14 @@ impl<'a> Printer<'a> {
     }
 
     fn expr(&mut self, n: &Node) -> Option<()> {
+        // A vector no row changes is one constant in a plan.
+        if self.fold_consts && crate::vector::in_use() {
+            if let Some(text) = crate::vector::fixed_text(n) {
+                let label = display_type(crate::vector::type_ref());
+                self.buf.push_str(&format!("'{text}'::{label}"));
+                return Some(());
+            }
+        }
         match n.node.as_ref()? {
             N::ColumnRef(c) => {
                 // A whole-row Var prints qualified even where columns do not.
@@ -3505,7 +3526,9 @@ impl<'a> Printer<'a> {
         // with each argument coerced to its declared type as the analysed
         // query carries it: `to_char(d, 'YYYY')` over a date is
         // `to_char((d)::timestamp with time zone, 'YYYY'::text)`.
-        let declared = if crate::funcsig::has_exact(name, &types) {
+        let declared = if let Some(d) = crate::vector::declared_args(name, &types) {
+            d
+        } else if crate::funcsig::has_exact(name, &types) {
             vec![String::new(); types.len()]
         } else {
             let d = crate::funcsig::selected_args(name, &types)

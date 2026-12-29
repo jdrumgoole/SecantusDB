@@ -87,6 +87,10 @@ impl PgHandler {
                 if name == "heap"
                     || BUILTIN_INDEX_AMS.contains(&name.as_str())
                     || self.user_access_methods().iter().any(|a| a.name == name)
+                    || self
+                        .extension_access_methods()
+                        .iter()
+                        .any(|(a, ..)| *a == name)
                 {
                     return Err(Self::user_error(
                         "42710",
@@ -146,6 +150,22 @@ impl PgHandler {
                                  database system"
                             ),
                         ));
+                    }
+                    if let Some((.., ext)) = self
+                        .extension_access_methods()
+                        .into_iter()
+                        .find(|(a, ..)| a == name)
+                    {
+                        let mut info = ErrorInfo::new(
+                            "ERROR".into(),
+                            "2BP01".into(),
+                            format!(
+                                "cannot drop access method {name} because extension {ext} \
+                                 requires it"
+                            ),
+                        );
+                        info.hint = Some(format!("You can drop extension {ext} instead."));
+                        return Err(PgWireError::UserError(Box::new(info)));
                     }
                     if mine.iter().any(|a| a.name == *name) {
                         doomed.push(name.clone());

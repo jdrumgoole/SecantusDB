@@ -311,6 +311,17 @@ impl PgHandler {
     /// A scan that streams its rows, planned here and counted when it
     /// ends -- on whichever thread reads it.
     pub(crate) fn scan_stat(&self, table: &str, filter: &bson::Document) -> Option<ScanStat> {
+        self.scan_stat_of(table, filter, false)
+    }
+
+    /// `scan_stat`; `whole` says that `finish` is given every row the scan
+    /// read, so with no filter the table is not counted for it first.
+    pub(crate) fn scan_stat_of(
+        &self,
+        table: &str,
+        filter: &bson::Document,
+        whole: bool,
+    ) -> Option<ScanStat> {
         if !self.tracking() || table.starts_with("__") || !self.has_heap(table) {
             return None;
         }
@@ -322,11 +333,15 @@ impl PgHandler {
             _ => None,
         };
         let total = if index.is_some() {
-            0
+            Some(0)
+        } else if whole && filter.is_empty() {
+            None
         } else {
-            self.storage
-                .count_matching(self.db(), table, &bson::Document::new(), None)
-                .unwrap_or(0) as i64
+            Some(
+                self.storage
+                    .count_matching(self.db(), table, &bson::Document::new(), None)
+                    .unwrap_or(0) as i64,
+            )
         };
         Some(ScanStat {
             stats: self.stats(),
@@ -748,7 +763,8 @@ pub(crate) struct ScanStat {
     blocks: u32,
     capacity: usize,
     levels: i64,
-    total: i64,
+    /// The heap's visible tuples; `None` where they are the rows returned.
+    total: Option<i64>,
 }
 
 impl ScanStat {
@@ -774,7 +790,8 @@ impl ScanStat {
                 self.stats.pages(ix, 0..=self.levels, self.capacity);
             }
             None => {
-                self.stats.seq_scan(self.rel, self.total);
+                self.stats
+                    .seq_scan(self.rel, self.total.unwrap_or(returned));
                 self.stats
                     .pages(self.rel, 0..i64::from(self.blocks), self.capacity);
             }

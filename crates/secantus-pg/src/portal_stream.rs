@@ -349,10 +349,11 @@ impl PgHandler {
         let def = self.lookup(&sel.table)?;
         // A sequence read as a relation, and anything of a type this
         // session resolves from its own catalog, keep the materialised path.
-        let builtin = def
-            .columns
-            .iter()
-            .all(|c| secantus_pgplan::pgtypes::oid_of_name(&c.pg_type).is_some());
+        let builtin = def.columns.iter().all(|c| {
+            secantus_pgplan::pgtypes::oid_of_name(&c.pg_type).is_some()
+                    // A vector is read and ordered by its value alone.
+                    || secantus_pgplan::vector::is_vector_type(&c.pg_type)
+        });
         if !builtin || def.column("is_called").is_some() || def.temp {
             return None;
         }
@@ -624,7 +625,7 @@ impl PgHandler {
         let mut stopped: Option<PgWireError> = None;
         let mut failed: Option<PgWireError> = None;
         let keys = order.clone();
-        let scan_stat = self.scan_stat(&sel.table, &sel.filter);
+        let scan_stat = self.scan_stat_of(&sel.table, &sel.filter, true);
         self.ssi_scan(&sel.table, &sel.filter)?;
         let mut scanned_rows = 0i64;
         let heap_order = self.heap_scan_disordered(&sel.table);
@@ -662,8 +663,7 @@ impl PgHandler {
         if let Some(e) = stopped.or(failed) {
             return Err(e);
         }
-        let sorted =
-            sorted.map_err(|e| PgHandler::user_error("XX000", format!("could not sort: {e}")))?;
+        let sorted = sorted.map_err(crate::external_sort::error)?;
         Ok(self.sorted_stream(sorted))
     }
 
@@ -685,9 +685,7 @@ impl PgHandler {
                     if backend.cancelled() {
                         return Err(PgHandler::query_canceled());
                     }
-                    sorted
-                        .next_batch()
-                        .map_err(|e| PgHandler::user_error("XX000", e))
+                    sorted.next_batch().map_err(crate::external_sort::error)
                 });
                 match out {
                     Ok(docs) if docs.is_empty() => None,
@@ -822,7 +820,7 @@ impl PgHandler {
                 }
                 if let Err(e) = sorted {
                     if !stopped.get() {
-                        let _sent = tx.blocking_send(Err(PgHandler::user_error("XX000", e)));
+                        let _sent = tx.blocking_send(Err(crate::external_sort::error(e)));
                     }
                 }
                 return;
@@ -1074,7 +1072,7 @@ impl BlockScan {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .next_batch()
-            .map_err(|e| PgHandler::user_error("XX000", e))?;
+            .map_err(crate::external_sort::error)?;
         if ctid_order_only(&self.order) {
             if let Some(n) = self.left.as_mut() {
                 *n = n.saturating_sub(docs.len());
@@ -1138,8 +1136,7 @@ impl BlockScan {
             if let Some(e) = stopped.or(failed) {
                 return Err(e);
             }
-            let sorted = sorted
-                .map_err(|e| PgHandler::user_error("XX000", format!("could not sort: {e}")))?;
+            let sorted = sorted.map_err(crate::external_sort::error)?;
             self.sorted = Some(Arc::new(Mutex::new(sorted)));
         }
         Ok(())

@@ -2201,6 +2201,7 @@ dependencies = [
  "landlock",
  "libc",
  "mimalloc",
+ "secantus-core",
  "secantus-mdb",
  "secantus-pg",
  "secantus-storage",

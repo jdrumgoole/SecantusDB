@@ -207,6 +207,7 @@ launcher-api
 embedded
 configuration
 running
+cloud
 mongodb-reference
 postgres-server
 ai

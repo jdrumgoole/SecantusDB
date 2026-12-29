@@ -33,6 +33,23 @@ const TOP_K_MAX: usize = 100_000;
 /// level of merging, however many runs it writes.
 const MERGE_ORDER: usize = 64;
 
+/// A sort's failure: what a comparison raised (`vector_cmp` over two
+/// dimensions), else the sort's own message.
+pub(crate) fn error(e: String) -> PgWireError {
+    match secantus_pgplan::vector::take_sort_error() {
+        Some(raised) => PgHandler::err(&raised),
+        None => PgHandler::user_error("XX000", format!("could not sort: {e}")),
+    }
+}
+
+/// An `Err` when a comparison of this sort raised one, for [`error`].
+fn compared() -> Result<(), String> {
+    if secantus_pgplan::vector::sort_error() {
+        return Err("a comparison failed".into());
+    }
+    Ok(())
+}
+
 /// Sort the rows `scan` hands over by `order` and pass them to `emit` in
 /// batches of `batch`, after `skip` rows and at most `limit`. `scan` calls
 /// its sink with each batch of stored rows and stops when the sink answers
@@ -205,6 +222,8 @@ pub(crate) struct RunBuilder {
     /// The Sort's tuple, which sizes each stored row [`Self::push_blobs`]
     /// adds in such a sort.
     tuple: Option<crate::join_analyze::SortTuple>,
+    /// The first key, when it is a stored vector's distance to a constant.
+    nearest: Option<secantus_pgplan::vector::ColumnDistance>,
 }
 
 /// The runs of a [`RunBuilder::with_tuplesort`] sort: the tapes, each a
@@ -229,6 +248,12 @@ impl RunBuilder {
             run_bytes: RUN_BYTES,
             tape: None,
             tuple: None,
+            nearest: order
+                .first()
+                .filter(|k| k.ascending)
+                .and_then(|k| k.expr.as_ref())
+                .and_then(secantus_pgplan::vector::ColumnDistance::of)
+                .filter(|d| !d.field.starts_with("_id")),
         }
     }
 
@@ -265,6 +290,25 @@ impl RunBuilder {
         self
     }
 
+    /// Whether a search keeping its nearest rows already has nearer ones
+    /// than the stored row, found from its vector alone. Anything else --
+    /// a NULL, a vector the operator refuses -- is the sort's to order.
+    fn too_far(&self, blob: &[u8]) -> bool {
+        let (Some(nearest), Some(sort)) = (&self.nearest, &self.top_k) else {
+            return false;
+        };
+        let worst = match sort.worst().and_then(|d| d.get(&self.order[0].field)) {
+            Some(Bson::Double(worst)) => *worst,
+            _ => return false,
+        };
+        bson::RawDocument::from_bytes(blob)
+            .ok()
+            .and_then(|d| d.get_binary(&nearest.field).ok())
+            .and_then(|b| secantus_pgplan::vector::elements_of(b.subtype.into(), b.bytes))
+            .and_then(|v| nearest.to(v))
+            .is_some_and(|d| d > worst)
+    }
+
     /// Decode, prepare and add stored rows.
     pub(crate) fn push_blobs(
         &mut self,
@@ -272,6 +316,9 @@ impl RunBuilder {
         prepare: &mut dyn FnMut(&mut Document) -> Result<(), String>,
     ) -> Result<(), String> {
         for blob in blobs {
+            if self.too_far(&blob) {
+                continue;
+            }
             let mut d = decode_doc(&blob).map_err(|e| format!("could not decode a row: {e}"))?;
             prepare(&mut d)?;
             let bytes = match &self.tuple {
@@ -356,6 +403,7 @@ impl RunBuilder {
             if tape.mem.max_tapes().is_none() {
                 // `TSS_INITIAL`: sorted in memory.
                 sort_rows(&mut chunk, &order);
+                compared()?;
                 sorted.mem = chunk.into_iter();
             } else {
                 // `tuplesort_performsort`: `dumptuples(alltuples)`, which
@@ -371,6 +419,7 @@ impl RunBuilder {
             Some(sort) => chunk = sort.finish(&mut |a, b| compare_rows(a, b, &order)),
             None => sort_run(&mut chunk, &order, stable),
         }
+        compared()?;
         let order: Arc<[OrderKey]> = order.into();
         let mut sorted = Sorted::over(order, batch);
         sorted.skip = skip;
@@ -496,6 +545,7 @@ impl Sorted {
                 *n -= 1;
             }
         }
+        compared()?;
         Ok(docs)
     }
 }

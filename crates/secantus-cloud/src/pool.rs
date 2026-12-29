@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +34,8 @@ pub struct Pool {
     made: AtomicU64,
     /// Workers started because the pool was empty: a wake waited for each.
     cold_starts: AtomicU64,
+    /// Nothing is started any more.
+    stopped: AtomicBool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -59,6 +61,7 @@ impl Pool {
             refill: Notify::new(),
             made: AtomicU64::new(0),
             cold_starts: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         })
     }
 
@@ -109,6 +112,9 @@ impl Pool {
         let pool = self.clone();
         let made = tokio::spawn(async move {
             let mut first = pool.first.lock().await;
+            if pool.stopped.load(Ordering::SeqCst) {
+                return Err(WorkerError::Spawn("the server is stopping".into()));
+            }
             if let Some(worker) = &mut *first {
                 match worker.copy(pool.dir(), &pool.limits, START_TIMEOUT).await {
                     Ok(copy) => return Ok(copy),
@@ -171,8 +177,11 @@ impl Pool {
         self.cold_starts.load(Ordering::Relaxed)
     }
 
-    /// Every worker without a database, for shutdown.
+    /// Every worker without a database, for shutdown. No more are made.
     pub async fn drain(&self) -> Vec<Worker> {
+        // Before the lock: whoever waits for it behind this finds none to
+        // copy, and would start one nobody stops.
+        self.stopped.store(true, Ordering::SeqCst);
         let first = self.first.lock().await.take();
         first
             .into_iter()

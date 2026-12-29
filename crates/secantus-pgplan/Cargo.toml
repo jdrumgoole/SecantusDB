@@ -50,6 +50,8 @@ serde_json = "1"
 # decoding result". PostgreSQL takes 1,000 terms; depth is policed by the
 # planner's own 54001 guard (`check_depth`) instead.
 prost = { version = "0.13", features = ["no-recursion-limit"] }
+# pgvector's distances, for the `vector` type.
+secantus-vector = { version = "=0.5.3-beta.200", path = "../secantus-vector" }
 secantus-pgcatalog = { version = "=0.1.0-beta.21", path = "../secantus-pgcatalog" }
 # `numeric` arithmetic beyond Decimal128's 34 digits: PostgreSQL's numeric is
 # arbitrary precision, and a sum or product of two wide values has to be exact.

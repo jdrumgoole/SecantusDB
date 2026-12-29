@@ -52,8 +52,6 @@ use secantus_wire::{
 /// idle connection threads are reaped promptly on `stop`.
 const READ_POLL: Duration = Duration::from_millis(250);
 
-/// How often the FTDC collector wakes to look at its parameters.
-const FTDC_POLL: Duration = Duration::from_millis(20);
 /// The longest the accept loop waits in its listeners before it looks at
 /// the stop flag again. A connection wakes it at once (RM-960), as does `stop`.
 const ACCEPT_WAIT: Duration = Duration::from_millis(250);
@@ -380,6 +378,7 @@ impl RunningServer {
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.naps.end();
+        self.shared.server_params.wake();
         self.shared.accept_wake.wake();
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
@@ -433,7 +432,7 @@ impl Active {
     }
 }
 
-/// Where a background thread sleeps between looks at the stop flag, so that
+/// Where a background thread sleeps between its runs, so that
 /// `stop` wakes it at once.
 #[derive(Default)]
 struct Naps {
@@ -1122,7 +1121,7 @@ fn step_up_collections(
 /// server stops, the latest kept for `getDiagnosticData`.
 ///
 /// `diagnosticDataCollectionPeriodMillis` and `diagnosticDataCollectionEnabled`
-/// are read on every wake: a changed period moves the next sample to its
+/// are read on every wake, and a change wakes it: a changed period moves the next sample to its
 /// own next boundary, and while sampling is off the boundaries pass with no
 /// sample taken (mongod's `FTDCController::doLoop`).
 fn ftdc_loop(shared: Arc<Shared>) {
@@ -1132,6 +1131,11 @@ fn ftdc_loop(shared: Arc<Shared>) {
     let (_, mut period) = schedule(&shared.server_params);
     let mut next = next_boundary(now_ms(), period);
     while !shared.stop.load(Ordering::SeqCst) {
+        let seen = shared.server_params.changes();
+        // Looked at once more: a stop between the two is in `seen`.
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
         let (enabled, now_period) = schedule(&shared.server_params);
         if now_period != period {
             period = now_period;
@@ -1145,11 +1149,9 @@ fn ftdc_loop(shared: Arc<Shared>) {
             }
             next = next_boundary(now_ms(), period);
         } else {
-            // Short enough that a new period or switch is seen well within
-            // the shortest period mongod allows (100 ms).
             shared
-                .naps
-                .nap(Duration::from_millis((next - now) as u64).min(FTDC_POLL));
+                .server_params
+                .wait_for_change(seen, Duration::from_millis((next - now) as u64));
         }
     }
     // mongod writes the chunk in progress to `diagnostic.data` as it stops.
@@ -1456,9 +1458,6 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     Ok((listeners, skipped))
 }
 
-/// How often a periodic job wakes to look at the stop flag and its period.
-const JOB_POLL: Duration = Duration::from_millis(20);
-
 /// mongod's `PeriodicRunner` job: `run` every `period` until the server
 /// stops, on a thread of its own, so the accept loop only accepts. The
 /// period is read after each run, as `PeriodicJobAnchor::setPeriod` moves it.
@@ -1479,7 +1478,7 @@ fn spawn_periodic_job(
             while !shared.stop.load(Ordering::SeqCst) {
                 let now = Instant::now();
                 if now < next {
-                    shared.naps.nap((next - now).min(JOB_POLL));
+                    shared.naps.nap(next - now);
                     continue;
                 }
                 run(&shared);
