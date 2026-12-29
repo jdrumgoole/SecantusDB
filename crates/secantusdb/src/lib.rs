@@ -278,6 +278,7 @@ pub struct Builder {
     ttl_sweep: Option<Duration>,
     noop_heartbeat: Option<Duration>,
     sync_on_commit: bool,
+    journal_every_write: bool,
     files: Option<Files>,
     preallocate_log: bool,
     #[cfg(unix)]
@@ -299,6 +300,7 @@ impl Default for Builder {
             ttl_sweep: Some(DEFAULT_TTL_SWEEP),
             noop_heartbeat: None,
             sync_on_commit: false,
+            journal_every_write: false,
             files: None,
             preallocate_log: true,
             #[cfg(unix)]
@@ -389,6 +391,16 @@ impl Builder {
     /// concern, as `secantusd-mdb --sync-on-commit` does. Default off.
     pub fn sync_on_commit(mut self, on: bool) -> Self {
         self.sync_on_commit = on;
+        self
+    }
+
+    /// Acknowledge no write before the journal holds it, whatever its write
+    /// concern. What a client is told is as safe as with
+    /// [`Builder::sync_on_commit`], for one sync a write instead of two, and
+    /// writes that arrive together share one. Default off: a `w: 1` write is
+    /// then as mongod's, in the journal within 100 ms.
+    pub fn journal_every_write(mut self, on: bool) -> Self {
+        self.journal_every_write = on;
         self
     }
 
@@ -484,6 +496,7 @@ impl Builder {
                 // mongod's own end to an oversized transaction: WiredTiger rolls
                 // it back under a stuck cache, with no budget ahead of it.
                 txn_dirty_budget: Some(false),
+                acknowledged_in_journal: self.journal_every_write,
                 files: self.files.clone(),
                 ..StorageOptions::default()
             },

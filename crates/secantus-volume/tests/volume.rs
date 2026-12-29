@@ -95,7 +95,11 @@ fn step(v: &Volume, model: &mut Model, rng: &mut Rng) {
             let most = if rng.below(10) == 0 { 90_000 } else { 3_000 };
             let len = rng.below(most) as usize;
             let fill = rng.next() as u8;
-            let bytes: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i as u8)).collect();
+            // What packs well, and what does not pack at all.
+            let bytes: Vec<u8> = match fill % 3 {
+                0 => (0..len).map(|_| rng.next() as u8).collect(),
+                _ => (0..len).map(|i| fill.wrapping_add(i as u8)).collect(),
+            };
             v.write_at(f, at as u64, &bytes).unwrap();
             let held = model.get_mut(&name).unwrap();
             if len > 0 {
@@ -338,14 +342,18 @@ fn cleaning_removes_only_what_nothing_needs() {
     assert!(v.rewrite().unwrap() > 0);
     let last = v.close().unwrap();
     std::thread::sleep(Duration::from_millis(3));
-    let gone = clean(&*store, "v", now()).unwrap();
+    let done = clean(&*store, "v", now()).unwrap();
+    assert!(!done.more, "the volume was closed and nothing follows");
+    let gone = done.removed;
     let after = count("v");
     // The segments between an index and a branch made after it stay.
     assert!(
         gone > 100 && after < before,
         "{before} objects, then {after}"
     );
-    assert_eq!(clean(&*store, "v", now()).unwrap(), 0);
+    let again = clean(&*store, "v", now()).unwrap();
+    assert_eq!((again.removed, again.more), (0, false));
+    assert!(clean(&*store, "v", 0).unwrap().more, "all of it is newer");
     let mut opened = 0;
     for (n, (at, held)) in moments.iter().enumerate() {
         let name = format!("m{n}");
@@ -789,6 +797,90 @@ fn an_open_reads_little() {
     v.read_at(f, 1199 * 100, &mut out).unwrap();
     assert_eq!(v.stats().store_reads, 0);
     assert_eq!(v.abandon().unwrap(), last);
+}
+
+/// The store is given little of what repeats and no more than its length of
+/// what does not, any part of either is read back alone, and one read brings
+/// what lies after it.
+#[test]
+fn what_repeats_takes_little_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    let mut rng = Rng(77);
+    let rows: Vec<u8> = (0..200_000u64)
+        .flat_map(|i| format!("{{\"_id\": {i}, \"city\": \"Dublin\"}}").into_bytes())
+        .collect();
+    let noise: Vec<u8> = (0..4 << 20).map(|_| rng.next() as u8).collect();
+    for (name, bytes, most) in [
+        ("rows", &rows, rows.len() / 4),
+        ("noise", &noise, noise.len() * 101 / 100),
+    ] {
+        create(&*store, name).unwrap();
+        let v = Volume::open(store.clone(), name, &options(&dir.path().join("a"), None)).unwrap();
+        let f = v.create_file("x").unwrap();
+        for (n, page) in bytes.chunks(4096).enumerate() {
+            v.write_at(f, n as u64 * 4096, page).unwrap();
+        }
+        // Read back while it is on its way as well as after.
+        let part = |v: &Volume, at: usize| {
+            let len = 5000.min(bytes.len() - at);
+            let mut out = vec![0; len];
+            v.read_at(f, at as u64, &mut out).unwrap();
+            assert!(out == bytes[at..at + len], "{name} at {at}");
+        };
+        for _ in 0..50 {
+            part(&v, rng.below(bytes.len() as u64) as usize);
+        }
+        v.sync().unwrap();
+        let sent = v.stats().bytes_written as usize;
+        assert!(sent < most, "{name}: {sent} of {}", bytes.len());
+        v.close().unwrap();
+        drop(v);
+        let v = Volume::open(store.clone(), name, &options(&dir.path().join("b"), None)).unwrap();
+        for _ in 0..50 {
+            part(&v, rng.below(bytes.len() as u64) as usize);
+        }
+        let before = v.stats().store_reads;
+        for at in (0..bytes.len()).step_by(4096) {
+            part(&v, at);
+        }
+        let reads = (v.stats().store_reads - before) as usize;
+        assert!(reads <= most / (128 << 10) + 2, "{name}: {reads} reads");
+    }
+}
+
+/// Bytes the store changed are never handed on as the ones written.
+#[test]
+fn a_damaged_frame_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &options(&dir.path().join("a"), None)).unwrap();
+    let f = v.create_file("x").unwrap();
+    let bytes: Vec<u8> = (0..100_000u32)
+        .flat_map(|i| (i / 7).to_le_bytes())
+        .collect();
+    v.write_at(f, 0, &bytes).unwrap();
+    v.close().unwrap();
+    drop(v);
+    let key = store.list("v/seg/", None, 10).unwrap().remove(0);
+    let whole = store.get(&key).unwrap().unwrap();
+    let mut rng = Rng(5);
+    for n in 0..300 {
+        let mut bad = whole.clone();
+        let at = 40 + rng.below(whole.len() as u64 - 40) as usize;
+        bad[at] ^= 1 << rng.below(8);
+        store.put(&key, &bad).unwrap();
+        let here = dir.path().join(format!("b{n}"));
+        let v = Volume::open(store.clone(), "v", &options(&here, None)).unwrap();
+        let mut out = vec![0; bytes.len()];
+        if v.read_at(f, 0, &mut out).is_ok() {
+            assert!(out == bytes, "a changed byte at {at} was handed on");
+        }
+        v.abandon().unwrap();
+        drop(v);
+        std::fs::remove_dir_all(&here).unwrap();
+    }
 }
 
 /// Deleting leaves no empty directory behind, and takes none from under a

@@ -48,8 +48,9 @@ Everything is one HTTP API, with the token as its bearer:
 | `GET /v1/stats` | how many are awake, how long wakes take, what failed |
 
 A branch copies nothing, so it takes as long for a large database as for a
-small one. It can start at any moment of the last seven days
-(`--keep-history-days`).
+small one. It can start at any moment of the last day, or of as many days as
+`--keep-history-days` says. Every state the database was in stays in the store
+until then, so one that changes a lot costs more the longer its history is kept.
 
 ## Sleeping and waking
 

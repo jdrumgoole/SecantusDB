@@ -199,7 +199,9 @@ impl Limits {
         for parent in &self.parents {
             // A directory that cannot be read is found by the group made next.
             for entry in fs::read_dir(&parent.dir).into_iter().flatten().flatten() {
-                if entry.file_name().to_string_lossy().starts_with(NAME) {
+                let name = entry.file_name();
+                let made_by = name.to_str().and_then(maker);
+                if made_by.is_some_and(|pid| !another_gateway(pid)) {
                     left.push(entry.path());
                 }
             }
@@ -272,6 +274,19 @@ impl Limits {
         };
         Ok((entry, member))
     }
+}
+
+/// The gateway that made a worker's group, from the group's name.
+fn maker(group: &str) -> Option<u32> {
+    group.strip_prefix(NAME)?.split('-').next()?.parse().ok()
+}
+
+/// Whether `pid` is a gateway that runs beside this one. A group it has just
+/// made is as empty as one that was left.
+fn another_gateway(pid: u32) -> bool {
+    let program = |pid: u32| fs::read(format!("/proc/{pid}/comm")).ok();
+    pid != std::process::id()
+        && program(pid).is_some_and(|p| Some(p) == program(std::process::id()))
 }
 
 impl Entry {
@@ -360,5 +375,37 @@ mod tests {
             limits.sweep();
             assert!(dirs.iter().all(|d| !d.exists()));
         }
+    }
+
+    /// Two gateways on one host: the later leaves the groups of the earlier.
+    #[test]
+    fn a_running_gateway_keeps_its_groups() {
+        let mine = fs::read_to_string("/proc/self/comm").unwrap();
+        let mut other = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, time; open('/proc/self/comm', 'w').write(sys.argv[1]); \
+                 print(flush=True); time.sleep(60)",
+                mine.trim_end(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = [0; 1];
+        std::io::Read::read_exact(other.stdout.as_mut().unwrap(), &mut line).unwrap();
+        let group = format!("{NAME}{}-7", other.id());
+        assert_eq!(maker(&group), Some(other.id()));
+        let dirs: Vec<_> = Limits::new(128 << 20, None)
+            .parents
+            .iter()
+            .map(|p| p.dir.join(&group))
+            .collect();
+        dirs.iter().for_each(|d| fs::create_dir(d).unwrap());
+        drop(Limits::new(128 << 20, None));
+        assert!(dirs.iter().all(|d| d.exists()));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        drop(Limits::new(128 << 20, None));
+        assert!(dirs.iter().all(|d| !d.exists()));
     }
 }

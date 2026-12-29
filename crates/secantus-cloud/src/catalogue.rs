@@ -123,6 +123,11 @@ const LAST_WAKE: TableDefinition<&str, u64> = TableDefinition::new("last_wake");
 /// the gateway that saw it. These rows wait for no disk, so after a crash one
 /// may say less than the volume holds: another run's are not believed.
 const HEADS: TableDefinition<&str, (u64, u64)> = TableDefinition::new("heads");
+/// When to look for history to delete, in milliseconds since 1970, of each
+/// database that may have some, and whether it was woken since that was set.
+const DUE: TableDefinition<&str, (u64, bool)> = TableDefinition::new("due");
+/// `(when, id)` for the same rows, to find those that are due.
+const DUE_BY_TIME: TableDefinition<(u64, &str), ()> = TableDefinition::new("due_by_time");
 const SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
 /// The setting that is there once every record of the store is here.
 const COMPLETE: &str = "complete";
@@ -168,10 +173,30 @@ pub struct Catalogue {
     /// What was removed before it did, so that a copy read from the store
     /// earlier does not come back.
     removed: Arc<Mutex<HashSet<String>>>,
+    /// Whether [`Catalogue::settle`] has something to bring to the disk.
+    unsettled: Arc<AtomicBool>,
 }
 
 fn decode(id: &str, bytes: &[u8]) -> Result2<Record> {
     serde_json::from_slice(bytes).map_err(|e| CatalogueError::Corrupt(format!("{id}: {e}")))
+}
+
+/// Set or forget when the history of `id` is due, and whether it was woken
+/// since.
+fn set_due(tx: &redb::WriteTransaction, id: &str, due: Option<(u64, bool)>) -> Result2<()> {
+    let (mut rows, mut by_time) = (tx.open_table(DUE)?, tx.open_table(DUE_BY_TIME)?);
+    let was = match due {
+        Some(due) => rows.insert(id, due)?,
+        None => rows.remove(id)?,
+    }
+    .map(|v| v.value().0);
+    if let Some(was) = was {
+        by_time.remove((was, id))?;
+    }
+    if let Some((at, _)) = due {
+        by_time.insert((at, id), ())?;
+    }
+    Ok(())
 }
 
 fn encode(record: &Record) -> Vec<u8> {
@@ -188,6 +213,8 @@ impl Catalogue {
         tx.open_table(BRANCHES)?;
         tx.open_table(LAST_WAKE)?;
         tx.open_table(HEADS)?;
+        tx.open_table(DUE)?;
+        tx.open_table(DUE_BY_TIME)?;
         let complete = tx.open_table(SETTINGS)?.get(COMPLETE)?.is_some();
         tx.commit()?;
         Ok(Catalogue {
@@ -195,6 +222,7 @@ impl Catalogue {
             run: rand::random(),
             complete: Arc::new(complete.into()),
             removed: Arc::default(),
+            unsettled: Arc::default(),
         })
     }
 
@@ -285,8 +313,9 @@ impl Catalogue {
 
     /// Add records read from the store, under one commit. What is here
     /// already is newer, and what was removed since stays so; once every
-    /// record is here, there is nothing to learn.
-    pub async fn learn(&self, records: Vec<Record>) -> Result2<()> {
+    /// record is here, there is nothing to learn. The history of each is
+    /// looked at when `due_ms` comes.
+    pub async fn learn(&self, records: Vec<Record>, due_ms: u64) -> Result2<()> {
         let (complete, removed) = (self.complete.clone(), self.removed.clone());
         self.write(move |tx| {
             if complete.load(Ordering::Acquire) {
@@ -300,6 +329,7 @@ impl Catalogue {
                     continue;
                 }
                 databases.insert(id, encode(record).as_slice())?;
+                set_due(tx, id, Some((due_ms, false)))?;
                 if let Some(parent) = &record.parent {
                     branches.insert((parent.database.as_str(), record.id.as_str()), ())?;
                 }
@@ -320,6 +350,7 @@ impl Catalogue {
             tx.open_table(DATABASES)?.remove(id)?;
             tx.open_table(LAST_WAKE)?.remove(id)?;
             tx.open_table(HEADS)?.remove(id)?;
+            set_due(tx, id, None)?;
             if let Some(parent) = &record.parent {
                 tx.open_table(BRANCHES)?
                     .remove((parent.database.as_str(), id))?;
@@ -396,6 +427,86 @@ impl Catalogue {
                 tx.open_table(HEADS)?.insert(id.as_str(), (run, head))?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Change when history is due. A wake waits behind every write, so these
+    /// wait for no disk: [`Catalogue::settle`] takes them there together.
+    async fn note_due(
+        &self,
+        what: impl FnOnce(&redb::WriteTransaction) -> Result2<()> + Send + 'static,
+    ) -> Result2<()> {
+        self.commit(Durability::None, what).await?;
+        self.unsettled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Bring what was noted without waiting for the disk there. What a crash
+    /// takes before that is noted again when the database is next woken.
+    pub async fn settle(&self) -> Result2<()> {
+        if self.unsettled.swap(false, Ordering::AcqRel) {
+            self.write(|_| Ok(())).await?;
+        }
+        Ok(())
+    }
+
+    /// Note that `id` was woken, and so may be written: look at its history at
+    /// `due_ms`, unless that is to be done earlier.
+    pub async fn woken(&self, id: &DbId, due_ms: u64) -> Result2<()> {
+        let row = {
+            let table = self.db.begin_read()?.open_table(DUE)?;
+            let row = table.get(id.as_str())?.map(|v| v.value());
+            row
+        };
+        if row.is_some_and(|(_, woken)| woken) {
+            return Ok(());
+        }
+        let id = id.clone();
+        self.note_due(move |tx| {
+            let id = id.as_str();
+            // Not for a database that was deleted meanwhile.
+            if tx.open_table(DATABASES)?.get(id)?.is_none() {
+                return Ok(());
+            }
+            let row = tx.open_table(DUE)?.get(id)?.map(|v| v.value().0);
+            set_due(tx, id, Some((row.unwrap_or(due_ms), true)))
+        })
+        .await
+    }
+
+    /// Up to `limit` databases whose history was to be looked at by `now_ms`.
+    pub fn due(&self, now_ms: u64, limit: usize) -> Result2<Vec<DbId>> {
+        let table = self.db.begin_read()?.open_table(DUE_BY_TIME)?;
+        let mut out = Vec::new();
+        for row in table.range(..(now_ms + 1, ""))?.take(limit) {
+            out.push(DbId(row?.0.value().1.to_owned()));
+        }
+        Ok(out)
+    }
+
+    /// Look at the history of `id` next at `due_ms`.
+    pub async fn put_off(&self, id: &DbId, due_ms: u64) -> Result2<()> {
+        let id = id.clone();
+        self.note_due(move |tx| {
+            let id = id.as_str();
+            let known = tx.open_table(DATABASES)?.get(id)?.is_some();
+            set_due(tx, id, known.then_some((due_ms, false)))
+        })
+        .await
+    }
+
+    /// `id` has no history to delete, unless it was woken since
+    /// [`Catalogue::put_off`].
+    pub async fn no_history(&self, id: &DbId) -> Result2<()> {
+        let id = id.clone();
+        self.note_due(move |tx| {
+            let id = id.as_str();
+            let row = tx.open_table(DUE)?.get(id)?.map(|v| v.value());
+            match row {
+                Some((_, false)) => set_due(tx, id, None),
+                _ => Ok(()),
+            }
         })
         .await
     }
@@ -499,7 +610,7 @@ pub(crate) mod tests {
             c.put(&newer).await.unwrap();
             c.put(&gone).await.unwrap();
             c.remove(&gone).await.unwrap();
-            c.learn(vec![gone.clone(), changed.clone(), other.clone()])
+            c.learn(vec![gone.clone(), changed.clone(), other.clone()], 5)
                 .await
                 .unwrap();
             assert_eq!(c.get(&gone.id).unwrap(), None);
@@ -507,13 +618,47 @@ pub(crate) mod tests {
             assert_eq!(c.get(&other.id).unwrap(), Some(other.clone()));
             let ids = vec![gone.id.clone(), other.id.clone()];
             assert_eq!(c.unknown(ids).unwrap(), std::slice::from_ref(&gone.id));
+            assert_eq!(c.due(5, 9).unwrap(), std::slice::from_ref(&other.id));
             c.set_complete().await.unwrap();
         }
         let c = Catalogue::open(&path).unwrap();
         assert!(c.is_complete());
         c.remove(&other).await.unwrap();
-        c.learn(vec![other.clone()]).await.unwrap();
+        c.learn(vec![other.clone()], 5).await.unwrap();
         assert_eq!(c.get(&other.id).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn history_is_due_until_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Catalogue::open(&dir.path().join("c.redb")).unwrap();
+        let (a, b) = (record(None), record(None));
+        let (one, two) = (a.id.clone(), b.id.clone());
+        // One that is not there has none.
+        c.woken(&one, 10).await.unwrap();
+        assert_eq!(c.due(u64::MAX - 1, 9).unwrap(), []);
+        c.put(&a).await.unwrap();
+        c.put(&b).await.unwrap();
+        c.woken(&one, 10).await.unwrap();
+        c.woken(&two, 20).await.unwrap();
+        // The first wake counts.
+        c.woken(&one, 30).await.unwrap();
+        assert_eq!(c.due(9, 9).unwrap(), []);
+        assert_eq!(c.due(10, 9).unwrap(), std::slice::from_ref(&one));
+        assert_eq!(c.due(20, 9).unwrap(), [one.clone(), two.clone()]);
+        assert_eq!(c.due(20, 1).unwrap(), std::slice::from_ref(&one));
+        // Woken while it is looked at: it may have more.
+        c.put_off(&one, 40).await.unwrap();
+        c.woken(&one, 90).await.unwrap();
+        c.no_history(&one).await.unwrap();
+        assert_eq!(c.due(20, 9).unwrap(), std::slice::from_ref(&two));
+        assert_eq!(c.due(40, 9).unwrap(), [two.clone(), one.clone()]);
+        c.put_off(&one, 50).await.unwrap();
+        c.no_history(&one).await.unwrap();
+        assert_eq!(c.due(99, 9).unwrap(), std::slice::from_ref(&two));
+        c.remove(&b).await.unwrap();
+        c.put_off(&two, 1).await.unwrap();
+        assert_eq!(c.due(99, 9).unwrap(), []);
     }
 
     #[tokio::test]

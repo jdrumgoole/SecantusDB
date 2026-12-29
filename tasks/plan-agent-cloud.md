@@ -144,9 +144,15 @@ answer reads of what was asleep there from before the move.
 ## History
 
 A branch can be made at any moment kept. `Volume::rewrite` copies what is still
-current out of thinly used segments as the database goes to sleep;
-`secantus_volume::clean`, run by the gateway every 512 segments, deletes what
-only moments older than `--keep-history-days` and no branch need.
+current out of thinly used segments as the database goes to sleep, and every
+512 segments while it stays awake. `secantus_volume::clean` deletes what only
+moments older than `--keep-history-days` and no branch need. The gateway's
+catalogue says when each database that was woken has history to give up, awake
+or asleep, and it is looked at again until nothing but the last moment is left.
+
+A segment's data is kept in frames of up to 128 KB, compressed with zstd. A
+write lies in one frame whole, a frame is what one read fetches, and the host's
+cache keeps it unpacked, so waking from the cache unpacks nothing.
 
 ## Naming a database in a connection
 

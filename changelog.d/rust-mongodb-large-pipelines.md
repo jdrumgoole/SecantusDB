@@ -34,3 +34,6 @@ sub-pipelines of `$lookup` and `$unionWith`, and across `getMore`s. Inputs under
   killed server used to leave them in the system's temporary directory for good
   (`tests/test_rust_binary_crash_durability.py`).
 - A cursor batch is held once while its reply is built, not three times.
+- One `$map`, `$filter`, `$reduce`, `$concatArrays`, `$concat` or `$range` that
+  outgrows a server's memory limit is refused (`ExceededMemoryLimit`, 146). It
+  ended the process.

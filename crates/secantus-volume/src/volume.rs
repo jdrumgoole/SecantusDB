@@ -7,13 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cache::{Cache, Key, Kind, Left, PIECE};
 use crate::error::{Error, Result};
 use crate::index::{decode_leaf, Loc, Missing, State, LEAF};
-use crate::segment::{self, Builder, Op, Writer, HEADER};
+use crate::segment::{self, Builder, Op, Place, Writer, FRAME, FRAME_HEAD, HEADER};
 use crate::store::{Created, ObjectStore};
 
 /// A file of a volume. It stays the same through a rename.
 pub type FileId = u32;
 
-/// A segment is sent once it holds this much, sync or no sync.
+/// A segment is sent once this much was written to it, sync or no sync.
 pub(crate) const SEGMENT_FULL: usize = 8 << 20;
 /// Full segments waiting to be sent before a writer waits.
 const WAITING: usize = 4;
@@ -497,12 +497,12 @@ impl Volume {
     }
 
     pub fn write_at(&self, file: FileId, offset: u64, bytes: &[u8]) -> Result<()> {
-        for (n, chunk) in bytes.chunks(SEGMENT_FULL).enumerate() {
+        for (n, chunk) in bytes.chunks(FRAME).enumerate() {
             let op = Op::Write {
                 file,
-                offset: offset + (n * SEGMENT_FULL) as u64,
+                offset: offset + (n * FRAME) as u64,
                 len: chunk.len() as u32,
-                at: 0,
+                place: Place::default(),
             };
             self.change(op, Some(chunk))?;
         }
@@ -538,11 +538,11 @@ impl Volume {
         if !wanted(&inner.state) {
             return Ok(false);
         }
-        if let (Op::Write { at, .. }, Some(data)) = (&mut op, data) {
-            *at = inner.open.append(data);
+        if let (Op::Write { place, .. }, Some(data)) = (&mut op, data) {
+            *place = inner.open.append(data);
         }
         inner.record(op)?;
-        if inner.open.data.len() >= SEGMENT_FULL {
+        if inner.open.written >= SEGMENT_FULL {
             inner.seal(&self.shared.writer)?;
             drop(inner);
             self.send()?;
@@ -617,8 +617,7 @@ impl Volume {
                     None => out[part].fill(0),
                     // Not durable yet, so in memory and nowhere else.
                     Some(loc) if loc.vol == own && loc.seg > inner.durable => {
-                        let from = loc.at as usize;
-                        out[part].copy_from_slice(inner.in_memory(loc.seg, from, len)?);
+                        inner.read_in_memory(loc, &mut out[part])?;
                     }
                     Some(loc) => left.push((part, loc)),
                 }
@@ -759,9 +758,9 @@ impl Inner {
         let next = Builder::new(self.open.seq + 1);
         let full = std::mem::replace(&mut self.open, next);
         let seq = full.seq;
-        self.unindexed += full.data.len() as u64;
-        self.sealed
-            .push_back((seq, Arc::new(full.finish(now_ms(), writer))));
+        let bytes = full.finish(now_ms(), writer);
+        self.unindexed += bytes.len() as u64;
+        self.sealed.push_back((seq, Arc::new(bytes)));
         // The state is now exactly what the segments up to `seq` say.
         let last = self.index_ready.as_ref().map_or(self.indexed, |(n, _)| *n);
         if self.index_ready.is_none()
@@ -774,17 +773,17 @@ impl Inner {
         Ok(())
     }
 
-    fn in_memory(&self, seg: u64, from: usize, len: usize) -> Result<&[u8]> {
-        let data = if seg == self.open.seq {
-            Some(&self.open.data)
-        } else {
-            self.sealed
-                .iter()
-                .find(|(n, _)| *n == seg)
-                .map(|(_, d)| &**d)
-        };
-        data.and_then(|d| d.get(from..from + len))
-            .ok_or_else(|| Error::Corrupt(format!("segment {seg} is neither durable nor here")))
+    fn read_in_memory(&self, loc: Loc, out: &mut [u8]) -> Result<()> {
+        let seg = loc.seg;
+        if seg == self.open.seq {
+            return self.open.read(loc.place, out);
+        }
+        match self.sealed.iter().find(|(n, _)| *n == seg) {
+            Some((_, bytes)) => segment::read(bytes, loc.place, out),
+            None => Err(Error::Corrupt(format!(
+                "segment {seg} is neither durable nor here"
+            ))),
+        }
     }
 }
 
@@ -895,7 +894,7 @@ impl Shared {
                     }
                     state.apply(op, *seq)?;
                 }
-                self.cache().put_object(Kind::Segment, own, *seq, &bytes);
+                self.keep_frames(own, *seq, HEADER as u32, &bytes[HEADER..]);
             }
         }
         let head = tail.last().copied().unwrap_or(base);
@@ -972,10 +971,10 @@ impl Shared {
         // Leaves are counted from the end of the root, whose length the
         // object starts with.
         let mut root_len = [0; 4];
-        self.read_piecewise(Kind::Index, loc.vol, loc.seq, &key, 0, &mut root_len)?;
+        self.read_piecewise(loc.vol, loc.seq, &key, 0, &mut root_len)?;
         let from = 4 + u32::from_le_bytes(root_len) as u64 + loc.at as u64;
         let mut bytes = vec![0; loc.len as usize];
-        self.read_piecewise(Kind::Index, loc.vol, loc.seq, &key, from, &mut bytes)?;
+        self.read_piecewise(loc.vol, loc.seq, &key, from, &mut bytes)?;
         decode_leaf(&bytes)
     }
 
@@ -989,13 +988,47 @@ impl Shared {
                 .ok_or_else(|| Error::Corrupt("bytes of an unknown volume".to_string()))?;
             segment_key(volume, loc.seg)
         };
-        self.read_piecewise(Kind::Segment, loc.vol, loc.seg, &key, loc.at as u64, out)
+        let Place { at, skip } = loc.place;
+        let cached = Key {
+            kind: Kind::Segment,
+            vol: loc.vol,
+            seq: loc.seg,
+            piece: at,
+        };
+        if self.cache().read(&cached, skip, out) {
+            return Ok(());
+        }
+        // As much as the largest frame takes. A smaller one comes with some of
+        // those after it, which were written with it and are kept as well.
+        let bytes = self.store.get_range(&key, at as u64, FRAME_HEAD + FRAME)?;
+        self.count_read(bytes.len());
+        segment::read(&bytes, Place { at: 0, skip }, out).map_err(|e| match e {
+            Error::Corrupt(why) => Error::Corrupt(format!("{key}: {why}")),
+            other => other,
+        })?;
+        self.keep_frames(loc.vol, loc.seg, at, &bytes);
+        Ok(())
     }
 
-    /// Read part of an object through the cache, a piece at a time.
+    /// Keep what the frames hold that `bytes` of a segment, from its offset
+    /// `from`, begin with.
+    fn keep_frames(&self, vol: u16, seq: u64, from: u32, bytes: &[u8]) {
+        for (at, held) in segment::frames(bytes) {
+            // One that does not unpack is for the read that wants it to say.
+            let Ok(held) = held else { return };
+            let key = Key {
+                kind: Kind::Segment,
+                vol,
+                seq,
+                piece: from + at,
+            };
+            self.cache().put(key, &held);
+        }
+    }
+
+    /// Read part of an index through the cache, a piece at a time.
     fn read_piecewise(
         &self,
-        kind: Kind,
         vol: u16,
         seq: u64,
         object: &str,
@@ -1010,7 +1043,7 @@ impl Shared {
             let n = (out.len() - done).min((PIECE - within) as usize);
             let part = &mut out[done..done + n];
             let key = Key {
-                kind,
+                kind: Kind::Index,
                 vol,
                 seq,
                 piece,
@@ -1061,7 +1094,7 @@ impl Shared {
             let own = (self.lock().state.volumes.len() - 1) as u16;
             // Into the cache before it can leave memory.
             if sent.is_ok() {
-                self.cache().put_object(Kind::Segment, own, seq, &bytes);
+                self.keep_frames(own, seq, HEADER as u32, &bytes[HEADER..]);
             }
             let mut inner = self.lock();
             let index = match sent {
@@ -1164,7 +1197,7 @@ impl Shared {
                 .get(4..4 + root)
                 .ok_or_else(|| Error::Corrupt(format!("{key} ends early")))?;
             let mut cache = self.cache();
-            cache.put_object(Kind::Index, own, seq, bytes);
+            cache.put_index(own, seq, bytes);
             cache.put_root(seq, root);
             Ok(held.is_some())
         });
