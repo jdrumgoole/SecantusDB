@@ -897,7 +897,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 read_pipeline = vec![Bson::Document(doc! { "$match": found.filter })];
                 read_pipeline.extend(found.rest.iter().cloned());
                 let mut rest = found.rest;
-                crate::agg_meta::rewrite_sort_metadata(&mut rest, || None);
+                crate::agg_meta::rewrite_sort_metadata(&mut rest, || found.sort);
                 (ns, found.docs, rest)
             } else {
                 // A `$natural` hint's direction, which a `$geoNear` refuses

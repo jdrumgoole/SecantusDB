@@ -213,8 +213,10 @@ pub(crate) struct TextRead {
     pub docs: Vec<Document>,
     /// The stages behind the read.
     pub rest: Vec<Bson>,
-    /// The query of the read, and its sort.
+    /// The query of the read.
     pub filter: Document,
+    /// The sort the read took, by the field that holds the score.
+    pub sort: Option<Document>,
 }
 
 /// mongod's failure of a sort by the score whose documents need no more than
@@ -322,7 +324,13 @@ pub(crate) fn read(
     } else {
         hoisted[1..].to_vec()
     };
-    Ok(Some(TextRead { docs, rest, filter }))
+    let sort = sort.map(|by| crate::text::sort_by_score(by).0);
+    Ok(Some(TextRead {
+        docs,
+        rest,
+        filter,
+        sort,
+    }))
 }
 
 /// [`read`] for a pipeline inside a stage of another, over `coll` or the

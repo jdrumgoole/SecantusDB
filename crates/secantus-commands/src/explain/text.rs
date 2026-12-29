@@ -266,6 +266,7 @@ fn ran(storage: &dyn Storage, ask: &Ask, first_only: bool) -> Result<Option<Ran>
             .collect::<Result<Vec<Document>, _>>()?;
         let ids: Option<Vec<i64>> = rows.iter().map(|(rid, _)| rid.as_long()).collect();
         let env = Env {
+            ends: (None, None),
             rids: ids.as_deref(),
             failed: None,
             vars: Some(ask.vars),

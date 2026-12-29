@@ -634,6 +634,13 @@ pub(crate) fn find_examined_marks(
         .ok()?;
     let docs = crate::util::decode_docs(raw).ok()?;
     let env = super::exec::Env {
+        ends: match s.min_max {
+            Some(_) => (
+                s.options.get_document("min").ok(),
+                s.options.get_document("max").ok(),
+            ),
+            None => (None, None),
+        },
         rids: None,
         failed: None,
         vars: None,

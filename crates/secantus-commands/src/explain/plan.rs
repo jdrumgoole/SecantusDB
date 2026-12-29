@@ -435,6 +435,7 @@ impl Failure {
     fn env<'a>(&'a self, docs: &'a Docs) -> Env<'a> {
         *self.met.borrow_mut() = None;
         Env {
+            ends: (None, None),
             rids: None,
             failed: self.on.then_some(&self.met),
             ..docs.env()
@@ -723,6 +724,7 @@ pub(crate) struct Docs<'a> {
 impl Docs<'_> {
     pub(crate) fn env(&self) -> Env<'_> {
         Env {
+            ends: (None, None),
             rids: None,
             docs: &self.docs,
             collation: self.collation,
@@ -2053,6 +2055,48 @@ enum OrChoice<'a> {
 /// (`internalQueryEnumerationMaxOrSolutions`).
 const MAX_OR_SOLUTIONS: usize = 10;
 
+/// The `$or` among `parts` that holds a `$text`: every plan of the query
+/// reads it, a `$text` being a predicate only its index answers.
+fn text_or(parts: &[Document]) -> Option<usize> {
+    parts
+        .iter()
+        .position(|p| p.contains_key("$or") && crate::text::holds(p))
+}
+
+/// The plans of a query whose `$or` at `at` holds a `$text`, the clauses
+/// beside it rechecked above the `OR` (measured 8.2.11, 2026-12-29).
+fn text_or_plans(
+    parts: &[Document],
+    at: usize,
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
+) -> Vec<Access> {
+    let Ok(branches) = parts[at].get_array("$or") else {
+        return Vec::new();
+    };
+    let mut rest = parts.to_vec();
+    rest.remove(at);
+    or_variants(branches, &rest, q, catalog, cluster)
+        .into_iter()
+        .map(|(scan, recheck, kept)| {
+            let mut kept = kept.into_iter();
+            let mut above = rest.clone();
+            above.retain(|_| kept.next().unwrap_or(true));
+            sort_untagged(&mut above);
+            above.extend(recheck);
+            Access {
+                sorted: matches!(scan, Node::SortMerge { .. }),
+                scan,
+                fetch_filter: assemble(above),
+                indexed: true,
+                index: None,
+                subplan: rest.is_empty(),
+            }
+        })
+        .collect()
+}
+
 /// An `$or` beside other clauses, read branch by branch, in every
 /// combination of the accesses its branches could take: mongod's
 /// enumerator offers each branch's every index (a branch that names a
@@ -2752,10 +2796,9 @@ fn or_access_as(
     // A branch with a scan of its own comes in the order of the index it
     // reads too (measured 8.2.11), not the order it was written in.
     own.sort_by(|(a, _), (b, _)| tag_cmp(a, b));
-    let own: Vec<Node> = own.into_iter().map(|(_, node)| node).collect();
-    let mut scans: Vec<(Node, Option<Document>)> = shared
+    let mut scans: Vec<(usize, (Node, Option<Document>))> = shared
         .into_iter()
-        .map(|(_, list)| {
+        .map(|(at, list)| {
             let inexact: Vec<Bson> = list
                 .iter()
                 .filter(|(_, exact, _)| !exact)
@@ -2783,21 +2826,31 @@ fn or_access_as(
                 scan.bounds[0] = union(joined);
             }
             scan.filter = None;
-            (Node::IxScan(scan), filter)
+            (at, (Node::IxScan(scan), filter))
         })
         .collect();
     if own.is_empty() && scans.len() == 1 && searched.is_none() {
-        return scans.pop().map(|(scan, filter)| (scan, filter, rechecked));
+        return (scans.pop()).map(|(_, (scan, filter))| (scan, filter, rechecked));
     }
     let fetched = |(scan, filter): (Node, Option<Document>)| match filter {
         Some(f) => Node::fetch(Some(f), scan),
         None => scan,
     };
-    let last = scans.pop().map(fetched);
+    // The access planner holds a scan the leaves of one index share until a
+    // leaf of another index comes, and adds a branch that is an `AND` as it
+    // meets it, so ahead of the scan it holds (measured 8.2.11, 2026-12-29:
+    // `{$or: [{a: 1}, {b: 1, x: 1}, {c: 1}]}` reads `b_1`, `a_1`, `c_1`).
     let mut inputs: Vec<Node> = searched.into_iter().collect();
-    inputs.extend(scans.into_iter().map(fetched));
-    inputs.extend(own);
-    inputs.extend(last);
+    let mut own = own.into_iter().peekable();
+    let mut held: Option<Node> = None;
+    for (at, scan) in scans {
+        while let Some((_, node)) = own.next_if(|(tag, _)| tag.tag.is_some_and(|t| t <= (at, 0))) {
+            inputs.push(node);
+        }
+        inputs.extend(held.replace(fetched(scan)));
+    }
+    inputs.extend(own.map(|(_, node)| node));
+    inputs.extend(held);
     // The access planner collapses equivalent scans as it builds the `OR`,
     // before the sort is analysed: branches that read one scan are one scan
     // that may then give the order (measured 8.2.11, 2026-12-10, RM-1108:
@@ -2845,11 +2898,15 @@ fn text_branch(
             branch_tag(parts, &[], index.as_deref(), at)
         });
         // The clauses beside the `$or` are tested above it.
-        let (own, left) = access
+        let (mut own, left): (Vec<_>, _) = access
             .fetch_filter
             .iter()
             .flat_map(clauses)
             .partition(|c| parts.contains(c));
+        // What an `$expr` derived is taken out as the filter is built.
+        if own.iter().any(|c| c.contains_key("$expr")) {
+            own.extend(parts.iter().filter(|c| is_expr_twin(c)).cloned());
+        }
         let node = match assemble(own) {
             Some(filter) => Node::fetch(Some(filter), access.scan),
             None => access.scan,
@@ -2914,10 +2971,11 @@ fn branch_tag(
 ) -> TagNode {
     let leaf = |c: &Document| {
         let (kind, path, _) = secantus_core::clause_rank(c);
+        let searches = c.contains_key("$text");
         let tag = index.zip(at).and_then(|(ix, at)| {
             ix.fields()
                 .iter()
-                .position(|(f, _)| *f == path)
+                .position(|(f, _)| if searches { *f == "_fts" } else { *f == path })
                 .map(|pos| (at, pos))
         });
         TagNode {
@@ -3169,6 +3227,21 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
                 sorted: false,
                 subplan: false,
             };
+        }
+    }
+    // One that holds a `$text` is planned whole: the subplanner has no plan
+    // for the branch alone.
+    if let Some(at) = text_or(&parts) {
+        if let Some(trial) = q.trial {
+            if let Some(found) = tried(&parts, q, catalog, cluster, trial, whole()) {
+                return found;
+            }
+        }
+        let first = text_or_plans(&parts, at, q, catalog, cluster)
+            .into_iter()
+            .next();
+        if let Some(found) = first {
+            return found;
         }
     }
     let mut only_or = false;
@@ -3491,7 +3564,9 @@ fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static 
     } else {
         Node::fetch(None, Node::Or(scans))
     };
-    let fetch_filter = assemble(found.rest);
+    let mut rest = found.rest;
+    sort_untagged(&mut rest);
+    let fetch_filter = assemble(rest);
     Some(Ok(Access {
         scan: Node::TextMatch {
             search: Arc::new(super::node::TextSearch {
@@ -3962,6 +4037,10 @@ fn candidates(
     cluster: Option<&Arc<IndexInfo>>,
     filter: Option<Document>,
 ) -> Vec<(Access, Option<Preference>)> {
+    if let Some(at) = text_or(parts) {
+        let found = text_or_plans(parts, at, q, catalog, cluster);
+        return found.into_iter().map(|access| (access, None)).collect();
+    }
     let mut out = index_plans(parts, q, catalog, filter);
     // A clustered collection's scan is one more plan to try where it is
     // bounded by an `_id` the query names, or where it returns the sort

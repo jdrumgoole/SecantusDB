@@ -431,6 +431,7 @@ fn env_for<'a>(
     coll: &str,
 ) -> Env<'a> {
     Env {
+        ends: (None, None),
         rids: None,
         failed: None,
         vars: Some(vars),
@@ -467,6 +468,7 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        ends: (None, None),
         rids: None,
         failed: None,
         vars: Some(ask.vars),
@@ -2117,6 +2119,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            ends: (None, None),
             rids: None,
             failed: None,
             vars: Some(ask.vars),

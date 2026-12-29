@@ -3893,6 +3893,13 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             _ => (true, false, false, false),
         };
         let env = exec::Env {
+            ends: match s.min_max {
+                Some(_) => (
+                    s.options.get_document("min").ok(),
+                    s.options.get_document("max").ok(),
+                ),
+                None => (None, None),
+            },
             rids: None,
             failed: None,
             vars: None,

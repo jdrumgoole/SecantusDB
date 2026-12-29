@@ -651,14 +651,14 @@ fn pipeline_lookup<'a>(
     // and the lookup's, which are ones whose calls are counted, or a `$sort`
     // the query layer takes with the `$match` before it (RM-1101).
     let mut pipeline: Vec<Bson> = view.clone();
+    // One that searches for text is read whole.
+    if crate::text_pipeline::leads(if view.is_empty() { &user } else { &view }) {
+        return None;
+    }
     if joins.is_some() {
         pipeline.push(Bson::Document(bson::doc! { "$match": {} }));
     }
     pipeline.extend(user.iter().cloned());
-    // One that searches for text is read whole.
-    if crate::text_pipeline::leads(&pipeline) {
-        return None;
-    }
     // A blocking stage of the classic engine and the stages after it,
     // whose own calls are ticks too (RM-1101).
     let (front, tail) = split_blocking(&pipeline);
@@ -5891,7 +5891,9 @@ impl AggStream {
         // whole pipeline reads it.
         // Under `notablescan` too, whose check of the read is the whole
         // pipeline's.
+        // One that searches for text is read whole.
         let plain = self.notablescan.is_none()
+            && !crate::text_pipeline::leads(&pipeline)
             && from.is_some_and(|c| {
                 storage
                     .get_collection_options(&self.db, c)

@@ -555,6 +555,30 @@ fn child(stats: Option<&Stats>, i: usize) -> Option<&Stats> {
     stats.and_then(|s| s.children.get(i))
 }
 
+/// `filter` as a stage prints it: the predicates mongod derives of an
+/// `$expr` are taken out of every `$and` under it, below an `$or` too but
+/// not below a `$nor`, and an `$and` one leaves with one clause stays an
+/// `$and` (measured 8.2.11, 2026-12-29).
+fn without_twins(filter: &Document) -> Document {
+    let mut out = filter.clone();
+    for (key, value) in out.iter_mut() {
+        if let ("$and" | "$or", Bson::Array(children)) = (key.as_str(), value) {
+            if key == "$and" {
+                let kept = |c: &Bson| !c.as_document().is_some_and(super::plan::is_expr_twin);
+                if children.iter().any(kept) {
+                    children.retain(kept);
+                }
+            }
+            for child in children {
+                if let Bson::Document(d) = child {
+                    *d = without_twins(d);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Node {
     /// The plan under its projection, skip and limit.
     pub(crate) fn without_paging(&self) -> &Node {
@@ -637,7 +661,7 @@ impl Node {
                     },
                 );
                 if let Some(f) = filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", without_twins(f));
                 }
                 counted(&mut out);
                 out.insert("direction", if *backward { "backward" } else { "forward" });
@@ -672,7 +696,7 @@ impl Node {
             Node::IxScan(ix) => {
                 out.insert("stage", "IXSCAN");
                 if let Some(f) = &ix.filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", without_twins(f));
                 }
                 counted(&mut out);
                 ix.index.describe(&mut out, None);
@@ -690,7 +714,7 @@ impl Node {
             Node::Fetch { filter, input } => {
                 out.insert("stage", "FETCH");
                 if let Some(f) = filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", without_twins(f));
                 }
                 counted(&mut out);
                 if let Some(s) = stats {

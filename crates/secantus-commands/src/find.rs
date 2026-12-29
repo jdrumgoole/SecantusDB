@@ -395,6 +395,9 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     // A projection may not mix inclusion and exclusion (except `_id`). mongod
     // rejects it at parse with a per-field 31254 / 31253 — the exact wording
     // mongo-node-driver's projection-error tests assert.
+    if let Some(err) = (spec.values().filter_map(Bson::as_document)).find_map(elem_match_error) {
+        return Ok(Some(err.into_reply()));
+    }
     if let Some(err) = projection_mix_error(spec) {
         return Ok(Some(err.into_reply()));
     }
@@ -2708,13 +2711,8 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
             ));
         }
         if let Bson::Document(d) = value {
-            if let Ok(cond) = d.get_document("$elemMatch") {
-                if let Some((code, message)) =
-                    secantus_core::query::elem_match_projection_refusal(cond)
-                {
-                    let name = crate::util::error_code_name(code);
-                    return Some(CommandError::new(code, name, message));
-                }
+            if let Some(refused) = elem_match_error(d) {
+                return Some(refused);
             }
             if let Some(op) = d.keys().next().filter(|k| k.starts_with('$')) {
                 let known = matches!(op.as_str(), "$slice" | "$elemMatch" | "$meta")
@@ -2730,6 +2728,14 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
         }
     }
     None
+}
+
+/// The refusal of a projected field's `{$elemMatch: condition}`.
+fn elem_match_error(value: &Document) -> Option<CommandError> {
+    let cond = value.get_document("$elemMatch").ok()?;
+    let (code, message) = secantus_core::query::elem_match_projection_refusal(cond)?;
+    let name = crate::util::error_code_name(code);
+    Some(CommandError::new(code, name, message))
 }
 
 pub(crate) fn projection_mix_error(spec: &Document) -> Option<CommandError> {

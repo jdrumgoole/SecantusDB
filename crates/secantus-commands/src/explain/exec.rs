@@ -59,6 +59,9 @@ pub(crate) struct Env<'a> {
     /// documents over in is made of. `None`: they are numbered from 1, as in
     /// a collection nothing was deleted from.
     pub rids: Option<&'a [i64]>,
+    /// The command's `min` and `max`, which bound the hinted index's scan
+    /// by its keys: `min` within them, `max` past them.
+    pub ends: (Option<&'a Document>, Option<&'a Document>),
 }
 
 impl Env<'_> {
@@ -724,7 +727,30 @@ pub(crate) struct Scan {
 
 impl Scan {
     pub(crate) fn new(ix: &IxScan, env: &Env) -> Scan {
-        Scan::over(ix, &entries(&ix.index, ix.backward, env))
+        let mut all = entries(&ix.index, ix.backward, env);
+        if ix.no_bounds && !ix.whole && ix.index.text.is_none() {
+            let (first, past) = env.ends;
+            let end = |given: Option<&Document>| {
+                given.map(|given| -> Vec<Vec<u8>> {
+                    let collation = ix.index.collation.as_ref();
+                    given
+                        .values()
+                        .zip(ix.index.fields())
+                        .map(|(v, (_, dir))| directed(v, (dir < 0) != ix.backward, collation))
+                        .collect()
+                })
+            };
+            let (first, past) = (end(first), end(past));
+            all.retain(|(key, _)| {
+                let ahead = |of: &Vec<Vec<u8>>| match ix.backward {
+                    true => key > of,
+                    false => key < of,
+                };
+                first.as_ref().is_none_or(|first| !ahead(first))
+                    && past.as_ref().is_none_or(ahead)
+            });
+        }
+        Scan::over(ix, &all)
     }
 
     /// A scan of `ix` over the index's entries, `all` (unordered), which
@@ -2507,6 +2533,7 @@ mod clustered_tests {
 
     fn env(docs: &[Document]) -> Env<'_> {
         Env {
+            ends: (None, None),
             rids: None,
             failed: None,
             docs,
