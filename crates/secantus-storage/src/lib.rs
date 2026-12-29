@@ -8316,7 +8316,7 @@ fn unstable_checkpoint(conn: &Connection, drop_pending: &DropPending, position: 
         write_replay_from(conn, position as u64)?;
     }
     let session = conn.open_session()?;
-    drop_pending.checkpoint_with(&session, Some("use_timestamp=false"))?;
+    drop_pending.checkpoint_with(conn, &session, Some(position as u64))?;
     Ok(())
 }
 
@@ -9426,12 +9426,16 @@ impl Storage {
                             self.collection_count_at_most("local", "system.replset", 1),
                             Ok(Some(0))
                         );
-                    let config = standalone.then_some("use_timestamp=false");
                     if standalone {
                         self.conn.close_unstable();
                     }
-                    if let Err(e) = self.drop_pending.checkpoint_with(&session, config) {
-                        fail("the final checkpoint", e.into());
+                    let done = self.drop_pending.checkpoint_with(
+                        &self.conn,
+                        &session,
+                        standalone.then_some(0),
+                    );
+                    if let Err(e) = done {
+                        fail("the final checkpoint", e);
                     }
                 }
             }
@@ -11677,7 +11681,7 @@ impl Storage {
             }
         }
         let session = self.conn.open_session()?;
-        self.drop_pending.checkpoint(&session)?;
+        self.drop_pending.checkpoint(&self.conn, &session)?;
         Ok(())
     }
 
@@ -12110,14 +12114,8 @@ impl Storage {
     #[doc(hidden)]
     pub fn reap_dropped_tables(&self) {
         if !self.in_memory {
-            if let Ok(session) = self.conn.open_session() {
-                let _cp = self
-                    .checkpoint_gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = self.drop_pending.checkpoint(&session) {
-                    eprintln!("secantus-storage: checkpoint before reaping: {e:?}");
-                }
+            if let Err(e) = self.checkpoint() {
+                eprintln!("secantus-storage: checkpoint before reaping: {e:?}");
             }
         }
         reap_drop_pending(&self.conn, &self.drop_pending);
@@ -13156,7 +13154,8 @@ impl Storage {
                             let done = {
                                 let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
                                 conn.open_session()
-                                    .and_then(|s| drop_pending.checkpoint(&s))
+                                    .map_err(StorageError::from)
+                                    .and_then(|s| drop_pending.checkpoint(&conn, &s))
                             };
                             if let Err(e) = done {
                                 eprintln!("secantus-storage: periodic checkpoint failed: {e:?}");
@@ -13187,7 +13186,7 @@ impl Storage {
                                     // replays from (RM-805).
                                     unstable_checkpoint(&conn, &drop_pending, stable)?;
                                 } else {
-                                    drop_pending.checkpoint(&session)?;
+                                    drop_pending.checkpoint(&conn, &session)?;
                                 }
                             }
                             Ok(())
@@ -13240,7 +13239,7 @@ impl Storage {
         // Durable, consistent snapshot first; the backup cursor enumerates the
         // files that make it up and WiredTiger holds them stable for the cursor's
         // lifetime, so we tar them all before it drops.
-        self.drop_pending.checkpoint(&session)?;
+        self.drop_pending.checkpoint(&self.conn, &session)?;
         let manifest = self.pitr_manifest()?;
         let cursor = session.open_cursor("backup:", None)?;
         // Written under a temporary name and renamed once synced, so a
@@ -29195,43 +29194,43 @@ fn reap_drop_pending(conn: &Connection, pending: &DropPending) {
         }
     };
     let mut kept = Vec::new();
-    for (ident, at) in idents {
+    for d in idents {
+        let ident = &d.ident;
         // `force`, as mongod's ident drop (`force,checkpoint_wait=false`): a
         // session that has only a cached cursor or a cached handle of the
         // table (every pooled session that ever wrote it) must not keep it
         // from going; one with a cursor open on it still does.
-        match session.drop_table(&mdb_catalog::table_uri(&ident), Some("force=true")) {
+        match session.drop_table(&mdb_catalog::table_uri(ident), Some("force=true")) {
             Ok(()) => {}
             Err(e) if e.is_missing_table() || e.is_not_found() => {}
             Err(e) if e.is_busy() => {
-                kept.push((ident, at));
+                kept.push(d);
                 continue;
             }
             Err(e) => {
                 eprintln!("secantus-storage: dropping table {ident}: {e:?}");
-                kept.push((ident, at));
+                kept.push(d);
                 continue;
             }
         }
         // Its rows' tuple headers go after it. Kept for the next attempt if
         // that fails: the drop of a table already gone is not an error.
-        if let Err(e) = tuple_headers::drop_of(&session, &ident) {
+        if let Err(e) = tuple_headers::drop_of(&session, ident) {
             eprintln!("secantus-storage: dropping the tuple headers of {ident}: {e:?}");
-            kept.push((ident, at));
+            kept.push(d);
         }
     }
     pending.put_back(kept);
 }
 
 /// mongod's drop-pending idents: the tables of dropped collections and
-/// indexes, each with the number of checkpoints begun when its drop
-/// committed. A table goes only once a checkpoint begun AFTER its drop has
-/// completed: until then the last checkpoint still holds it, and a read of
-/// that checkpoint (a background `validate`) reads it, as mongod's does
-/// (mongod keeps a drop-pending ident until the checkpoint no longer needs
-/// it). A store without checkpoints (in memory) drops at once.
+/// indexes. A table goes only once what a crash recovers from the last
+/// checkpoint holds its drop: until then that checkpoint still lists it, and
+/// a read of it (a background `validate`, a crash's recovery) wants it, as
+/// mongod's does (mongod keeps a drop-pending ident until the checkpoint no
+/// longer needs it). A store without checkpoints (in memory) drops at once.
 pub(crate) struct DropPending {
-    idents: Mutex<Vec<(String, u64)>>,
+    idents: Mutex<Vec<Dropped>>,
     /// Checkpoints begun.
     started: AtomicU64,
     /// The number (in `started` order) of the latest checkpoint completed.
@@ -29239,22 +29238,39 @@ pub(crate) struct DropPending {
     checkpointless: bool,
 }
 
+struct Dropped {
+    ident: String,
+    /// The checkpoints begun when the drop committed.
+    at: u64,
+    /// The drop's commit timestamp, 0 for one without: a crash after a
+    /// checkpoint goes back to a timestamp, which can be older than the drop
+    /// however late the checkpoint began.
+    ts: u64,
+    /// A completed checkpoint holds the drop.
+    released: bool,
+}
+
 /// [`DropPending::lock`]: idents pushed through it are stamped with the
-/// checkpoints begun so far.
+/// checkpoints begun so far, and with the commit timestamp of the
+/// transaction whose end pushes them.
 pub(crate) struct PendingGuard<'a> {
-    list: std::sync::MutexGuard<'a, Vec<(String, u64)>>,
+    list: std::sync::MutexGuard<'a, Vec<Dropped>>,
     at: u64,
 }
 
 impl PendingGuard<'_> {
     pub(crate) fn push(&mut self, ident: String) {
-        let at = self.at;
-        self.list.push((ident, at));
+        self.extend([ident]);
     }
 
     pub(crate) fn extend(&mut self, idents: impl IntoIterator<Item = String>) {
-        let at = self.at;
-        self.list.extend(idents.into_iter().map(|i| (i, at)));
+        let (at, ts) = (self.at, secantus_wt::ended_commit_timestamp());
+        self.list.extend(idents.into_iter().map(|ident| Dropped {
+            ident,
+            at,
+            ts,
+            released: false,
+        }));
     }
 }
 
@@ -29268,31 +29284,30 @@ impl DropPending {
         }
     }
 
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Dropped>> {
+        self.idents.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn lock(&self) -> PendingGuard<'_> {
         PendingGuard {
             at: self.started.load(Ordering::SeqCst),
-            list: self.idents.lock().unwrap_or_else(|e| e.into_inner()),
+            list: self.list(),
         }
     }
 
-    /// The idents a checkpoint begun after their drop has released.
-    fn take_eligible(&self) -> Vec<(String, u64)> {
-        let completed = self.completed.load(Ordering::SeqCst);
-        let mut list = self.idents.lock().unwrap_or_else(|e| e.into_inner());
+    /// The idents a checkpoint has released.
+    fn take_eligible(&self) -> Vec<Dropped> {
+        let mut list = self.list();
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *list)
             .into_iter()
-            .partition(|(_, at)| self.checkpointless || completed > *at);
+            .partition(|d| self.checkpointless || d.released);
         *list = wait;
         ready
     }
 
     /// Whether a dropped table still waits to be released.
     fn waiting(&self) -> bool {
-        !self
-            .idents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        !self.list().is_empty()
     }
 
     /// Whether so many dropped tables wait for a checkpoint that one should
@@ -29302,32 +29317,48 @@ impl DropPending {
     fn crowded(&self) -> bool {
         const TOO_MANY: usize = 256;
         let completed = self.completed.load(Ordering::SeqCst);
-        let list = self.idents.lock().unwrap_or_else(|e| e.into_inner());
-        list.len() >= TOO_MANY && list.iter().filter(|(_, at)| completed <= *at).count() >= TOO_MANY
+        let list = self.list();
+        list.len() >= TOO_MANY && list.iter().filter(|d| completed <= d.at).count() >= TOO_MANY
     }
 
-    fn put_back(&self, idents: Vec<(String, u64)>) {
-        self.idents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(idents);
+    fn put_back(&self, idents: Vec<Dropped>) {
+        self.list().extend(idents);
     }
 
     /// Take a checkpoint on `session`, counted: what releases drop-pending
     /// idents.
-    fn checkpoint(&self, session: &Session) -> std::result::Result<(), WtError> {
-        self.checkpoint_with(session, None)
+    fn checkpoint(&self, conn: &Connection, session: &Session) -> Result<()> {
+        self.checkpoint_with(conn, session, None)
     }
 
-    /// [`Self::checkpoint`] with a WiredTiger configuration.
+    /// [`Self::checkpoint`]; with `position`, a standalone's: of every
+    /// committed write (`use_timestamp=false`), beside the position a crash
+    /// takes the store back to ([`roll_back_to_replay_position`]).
     fn checkpoint_with(
         &self,
+        conn: &Connection,
         session: &Session,
-        config: Option<&str>,
-    ) -> std::result::Result<(), WtError> {
+        position: Option<u64>,
+    ) -> Result<()> {
         let n = self.started.fetch_add(1, Ordering::SeqCst) + 1;
-        session.checkpoint(config)?;
+        // A drop after this is not in what a crash recovers. The stable
+        // timestamp is read before the checkpoint, which may be taken at a
+        // later one. With none set, a crash of a standalone goes back to the
+        // position an earlier checkpoint recorded: nothing timestamped is
+        // released.
+        let held = match position {
+            Some(position) => position,
+            None => match conn.query_timestamp("get=stable_timestamp") {
+                Ok(hex) => u64::from_str_radix(&hex, 16).unwrap_or(0),
+                Err(e) if e.is_not_found() => 0,
+                Err(e) => return Err(e.into()),
+            },
+        };
+        session.checkpoint(position.map(|_| "use_timestamp=false"))?;
         self.completed.fetch_max(n, Ordering::SeqCst);
+        for d in self.list().iter_mut() {
+            d.released |= d.at < n && d.ts <= held;
+        }
         Ok(())
     }
 }
@@ -34310,6 +34341,64 @@ mod tests {
             id_point_lookup_keys(&Bson::Document(doc! {"$eq": {"$gt": 1i32}})).unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod drop_pending_tests {
+    use super::*;
+
+    /// A crash takes a set member back to the stable timestamp its last
+    /// checkpoint was taken at, and a standalone to the position it recorded:
+    /// a table dropped after that stays, whenever the checkpoint began.
+    #[test]
+    fn a_dropped_table_outlives_the_moment_a_crash_goes_back_to() {
+        for member in [false, true] {
+            let home =
+                std::env::temp_dir().join(format!("secantus-drop-{}-{member}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let options = StorageOptions {
+                durable: Some(true),
+                data_nonlogged: Some(true),
+                replica_set: member.then_some(true),
+                checkpoint_seconds: Some(3600),
+                ..StorageOptions::default()
+            };
+            let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+            let row = bson::to_vec(&bson::doc! {"_id": 1}).unwrap();
+            st.insert_one("app", "c", &row).unwrap();
+            let session = st.conn.open_session().unwrap();
+            let ident = mdb_catalog::all_placements(&session)
+                .unwrap()
+                .into_iter()
+                .find(|(db, _, _)| db == "app")
+                .unwrap()
+                .2
+                .ident;
+            let there = || {
+                let session = st.conn.open_session().unwrap();
+                let cur = session.open_cursor(&mdb_catalog::table_uri(&ident), None);
+                cur.is_ok()
+            };
+            let before =
+                advance_timestamps(&st.conn, &st.oplog, &st.oplog_uri, member).expect("a position");
+            assert!(before > 0);
+            st.drop_collection("app", "c").unwrap();
+            // As a checkpoint thread that chose its moment before the drop.
+            if member {
+                st.drop_pending.checkpoint(&st.conn, &session).unwrap();
+            } else {
+                unstable_checkpoint(&st.conn, &st.drop_pending, before).unwrap();
+            }
+            reap_drop_pending(&st.conn, &st.drop_pending);
+            assert!(there(), "member {member}");
+            st.reap_dropped_tables();
+            assert!(!there(), "member {member}");
+            drop(session);
+            drop(st);
+            std::fs::remove_dir_all(&home).unwrap();
+        }
     }
 }
 

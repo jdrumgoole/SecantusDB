@@ -597,6 +597,7 @@ impl Connection {
             stats: self.stats,
             stats_cursor: RefCell::new(None),
             txn_taken: Cell::new((0, 0)),
+            commit_ts: Cell::new(0),
         })
     }
 }
@@ -736,6 +737,20 @@ pub struct Session {
     /// ends, so a statement's share is the difference from this, as mongod
     /// 8.2 takes it (RM-364, RM-385). Zero when a transaction begins or ends.
     txn_taken: Cell<(i64, i64)>,
+    /// The latest commit timestamp the running transaction was given, 0
+    /// before any.
+    commit_ts: Cell<u64>,
+}
+
+thread_local! {
+    static ENDED_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The commit timestamp of the transaction whose
+/// [`Session::on_transaction_end`] callbacks this thread is running: 0 for
+/// one that had none or did not commit, and outside a callback.
+pub fn ended_commit_timestamp() -> u64 {
+    ENDED_AT.with(Cell::get)
 }
 
 /// A callback run once when a transaction ends: `true` for a commit.
@@ -847,6 +862,7 @@ impl Session {
         self.txn(unsafe { (*self.ptr).begin_transaction }, config)?;
         self.in_txn.set(true);
         self.txn_taken.set((0, 0));
+        self.commit_ts.set(0);
         Ok(())
     }
     /// Commit the running transaction. WiredTiger rolls a transaction back
@@ -891,14 +907,25 @@ impl Session {
         self.in_txn.set(false);
         self.txn_taken.set((0, 0));
         let hooks = std::mem::take(&mut *self.txn_end.borrow_mut());
+        let at = self.commit_ts.take();
+        let outer = ENDED_AT.with(|e| e.replace(if committed { at } else { 0 }));
         for hook in hooks {
             hook(committed);
         }
+        ENDED_AT.with(|e| e.set(outer));
     }
     /// `WT_SESSION::timestamp_transaction`: set a timestamp of the running
     /// transaction, e.g. `"commit_timestamp=1a2b"` (hex).
     pub fn timestamp_transaction(&self, config: &str) -> Result<()> {
-        self.txn(unsafe { (*self.ptr).timestamp_transaction }, Some(config))
+        self.txn(unsafe { (*self.ptr).timestamp_transaction }, Some(config))?;
+        let at = config
+            .split(',')
+            .filter_map(|c| c.strip_prefix("commit_timestamp="))
+            .filter_map(|hex| u64::from_str_radix(hex, 16).ok())
+            .max();
+        self.commit_ts
+            .set(self.commit_ts.get().max(at.unwrap_or(0)));
+        Ok(())
     }
     /// `WT_SESSION::reset_snapshot`: give a snapshot transaction a fresh
     /// snapshot. Refused (`ENOTSUP`) once the transaction has written.

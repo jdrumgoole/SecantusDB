@@ -16,3 +16,7 @@
 - A client that made and dropped tables faster than checkpoints come kept
   every one of their files open until the next (one a minute); past a few
   hundred, a checkpoint is now taken for them.
+- A store killed (or copied while in use) just after a collection or index was
+  dropped could refuse to open: the dropped table was
+  gone before the drop was part of what recovery goes back to. It now stays
+  until then (`a_dropped_table_outlives_the_moment_a_crash_goes_back_to`).
