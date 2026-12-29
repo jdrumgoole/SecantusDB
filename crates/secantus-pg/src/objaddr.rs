@@ -244,23 +244,10 @@ impl PgHandler {
             // pg_largeobject_metadata
             2613 => one("pg_largeobject_metadata", "oid").map(|_| format!("large object {objid}")),
             // pg_operator
-            2617 => row(format!(
-                "select oprname::text, oprleft::int8, oprright::int8 from pg_catalog.pg_operator \
-                 where oid = {objid}"
-            ))
-            .map(|r| {
-                let side = |o: i64| if o == 0 { "NONE".to_string() } else { t(o) };
-                format!(
-                    "operator {}({},{})",
-                    text(r.first()),
-                    side(int(r.get(1))),
-                    side(int(r.get(2)))
-                )
-            })
-            .or_else(|| {
+            2617 => {
                 let shown = secantus_pgplan::regobj::text("regoperator", objid);
                 (shown != objid.to_string()).then(|| format!("operator {shown}"))
-            }),
+            }
             // pg_opclass
             2616 => row(format!(
                 "select a.amname::text from pg_catalog.pg_opclass c join pg_catalog.pg_am a \

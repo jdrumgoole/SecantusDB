@@ -292,6 +292,9 @@ fn varlena_data(pg_type: &str, typmod: i32, v: &Bson) -> usize {
         }
     }
     match (pg_type, v) {
+        (_, v) if secantus_pgplan::vector::is_vector(v) => {
+            secantus_pgplan::vector::varlena_data(v).unwrap_or_default()
+        }
         (_, Bson::Binary(b)) => b.bytes.len(),
         // Its plain digits: a Decimal128 spells 110 `1.1E+2`, and one too wide
         // for it is a document.

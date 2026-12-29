@@ -9,10 +9,12 @@
 //! are the ones a client joins those catalogs on. The columns an expression
 //! reads are found by parsing it, as `find_expr_references` walks its tree.
 //!
-//! Not recorded (a remainder of RP-105): the type of a constant an
+//! An extension's operators and functions, and its types' constants, are
+//! found in the analysed expression ([`crate::rule_trees::tree_objects`]).
+//!
+//! Not recorded (a remainder of RP-105): the type of any other constant an
 //! expression holds (`b = 'a'` against an enum column records the enum),
-//! range types' constructor functions and casts, collations, and extension
-//! membership.
+//! range types' constructor functions and casts, and collations.
 
 use super::*;
 
@@ -22,6 +24,7 @@ const PG_PROC: i64 = 1255;
 const PG_NAMESPACE: i64 = 2615;
 const PG_LANGUAGE: i64 = 2612;
 const PG_CONSTRAINT: i64 = 2606;
+const PG_ATTRDEF: i64 = 2604;
 const PG_TRIGGER: i64 = 2620;
 const PG_REWRITE: i64 = 2618;
 const PG_POLICY: i64 = 3256;
@@ -334,6 +337,21 @@ impl PgHandler {
                             0,
                             "n",
                         );
+                        // Its output functions are its base type's.
+                        for column in ["typoutput", "typsend"] {
+                            let f = match types.get(t, column) {
+                                Some(Bson::String(name)) => procs
+                                    .rows
+                                    .iter()
+                                    .find(|p| procs.text(p, "proname") == *name)
+                                    .map(|p| procs.int(p, "oid")),
+                                Some(v) => {
+                                    secantus_pgplan::regobj::from_bson(v).map(|(_, oid)| oid)
+                                }
+                                None => None,
+                            };
+                            push(PG_TYPE, oid, 0, PG_PROC, f.unwrap_or(0), 0, "n");
+                        }
                     }
                 }
             }
@@ -427,7 +445,44 @@ impl PgHandler {
 
         // The rest of each extension's members (RP-105); plpgsql's are
         // `initdb`'s.
-        for (ext, members) in self.extension_members() {
+        let extension_members = self.extension_members();
+        let mut members: HashSet<(i64, i64)> = extension_members
+            .iter()
+            .flat_map(|(_, m)| m.iter().copied())
+            .collect();
+        members.extend(
+            self.base_types()
+                .unwrap_or_default()
+                .iter()
+                .filter(|b| b.extension.is_some())
+                .map(|b| (PG_TYPE, b.oid)),
+        );
+        // What an expression over a relation uses of them.
+        let trees = std::cell::OnceCell::new();
+        let used = |from: &str, expr: &str| -> Vec<(i64, i64)> {
+            if members.is_empty() || expr.is_empty() {
+                return Vec::new();
+            }
+            let catalog = trees.get_or_init(|| {
+                self.rule_catalog()
+                    .ok()
+                    .map(secantus_pgplan::nodetostring::Catalog::new)
+            });
+            let Some(catalog) = catalog else {
+                return Vec::new();
+            };
+            let mut found = self.expression_objects(catalog, from, expr);
+            found.retain(|o| members.contains(o));
+            found
+        };
+        let from_of = |rel: i64| {
+            relname.get(&rel).map_or_else(String::new, |key| {
+                let (schema, name) = secantus_pgplan::schemas::split_key(key);
+                let quoted = secantus_pgplan::scalar::quote_identifier;
+                format!("{}.{}", quoted(&schema), quoted(&name))
+            })
+        };
+        for (ext, members) in extension_members {
             if let Some(i) = extensions.iter().position(|(n, _, _)| *n == ext) {
                 // Its types this server makes itself are listed above.
                 for (class, oid) in members {
@@ -450,6 +505,17 @@ impl PgHandler {
             let domain = constraints.int(c, "contypid");
             if rel == 0 && domain >= 16384 {
                 push(PG_CONSTRAINT, oid, 0, PG_TYPE, domain, 0, "a");
+                if let Some(base) = types
+                    .rows
+                    .iter()
+                    .find(|t| types.int(t, "oid") == domain)
+                    .map(|t| secantus_pgplan::regtype_text(types.int(t, "typbasetype")))
+                {
+                    let from = format!("(SELECT NULL::{base} AS value) v");
+                    for (class, on) in used(&from, &constraints.text(c, "conbin")) {
+                        push(PG_CONSTRAINT, oid, 0, class, on, 0, "n");
+                    }
+                }
                 continue;
             }
             if rel < 16384 {
@@ -468,6 +534,9 @@ impl PgHandler {
                     }
                     for t in refs.casts.iter().filter_map(|t| cast_type(t)) {
                         push(PG_CONSTRAINT, oid, 0, PG_TYPE, t, 0, "n");
+                    }
+                    for (class, on) in used(&from_of(rel), &constraints.text(c, "conbin")) {
+                        push(PG_CONSTRAINT, oid, 0, class, on, 0, "n");
                     }
                 }
                 "f" => {
@@ -527,6 +596,18 @@ impl PgHandler {
                 for t in refs.casts.iter().filter_map(|t| cast_type(t)) {
                     push(PG_CLASS, oid, 0, PG_TYPE, t, 0, "n");
                 }
+                for (class, on) in used(&from_of(rel), &indexes.text(ix, column)) {
+                    push(PG_CLASS, oid, 0, class, on, 0, "n");
+                }
+            }
+        }
+
+        // Defaults and generated columns.
+        let defaults = self.depend_catalog("pg_attrdef");
+        for d in defaults.rows.iter().filter(|_| !members.is_empty()) {
+            let rel = defaults.int(d, "adrelid");
+            for (class, on) in used(&from_of(rel), &defaults.text(d, "adbin")) {
+                push(PG_ATTRDEF, defaults.int(d, "oid"), 0, class, on, 0, "n");
             }
         }
 
@@ -601,6 +682,11 @@ impl PgHandler {
             let rel = rules.int(r, "ev_class");
             if rel < 16384 {
                 continue;
+            }
+            for object in crate::rule_trees::tree_objects(&rules.text(r, "ev_action")) {
+                if members.contains(&object) {
+                    push(PG_REWRITE, oid, 0, object.0, object.1, 0, "n");
+                }
             }
             // The constraints a grouping leans on (`constraintDeps`, RP-280).
             for con in crate::rule_trees::constraint_deps(&rules.text(r, "ev_action")) {

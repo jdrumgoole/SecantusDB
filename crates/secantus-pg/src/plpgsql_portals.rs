@@ -142,6 +142,7 @@ impl PlHost<'_> {
             .iter()
             .map(|f| {
                 let ty = secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
+                    .or_else(|| self.h.user_type_name_for_oid(f.datatype().oid()))
                     .unwrap_or_else(|| "text".to_string());
                 (f.name().to_string(), ty)
             })

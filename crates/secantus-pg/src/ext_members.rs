@@ -3,7 +3,8 @@
 //! makes, with its families' operators and support functions, as
 //! PostgreSQL 15.19's `CREATE EXTENSION` leaves them
 //! (`pg15_extension_rows.txt`, written by
-//! `tools/probes/pg15_extension_rows_dump.py`).
+//! `tools/probes/pg15_extension_rows_dump.py`; `vector`'s are pgvector
+//! 0.6.0's).
 //!
 //! Installing an extension copies its rows into the database, each oid the
 //! dump drew moved to one of the database's own: a type the extension
@@ -17,6 +18,8 @@ use std::collections::HashMap;
 use bson::{doc, Bson, Document};
 use pgwire::error::PgWireResult;
 use secantus_pgcatalog::TableDef;
+use secantus_pgplan::misc_alter::OpClass;
+use secantus_pgplan::regobj::ExtensionOperator;
 
 use crate::{catalog_meta, PgHandler};
 
@@ -37,6 +40,7 @@ pub(crate) const CATALOGS: &[&str] = &[
     "pg_opclass",
     "pg_amop",
     "pg_amproc",
+    "pg_am",
 ];
 
 /// Each catalog's `pg_class` oid, for its members' `pg_depend.classid`.
@@ -48,6 +52,7 @@ fn classid(catalog: &str) -> Option<i64> {
         "pg_cast" => 2605,
         "pg_opfamily" => 2753,
         "pg_opclass" => 2616,
+        "pg_am" => 2601,
         _ => return None,
     })
 }
@@ -376,6 +381,94 @@ impl PgHandler {
         out
     }
 
+    /// The operators and the casts of the installed extensions, for the
+    /// planner's `regoperator` and its assignment casts.
+    pub(crate) fn publish_extension_operators(&self) {
+        let (mut operators, mut casts) = (Vec::new(), Vec::new());
+        for d in self.catalog_docs(COLLECTION) {
+            let Ok(rows) = d.get_document("rows") else {
+                continue;
+            };
+            let schema = d.get_str("schema").unwrap_or("public");
+            // `oid, oprname, oprnamespace, oprowner, oprkind, oprcanmerge,
+            // oprcanhash, oprleft, oprright`.
+            let text = rows.get_str("pg_operator").unwrap_or_default();
+            operators.extend(text.lines().filter_map(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                Some(ExtensionOperator {
+                    oid: f.first()?.parse().ok()?,
+                    schema: schema.to_string(),
+                    name: (*f.get(1)?).to_string(),
+                    left: f.get(7)?.parse().ok()?,
+                    right: f.get(8)?.parse().ok()?,
+                })
+            }));
+            // `oid, castsource, casttarget, castfunc, castcontext`.
+            let text = rows.get_str("pg_cast").unwrap_or_default();
+            casts.extend(text.lines().filter_map(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                Some((
+                    f.get(1)?.parse().ok()?,
+                    f.get(2)?.parse().ok()?,
+                    f.get(4)?.chars().next()?,
+                ))
+            }));
+        }
+        secantus_pgplan::regobj::set_extension_operators(operators);
+        secantus_pgplan::user_casts::set_extension_casts(casts);
+    }
+
+    /// The access methods the installed extensions make, `(name, amtype,
+    /// oid, extension)`.
+    pub(crate) fn extension_access_methods(&self) -> Vec<(String, char, i64, String)> {
+        let mut out = Vec::new();
+        for d in self.catalog_docs(COLLECTION) {
+            let Ok(text) = d.get_document("rows").and_then(|r| r.get_str("pg_am")) else {
+                continue;
+            };
+            let extension = d.get_str("_id").unwrap_or_default();
+            // `oid, amname, amhandler, amtype`.
+            out.extend(text.lines().filter_map(|line| {
+                let mut f = line.split('\t');
+                let oid = f.next()?.parse().ok()?;
+                let (name, kind) = (f.next()?, f.nth(1)?.chars().next()?);
+                Some((name.to_string(), kind, oid, extension.to_string()))
+            }));
+        }
+        out
+    }
+
+    /// The operator classes of the installed extensions that make their own
+    /// access methods, as the planner reads them.
+    pub(crate) fn extension_opclasses(&self) -> Vec<OpClass> {
+        let mut out = Vec::new();
+        for d in self.catalog_docs(COLLECTION) {
+            let Ok(rows) = d.get_document("rows") else {
+                continue;
+            };
+            if rows.get_str("pg_am").is_err() {
+                continue;
+            }
+            let schema = d.get_str("schema").unwrap_or("public");
+            let text = rows.get_str("pg_opclass").unwrap_or_default();
+            // `oid, opcmethod, opcname, opcnamespace, opcowner, opcfamily,
+            // opcintype, opcdefault, opckeytype`.
+            out.extend(text.lines().filter_map(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                Some(OpClass {
+                    oid: f.first()?.parse().ok()?,
+                    method: f.get(1)?.parse().ok()?,
+                    schema: schema.to_string(),
+                    name: (*f.get(2)?).to_string(),
+                    family: f.get(5)?.parse().ok()?,
+                    intype: f.get(6)?.parse().ok()?,
+                    default: *f.get(7)? == "t",
+                })
+            }));
+        }
+        out
+    }
+
     /// The installed extensions' functions' signatures, `(oid, arguments,
     /// identity arguments, result)`, as `pg_get_function_*` answer them.
     pub(crate) fn extension_function_sigs(&self) -> Vec<(i64, String, String, String)> {
@@ -419,12 +512,35 @@ impl PgHandler {
     pub(crate) fn extension_procs(&self) -> Vec<(String, i64, String)> {
         let mut out = Vec::new();
         for d in self.catalog_docs(COLLECTION) {
+            // Its own types' names, as they are visible: `ex.vector`.
+            let schema = d.get_str("schema").unwrap_or("public");
+            let shown = |arg: &str| {
+                let own = d.get_str("_id").is_ok_and(|n| n == arg)
+                    || d.get_array("types").is_ok_and(|types| {
+                        types.iter().any(|t| {
+                            t.as_array()
+                                .and_then(|t| t.first()?.as_str())
+                                .is_some_and(|n| n == arg)
+                        })
+                    });
+                match own {
+                    true => self.display_type_name(&Self::type_resolution(schema, arg)),
+                    false => arg.to_string(),
+                }
+            };
             for p in d.get_array("procs").map(|a| a.to_vec()).unwrap_or_default() {
                 let Bson::Array(f) = p else { continue };
                 if let (Some(Bson::String(n)), Some(o), Some(Bson::String(a))) =
                     (f.first(), f.get(1).and_then(crate::bson_i64), f.get(2))
                 {
-                    out.push((n.clone(), o, a.clone()));
+                    let args: Vec<String> = a
+                        .split(',')
+                        .map(|a| match a.strip_suffix("[]") {
+                            Some(e) => format!("{}[]", shown(e)),
+                            None => shown(a),
+                        })
+                        .collect();
+                    out.push((n.clone(), o, args.join(",")));
                 }
             }
         }

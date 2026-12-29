@@ -56,6 +56,12 @@ impl<T> TupleSort<T> {
         }
     }
 
+    /// The last of the `bound` rows kept so far, once a row has been
+    /// discarded: a row after it is discarded too.
+    pub(crate) fn worst(&self) -> Option<&T> {
+        self.tuples.first().filter(|_| self.bounded)
+    }
+
     /// `make_bounded_heap`: the rows so far, in arrival order, into a heap
     /// of `bound`.
     fn make_bounded_heap(&mut self, bound: usize, cmp: &mut dyn FnMut(&T, &T) -> Ordering) {

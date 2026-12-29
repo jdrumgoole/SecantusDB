@@ -160,6 +160,9 @@ pub fn tsvector_size(text: &str) -> Option<usize> {
 
 /// The bytes of a varlena value's data (its header excluded).
 fn varlena_data(v: &Bson, ty: &str) -> Option<usize> {
+    if let Some(d) = crate::vector::data(v) {
+        return Some(crate::vector::HEADER_SIZE + d.len());
+    }
     let base = ty.split('(').next().unwrap_or(ty).trim();
     Some(match base {
         "numeric" | "decimal" => numeric_size(&numeric_text(v)?) - 4,

@@ -112,7 +112,9 @@ impl Shape for IndexShape {
                 // As `compare_values` orders them, without its walk through
                 // the other kinds (a uuid or text key's every comparison).
                 (Bson::String(x), Bson::String(y)) => x.cmp(y),
-                (Bson::Binary(x), Bson::Binary(y)) => x.bytes.cmp(&y.bytes),
+                (Bson::Binary(x), Bson::Binary(y)) if !secantus_pgplan::vector::is_vector(a) => {
+                    x.bytes.cmp(&y.bytes)
+                }
                 _ => crate::compare_values(a, b),
             },
         };

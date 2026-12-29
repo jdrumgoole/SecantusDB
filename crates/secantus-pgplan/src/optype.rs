@@ -1028,8 +1028,174 @@ fn operand_type(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<String> {
     Some(crate::domains::domain_base(&t).unwrap_or(t))
 }
 
+/// The type of an expression over the `vector` extension's own operators
+/// and functions, `None` for any other.
+fn vector_expression_type(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<String> {
+    use pg_query::protobuf::AExprKind as K;
+    match n.node.as_ref()? {
+        N::AExpr(e) if K::try_from(e.kind) == Ok(K::AexprOp) => {
+            let op = op_of(e)?;
+            if !crate::vector::has_operator(&op) || user_ops::defines(&op) {
+                return None;
+            }
+            let l = operand_type(e.lexpr.as_deref()?, scope);
+            let r = operand_type(e.rexpr.as_deref()?, scope);
+            crate::vector::static_operator_type(&op, l.as_deref(), r.as_deref()).map(Into::into)
+        }
+        N::FuncCall(f) if f.over.is_none() => {
+            let name = func_name(f)?;
+            if correlated::user_function_named(&name) {
+                return None;
+            }
+            if let ("sum" | "avg", [arg]) = (name.as_str(), f.args.as_slice()) {
+                return operand_type(arg, scope).filter(|t| crate::vector::is_vector_type(t));
+            }
+            crate::vector::result_type(&name).map(Into::into)
+        }
+        _ => None,
+    }
+}
+
+/// The argument types of a call or an operator of the `vector` extension:
+/// `None` for one this cannot type, empty for an untyped literal.
+fn vector_operand_type(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<String> {
+    if is_untyped_literal(n) {
+        return Some(String::new());
+    }
+    operand_type(n, scope).or_else(|| match n.node.as_ref() {
+        Some(N::ColumnRef(c)) => scope.column_type(c),
+        _ => array_operand_type(n, scope),
+    })
+}
+
+/// An operator with a vector operand: that `pg_operator` has it for its
+/// operands, and that an untyped literal reads as a vector.
+fn check_vector_operator(
+    op: &str,
+    l: Option<&pg_query::protobuf::Node>,
+    r: Option<&pg_query::protobuf::Node>,
+    e: &pg_query::protobuf::AExpr,
+    scope: &Scope,
+) -> Result<()> {
+    let location = e.location;
+    let t = |n: Option<&pg_query::protobuf::Node>| n.and_then(|n| vector_operand_type(n, scope));
+    let (lt, rt) = (t(l), t(r));
+    let vector = |t: &Option<String>| t.as_deref().is_some_and(crate::vector::is_vector_type);
+    if l.is_none() && vector(&rt) {
+        set_error_location(location);
+        return Err(Error::UndefinedFunction(format!(
+            "operator does not exist: {op} {}",
+            display_type(rt.as_deref().unwrap_or_default())
+        )));
+    }
+    if !vector(&lt) && !vector(&rt) {
+        return Ok(());
+    }
+    // `OPERATOR(schema.op)` names one off the search path.
+    if e.name.len() < 2 && !crate::vector::visible() {
+        set_error_location(location);
+        return Err(crate::vector::no_such_operator(
+            op,
+            lt.as_deref(),
+            rt.as_deref(),
+        ));
+    }
+    crate::vector::check_operator(op, lt.as_deref(), rt.as_deref())
+        .inspect_err(|_| set_error_location(location))?;
+    if op != "||" {
+        for n in [l, r].into_iter().flatten() {
+            check_vector_literal(n)?;
+        }
+    }
+    Ok(())
+}
+
+/// An untyped string literal read as a vector, its error at the literal.
+fn check_vector_literal(n: &pg_query::protobuf::Node) -> Result<()> {
+    if let Some(N::AConst(c)) = n.node.as_ref() {
+        if let Some(pg_query::protobuf::a_const::Val::Sval(s)) = c.val.as_ref() {
+            crate::vector::parse(&s.sval, -1).inspect_err(|_| set_error_location(c.location))?;
+        }
+    }
+    Ok(())
+}
+
+/// A call of the `vector` extension's functions, or of an aggregate over a
+/// vector, that no overload takes.
+fn check_vector_call(f: &pg_query::protobuf::FuncCall, scope: &Scope) -> Result<()> {
+    let Some(name) = func_name(f).filter(|n| !correlated::user_function_named(n)) else {
+        return Ok(());
+    };
+    if let ("min" | "max", [arg]) = (name.as_str(), f.args.as_slice()) {
+        if let Some(t) = operand_type(arg, scope).filter(|t| crate::vector::is_vector_type(t)) {
+            set_error_location(f.location);
+            return Err(Error::UndefinedFunction(format!(
+                "function {name}({}) does not exist",
+                display_type(&t)
+            )));
+        }
+    }
+    // The extension's aggregates, which share their names with
+    // `pg_catalog`'s: by the schema the call names or the path reaches.
+    if let ("avg" | "sum", [arg]) = (name.as_str(), f.args.as_slice()) {
+        let Some(t) = vector_operand_type(arg, scope) else {
+            return Ok(());
+        };
+        let schema = match f.funcname.as_slice() {
+            [.., s, _] => match s.node.as_ref() {
+                Some(N::String(s)) => Some(s.sval.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let home = crate::extension_schema("vector");
+        let found = match (&schema, crate::vector::is_vector_type(&t)) {
+            (Some(s), true) => home.as_ref() == Some(s),
+            (Some(s), false) => t.is_empty() || home.as_ref() != Some(s),
+            (None, vector) => !vector || crate::vector::visible(),
+        };
+        if found {
+            return Ok(());
+        }
+        set_error_location(f.location);
+        let shown = schema.map_or(name.clone(), |s| format!("{s}.{name}"));
+        return Err(crate::vector::no_such_function(&shown, &[t]));
+    }
+    if !crate::vector::is_function(&name) {
+        return Ok(());
+    }
+    let Some(types) = f
+        .args
+        .iter()
+        .map(|a| vector_operand_type(a, scope))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    if f.funcname.len() < 2 && !crate::vector::visible() {
+        set_error_location(f.location);
+        return Err(crate::vector::no_such_function(&name, &types));
+    }
+    crate::vector::check_call(&name, &types).inspect_err(|_| set_error_location(f.location))?;
+    for (a, to) in f
+        .args
+        .iter()
+        .zip(crate::vector::resolve(&name, &types).unwrap_or(&[]))
+    {
+        if *to == "vector" {
+            check_vector_literal(a)?;
+        }
+    }
+    Ok(())
+}
+
 fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<String> {
     use pg_query::protobuf::a_const::Val;
+    if crate::vector::in_use() {
+        if let Some(t) = vector_expression_type(n, scope) {
+            return Some(t);
+        }
+    }
     match n.node.as_ref()? {
         N::AConst(c) if !c.isnull => match c.val.as_ref()? {
             Val::Ival(_) => Some("int4".into()),
@@ -1397,6 +1563,36 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
         return Ok(());
     }
     let kind = K::try_from(e.kind).ok();
+    // `point <-> point`, `box <-> box` and the rest all take two untyped
+    // literals.
+    let untyped = |n: Option<&pg_query::protobuf::Node>| n.is_some_and(is_untyped_literal);
+    if op == "<->" && untyped(e.lexpr.as_deref()) && untyped(e.rexpr.as_deref()) {
+        set_error_location(e.location);
+        return Err(Error::Sqlstate(
+            "42725",
+            format!(
+                "operator is not unique: unknown {op} unknown\nHint: Could not choose a \
+                 best candidate operator. You might need to add explicit type casts."
+            ),
+        ));
+    }
+    if crate::vector::in_use() {
+        let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
+        match (kind, r.and_then(|n| n.node.as_ref())) {
+            (Some(K::AexprOp | K::AexprDistinct | K::AexprNotDistinct | K::AexprNullif), _) => {
+                check_vector_operator(&op, l, r, e, scope)?
+            }
+            (Some(K::AexprIn), Some(N::List(items))) => {
+                for (i, item) in items.items.iter().enumerate() {
+                    if i % 1024 == 1023 {
+                        crate::cancel::check()?;
+                    }
+                    check_vector_operator(&op, l, Some(item), e, scope)?;
+                }
+            }
+            _ => {}
+        }
+    }
     // An enum compared with an untyped literal reads the literal as the enum
     // when the statement is analysed (`c = 'zz'` is 22P02 at the literal on
     // 15.19, even over an empty table).
@@ -2209,13 +2405,21 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             if let Some(e) = tc
                 .type_name
                 .as_ref()
-                .and_then(|tn| crate::numeric_typmod_error(tn).map(|e| (tn.location, e)))
+                .and_then(|tn| crate::typmod_error(tn).map(|e| (tn.location, e)))
             {
                 set_error_location(e.0);
                 return Err(e.1);
             }
             if let (Some(arg), Some(tn)) = (tc.arg.as_deref(), tc.type_name.as_ref()) {
                 let target = type_name_of(tn);
+                if crate::vector::in_use() && !is_untyped_literal(arg) {
+                    if let Some(e) = vector_operand_type(arg, scope)
+                        .and_then(|s| crate::vector::cast_refused(&s, &target))
+                    {
+                        set_error_location(tc.location);
+                        return Err(e);
+                    }
+                }
                 if let Some(e) = operand_type(arg, scope).and_then(|source| {
                     crate::char_cast_refused(&source, &target).map(|e| (source, e))
                 }) {
@@ -2489,6 +2693,9 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
         }
         N::FuncCall(f) => {
             record_builtin_call(f, scope);
+            if crate::vector::in_use() {
+                check_vector_call(f, scope)?;
+            }
             if let Some(w) = f.over.as_deref() {
                 check_range_offset(w, scope)?;
                 sortable::check_window(w, scope)?;
@@ -3578,7 +3785,7 @@ fn cast_literals_read(n: &pg_query::protobuf::Node) -> Result<()> {
 }
 
 /// A bare string literal or NULL: of type `unknown` where it is written.
-fn is_untyped_literal(n: &pg_query::protobuf::Node) -> bool {
+pub(crate) fn is_untyped_literal(n: &pg_query::protobuf::Node) -> bool {
     matches!(n.node.as_ref(), Some(N::AConst(c))
         if c.isnull || matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))))
 }

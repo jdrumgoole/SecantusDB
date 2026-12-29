@@ -69,8 +69,18 @@ impl DependRows {
 
 /// `object_address_comparator`: the oid descending, then the class and the
 /// sub-object ascending.
+///
+/// An array type's oid here is its element's and 100,000, but it was made
+/// with its element.
 fn address_order(a: &Address, b: &Address) -> std::cmp::Ordering {
-    b.1.cmp(&a.1).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2))
+    let made = |o: &Address| match o.1 - 100_000 {
+        element if o.0 == 1247 && element >= 16384 => (element, 1),
+        _ => (o.1, 0),
+    };
+    made(b)
+        .cmp(&made(a))
+        .then(a.0.cmp(&b.0))
+        .then(a.2.cmp(&b.2))
 }
 
 /// `stack_address_present_add_flags`: is `object` already being visited?
@@ -472,6 +482,155 @@ impl PgHandler {
                 "v" => self.delete_view(&key)?,
                 "m" => self.drop_matview_relation(&key, usize::MAX)?,
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// What depends on the extension `name` or a member of it:
+    /// `performDeletion` refuses it under RESTRICT, and under CASCADE names
+    /// each and drops it, what depends on another first.
+    pub(crate) fn drop_extension_dependents(&self, name: &str, cascade: bool) -> PgWireResult<()> {
+        const EXTENSION: i64 = 3079;
+        let lit = secantus_pgplan::scalar::quote_literal;
+        let rows = self.run_sql_rows(
+            &format!(
+                "select oid::int8 from pg_catalog.pg_extension where extname::text = {}",
+                lit(name)
+            ),
+            &[],
+        )?;
+        let Some(Bson::Int64(oid)) = rows.first().and_then(|r| r.first()) else {
+            return Ok(());
+        };
+        let found = self.normal_dependents_of(
+            &format!("extension {name}"),
+            &[(EXTENSION, *oid, 0)],
+            cascade,
+        )?;
+        let descs: Vec<String> = found.iter().map(|(d, _)| d.clone()).collect();
+        self.cascade_notice(&descs);
+        // Each one's DROP is written before any runs, while the catalogs
+        // still name them all.
+        let drops = found
+            .iter()
+            .rev()
+            .map(|(desc, object)| self.drop_statement_of(desc, *object))
+            .collect::<PgWireResult<Vec<_>>>()?;
+        for sql in drops {
+            self.internal_sql(&sql)?;
+        }
+        Ok(())
+    }
+
+    /// The statement that drops the object at an address, described `desc`.
+    fn drop_statement_of(&self, desc: &str, object: Address) -> PgWireResult<String> {
+        let (class, oid, sub) = object;
+        let row = |sql: String| -> PgWireResult<Vec<String>> {
+            Ok(self
+                .run_sql_rows(&sql, &[])?
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.as_str().unwrap_or_default().to_string())
+                .collect())
+        };
+        // A relation's, a type's or a function's quoted, qualified name and
+        // its kind; for the parts of a relation, the part's name.
+        let named = match class {
+            1259 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relkind::text, \
+                 (select quote_ident(attname) from pg_catalog.pg_attribute \
+                  where attrelid = c.oid and attnum = {sub}) \
+                 from pg_catalog.pg_class c \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.oid = {oid}"
+            ))?,
+            1247 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(t.typname), t.typtype::text \
+                 from pg_catalog.pg_type t \
+                 join pg_catalog.pg_namespace n on n.oid = t.typnamespace where t.oid = {oid}"
+            ))?,
+            1255 => row(format!("select {oid}::regprocedure::text, 'f'"))?,
+            2604 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(c.relname), 'd', \
+                 quote_ident(a.attname) from pg_catalog.pg_attrdef d \
+                 join pg_catalog.pg_class c on c.oid = d.adrelid \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                 join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum = d.adnum \
+                 where d.oid = {oid}"
+            ))?,
+            2606 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(r.relname), 'c', \
+                 quote_ident(c.conname) from pg_catalog.pg_constraint c \
+                 join pg_catalog.pg_class r on r.oid = c.conrelid \
+                 join pg_catalog.pg_namespace n on n.oid = r.relnamespace where c.oid = {oid}"
+            ))?,
+            2605 => row(format!(
+                "select format('(%s as %s)', castsource::regtype, casttarget::regtype), 'c' \
+                 from pg_catalog.pg_cast where oid = {oid}"
+            ))?,
+            2617 => row(format!("select {oid}::regoperator::text, 'o'"))?,
+            _ => Vec::new(),
+        };
+        let at = |i: usize| named.get(i).map_or("", String::as_str);
+        let (name, part) = (at(0), at(2));
+        Ok(match (class, at(1)) {
+            (1259, "c") if sub > 0 => format!("ALTER TYPE {name} DROP ATTRIBUTE IF EXISTS {part}"),
+            (1259, "r" | "p" | "f") if sub > 0 => {
+                format!("ALTER TABLE {name} DROP COLUMN IF EXISTS {part}")
+            }
+            (1259, "r" | "p") => format!("DROP TABLE IF EXISTS {name}"),
+            (1259, "f") => format!("DROP FOREIGN TABLE IF EXISTS {name}"),
+            (1259, "v") => format!("DROP VIEW IF EXISTS {name}"),
+            (1259, "m") => format!("DROP MATERIALIZED VIEW IF EXISTS {name}"),
+            (1259, "i" | "I") => format!("DROP INDEX IF EXISTS {name}"),
+            (1247, "d") => format!("DROP DOMAIN IF EXISTS {name}"),
+            (1247, _) if !name.is_empty() => format!("DROP TYPE IF EXISTS {name}"),
+            (1255, _) => format!("DROP ROUTINE IF EXISTS {name}"),
+            (2604, "d") => format!("ALTER TABLE {name} ALTER COLUMN {part} DROP DEFAULT"),
+            (2606, "c") => format!("ALTER TABLE {name} DROP CONSTRAINT IF EXISTS {part}"),
+            (2605, "c") => format!("DROP CAST IF EXISTS {name}"),
+            (2617, _) => format!("DROP OPERATOR IF EXISTS {name}"),
+            _ => {
+                return Err(PgHandler::user_error(
+                    "0A000",
+                    format!("dropping {desc} with what it depends on is not supported yet"),
+                ))
+            }
+        })
+    }
+
+    /// The indexes over the column `name` of `table` go with it, their keys'
+    /// expressions and predicates included (`DEPENDENCY_AUTO`); a
+    /// constraint's index goes with its constraint.
+    pub(crate) fn drop_column_indexes(
+        &self,
+        table: &str,
+        def: &secantus_pgcatalog::TableDef,
+        name: &str,
+    ) -> PgWireResult<()> {
+        let Some(at) = def.columns.iter().position(|c| c.name == name) else {
+            return Ok(());
+        };
+        let column = i64::from(def.attnum(at));
+        for (_, relation, _) in self.relation_addresses(&[table.to_string()]) {
+            let rows = self.run_sql_rows(
+                &format!(
+                    "select distinct c.relname::text, n.nspname::text \
+                     from pg_catalog.pg_depend d \
+                     join pg_catalog.pg_class c on c.oid = d.objid and c.relkind = 'i' \
+                     join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                     where d.classid = 1259 and d.refclassid = 1259 \
+                       and d.refobjid = {relation} and d.refobjsubid = {column}"
+                ),
+                &[],
+            )?;
+            for row in rows {
+                if let [Bson::String(index), Bson::String(schema)] = row.as_slice() {
+                    let quoted = secantus_pgplan::scalar::quote_identifier;
+                    self.internal_sql(&format!("DROP INDEX {}.{}", quoted(schema), quoted(index)))?;
+                }
             }
         }
         Ok(())

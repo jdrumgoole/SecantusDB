@@ -1,0 +1,360 @@
+//! `CREATE EXTENSION vector`: pgvector's type, operators and exact search.
+//!
+//! `vector/type.sql` holds one statement a line and `vector/type.out` what
+//! PostgreSQL 16 with pgvector 0.6.0 answers each, rows, SQLSTATE, message,
+//! detail, hint and position. To record it again, name that server:
+//! `VECTOR_REFERENCE="host=127.0.0.1 port=5416 user=postgres dbname=empty"
+//! cargo test --test vector`.
+
+use futures::{pin_mut, SinkExt, StreamExt, TryStreamExt};
+use secantus_pg::PgServer;
+use tokio::runtime::Runtime;
+use tokio_postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutStream};
+use tokio_postgres::types::{FromSql, IsNull, ToSql, Type};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+
+const SQL: &str = include_str!("vector/type.sql");
+const OUT: &str = include_str!("vector/type.out");
+
+async fn connect(dsn: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(dsn, NoTls).await.expect("connect");
+    tokio::spawn(connection);
+    client
+}
+
+/// What a client sees of each statement of `sql`, one session's.
+async fn transcript(client: &Client, sql: &str) -> String {
+    let mut out = String::new();
+    for line in sql.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if line.is_empty() || line.starts_with("--") {
+            continue;
+        }
+        match client.simple_query(line).await {
+            Ok(messages) => {
+                for m in messages {
+                    let SimpleQueryMessage::Row(row) = m else {
+                        continue;
+                    };
+                    let cells: Vec<&str> = (0..row.len())
+                        .map(|i| row.get(i).unwrap_or("NULL"))
+                        .collect();
+                    out.push_str(&format!("  {}\n", cells.join(" | ")));
+                }
+            }
+            Err(e) => {
+                let db = e.as_db_error().unwrap_or_else(|| panic!("{line}: {e}"));
+                let mut say = |label: &str, text: Option<&str>| {
+                    for l in text.unwrap_or_default().lines() {
+                        out.push_str(&format!("  {label}: {l}\n"));
+                    }
+                };
+                say(db.code().code(), Some(db.message()));
+                say("detail", db.detail());
+                say("hint", db.hint());
+                if let Some(tokio_postgres::error::ErrorPosition::Original(at)) = db.position() {
+                    say("position", Some(&at.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn it_answers_as_pgvector_does() {
+    let rt = Runtime::new().expect("runtime");
+    if let Ok(reference) = std::env::var("VECTOR_REFERENCE") {
+        let got = rt.block_on(async { transcript(&connect(&reference).await, SQL).await });
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vector/type.out");
+        std::fs::write(path, got).expect("write the recording");
+        return;
+    }
+    let server = PgServer::builder().start().expect("start");
+    let got = rt.block_on(async { transcript(&connect(&server.dsn()).await, SQL).await });
+    // The first statement that differs, with its answers.
+    let blocks = |text: &str| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for l in text.lines() {
+            match (l.starts_with("  "), out.last_mut()) {
+                (true, Some(last)) => last.push_str(&format!("\n{l}")),
+                _ => out.push(l.to_string()),
+            }
+        }
+        out
+    };
+    let differing: Vec<String> = blocks(&got)
+        .iter()
+        .zip(blocks(OUT))
+        .filter(|(got, want)| **got != *want)
+        .map(|(got, want)| format!("{got}\n-- where pgvector answers\n{want}"))
+        .collect();
+    assert!(differing.is_empty(), "{}", differing.join("\n\n"));
+    assert_eq!(got, OUT);
+}
+
+/// `vector` as the wire carries it in the binary format: int16 dimensions,
+/// int16 zero, then each element a big-endian float4.
+#[derive(Debug, PartialEq, Clone)]
+struct Vector(Vec<f32>);
+
+type Boxed = Box<dyn std::error::Error + Sync + Send>;
+
+impl ToSql for Vector {
+    fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<IsNull, Boxed> {
+        out.extend_from_slice(&(self.0.len() as i16).to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        for x in &self.0 {
+            out.extend_from_slice(&x.to_be_bytes());
+        }
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        ty.name() == "vector"
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
+impl<'a> FromSql<'a> for Vector {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Boxed> {
+        assert_eq!(
+            raw[..4],
+            [&((raw.len() / 4 - 1) as i16).to_be_bytes()[..], &[0, 0]].concat()
+        );
+        Ok(Vector(
+            raw[4..]
+                .as_chunks()
+                .0
+                .iter()
+                .map(|e| f32::from_be_bytes(*e))
+                .collect(),
+        ))
+    }
+    fn accepts(ty: &Type) -> bool {
+        ty.name() == "vector"
+    }
+}
+
+fn v(x: &[f32]) -> Vector {
+    Vector(x.to_vec())
+}
+
+#[test]
+fn it_binds_and_returns_binary_vectors() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute(
+            "create extension vector; \
+             create table t (id int primary key, v vector(3), a vector[])",
+        )
+        .await
+        .expect("create");
+        let put = "insert into t values ($1, $2, $3)";
+        for (id, x) in [
+            (1, [1.0, 2.0, 3.0]),
+            (2, [3.0, 4.0, 0.5]),
+            (3, [-1.0, 0.0, 9.0]),
+        ] {
+            let list = vec![v(&x), v(&[1.5])];
+            c.execute(put, &[&id, &v(&x), &list]).await.expect("insert");
+        }
+        let rows = c
+            .query(
+                "select id, v, a from t order by v <-> $1 limit 2",
+                &[&v(&[3.0, 4.0, 0.0])],
+            )
+            .await
+            .expect("search");
+        let got: Vec<(i32, Vector, Vec<Vector>)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (2, v(&[3.0, 4.0, 0.5]), vec![v(&[3.0, 4.0, 0.5]), v(&[1.5])]),
+                (1, v(&[1.0, 2.0, 3.0]), vec![v(&[1.0, 2.0, 3.0]), v(&[1.5])]),
+            ]
+        );
+        let grouped = c
+            .query(
+                "select id % 2, avg(v), sum(v) from t group by 1 order by 1",
+                &[],
+            )
+            .await
+            .expect("aggregate");
+        assert_eq!(grouped[1].get::<_, Vector>(1), v(&[0.0, 1.0, 6.0]));
+        assert_eq!(grouped[1].get::<_, Vector>(2), v(&[0.0, 2.0, 12.0]));
+
+        // What `vector_recv` and the column's modifier refuse.
+        let refused = |x: Vector| {
+            let c = &c;
+            async move {
+                let list: Vec<Vector> = Vec::new();
+                let e = c.execute(put, &[&9, &x, &list]).await.expect_err("refused");
+                let db = e.as_db_error().expect("a server error");
+                (db.code().code().to_string(), db.message().to_string())
+            }
+        };
+        for (x, code, message) in [
+            (v(&[1.0, 2.0]), "22000", "expected 3 dimensions, not 2"),
+            (v(&[]), "22000", "vector must have at least 1 dimension"),
+            (
+                v(&[1.0, f32::NAN, 1.0]),
+                "22000",
+                "NaN not allowed in vector",
+            ),
+            (
+                v(&[1.0, f32::INFINITY, 1.0]),
+                "22000",
+                "infinite value not allowed in vector",
+            ),
+        ] {
+            assert_eq!(refused(x).await, (code.to_string(), message.to_string()));
+        }
+    });
+}
+
+#[test]
+fn it_copies_in_both_formats() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute("create extension vector; create table t (id int, v vector(2))")
+            .await
+            .expect("create");
+        let types: Vec<Type> = c
+            .prepare("select id, v from t")
+            .await
+            .expect("prepare")
+            .columns()
+            .iter()
+            .map(|c| c.type_().clone())
+            .collect();
+        let sink = c
+            .copy_in("copy t from stdin (format binary)")
+            .await
+            .expect("copy in");
+        let writer = BinaryCopyInWriter::new(sink, &types);
+        pin_mut!(writer);
+        for i in 0..100 {
+            let x = v(&[i as f32, 0.25]);
+            writer.as_mut().write(&[&i, &x]).await.expect("a row");
+        }
+        assert_eq!(writer.finish().await.expect("finish"), 100);
+
+        let sink = c.copy_in("copy t from stdin").await.expect("copy in");
+        pin_mut!(sink);
+        sink.send(bytes::Bytes::from_static(b"100\t[100,0.25]\n101\t\\N\n"))
+            .await
+            .expect("rows");
+        assert_eq!(sink.finish().await.expect("finish"), 2);
+
+        let out = c
+            .copy_out("copy t to stdout (format binary)")
+            .await
+            .expect("copy out");
+        let rows: Vec<_> = BinaryCopyOutStream::new(out, &types)
+            .try_collect()
+            .await
+            .expect("rows out");
+        assert_eq!(rows.len(), 102);
+        for (i, r) in rows.iter().enumerate().take(101) {
+            assert_eq!(r.get::<Vector>(1), v(&[i as f32, 0.25]));
+        }
+        assert_eq!(rows[101].get::<Option<Vector>>(1), None);
+
+        let out = c.copy_out("copy t to stdout").await.expect("copy out");
+        pin_mut!(out);
+        let mut text = Vec::new();
+        while let Some(chunk) = out.next().await {
+            text.extend_from_slice(&chunk.expect("a chunk"));
+        }
+        let text = String::from_utf8(text).expect("text");
+        assert!(text.starts_with("0\t[0,0.25]\n1\t[1,0.25]\n"), "{text}");
+        assert!(text.ends_with("100\t[100,0.25]\n101\t\\N\n"), "{text}");
+    });
+}
+
+/// A sort too large for memory compares its runs' vectors as one in memory
+/// does, and refuses two of different dimensions as it does.
+#[test]
+fn a_large_sort_orders_vectors_and_refuses_mixed_dimensions() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute(
+            "create extension vector; create table t (id int, v vector); \
+             insert into t select i, array[(i * 7919) % 20000, i]::vector \
+             from generate_series(0, 19999) i; set work_mem = '64kB'",
+        )
+        .await
+        .expect("create");
+        let ordered = c
+            .query("select v from t order by v", &[])
+            .await
+            .expect("sorted");
+        let first: Vec<f32> = ordered.iter().map(|r| r.get::<_, Vector>(0).0[0]).collect();
+        assert_eq!(first, (0..20000).map(|i| i as f32).collect::<Vec<_>>());
+        c.batch_execute("insert into t values (20000, '[1]')")
+            .await
+            .expect("insert");
+        let e = c
+            .query("select v from t order by v", &[])
+            .await
+            .expect_err("mixed");
+        let db = e.as_db_error().expect("a server error");
+        assert_eq!(db.code().code(), "22000");
+        assert!(
+            db.message().starts_with("different vector dimensions "),
+            "{}",
+            db.message()
+        );
+    });
+}
+
+#[test]
+fn the_extension_and_its_vectors_survive_a_restart() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let rt = Runtime::new().expect("runtime");
+    let start = || {
+        PgServer::builder()
+            .storage_path(dir.path())
+            .start()
+            .expect("start")
+    };
+    {
+        let server = start();
+        rt.block_on(async {
+            let c = connect(&server.dsn()).await;
+            c.batch_execute(
+                "create extension vector; create table t (id int, v vector(2) unique); \
+                 insert into t values (1, '[1,2]'), (2, '[3,4]')",
+            )
+            .await
+            .expect("create");
+        });
+    }
+    let server = start();
+    rt.block_on(async {
+        let c = connect(&server.dsn()).await;
+        let row = c
+            .query_one(
+                "select id, v from t order by v <=> $1 limit 1",
+                &[&v(&[1.0, 2.0])],
+            )
+            .await
+            .expect("search");
+        assert_eq!(
+            (row.get::<_, i32>(0), row.get::<_, Vector>(1)),
+            (1, v(&[1.0, 2.0]))
+        );
+        let e = c
+            .execute("insert into t values (3, '[3,4]')", &[])
+            .await
+            .expect_err("a duplicate");
+        assert_eq!(e.code().map(|c| c.code()), Some("23505"));
+    });
+}

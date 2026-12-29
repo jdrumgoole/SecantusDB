@@ -582,6 +582,9 @@ fn default_opclasses(ty: &Type) -> Option<(bool, bool)> {
     }
     let oid = i64::from(ty.oid());
     if oid >= 16384 {
+        if secantus_pgplan::vector::is_vector_type(ty.name()) {
+            return Some((false, true));
+        }
         return Some((true, true));
     }
     let oid = match oid {

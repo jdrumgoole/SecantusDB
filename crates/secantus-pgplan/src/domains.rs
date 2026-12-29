@@ -531,6 +531,7 @@ pub(crate) fn plan_create_domain(c: &pg_query::protobuf::CreateDomainStmt) -> Re
         None => None,
     };
     let (not_null, checks, default_sql) = constraints_of(&name, &c.constraints, &[], Some(&base))?;
+    check_typmod(tn)?;
     Ok(Statement::CreateDomain(Domain {
         name,
         oid: 0,

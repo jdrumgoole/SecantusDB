@@ -25,6 +25,7 @@ pub fn is_scalar(name: &str) -> bool {
         || crate::mathfn::FUNCTIONS.contains(&name)
         || crate::snapshots::FUNCTIONS.contains(&name)
         || crate::pgcrypto::is_function(name)
+        || crate::vector::is_function(name)
         || crate::trgm::is_function(name)
         || crate::geom::FUNCTIONS.contains(&name)
 }
@@ -117,6 +118,7 @@ fn extension_scalar(name: &str) -> Option<crate::ExtensionType> {
     let owner = scalar_owner(name)?;
     let extension = match owner {
         crate::ExtensionType::Geometry => "postgis",
+        crate::ExtensionType::Vector => "vector",
         crate::ExtensionType::Hstore => "hstore",
     };
     // In whatever schema: whether the call reaches it is the search path's
@@ -138,6 +140,7 @@ fn scalar_owner(name: &str) -> Option<crate::ExtensionType> {
 pub(crate) fn extension_of_scalar(name: &str) -> Option<&'static str> {
     scalar_owner(name).map(|o| match o {
         crate::ExtensionType::Geometry => "postgis",
+        crate::ExtensionType::Vector => "vector",
         crate::ExtensionType::Hstore => "hstore",
     })
 }
@@ -247,6 +250,7 @@ const SCALAR_NAMES: &[&str] = &[
     "now",
     // The planner's own: an inet / cidr value's order key (`enum_order`).
     "__net_sortkey",
+    "__vector_sortkey",
     "__range_sortkey",
     "__typmod_coerce",
     "__alias_check",
@@ -396,6 +400,7 @@ pub(crate) fn text(v: &Bson) -> String {
         // A boolean's text form is `t` / `f`: `concat(true)` is `t`
         // (measured), never `true`.
         Bson::Boolean(b) => (if *b { "t" } else { "f" }).to_string(),
+        v if crate::vector::is_vector(v) => crate::vector::value_text(v),
         // A record prints as its output function does: `concat(t)` over a
         // row is `("ab ",1)` (15.19).
         other if crate::record_value_text(other).is_some() => {
@@ -886,6 +891,9 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
     if let Some(out) = crate::pgcrypto::call(name, args) {
         return out;
     }
+    if let Some(out) = crate::vector::call(name, args) {
+        return out;
+    }
     if let Some(out) = crate::geom::call(name, args) {
         return out;
     }
@@ -1021,6 +1029,10 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         "__range_sortkey" => {
             need(2)?;
             crate::range_ops::sort_key(&arg(0), &s(1))
+        }
+        "__vector_sortkey" => {
+            need(1)?;
+            Ok(crate::vector::data(&arg(0)).map_or(Bson::Null, crate::vector::sort_key))
         }
         "__net_sortkey" => {
             need(1)?;
@@ -2359,10 +2371,16 @@ pub(crate) fn format_type_oid(oid: i64, typmod: Option<i32>) -> String {
         // A user type (enum, composite, range, domain, ...) prints as its
         // regtype name; only an oid nothing knows is `???`.
         let text = crate::regtype_text(oid);
-        return if text == oid.to_string() {
-            "???".to_string()
-        } else {
-            text
+        if text == oid.to_string() {
+            return "???".to_string();
+        }
+        // `printTypmod` of a type with no `typmodout`: `vector(3)[]`.
+        return match typmod.filter(|m| *m >= 0) {
+            Some(m) if crate::vector::is_vector_oid(oid) => {
+                let element = text.trim_end_matches("[]");
+                format!("{element}({m}){}", &text[element.len()..])
+            }
+            _ => text,
         };
     };
     // Oid 18 is the one-byte `"char"`, which the planner's names call
@@ -3087,6 +3105,9 @@ pub fn static_result_type(name: &str) -> &'static str {
         }
     }
     if let Some(t) = crate::pgcrypto::result_type(name) {
+        return t;
+    }
+    if let Some(t) = crate::vector::result_type(name) {
         return t;
     }
     if let Some(t) = crate::geom::result_type(name) {

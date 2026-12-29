@@ -264,18 +264,23 @@ pub const BUILTIN_INDEX_AMS: [&str; 6] = ["btree", "hash", "gist", "gin", "spgis
 
 thread_local! {
     /// The database's own access methods: `(name, amtype)`.
-    static USER_AMS: std::cell::RefCell<Vec<(String, char)>> =
+    static USER_AMS: std::cell::RefCell<Vec<(String, char, i64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Install the database's access methods for the statements that follow.
-pub fn set_user_access_methods(ams: Vec<(String, char)>) {
+pub fn set_user_access_methods(ams: Vec<(String, char, i64)>) {
     USER_AMS.with(|a| *a.borrow_mut() = ams);
 }
 
 /// A user access method's `amtype`.
 pub(crate) fn user_access_method(name: &str) -> Option<char> {
-    USER_AMS.with(|a| a.borrow().iter().find(|(n, _)| n == name).map(|(_, k)| *k))
+    USER_AMS.with(|a| {
+        a.borrow()
+            .iter()
+            .find(|(n, ..)| n == name)
+            .map(|(_, k, _)| *k)
+    })
 }
 
 /// The table access method `USING am` names, checked as PostgreSQL's
@@ -352,7 +357,14 @@ pub fn method_oid(method: &str) -> Option<i64> {
         "gin" => 2742,
         "spgist" => 4000,
         "brin" => 3580,
-        _ => return None,
+        _ => {
+            return USER_AMS.with(|a| {
+                a.borrow()
+                    .iter()
+                    .find(|(n, k, _)| n == method && *k == 'i')
+                    .map(|(.., oid)| *oid)
+            })
+        }
     })
 }
 
@@ -378,6 +390,18 @@ pub fn find_opclass(method: &str, parts: &[String]) -> Option<OpClass> {
 /// Does access method `method` have an operator class named `parts`?
 pub(crate) fn opclass_exists(method: &str, parts: &[String]) -> bool {
     find_opclass(method, parts).is_some()
+}
+
+/// `GetDefaultOpClass` of `method` for a type an extension makes, whose
+/// classes are among the database's.
+pub(crate) fn extension_default_opclass(method: &str, pg_type: &str) -> Option<OpClass> {
+    let (method, ty) = (method_oid(method)?, crate::user_casts::type_oid(pg_type)?);
+    USER_OPCLASSES.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|o| o.default && o.method == method && o.intype == ty)
+            .cloned()
+    })
 }
 
 /// Is the class visible by its bare name (`OpclassIsVisible`)?
@@ -407,7 +431,8 @@ pub(crate) fn explicit_opclass(method: &str, parts: &[String], pg_type: &str) ->
     };
     let type_oid = crate::pgtypes::oid_of_name(&ty)
         .or_else(|| crate::user_enum(&ty).map(|e| e.0))
-        .or_else(|| crate::user_composite_oid(&ty));
+        .or_else(|| crate::user_composite_oid(&ty))
+        .or_else(|| crate::user_casts::type_oid(&ty));
     let intype = o.intype;
     let accepts = Some(intype) == type_oid
         || intype == 25 && matches!(ty.as_str(), "varchar" | "character varying")
