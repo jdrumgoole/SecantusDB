@@ -1,5 +1,6 @@
 """Databases put to sleep again and again under clients that keep working."""
 
+import ctypes
 import itertools
 import os
 import random
@@ -229,6 +230,15 @@ def test_a_stop_leaves_no_process(start):
     assert left == []
 
 
+def exchange(one: Path, other: Path) -> None:
+    """Swap two names at once: one that is missing for a moment, a write to the
+    store would make again."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    here, swap = -100, 2  # AT_FDCWD, RENAME_EXCHANGE
+    if libc.renameat2(here, os.fsencode(one), here, os.fsencode(other), swap) != 0:
+        raise OSError(ctypes.get_errno(), "renameat2", str(one))
+
+
 def test_a_store_that_stops_taking_writes_ends_no_acknowledged_one(start):
     """Its database ends, instead of holding its clients, and comes back when
     the store does."""
@@ -257,8 +267,8 @@ def test_a_store_that_stops_taking_writes_ends_no_acknowledged_one(start):
     def lose_the_store():
         wait_for(lambda: all(len(k) > 20 for k in kept.values()))
         for path, aside in zip(segments, away, strict=True):
-            path.rename(aside)
-            path.touch()  # no segment can be made below a file
+            aside.touch()
+            exchange(path, aside)  # no segment can be made below a file
 
     began = time.monotonic()
     errors = together([write_documents, write_rows, lose_the_store])

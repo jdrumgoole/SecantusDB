@@ -4236,6 +4236,9 @@ fn validate_inhibit_optimization(spec: Option<&Bson>) -> Result<(), CommandError
 
 /// `$unwind`'s string form must be a field PATH, i.e. `$`-prefixed.
 fn validate_unwind(spec: Option<&Bson>) -> Result<(), CommandError> {
+    if let Some((code, message)) = spec.and_then(crate::argtypes::unwind_problem) {
+        return Err(CommandError::new(code, format!("Location{code}"), message));
+    }
     let (path, index) = match spec {
         Some(Bson::String(p)) => (p.as_str(), None),
         Some(Bson::Document(d)) => match d.get_str("path") {
