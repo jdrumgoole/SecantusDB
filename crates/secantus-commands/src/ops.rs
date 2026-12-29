@@ -1005,14 +1005,7 @@ pub fn begin(registry: &Arc<OpRegistry>, doc: &Document, ctx: &crate::CommandCon
         .and_then(|a| a.lock().ok())
         .map(|g| (g.peer_address.clone(), g.client_metadata.clone()))
         .unwrap_or_default();
-    let session = doc
-        .get_document("lsid")
-        .ok()
-        .and_then(|lsid| crate::session::session_id(lsid, "lsid").ok())
-        .map(|id| {
-            let uid = crate::session::user_digest(&crate::session::authenticated(ctx));
-            (id, uid)
-        });
+    let session = crate::session::request_key(doc, ctx).map(|k| crate::session::key_parts(&k));
     let opid = registry.next_opid.fetch_add(1, Ordering::Relaxed);
     let running = Arc::new(RunningOp {
         opid,
@@ -1141,10 +1134,7 @@ pub(crate) fn lsid_document(id: &[u8], uid: &[u8]) -> Document {
 /// The `lsid` of `request`, run on `ctx`'s connection, as a `currentOp` row
 /// has it.
 pub(crate) fn request_lsid(request: &Document, ctx: &crate::CommandContext) -> Option<Document> {
-    let lsid = request.get_document("lsid").ok()?;
-    let id = crate::session::session_id(lsid, "lsid").ok()?;
-    let uid = crate::session::user_digest(&crate::session::authenticated(ctx));
-    Some(lsid_document(&id, &uid))
+    crate::session::request_key(request, ctx).map(|k| crate::session::logical_session_id(&k))
 }
 
 /// A statement of the operation running on this thread asks `locks` for a

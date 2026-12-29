@@ -972,7 +972,11 @@ pub fn dispatch(doc: &Document, ctx: &mut CommandContext) -> Document {
     // in and written back as its bytes on the way out (RM-222).
     let escaped = match names::from_bytes_named(doc) {
         Ok(escaped) => escaped,
-        Err(e) => return e.into_reply(),
+        Err(e) => {
+            return login_refusal(command_name(doc), ctx)
+                .unwrap_or(e)
+                .into_reply()
+        }
     };
     let (doc, carried): (&Document, &[String]) = match &escaped {
         Some((d, carried)) => {
@@ -2039,6 +2043,9 @@ fn dispatch_inner(
     if let Some(e) = nul_in_namespace("database name", &ctx.db_name) {
         return e.into_reply();
     }
+    if let Some(e) = login_refusal(name, ctx) {
+        return e.into_reply();
+    }
     if let Ok(coll) = doc.get_str(name) {
         if let Some(e) = nul_in_namespace("collection name", coll) {
             return e.into_reply();
@@ -2124,7 +2131,8 @@ fn dispatch_inner(
             // value silently). Both neighbours were measured against an
             // auth-enabled mongod 8.2.1: CommandNotFound (59) WINS over this
             // check, so it sits inside the `Some(handler)` arm; this check WINS
-            // over authorization (13), so it sits above `authorize`.
+            // over a missing privilege (13), so it sits above `authorize`.
+            // Nobody being logged in was refused above (`require_login`).
             if let Err(e) = argtypes::require_max_time_ms(doc, name) {
                 return e.into_reply();
             }
@@ -2144,6 +2152,9 @@ fn dispatch_inner(
                     "listDatabases may only be run against the admin database.",
                 )
                 .into_reply();
+            }
+            if let Err(e) = session::check_owner(doc, ctx) {
+                return e.into_reply();
             }
             // Auth gating + RBAC run after CommandNotFound but before the
             // handler (mirrors `commands.py::dispatch`), so an unknown command
@@ -2374,7 +2385,7 @@ fn dispatch_inner(
 /// (idempotent; an envelope-less call is a tolerated no-op). Mirrors
 /// `commands.py::_commit_transaction`.
 fn commit_transaction(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let (lsid, txn_number) = txn_envelope(doc);
+    let (lsid, txn_number) = txn_envelope(doc, ctx);
     match (&ctx.transactions, lsid, txn_number) {
         (Some(reg), Some(lsid), Some(n)) => {
             if let Some(s) = ctx.storage.as_ref() {
@@ -2415,8 +2426,7 @@ fn commit_transaction(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
                                 ctx.replica_set_name.is_some(),
                                 s.as_ref(),
                             );
-                            let session =
-                                session::logical_session_id(&lsid, &session::authenticated(ctx));
+                            let session = session::logical_session_id(&lsid);
                             session::record_session_transaction(
                                 s.as_ref(),
                                 session,
@@ -2495,17 +2505,18 @@ fn log_read_only_commit(
 /// deletes their records from `config.system.sessions`
 /// (`logical_sessions::refresh`).
 fn end_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let ids = session::listed_sessions(
+    let keys = session::listed_sessions(
         doc,
+        ctx,
+        "impersonate",
         "endSessions",
         "endSessions",
         "endSessions.endSessionsFromClient",
         true,
     )?;
     if let Some(params) = &ctx.server_params {
-        let uid = session::user_digest(&session::authenticated(ctx));
-        params.forget_sessions(&ids);
-        params.logical_sessions().end(ids, &uid);
+        params.forget_sessions(&keys);
+        params.logical_sessions().end(keys);
     }
     Ok(doc! { "ok": 1.0 })
 }
@@ -2514,17 +2525,18 @@ fn end_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// used now: the logical session cache's next refresh writes their
 /// `lastUse` to `config.system.sessions`, as mongod's does.
 fn refresh_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let ids = session::listed_sessions(
+    let keys = session::listed_sessions(
         doc,
+        ctx,
+        "impersonate",
         "refreshSessions",
         "refreshSessions",
         "refreshSessions.refreshSessionsFromClient",
         true,
     )?;
     if let Some(params) = &ctx.server_params {
-        let uid = session::user_digest(&session::authenticated(ctx));
-        for id in ids {
-            params.note_session(&id, uid.clone());
+        for key in &keys {
+            params.note_session(key);
         }
     }
     Ok(doc! { "ok": 1.0 })
@@ -2565,23 +2577,30 @@ fn reap_logical_session_cache_now(_doc: &Document, ctx: &mut CommandContext) -> 
 }
 
 /// `killSessions` -- abort each listed session's open transaction and kill
-/// the cursors it opened. An empty list is every session.
+/// the cursors it opened. An empty list is every session of the caller's
+/// own, and no other user's (measured 8.2.11, 2026-12-29).
 fn kill_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let sessions = session::listed_sessions(
         doc,
+        ctx,
+        "killAnySession",
         "killSessions",
         "KillSessionsCmd",
         "KillSessionsCmd.killSessions",
         false,
     )?;
     if sessions.is_empty() {
-        return kill_all_sessions(&doc! {"killAllSessions": []}, ctx);
+        let own = KillPattern {
+            lsid: None,
+            uid: Some(session::user_digest(&session::authenticated(ctx))),
+        };
+        return kill_selected(&[own], ctx);
     }
     // The sessions' running operations are interrupted first: a
     // transaction's statement holds its transaction until it ends, so the
     // abort below waits for it (RM-313).
     if let Some(ops) = &ctx.ops {
-        ops.kill_sessions(|lsid, _| sessions.iter().any(|s| s == lsid));
+        ops.kill_sessions(|id, uid| sessions.contains(&session::session_key(id, uid)));
     }
     for lsid in &sessions {
         if let Some(reg) = &ctx.transactions {
@@ -2743,13 +2762,19 @@ fn kill_all_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if patterns.is_empty() {
         selected.push(KillPattern::default());
     }
+    kill_selected(&selected, ctx)
+}
+
+/// Kill the operations, transactions and cursors of every session one of
+/// `selected` picks.
+fn kill_selected(selected: &[KillPattern], ctx: &mut CommandContext) -> HandlerResult {
     let picks = |lsid: &[u8], owner: &[u8]| selected.iter().any(|p| p.matches(lsid, owner));
     // Their running operations first, as `killSessions` (RM-313).
     if let Some(ops) = &ctx.ops {
         ops.kill_sessions(picks);
     }
     if let Some(reg) = &ctx.transactions {
-        reg.abort_matching(&session::user_digest(&[]), picks);
+        reg.abort_matching(picks);
     }
     if let Some(cursors) = &ctx.cursors {
         cursors.kill_matching(picks);
@@ -2760,7 +2785,7 @@ fn kill_all_sessions(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
 /// `abortTransaction` — roll back the session's transaction via the registry.
 /// Mirrors `commands.py::_abort_transaction`.
 fn abort_transaction(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let (lsid, txn_number) = txn_envelope(doc);
+    let (lsid, txn_number) = txn_envelope(doc, ctx);
     match (&ctx.transactions, lsid, txn_number) {
         (Some(reg), Some(lsid), Some(n)) => match reg.abort(&lsid, n) {
             None => Ok(doc! { "ok": 1.0 }),
@@ -3119,20 +3144,10 @@ fn capped_write_in_txn(name: &str, doc: &Document, ctx: &CommandContext) -> Opti
     })
 }
 
-/// The 16-byte UUID payload from a `lsid` argument (`{id: BinData(4, <uuid>)}`),
-/// or `None` for an unrecognised shape.
-fn lsid_bytes_from_arg(entry: Option<&Bson>) -> Option<Vec<u8>> {
-    let d = entry?.as_document()?;
-    match d.get("id") {
-        Some(Bson::Binary(b)) => Some(b.bytes.clone()),
-        _ => None,
-    }
-}
-
-/// `(lsid_bytes, txnNumber)` from a command's transaction envelope; either is
+/// `(session key, txnNumber)` from a command's transaction envelope; either is
 /// `None` when absent or malformed (a boolean `txnNumber` is rejected).
-fn txn_envelope(doc: &Document) -> (Option<Vec<u8>>, Option<i64>) {
-    let lsid = lsid_bytes_from_arg(doc.get("lsid"));
+fn txn_envelope(doc: &Document, ctx: &CommandContext) -> (Option<Vec<u8>>, Option<i64>) {
+    let lsid = session::request_key(doc, ctx);
     let txn_number = match doc.get("txnNumber") {
         Some(Bson::Int32(n)) => Some(*n as i64),
         Some(Bson::Int64(n)) => Some(*n),
@@ -3435,6 +3450,34 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
     if !ctx.require_auth {
         return Ok(());
     }
+    match require_login(name, ctx)? {
+        Some(az) => authz::check(name, doc, &ctx.db_name, ctx, &az),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of a command nobody is logged in to run, asked before
+/// anything of the command is read. An unknown command says that it is
+/// unknown, and so does a test command of a server started without them.
+fn login_refusal(name: &str, ctx: &CommandContext) -> Option<CommandError> {
+    if lookup(name).is_none() || (is_test_only_command(name) && ctx.failpoints.is_none()) {
+        return None;
+    }
+    require_login(name, ctx).err()
+}
+
+/// The first half of [`authorize`]: refuse a command that needs a user when
+/// nobody is logged in. mongod does this once it has found the command and
+/// before it parses it, so a malformed one is refused for the login too
+/// (measured 8.2.11, 2026-12-29). Answers the user's privileges, or `None`
+/// for a command that needs no check of them.
+fn require_login(
+    name: &str,
+    ctx: &CommandContext,
+) -> Result<Option<Arc<rbac::Authz>>, CommandError> {
+    if !ctx.require_auth {
+        return Ok(None);
+    }
     let logged_in = || {
         ctx.conn_auth.as_ref().is_some_and(|a| {
             a.lock()
@@ -3458,7 +3501,7 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
             || (matches!(name, "buildInfo" | "buildinfo") && build_info_pre_auth(ctx))
             || localhost_exception(name, ctx)
         {
-            return Ok(());
+            return Ok(None);
         }
         return Err(CommandError::new(
             13,
@@ -3467,11 +3510,10 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
             format!("Command {name} requires authentication"),
         ));
     }
-    let az = match az {
-        Some(az) => az,
-        None => rbac::effective(ctx)?,
-    };
-    authz::check(name, doc, &ctx.db_name, ctx, &az)
+    match az {
+        Some(az) => Ok(Some(az)),
+        None => rbac::effective(ctx).map(Some),
+    }
 }
 
 /// Whether `buildInfoAuthMode` lets `buildInfo` answer before a login.

@@ -37,11 +37,11 @@ _UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 @contextlib.contextmanager
-def _mongod_with_auth() -> Iterator[tuple[str, int, int | None]]:
-    """A throwaway `mongod --auth`. `tests.mongod_reference._start_mongod`
-    cannot start one: it knows its mongod by the pid `serverStatus` reports,
-    which nobody may ask before the first user exists. `_measured` checks
-    the pid once it has logged in."""
+def _mongod_with_auth(*extra: str) -> Iterator[tuple[str, int, int | None]]:
+    """A throwaway `mongod --auth`, started with the arguments `extra` too.
+    `tests.mongod_reference._start_mongod` cannot start one: it knows its mongod by
+    the pid `serverStatus` reports, which nobody may ask before the first user
+    exists. `_measured` checks the pid once it has logged in."""
     from tests import mongod_reference as ref
 
     assert ref.MONGOD, "no mongod on PATH: the reference server is required"
@@ -49,7 +49,7 @@ def _mongod_with_auth() -> Iterator[tuple[str, int, int | None]]:
     port = ref._free_port()
     with open(ref._mongod_log(dbpath), "wb") as log:
         proc = subprocess.Popen(
-            [ref.MONGOD, "--port", str(port), "--dbpath", dbpath, "--quiet", "--auth"],
+            [ref.MONGOD, "--port", str(port), "--dbpath", dbpath, "--quiet", "--auth", *extra],
             stdout=log,
             stderr=subprocess.STDOUT,
             **ref._NO_CONSOLE,
@@ -76,10 +76,12 @@ def _mongod_with_auth() -> Iterator[tuple[str, int, int | None]]:
 
 
 @contextlib.contextmanager
-def _ours_with_auth(store: Any) -> Iterator[tuple[str, int, int | None]]:
+def _ours_with_auth(store: Any, *, member: bool = False) -> Iterator[tuple[str, int, int | None]]:
     # `--standalone`: no cluster time is gossiped, so the driver sends the
-    # same request to both servers.
-    with rust_mongo_server(store, "--standalone", "--auth", direct=True) as client:
+    # same request to both servers. A replica-set `member` for the surface
+    # that needs one.
+    kind = () if member else ("--standalone",)
+    with rust_mongo_server(store, *kind, "--auth", direct=True) as client:
         client.admin.command("ping")
         address = client.address
         assert address is not None

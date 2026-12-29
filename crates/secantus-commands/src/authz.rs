@@ -161,27 +161,10 @@ pub(crate) fn check(
         | "listCommands" | "startSession" | "endSessions" | "refreshSessions" | "getMore"
         | "killCursors" | "releaseMemory" | "commitTransaction" | "abortTransaction"
         | "configureFailPoint" | "listDatabases" | "features" => {}
-        "killSessions" => {
-            // Its own sessions need nothing; another user's need the cluster.
-            let own = ctx.conn_auth.as_ref().map(|a| {
-                let guard = a.lock().unwrap_or_else(|e| e.into_inner());
-                guard.authenticated.clone()
-            });
-            if let Some(Bson::Array(listed)) = doc.get("killSessions") {
-                let digest = own.as_deref().map(crate::session::user_digest);
-                let all_own =
-                    listed
-                        .iter()
-                        .all(|s| match s.as_document().and_then(|d| d.get("uid")) {
-                            None => true,
-                            Some(Bson::Binary(b)) => digest.as_ref().is_some_and(|d| *d == b.bytes),
-                            Some(_) => false,
-                        });
-                if !all_own {
-                    c.cluster("killAnySession");
-                }
-            }
-        }
+        // Its own sessions need nothing; one of another user's needs
+        // `killAnySession`, checked as the list is read
+        // (`session::listed_sessions`).
+        "killSessions" => {}
         "killAllSessions" | "killAllSessionsByPattern" => c.cluster("killAnySession"),
 
         "find" | "count" | "distinct" => c.on_collection(doc, name, &["find"]),
