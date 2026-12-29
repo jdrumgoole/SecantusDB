@@ -978,7 +978,7 @@ impl PgHandler {
     }
 
     /// The partitions a row of `def` passes through, top level first.
-    fn route_path(&self, def: &TableDef, row: &Document) -> PgWireResult<Vec<TableDef>> {
+    pub(crate) fn route_path(&self, def: &TableDef, row: &Document) -> PgWireResult<Vec<TableDef>> {
         let mut path = Vec::new();
         let mut level = def.clone();
         for _ in 0..64 {
@@ -1040,9 +1040,9 @@ impl PgHandler {
                             .iter()
                             .map(|c| {
                                 let field = def.column(c).map(|col| col.key_field())?;
-                                match d.get(&field) {
-                                    None | Some(Bson::Null) => None,
-                                    Some(v) => Some(v.clone()),
+                                match secantus_pgplan::field_value(d, &field) {
+                                    Bson::Null => None,
+                                    v => Some(v),
                                 }
                             })
                             .collect()
@@ -1160,6 +1160,15 @@ impl PgHandler {
             .iter()
             .map(|r| self.leaf_for(def, r).ok().flatten())
             .collect();
+        // Named for the violating row's partition already (`leaf_violation`).
+        let bare = |t: &str| secantus_pgplan::schemas::split_key(t).1;
+        if leaves
+            .iter()
+            .flatten()
+            .any(|l| info.table.as_deref() == Some(bare(l).as_str()))
+        {
+            return PgWireError::UserError(info);
+        }
         if let Some(Some(leaf)) = leaves.first() {
             if leaves.iter().all(|l| l.as_deref() == Some(leaf.as_str())) {
                 info.message = info
