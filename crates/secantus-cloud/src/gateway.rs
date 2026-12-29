@@ -158,7 +158,18 @@ impl Gateway {
         let catalogue =
             Catalogue::open(&path).map_err(|e| named("the catalogue", path.display(), e))?;
         // The catalogue is locked, so no other gateway runs here: what is in
-        // the directory was left by one that was killed.
+        // the directory was left by one that was killed. So may its workers be.
+        #[cfg(target_os = "linux")]
+        {
+            // One that was only just being started is still this program.
+            let own = std::env::current_exe()?;
+            let programs = [&*config.mongodb_worker, &*config.postgresql_worker, &*own];
+            let ended = crate::process::end_those_left(&config.runtime_dir, &programs)
+                .map_err(|e| named("the workers in", config.runtime_dir.display(), e))?;
+            if ended > 0 {
+                log::info!("{ended} workers of the gateway before this one ended");
+            }
+        }
         clear(&config.runtime_dir)
             .map_err(|e| named("the directory", config.runtime_dir.display(), e))?;
         let volumes = Volumes::open(&config.store).map_err(io::Error::other)?;

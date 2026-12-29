@@ -356,8 +356,7 @@ pub(crate) fn centre_hashes(
 }
 
 /// mongod's prefix on an error met while it tries candidate plans.
-pub(crate) const MULTIPLANNER: &str =
-    "error while multiplanner was selecting best plan :: caused by :: ";
+pub(crate) use secantus_core::sorter::MULTIPLANNER;
 
 #[cfg(test)]
 mod tests {

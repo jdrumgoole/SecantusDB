@@ -349,7 +349,10 @@ impl Control {
             let sent = socket
                 .async_io(Interest::WRITABLE, || send(socket, rest, given))
                 .await
-                .map_err(|e| WorkerError::Spawn(format!("asking for a copy: {e}")))?;
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => WorkerError::Died,
+                    _ => WorkerError::Spawn(format!("asking for a copy: {e}")),
+                })?;
             rest = &rest[sent..];
         }
         self.writer

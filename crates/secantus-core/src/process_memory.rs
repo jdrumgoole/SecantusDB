@@ -133,6 +133,20 @@ pub fn spare(parts: u64) -> bool {
         .is_none_or(|w| resident(&w.statm).map_or(true, |now| now <= w.limit - w.limit / parts))
 }
 
+/// Whether an eighth of the limit, or less, is left: time for an operation
+/// that can do with less to give some back, before any must end.
+pub fn short() -> bool {
+    let Some(watch) = WATCH.get() else {
+        return false;
+    };
+    let margin = watch.limit / 8;
+    if watch.fits(margin) {
+        return false;
+    }
+    (watch.give_back)();
+    !watch.fits(margin)
+}
+
 /// Whether memory was refused on this thread since this was last asked: an
 /// answer some caller turned into a value is still a refusal, and what was
 /// computed from it must not be sent.

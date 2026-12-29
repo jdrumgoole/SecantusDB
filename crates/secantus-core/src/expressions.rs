@@ -2165,13 +2165,22 @@ fn op_switch<T>(
         )
         .with_folded(true))
     } else {
-        // SBE fails its own way (RM-280).
-        let code = if crate::sbe::active() { 7158303 } else { 40066 };
         Err(Fallback::mongo(
-            code,
+            no_branch_code(),
             "$switch could not find a matching branch for an input, and no default was specified.",
         )
         .with_folded(false))
+    }
+}
+
+/// The code of a `$switch` with no matching branch and no default, which a
+/// `$bucket` with neither is too: SBE fails its own way (RM-280; a `$bucket`
+/// measured 8.2.11, 2026-12-29).
+pub(crate) fn no_branch_code() -> i32 {
+    if crate::sbe::active() {
+        7158303
+    } else {
+        40066
     }
 }
 

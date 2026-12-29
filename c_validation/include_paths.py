@@ -43,6 +43,15 @@ from __future__ import annotations
 # ``/Stepdown``, ``/client_side_encryption``, ``/aws``, ``/scram``,
 # ``/speculative_auth``, ``/ssl_opt``, ``/TLS``, ``/loadbalanced``,
 # ``/load_balancers``, ``/*versioned_api``, URI/DNS parsing suites).
+#
+# Not listed since 2026-12-29: ``/index-management/*``, five tests
+# (``createSearchIndex``, ``createSearchIndexes``, ``dropSearchIndex``,
+# ``listSearchIndexes``, ``updateSearchIndex``). Each operation in them expects
+# an error whose text names "Atlas", the answer of a server that has no vector
+# search. ``secantusd-mdb`` has it (``$vectorSearch`` and its index commands),
+# so it carries the operations out. What is lost: the only check here that this
+# driver sends the search index commands in the right shape;
+# ``tests/mongod_live/`` and ``tests/`` cover the commands themselves.
 INCLUDE: list[str] = [
     "/Collection/*",
     "/Database/*",
@@ -59,7 +68,6 @@ INCLUDE: list[str] = [
     "/WriteCommand/*",
     "/gridfs/*",
     "/gridfs_old/*",
-    "/index-management/*",
     "/collection-management/*",
     "/long_namespace/*",
     # Change streams. The C driver's fixture bootstraps every ``/change_stream``

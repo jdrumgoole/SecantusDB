@@ -1622,6 +1622,21 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
     Ok(cursor_id)
 }
 
+/// [`get_more`], with its batch in the reply.
+pub(crate) fn get_more_inline(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let mut reply = get_more(doc, ctx)?;
+    if let Some(pending) = ctx.pending_batch.take() {
+        let batch = crate::util::decode_docs(pending.batch)?;
+        if let Ok(cursor) = reply.get_document_mut("cursor") {
+            cursor.insert(
+                pending.batch_field,
+                batch.into_iter().map(Bson::Document).collect::<Vec<_>>(),
+            );
+        }
+    }
+    Ok(reply)
+}
+
 /// `getMore` — pull the next batch from a cursor. Non-tailable path; the
 /// tailable change-stream path is deferred (see the module docs).
 pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {

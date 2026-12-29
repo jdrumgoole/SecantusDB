@@ -377,116 +377,38 @@ pub fn apply_pipeline(
         }
         if name == "$sort" {
             let before = &pipeline[..i];
-            let first = before
-                .iter()
-                .all(|st| matches!(stage_name_of(st), "$match" | crate::sbe::ENGINE_STAGE));
-            let source = match leading {
-                // An index gives the order: mongod sorts nothing.
-                Some((false, _)) if first => None,
-                Some((true, true)) if first => Some(crate::sorter::SortSource::Sbe),
-                _ if crate::sbe::active() => Some(crate::sorter::SortSource::Sbe),
-                Some((true, false)) if first => Some(crate::sorter::SortSource::QueryLayer),
-                _ => Some(sort_source(before)),
-            };
-            // The fields an `$addFields` / `$set` before it wrote.
-            let added: std::collections::BTreeSet<String> = before
-                .iter()
-                .filter_map(|st| st.as_document())
-                .filter_map(|st| st.get("$addFields").or_else(|| st.get("$set")))
-                .filter_map(Bson::as_document)
-                .flat_map(|spec| spec.keys())
-                .map(|k| k.split('.').next().unwrap_or(k).to_string())
-                .collect();
-            let limit = limit_for_pushdown(&pipeline[i + 1..]);
-            // An SBE sort's row holds the slots the stages after it read: not
-            // a field only its key reads, nor one only a `$match` in front of
-            // it read (measured 8.2.11, RM-504). Its key is a slot of its own.
-            let sbe_row = (source == Some(crate::sorter::SortSource::Sbe))
-                .then(|| {
-                    let mut after: Vec<Bson> = pipeline[i + 1..].to_vec();
-                    DOWNSTREAM.with(|d| after.extend(d.borrow().iter().cloned()));
-                    group::downstream_fields(&after)
-                })
-                .flatten();
-            // A row of the whole document also holds the fields read by
-            // name beside it (RM-615).
-            let sbe_beside = (source == Some(crate::sorter::SortSource::Sbe) && sbe_row.is_none())
-                .then(|| group::fields_beside_root(&pipeline[i + 1..]))
-                .flatten();
-            let kept_fields = |source: crate::sorter::SortSource| match source {
-                crate::sorter::SortSource::QueryLayer => None,
-                crate::sorter::SortSource::Sbe => sbe_row.as_ref(),
-                _ => scanned.as_ref(),
-            };
-            // The `$sort` a `$setWindowFields` runs behind attaches each
-            // document's sort key as metadata, which it counts and the window
-            // then holds; the query layer's does not (measured 8.2.11).
-            let pipeline_sort = matches!(
-                source,
-                Some(
-                    crate::sorter::SortSource::Stored
-                        | crate::sorter::SortSource::Modified
-                        | crate::sorter::SortSource::Unwound
+            let plan = DOWNSTREAM.with(|d| {
+                SortPlan::of(
+                    spec,
+                    before,
+                    &pipeline[i + 1..],
+                    &d.borrow(),
+                    leading,
+                    crate::sbe::active(),
                 )
-            );
-            // A window's sort behind nothing but `$match`es and another
-            // `$sort` is the query layer's: mongod drops the sort in front
-            // of it (measured 8.2.11: `[{$unwind: "$t"}, {$sort: {n: -1}},
-            // {$setWindowFields: {sortBy: {n: 1}, ...}}]` lists no `$sort`).
-            // A `$match` leads only where the query took the sort behind it
-            // (measured 8.2.11, 2026-12-29: a `$limit` in front keeps both).
-            let resorts = before.iter().any(|st| stage_name_of(st) == "$sort");
-            let leads = (resorts || leading.is_some())
-                && before.iter().all(|st| {
-                    matches!(
-                        stage_name_of(st),
-                        "$match" | "$sort" | crate::sbe::ENGINE_STAGE
-                    )
-                });
-            if pipeline_sort && !leads && is_window_sort(spec) {
+            });
+            let (source, limit) = (plan.source, plan.limit);
+            if plan.keys_documents() {
                 let st = stores.get_or_insert_with(|| read_stores(&docs));
                 for (s, d) in st.iter_mut().zip(&docs) {
                     s.set_sort_key(crate::sorter::sort_key(d, spec)?);
                 }
             }
-            let sizes: Option<Vec<usize>> = stores
-                .as_ref()
-                .filter(|_| pipeline_sort)
-                .map(|st| st.iter().map(docstore::Stored::for_sorter).collect());
-            // A `$group` mongod ran in SBE hands the classic `$sort` after it
-            // each group as a document built field by field from its slots
-            // (`MutableDocument`), over an empty BSON object (measured
-            // 8.2.11: `[{$group: {_id: "$a"}}, {$sort: {_id: 1}}]` counts
-            // 245 bytes a group, its 16-byte key included, RM-435).
-            let sizes = match sizes {
+            let sizes = match stores.as_ref().filter(|_| plan.of_pipeline()) {
+                Some(st) => Some(st.iter().map(docstore::Stored::for_sorter).collect()),
+                // A key that is a sub-document is the group's built one,
+                // not a document read from BSON as the sorter sizes it.
                 None if source == Some(crate::sorter::SortSource::Stored)
                     && (after_sbe_group(before) || (before.is_empty() && sbe_group_ahead)) =>
                 {
-                    // A key that is a sub-document is the group's built one,
-                    // not a document read from BSON as the sorter sizes it.
-                    let fields = sort_fields(spec)?;
-                    let backed = if before.is_empty() {
-                        facet_group(&ahead).map(|(g, _)| record_backed(g))
+                    let group = if before.is_empty() {
+                        facet_group(&ahead).map(|(g, _)| g)
                     } else {
-                        sbe_group_of(before).map(record_backed)
-                    }
-                    .unwrap_or_default();
-                    docs.iter()
-                        .map(|d| {
-                            let key: usize = sort_key_values(d, &fields)?
-                                .iter()
-                                .filter_map(Bson::as_document)
-                                .map(|k| {
-                                    docstore::sbe_built(k).approximate()
-                                        - memlimit::document_size(k)
-                                })
-                                .sum();
-                            Ok(docstore::sbe_built_over(d, &backed).for_sorter() + key)
-                        })
-                        .collect::<R<Vec<usize>>>()
-                        .map(Some)?
+                        sbe_group_of(before)
+                    };
+                    Some(sbe_group_sizes(&docs, spec, group)?)
                 }
-                sizes => sizes,
+                None => None,
             };
             // Where each document goes, to keep its storage beside it: the
             // sorter's own order where it sorts them, since its ties come
@@ -499,6 +421,11 @@ pub fn apply_pipeline(
             };
             let order;
             let before = memlimit::report();
+            // Of the query's plan, or a stage of the pipeline's own.
+            let refused = |f| match plan.first && leading.is_some() {
+                true => crate::sorter::plan_refused(f),
+                false => f,
+            };
             // The query layer's sort: counted over what its plan gave it, in
             // that order -- which documents a top-k sorter keeps (RM-399),
             // which a spilled run holds (RM-395), and every key a sorter of
@@ -508,7 +435,7 @@ pub fn apply_pipeline(
                 match source {
                     Some(
                         crate::sorter::SortSource::QueryLayer | crate::sorter::SortSource::Sbe,
-                    ) if first => LEADING_INPUT.with(|l| l.borrow_mut().take()),
+                    ) if plan.first => LEADING_INPUT.with(|l| l.borrow_mut().take()),
                     _ => None,
                 };
             docs = match (source, input) {
@@ -518,35 +445,39 @@ pub fn apply_pipeline(
                 }
                 (Some(source), Some(input)) => {
                     order = stable(&docs)?;
-                    let fields = kept_fields(source);
-                    budgeted_sort_stage(
+                    let (merged, _) = budgeted_sort_stage(
                         input,
                         spec,
                         source,
-                        fields,
-                        None,
+                        plan.fields.as_ref(),
+                        (None, plan.made.as_ref()),
                         None,
                         limit,
-                        sbe_beside.as_ref(),
-                    )?;
+                        plan.beside.as_ref(),
+                    )
+                    .map_err(refused)?;
+                    // Merged from runs, documents that compare equal come in
+                    // the runs' order, not in the one the read left them.
+                    let spilled = memlimit::report().less(&before).sort_spills > 0;
+                    let hidden = |d: &Document| d.keys().any(|k| docstore::is_metadata(k));
+                    if spilled && stores.is_none() && !docs.first().is_some_and(hidden) {
+                        docs = merged;
+                    }
                     docs.truncate(limit.unwrap_or(usize::MAX));
                     docs
                 }
                 (Some(source), None) => {
-                    let fields = kept_fields(source);
-                    let added = (source == crate::sorter::SortSource::Modified
-                        && !added.is_empty())
-                    .then_some(&added);
                     let (sorted, placed) = budgeted_sort_stage(
                         docs,
                         spec,
                         source,
-                        fields,
-                        added,
+                        plan.fields.as_ref(),
+                        (plan.added.as_ref(), plan.made.as_ref()),
                         sizes.as_deref(),
                         limit,
-                        sbe_beside.as_ref(),
-                    )?;
+                        plan.beside.as_ref(),
+                    )
+                    .map_err(refused)?;
                     order = stores.is_some().then_some(placed);
                     sorted
                 }
@@ -647,7 +578,7 @@ pub fn apply_pipeline(
             || (name == "$match" && leading.is_none())
             || matches!(
                 name.as_str(),
-                "$unwind" | "$addFields" | "$set" | "$_secantusSetMetadata"
+                "$unwind" | "$addFields" | "$set" | "$redact" | "$_secantusSetMetadata"
             );
         let fresh =
             stores.is_none() && changes && (counts_storage(&pipeline[i + 1..]) || keeps_stores());
@@ -690,7 +621,8 @@ pub fn apply_pipeline(
             }
         }
         if let Some(st) = stores.take() {
-            let tracks = memlimit::tracks_reads(i) && matches!(name.as_str(), "$match" | "$unwind");
+            let tracks = memlimit::tracks_reads(i)
+                && matches!(name.as_str(), "$match" | "$unwind" | "$redact");
             let (out, kept, each) = stored_stage(name, spec, docs, st, vars, coll)?;
             if tracks {
                 memlimit::note_stage_reads(i, reads_of(&each));
@@ -1047,6 +979,7 @@ fn window_sort_budget(
         Ordering::Equal
     };
     let sizing = crate::sorter::Sizing {
+        made: Some(&crate::sorter::NOTHING_MADE),
         beside: None,
         sizes,
         source,
@@ -1437,11 +1370,77 @@ fn stored_stage(
                 }
                 kept.extend(std::iter::repeat_n(s, one.len()));
             }
+            "$redact" => {
+                if !one.is_empty() {
+                    kept.extend(redacted_storage(&d, spec, &redact_vars(vars), s)?);
+                }
+            }
             _ => kept.extend(std::iter::repeat_n(s, one.len())),
         }
         out.extend(one);
     }
     Ok((out, kept, each))
+}
+
+/// The storage of what `$redact` makes of `doc`, stored as `s`: `s` itself,
+/// what the expression reads in its cache, for a document it keeps, and one
+/// built field by field for a document it descends into; `None` for one it
+/// prunes. Measured 8.2.11, 2026-12-29: `{_id, g, k, p}` of 136 bytes sorts
+/// as 248 kept by a constant, 369 kept by a test of `$g` and 497 descended
+/// into.
+fn redacted_storage(
+    doc: &Document,
+    spec: &Bson,
+    vars: &Vars,
+    mut s: docstore::Stored,
+) -> R<Option<docstore::Stored>> {
+    match redact_decide(doc, spec, vars)? {
+        Decision::Keep => {
+            let mut paths = Vec::new();
+            docstore::paths_read(spec, &mut paths);
+            for path in &paths {
+                s.read_path(doc, path);
+            }
+            Ok(Some(s))
+        }
+        Decision::Descend => {
+            let mut out = docstore::Stored::built();
+            out.copy_metadata_from(&s);
+            for (k, v) in doc.iter().filter(|(k, _)| !docstore::is_metadata(k)) {
+                if let Some(held) = redacted_held(v, spec, vars)? {
+                    out.add_field(k, held);
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What the value `$redact` makes of `v`, met in a document it descends
+/// into, holds beyond its own `Value`; `None`: it prunes `v`.
+fn redacted_held(v: &Bson, spec: &Bson, vars: &Vars) -> R<Option<usize>> {
+    match v {
+        Bson::Document(sub) => {
+            let read = docstore::Stored::read_whole(sub);
+            Ok(match redacted_storage(sub, spec, vars, read)? {
+                Some(s) if s.modified() => Some(s.approximate()),
+                // Kept as it was read, which its own BSON says.
+                Some(_) => Some(docstore::held(v)),
+                None => None,
+            })
+        }
+        Bson::Array(items) => {
+            let mut held = memlimit::RC_VECTOR;
+            for item in items {
+                if let Some(h) = redacted_held(item, spec, vars)? {
+                    held += memlimit::VALUE + h;
+                }
+            }
+            Ok(Some(held))
+        }
+        _ => Ok(Some(docstore::held(v))),
+    }
 }
 
 /// `expr` as `Expression::parseObject` leaves it before the optimizer folds
@@ -1800,6 +1799,7 @@ fn is_modelled(name: &str, spec: &Bson) -> bool {
         name,
         "$match"
             | "$unwind"
+            | "$redact"
             | "$addFields"
             | "$set"
             | "$unset"
@@ -2615,7 +2615,7 @@ pub fn runtime_error(
     }
     // mongod's wording for a `$switch` with no matching branch and no default.
     // `$bucket` is implemented over `$switch` inside mongod, so it reports the
-    // SAME sentence under a different code.
+    // SAME sentence.
     const NO_BRANCH: &str = concat!(
         "$switch could not find a matching branch for an input, ",
         "and no default was specified."
@@ -2635,7 +2635,8 @@ pub fn runtime_error(
         if let Some(spec) = d.get("$bucket") {
             let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
             if bucket_unmatched_fault(spec, &input, vars) {
-                return Some((7158303, NO_BRANCH.to_string(), false));
+                let code = crate::expressions::no_branch_code();
+                return Some((code, NO_BRANCH.to_string(), false));
             }
         }
         for key in ["$project", "$addFields", "$set"] {
@@ -3027,7 +3028,8 @@ pub fn limit_for_pushdown(after: &[Bson]) -> Option<usize> {
 }
 
 /// The amount of a `$skip` or `$limit` stage, whichever `name` is.
-fn paging_count(stage: &Bson, name: &str) -> Option<usize> {
+/// The count of a `{$skip: n}` or `{$limit: n}` stage, as `name` asks.
+pub fn paging_count(stage: &Bson, name: &str) -> Option<usize> {
     stage
         .as_document()
         .and_then(|d| d.get(name))
@@ -3109,9 +3111,202 @@ fn facet_group(ahead: &[Bson]) -> Option<(&Bson, bool)> {
     Some((spec, sbe))
 }
 
+/// How mongod runs a `$sort` of a pipeline: in which of its sorters, and
+/// what that holds and counts of each document.
+#[derive(Debug)]
+pub(crate) struct SortPlan {
+    /// `None`: an index gives the order, and mongod sorts nothing.
+    pub source: Option<crate::sorter::SortSource>,
+    /// The fields it keeps of each document; `None`: all.
+    pub fields: Option<std::collections::BTreeSet<String>>,
+    /// The fields an `$addFields` / `$set` before it wrote.
+    pub added: Option<std::collections::BTreeSet<String>>,
+    /// The fields a document it is given may have that are not in `fields`
+    /// and yet are its own: the stages before it made them. `None`: all.
+    pub made: Option<std::collections::BTreeSet<String>>,
+    /// An SBE row of the whole document also holds the fields read by name
+    /// beside it (RM-615).
+    pub beside: Option<std::collections::BTreeSet<String>>,
+    /// The `$limit` it takes in.
+    pub limit: Option<usize>,
+    /// Nothing but what the query takes in stands before it.
+    pub first: bool,
+    /// The `$sort` a `$setWindowFields` runs behind, which attaches each
+    /// document's sort key as metadata.
+    keys: bool,
+}
+
+impl SortPlan {
+    /// The plan of the `$sort` by `spec` between the stages `before` and
+    /// `after` it, with `later` the stages a caller runs after those.
+    /// `leading`: the query layer's verdict on a leading sort
+    /// ([`leading_sort`]); `sbe`: the stage is one the slot-based engine
+    /// runs.
+    pub(crate) fn of(
+        spec: &Bson,
+        before: &[Bson],
+        after: &[Bson],
+        later: &[Bson],
+        leading: Option<(bool, bool)>,
+        sbe: bool,
+    ) -> SortPlan {
+        use crate::sorter::SortSource;
+        let first = before
+            .iter()
+            .all(|st| matches!(stage_name_of(st), "$match" | crate::sbe::ENGINE_STAGE));
+        let source = match leading {
+            // An index gives the order: mongod sorts nothing.
+            Some((false, _)) if first => None,
+            Some((true, true)) if first => Some(SortSource::Sbe),
+            _ if sbe => Some(SortSource::Sbe),
+            Some((true, false)) if first => Some(SortSource::QueryLayer),
+            _ => Some(sort_source(before)),
+        };
+        let added: std::collections::BTreeSet<String> = before
+            .iter()
+            .filter_map(|st| st.as_document())
+            .filter_map(|st| st.get("$addFields").or_else(|| st.get("$set")))
+            .filter_map(Bson::as_document)
+            .flat_map(|spec| spec.keys())
+            .map(|k| k.split('.').next().unwrap_or(k).to_string())
+            .collect();
+        let reads = |stages: &[&[Bson]]| group::downstream_fields(&stages.concat());
+        // An SBE sort's row holds the slots the stages after it read: not
+        // a field only its key reads, nor one only a `$match` in front of
+        // it read (measured 8.2.11, RM-504). Its key is a slot of its own.
+        // The pipeline's sorters hold the fields its scan keeps: what the
+        // whole pipeline reads.
+        let fields = match source {
+            None | Some(SortSource::QueryLayer) => None,
+            Some(SortSource::Sbe) => reads(&[after, later]),
+            Some(_) => {
+                let this = [Bson::Document(bson::doc! {"$sort": spec.clone()})];
+                reads(&[before, &this, after, later])
+            }
+        };
+        let beside = (source == Some(SortSource::Sbe) && fields.is_none())
+            .then(|| group::fields_beside_root(after))
+            .flatten();
+        // A window's sort behind nothing but `$match`es and another
+        // `$sort` is the query layer's: mongod drops the sort in front
+        // of it (measured 8.2.11: `[{$unwind: "$t"}, {$sort: {n: -1}},
+        // {$setWindowFields: {sortBy: {n: 1}, ...}}]` lists no `$sort`).
+        // A `$match` leads only where the query took the sort behind it
+        // (measured 8.2.11, 2026-12-29: a `$limit` in front keeps both).
+        let resorts = before.iter().any(|st| stage_name_of(st) == "$sort");
+        let leads = (resorts || leading.is_some())
+            && before.iter().all(|st| {
+                matches!(
+                    stage_name_of(st),
+                    "$match" | "$sort" | crate::sbe::ENGINE_STAGE
+                )
+            });
+        SortPlan {
+            added: (source == Some(SortSource::Modified) && !added.is_empty()).then_some(added),
+            source,
+            fields,
+            made: made_fields(before),
+            beside,
+            limit: limit_for_pushdown(after),
+            first,
+            keys: !leads && is_window_sort(spec),
+        }
+    }
+
+    /// The sort is a stage of the pipeline's, in the classic engine, which
+    /// counts each document's storage.
+    pub(crate) fn of_pipeline(&self) -> bool {
+        use crate::sorter::SortSource;
+        matches!(
+            self.source,
+            Some(SortSource::Stored | SortSource::Modified | SortSource::Unwound)
+        )
+    }
+
+    /// The sort attaches each document's sort key as metadata, which it
+    /// counts and the window after it then holds; the query layer's does
+    /// not (measured 8.2.11).
+    pub(crate) fn keys_documents(&self) -> bool {
+        self.of_pipeline() && self.keys
+    }
+}
+
+/// The top-level fields the stages of `pipeline` add to the documents they are
+/// given; `None` when one makes documents of its own (`$group`, `$project`).
+fn made_fields(pipeline: &[Bson]) -> Option<std::collections::BTreeSet<String>> {
+    let mut made = std::collections::BTreeSet::new();
+    let mut add = |path: &str| {
+        let top = path.trim_start_matches('$');
+        made.insert(top.split('.').next().unwrap_or(top).to_string());
+    };
+    for stage in pipeline {
+        let spec = stage.as_document().and_then(|d| d.values().next());
+        match (stage_name_of(stage), spec) {
+            (
+                "$match"
+                | "$sort"
+                | "$limit"
+                | "$skip"
+                | "$unset"
+                | "$redact"
+                | "$sample"
+                | crate::sbe::ENGINE_STAGE,
+                _,
+            ) => {}
+            ("$addFields" | "$set", Some(Bson::Document(spec))) => {
+                spec.keys().for_each(|k| add(k));
+            }
+            ("$setWindowFields", Some(Bson::Document(spec))) => {
+                let output = spec.get_document("output").ok()?;
+                output.keys().for_each(|k| add(k));
+            }
+            ("$unwind", Some(spec)) => {
+                if let Some(Bson::String(at)) =
+                    spec.as_document().and_then(|d| d.get("includeArrayIndex"))
+                {
+                    add(at);
+                }
+            }
+            ("$lookup" | "$graphLookup", Some(Bson::Document(spec))) => {
+                for name in ["as", "depthField"] {
+                    if let Ok(field) = spec.get_str(name) {
+                        add(field);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(made)
+}
+
+/// What the classic `$sort` by `spec` counts of the documents of an SBE
+/// `$group`: that engine hands it each as a document built field by field
+/// from its slots (`MutableDocument`), over an empty BSON object (measured
+/// 8.2.11: `[{$group: {_id: "$a"}}, {$sort: {_id: 1}}]` counts 245 bytes a
+/// group, its 16-byte key included, RM-435).
+pub(crate) fn sbe_group_sizes(
+    docs: &[Document],
+    spec: &Bson,
+    group: Option<&Bson>,
+) -> R<Vec<usize>> {
+    let fields = sort_fields(spec)?;
+    let backed = group.map(record_backed).unwrap_or_default();
+    docs.iter()
+        .map(|d| {
+            let key: usize = sort_key_values(d, &fields)?
+                .iter()
+                .filter_map(Bson::as_document)
+                .map(|k| docstore::sbe_built(k).approximate() - memlimit::document_size(k))
+                .sum();
+            Ok(docstore::sbe_built_over(d, &backed).for_sorter() + key)
+        })
+        .collect()
+}
+
 /// Whether `before` ends with the SBE section [`crate::sbe::mark`] closes
 /// after a `$group`: the documents it hands on are SBE's output.
-fn after_sbe_group(before: &[Bson]) -> bool {
+pub(crate) fn after_sbe_group(before: &[Bson]) -> bool {
     let engine = |st: &Bson, on: bool| {
         st.as_document()
             .and_then(|d| d.get(crate::sbe::ENGINE_STAGE))
@@ -3130,7 +3325,7 @@ fn after_sbe_group(before: &[Bson]) -> bool {
 
 /// The `$group` spec of the SBE section [`after_sbe_group`] sees at the end
 /// of `before`.
-fn sbe_group_of(before: &[Bson]) -> Option<&Bson> {
+pub(crate) fn sbe_group_of(before: &[Bson]) -> Option<&Bson> {
     match before {
         [.., group, _] => group.as_document()?.get("$group"),
         _ => None,
@@ -3266,12 +3461,16 @@ fn budgeted_sort_stage(
     spec: &Bson,
     source: crate::sorter::SortSource,
     fields: Option<&std::collections::BTreeSet<String>>,
-    added: Option<&std::collections::BTreeSet<String>>,
+    (added, made): (
+        Option<&std::collections::BTreeSet<String>>,
+        Option<&std::collections::BTreeSet<String>>,
+    ),
     sizes: Option<&[usize]>,
     limit: Option<usize>,
     beside: Option<&std::collections::BTreeSet<String>>,
 ) -> R<(Vec<Document>, Vec<usize>)> {
     let sizing = crate::sorter::Sizing {
+        made,
         beside,
         sizes,
         source,
@@ -3375,9 +3574,16 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
             Some(Bson::Array(arr)) => {
                 if arr.is_empty() {
                     if preserve_null {
-                        paths::unset_path(&mut doc, &path);
+                        // The index may be written where the array was, and
+                        // then has its place among the fields.
                         if let Some(idx) = &include_index {
+                            set_nested(&mut doc, &path, Bson::Undefined);
                             set_nested(&mut doc, idx, Bson::Null);
+                        }
+                        if include_index.is_none()
+                            || matches!(nested(&doc, &path), Some(Bson::Undefined))
+                        {
+                            paths::unset_path(&mut doc, &path);
                         }
                         out.push(doc);
                     }
@@ -4866,8 +5072,8 @@ mod redact_tests {
         .is_none());
 
         // $bucket with a value outside every boundary and no default. mongod
-        // implements $bucket over $switch, so it reports the $switch sentence
-        // under its own code.
+        // implements $bucket over $switch, so it reports the $switch sentence,
+        // in the classic engine under its code.
         let stages = vec![Bson::Document(
             doc! {"$bucket": {"groupBy": "$n", "boundaries": [0, 10]}},
         )];
@@ -4878,7 +5084,7 @@ mod redact_tests {
             None,
         )
         .expect("bucket should be named");
-        assert_eq!(code, 7158303);
+        assert_eq!(code, 40066);
         assert_eq!(msg, NO_MATCHING_BRANCH_MESSAGE);
         // In range, so nothing to name.
         assert!(runtime_error(

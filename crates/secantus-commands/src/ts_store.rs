@@ -539,7 +539,7 @@ pub(crate) fn meta_sort_counted(
         ..*ask
     };
     Ok(
-        crate::explain::order::find_counted(storage, &over, None, false)?
+        crate::explain::order::find_counted(storage, &over, None, false, false)?
             .map(|c| (c.keys_examined, c.docs_examined)),
     )
 }
@@ -573,6 +573,7 @@ fn by_meta(
         }
     }
     let sizing = secantus_core::sorter::Sizing {
+        made: None,
         beside: None,
         sizes: None,
         source: secantus_core::sorter::SortSource::QueryLayer,
