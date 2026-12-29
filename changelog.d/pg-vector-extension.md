@@ -41,3 +41,6 @@ computed by AVX2, AVX-512 or NEON code chosen at run time.
   statistics views.
 - A `LIMIT` or `OFFSET` parameter is described as `bigint`, and one compared
   with a distance as `double precision`, not `text`.
+- The first write to a table after a start, `CREATE INDEX ... USING hnsw` and
+  `VACUUM` no longer hold the whole table in memory, which could end a server
+  held to a memory limit; and a read error there fails the statement.

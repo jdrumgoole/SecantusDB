@@ -11951,10 +11951,12 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
-        // A partition's rows are read from its tree's root.
-        let rows = match self.partition_rows(&def)? {
-            Some((_, rows)) => rows.len(),
-            None => self.table_docs(table)?.len(),
+        let rows = match self.virtual_rows_checked(table, &Document::new())? {
+            Some(rows) => rows.len(),
+            None => {
+                self.prune_pages(table, None)?;
+                self.map_rows(table, |_, _| Some(()))?.len()
+            }
         };
         let previous = self.relstats(table);
         // A modelled heap (`heap.rs`) keeps its pages' visibility-map bits

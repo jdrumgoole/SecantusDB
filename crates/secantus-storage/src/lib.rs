@@ -21595,6 +21595,17 @@ impl Storage {
     }
 
     fn scan_blobs_natural(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<Vec<u8>>> {
+        self.map_blobs_natural(session, db, coll, Some)
+    }
+
+    /// What `f` makes of each document, in natural order.
+    fn map_blobs_natural<T>(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        mut f: impl FnMut(Vec<u8>) -> Option<T>,
+    ) -> Result<Vec<T>> {
         // The read path only needs the document blobs, so walk the doc table
         // directly.
         // A collection's table is made lazily: an absent table (empty or
@@ -21615,7 +21626,7 @@ impl Storage {
             if d != db || c != coll {
                 break;
             }
-            out.push(cur.get_value_u()?);
+            out.extend(f(cur.get_value_u()?));
             more = cur.next()?;
         }
         Ok(out)
@@ -24108,6 +24119,27 @@ impl Storage {
 
     pub fn find_matching(&self, db: &str, coll: &str, filter: &Document) -> Result<Vec<Vec<u8>>> {
         self.find_matching_with(db, coll, filter, None, None, None, &Vars::new())
+    }
+
+    /// What `f` makes of each document of `db.coll`, as
+    /// [`Self::find_matching`] without a filter reads them, and in its order:
+    /// for a reader that needs little of each, since the documents may be
+    /// more than there is memory for. `f` can see them more than once.
+    pub fn map_documents<T>(
+        &self,
+        db: &str,
+        coll: &str,
+        mut f: impl FnMut(Vec<u8>) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
+            let docs = self.find_matching(db, coll, &Document::new())?;
+            return Ok(docs.into_iter().filter_map(f).collect());
+        }
+        read_fault(db, coll)?;
+        self.with_ddl_generation_check(|| {
+            let session = self.op_session()?;
+            self.map_blobs_natural(&session, db, coll, &mut f)
+        })
     }
 
     /// Documents matching `filter`, as BSON bytes, ordered per `sort` and routed
