@@ -2999,6 +2999,74 @@ pub(crate) fn update_in(
             }
             continue;
         }
+        if let Some(Bson::Array(stages)) = spec.get("u") {
+            // Validate the shape up-front — real mongod returns a command-level
+            // error for a malformed/unknown stage, not a per-op writeError.
+            // A stage mongod does not know, or one with no name or two, fails
+            // the command. A stage it knows but does not run in an update
+            // fails the statement (measured 8.2.11, 2026-10-12).
+            let mut refused: Option<(i32, String)> = None;
+            for stage in stages {
+                match stage {
+                    Bson::Document(s) if s.len() == 1 => {
+                        let name = s.keys().next().map(String::as_str).unwrap_or("");
+                        if !crate::aggregate::recognized_stage(name) {
+                            return Ok(CommandError::new(
+                                40324,
+                                "Location40324",
+                                format!("Unrecognized pipeline stage name: '{name}'"),
+                            )
+                            .into_reply());
+                        }
+                        if !PIPELINE_UPDATE_STAGES.contains(&name) && refused.is_none() {
+                            refused = Some((
+                                72,
+                                format!("{name} is not allowed to be used within an update"),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Ok(CommandError::new(
+                            40323,
+                            "Location40323",
+                            "A pipeline stage specification object must contain exactly one \
+                             field.",
+                        )
+                        .into_reply())
+                    }
+                }
+            }
+            // What a stage holds is checked as `aggregate` checks it, and
+            // reported against the statement.
+            if refused.is_none() {
+                refused = crate::pipeline_limits::check(stages)
+                    .err()
+                    .map(|e| (e.code, e.errmsg.clone()));
+            }
+            if refused.is_none() {
+                refused = argtypes::stage_spec_error(stages).or_else(|| {
+                    crate::aggregate::validate_parse(stages)
+                        .and_then(|()| crate::aggregate::validate_unknown_exprs(stages))
+                        .err()
+                        .map(|e| (e.code, e.errmsg.clone()))
+                });
+            }
+            if refused.is_none() && spec.get("arrayFilters").is_some_and(|f| f != &Bson::Null) {
+                refused = Some((
+                    9,
+                    "arrayFilters may not be specified for pipeline-style updates".to_string(),
+                ));
+            }
+            if let Some((code, errmsg)) = refused {
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32, "code": code, "errmsg": errmsg,
+                }));
+                if ordered {
+                    break;
+                }
+                continue;
+            }
+        }
         // Refused as mongod parses the statement, before any document is read.
         if expr_upsert {
             write_errors.push(Bson::Document(doc! {
@@ -3231,72 +3299,6 @@ pub(crate) fn update_in(
                 }
             };
         let outcome = if let Some(Bson::Array(stages)) = spec.get("u") {
-            // Validate the shape up-front — real mongod returns a command-level
-            // error for a malformed/unknown stage, not a per-op writeError.
-            // A stage mongod does not know, or one with no name or two, fails
-            // the command. A stage it knows but does not run in an update
-            // fails the statement (measured 8.2.11, 2026-10-12).
-            let mut refused: Option<(i32, String)> = None;
-            for stage in stages {
-                match stage {
-                    Bson::Document(s) if s.len() == 1 => {
-                        let name = s.keys().next().map(String::as_str).unwrap_or("");
-                        if !crate::aggregate::recognized_stage(name) {
-                            return Ok(CommandError::new(
-                                40324,
-                                "Location40324",
-                                format!("Unrecognized pipeline stage name: '{name}'"),
-                            )
-                            .into_reply());
-                        }
-                        if !PIPELINE_UPDATE_STAGES.contains(&name) && refused.is_none() {
-                            refused = Some((
-                                72,
-                                format!("{name} is not allowed to be used within an update"),
-                            ));
-                        }
-                    }
-                    _ => {
-                        return Ok(CommandError::new(
-                            40323,
-                            "Location40323",
-                            "A pipeline stage specification object must contain exactly one \
-                             field.",
-                        )
-                        .into_reply())
-                    }
-                }
-            }
-            // What a stage holds is checked as `aggregate` checks it, and
-            // reported against the statement.
-            if refused.is_none() {
-                refused = crate::pipeline_limits::check(stages)
-                    .err()
-                    .map(|e| (e.code, e.errmsg.clone()));
-            }
-            if refused.is_none() {
-                refused = argtypes::stage_spec_error(stages).or_else(|| {
-                    crate::aggregate::validate_parse(stages)
-                        .and_then(|()| crate::aggregate::validate_unknown_exprs(stages))
-                        .err()
-                        .map(|e| (e.code, e.errmsg.clone()))
-                });
-            }
-            if refused.is_none() && spec.get("arrayFilters").is_some_and(|f| f != &Bson::Null) {
-                refused = Some((
-                    9,
-                    "arrayFilters may not be specified for pipeline-style updates".to_string(),
-                ));
-            }
-            if let Some((code, errmsg)) = refused {
-                write_errors.push(Bson::Document(doc! {
-                    "index": index as i32, "code": code, "errmsg": errmsg,
-                }));
-                if ordered {
-                    break;
-                }
-                continue;
-            }
             statements.update(
                 db_name,
                 &coll,
