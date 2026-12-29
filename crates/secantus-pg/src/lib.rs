@@ -1734,8 +1734,7 @@ fn decode_doc(bytes: &[u8]) -> Result<Document, secantus_core::bsondoc::Error> {
     // `{__numeric, __numkey}` -- and one of those as a single-column key must
     // stay whole. Internal value documents are the ones keyed `__...`; a
     // composite key is keyed by column names.
-    let composite =
-        matches!(d.get("_id"), Some(Bson::Document(id)) if !id.keys().any(|k| k.starts_with("__")));
+    let composite = matches!(d.get("_id"), Some(Bson::Document(id)) if !id.keys().next().is_some_and(|k| k.starts_with("__")));
     if !composite {
         return Ok(d);
     }
@@ -1914,7 +1913,13 @@ fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bso
             return insert_key_eq(def, filter, field, &Bson::String(trimmed.to_string()));
         }
     }
-    if secantus_pgplan::is_literal_only_column_field(def, field) {
+    if let Some(equal) = secantus_pgplan::timestamp_equal(field, value).filter(|_| {
+        def.columns
+            .iter()
+            .any(|c| c.is_timestamp() && c.is_stored_at(field))
+    }) {
+        filter.extend(equal);
+    } else if secantus_pgplan::is_literal_only_column_field(def, field) {
         let clause = bson::doc! { "$expr": { "$eq": [
             { "$getField": { "field": { "$literal": field }, "input": "$$ROOT" } },
             { "$literal": value.clone() },
@@ -1927,6 +1932,15 @@ fn insert_key_eq(def: &TableDef, filter: &mut Document, field: &str, value: &Bso
         }
     } else {
         filter.insert(field, bson::doc! { "$eq": value.clone() });
+    }
+}
+
+/// A row's cell at `field` as its column's type holds it, a timestamp's
+/// microseconds with its date; `None` for a NULL.
+fn key_cell(row: &Document, field: &str) -> Option<Bson> {
+    match secantus_pgplan::field_value(row, field) {
+        Bson::Null => None,
+        v => Some(v),
     }
 }
 
@@ -3575,6 +3589,23 @@ fn join_text_hash(v: &str) -> String {
         }
     }
     format!("s{v}")
+}
+
+/// Have a UNIQUE index over `fields` of `def` key each timestamp's microseconds
+/// too, after the key's own fields: two instants of one millisecond are two
+/// keys.
+fn set_key_tail(def: &TableDef, fields: &[String], options: &mut Document) {
+    let tail: Vec<String> = def
+        .columns
+        .iter()
+        .filter(|c| c.is_timestamp() && fields.contains(&c.field()))
+        .map(|c| companion_field(&c.field()))
+        .collect();
+    if tail.is_empty() {
+        options.remove(secantus_storage::KEY_TAIL_OPT);
+    } else {
+        options.insert(secantus_storage::KEY_TAIL_OPT, tail);
+    }
 }
 
 /// Whether a storage UNIQUE index over column `col` of `def` must key a
@@ -20674,8 +20705,12 @@ impl PgHandler {
         };
         // Only the key's fields, read from each stored row's bytes: the
         // keys are sorted, so the rows' order does not matter.
-        let stored =
-            Self::virtual_table(table).is_none() && !fields.iter().any(|f| f.contains('.'));
+        let stored = Self::virtual_table(table).is_none()
+                && !fields.iter().any(|f| f.contains('.'))
+                // A timestamp's value is two fields.
+                && !columns
+                    .iter()
+                    .any(|c| def.column(c).is_some_and(Column::is_timestamp));
         let keys: Vec<Vec<Bson>> = if stored {
             let raw = self
                 .storage
@@ -20706,7 +20741,7 @@ impl PgHandler {
                 .map(|d| {
                     fields
                         .iter()
-                        .map(|f| d.get(f).cloned().unwrap_or(Bson::Null))
+                        .map(|f| secantus_pgplan::field_value(d, f))
                         .collect::<Vec<Bson>>()
                 })
                 .collect()
@@ -22077,12 +22112,12 @@ impl PgHandler {
             let mut compared = Vec::with_capacity(fields.len());
             let mut has_null = false;
             for ((f, bp), c) in fields.iter().zip(&bpchar).zip(&u.columns) {
-                match row.get(f) {
-                    None | Some(Bson::Null) => {
+                match &secantus_pgplan::field_value(&row, f) {
+                    Bson::Null => {
                         has_null = true;
                         break;
                     }
-                    Some(v) => {
+                    v => {
                         let text = secantus_pgplan::value_text(v);
                         compared.push(if *bp {
                             text.trim_end_matches(' ').to_string()
@@ -22372,9 +22407,7 @@ impl PgHandler {
                 })
                 .collect();
             let key = |row: &Document| -> Option<Vec<Bson>> {
-                cols.iter()
-                    .map(|(f, _, _)| row.get(f).filter(|v| **v != Bson::Null).cloned())
-                    .collect()
+                cols.iter().map(|(f, _, _)| key_cell(row, f)).collect()
             };
             let conflicts = |a: &[Bson], b: &[Bson]| -> PgWireResult<bool> {
                 for ((_, ty, op), (x, y)) in cols.iter().zip(a.iter().zip(b)) {
@@ -22947,6 +22980,7 @@ impl PgHandler {
             // them: excluding NULL from every key column reproduces the SQL
             // rule, exactly as a declared UNIQUE constraint's index does.
             // `NULLS NOT DISTINCT` is the storage index's own rule.
+            set_key_tail(&def, &fields, &mut options);
             if ci.nulls_not_distinct {
                 options.insert("sqlNullsNotDistinct", true);
             } else {
@@ -34239,7 +34273,18 @@ impl PgHandler {
                 Some(c) if c.is_written_bpchar_key() => c.key_field(),
                 _ => def.field_of(column)?,
             };
-            key.insert(field.clone(), proposed.get(&field).cloned()?);
+            let v = proposed.get(&field).cloned()?;
+            match secantus_pgplan::timestamp_equal(
+                &field,
+                &secantus_pgplan::field_value(proposed, &field),
+            )
+            .filter(|_| def.column(column).is_some_and(Column::is_timestamp))
+            {
+                Some(equal) => key.extend(equal),
+                None => {
+                    key.insert(field, v);
+                }
+            }
         }
         Some(key)
     }
@@ -34351,11 +34396,12 @@ impl PgHandler {
             };
             // `NULLS NOT DISTINCT` keeps NULL keys in the index, where they
             // collide as the storage index collides any equal keys.
-            let options = if uq.nulls_not_distinct {
+            let mut options = if uq.nulls_not_distinct {
                 bson::doc! { "unique": true }
             } else {
                 bson::doc! { "unique": true, "partialFilterExpression": partial }
             };
+            set_key_tail(def, &fields, &mut options);
             storage
                 .create_index(db, &def.name, &uq.name, &key_spec, &options)
                 .map_err(|e| Self::storage_err("could not create the unique index", e))?;
@@ -34542,6 +34588,82 @@ impl PgHandler {
         index: Option<&str>,
         row: Option<&Document>,
     ) -> PgWireError {
+        // A timestamp's microseconds are part of the key, not a column of it
+        // (`set_key_tail`).
+        let pattern: Document = key_pattern
+            .iter()
+            .filter(|(f, _)| !secantus_pgplan::is_companion_field(f))
+            .map(|(f, v)| (f.clone(), v.clone()))
+            .collect();
+        let value: Document = key_value
+            .iter()
+            .filter(|(f, _)| !secantus_pgplan::is_companion_field(f))
+            .map(|(f, _)| (f.clone(), secantus_pgplan::field_value(key_value, f)))
+            .collect();
+        let error = self.unique_violation_of(table, def, &pattern, &value, index, row);
+        self.leaf_violation(def, row, error)
+    }
+
+    /// `error`, a unique violation of a partitioned table, as the violation
+    /// of the row's own partition: PostgreSQL finds it in the partition's
+    /// index, which has a name of its own.
+    fn leaf_violation(
+        &self,
+        def: &TableDef,
+        row: Option<&Document>,
+        error: PgWireError,
+    ) -> PgWireError {
+        let PgWireError::UserError(mut info) = error else {
+            return error;
+        };
+        let leaf = match row {
+            Some(row) if crate::partition::is_partitioned(def) => {
+                self.route_path(def, row).ok().and_then(|mut p| p.pop())
+            }
+            _ => None,
+        };
+        if let (Some(leaf), Some(name)) = (leaf, info.constraint.clone()) {
+            // A constraint of its own it was made with, else the name
+            // `ChooseIndexName` gives the index made for the partition.
+            let bare = secantus_pgplan::schemas::split_key(&leaf.name).1;
+            let own = if name == pk_constraint_name(def) {
+                match leaf.extra.get_str("pk_name") {
+                    Ok(n) if n != name => Some(n.to_string()),
+                    _ => Some(format!("{bare}_pkey")),
+                }
+            } else {
+                def.unique_constraints
+                    .iter()
+                    .find(|u| u.name == name && !u.exclusion)
+                    .map(|u| {
+                        leaf.unique_constraints
+                            .iter()
+                            .find(|l| l.columns == u.columns && l.name != u.name)
+                            .map_or_else(
+                                || format!("{bare}_{}_key", u.columns.join("_")),
+                                |l| l.name.clone(),
+                            )
+                    })
+            };
+            if let Some(own) = own {
+                info.message = info
+                    .message
+                    .replace(&format!("\"{name}\""), &format!("\"{own}\""));
+                Self::set_constraint_fields(&mut info, &leaf.name, &leaf, &own);
+            }
+        }
+        PgWireError::UserError(info)
+    }
+
+    fn unique_violation_of(
+        &self,
+        table: &str,
+        def: &TableDef,
+        key_pattern: &Document,
+        key_value: &Document,
+        index: Option<&str>,
+        row: Option<&Document>,
+    ) -> PgWireError {
         // An expression index's hidden field: its index name and key SQL,
         // with the computed value (`Key (lower(t))=(x) already exists.`).
         if let [field] = key_pattern.keys().collect::<Vec<_>>().as_slice() {
@@ -34598,11 +34720,11 @@ impl PgHandler {
                 // The key's own name for the column: a rename leaves it.
                 let field = c.key_field();
                 let member = field.strip_prefix("_id.").unwrap_or(&field);
-                let v = id.get(member).cloned().unwrap_or(Bson::Null);
+                let v = secantus_pgplan::field_value(&id, member);
                 pattern.insert(field, 1_i32);
                 value.insert(c.key_field(), v);
             }
-            let mut info = self.unique_violation(table, def, &pattern, &value, None, row);
+            let mut info = self.unique_violation_of(table, def, &pattern, &value, None, row);
             if let PgWireError::UserError(i) = &mut info {
                 let name = pk_constraint_name(def);
                 i.message = format!("duplicate key value violates unique constraint \"{name}\"");
@@ -39545,6 +39667,7 @@ impl PgHandler {
                 let as_written = def
                     .column(column)
                     .is_some_and(secantus_pgcatalog::Column::keeps_written_bpchar);
+                self.refresh_key_tails(table, def, true)?;
                 self.rewrite_rows_heap(table, def, move |d| {
                     let v = secantus_pgplan::apply_row_expr(&expr, d).map_err(|e| Self::err(&e))?;
                     let v = match v {
@@ -39557,6 +39680,7 @@ impl PgHandler {
                     Self::move_retyped(def, d, &from, &field, v);
                     Ok(())
                 })
+                .and_then(|()| self.refresh_key_tails(table, def, false))
                 .map_err(|e| Self::unique_rebuild_error(e, def))
             }
             A::AlterType {
@@ -39587,9 +39711,10 @@ impl PgHandler {
                     .column(column)
                     .is_some_and(secantus_pgcatalog::Column::keeps_written_bpchar);
                 let change = move |d: &mut Document| -> PgWireResult<()> {
-                    let Some(v) = d.get(&from).cloned() else {
+                    if !d.contains_key(&from) {
                         return Ok(());
-                    };
+                    }
+                    let v = secantus_pgplan::field_value(d, &from);
                     // The blanks PostgreSQL's cast reads: `char(n)` is padded
                     // to its width, `bpchar` to text is `rtrim1`, and text to
                     // an unsized `bpchar` is binary-coercible (RP-1341).
@@ -39623,7 +39748,10 @@ impl PgHandler {
                     Ok(())
                 };
                 if rewrite {
+                    self.refresh_key_tails(table, def, true)?;
                     self.rewrite_rows_heap(table, def, change)
+                        .and_then(|()| self.refresh_key_tails(table, def, false))
+                        .map_err(|e| Self::unique_rebuild_error(e, def))
                 } else {
                     self.rewrite_rows(table, change)
                 }
@@ -39989,7 +40117,12 @@ impl PgHandler {
         if deferrable {
             return Ok(());
         }
-        let composite = old.len() > 1;
+        // A key of one column is `_id` itself, but for a timestamp's, a
+        // member with its microseconds (`Column::set_key_field`).
+        let composite = old.len() > 1
+            || old
+                .iter()
+                .any(|(c, _)| def.column(c).is_some_and(Column::is_timestamp));
         let mut out = Vec::with_capacity(docs.len());
         for mut d in docs {
             let mut key = Document::new();
@@ -40015,7 +40148,13 @@ impl PgHandler {
                     v => v,
                 };
                 if composite {
-                    key.insert(col.clone(), v);
+                    let rest = d.remove(companion_field(field));
+                    let member = secantus_pgcatalog::composite_key_field(col);
+                    let member = member.trim_start_matches("_id.");
+                    key.insert(member, v);
+                    if column.is_some_and(Column::is_timestamp) {
+                        key.insert(companion_field(member), rest.unwrap_or(Bson::Int32(0)));
+                    }
                 } else {
                     single = v;
                 }
@@ -40085,6 +40224,13 @@ impl PgHandler {
                     continue;
                 }
                 options.insert(k.clone(), rename_filter_fields(v, &rename));
+            }
+            if options.get_bool("unique") == Ok(true) {
+                set_key_tail(
+                    def,
+                    &new_key.keys().cloned().collect::<Vec<_>>(),
+                    &mut options,
+                );
             }
             let ix_name = ix_name.to_string();
             self.storage
@@ -40218,7 +40364,11 @@ impl PgHandler {
                         Some(Bson::Document(k)) => k.get(sub).cloned(),
                         _ => None,
                     });
-                values.push(d.remove(from).or(nested).unwrap_or(Bson::Null));
+                values.push(match secantus_pgplan::field_value(&d, from) {
+                    Bson::Null => nested.unwrap_or(Bson::Null),
+                    v => v,
+                });
+                d.remove(from);
             }
             // The whole key goes: a written-`bpchar` member's key field is
             // beside its value, not where the value was read (RP-1341).
@@ -40231,6 +40381,7 @@ impl PgHandler {
                 d.remove(&k);
             }
             for ((_, to), v) in keyed.iter().zip(values) {
+                let v = secantus_pgplan::carry_subms(&mut d, to, v);
                 d.insert(to.clone(), v);
             }
             out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
@@ -40272,6 +40423,13 @@ impl PgHandler {
                 }
                 options.insert(k.clone(), rename_filter_fields(v, &rename));
             }
+            if options.get_bool("unique") == Ok(true) {
+                set_key_tail(
+                    def,
+                    &new_key.keys().cloned().collect::<Vec<_>>(),
+                    &mut options,
+                );
+            }
             let ix_name = ix_name.to_string();
             self.storage
                 .drop_index(self.db(), table, &ix_name)
@@ -40299,10 +40457,58 @@ impl PgHandler {
         secantus_pgplan::fit_assigned_length(v, pg_type, typmod).map_err(|e| Self::err(&e))
     }
 
+    /// Have each UNIQUE index of `table` key the microseconds of the columns
+    /// that are timestamps now (`set_key_tail`), a column's type changing:
+    /// one that becomes a timestamp has its microseconds in the key before
+    /// the rows are rewritten (`adding`), one that is no longer a timestamp
+    /// loses them after, so that no two rows are one key meanwhile.
+    fn refresh_key_tails(&self, table: &str, def: &TableDef, adding: bool) -> PgWireResult<()> {
+        let tail = |d: &Document| {
+            d.get_array(secantus_storage::KEY_TAIL_OPT)
+                .map_or(0, Vec::len)
+        };
+        let indexes = self
+            .storage
+            .list_indexes(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read the indexes", e))?;
+        for ix in indexes {
+            let (Ok(name), Ok(key), Ok(true)) = (
+                ix.get_str("name"),
+                ix.get_document("key"),
+                ix.get_bool("unique"),
+            ) else {
+                continue;
+            };
+            let mut options = ix.clone();
+            for k in ["name", "key", "v", "ns"] {
+                options.remove(k);
+            }
+            set_key_tail(def, &key.keys().cloned().collect::<Vec<_>>(), &mut options);
+            let wanted = if adding {
+                tail(&options) > tail(&ix)
+            } else {
+                tail(&options) < tail(&ix)
+            };
+            if !wanted {
+                continue;
+            }
+            self.storage
+                .drop_index(self.db(), table, name)
+                .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
+            self.build_index("could not rebuild an index", table, &options, || {
+                self.storage
+                    .create_index(self.db(), table, name, key, &options)
+            })?;
+        }
+        Ok(())
+    }
+
     fn move_retyped(def: &TableDef, d: &mut Document, from: &str, to: &str, value: Bson) {
         if from != to {
             d.remove(from);
         }
+        d.remove(companion_field(from));
+        let value = secantus_pgplan::carry_subms(d, to, value);
         d.insert(to, value);
         def.derive_bpchar_keys(d);
     }
@@ -40312,8 +40518,13 @@ impl PgHandler {
         let to = to.to_string();
         let from = from.to_string();
         self.rewrite_rows(table, move |d| {
-            if let Some(v) = d.remove(&from) {
-                d.insert(to.clone(), v);
+            for (from, to) in [
+                (from.clone(), to.clone()),
+                (companion_field(&from), companion_field(&to)),
+            ] {
+                if let Some(v) = d.remove(&from) {
+                    d.insert(to, v);
+                }
             }
             Ok(())
         })
@@ -59153,6 +59364,37 @@ impl PgHandler {
 
                 let n = schema.len();
                 let format = ct.format;
+                // The text formats write each date and time by its type's
+                // output function, in the session's zone and DateStyle; the
+                // rows stream out after the session's settings are gone.
+                let styled: Vec<Option<&str>> = schema
+                    .iter()
+                    .map(|f| match f.datatype().oid() {
+                        1082 => Some("date"),
+                        1182 => Some("date[]"),
+                        1114 => Some("timestamp"),
+                        1115 => Some("timestamp[]"),
+                        1184 => Some("timestamptz"),
+                        1185 => Some("timestamptz[]"),
+                        3910 => Some("tstzrange"),
+                        3911 => Some("tstzrange[]"),
+                        4534 => Some("tstzmultirange"),
+                        _ => None,
+                    })
+                    .collect();
+                let mut rows = rows;
+                if format != CopyFormat::Binary && styled.iter().any(Option::is_some) {
+                    for row in &mut rows {
+                        for (v, ty) in row.iter_mut().zip(&styled) {
+                            if let (Some(x), Some(ty)) =
+                                (v.as_ref().filter(|v| **v != Bson::Null), ty)
+                            {
+                                let text = secantus_pgplan::typeout::output_text(x, ty);
+                                *v = Some(Bson::String(text));
+                            }
+                        }
+                    }
+                }
                 // FORCE_QUOTE, per output column (RP-073); ENCODING writes the
                 // data in that encoding rather than the client's.
                 let opts = ct.options.clone();
@@ -62543,10 +62785,10 @@ impl PgHandler {
         };
         let matches = |r: &Document| {
             ref_fields.iter().zip(values).all(|(f, v)| {
-                r.get(f).is_some_and(|x| {
-                    key_values_equal(x, v)
-                        || (matches!((x, v), (Bson::String(_), Bson::String(_)))
-                            && key_values_equal(&trim(x), &trim(v))
+                key_cell(r, f).is_some_and(|x| {
+                    key_values_equal(&x, v)
+                        || (matches!((&x, v), (Bson::String(_), Bson::String(_)))
+                            && key_values_equal(&trim(&x), &trim(v))
                             && parent
                                 .columns
                                 .iter()
@@ -62666,10 +62908,7 @@ impl PgHandler {
         for row in rows {
             // MATCH SIMPLE: a key with ANY NULL column references nothing and
             // passes.
-            let values: Option<Vec<Bson>> = fields
-                .iter()
-                .map(|f| row.get(f).filter(|v| **v != Bson::Null).cloned())
-                .collect();
+            let values: Option<Vec<Bson>> = fields.iter().map(|f| key_cell(row, f)).collect();
             let Some(values) = values else {
                 // MATCH FULL: all-NULL passes, but a MIX is a violation.
                 let nulls = fields
@@ -63253,10 +63492,7 @@ impl PgHandler {
                 continue;
             };
             for row in &going {
-                let key: Option<Vec<Bson>> = ref_fields
-                    .iter()
-                    .map(|f| row.get(f).filter(|v| **v != Bson::Null).cloned())
-                    .collect();
+                let key: Option<Vec<Bson>> = ref_fields.iter().map(|f| key_cell(row, f)).collect();
                 let Some(key) = key else {
                     continue;
                 };
@@ -63331,6 +63567,7 @@ impl PgHandler {
         let rekeying = fields.iter().any(|f| f == "_id" || f.starts_with("_id."));
         let reset = |value_of: &dyn Fn(&str) -> PgWireResult<Bson>| -> PgWireResult<()> {
             let mut set = Document::new();
+            let mut unset = Vec::new();
             for (col, f) in fk.columns.iter().zip(fields) {
                 let v = value_of(col)?;
                 // A written-`bpchar` key column keeps its value as written
@@ -63341,7 +63578,7 @@ impl PgHandler {
                         set.insert(c.field(), v.clone());
                     }
                 }
-                set.insert(f.clone(), v);
+                secantus_pgplan::set_stored_value(&mut set, &mut unset, f.clone(), v);
             }
             let mut after = Vec::new();
             for b in &dependants {
@@ -63349,6 +63586,9 @@ impl PgHandler {
                     decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
                 for (k, v) in &set {
                     set_row_field(&mut r, k, v.clone());
+                }
+                for k in &unset {
+                    r.remove(k);
                 }
                 if rekeying {
                     child.derive_bpchar_keys(&mut r);
@@ -63371,7 +63611,7 @@ impl PgHandler {
                 }
             }
             if !rekeying {
-                self.update_rows(&child.name, child_filter, &set, &[])?;
+                self.update_rows(&child.name, child_filter, &set, &unset)?;
                 return Ok(());
             }
             // The action writes a column of the child's PRIMARY KEY: each
@@ -63400,12 +63640,14 @@ impl PgHandler {
                         set.insert(k.clone(), v.clone());
                     }
                 }
-                if !set.is_empty() {
+                let unset: Vec<String> =
+                    o.keys().filter(|k| !n.contains_key(*k)).cloned().collect();
+                if !set.is_empty() || !unset.is_empty() {
                     self.update_rows(
                         &child.name,
                         &bson::doc! {"_id": {"$eq": row_id(&o)}},
                         &set,
-                        &[],
+                        &unset,
                     )?;
                 }
             }
@@ -63503,10 +63745,7 @@ impl PgHandler {
                 continue;
             };
             let key_of = |d: &Document, fields: &[String]| -> Option<Vec<Bson>> {
-                fields
-                    .iter()
-                    .map(|f| d.get(f).filter(|v| **v != Bson::Null).cloned())
-                    .collect()
+                fields.iter().map(|f| key_cell(d, f)).collect()
             };
             let same =
                 |a: &[Bson], b: &[Bson]| a.iter().zip(b).all(|(a, b)| key_values_equal(a, b));
@@ -63601,16 +63840,14 @@ impl PgHandler {
                 continue;
             };
             for (before, after) in pairs {
-                let old: Option<Vec<Bson>> = ref_fields
-                    .iter()
-                    .map(|f| before.get(f).filter(|v| **v != Bson::Null).cloned())
-                    .collect();
+                let old: Option<Vec<Bson>> =
+                    ref_fields.iter().map(|f| key_cell(before, f)).collect();
                 let Some(old) = old else {
                     continue;
                 };
                 let new: Vec<Bson> = ref_fields
                     .iter()
-                    .map(|f| after.get(f).cloned().unwrap_or(Bson::Null))
+                    .map(|f| secantus_pgplan::field_value(after, f))
                     .collect();
                 if old.iter().zip(&new).all(|(a, b)| key_values_equal(a, b)) {
                     // `ri_KeysEqual` compares the parent's key bytewise, so a
@@ -68361,7 +68598,12 @@ fn binary_range(
         // client encoding is irrelevant; a custom one over `text` carries its
         // bound bytes in the client encoding like any other text parameter.
         let value = decode_parameter(Some(&raw), ty.as_ref(), true, tz, cenc)?;
-        Ok(Some(secantus_pgplan::value_text(&value)))
+        let element = if element_oid == 1184 {
+            "timestamptz"
+        } else {
+            ""
+        };
+        Ok(Some(secantus_pgplan::range::value_bound(&value, element)))
     };
     let lower = if flags & LB_INF == 0 {
         take_bound(&mut rest)?

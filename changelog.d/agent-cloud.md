@@ -21,4 +21,9 @@ copying anything. The design is in `tasks/plan-agent-cloud.md`.
 - `secantus-wt`: WiredTiger can run on any file system given to it
   (`Connection::open_on`), and `secantus-storage`, `secantus-mdb` and
   `secantus-pg` can open a store on one and serve on a Unix socket alone.
+- Limits for each database (`--worker-memory-mb`, `--worker-processors`,
+  `--max-connections`, `--worker-disk-mb`). A statement past the memory limit
+  gets an error; the database's other connections carry on.
+- A server started on another's storage serves at once and learns its databases
+  in the background.
 - `docs/cloud.md`: how to run it.

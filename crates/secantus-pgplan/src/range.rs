@@ -113,6 +113,32 @@ pub fn parse_stored(text: &str) -> Result<Range> {
     parse_literal(text)
 }
 
+/// The range a VALUE of type `ty` is, from its text. A `tstzrange`'s is the
+/// stored form ([`parse_stored`]); reading it as input would shift its bounds
+/// by the session zone.
+pub fn of_value(text: &str, ty: &str) -> Result<Range> {
+    match ty {
+        "tstzrange" => parse_stored(text),
+        _ => from_text(text, ty),
+    }
+}
+
+/// [`of_value`] for a multirange's members.
+pub fn multirange_of_value(text: &str, ty: &str) -> Result<Vec<Range>> {
+    match ty {
+        "tstzmultirange" => stored_members(text),
+        _ => multirange_from_text(text, ty),
+    }
+}
+
+/// [`parse_stored`] for each member of a stored multirange.
+fn stored_members(text: &str) -> Result<Vec<Range>> {
+    split_members(text)?
+        .iter()
+        .map(|p| parse_stored(p))
+        .collect()
+}
+
 /// A stored `tstzrange` as PostgreSQL prints it in the session zone: each
 /// bound is the naive-UTC wall clock the store keeps, rendered with the
 /// zone's offset (`["2020-01-01 01:00:00+01","2020-06-01 12:00:00+02")`
@@ -360,6 +386,20 @@ pub fn from_typed_args(
     canonicalise(r, &element, discrete, type_name)
 }
 
+/// `v`, a value of the range's `element` type, as a stored bound's text. A
+/// `timestamptz` is its wall clock in UTC with the `+00` that says so: the
+/// text is then the same instant however often it is read as input.
+pub fn value_bound(v: &Bson, element: &str) -> String {
+    let text = crate::render_value_text(v);
+    let instant = matches!(v, Bson::DateTime(_))
+        || matches!(v, Bson::Document(d) if d.contains_key(crate::COMPOSITE_DATE));
+    if instant && element == "timestamptz" && !text.ends_with(" BC") {
+        format!("{text}+00")
+    } else {
+        text
+    }
+}
+
 /// Normalise a range: reject a crossed pair, collapse an empty one, and — for a
 /// DISCRETE element type only — rewrite the bounds to `[)`.
 pub(crate) fn canonicalise(
@@ -376,10 +416,10 @@ pub(crate) fn canonicalise(
     let cast_bound = |b: &Option<String>| -> Result<Option<String>> {
         match b {
             None => Ok(None),
-            Some(t) => Ok(Some(crate::render_value_text(&cast_value(
-                Bson::String(t.clone()),
-                element,
-            )?))),
+            Some(t) => {
+                let v = cast_value(Bson::String(t.clone()), element)?;
+                Ok(Some(value_bound(&v, element)))
+            }
         }
     };
     r.lower = cast_bound(&r.lower)?;
@@ -522,6 +562,11 @@ pub fn accessor_result_type(name: &str, element: &str) -> String {
 pub fn accessor(name: &str, r: &Range, element: &str) -> Result<Bson> {
     let bound = |b: &Option<String>| -> Result<Bson> {
         match b {
+            // A stored `timestamptz` bound is the wall clock in UTC.
+            Some(text) if !r.empty && element == "timestamptz" => {
+                let utc = crate::utc_text_in_zone(text, &crate::TimeZoneSetting::Utc);
+                cast_value(Bson::String(utc.unwrap_or_else(|| text.clone())), element)
+            }
             Some(text) if !r.empty => cast_value(Bson::String(text.clone()), element),
             _ => Ok(Bson::Null),
         }

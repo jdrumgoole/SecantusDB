@@ -215,6 +215,15 @@ impl PgHandler {
                 if let Some(f) = filter {
                     options.insert("partialFilterExpression", rename_field_in_bson(f, from, to));
                 }
+                if let Some(Bson::Array(tail)) = options.get_mut(secantus_storage::KEY_TAIL_OPT) {
+                    let (old, new) = (
+                        secantus_pgcatalog::companion_field(from),
+                        secantus_pgcatalog::companion_field(to),
+                    );
+                    for f in tail.iter_mut().filter(|f| f.as_str() == Some(&old)) {
+                        *f = Bson::String(new.clone());
+                    }
+                }
                 let mut key_spec = Document::new();
                 for (k, v) in key {
                     key_spec.insert(if k == from { to.to_string() } else { k }, v);

@@ -5841,10 +5841,10 @@ fn range_accessor_value(
         }
         let text = render_value_text(&value);
         let out = if multi {
-            let members = range::multirange_from_text(&text, &type_name)?;
+            let members = range::multirange_of_value(&text, &type_name)?;
             range::multirange_accessor(&name, &members, &element)?
         } else {
-            range::accessor(&name, &range::from_text(&text, &type_name)?, &element)?
+            range::accessor(&name, &range::of_value(&text, &type_name)?, &element)?
         };
         Ok((out, result_type))
     })())
@@ -13145,6 +13145,9 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             // in TABLE-column order for several. The executor moves every
             // stored row's values to match.
             let composite = columns.len() > 1;
+            if composite {
+                def.extra.insert("pk_column_order", columns.clone());
+            }
             for c in def.columns.iter_mut().filter(|c| columns.contains(&c.name)) {
                 // An unsized `bpchar` takes the written-key layout, as a
                 // CREATE TABLE key does: the row keeps the value under the
@@ -14115,7 +14118,9 @@ fn plan_create_index(
                 misc_alter::explicit_opclass(&method, p, ty.as_deref().unwrap_or("text"))
             });
             let opclass_sql = match (explicit, ty.as_deref()) {
-                (_, Some(ty)) if of_vector || explicit.is_some() => index_operator_class(&method, ty, explicit)?,
+                (_, Some(ty)) if of_vector || explicit.is_some() => {
+                    index_operator_class(&method, ty, explicit)?
+                }
                 _ => String::new(),
             };
             key_sql.push(format!("{shown}{collate_sql}{opclass_sql}{suffix}"));
@@ -21898,7 +21903,7 @@ fn srf_rows(
             if let Some(member) = range::multirange_member(&arg_type) {
                 let values = match &value {
                     Bson::Null => Vec::new(),
-                    v => range::multirange_from_text(&value_text(v), &arg_type)?
+                    v => range::multirange_of_value(&value_text(v), &arg_type)?
                         .iter()
                         .map(|r| Bson::String(range::render(r)))
                         .collect(),
@@ -24637,6 +24642,8 @@ fn plan_table_targets(
                     def.column(&col).is_none_or(|c| {
                         c.pg_type != "bpchar"
                             && c.pg_type != "tid"
+                            // `lower` and `upper` of a range are its bounds.
+                            && !is_range_family(&c.pg_type)
                             && !(printing_function(f) && typeout::needs_type(&c.pg_type))
                             // An array built-in over a vector column takes it
                             // as an array subscripted from 0, which only the
@@ -41460,16 +41467,27 @@ fn is_end_of_day_time(t: &str) -> bool {
 /// companion.** A stale companion is worse than truncation -- it silently
 /// reports a time that was never stored. `carry_subms` below makes the clearing
 /// explicit so no write path can forget it.
-pub const SUBMS_PREFIX: &str = "__us_";
+pub use secantus_pgcatalog::{companion_field, is_companion_field, SUBMS_PREFIX};
 
-pub fn companion_field(field: &str) -> String {
-    format!("{SUBMS_PREFIX}{field}")
+/// The filter a stored timestamp with no microseconds past its millisecond
+/// matches at its companion: absent, or 0 in a key, whose members every row
+/// has (`TableDef::canonical_key_order`).
+fn no_remainder(field: &str) -> Bson {
+    if field.starts_with("_id.") {
+        Bson::Int32(0)
+    } else {
+        Bson::Document(doc! { "$exists": false })
+    }
 }
 
-/// Whether `name` is a hidden remainder field, so `SELECT *` and reflection
-/// can skip it.
-pub fn is_companion_field(name: &str) -> bool {
-    name.starts_with(SUBMS_PREFIX)
+/// The filter fields that find `field` equal to `value`, a timestamp
+/// ([`field_value`]'s form): its date, and its microseconds. `None` for any
+/// other value.
+pub fn timestamp_equal(field: &str, value: &Bson) -> Option<Document> {
+    match value {
+        Bson::DateTime(_) | Bson::Document(_) => finite_timestamp_filter(field, "$eq", value),
+        _ => None,
+    }
 }
 
 /// The key of the one-field document a `regtype` VALUE is carried as.
@@ -42111,6 +42129,16 @@ fn parse_composite_text(input: &str) -> Result<Vec<Option<String>>> {
 /// record (`row(1,'x')` / a bound tuple). A field count that disagrees with the
 /// composite's declaration is the 22P02 PostgreSQL reports.
 fn composite_value(value: Bson, target: &str, fields: &[(String, String)]) -> Result<Bson> {
+    // A record's field that has the attribute's type already is not cast: a
+    // timestamptz is the instant it is, where a cast would read it as a wall
+    // clock of the session's zone.
+    let held = record_field_types(&value).unwrap_or_default();
+    let of_type = |i: usize, ty: &str| {
+        matches!(
+            ty,
+            "timestamptz" | "tstzrange" | "tstzmultirange" | "timestamptz[]"
+        ) && held.get(i).is_some_and(|t| t == ty)
+    };
     let (raw, literal): (Vec<Bson>, Option<String>) = match value {
         Bson::String(text) => (
             parse_composite_text(&text)?
@@ -42208,6 +42236,8 @@ fn composite_value(value: Bson, target: &str, fields: &[(String, String)]) -> Re
             let v = cast_value_inner(v, ty)?;
             // Innermost first, as a domain over a domain checks its base's.
             domains::check_chain(&domains_of, &v)?;
+            v
+        } else if of_type(i, ty) {
             v
         } else {
             cast_value(v, ty)?
@@ -46267,7 +46297,7 @@ pub fn timestamp_text_to_pg_micros(text: &str) -> Option<i64> {
         .checked_sub(EPOCH_2000_US)
 }
 
-/// A stored `tstzrange` bound (naive UTC text) as PostgreSQL prints it: the
+/// A stored `tstzrange` bound (UTC text) as PostgreSQL prints it: the
 /// wall clock in the session zone with that zone's offset. The infinities
 /// pass through unchanged.
 pub fn utc_text_in_zone(text: &str, tz: &TimeZoneSetting) -> Option<String> {
@@ -46278,7 +46308,9 @@ pub fn utc_text_in_zone(text: &str, tz: &TimeZoneSetting) -> Option<String> {
     if t.to_ascii_lowercase().ends_with(" bc") {
         return None;
     }
-    Some(render_timestamptz(parse_timestamp(t).ok()?, tz))
+    let (body, offset) = split_trailing_offset(t);
+    let utc = parse_timestamp(&body).ok()? - i64::from(offset.unwrap_or(0)) * 1_000_000;
+    Some(render_timestamptz(utc, tz))
 }
 
 /// PostgreSQL's `time` binary form: microseconds since midnight.
@@ -52811,13 +52843,19 @@ fn plan_write_returning(
 /// `carry_subms` writes the companion into a scratch document; a remainder
 /// becomes another `$set`, its absence an explicit `$unset`, so an update to
 /// a whole-millisecond timestamp clears any remainder the row carried.
-fn set_stored_value(set: &mut Document, unset: &mut Vec<String>, field: String, value: Bson) {
+pub fn set_stored_value(set: &mut Document, unset: &mut Vec<String>, field: String, value: Bson) {
     let mut scratch = Document::new();
     let stored = carry_subms(&mut scratch, &field, value);
     let companion = companion_field(&field);
     match scratch.get(&companion) {
         Some(rem) => {
             set.insert(companion, rem.clone());
+        }
+        // A key's members are every row's.
+        None if field.starts_with("_id.") => {
+            if matches!(stored, Bson::DateTime(_)) {
+                set.insert(companion, 0_i32);
+            }
         }
         None => unset.push(companion),
     }
@@ -57641,7 +57679,7 @@ fn timestamp_in_filter(field: &str, values: &[Bson], negated: bool) -> Option<Do
         .into_iter()
         .map(|(rem, stored)| {
             let rem = if rem == 0 {
-                Bson::Document(doc! { "$exists": false })
+                no_remainder(field)
             } else {
                 Bson::Int32(rem)
             };
@@ -57693,11 +57731,11 @@ fn finite_timestamp_filter(field: &str, op: &str, value: &Bson) -> Option<Docume
     let comp = companion_field(field);
     // The remainder of a stored row is its companion, or 0 when absent.
     let rem_eq = if us == 0 {
-        doc! { &comp: { "$exists": false } }
+        doc! { &comp: no_remainder(field) }
     } else {
         doc! { &comp: us }
     };
-    let rem_gt = if us == 0 {
+    let rem_gt = if us == 0 && !field.starts_with("_id.") {
         doc! { &comp: { "$exists": true } }
     } else {
         doc! { &comp: { "$gt": us } }
@@ -57705,7 +57743,11 @@ fn finite_timestamp_filter(field: &str, op: &str, value: &Bson) -> Option<Docume
     let rem_lt = if us == 0 {
         None
     } else {
-        Some(doc! { "$or": [ { &comp: { "$exists": false } }, { &comp: { "$lt": us } } ] })
+        Some(if field.starts_with("_id.") {
+            doc! { &comp: { "$lt": us } }
+        } else {
+            doc! { "$or": [ { &comp: { "$exists": false } }, { &comp: { "$lt": us } } ] }
+        })
     };
     let at = |rem: Document| -> Document {
         let mut d = doc! { field: date.clone() };
@@ -57794,12 +57836,13 @@ pub fn storage_comparison(filter: &Document) -> Option<(String, &'static str, Bs
                         }
                     }
                 }
-                (k, _) if k.starts_with('$') || k.contains('.') => {}
                 (k, v) if is_companion_field(k) => match v {
                     Bson::Int32(n) => rems.push(*n),
                     Bson::Document(ops) => rems.extend(ops.values().filter_map(Bson::as_i32)),
                     _ => {}
                 },
+                (k, _) if k.starts_with('$') => {}
+                (k, _) if k.strip_prefix("_id.").unwrap_or(k).contains('.') => {}
                 (k, Bson::Document(ops)) if ops.keys().all(|o| o.starts_with('$')) => {
                     for c in ops.values() {
                         if !matches!(c, Bson::Null | Bson::Document(_) | Bson::Array(_)) {

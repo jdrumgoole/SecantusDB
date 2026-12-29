@@ -20,5 +20,7 @@ database was in use, no longer counts every document and index entry again.
 - `updateMany` without `upsert` on a collection dropped at that moment
   answered `WiredTiger error: Invalid argument`; it now matches nothing, and
   no longer makes the collection.
+- Recovery goes back to the replay position the checkpoint recorded before it
+  replays the oplog.
 - An aborted or interrupted index build left its entries in the collection's
   `indexSizes`.
