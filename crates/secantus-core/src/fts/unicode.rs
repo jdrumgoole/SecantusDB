@@ -20,11 +20,26 @@ fn mapped(c: char, runs: &[(u32, u32, u32, i32)]) -> char {
     }
 }
 
+/// The ASCII characters among [`DELIMITERS`], a bit for each.
+const ASCII_DELIMITERS: u128 = {
+    let mut bits = 0;
+    let mut at = 0;
+    while at < DELIMITERS.len() && DELIMITERS[at].0 < 128 {
+        let (mut c, last) = DELIMITERS[at];
+        while c <= last && c < 128 {
+            bits |= 1 << c;
+            c += 1;
+        }
+        at += 1;
+    }
+    bits
+};
+
 /// Whether `c` ends a token in `language`.
 pub(super) fn is_delimiter(c: char, language: Language) -> bool {
     match c {
         '\'' => language != Language::English,
-        'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => false,
+        '\0'..='\u{7f}' => ASCII_DELIMITERS >> (c as u32) & 1 == 1,
         _ => in_ranges(c as u32, DELIMITERS),
     }
 }
@@ -62,4 +77,20 @@ pub(super) fn base_str(text: &str) -> String {
         return text.to_string();
     }
     text.chars().filter_map(base).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ascii_delimiters_are_the_tables() {
+        for c in (0..128u8).map(char::from).filter(|c| *c != '\'') {
+            assert_eq!(
+                is_delimiter(c, Language::French),
+                in_ranges(c as u32, DELIMITERS),
+                "{c:?}"
+            );
+        }
+    }
 }

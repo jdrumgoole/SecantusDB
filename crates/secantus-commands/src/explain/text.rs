@@ -145,6 +145,14 @@ fn searched(
         }
         found = kept;
     }
+    if !met {
+        crate::text::keep_scores(
+            &access.argument,
+            found
+                .iter()
+                .map(|(_, blob, s)| (&blob[..], s.unwrap_or(0.0))),
+        );
+    }
     Ok((found, keys, docs))
 }
 

@@ -7,7 +7,8 @@ exclusions, orders by relevance with `{$meta: "textScore"}`, and runs in every
 command that takes a filter.
 
 The index is `mongod`'s own, on disk too: a store with a text index opens in
-either server.
+either server. A few searches with a `$text` in one branch of an `$or` and further
+`$or`s nested in the others are refused (291) where `mongod` answers them.
 
 #### Added
 

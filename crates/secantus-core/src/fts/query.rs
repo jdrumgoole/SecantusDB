@@ -7,7 +7,7 @@ use bson::Document;
 
 use super::language::Language;
 use super::spec::{KeyProblem, TextSpec};
-use super::tokenizer::{all_terms, terms, Sensitivity};
+use super::tokenizer::{terms, Reading, Sensitivity};
 use super::unicode;
 
 /// A search string read in a language.
@@ -31,7 +31,17 @@ impl TextQuery {
         // mongod reads each list of words up to its first NUL.
         let set = |text: &str, keep| {
             let text = text.split('\0').next().unwrap_or_default();
-            terms(text, language, keep).collect::<BTreeSet<String>>()
+            let reading = Reading {
+                language,
+                keep,
+                stop_words: false,
+            };
+            let mut set = BTreeSet::new();
+            terms(text, reading, |term| {
+                set.insert(term.to_string());
+                true
+            });
+            set
         };
         TextQuery {
             language,
@@ -64,8 +74,10 @@ impl TextQuery {
         let looks_again = self.keep != Sensitivity::default();
         let strings = spec.strings(doc)?;
         let any_term = |wanted: &BTreeSet<String>| {
-            strings.iter().any(|(text, language)| {
-                all_terms(text, *language, self.keep).any(|term| wanted.contains(&term))
+            any_of(&strings, wanted, |language| Reading {
+                language,
+                keep: self.keep,
+                stop_words: true,
             })
         };
         if looks_again && !any_term(&self.terms) {
@@ -80,6 +92,15 @@ impl TextQuery {
                 .any(|(text, language)| self.phrase_in(text, *language, phrase))
         };
         Ok(self.phrases.iter().all(holds) && !self.negated_phrases.iter().any(holds))
+    }
+
+    /// Whether the index holds a key of `doc` for a term looked up.
+    pub(super) fn finds(&self, doc: &Document, spec: &TextSpec) -> Result<bool, KeyProblem> {
+        Ok(any_of(
+            &spec.strings(doc)?,
+            &self.index_terms,
+            Reading::index,
+        ))
     }
 
     /// Whether `phrase` stands in `text` as it is, whatever is around it.
@@ -100,6 +121,22 @@ impl TextQuery {
         };
         read(text).contains(&read(phrase))
     }
+}
+
+/// Whether one of `strings`, read as `reading` says, has a term of `wanted`.
+fn any_of(
+    strings: &[(&str, Language)],
+    wanted: &BTreeSet<String>,
+    reading: impl Fn(Language) -> Reading,
+) -> bool {
+    strings.iter().any(|(text, language)| {
+        let mut any = false;
+        terms(text, reading(*language), |term| {
+            any = wanted.contains(&*term);
+            !any
+        });
+        any
+    })
 }
 
 /// The white space a search string is cut at. A tab is not: mongod reads

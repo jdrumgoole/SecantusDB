@@ -63,9 +63,10 @@ impl Clause {
     /// The document's score, `None` when it does not match: the sum of its
     /// scores for the terms looked up, in their order.
     pub fn score(&self, doc: &Document) -> Option<f64> {
-        let held = self.spec.scores(doc).ok()?;
+        let wanted = &self.query.index_terms;
+        let held = self.spec.scores_of(doc, Some(wanted)).ok()?;
         let mut score = None;
-        for term in &self.query.index_terms {
+        for term in wanted {
             if let Some(s) = held.get(term) {
                 score = Some(score.unwrap_or(0.0) + s);
             }
@@ -77,7 +78,10 @@ impl Clause {
 /// Whether `doc` matches a `$text` whose argument is `arg`. `None` when the
 /// argument holds no index.
 pub fn matches(doc: &Document, arg: &Bson) -> Option<bool> {
-    Some(Clause::read(arg.as_document()?)?.score(doc).is_some())
+    let clause = Clause::read(arg.as_document()?)?;
+    let found = clause.query.matches(doc, &clause.spec).unwrap_or(false)
+        && clause.query.finds(doc, &clause.spec).unwrap_or(false);
+    Some(found)
 }
 
 #[cfg(test)]

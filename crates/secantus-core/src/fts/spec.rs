@@ -1,11 +1,12 @@
 //! A text index's specification, and the keys it gives a document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use bson::{Bson, Document};
 
 use super::language::Language;
-use super::tokenizer::{terms, Sensitivity};
+use super::tokenizer::{terms, Reading};
 
 /// The wildcard weight's name: every string of a document is indexed.
 pub const WILDCARD: &str = "$**";
@@ -222,11 +223,20 @@ impl TextSpec {
 
     /// The score of every term of `doc`.
     pub fn scores(&self, doc: &Document) -> Result<BTreeMap<String, f64>, KeyProblem> {
+        self.scores_of(doc, None)
+    }
+
+    /// The scores of the `wanted` terms `doc` has, of all of them for `None`.
+    pub(super) fn scores_of(
+        &self,
+        doc: &Document,
+        wanted: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, f64>, KeyProblem> {
         let mut leaves = Vec::new();
         self.walk(doc, "", self.default_language, &mut leaves)?;
         let mut scores = BTreeMap::new();
         for leaf in &leaves {
-            add_scores(leaf, &mut scores);
+            add_scores(leaf, wanted, &mut scores);
         }
         Ok(scores)
     }
@@ -271,35 +281,44 @@ fn plain_fields(doc: &Document, fields: &[String]) -> Result<Vec<Bson>, KeyProbl
         .collect()
 }
 
-/// How often a term stands in one string, and what each time adds.
-#[derive(Default)]
-struct Found {
-    count: f64,
-    /// 1 for the first, half as much for each one after.
-    frequency: f64,
-    next: f64,
-}
-
-/// Add one string's score for each of its terms: what its repetitions add
-/// up to, by its share of the string's terms, a tenth more when the string
+/// Add one string's score for each of its terms, or for the `wanted` ones:
+/// what its repetitions add up to (1 for the first, half as much for each one
+/// after), by its share of the string's terms, a tenth more when the string
 /// is the term and nothing else, times the field's weight.
-fn add_scores(leaf: &Leaf<'_>, scores: &mut BTreeMap<String, f64>) {
-    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+fn add_scores(
+    leaf: &Leaf<'_>,
+    wanted: Option<&BTreeSet<String>>,
+    scores: &mut BTreeMap<String, f64>,
+) {
+    let mut found: Vec<Rc<str>> = Vec::new();
     let mut total = 0u32;
-    for term in terms(leaf.text, leaf.language, Sensitivity::default()) {
-        let f = found.entry(term).or_default();
-        f.next = if f.count == 0.0 { 1.0 } else { f.next * 2.0 };
-        f.count += 1.0;
-        f.frequency += 1.0 / f.next;
+    terms(leaf.text, Reading::index(leaf.language), |term| {
         total += 1;
-    }
-    for (term, f) in found {
-        let share = 0.5 * f.count / f64::from(total) + 0.5;
-        let whole = if leaf.text.eq_ignore_ascii_case(&term) {
+        if wanted.is_none_or(|wanted| wanted.contains(&*term)) {
+            found.push(term);
+        }
+        true
+    });
+    found.sort_unstable();
+    for same in found.chunk_by(|a, b| a == b) {
+        let term = &*same[0];
+        let (mut frequency, mut next) = (0.0, 1.0);
+        for _ in same {
+            frequency += 1.0 / next;
+            next *= 2.0;
+        }
+        let share = 0.5 * same.len() as f64 / f64::from(total) + 0.5;
+        let whole = if leaf.text.eq_ignore_ascii_case(term) {
             1.0 + 0.1
         } else {
             1.0
         };
-        *scores.entry(term).or_insert(0.0) += leaf.weight * f.frequency * share * whole;
+        let score = leaf.weight * frequency * share * whole;
+        match scores.get_mut(term) {
+            Some(sum) => *sum += score,
+            None => {
+                scores.insert(term.to_string(), 0.0 + score);
+            }
+        }
     }
 }

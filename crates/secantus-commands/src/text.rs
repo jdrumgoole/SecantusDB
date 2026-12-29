@@ -5,6 +5,10 @@
 //! puts the index into it ([`bind`]). What reads the index is
 //! `explain::text`, along the access [`access`] makes of it.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+
 use bson::{doc, Bson, Document};
 
 use secantus_core::fts::{Clause, Language, INDEX_FIELD, SCORE_FIELD, TERM_FIELD};
@@ -477,7 +481,65 @@ pub(crate) fn score(
     if argument_in_or(filter) && !found_by_text(filter, doc, vars, collation) {
         return None;
     }
-    Clause::read(argument(filter)?)?.score(doc)
+    let argument = argument(filter)?;
+    known_score(argument, doc).or_else(|| Clause::read(argument)?.score(doc))
+}
+
+/// What a search found: its clause's argument, and the score of each document
+/// by a hash of its bytes, which alone decide it.
+struct Known {
+    argument: Document,
+    hash: RandomState,
+    scores: HashMap<(u64, u64), f64>,
+}
+
+thread_local! {
+    static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
+}
+
+impl Known {
+    fn key(&self, blob: &[u8]) -> (u64, u64) {
+        (
+            self.hash.hash_one((0u8, blob)),
+            self.hash.hash_one((1u8, blob)),
+        )
+    }
+}
+
+/// Keep the scores a search for `argument` gave the documents `found`, in
+/// place of the last search's: the index holds them, and [`score`] need not
+/// read the documents' words again.
+pub(crate) fn keep_scores<'a>(
+    argument: &Document,
+    found: impl ExactSizeIterator<Item = (&'a [u8], f64)>,
+) {
+    let mut known = Known {
+        argument: argument.clone(),
+        hash: RandomState::new(),
+        scores: HashMap::with_capacity(found.len()),
+    };
+    for (blob, score) in found {
+        let key = known.key(blob);
+        known.scores.insert(key, score);
+    }
+    KNOWN.set(Some(known));
+}
+
+fn known_score(argument: &Document, doc: &Document) -> Option<f64> {
+    KNOWN.with_borrow(|known| {
+        let known = known.as_ref().filter(|k| k.argument == *argument)?;
+        let blob = secantus_core::bsondoc::to_vec(doc).ok()?;
+        known.scores.get(&known.key(&blob)).copied()
+    })
+}
+
+/// The scores kept while a command runs, let go when it ends.
+pub(crate) struct ScoresScope;
+
+impl Drop for ScoresScope {
+    fn drop(&mut self) {
+        KNOWN.set(None);
+    }
 }
 
 /// Whether the `$text` stands inside an `$or`.
