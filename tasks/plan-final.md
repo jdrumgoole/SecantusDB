@@ -522,62 +522,6 @@ A line here is a finding one platform or server session cannot fix itself
   (`rust-storage (storage)`, run 51654537455 job 159668537763,
   2026-12-24, on PR #3954, which changes only the PostgreSQL server):
   "ended in the insert after 17 MB with WriteConflict".
-- MongoDB server, Linux CI (`mdb-binary (backlog)`, run 50587056796 job
-  156092552547, 2026-12-20, on PR #3872, which changes only the PostgreSQL
-  server; found by the Mac's PostgreSQL session): RM-711's regression test
-  `tests/backlog/test_rm_bucket_catalog.py::test_idle_buckets_expire_past_the_memory_threshold`
-  answered `fewer_buckets_than_opened: False` -- the catalog still held all
-  21 buckets past the memory threshold. The rerun (job 156102257466) passed,
-  so an expiry that depends on timing or on when the memory accounting
-  (RM-710) is read.
-- MongoDB server, Linux CI (`mdb-binary (live)`, found by the Mac's
-  PostgreSQL session on PRs that change only the PostgreSQL server): the
-  yield and interrupt-check counts `tests/mongod_live/` compares with
-  mongod 8.2 differ by one or two now and then, a different test each
-  time. Run 51599120774 job 159483200870 (2026-12-24, PR #3949):
-  `test_yield_iterations.py::test_a_cursor_over_more_than_one_buffer_of_groups_and_a_reading_tail_counts_its_pings[match_some-1000-1]`
-  counted 104 where mongod counted 106. Job 157399702751 (2026-12-22,
-  `pg-batch-ci`):
-  `test_an_id_upsert_pings_the_yield_policy_the_express_path_has_not[fam_in_one-3]`
-  25 against 23. Job 157624608433 (2026-12-22, `main`): an admission
-  count 0 against 1. Job 159520155450 (2026-12-24, PR #3951,
-  `mdb-binary (backlog)`): RM-355's
-  `test_rm_355_364.py::test_a_transactions_commit_counts_its_interrupt_checks[True]`
-  REGRESSED, 15 interrupt checks where mongod counted 17. Run 51895202340
-  job 160445647417 (2026-12-26, PR #3977):
-  `test_yield_iterations.py::test_a_retryable_find_and_modifys_image_write_pings_its_own_tracker[update_sorted-1]`
-  counted 187 interrupt checks where mongod counted 185. A rerun passes, so a count that depends on timing,
-  ours or mongod's. Run 51915417937 job 160510071555 (2026-12-26, PR #3979):
-  `test_yield_iterations.py::test_a_cursor_left_open_over_a_sub_pipeline_pings_as_each_part_is_asked_for`
-  counted 46 interrupt checks on the first command where mongod counted 47.
-  On the 12-core Mac too (2026-12-27, a three-worker targeted run of the
-  PostgreSQL session's RP-2063 branch): RM-355's
-  `test_rm_355_364.py::test_the_first_retryable_write_of_a_session_reads_its_history[insert]`
-  counted 27 interrupt checks where mongod 8.2.11 counted 26 -- the
-  reference's count moved, the one its parked journal flusher is meant to
-  pin (25 when the flusher ran free, CI run 49468422526). Three runs of it
-  alone passed.
-- MongoDB server, Linux CI (`mdb-binary (live)`, 2026-12-24; found by
-  the Mac's PostgreSQL session): `tests/mongod_live/test_yield_iterations.py`
-  counted one fewer yield or tracker ping than mongod, a different test
-  each run -- on `main` at 5b4852dad (run 51610016334,
-  `test_a_hash_join_pings_the_yield_policy_as_its_stages_do`, 28 against
-  29) and twice on PR #3951, which changes only the PostgreSQL server
-  (run 51620827773: `test_a_sub_pipeline_past_its_trial_or_first_load_pings_a_tracker_for_each`
-  365 against 366, then
-  `test_groups_read_through_a_cursor_stage_load_in_buffers` and one more,
-  12 against 13 and 157 against 158). Its third run passed. A count that
-  depends on timing, at the boundary of a yield interval.
-- MongoDB server, Linux CI (`mdb-binary (backlog)`, run 51768153782 job
-  160038926011, 2026-12-25, on PR #3961, which changes only the PostgreSQL
-  server; found by the Mac's PostgreSQL session): RM-216's regression test
-  `tests/backlog/test_rm_216_current_op_fields.py::test_a_running_writes_row_counts_its_yields_and_delinquency`
-  REGRESSED, `'delinquencyInfo' is not in list` -- a running update's
-  currentOp row with `numYields` but no `delinquencyInfo`, against
-  mongod 8.2.12; the traceback does not say whose row. Another PR's run of
-  the same job at the same time (51767977081) passed it, and the rerun
-  passed: a ticket held past the 50 ms delinquency interval or not, so a
-  shape that depends on timing.
 
 ## 7. Decisions (Joe, 2026-12-20)
 

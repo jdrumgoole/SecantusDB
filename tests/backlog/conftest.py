@@ -360,6 +360,18 @@ def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Ite
         stop_server(proc, timeout=120)
 
 
+#: mongod keeps a dropped table for `minSnapshotHistoryWindowInSeconds`
+#: (300), then removes it at a checkpoint, from a background thread. Each
+#: removal changes the collection catalog, and a lock-free reader that sees
+#: the catalog change between its two looks takes its snapshot again, which
+#: `~SnapshotAttempt` counts in `numYields` with no lock taken again. So a
+#: reference that had run for five minutes counted one or two yields too many
+#: now and then, in CI only (RM-10082; mongod 8.2.11, 2026-12-29: 183 of 974
+#: reads while 900 drops were removed, 0 of 974 with the removal paused). No
+#: test's mongod lives a day, so none removes a table under a test.
+KEEP_DROPPED_TABLES = "minSnapshotHistoryWindowInSeconds=86400"
+
+
 @pytest.fixture(scope="module")
 def mongod() -> Iterator[Any]:
     """A pymongo client to a throwaway mongod (the reference). Errors -- never
@@ -367,7 +379,7 @@ def mongod() -> Iterator[Any]:
     from tests.mongod_reference import MONGOD, _start_mongod, _stop_mongod
 
     assert MONGOD, "no mongod on PATH: the reference server is required"
-    proc, uri, dbpath = _start_mongod()
+    proc, uri, dbpath = _start_mongod(extra_args=("--setParameter", KEEP_DROPPED_TABLES))
     client = pymongo.MongoClient(uri, serverSelectionTimeoutMS=10_000)
     try:
         yield client
@@ -453,6 +465,11 @@ def _replica_set(*parameters: str, extra_args: tuple[str, ...] = ()) -> Iterator
                     "--setParameter",
                     f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
                 )
+            ),
+            *(
+                ()
+                if any(p.startswith("minSnapshotHistoryWindowInSeconds=") for p in parameters)
+                else ("--setParameter", KEEP_DROPPED_TABLES)
             ),
             *(arg for p in parameters for arg in ("--setParameter", p)),
             *extra_args,

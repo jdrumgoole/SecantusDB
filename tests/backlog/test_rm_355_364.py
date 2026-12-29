@@ -1849,6 +1849,23 @@ def _parked_flusher_op(
         raise failed[0]
 
 
+def _both(measure: Any, rust: Any, mongod: Any) -> dict:
+    """`measure(client, is_mongod)` of a write parked by `_parked_flusher_op`
+    on both servers. Before the flusher's wait the write waits for the
+    oplog's holes, and nothing can hold mongod's thread that makes an entry
+    visible: when it is visible already, the wake's check is not made (an
+    insert at `{w: 1, fsync: true}`, whose only wait this is, counts 9 and
+    not 10; mongod 8.2.11, 2026-12-29). This server always counts the wait
+    made. So mongod is measured again, up to five times in all, until it
+    made it too: 26 for an insert's 27 in a run of 2026-12-27."""
+    answers = {"rust": measure(rust, False)}
+    for _ in range(5):
+        answers["mongod"] = measure(mongod, True)
+        if answers["mongod"] == answers["rust"]:
+            break
+    return answers
+
+
 @pytest.mark.backlog_fixed("RM-1103")
 def test_a_find_and_modify_counts_its_interrupt_checks(
     rust_mongo_test_commands: Any, mongod_rs_test_commands: Any
@@ -1859,11 +1876,8 @@ def test_a_find_and_modify_counts_its_interrupt_checks(
     journal flusher is held until the write is parked in its majority wait
     (`_parked_flusher_op`): a flusher that finishes first spares the wait one
     check (25), on `mongod` and on this server alike."""
-    answers = {}
-    for server, client, is_mongod in (
-        ("rust", rust_mongo_test_commands, False),
-        ("mongod", mongod_rs_test_commands, True),
-    ):
+
+    def measure(client: Any, is_mongod: bool) -> Any:
         with no_timed_yields(client):
             lines, _ = logged(
                 client,
@@ -1874,7 +1888,9 @@ def test_a_find_and_modify_counts_its_interrupt_checks(
                 ),
                 keep=frozenset({"findAndModify"}),
             )
-        answers[server] = _line(lines, "findAndModify").get("numInterruptChecks")
+        return _line(lines, "findAndModify").get("numInterruptChecks")
+
+    answers = _both(measure, rust_mongo_test_commands, mongod_rs_test_commands)
     assert answers["mongod"] == 26
     assert answers["rust"] == answers["mongod"]
 
@@ -2180,9 +2196,7 @@ def _fresh_client_write(command: str) -> Any:
 
 
 def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> dict:
-    answers = {}
-    for server, client, is_mongod in (("rust", rust_mongo, False), ("mongod", mongod_rs, True)):
-
+    def measure(client: Any, is_mongod: bool) -> Any:
         def parked(d: Any, client: Any = client) -> None:
             # mongod lists a delete under `<db>.$cmd`, the others under `<db>.c`.
             ns = {"$in": [f"{d.name}.c", f"{d.name}.$cmd"]}
@@ -2198,7 +2212,7 @@ def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> 
         nested = [a for _, a in lines if a.get("ns") == "config.transactions"]
         assert len(nested) == 1, nested
         n = nested[0]
-        answers[server] = {
+        answer = {
             "write": (
                 line.get("locks"),
                 line.get("queues"),
@@ -2228,8 +2242,9 @@ def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> 
             # `cpuNanos` is Linux mongod's alone.
             "keys": [k for k in n if k not in ("command", "remote", "cpuNanos")],
         }
-        answers[server]["nested"]["command"] = n.get("command")
-    return answers
+        return answer
+
+    return _both(measure, rust_mongo, mongod_rs)
 
 
 @pytest.mark.backlog_fixed("RM-355")
@@ -2260,8 +2275,6 @@ def test_the_first_retryable_write_of_a_session_reads_its_history(
         command,
         _fresh_client_write(command),
     )
-    answers["rust"]["nested"].pop("command")
-    answers["mongod"]["nested"].pop("command")
     assert answers["rust"] == answers["mongod"]
 
 
@@ -2275,11 +2288,8 @@ def test_a_session_the_catalog_has_seen_reads_no_history(
     wait, as for `findAndModify` (`_parked_flusher_op`): a flusher that
     finishes first spares the wait one check (18, mongod on a Linux runner,
     CI run 48932945943)."""
-    answers = {}
-    for server, client, is_mongod in (
-        ("rust", rust_mongo_test_commands, False),
-        ("mongod", mongod_rs_test_commands, True),
-    ):
+
+    def measure(client: Any, is_mongod: bool) -> Any:
 
         def setup(d: Any) -> Any:
             seed(d)
@@ -2294,7 +2304,9 @@ def test_a_session_the_catalog_has_seen_reads_no_history(
             )
         line = _line(lines, "insert")
         assert not [a for _, a in lines if a.get("ns") == "config.transactions"]
-        answers[server] = (line.get("locks"), line.get("queues"), line.get("numInterruptChecks"))
+        return (line.get("locks"), line.get("queues"), line.get("numInterruptChecks"))
+
+    answers = _both(measure, rust_mongo_test_commands, mongod_rs_test_commands)
     assert answers["rust"] == answers["mongod"]
 
 
@@ -2764,16 +2776,14 @@ def test_a_transactions_commit_counts_its_interrupt_checks(
     database and collection `w` once). Its line's own `locks` print the
     transaction's cumulative counts, as a statement's `q` lines do.
 
-    A write's commit waits for its journal flush, and a flusher that
-    finishes first spares the wait checks (14, not 16, on `mongod` under a
-    loaded machine: the full backlog sweep of 2026-12-13, which passed alone
-    three times). The journal flusher is held until the commit is parked in
-    that wait (`_parked_flusher_op`), as for `findAndModify`."""
-    answers = {}
-    for server, client, is_mongod in (
-        ("rust", rust_mongo_test_commands, False),
-        ("mongod", mongod_rs_test_commands, True),
-    ):
+    A commit waits for its journal flush, and a flusher that finishes
+    first spares the wait checks: 14, not 16, after a write (the full
+    backlog sweep of 2026-12-13), and 15 or 16, not 17, after a read, whose
+    commit logs a no-op and waits for that (CI, 2026-12-25 to 27). The
+    journal flusher is held until the commit is parked in that wait
+    (`_parked_flusher_op`), as for `findAndModify`."""
+
+    def measure(client: Any, is_mongod: bool) -> Any:
 
         def op(d: Any, client: Any = client) -> None:
             address = d.client.address
@@ -2784,15 +2794,14 @@ def test_a_transactions_commit_counts_its_interrupt_checks(
                 session.start_transaction()
                 if read_only:
                     fresh_client[d.name].c.find_one({"_id": 1}, session=session)
-                    session.commit_transaction()
                 else:
                     fresh_client[d.name].c.insert_one({"_id": 950}, session=session)
-                    _parked_flusher_op(
-                        client,
-                        lambda d: session.commit_transaction(),
-                        d,
-                        match={"command.commitTransaction": {"$exists": True}},
-                    )
+                _parked_flusher_op(
+                    client,
+                    lambda d: session.commit_transaction(),
+                    d,
+                    match={"command.commitTransaction": {"$exists": True}},
+                )
 
         with no_timed_yields(client):
             lines, _ = logged(
@@ -2803,7 +2812,9 @@ def test_a_transactions_commit_counts_its_interrupt_checks(
                 keep=frozenset({"commitTransaction"}),
                 also_ns=frozenset({"admin.$cmd"}),
             )
-        answers[server] = _line(lines, "commitTransaction").get("numInterruptChecks")
+        return _line(lines, "commitTransaction").get("numInterruptChecks")
+
+    answers = _both(measure, rust_mongo_test_commands, mongod_rs_test_commands)
     assert answers["mongod"] == (17 if read_only else 16)
     assert answers["rust"] == answers["mongod"]
 

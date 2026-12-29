@@ -166,11 +166,15 @@ def _get_more_cursor(client: Any) -> tuple[list, list]:
     slow.seed(2, per_doc=1.0)
     first = slow.run({"find": "c", "filter": SLOW, "batchSize": 1})["cursor"]
     rows: list = []
+    over = threading.Event()
 
     def watch() -> None:
-        time.sleep(0.4)
-        rows.extend(
-            slow.run(
+        # Looked for as long as the operation runs, and the last row seen
+        # kept: one look 0.4 s in found none on a slow runner (CI,
+        # 2026-12-25), and an early one can be of an operation whose plan is
+        # not made yet.
+        while not over.is_set():
+            seen = slow.run(
                 {
                     "aggregate": 1,
                     "pipeline": [{"$currentOp": {}}, {"$match": {"op": "getmore"}}],
@@ -178,13 +182,16 @@ def _get_more_cursor(client: Any) -> tuple[list, list]:
                 },
                 db="admin",
             )["cursor"]["firstBatch"]
-        )
+            if seen:
+                rows[:] = seen
+            time.sleep(0.05)
 
     thread = threading.Thread(target=watch)
     thread.start()
     try:
         slow.run({"getMore": first["id"], "collection": "c"})
     finally:
+        over.set()
         thread.join()
     assert len(rows) == 1, rows
     return list(rows[0]["cursor"]), list(rows[0])
@@ -367,15 +374,21 @@ def _row_while_slow_update(client: Any) -> dict:
     thread = threading.Thread(target=lambda: slow.run(update))
     thread.start()
     try:
-        time.sleep(1.0)
-        rows = slow.run(
-            {
-                "aggregate": 1,
-                "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
-                "cursor": {},
-            },
-            db="admin",
-        )["cursor"]["firstBatch"]
+        # The row of its second yield or later, not of a moment: the first can
+        # come before any slow document, its ticket held for less than the
+        # interval, and then no `delinquencyInfo` is listed (CI, 2026-12-25).
+        # The second follows a document that took 0.4 s.
+        rows: list = []
+        while thread.is_alive() and not (rows and rows[0].get("numYields", 0) >= 2):
+            time.sleep(0.05)
+            rows = slow.run(
+                {
+                    "aggregate": 1,
+                    "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
+                    "cursor": {},
+                },
+                db="admin",
+            )["cursor"]["firstBatch"]
     finally:
         thread.join()
         client.admin.command("setParameter", 1, internalQueryExecYieldIterations=128)
@@ -402,9 +415,9 @@ def test_a_running_writes_row_counts_its_yields_and_delinquency(tmp_path: Any) -
     ):
         rows = [_row_while_slow_update(c) for c in (mongod_client, rust_client)]
     for row in rows:
-        assert row["numYields"] >= 1, row["numYields"]
+        assert row["numYields"] >= 2, row
         names = list(row)
-        assert names.index("numYields") + 1 == names.index("delinquencyInfo")
+        assert names.index("numYields") + 1 == names.index("delinquencyInfo"), row
         info = row["delinquencyInfo"]
         assert list(info) == [
             "totalDelinquentAcquisitions",

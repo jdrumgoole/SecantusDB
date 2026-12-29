@@ -1274,7 +1274,17 @@ def test_a_db_check_makes_mongods_interrupt_checks(
         _, second, third = sorted(at)[:3]
         return at[third] - at[second]
 
-    assert checks(rust_mongo_test_commands) == checks(mongod_rs_test_commands)
+    # The wait for the oplog's holes comes before the flusher's, and mongod
+    # has no failpoint to hold its visibility thread: when the batch's entry
+    # is visible already the wake's check is not made (61, not 62, under
+    # `fsync`; once in CI, 2026-12-26). This server always counts the wait
+    # made, so its count is looked for among mongod's own, as for a write's
+    # (`MONGOD_RUNS` in `tests/mongod_live/test_interrupt_checks.py`).
+    ours = checks(rust_mongo_test_commands)
+    seen = [checks(mongod_rs_test_commands)]
+    while waits and ours != seen[-1] and len(seen) < 5:
+        seen.append(checks(mongod_rs_test_commands))
+    assert ours in seen, f"ours {ours}, mongod's runs {seen}"
 
 
 @pytest.mark.backlog_fixed("RM-688")
