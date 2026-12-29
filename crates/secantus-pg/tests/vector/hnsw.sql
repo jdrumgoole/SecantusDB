@@ -41,7 +41,7 @@ select setting, min_val, max_val, boot_val, context, short_desc, extra_desc from
 analyze t;
 set enable_seqscan = off;
 explain (costs off) select id from t order by v <-> '[1,2,3]' limit 5;
-select id, (v <-> '[1,2,3]')::real from t order by v <-> '[1,2,3]' limit 5;
+select id, round((v <-> '[1,2,3]')::numeric, 6) from t order by v <-> '[1,2,3]' limit 5;
 select id from t order by '[1,2,3]' <-> v limit 5;
 select id from t order by v operator(public.<->) '[1,2,3]' limit 2 offset 3;
 explain (costs off) select id from t order by v <=> '[1,2,3]' limit 5;
@@ -119,6 +119,19 @@ insert into t values (1, 1, '[1,2,3,4]', null), (2, 2, null, null), (3, 3, '[4,3
 select id from t order by v <-> '[1,2,3,4]' limit 5;
 drop index tv2;
 explain (costs off) select id from t order by v <-> '[1,2,3,4]' limit 5;
+drop table t;
+create table t (id int, v vector(2));
+insert into t select i, array[i, i]::vector from generate_series(1, 300) i;
+create index tv on t using hnsw (v vector_l2_ops);
+begin;
+truncate t;
+insert into t values (1, '[1,1]'), (2, '[200,200]');
+select id from t order by v <-> '[100,100]' limit 5;
+rollback;
+select id from t order by v <-> '[100.1,100.1]' limit 3;
+truncate t;
+insert into t values (1, '[1,1]'), (2, '[200,200]');
+select id from t order by v <-> '[100,100]' limit 5;
 -- The extension under a schema of its own.
 create schema s;
 create table u (v vector(2));

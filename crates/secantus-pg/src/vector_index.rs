@@ -60,7 +60,6 @@ pub(crate) struct NearestScan {
     oid: i64,
     query: Vec<u8>,
     dimensions: usize,
-    ef_search: usize,
     /// The index's predicate implies the WHERE, which no row is tested by.
     implied: bool,
     /// The scan's estimate, and its width where the table's is modelled.
@@ -249,6 +248,36 @@ impl PgHandler {
         self.nearest_scan_for(sel, &Self::nearest_order(sel)?)
     }
 
+    /// Does an index answer `sel`? The scan is kept for
+    /// [`Self::chosen_nearest`], which reads it next.
+    pub(crate) fn choose_nearest(&self, sel: &Select) -> bool {
+        let chosen = self.nearest_scan(sel);
+        let answers = chosen.is_some();
+        *self
+            .nearest_choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = chosen.map(|scan| (sel.clone(), scan));
+        answers
+    }
+
+    /// [`Self::nearest_scan`], or the one just chosen for the same query.
+    pub(crate) fn chosen_nearest(&self, sel: &Select) -> Option<NearestScan> {
+        let kept = self
+            .nearest_choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let kept = kept.filter(|(of, scan)| {
+            of == sel
+                && self
+                    .storage
+                    .list_indexes_shared(self.db(), &sel.table)
+                    .is_ok_and(|all| all.iter().any(|ix| ix.get_i64("sqlOid") == Ok(scan.oid)))
+        });
+        kept.map(|(_, scan)| scan)
+            .or_else(|| self.nearest_scan(sel))
+    }
+
     /// The distance `sel` orders its rows by, and nothing else, where an
     /// index could answer it.
     fn nearest_order(sel: &Select) -> Option<NearestOrder> {
@@ -330,10 +359,6 @@ impl PgHandler {
                 .query
                 .clone()
                 .unwrap_or_else(|| vec![0; ix.dimensions * 4]),
-            ef_search: self
-                .setting_value("hnsw.ef_search")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_EF_SEARCH),
             estimate: Some(estimate),
         })
     }
@@ -542,6 +567,10 @@ impl PgHandler {
         scan: &NearestScan,
         mut each: impl FnMut(&[u8]) -> PgWireResult<bool>,
     ) -> PgWireResult<()> {
+        let ef_search = self
+            .setting_value("hnsw.ef_search")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_EF_SEARCH);
         let given = scan.query.len() / 4;
         if given != scan.dimensions {
             // The first distance refuses it; an empty index takes none.
@@ -568,7 +597,7 @@ impl PgHandler {
                 &sel.table,
                 &scan.index,
                 &scan.query,
-                scan.ef_search,
+                ef_search,
                 &mut |row| {
                     each(row).unwrap_or_else(|e| {
                         failed = Some(e);
@@ -944,6 +973,34 @@ impl PgHandler {
         .map_err(|e| Self::err(&e))
     }
 
+    /// [`Self::check_shape`] of an index to be built again: its column may
+    /// have lost its dimensions since.
+    fn check_rebuild(def: &TableDef, index: &VectorIndex) -> PgWireResult<()> {
+        let column = def.columns.iter().find(|c| c.field() == index.field);
+        column.map_or(Ok(()), |c| Self::check_shape(index, c.typmod))
+    }
+
+    /// Empty `table` with `delete`, its vector indexes made anew: they would
+    /// keep an entry for every row until a VACUUM.
+    pub(crate) fn emptying_vectors(
+        &self,
+        table: &str,
+        delete: impl FnOnce() -> PgWireResult<()>,
+    ) -> PgWireResult<()> {
+        let vectors = self.vector_indexes(table);
+        let Some(def) = self.lookup(table).filter(|_| !vectors.is_empty()) else {
+            return delete();
+        };
+        for (_, index) in &vectors {
+            Self::check_rebuild(&def, index)?;
+        }
+        self.atomically(|| {
+            let taken = self.take_vector_indexes(table, None)?;
+            delete()?;
+            self.put_back_vector_indexes(&def, taken, None)
+        })
+    }
+
     /// REINDEX of `table`'s vector indexes, or of `index` alone.
     pub(crate) fn reindex_vectors(&self, table: &str, index: Option<&str>) -> PgWireResult<()> {
         let Some(def) = self.lookup(table) else {
@@ -960,13 +1017,8 @@ impl PgHandler {
             .collect::<Vec<_>>();
         for ix in vectors {
             let (name, key_spec, options) = Self::creation_parts(&ix);
-            // The column may have lost its dimensions since.
-            let column = def
-                .columns
-                .iter()
-                .find(|c| key_spec.contains_key(c.field()));
-            if let Some((index, column)) = VectorIndex::parse(&key_spec, &options).zip(column) {
-                Self::check_shape(&index, column.typmod)?;
+            if let Some(index) = VectorIndex::parse(&key_spec, &options) {
+                Self::check_rebuild(&def, &index)?;
             }
             self.atomically(|| {
                 self.storage
