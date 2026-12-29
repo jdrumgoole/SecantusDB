@@ -50,7 +50,7 @@ def test_a_deletion_nobody_waits_for_is_finished(start, monkeypatch):
     wait_for(lambda: gateway.state(made) == "deleting")
     asking.close()
     wait_for(lambda: gateway.ask("GET", path).status == 404, 10)
-    assert [p.name for p in (gateway.home / "store").iterdir() if (p / "seg").exists()] == []
+    assert not (gateway.home / "store" / made["id"]).exists()
 
 
 def test_listing_in_pages(gateway):
