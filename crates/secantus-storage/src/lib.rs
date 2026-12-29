@@ -3252,7 +3252,7 @@ impl UniqueConflict {
                 _ => format!("{k}: {}", shell_value(v)),
             })
             .collect();
-        let collation = secantus_core::query::bson_value_repr(&Bson::Document(collation.clone()));
+        let collation = secantus_core::query::bson_object_repr(collation);
         if self.clustered {
             return format!(
                 "E11000 duplicate key error collection: {} collation: {collation} dup key: \
@@ -4072,6 +4072,7 @@ fn direction_of(v: &Bson) -> Option<i32> {
         Bson::Int32(i) => Some(*i),
         Bson::Int64(i) => Some(*i as i32),
         Bson::Double(d) => Some(*d as i32),
+        Bson::Decimal128(d) => d.to_string().parse::<f64>().ok().map(|d| d as i32),
         _ => None,
     }
 }
@@ -4542,7 +4543,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
 fn no_geo_keys(doc: &Document, why: &str) -> String {
     format!(
         "Can't extract geo keys: {}  {why}",
-        secantus_core::query::bson_value_repr(&Bson::Document(doc.clone()))
+        secantus_core::query::bson_object_repr(doc)
     )
 }
 
@@ -4550,7 +4551,7 @@ fn named(why: String, names: bool, doc: &Document) -> String {
     if names {
         format!(
             "{why} :: caused by :: {}",
-            secantus_core::query::bson_value_repr(&Bson::Document(doc.clone()))
+            secantus_core::query::bson_object_repr(doc)
         )
     } else {
         why
@@ -24892,6 +24893,7 @@ impl Storage {
                     // where it is inserted, which answers 54 for an array.
                     if let Some(problem) = unstorable_pipeline_id(new.get("_id")) {
                         if upserting {
+                            check_made_depth(&new)?;
                             return Ok(new);
                         }
                         return Err(problem);
@@ -24917,6 +24919,7 @@ impl Storage {
                         Some(_) => {}
                     }
                 }
+                check_made_depth(&new)?;
                 Ok(new)
             },
         )
@@ -31125,6 +31128,15 @@ fn dollar_field_in(value: &Bson, path: &str) -> Option<(String, String)> {
             .find_map(|(i, v)| dollar_field_in(v, &format!("{path}.{i}"))),
         _ => None,
     }
+}
+
+/// Refuse a document an update pipeline made too deep: to be BSON at all,
+/// which mongod finds as it reads the pipeline's result, then to be stored.
+fn check_made_depth(new: &Document) -> Result<()> {
+    if secantus_core::depth::exceeds(new, secantus_core::depth::MAX_BSON) {
+        return Err(query_fault(secantus_core::depth::not_bson()));
+    }
+    secantus_core::update::check_stored_depth(new).map_err(query_fault)
 }
 
 /// Whether an upsert's query holds `$expr` anywhere the parser reads it:

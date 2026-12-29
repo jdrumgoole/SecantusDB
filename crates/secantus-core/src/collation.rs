@@ -261,7 +261,7 @@ fn read_fields(d: &Document, ctx: Context<'_>) -> Result<Fields, SpecError> {
 /// the IDL's defaults filled in and `backwards` / `version` only when given.
 fn printed(d: &Document, f: &Fields, ctx: Context<'_>) -> String {
     if !ctx.print_defaults {
-        return crate::query::bson_value_repr(&Bson::Document(d.clone()));
+        return crate::query::bson_object_repr(d);
     }
     let mut out = Document::new();
     out.insert("locale", f.locale.clone().unwrap_or_default());
@@ -291,7 +291,7 @@ fn printed(d: &Document, f: &Fields, ctx: Context<'_>) -> String {
     if let Some(v) = &f.version {
         out.insert("version", v.clone());
     }
-    crate::query::bson_value_repr(&Bson::Document(out))
+    crate::query::bson_object_repr(&out)
 }
 
 fn on_off(b: bool) -> i32 {

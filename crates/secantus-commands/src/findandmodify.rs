@@ -884,6 +884,9 @@ fn pipeline_update_problem(stages: &[Bson], db: &str) -> Option<CommandError> {
             ));
         }
     }
+    if let Err(e) = crate::pipeline_limits::check(stages) {
+        return Some(e);
+    }
     if let Some((code, errmsg)) = argtypes::stage_spec_error(stages) {
         return Some(CommandError::new(
             code,

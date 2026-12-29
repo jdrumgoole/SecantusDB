@@ -33,7 +33,7 @@ mod json_schema;
 pub(crate) mod multi_planner;
 mod node;
 pub(crate) mod order;
-mod parsed;
+pub(crate) mod parsed;
 mod plan;
 pub(crate) mod plan_cache;
 mod sbe;

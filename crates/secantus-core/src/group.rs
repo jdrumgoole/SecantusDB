@@ -2407,6 +2407,12 @@ fn parse_accumulator<'a>(field: &'a str, spec: &'a Bson) -> R<Compiled<'a>> {
     Ok(Compiled { field, op, arg })
 }
 
+/// What parsing one output field of a `$group` refuses.
+pub fn accumulator_refusal(field: &str, spec: &Bson) -> Option<(i32, String)> {
+    let refused = parse_accumulator(field, spec).err()?;
+    refused.as_mongo().map(|(code, m)| (code, m.to_string()))
+}
+
 /// mongod's optimizer rewrites a `$group`'s `$firstN` / `$lastN` whose `n` is
 /// 1 into `$first` / `$last`, and that one reads a literal array as an
 /// argument list: 40237 under "Failed to optimize pipeline" (measured 8.2.11,

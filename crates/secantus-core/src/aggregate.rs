@@ -780,7 +780,78 @@ pub fn carry_stores(stores: Option<Vec<docstore::Stored>>) {
     CARRIED_STORES.with(|c| *c.borrow_mut() = stores);
 }
 
+/// mongod's message (5984700) for a path of as many components as a
+/// `FieldPath` may have, where a stage writes or walks a document by it.
+pub const PATH_LIMIT: &str = "Field path exceeds path length limit";
+
+/// Whether `path` is as long as a `FieldPath` may be, which mongod parses and
+/// then cannot follow.
+pub fn at_path_limit(path: &str) -> bool {
+    crate::expr_parse::longer_than(path, crate::depth::MAX_BSON - 1)
+}
+
+fn partition_at_path_limit(spec: &Bson) -> bool {
+    spec.as_document()
+        .and_then(|s| s.get_array("partitionByFields").ok())
+        .is_some_and(|by| by.iter().filter_map(Bson::as_str).any(at_path_limit))
+}
+
+/// What mongod refuses about the paths of a stage as it handles its first
+/// document (measured 8.2.11, 2026-12-28).
+pub fn run_path_refusal(name: &str, spec: &Bson) -> Option<Fallback> {
+    let named = |field: &str| spec.as_document()?.get_str(field).ok();
+    let at_limit = |field: &str| named(field).is_some_and(at_path_limit);
+    let refused = match name {
+        "$unwind" => {
+            spec.as_str().is_some_and(at_path_limit)
+                || at_limit("path")
+                || at_limit("includeArrayIndex")
+        }
+        "$densify" => at_limit("field") || partition_at_path_limit(spec),
+        "$graphLookup" => {
+            // Each step of the walk is a filter on the field.
+            if named("connectToField").is_some_and(query::is_too_long_a_path) {
+                return Some(
+                    Fallback::mongo(5_729_100, crate::expr_parse::FIELD_PATH_TOO_LONG)
+                        .with_folded(false),
+                );
+            }
+            at_limit("as")
+        }
+        "$geoNear" => at_limit("distanceField") || at_limit("includeLocs"),
+        _ => false,
+    };
+    refused.then(|| Fallback::mongo(5_984_700, PATH_LIMIT).with_folded(false))
+}
+
+/// Run one stage, and refuse documents it nested too deep to walk.
 fn apply_stage(
+    name: &str,
+    spec: &Bson,
+    docs: Vec<Document>,
+    vars: &Vars,
+    coll: Option<&Collation>,
+) -> R<Vec<Document>> {
+    // `$densify` makes its partitions' paths before it reads a document.
+    if !docs.is_empty() || name == "$densify" {
+        if let Some(refused) = run_path_refusal(name, spec) {
+            if !docs.is_empty() || partition_at_path_limit(spec) {
+                return Err(refused);
+            }
+        }
+    }
+    let out = run_stage(name, spec, docs, vars, coll)?;
+    // The others hand on what they were given.
+    if !matches!(
+        name,
+        "$match" | "$limit" | "$skip" | "$count" | "$unset" | "$sort" | "$unwind"
+    ) {
+        crate::depth::check_stage(&out)?;
+    }
+    Ok(out)
+}
+
+fn run_stage(
     name: &str,
     spec: &Bson,
     mut docs: Vec<Document>,
@@ -803,6 +874,7 @@ fn apply_stage(
             let mut out = Vec::new();
             for d in docs {
                 deadline::check()?;
+                crate::depth::check_matched(&d, q)?;
                 if query::matches(&d, q, vars, coll).map_err(parse_error)? {
                     out.push(d);
                 }
@@ -3282,6 +3354,27 @@ fn unwind_spec(spec: &Bson) -> R<(String, bool, Option<String>)> {
     })
 }
 
+/// Set the dotted `path` as `$unwind` sets its index: a parent that is not a
+/// document, an array included, is replaced by one (measured 8.2.11,
+/// 2026-12-28).
+fn set_nested(doc: &mut Document, path: &str, value: Bson) {
+    let mut at = doc;
+    let mut names = path.split('.').peekable();
+    while let Some(name) = names.next() {
+        if names.peek().is_none() {
+            at.insert(name, value);
+            return;
+        }
+        if !matches!(at.get(name), Some(Bson::Document(_))) {
+            at.insert(name, Document::new());
+        }
+        let Some(Bson::Document(inner)) = at.get_mut(name) else {
+            return;
+        };
+        at = inner;
+    }
+}
+
 fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
     let (path, preserve_null, include_index) = unwind_spec(spec)?;
     let mut out: Vec<Document> = Vec::new();
@@ -3293,7 +3386,7 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
                         let mut new = doc.clone();
                         paths::unset_path(&mut new, &path);
                         if let Some(idx) = &include_index {
-                            new.insert(idx.clone(), Bson::Null);
+                            set_nested(&mut new, idx, Bson::Null);
                         }
                         out.push(new);
                     }
@@ -3306,7 +3399,7 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
                     let mut new = doc.clone();
                     paths::set_path(&mut new, &path, elem.clone()).map_err(|_| Fallback::Defer)?;
                     if let Some(idx) = &include_index {
-                        new.insert(idx.clone(), int_to_bson(i as i128).ok_or(Fallback::Defer)?);
+                        set_nested(&mut new, idx, Bson::Int64(i as i64));
                     }
                     out.push(new);
                 }
@@ -3315,7 +3408,7 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
                 if preserve_null {
                     let mut new = doc.clone();
                     if let Some(idx) = &include_index {
-                        new.insert(idx.clone(), Bson::Null);
+                        set_nested(&mut new, idx, Bson::Null);
                     }
                     out.push(new);
                 }
@@ -3323,7 +3416,7 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
             Some(_) => {
                 let mut new = doc.clone();
                 if let Some(idx) = &include_index {
-                    new.insert(idx.clone(), Bson::Null);
+                    set_nested(&mut new, idx, Bson::Null);
                 }
                 out.push(new);
             }
@@ -3402,14 +3495,12 @@ fn add_fields_one(mut doc: Document, spec: &Document, vars: &Vars) -> R<Document
     add_fields_collect(spec, "", &doc, vars, &mut computed)?;
     for (path, v) in computed {
         // A MISSING value (e.g. a `$getField` on an absent field): mongod omits
-        // the field. Unset any existing value at the path rather than writing
-        // one. A real `undefined` is a value, and is written (RM-635).
-        let expressions::Field::Value(v) = v else {
-            paths::unset_path(&mut doc, &path);
-            continue;
-        };
+        // the field, but makes the documents its path goes through
+        // (`{$set: {"a.b": "$none"}}` leaves `a: {}`, in place of a scalar
+        // too; measured 8.2.11, 2026-12-28). A real `undefined` is a value,
+        // and is written (RM-635).
         let parts: Vec<&str> = path.split('.').collect();
-        add_field_at(&mut doc, &parts, &v);
+        add_field_at(&mut doc, &parts, v.as_value());
     }
     Ok(doc)
 }
@@ -3454,12 +3545,19 @@ fn add_fields_collect(
 /// field; and anything else on the way is replaced by a document that can hold
 /// it. So over `{a: 5, arr: [1, 2]}`, `a.b` makes `a: {b: ..}` and `arr.0`
 /// makes `arr: [{0: ..}, {0: ..}]` (measured 8.2.11, 2026-10-12).
-fn add_field_at(doc: &mut Document, parts: &[&str], value: &Bson) {
+pub(crate) fn add_field_at(doc: &mut Document, parts: &[&str], value: Option<&Bson>) {
     let Some((head, rest)) = parts.split_first() else {
         return;
     };
     if rest.is_empty() {
-        doc.insert(*head, value.clone());
+        match value {
+            Some(value) => {
+                doc.insert(*head, value.clone());
+            }
+            None => {
+                doc.remove(*head);
+            }
+        }
         return;
     }
     let child = doc
@@ -3468,7 +3566,7 @@ fn add_field_at(doc: &mut Document, parts: &[&str], value: &Bson) {
     add_field_into(child, rest, value);
 }
 
-fn add_field_into(holder: &mut Bson, rest: &[&str], value: &Bson) {
+fn add_field_into(holder: &mut Bson, rest: &[&str], value: Option<&Bson>) {
     match holder {
         Bson::Document(d) => add_field_at(d, rest, value),
         Bson::Array(items) => {
@@ -3977,13 +4075,14 @@ fn project_one(doc: &Document, spec: &Document, vars: &Vars) -> R<Document> {
                 result.insert(k, v);
             }
         }
+        let paths: Vec<&str> = computed.iter().map(|(path, _)| *path).collect();
+        crate::projection::open_parents(&mut result, doc, &inclusions, &paths);
         for (key, expr) in computed {
             // MISSING (e.g. `$getField` on an absent field): mongod omits the
             // field rather than emitting null. A real `undefined` is written.
-            let expressions::Field::Value(v) = expressions::evaluate_field(doc, expr, vars)? else {
-                continue;
-            };
-            paths::set_path(&mut result, key, v).map_err(|_| Fallback::Defer)?;
+            let v = expressions::evaluate_field(doc, expr, vars)?;
+            let parts: Vec<&str> = key.split('.').collect();
+            add_field_at(&mut result, &parts, v.as_value());
         }
         return Ok(result);
     }
@@ -4006,6 +4105,46 @@ fn project_one(doc: &Document, spec: &Document, vars: &Vars) -> R<Document> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_computed_field_nests_as_the_document_does() {
+        // Measured 8.2.11, 2026-12-28.
+        use bson::doc;
+        let d = doc! {"s": 1, "r": [1, {"z": 1}], "rr": [[1, {"x": 2}], []], "e": []};
+        let project = |spec: Document| project_one(&d, &spec, &Vars::new()).unwrap();
+        let add = |spec: Document| add_fields_one(d.clone(), &spec, &Vars::new()).unwrap();
+        for (spec, want) in [
+            (doc! {"a.b": "$none"}, doc! {"a": {}}),
+            (doc! {"s.b": "$none"}, doc! {"s": {}}),
+            (doc! {"r.b": "$none"}, doc! {"r": [{}, {}]}),
+            (doc! {"r.b": "$s"}, doc! {"r": [{"b": 1}, {"b": 1}]}),
+            (doc! {"rr.b": "$s"}, doc! {"rr": [[{"b": 1}, {"b": 1}], []]}),
+            (doc! {"e.b": "$s"}, doc! {"e": []}),
+            (
+                doc! {"r": {"b": "$s", "z": 1}},
+                doc! {"r": [{"b": 1}, {"z": 1, "b": 1}]},
+            ),
+            // In the document's order, not the projection's.
+            (
+                doc! {"e": 1, "r.q": "$s"},
+                doc! {"r": [{"q": 1}, {"q": 1}], "e": []},
+            ),
+        ] {
+            assert_eq!(project(spec.clone()), want, "{spec}");
+            let find = crate::projection::apply_projection(&d, &spec, None).unwrap();
+            assert_eq!(find, want, "find {spec}");
+        }
+        assert_eq!(
+            add(doc! {"a.b.c": "$none"}).get("a"),
+            Some(&bson::bson!({"b": {}}))
+        );
+        assert_eq!(add(doc! {"s.b": "$none"}).get("s"), Some(&bson::bson!({})));
+        assert_eq!(
+            add(doc! {"r.z": "$none"}).get("r"),
+            Some(&bson::bson!([{}, {}]))
+        );
+        assert_eq!(add(doc! {"z": "$none"}), d);
+    }
     use bson::doc;
 
     fn run(docs: Vec<Document>, pipeline: Vec<Bson>) -> Vec<Document> {
@@ -4512,7 +4651,7 @@ mod tests {
                 vec![doc! {"_id": 1, "t": [9]}],
                 vec![bson::bson!({"$unwind": {"path": "$t", "includeArrayIndex": "i"}})]
             ),
-            vec![doc! {"_id": 1, "t": 9, "i": 0i32}]
+            vec![doc! {"_id": 1, "t": 9, "i": 0i64}]
         );
     }
 }

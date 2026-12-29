@@ -548,7 +548,11 @@ fn non_negative_long(kw: &str, v: &Bson) -> Result<i64, Fallback> {
                 format!("Cannot represent as a 64-bit integer: {}", elt_repr(kw, v)),
             )
         })?,
-        _ => return Err(err(9, format!("Expected a number in: {}", elt_repr(kw, v)))),
+        _ => {
+            return Err(crate::depth::quoting(v, 9, || {
+                format!("Expected a number in: {}", elt_repr(kw, v))
+            }))
+        }
     };
     if n < 0 {
         return Err(err(

@@ -1266,6 +1266,11 @@ fn bind_listeners(addr: &str) -> io::Result<(Vec<TcpListener>, Vec<String>)> {
     Ok((listeners, skipped))
 }
 
+/// A connection thread's stack: room for a document of
+/// `secantus_core::depth::MAX_BUILT` levels in a debug build. Only what a
+/// connection touches is ever resident.
+const CONNECTION_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// How often a periodic job wakes to look at the stop flag and its period.
 const JOB_POLL: Duration = Duration::from_millis(20);
 
@@ -1491,29 +1496,36 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
                     // Detached: the thread exits on EOF or when the stop flag is set
                     // (its blocking reads use READ_POLL timeouts). `stop` waits on the
                     // count, not a JoinHandle.
-                    thread::spawn(move || {
-                        let guard = ConnGuard::new(active);
-                        // mongod's connection-establishment rate limiter: a
-                        // connection over the rate waits its turn or is closed
-                        // unanswered (`ServerParams::admit_connection`); one
-                        // whose client goes while it waits is let go.
-                        if !conn_shared
-                            .server_params
-                            .admit_connection(stream.peer_ip(), &mut || {
-                                client_disconnected(&stream)
-                            })
-                        {
-                            refuse_unanswered(stream);
-                            drop(conn_shared);
+                    let spawned = thread::Builder::new()
+                        .stack_size(CONNECTION_STACK_BYTES)
+                        .spawn(move || {
+                            let guard = ConnGuard::new(active);
+                            // mongod's connection-establishment rate limiter: a
+                            // connection over the rate waits its turn or is closed
+                            // unanswered (`ServerParams::admit_connection`); one
+                            // whose client goes while it waits is let go.
+                            if !conn_shared
+                                .server_params
+                                .admit_connection(stream.peer_ip(), &mut || {
+                                    client_disconnected(&stream)
+                                })
+                            {
+                                refuse_unanswered(stream);
+                                drop(conn_shared);
+                                drop(guard);
+                                return;
+                            }
+                            let _ = handle_connection(stream, conn_shared);
+                            // `conn_shared` (and every per-request storage clone) is now
+                            // dropped; only then decrement, so a zero count guarantees no
+                            // connection thread still references storage.
                             drop(guard);
-                            return;
-                        }
-                        let _ = handle_connection(stream, conn_shared);
-                        // `conn_shared` (and every per-request storage clone) is now
-                        // dropped; only then decrement, so a zero count guarantees no
-                        // connection thread still references storage.
-                        drop(guard);
-                    });
+                        });
+                    // The closure, and so the connection and its count, went
+                    // with the failed spawn: mongod closes one too.
+                    if let Err(e) = spawned {
+                        eprintln!("secantusd-mdb: cannot start a connection thread: {e}");
+                    }
                 }
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -1709,6 +1721,8 @@ fn serve<S: Read + Write>(
             request_id: header.request_id,
             compressor: None,
             checksum: false,
+            op_query: false,
+            no_reply: false,
         };
         let _inflated_budget;
         let (header, body) = if header.op_code == OP_COMPRESSED {
@@ -1745,7 +1759,11 @@ fn serve<S: Read + Write>(
                 return Ok(());
             }
             req.checksum = body.first().is_some_and(|f| f & 1 != 0);
+            req.no_reply = body
+                .first()
+                .is_some_and(|f| u32::from(*f) & OP_MSG_FLAG_MORE_TO_COME != 0);
         }
+        req.op_query = header.op_code == secantus_wire::OP_QUERY;
         match secantus_wire::parse_body(header.op_code, &body) {
             Ok(Op::Msg(msg)) => {
                 let more_to_come = msg.flags & OP_MSG_FLAG_MORE_TO_COME != 0;
@@ -2310,6 +2328,10 @@ struct Inbound {
     compressor: Option<Compressor>,
     /// The request carried an `OP_MSG` checksum, so the reply does too.
     checksum: bool,
+    /// The request was an `OP_QUERY`, answered with an `OP_REPLY`.
+    op_query: bool,
+    /// The request asked for no reply (`moreToCome`), a refusal included.
+    no_reply: bool,
 }
 
 /// Write one reply frame, compressed when the request was.
@@ -2683,8 +2705,9 @@ fn write_op_reply_flags<S: Write>(
     send_frame(stream, req, shared, &frame)
 }
 
-/// Reply to a malformed-body request with `{ok:0, code:2 BadValue}` so the
-/// connection survives (`server.py`'s `MalformedBodyError` path). The errmsg
+/// Refuse a request whose BSON cannot be read, keeping the connection: a
+/// document that is malformed or nested past mongod's limit as mongod does,
+/// anything else with `{ok:0, code:2 BadValue}` (`server.py`'s `MalformedBodyError` path). The errmsg
 /// carries "invalid BSON" to match what `tests/test_wire_malformed.py` asserts.
 fn send_bad_value<S: Write>(
     stream: &mut S,
@@ -2692,13 +2715,56 @@ fn send_bad_value<S: Write>(
     shared: &Arc<Shared>,
     err: &WireError,
 ) -> io::Result<()> {
-    let reply = doc! {
-        "ok": 0.0,
-        "errmsg": format!("invalid BSON in body: {err}"),
-        "code": 2,
-        "codeName": "BadValue",
+    // mongod says nothing to a request that asked for no reply; an answer
+    // would be read as the next request's.
+    if req.no_reply {
+        return Ok(());
+    }
+    let (code, name, message) = match err {
+        WireError::TooDeep(deep) => {
+            let id = printed_id(deep.id.as_deref());
+            (15, "Overflow", deep.message(id.as_deref()))
+        }
+        WireError::Malformed(fault) => {
+            let id = printed_id(fault.id.as_deref());
+            (22, "InvalidBSON", fault.message(id.as_deref()))
+        }
+        _ => (2, "BadValue", format!("invalid BSON in body: {err}")),
     };
-    write_op_msg(stream, req, shared, &reply, None)
+    // An `OP_QUERY` is answered in kind, whatever is wrong with it.
+    if req.op_query {
+        let refused = doc! {
+            "ok": 0.0,
+            "errmsg": format!("Client Error: bad object in message: {message}"),
+            "code": 22,
+            "codeName": "InvalidBSON",
+        };
+        return write_op_reply(stream, req, shared, &refused);
+    }
+    let refused = doc! {
+        "ok": 0.0,
+        "errmsg": message,
+        "code": code,
+        "codeName": name,
+    };
+    write_op_msg(stream, req, shared, &refused, None)
+}
+
+/// The `_id` of a document mongod refuses to read, printed as it prints a
+/// value (a UUID by name). `only`: a document of that one field.
+fn printed_id(only: Option<&[u8]>) -> Option<String> {
+    let id = only
+        .and_then(|one| secantus_commands::bsondoc::from_bytes(one).ok())
+        .and_then(|d| d.get("_id").cloned())
+        .map(|id| match &id {
+            Bson::Binary(b) if b.subtype == bson::spec::BinarySubtype::Uuid => match b.to_uuid() {
+                Ok(uuid) => format!("UUID(\"{uuid}\")"),
+                Err(_) => secantus_commands::bson_value_repr(&id),
+            },
+            _ => secantus_commands::bson_value_repr(&id),
+        });
+    // mongod escapes the value it prints.
+    id.map(|id| id.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Whether a failed read on a connection socket is only the poll ending

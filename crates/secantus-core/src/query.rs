@@ -1421,6 +1421,15 @@ fn refused(tried: R) -> Result<(), Fallback> {
     }
 }
 
+/// The most components a filter's path may have: mongod's limit on the depth
+/// of a stored document.
+const MAX_MATCH_PATH_LENGTH: usize = 180;
+
+/// Whether a filter refuses `path` for its length.
+pub fn is_too_long_a_path(path: &str) -> bool {
+    crate::expr_parse::longer_than(path, MAX_MATCH_PATH_LENGTH)
+}
+
 /// [`parse_refusal_with`], as the fault itself.
 pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback> {
     for (key, cond) in filter {
@@ -1439,6 +1448,14 @@ pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback>
             "$where" | "$text" | "$comment" => {}
             k if k.starts_with('$') => {
                 refused(match_clause(&Document::new(), k, cond, &Vars::new(), None))?;
+            }
+            // mongod reads the path before the condition on it (measured
+            // 8.2.11, 2026-12-28).
+            k if is_too_long_a_path(k) => {
+                return Err(Fallback::mongo(
+                    5_729_100,
+                    crate::expr_parse::FIELD_PATH_TOO_LONG,
+                ));
             }
             _ => match internal_expr_split(cond) {
                 Some((_, Some(rest))) => condition_parses(&rest, key)?,
@@ -2019,6 +2036,18 @@ fn matches_type(v: &Bson, spec: &Bson) -> bool {
 /// prints `new Date(<millis>)`. Probed across every BSON type against 8.2.11
 /// (2026-09-01); mirrors `secantus.bsontypes.bson_value_repr`.
 pub fn bson_value_repr(v: &Bson) -> String {
+    repr_at(v, 1)
+}
+
+/// [`bson_value_repr`] for a document that is itself what the message quotes,
+/// not the value of a field: one level more of it is printed.
+pub fn bson_object_repr(d: &Document) -> String {
+    repr_at(&Bson::Document(d.clone()), 0)
+}
+
+/// [`bson_value_repr`] for a value `level` containers down. mongod prints
+/// what is over 100 down as `{ ... }` (measured 8.2.11, 2026-12-28).
+fn repr_at(v: &Bson, level: usize) -> String {
     // A string that is not UTF-8 prints escaped (`bsondoc::escape_key`); a
     // reply's error message carries those bytes back out, as mongod quotes
     // them (RM-222).
@@ -2055,21 +2084,28 @@ pub fn bson_value_repr(v: &Bson) -> String {
         Bson::Array(a) => {
             if a.is_empty() {
                 "[]".to_string()
+            } else if level > crate::depth::MAX_PRINTED {
+                "[ ... ]".to_string()
             } else {
                 format!(
                     "[ {} ]",
-                    a.iter().map(bson_value_repr).collect::<Vec<_>>().join(", ")
+                    a.iter()
+                        .map(|x| repr_at(x, level + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             }
         }
         Bson::Document(d) => {
             if d.is_empty() {
                 "{}".to_string()
+            } else if level > crate::depth::MAX_PRINTED {
+                "{ ... }".to_string()
             } else {
                 format!(
                     "{{ {} }}",
                     d.iter()
-                        .map(|(k, val)| format!("{k}: {}", bson_value_repr(val)))
+                        .map(|(k, val)| format!("{k}: {}", repr_at(val, level + 1)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
@@ -2353,7 +2389,7 @@ fn op_type(values: &[Cand], spec: &Bson, field: &str, descend: bool) -> R {
 /// a field (`queryOperatorMap` in `expression_parser.cpp`). `$not`, the geo
 /// shape keys (`$geometry`, `$box`, ...) and the top-level operators are not
 /// among them (measured 8.2.11, 2026-11-10).
-const PATH_ACCEPTING_KEYWORDS: &[&str] = &[
+pub(crate) const PATH_ACCEPTING_KEYWORDS: &[&str] = &[
     "$_internalEqHash",
     "$_internalExprEq",
     "$_internalExprGt",
@@ -2471,13 +2507,12 @@ fn op_size(values: &[Cand], size: &Bson) -> R {
     let prefix = "Failed to parse $size. ";
     let n = match coerce_int64_argument(size, "$size") {
         None => {
-            return Err(Fallback::mongo(
-                2,
+            return Err(crate::depth::quoting(size, 2, || {
                 format!(
                     "{prefix}Expected a number in: $size: {}",
                     bson_value_repr(size)
-                ),
-            ));
+                )
+            }));
         }
         Some(Err(Fallback::Mongo { message, .. })) => {
             return Err(Fallback::mongo(2, format!("{prefix}{message}")));
@@ -2766,17 +2801,17 @@ fn op_mod(values: &[Cand], spec: &Bson, descend: bool) -> R {
     let Some(arr) = spec.as_array() else {
         return Err(Fallback::mongo(2, "malformed mod, needs to be an array"));
     };
-    if arr.len() < 2 {
-        return Err(Fallback::mongo(2, "malformed mod, not enough elements"));
-    }
     let numeric = |v: &Bson| {
         matches!(
             v,
             Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
         )
     };
-    if !numeric(&arr[0]) {
+    if arr.first().is_some_and(|divisor| !numeric(divisor)) {
         return Err(Fallback::mongo(2, "malformed mod, divisor not a number"));
+    }
+    if arr.len() < 2 {
+        return Err(Fallback::mongo(2, "malformed mod, not enough elements"));
     }
     if !numeric(&arr[1]) {
         return Err(Fallback::mongo(2, "malformed mod, remainder not a number"));
@@ -2942,10 +2977,12 @@ fn bit_positions(a: &[Bson]) -> Result<Vec<usize>, Fallback> {
         let label = i.to_string();
         let n = match coerce_int64_argument(bit, &label) {
             None => {
-                return Err(fail(format!(
-                    "Expected a number in: {label}: {}",
-                    bson_value_repr(bit)
-                )))
+                return Err(crate::depth::quoting(bit, 2, || {
+                    format!(
+                        "Failed to parse bit position. Expected a number in: {label}: {}",
+                        bson_value_repr(bit)
+                    )
+                }))
             }
             Some(Err(e)) => {
                 return Err(fail(

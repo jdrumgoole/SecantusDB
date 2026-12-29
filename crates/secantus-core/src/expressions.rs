@@ -141,6 +141,14 @@ impl Field {
         }
     }
 
+    /// The value it holds, `None` for MISSING.
+    pub fn as_value(&self) -> Option<&Bson> {
+        match self {
+            Field::Missing => None,
+            Field::Value(v) => Some(v),
+        }
+    }
+
     /// The value, `None` for MISSING.
     pub fn into_value(self) -> Option<Bson> {
         match self {
@@ -4433,7 +4441,12 @@ fn op_let<T>(
         // FIELD-VALUE position, so a var bound from an absent field stays
         // missing rather than collapsing to null: mongod's `$eq: ["$$v", null]`
         // is false when `$$v` came from a field the document does not have.
-        vars.insert(name.clone(), eval_field(vexpr, ctx)?);
+        let value = eval_field(vexpr, ctx)?;
+        // Nested `$let`s wrap one another's values.
+        if let Field::Value(value) = &value {
+            crate::depth::check_built(value)?;
+        }
+        vars.insert(name.clone(), value);
         // A constant definition is inlined by mongod's optimizer; any other
         // is bound per document, and hides an outer constant of that name.
         let folded = crate::aggregate::is_constant_expression(vexpr, &constant);
@@ -4571,6 +4584,15 @@ fn op_reduce(arg: &Bson, ctx: &Ctx) -> R {
     let in_expr = d.get("in").unwrap_or(&null);
     for (i, elem) in arr.into_iter().enumerate() {
         acc = eval_with_vars(in_expr, ctx, &[("value", acc), ("this", elem)])?;
+        // mongod looks at every sixteenth element, the first included
+        // (measured 8.2.11, 2026-12-28, over 56 shapes).
+        if i % 16 == 0 && crate::depth::value_exceeds(&acc, 2 * crate::depth::MAX_BSON) {
+            return Err(Fallback::mongo(
+                15,
+                "$reduce accumulated value exceeded max allowable BSON depth",
+            )
+            .with_folded(false));
+        }
         crate::deadline::check_expression(i + 1)?;
     }
     Ok(acc)
@@ -4902,6 +4924,9 @@ fn op_bson_size(arg: &Bson, ctx: &Ctx) -> R {
     match eval(arg, ctx)? {
         Bson::Null => Ok(Bson::Null),
         Bson::Document(d) if crate::bsondoc::carrier_bytes(&d).is_none() => {
+            if crate::depth::exceeds(&d, crate::depth::MAX_BSON) {
+                return Err(crate::depth::not_bson());
+            }
             let mut buf = Vec::new();
             crate::bsondoc::write(&d, &mut buf).map_err(|_| Fallback::Defer)?;
             Ok(Bson::Int32(buf.len() as i32))

@@ -613,14 +613,53 @@ fn with_computed(
     vars: &Vars,
 ) -> R<()> {
     for (key, expr) in computed {
-        let crate::expressions::Field::Value(value) =
-            crate::expressions::evaluate_field(doc, expr, vars)?
-        else {
-            continue; // the bare-reference case: leave the field out entirely
-        };
-        set(result, key, value)?;
+        let value = crate::expressions::evaluate_field(doc, expr, vars)?;
+        let parts: Vec<&str> = key.split('.').collect();
+        crate::aggregate::add_field_at(result, &parts, value.as_value());
     }
     Ok(())
+}
+
+/// Lay out in `result`, the inclusion half of a projection of `doc`, the
+/// parents of its `computed` paths, for [`with_computed`]'s fields to be
+/// written into. mongod walks the document once for both halves: a parent the
+/// document has keeps its place, an array on the way keeps every element, and
+/// a scalar on the way is an empty document (measured 8.2.11, 2026-12-28).
+pub(crate) fn open_parents(
+    result: &mut Document,
+    doc: &Document,
+    included: &[&str],
+    computed: &[&str],
+) {
+    let mut heads: Vec<&str> = computed
+        .iter()
+        .filter_map(|path| path.split_once('.'))
+        .map(|(head, _)| head)
+        .filter(|head| doc.contains_key(head))
+        .collect();
+    if heads.is_empty() {
+        return;
+    }
+    heads.sort_unstable();
+    heads.dedup();
+    let mut tree = spec_tree(included);
+    for path in computed {
+        let mut node = &mut tree;
+        let mut rest = *path;
+        while let Some((head, below)) = rest.split_once('.') {
+            node = node.children.entry(head.to_string()).or_default();
+            node.computes = true;
+            rest = below;
+        }
+    }
+    for head in heads {
+        if let (Some(value), Some(node)) = (doc.get(head), tree.children.get(head)) {
+            if let Some(open) = include_value(value, node) {
+                result.insert(head, open);
+            }
+        }
+    }
+    *result = in_document_order(std::mem::take(result), doc);
 }
 
 /// The document mongod 8.2's `PROJECTION_COVERED` builds from an index key
@@ -767,6 +806,24 @@ pub fn apply_projection_with(
             if computed.iter().any(|(k, _)| k == "_id") {
                 result.remove("_id");
             }
+            // A `$slice` or `$elemMatch` has shaped its own field already.
+            let plain: Vec<&str> = flags
+                .iter()
+                .filter(|(k, v)| *k != "_id" && is_flag_value(v))
+                .map(|(k, _)| k.as_str())
+                .collect();
+            let shaped = |path: &str| {
+                let head = path.split('.').next();
+                flags
+                    .iter()
+                    .any(|(k, v)| !is_flag_value(v) && k.split('.').next() == head)
+            };
+            let parents: Vec<&str> = computed
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .filter(|k| !shaped(k))
+                .collect();
+            open_parents(&mut result, doc, &plain, &parents);
             with_computed(&mut result, doc, &computed, vars)?;
             return Ok(result);
         }
@@ -949,14 +1006,24 @@ pub fn apply_projection_with(
 
 /// Dotted paths -> nested trie; a leaf is an empty subtree.
 #[derive(Default)]
-struct SpecTree(std::collections::BTreeMap<String, SpecTree>);
+struct SpecTree {
+    children: std::collections::BTreeMap<String, SpecTree>,
+    /// A computed field is written somewhere below ([`open_parents`]).
+    computes: bool,
+}
+
+impl SpecTree {
+    fn is_leaf(&self) -> bool {
+        self.children.is_empty() && !self.computes
+    }
+}
 
 fn spec_tree(paths: &[&str]) -> SpecTree {
     let mut root = SpecTree::default();
     for p in paths {
         let mut node = &mut root;
         for seg in p.split('.') {
-            node = node.0.entry(seg.to_string()).or_default();
+            node = node.children.entry(seg.to_string()).or_default();
         }
     }
     root
@@ -983,10 +1050,10 @@ fn include_doc(doc: &Document, tree: &SpecTree) -> Document {
     // change: it removes keys from the document in place and so keeps its order.
     let mut out = Document::new();
     for (key, val) in doc {
-        let Some(subtree) = tree.0.get(key) else {
+        let Some(subtree) = tree.children.get(key) else {
             continue;
         };
-        if subtree.0.is_empty() {
+        if subtree.is_leaf() {
             out.insert(key.clone(), val.clone());
             continue;
         }
@@ -1002,19 +1069,18 @@ fn include_value(val: &Bson, subtree: &SpecTree) -> Option<Bson> {
         Bson::Document(d) => Some(Bson::Document(include_doc(d, subtree))),
         Bson::Array(arr) => Some(Bson::Array(
             arr.iter()
-                .filter(|e| matches!(e, Bson::Document(_) | Bson::Array(_)))
                 .filter_map(|e| include_value(e, subtree))
                 .collect(),
         )),
-        _ => None,
+        _ => subtree.computes.then(|| Bson::Document(Document::new())),
     }
 }
 
 /// Exclusion projection: unset trie leaves, recursing through
 /// documents and mapping over array elements (mirrors `_exclude_doc`).
 fn exclude_doc(doc: &mut Document, tree: &SpecTree) {
-    for (key, subtree) in &tree.0 {
-        if subtree.0.is_empty() {
+    for (key, subtree) in &tree.children {
+        if subtree.is_leaf() {
             doc.remove(key);
         } else if let Some(val) = doc.get_mut(key) {
             exclude_value(val, subtree);

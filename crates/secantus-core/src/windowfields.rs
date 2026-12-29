@@ -238,6 +238,9 @@ fn window_fields_each(
         .collect();
     let mut compiled: Vec<OutField> = Vec::new();
     for (index, (field, field_spec)) in output.iter().enumerate() {
+        if let Some((code, message)) = output_field_refusal(field, field_spec) {
+            return Err(Fallback::mongo(code, message).bare());
+        }
         let fs = field_spec.as_document().ok_or(Fallback::Defer)?;
         // mongod hands the whole spec to the parser of the first function
         // it finds, and `$minMaxScaler`'s is strict (an IDL struct), so a
@@ -3437,6 +3440,108 @@ fn integral_bound(v: &Bson) -> Option<i64> {
             .map(|d| d as i64),
         _ => None,
     }
+}
+
+/// Whether mongod has a window function of this name.
+fn is_window_function(op: &str) -> bool {
+    RANK_FUNCS.contains(&op)
+        || PREFIX_OPS.contains(&op)
+        || COVARIANCE_OPS.contains(&op)
+        || matches!(op, "$shift" | "$derivative" | "$integral" | MIN_MAX_SCALER)
+        || (group::is_accumulator(op) && !matches!(op, "$mergeObjects" | "$accumulator"))
+}
+
+/// What mongod refuses of the fields one output is written with. Each
+/// function's own parser reads them, in the order they stand, and words the
+/// refusal its own way (measured 8.2.11, 2026-12-28).
+fn output_field_refusal(name: &str, spec: &Bson) -> Option<(i32, String)> {
+    let refuse = |message: String| Some((9, message));
+    let Bson::Document(fs) = spec else {
+        return refuse(format!("The field '{name}' must be an object"));
+    };
+    let Some(op) = fs.keys().find(|k| k.starts_with('$')) else {
+        let first = fs.keys().next().map(|k| format!(", {k}"));
+        return refuse(format!(
+            "Expected a $-prefixed window function{}",
+            first.unwrap_or_default()
+        ));
+    };
+    let op = op.as_str();
+    if !is_window_function(op) {
+        return refuse(format!("Unrecognized window function, {op}"));
+    }
+    if RANK_FUNCS.contains(&op) {
+        return (fs.len() != 1).then(|| {
+            (
+                5371601,
+                "Rank style window functions take no other arguments".to_string(),
+            )
+        });
+    }
+    if op == "$expMovingAvg" {
+        return (fs.len() != 1)
+            .then(|| {
+                refuse(format!(
+                    "{op} must have exactly one argument that is an object"
+                ))
+            })
+            .flatten();
+    }
+    let gap_fill = matches!(op, "$locf" | "$linearFill");
+    let own_words = matches!(
+        op,
+        "$derivative"
+            | "$integral"
+            | "$firstN"
+            | "$lastN"
+            | "$minN"
+            | "$maxN"
+            | "$top"
+            | "$topN"
+            | "$bottom"
+            | "$bottomN"
+            | "$median"
+            | "$percentile"
+    );
+    for (key, value) in fs {
+        match (key.as_str(), value) {
+            (key, _) if key == op => {}
+            ("window", _) if op == "$shift" => {
+                return refuse("$shift does not accept a 'window' field".into())
+            }
+            ("window", _) if gap_fill => {}
+            ("window", Bson::Document(w)) => {
+                if w.keys()
+                    .any(|k| !matches!(k.as_str(), "documents" | "range" | "unit"))
+                {
+                    return refuse(
+                        "'window' field can only contain 'documents' as the only argument or \
+                         'range' with an optional 'unit' field"
+                            .into(),
+                    );
+                }
+            }
+            // `$minMaxScaler`'s parser refuses the rest itself.
+            _ if op == MIN_MAX_SCALER => {}
+            ("window", _) => return refuse("'window' field must be an object".into()),
+            (other, _) if own_words => {
+                return refuse(format!("{op} got unexpected argument: {other}"))
+            }
+            (other, _) if is_window_function(other) => {
+                let many = if op == "$shift" { "multiple" } else { "two" };
+                return refuse(format!(
+                    "Cannot specify {many} functions in window function spec"
+                ));
+            }
+            (other, _) => {
+                return refuse(format!(
+                    "Window function found an unknown argument: {other}"
+                ))
+            }
+        }
+    }
+    (gap_fill && fs.contains_key("window"))
+        .then(|| (9, format!("'window' field is not allowed in {op}")))
 }
 
 /// mongod's `WindowBounds::parse` (`window_bounds.cpp`, r8.2.11): the

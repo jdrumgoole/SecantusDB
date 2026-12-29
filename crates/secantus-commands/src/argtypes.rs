@@ -325,6 +325,10 @@ pub fn array_filters_problem(filters: &[Document]) -> Option<CommandError> {
     let failed = |m: String| CommandError::new(9, "FailedToParse", m);
     let mut seen: Vec<String> = Vec::new();
     for f in filters {
+        if let Some((code @ 5_729_100, why)) = secantus_core::query::parse_refusal(f) {
+            let name = crate::util::error_code_name(code);
+            return Some(CommandError::new(code, name, format!("{PARSE}{why}")));
+        }
         if let Some(op) = secantus_core::query::first_unknown_operator(f) {
             return Some(bad_value(format!("{PARSE}unknown operator: {op}")));
         }
@@ -1122,6 +1126,9 @@ pub(crate) fn sort_spec_problem(sort: &Document) -> Option<(i32, String)> {
         if field.ends_with('.') {
             return Some((40353, "FieldPath must not end with a '.'.".into()));
         }
+        if secantus_core::expr_parse::field_path_is_too_long(field) {
+            return Some((15, secantus_core::expr_parse::FIELD_PATH_TOO_LONG.into()));
+        }
         for part in field.split('.') {
             if part.is_empty() {
                 return Some((
@@ -1391,6 +1398,14 @@ pub(crate) fn require_sort_spec(sort: &Document) -> Result<(), CommandError> {
 }
 
 pub(crate) fn render_stage_value(v: &Bson) -> String {
+    // A whole document is no level of its own; an element's value is one.
+    render_at(v, usize::from(!matches!(v, Bson::Document(_))))
+}
+
+/// [`render_stage_value`] for a value `level` containers down: mongod prints
+/// what is over 100 down as `{ ... }` (measured 8.2.11, 2026-12-28).
+fn render_at(v: &Bson, level: usize) -> String {
+    use secantus_core::depth::MAX_PRINTED;
     match v {
         Bson::String(s) => format!("\"{s}\""),
         Bson::Boolean(b) => b.to_string(),
@@ -1408,18 +1423,20 @@ pub(crate) fn render_stage_value(v: &Bson) -> String {
         Bson::ObjectId(oid) => format!("ObjectId('{oid}')"),
         Bson::DateTime(d) => format!("new Date({})", d.timestamp_millis()),
         Bson::Array(a) if a.is_empty() => "[]".to_string(),
+        Bson::Array(_) if level > MAX_PRINTED => "[ ... ]".to_string(),
         Bson::Array(a) => format!(
             "[ {} ]",
             a.iter()
-                .map(render_stage_value)
+                .map(|x| render_at(x, level + 1))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         Bson::Document(d) if d.is_empty() => "{}".to_string(),
+        Bson::Document(_) if level > MAX_PRINTED => "{ ... }".to_string(),
         Bson::Document(d) => format!(
             "{{ {} }}",
             d.iter()
-                .map(|(k, v)| format!("{k}: {}", render_stage_value(v)))
+                .map(|(k, v)| format!("{k}: {}", render_at(v, level + 1)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -1936,6 +1953,14 @@ pub fn expression_problem_in_pipeline(
                 }
                 _ => None,
             }
+        } else if let Some(operand) = match name.as_str() {
+            "$setWindowFields" | "$fill" => Some("partitionBy"),
+            "$graphLookup" => Some("startWith"),
+            _ => None,
+        } {
+            spec.as_document()
+                .and_then(|d| d.get(operand))
+                .and_then(|v| expression_problem(v, bound))
         } else {
             None // every other stage is left alone on purpose
         };
@@ -2774,6 +2799,9 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
                     Bson::Double(v) => *v,
                     Bson::Decimal128(d) => d.to_string().parse::<f64>().unwrap_or(f64::NAN),
                     _ => {
+                        if let Some(e) = secantus_core::depth::unprintable(spec) {
+                            return Some(e);
+                        }
                         return Some((
                             code,
                             format!(
@@ -2926,7 +2954,7 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
             // unset nothing, reporting success.
             "$unset" if matches!(spec, Bson::String(s) if s.is_empty()) => Some((
                 40352,
-                "FieldPath cannot be constructed with empty string".to_string(),
+                "Invalid $unset :: caused by :: FieldPath cannot be constructed with empty string".to_string(),
             )),
             "$bucketAuto" if !matches!(spec, Bson::Document(_)) => Some((
                 40240,
@@ -3716,10 +3744,15 @@ fn stage_group_problem(spec: &Bson) -> Option<(i32, String)> {
         }
     }
     if !d.contains_key("_id") {
-        return Some((
-            15955,
-            "a group specification must include an _id".to_string(),
-        ));
+        let refused = d
+            .iter()
+            .find_map(|(field, value)| secantus_core::accumulator_refusal(field, value));
+        return refused.or_else(|| {
+            Some((
+                15955,
+                "a group specification must include an _id".to_string(),
+            ))
+        });
     }
     // An `_id` document's own fields are expressions, and a bare number or
     // bool there reads as a projection's `field: 1`. Measured 8.2.11,
