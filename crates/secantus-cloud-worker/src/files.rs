@@ -33,7 +33,19 @@ struct VolumeFile {
     logged: Arc<AtomicU64>,
 }
 
-fn io_error(e: Error) -> io::Error {
+/// A volume's refusal, for WiredTiger.
+///
+/// A volume that is lost ends the process. WiredTiger panics when its own file
+/// system fails to sync, and a panic does that here; but an error it is handed
+/// it may only pass on. One met while it changes to a new log file leaves
+/// every later commit waiting for that file, for good. The gateway opens the
+/// database again from what the store has, which is all that was
+/// acknowledged.
+fn io_error(volume: &Volume, e: Error) -> io::Error {
+    if let Some(why) = volume.lost() {
+        eprintln!("the database's storage is lost, so it ends here: {why}");
+        std::process::abort();
+    }
     let kind = match &e {
         Error::NotFound(_) => io::ErrorKind::NotFound,
         _ => io::ErrorKind::Other,
@@ -78,7 +90,10 @@ impl FileSystem for VolumeFiles {
     fn open(&self, name: &str, kind: FileKind, create: bool) -> io::Result<Box<dyn File>> {
         let file = match self.volume.find(name) {
             Some(file) => file,
-            None if create => self.volume.create_file(name).map_err(io_error)?,
+            None if create => self
+                .volume
+                .create_file(name)
+                .map_err(|e| io_error(&self.volume, e))?,
             None => return Err(io::Error::new(io::ErrorKind::NotFound, name.to_string())),
         };
         Ok(Box::new(VolumeFile {
@@ -90,12 +105,16 @@ impl FileSystem for VolumeFiles {
     }
 
     fn remove(&self, name: &str, durable: bool) -> io::Result<()> {
-        self.volume.remove(name).map_err(io_error)?;
+        self.volume
+            .remove(name)
+            .map_err(|e| io_error(&self.volume, e))?;
         self.settle(durable)
     }
 
     fn rename(&self, from: &str, to: &str, durable: bool) -> io::Result<()> {
-        self.volume.rename(from, to).map_err(io_error)?;
+        self.volume
+            .rename(from, to)
+            .map_err(|e| io_error(&self.volume, e))?;
         if to == TURTLE {
             self.logged.store(0, Ordering::Relaxed);
         }
@@ -103,7 +122,9 @@ impl FileSystem for VolumeFiles {
     }
 
     fn size(&self, name: &str) -> io::Result<u64> {
-        self.volume.size(self.find(name)?).map_err(io_error)
+        self.volume
+            .size(self.find(name)?)
+            .map_err(|e| io_error(&self.volume, e))
     }
 
     fn wants_checkpoint(&self) -> bool {
@@ -114,7 +135,7 @@ impl FileSystem for VolumeFiles {
 impl VolumeFiles {
     fn settle(&self, durable: bool) -> io::Result<()> {
         if durable {
-            self.volume.sync().map_err(io_error)?;
+            self.volume.sync().map_err(|e| io_error(&self.volume, e))?;
         }
         Ok(())
     }
@@ -124,7 +145,7 @@ impl File for VolumeFile {
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         self.volume
             .read_at(self.file, offset, out)
-            .map_err(io_error)
+            .map_err(|e| io_error(&self.volume, e))
     }
 
     fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -133,21 +154,25 @@ impl File for VolumeFile {
         }
         self.volume
             .write_at(self.file, offset, bytes)
-            .map_err(io_error)
+            .map_err(|e| io_error(&self.volume, e))
     }
 
     fn size(&self) -> io::Result<u64> {
-        self.volume.size(self.file).map_err(io_error)
+        self.volume
+            .size(self.file)
+            .map_err(|e| io_error(&self.volume, e))
     }
 
     fn truncate(&self, size: u64) -> io::Result<()> {
-        self.volume.truncate(self.file, size).map_err(io_error)
+        self.volume
+            .truncate(self.file, size)
+            .map_err(|e| io_error(&self.volume, e))
     }
 
     fn sync(&self, wait: bool) -> io::Result<()> {
         if !wait || self.kind == FileKind::Data {
             return Ok(());
         }
-        self.volume.sync().map_err(io_error)
+        self.volume.sync().map_err(|e| io_error(&self.volume, e))
     }
 }
