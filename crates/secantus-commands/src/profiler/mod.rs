@@ -23,8 +23,8 @@ pub mod filter;
 mod record;
 
 pub(crate) use record::{
-    begin, finish, mark_reached, note_modified, note_namespace, note_statement_exec, profiled,
-    refused_statement, Pending, StatementExec, Statements,
+    begin, finish, mark_reached, note_examined_more, note_modified, note_namespace,
+    note_statement_exec, profiled, refused_statement, Pending, StatementExec, Statements,
 };
 
 use std::collections::HashMap;

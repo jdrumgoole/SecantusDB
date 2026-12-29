@@ -758,6 +758,23 @@ pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
     relock()
 }
 
+/// Whether the next [`yield_point`] would yield: the period has passed. The
+/// clock is not moved, so a caller with something to finish before it lets
+/// its locks go can do that first (RM-843).
+pub fn yield_due() -> bool {
+    let period = yield_period_ms();
+    if period < 0 || OWN_CHECKS_ONLY.with(Cell::get) {
+        return false;
+    }
+    YIELD_MARK.with(|m| match m.get() {
+        Some(last) => i128::from(elapsed_ms(last, Instant::now())) > i128::from(period),
+        None => {
+            m.set(Some(Instant::now()));
+            false
+        }
+    })
+}
+
 /// A plan executor made `n` calls of `work()`: mongod asks its
 /// `PlanYieldPolicy::shouldYieldOrInterrupt` before each, which is one ping
 /// of the `ElapsedTracker`, and the executor yields -- checks for interrupt,

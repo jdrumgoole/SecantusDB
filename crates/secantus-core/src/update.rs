@@ -1700,6 +1700,20 @@ fn apply_op(
     Ok(())
 }
 
+/// mongod's refusal (9) of an operator update that leaves one of its array
+/// filters unused, naming the identifier and quoting the update (measured
+/// 8.2.11, 2026-10-01).
+pub fn unused_array_filter_refusal(
+    array_filters: &[Document],
+    update: &Document,
+) -> Option<String> {
+    let unused = unused_array_filter(array_filters, update).filter(|_| is_operator_form(update))?;
+    Some(format!(
+        "The array filter for identifier '{unused}' was not used in the update {}",
+        render_shell(&Bson::Document(update.clone()))
+    ))
+}
+
 /// Apply an operator/replacement update document. `Err(Fallback::Defer)` => defer to
 /// the pure-Python `apply_update` (which also raises the right errors).
 pub fn apply_update(doc: &Document, update: &Document, is_upsert: bool) -> R<Document> {
@@ -1725,17 +1739,8 @@ pub fn apply_update_with(
     // *pipeline* is the genuine no-op, and is a different entry point.
     let has_op = is_operator_form(update);
     // A replacement uses no filter and is not asked to (measured 8.2.11).
-    if let Some(unused) = unused_array_filter(array_filters, update).filter(|_| has_op) {
-        // mongod names the identifier and quotes the update (measured 8.2.11,
-        // 2026-10-01); a Defer told the client "query uses a construct the
-        // Rust server does not support".
-        return Err(Fallback::mongo(
-            9,
-            format!(
-                "The array filter for identifier '{unused}' was not used in the update {}",
-                render_shell(&Bson::Document(update.clone()))
-            ),
-        ));
+    if let Some(refusal) = unused_array_filter_refusal(array_filters, update) {
+        return Err(Fallback::mongo(9, refusal));
     }
     if has_op && !array_filters_valid(array_filters, update) {
         return Err(Fallback::Defer); // invalid arrayFilters -> Python raises the exact code
@@ -2162,6 +2167,21 @@ pub const KNOWN_UPDATE_OPS: [&str; 15] = [
     "$rename",
     "$bit",
 ];
+
+/// Whether an upsert's query holds `$expr` anywhere the parser reads it:
+/// at the top or under `$and` / `$or` / `$nor`.
+pub fn upsert_query_has_expr(query: &bson::Document) -> bool {
+    query.iter().any(|(key, value)| match key.as_str() {
+        "$expr" => true,
+        "$and" | "$or" | "$nor" => match value {
+            bson::Bson::Array(branches) => branches
+                .iter()
+                .any(|b| matches!(b, bson::Bson::Document(d) if upsert_query_has_expr(d))),
+            _ => false,
+        },
+        _ => false,
+    })
+}
 
 /// The `(code, message)` mongod answers for a malformed update SPEC, or `None`
 /// if the spec's operators and paths are well formed. The parse-time half of

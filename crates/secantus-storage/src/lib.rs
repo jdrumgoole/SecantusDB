@@ -5230,7 +5230,23 @@ fn write_matches(
         return Ok(true);
     }
     let raw = bson::RawDocument::from_bytes(blob).map_err(|_| StorageError::QueryUnsupported)?;
-    secantus_core::query::matches_raw(raw, filter, vars, coll_opt).map_err(query_fault)
+    let matches =
+        secantus_core::query::matches_raw(raw, filter, vars, coll_opt).map_err(query_fault)?;
+    if matches {
+        MATCHED_ROWS.with(|m| {
+            if let Some(row) = m.borrow_mut().get_mut(recordid) {
+                *row = blob.to_vec();
+            }
+        });
+    }
+    Ok(matches)
+}
+
+/// The row `recordid`, one of those the running write's caller matched
+/// ([`with_matched_rows`]), as the write itself read it: the bytes given,
+/// or the newer ones it tested again when another writer had changed them.
+pub fn matched_as(recordid: &RecordId) -> Option<Vec<u8>> {
+    MATCHED_ROWS.with(|m| m.borrow().get(recordid).cloned())
 }
 
 /// One pull from a write's candidate source ([`with_candidate_source`]).
@@ -10015,18 +10031,6 @@ impl Storage {
             .clone()
     }
 
-    /// The collection lock a write that may run beside other writers takes:
-    /// `IX`, as mongod's writes do (RM-843). A write inside a user
-    /// transaction keeps `X` for now, as it always had: the statements of a
-    /// transaction are not yet audited for running beside another's.
-    fn write_guard<'a>(&self, lock: &'a CollLock) -> CollGuard<'a> {
-        if self.in_user_txn() {
-            lock.lock().unwrap_or_else(|e| e.into_inner())
-        } else {
-            lock.lock_ix()
-        }
-    }
-
     /// Whether an insert into `(db, coll)` may hold the collection's lock in
     /// `IX`: the collection exists, is not capped and is not a time series.
     fn insert_may_share(&self, session: &Session, db: &str, coll: &str) -> Result<bool> {
@@ -10045,14 +10049,13 @@ impl Storage {
 
     /// The collection's UUID as `(db, coll)` is now, `None` when it does not
     /// exist.
-    fn collection_uuid_now(&self, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
+    pub fn collection_uuid_now(&self, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
         let session = self.op_session()?;
-        Ok(
-            coll_options(&session, db, coll)?.and_then(|o| match o.get("uuid") {
-                Some(Bson::Binary(b)) => Some(b.bytes.clone()),
-                _ => None,
-            }),
-        )
+        let options = self.coll_options_cached(&session, db, coll)?;
+        Ok(options.and_then(|o| match o.get("uuid") {
+            Some(Bson::Binary(b)) => Some(b.bytes.clone()),
+            _ => None,
+        }))
     }
 
     /// A write that gave up its locks at a yield finds the collection it
@@ -10060,12 +10063,20 @@ impl Storage {
     /// mongod kills its plan with `QueryPlanKilled` (175), "collection
     /// dropped", naming the UUID it had (measured 8.2.11, 2026-12-09;
     /// RM-843). `began` is the UUID the statement started with.
-    fn check_not_dropped(&self, db: &str, coll: &str, began: &Option<Vec<u8>>) -> Result<()> {
+    pub fn check_not_dropped(&self, db: &str, coll: &str, began: &Option<Vec<u8>>) -> Result<()> {
         let Some(began) = began else {
             return Ok(());
         };
         if self.collection_uuid_now(db, coll)?.as_ref() == Some(began) {
             return Ok(());
+        }
+        // One renamed within its database keeps its UUID, and mongod says so.
+        let mut now = None;
+        for name in self.list_collections(db)? {
+            if self.collection_uuid_now(db, &name)?.as_ref() == Some(began) {
+                now = Some(name);
+                break;
+            }
         }
         let hex: String = began.iter().map(|b| format!("{b:02x}")).collect();
         let uuid = format!(
@@ -10078,7 +10089,12 @@ impl Storage {
         );
         Err(StorageError::QueryError {
             code: 175,
-            errmsg: format!("collection dropped. UUID {uuid}"),
+            errmsg: match now {
+                Some(name) => {
+                    format!("collection renamed from '{db}.{coll}' to '{db}.{name}'. UUID {uuid}")
+                }
+                None => format!("collection dropped. UUID {uuid}"),
+            },
             exec: true,
         })
     }
@@ -16343,9 +16359,7 @@ impl Storage {
             // buckets) and needs no catalog write (an implicit create): the
             // rest take `X`, as before. Read again under the lock below, so a
             // collection dropped and made capped in between is retried as `X`.
-            let shared = !self.in_user_txn()
-                && coll != PROFILE_COLLECTION
-                && self.insert_may_share(&session, db, coll)?;
+            let shared = coll != PROFILE_COLLECTION && self.insert_may_share(&session, db, coll)?;
             let _c = if shared {
                 lock.lock_ix()
             } else {
@@ -16787,7 +16801,7 @@ impl Storage {
     ) -> Result<bool> {
         self.retry_write_conflicts("replace_by_id", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let key = id_key(id)?;
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
@@ -16898,7 +16912,7 @@ impl Storage {
     pub fn delete_by_id(&self, db: &str, coll: &str, id: &Bson) -> Result<bool> {
         self.retry_write_conflicts("delete_by_id", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let key = id_key(id)?;
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
@@ -25015,7 +25029,7 @@ impl Storage {
         // mongod parses an upsert's query without `$expr` allowed, so it is
         // refused before anything is read, whether a document matches or
         // not (224, measured 8.2.11, 2026-12-01; RM-1030).
-        if upsert && upsert_query_has_expr(filter) {
+        if upsert && secantus_core::update::upsert_query_has_expr(filter) {
             return Err(StorageError::QueryError {
                 code: 224,
                 errmsg: "$expr is not allowed in the query predicate for an upsert".to_string(),
@@ -25117,7 +25131,7 @@ impl Storage {
                 // tests documents and yields: as mongod's write stage gives
                 // up its locks at a yield and takes them again, reading on at
                 // a new snapshot (RM-843).
-                let _c = self.write_guard(&lock);
+                let _c = lock.lock_ix();
                 self.check_not_dropped(db, coll, &began.borrow())?;
                 let mut idx = 0usize;
                 while idx < rids.len() {
@@ -25242,26 +25256,29 @@ impl Storage {
         if let Some(e) = scan_error {
             return Err(e);
         }
-        if matched == 0 {
+        if matched == 0 && upsert {
             // Zero matches (an empty scan, or every candidate stopped
             // matching by its chunk's re-check): the single-transaction body
-            // — now that the lock is released — rescans and degenerates to
-            // its upsert branch or a clean zero outcome.
-            return self.update_matching_single_txn(
-                db,
-                coll,
-                filter,
-                vars,
-                coll_opt,
-                true,
-                upsert,
-                is_replacement,
-                update_spec,
-                validator,
-                validator_moderate,
-                false,
-                transform,
-            );
+            // -- now that the lock is released -- inserts. It is handed no
+            // candidates: the scan is not run again, as mongod's upsert
+            // inserts once its scan is at its end (RM-843).
+            return with_candidate_order(Vec::new(), || {
+                self.update_matching_single_txn(
+                    db,
+                    coll,
+                    filter,
+                    vars,
+                    coll_opt,
+                    true,
+                    upsert,
+                    is_replacement,
+                    update_spec,
+                    validator,
+                    validator_moderate,
+                    false,
+                    transform,
+                )
+            });
         }
         Ok(UpdateOutcome {
             matched,
@@ -25500,7 +25517,7 @@ impl Storage {
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.retry_write_conflicts("update_matching_core", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 self.create_for_write(&session, db, coll)?;
@@ -26073,7 +26090,7 @@ impl Storage {
         // before a later yield is tested again (RM-501).
         let began = self.collection_uuid_now(db, coll)?;
         let mut delete_batch = |staged: Vec<(RecordId, Vec<u8>, i64)>| -> Result<()> {
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             self.check_not_dropped(db, coll, &began)?;
             let now = deadline::yields();
             if batched {
@@ -26424,7 +26441,7 @@ impl Storage {
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.retry_write_conflicts("delete_matching", || {
             let lock = self.coll_lock(db, coll);
-            let _c = self.write_guard(&lock);
+            let _c = lock.lock_ix();
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
                 let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
@@ -31199,21 +31216,6 @@ fn check_made_depth(new: &Document) -> Result<()> {
         return Err(query_fault(secantus_core::depth::not_bson()));
     }
     secantus_core::update::check_stored_depth(new).map_err(query_fault)
-}
-
-/// Whether an upsert's query holds `$expr` anywhere the parser reads it:
-/// at the top or under `$and` / `$or` / `$nor`.
-fn upsert_query_has_expr(query: &Document) -> bool {
-    query.iter().any(|(key, value)| match key.as_str() {
-        "$expr" => true,
-        "$and" | "$or" | "$nor" => match value {
-            Bson::Array(branches) => branches
-                .iter()
-                .any(|b| matches!(b, Bson::Document(d) if upsert_query_has_expr(d))),
-            _ => false,
-        },
-        _ => false,
-    })
 }
 
 /// Walk `query` and record every equality it implies.

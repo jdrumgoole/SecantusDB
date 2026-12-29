@@ -138,35 +138,6 @@ pub(crate) fn parse(doc: &Document) -> Result<(), CommandError> {
 
 pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     parse(doc)?;
-    // An undefined `$$variable` is a PARSE error (17276). The `update` may be a
-    // PIPELINE, whose stages carry mongod's `Invalid $<stage> :: caused by ::`
-    // wrapper; the query filter never does.
-    {
-        let bound: Vec<String> = match doc.get("let") {
-            Some(Bson::Document(d)) => d.keys().cloned().collect(),
-            _ => Vec::new(),
-        };
-        let vars = crate::util::command_let_vars(doc.get("let"), ctx);
-        if let Some(Bson::Document(q)) = doc.get("query") {
-            if let Some((code, msg)) = argtypes::expression_problem_in_filter_with(q, &bound, &vars)
-            {
-                return Err(CommandError::new(
-                    code,
-                    crate::util::error_code_name(code),
-                    msg,
-                ));
-            }
-        }
-        if let Some(u) = doc.get("update") {
-            if let Some((code, msg, stage)) = argtypes::expression_problem_in_update(u, &bound) {
-                return Err(CommandError::new(
-                    code,
-                    crate::util::error_code_name(code),
-                    argtypes::wrap_expression_problem(&msg, &stage),
-                ));
-            }
-        }
-    }
     let coll = match doc
         .get("findAndModify")
         .or_else(|| doc.get("findandmodify"))
@@ -291,6 +262,51 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         )
         .into_reply());
     }
+    // The rest is read with the collection held, which an upsert makes first:
+    // one refused below leaves it behind (measured 8.2.11).
+    if upsert {
+        crate::crud::create_for_upsert(ctx.storage()?, &ctx.db_name, &coll)?;
+    }
+    // An upsert whose query holds `$expr` is refused (224) once its update,
+    // collation and array filters are read, before its query, sort,
+    // projection and hint are.
+    let expr_upsert = upsert && secantus_core::update::upsert_query_has_expr(&query);
+    // An undefined `$$variable` is a PARSE error (17276). The `update` may be a
+    // PIPELINE, whose stages carry mongod's `Invalid $<stage> :: caused by ::`
+    // wrapper; the query filter never does.
+    {
+        let bound: Vec<String> = match doc.get("let") {
+            Some(Bson::Document(d)) => d.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        let vars = crate::util::command_let_vars(doc.get("let"), ctx);
+        if let Some(Bson::Document(q)) = doc.get("query").filter(|_| !expr_upsert) {
+            if let Some((code, msg)) = argtypes::expression_problem_in_filter_with(q, &bound, &vars)
+            {
+                return Err(CommandError::new(
+                    code,
+                    crate::util::error_code_name(code),
+                    msg,
+                ));
+            }
+        }
+        if let Some(u) = doc.get("update") {
+            if let Some((code, msg, stage)) = argtypes::expression_problem_in_update(u, &bound) {
+                return Err(CommandError::new(
+                    code,
+                    crate::util::error_code_name(code),
+                    argtypes::wrap_expression_problem(&msg, &stage),
+                ));
+            }
+        }
+    }
+    if let Some(Bson::Document(u)) = update {
+        if let Some((code, errmsg)) = crate::crud::update_spec_error(u) {
+            return Ok(
+                CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
+            );
+        }
+    }
     // A pipeline is checked before any document is looked for, so a bad one
     // is refused when nothing matches too. It was then a silent no-op.
     if let Some(Bson::Array(stages)) = update {
@@ -305,11 +321,18 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             );
         }
     }
-    if let Err(f) = crate::aggregate::filter_expr_parse(&query) {
-        return Ok(crate::aggregate::parse_error(None, &f).into_reply());
+    if !expr_upsert {
+        if let Err(f) = crate::aggregate::filter_expr_parse(&query) {
+            return Ok(crate::aggregate::parse_error(None, &f).into_reply());
+        }
+        if let Some((code, errmsg)) = sort.and_then(argtypes::sort_spec_problem) {
+            return Ok(
+                CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
+            );
+        }
     }
     // So is the projection.
-    if let Some(Bson::Document(spec)) = doc.get("fields") {
+    if let Some(Bson::Document(spec)) = doc.get("fields").filter(|_| !expr_upsert) {
         if return_new && spec.keys().any(|k| k.ends_with(".$")) {
             return Ok(CommandError::new(
                 2,
@@ -375,7 +398,9 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     let mut shown = crate::explain::CanonicalQuery::plain(&ctx.db_name, &coll, &query);
     shown.sort = given_sort;
     shown.limit = given_sort.map(|_| 1);
-    crate::util::validate_hint(storage, &ctx.db_name, &coll, doc.get("hint"), &shown)?;
+    if !expr_upsert {
+        crate::util::validate_hint(storage, &ctx.db_name, &coll, doc.get("hint"), &shown)?;
+    }
     // Command `let` (visible to `$expr` in `query`) + `collation` apply to the
     // match. The subsequent update/delete is keyed by the matched doc's `_id`.
     let let_vars = crate::util::command_let_vars(doc.get("let"), ctx);
@@ -418,11 +443,17 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         .map(|a| a.iter().filter_map(|b| b.as_document().cloned()).collect())
         .unwrap_or_default();
     if let Some(Bson::Document(u)) = doc.get("update") {
-        if let Some(e) = argtypes::array_filters_problem(&array_filters)
-            .or_else(|| argtypes::array_filter_identifier_error(u, &array_filters))
-        {
+        if let Some(e) = argtypes::array_filters_refusal(u, &array_filters) {
             return Ok(e.into_reply());
         }
+    }
+    if expr_upsert {
+        return Ok(CommandError::new(
+            224,
+            crate::util::error_code_name(224),
+            "$expr is not allowed in the query predicate for an upsert",
+        )
+        .into_reply());
     }
     // Pipeline-form update (`update: [ {$set: …}, … ]`) vs operator/replacement.
     let pipeline = update.and_then(Bson::as_array);
@@ -495,6 +526,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     let repick_started = std::time::Instant::now();
     let mut repick_last_log = repick_started;
     let mut repick_count: u64 = 0;
+    let mut duplicate_retried = false;
     loop {
         // An interrupt point: each pick, so a kill also ends a re-pick storm
         // (RM-313).
@@ -516,6 +548,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         // Find the target (first match in sort order), read as mongod's plan
         // reads it, counting what it examines (RM-023).
         let hint = natural_hint.as_ref().or(argtypes::given_hint(doc));
+        let yields = secantus_core::deadline::yields();
         let selection = crate::explain::order::write_selection(
             storage,
             &crate::explain::order::Ask {
@@ -544,10 +577,13 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         // test it again (RM-391). Its `_id` and the query are the write's
         // filter, so the same bytes match that too.
         let mut matched_row = Vec::new();
+        // The read ran to its end: an upsert inserts without a second one.
+        let mut missed = false;
         let candidates = if let Some(sel) = selection {
             crate::opdebug::note_examined(sel.keys_examined, sel.docs_examined, Some(sel.summary));
             crate::opdebug::note_write_run(sel.run);
-            matched_row = sel.matched.into_iter().take(1).collect();
+            missed = sel.missed;
+            matched_row = sel.matched;
             sel.first.into_iter().collect()
         } else {
             crate::explain::order::find(
@@ -603,43 +639,61 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         let matched = candidates.into_iter().next();
 
         // No match.
-        let Some(matched_bytes) = matched else {
+        let Some(mut matched_bytes) = matched else {
             if upsert && !is_remove {
-                let outcome = match if let Some(stages) = pipeline {
-                    storage.update_matching_pipeline(
-                        &ctx.db_name,
-                        &coll,
-                        &query,
-                        stages,
-                        false,
-                        true,
-                        &let_vars,
-                        collation.as_ref(),
-                        validator.as_ref(),
-                        validator_moderate,
-                        return_new,
-                    )
+                let first = if missed {
+                    crate::explain::order::Pin::Rows(Vec::new())
                 } else {
-                    let upd = update
-                        .and_then(Bson::as_document)
-                        .cloned()
-                        .unwrap_or_default();
-                    storage.update_matching_array_filters(
-                        &ctx.db_name,
-                        &coll,
-                        &query,
-                        &upd,
-                        false,
-                        true,
-                        &array_filters,
-                        &let_vars,
-                        collation.as_ref(),
-                        validator.as_ref(),
-                        validator_moderate,
-                        return_new,
-                    )
-                } {
+                    crate::explain::order::Pin::Store(Vec::new())
+                };
+                let outcome = match crate::explain::order::pinned(storage, first, || {
+                    if let Some(stages) = pipeline {
+                        storage.update_matching_pipeline(
+                            &ctx.db_name,
+                            &coll,
+                            &query,
+                            stages,
+                            false,
+                            true,
+                            &let_vars,
+                            collation.as_ref(),
+                            validator.as_ref(),
+                            validator_moderate,
+                            return_new,
+                        )
+                    } else {
+                        let upd = update
+                            .and_then(Bson::as_document)
+                            .cloned()
+                            .unwrap_or_default();
+                        storage.update_matching_array_filters(
+                            &ctx.db_name,
+                            &coll,
+                            &query,
+                            &upd,
+                            false,
+                            true,
+                            &array_filters,
+                            &let_vars,
+                            collation.as_ref(),
+                            validator.as_ref(),
+                            validator_moderate,
+                            return_new,
+                        )
+                    }
+                }) {
                     Ok(o) => o,
+                    // It lost a race to insert the very key it asks for:
+                    // mongod runs it again, and it finds the document.
+                    Err(StorageError::DuplicateKey(at))
+                        if missed
+                            && !duplicate_retried
+                            && crate::explain::order::names_key(&query, &at) =>
+                    {
+                        duplicate_retried = true;
+                        repick_count += 1;
+                        continue;
+                    }
                     Err(e) => return Ok(storage_err_reply(e, validator.as_ref())),
                 };
                 let upserted_id = outcome.upserted_id.unwrap_or(Bson::Null);
@@ -687,7 +741,29 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             });
         };
 
-        let matched_doc = decode(&matched_bytes)?;
+        // The read yielded, so another writer may have changed the document
+        // since it matched: it is read again, as mongod's `ensureStillMatches`
+        // does, and picked again when it no longer matches (RM-843).
+        if secantus_core::deadline::yields() != yields {
+            if let Some((rid, _)) = matched_row.first().cloned() {
+                let now = storage
+                    .records_by_id(&ctx.db_name, &coll, std::slice::from_ref(&rid))
+                    .map_err(command_error)?
+                    .and_then(|mut rows| rows.pop().flatten());
+                match now {
+                    Some(now) if now == matched_bytes => {}
+                    Some(now) if still_matches(&now, &query, &let_vars, collation.as_ref())? => {
+                        matched_row = vec![(rid, now.clone())];
+                        matched_bytes = now;
+                    }
+                    _ => {
+                        repick_count += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let mut matched_doc = decode(&matched_bytes)?;
         let matched_id = matched_doc.get("_id").cloned().unwrap_or(Bson::Null);
         // The write filter: the matched `_id` plus the original query re-asserted,
         // so the write only lands if the doc still satisfies the predicate.
@@ -698,7 +774,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
 
         // remove=true: delete the matched doc, return its (pre-image) value.
         if is_remove {
-            let deleted = match crate::explain::order::with_matched(storage, matched_row, || {
+            let (deleted, row) = crate::explain::order::with_matched(storage, matched_row, || {
                 storage.delete_matching_with_let(
                     &ctx.db_name,
                     &coll,
@@ -707,10 +783,16 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                     &let_vars,
                     collation.as_ref(),
                 )
-            }) {
+            });
+            let deleted = match deleted {
                 Ok(n) => n,
                 Err(e) => return Ok(storage_err_reply(e, validator.as_ref())),
             };
+            // The document it removed, which another writer may have changed
+            // since the read above.
+            if let Some(row) = row.filter(|row| *row != matched_bytes) {
+                matched_doc = decode(&row)?;
+            }
             if deleted == 0 {
                 // A concurrent writer removed or changed the doc first — the
                 // pre-image in hand was never ours to claim. Re-pick.
@@ -770,42 +852,43 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         let capped = is_capped(storage, &ctx.db_name, &coll);
         let want_post = return_new || capped;
         // update: apply it to the matched doc (pipeline-form or operator/replacement).
-        let update_result = crate::explain::order::with_matched(storage, matched_row, || {
-            if let Some(stages) = pipeline {
-                storage.update_matching_pipeline(
-                    &ctx.db_name,
-                    &coll,
-                    &write_filter,
-                    stages,
-                    false,
-                    false,
-                    &let_vars,
-                    collation.as_ref(),
-                    validator.as_ref(),
-                    validator_moderate,
-                    want_post,
-                )
-            } else {
-                let upd = update
-                    .and_then(Bson::as_document)
-                    .cloned()
-                    .unwrap_or_default();
-                storage.update_matching_array_filters(
-                    &ctx.db_name,
-                    &coll,
-                    &write_filter,
-                    &upd,
-                    false,
-                    false,
-                    &array_filters,
-                    &let_vars,
-                    collation.as_ref(),
-                    validator.as_ref(),
-                    validator_moderate,
-                    want_post,
-                )
-            }
-        });
+        let (update_result, row) =
+            crate::explain::order::with_matched(storage, matched_row, || {
+                if let Some(stages) = pipeline {
+                    storage.update_matching_pipeline(
+                        &ctx.db_name,
+                        &coll,
+                        &write_filter,
+                        stages,
+                        false,
+                        false,
+                        &let_vars,
+                        collation.as_ref(),
+                        validator.as_ref(),
+                        validator_moderate,
+                        want_post,
+                    )
+                } else {
+                    let upd = update
+                        .and_then(Bson::as_document)
+                        .cloned()
+                        .unwrap_or_default();
+                    storage.update_matching_array_filters(
+                        &ctx.db_name,
+                        &coll,
+                        &write_filter,
+                        &upd,
+                        false,
+                        false,
+                        &array_filters,
+                        &let_vars,
+                        collation.as_ref(),
+                        validator.as_ref(),
+                        validator_moderate,
+                        want_post,
+                    )
+                }
+            });
         let outcome = match update_result {
             Ok(o) => o,
             Err(e) => return Ok(storage_err_reply(e, validator.as_ref())),
@@ -814,6 +897,10 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             // Lost the race — the doc no longer satisfies the query. Re-pick.
             repick_count += 1;
             continue;
+        }
+        if let Some(row) = row.filter(|row| *row != matched_bytes) {
+            matched_doc = decode(&row)?;
+            matched_bytes = row;
         }
         crate::profiler::note_modified(outcome.modified);
         // An update of a capped collection's document that changes its size
@@ -849,6 +936,20 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
 }
 
 // --- helpers -------------------------------------------------------------
+
+/// Whether the document `blob` matches `query`, as the write's plan tests it.
+fn still_matches(
+    blob: &[u8],
+    query: &Document,
+    vars: &Vars,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Result<bool, CommandError> {
+    let raw = bson::RawDocument::from_bytes(blob)
+        .map_err(|e| CommandError::new(1, "InternalError", e.to_string()))?;
+    secantus_core::query::matches_raw(raw, query, vars, collation).map_err(|f| {
+        crate::util::command_error_during(crate::explain::stream::fault(f), "findAndModify")
+    })
+}
 
 /// Whether `db.coll` is a capped collection.
 fn is_capped(storage: &dyn crate::storage::Storage, db: &str, coll: &str) -> bool {

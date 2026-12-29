@@ -2759,21 +2759,25 @@ pub(crate) fn pinned<T>(
 /// Run `f`, a write through `storage`, knowing that `rows` matched its
 /// filter as the bytes given: those it reads unchanged are not tested
 /// again, as mongod tests a write's filter once per document (RM-391).
+/// Beside its answer, the first row as the write read it.
 pub(crate) fn with_matched<T>(
     storage: &dyn Storage,
     rows: Vec<(RecordId, Vec<u8>)>,
     f: impl FnOnce() -> T,
-) -> T {
+) -> (T, Option<Vec<u8>>) {
+    let first = rows.first().map(|(rid, _)| rid.clone());
     let mut f = Some(f);
     let mut out = None;
+    let mut row = None;
     storage.with_matched_rows(rows, &mut || {
         if let Some(run) = f.take() {
             out = Some(run());
+            row = first.as_ref().and_then(|rid| storage.matched_as(rid));
         }
     });
     match out {
-        Some(v) => v,
-        None => (f.take().expect("the write ran or it did not"))(),
+        Some(v) => (v, row),
+        None => (f.take().expect("the write ran or it did not")(), None),
     }
 }
 
@@ -3452,15 +3456,12 @@ fn tried_by_cache(
 /// What a write's read of its documents found, run as mongod's plan runs
 /// it ([`write_selection`]).
 pub(crate) struct Selection {
-    /// The documents' RecordIds, in the order the plan returns them: every
-    /// match for a write of many, the first (and a few after it, which the
-    /// write takes should the first no longer match when it runs) for a
-    /// write of one.
-    pub rids: Vec<RecordId>,
-    /// The first match itself, for a `findAndModify`.
+    /// The first match itself, for a `findAndModify` or an update under a
+    /// sort.
     pub first: Option<Vec<u8>>,
-    /// Every row the read matched, in its order, each with the bytes it
-    /// matched as: the write does not test them again (RM-391).
+    /// That match's row, with the bytes it matched as: the write takes it,
+    /// and does not test it again unless another writer changed it since
+    /// (RM-391).
     pub matched: Vec<(RecordId, Vec<u8>)>,
     pub keys_examined: i64,
     pub docs_examined: i64,
@@ -3473,9 +3474,30 @@ pub(crate) struct Selection {
     pub pending: Option<Box<PendingRead>>,
     /// A write of one whose read ran to its end and matched nothing: the
     /// write takes no document, as mongod tests each document's filter once
-    /// (RM-855). An upsert's read is not trusted this way: the store looks
-    /// again under its own lock, so it sees what was written since.
+    /// (RM-855), and an upsert inserts.
     pub missed: bool,
+    /// The read of a write of one, stopped after its match: it reads on
+    /// should that document no longer match when the write takes it
+    /// ([`write_selected`]). `None` for an `_id` point write, whose document the
+    /// store looks up.
+    rest: Option<Box<super::stream::Stream>>,
+}
+
+impl Selection {
+    /// What a write of one's read found, stopped after its first match.
+    fn of_one(batch: super::stream::Batch, rest: Box<super::stream::Stream>) -> Self {
+        Selection {
+            first: batch.docs.first().cloned(),
+            missed: batch.rids.is_empty(),
+            matched: batch.rids.into_iter().zip(batch.docs).collect(),
+            keys_examined: batch.keys_examined,
+            docs_examined: batch.docs_examined,
+            summary: String::new(),
+            run: None,
+            pending: None,
+            rest: Some(rest),
+        }
+    }
 }
 
 /// A write of many's read, run as the write takes its documents (RM-323):
@@ -3546,32 +3568,103 @@ impl Pin {
         }
     }
 
-    /// A selection's documents: its pending read, else its rows, else the
-    /// store's candidates, knowing which of them the read matched.
-    pub(crate) fn of(selection: Selection) -> Self {
+    /// A selection's documents: its pending read, else the row its read of
+    /// `one` document found (or none), else the store's own candidates.
+    fn of(selection: Selection, one: bool) -> Self {
         match selection.pending {
             Some(read) => Pin::Read(read),
-            None if selection.missed => Pin::Rows(Vec::new()),
-            None if selection.rids.is_empty() => Pin::Store(selection.matched),
-            None => Pin::Rows(selection.matched),
+            None if one => Pin::Rows(selection.matched),
+            None => Pin::Store(selection.matched),
         }
     }
+}
 
-    /// Only the first row, for a write whose filter now names that row's
-    /// document alone (an update under a sort): no other row can match it.
-    pub(crate) fn first_only(self) -> Self {
-        match self {
-            Pin::Store(mut rows) => {
-                rows.truncate(1);
-                Pin::Store(rows)
+/// A write of the documents its read selects ([`write_selection`]):
+/// `write(upsert)` through `storage`, over what the selection names.
+///
+/// A write of one takes the document its read stopped at. When another
+/// writer changed it since, so that it no longer matches, the read goes on
+/// from there, as mongod's update and delete stages skip a document that
+/// `ensureStillMatches` refuses; under a sort the statement begins again,
+/// as mongod's throws a write conflict (`shouldRestartUpdateIfNoLongerMatches`).
+/// Only a read that reached its end upserts, and it does not look again
+/// (RM-843). An insert that meets a duplicate of the very key its query
+/// asks for lost a race to it: the statement begins again and updates that
+/// document, as mongod's does (`shouldRetryUpsertException`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_selected<T>(
+    storage: &dyn Storage,
+    mut selection: Selection,
+    query: &Document,
+    upsert: bool,
+    sorted: bool,
+    select: impl Fn() -> Result<Option<Selection>, StorageError>,
+    matched: impl Fn(&T) -> usize,
+    mut write: impl FnMut(bool) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let mut retried = false;
+    loop {
+        let one = selection.rest.take();
+        let missed = selection.missed;
+        // The store inserts when it finds nothing, unless the document it
+        // was to update is one the read found.
+        let inserts = upsert && (missed || one.is_none());
+        let again = match pinned(storage, Pin::of(selection, one.is_some()), || {
+            write(inserts)
+        }) {
+            Err(StorageError::DuplicateKey(at)) if inserts && !retried && names_key(query, &at) => {
+                // A write of many reads as it writes, so whether it finds the
+                // document now is not known yet: it is tried once more.
+                retried = one.is_none();
+                match select()? {
+                    Some(found) if found.pending.is_some() || found.first.is_some() => found,
+                    _ => return Err(StorageError::DuplicateKey(at)),
+                }
             }
-            Pin::Rows(mut rows) => {
-                rows.truncate(1);
-                Pin::Rows(rows)
-            }
-            read => read,
-        }
+            Ok(done) => match one {
+                Some(mut stream) if !missed && matched(&done) == 0 => {
+                    if sorted {
+                        let Some(found) = select()? else {
+                            return Ok(done);
+                        };
+                        found
+                    } else {
+                        let batch = stream.next_batch(storage, 1, usize::MAX)?;
+                        Selection::of_one(batch, stream)
+                    }
+                }
+                _ => return Ok(done),
+            },
+            Err(e) => return Err(e),
+        };
+        selection = again;
+        crate::profiler::note_examined_more(selection.keys_examined, selection.docs_examined);
     }
+}
+
+/// Whether `query` asks for the very key an insert found taken: an equality
+/// on each of the index's fields and on nothing else.
+pub(crate) fn names_key(query: &Document, at: &crate::storage::DuplicateKey) -> bool {
+    let (Some(pattern), Some(key)) = (&at.key_pattern, &at.key_value) else {
+        return false;
+    };
+    query.len() == pattern.len()
+        && query.iter().all(|(field, asked)| {
+            let asked = match asked {
+                Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$')) => {
+                    match (d.len(), d.get("$eq")) {
+                        (1, Some(v)) => v,
+                        _ => return false,
+                    }
+                }
+                Bson::RegularExpression(_) => return false,
+                v => v,
+            };
+            pattern.contains_key(field)
+                && key.get(field).is_some_and(|k| {
+                    secantus_core::order::cmp(k, asked) == std::cmp::Ordering::Equal
+                })
+        })
 }
 
 /// The read of a write's documents, run as mongod's plan for it runs
@@ -3645,7 +3738,6 @@ pub(crate) fn write_selection(
             _ => "IDHACK".to_string(),
         };
         return Ok(Some(Selection {
-            rids: Vec::new(),
             first: found.into_iter().next(),
             matched: Vec::new(),
             keys_examined: n,
@@ -3661,6 +3753,7 @@ pub(crate) fn write_selection(
             }),
             pending: None,
             missed: false,
+            rest: None,
         }));
     }
     let opts = super::stream::Options {
@@ -3673,7 +3766,9 @@ pub(crate) fn write_selection(
     else {
         return Ok(None);
     };
-    stream.for_write();
+    let mut indexes = Vec::new();
+    used_indexes(read, &mut indexes);
+    stream.for_write(indexes, matches!(plan, Node::Delete { batched: true, .. }));
     let summary = leaves_of.join(", ");
     // Only a profile entry reports the stages (`execStats`).
     let profiled = crate::profiler::profiled();
@@ -3689,7 +3784,6 @@ pub(crate) fn write_selection(
     };
     if multi {
         return Ok(Some(Selection {
-            rids: Vec::new(),
             first: None,
             matched: Vec::new(),
             keys_examined: 0,
@@ -3706,6 +3800,7 @@ pub(crate) fn write_selection(
                 upsert,
             })),
             missed: false,
+            rest: None,
         }));
     }
     // A write of one stops at the first match, and counts to there; past a
@@ -3717,48 +3812,15 @@ pub(crate) fn write_selection(
     }
     let tried_at = (profiled && buffer.is_some()).then(|| stream.works(read));
     let batch = stream.next_batch(storage, 1, usize::MAX)?;
-    let (keys_examined, docs_examined) = (batch.keys_examined, batch.docs_examined);
     let mut counted = run(&stream);
     if let (Some(run), Some(at), Some(buffer)) = (&mut counted, tried_at, buffer) {
         let handed = batch.docs.len().min(buffer.results) as i64;
         run.tried = Some(stream.tried_run(read, at, handed));
     }
-    let first = batch.docs.first().cloned();
-    let missed = !upsert && batch.rids.is_empty() && batch.exhausted;
-    let mut rids = batch.rids.clone();
-    // What the read matched, so that the write does not test it again: mongod
-    // tests a write's filter once per document (RM-391).
-    let mut matched: Vec<(RecordId, Vec<u8>)> = batch.rids.into_iter().zip(batch.docs).collect();
-    if !rids.is_empty() && store_order_is_the_plans(storage, ask)? {
-        // The store, left to pick, takes the same document (RM-056): the
-        // write reads as it did, and no candidates are read for it.
-        rids.clear();
-    } else if !rids.is_empty() && !batch.exhausted {
-        // Should the first no longer match when the write runs, the write
-        // takes the next: read, and not counted, as the store's own read
-        // of its candidates was.
-        // mongod reads none of them, so a filter that fails on one ends the
-        // candidates there and is no error of the write's (RM-937).
-        stream.without_pings();
-        match stream.next_batch(storage, WRITE_CANDIDATES - 1, usize::MAX) {
-            Ok(more) => {
-                rids.extend(more.rids.iter().cloned());
-                matched.extend(more.rids.into_iter().zip(more.docs));
-            }
-            Err(StorageError::WriteError { exec: true, .. }) if can_fail(ask.filter) => {}
-            Err(e) => return Err(e),
-        }
-    }
     Ok(Some(Selection {
-        rids,
-        first,
-        matched,
-        keys_examined,
-        docs_examined,
         summary,
         run: counted,
-        pending: None,
-        missed,
+        ..Selection::of_one(batch, Box::new(stream))
     }))
 }
 

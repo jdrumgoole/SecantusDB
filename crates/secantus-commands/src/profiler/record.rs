@@ -1370,6 +1370,18 @@ pub(crate) fn note_statement_exec(exec: StatementExec) {
     STATEMENT_EXEC.with(|s| *s.borrow_mut() = Some(exec));
 }
 
+/// The statement [`note_statement_exec`] noted read on, or again, after the
+/// document it was to write changed under it, and examined these too.
+pub(crate) fn note_examined_more(keys: i64, docs: i64) {
+    crate::query_executor::add_examined(keys, docs);
+    STATEMENT_EXEC.with(|s| {
+        if let Some(exec) = s.borrow_mut().as_mut() {
+            exec.keys_examined += keys;
+            exec.docs_examined += docs;
+        }
+    });
+}
+
 impl<'a> Statements<'a> {
     pub(crate) fn start(
         storage: Option<&'a dyn crate::storage::Storage>,
