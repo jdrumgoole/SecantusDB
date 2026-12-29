@@ -1134,7 +1134,10 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // before skip/limit. (pymongo translates the legacy `$min`/`$max`/`$query`
     // filter wrapper into these top-level fields.)
     if let Some(key_spec) = &min_max_key {
-        docs = apply_min_max(docs, min_doc, max_doc, key_spec)?;
+        docs = match text_index_of(storage, &ctx.db_name, &coll, key_spec)? {
+            Some(spec) => apply_text_min_max(docs, min_doc, max_doc, key_spec, &spec)?,
+            None => apply_min_max(docs, min_doc, max_doc, key_spec)?,
+        };
     }
 
     // skip / limit applied after the sorted fetch (the storage returns the full
@@ -1425,7 +1428,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     _ => index_keys.as_ref().map(|k| Bson::Document(k[i].clone())),
                 };
                 if let Some(v) = value {
-                    out.insert(field.clone(), v);
+                    secantus_core::aggregate::set_added_field(out, field, &v);
                 }
             }
         }
@@ -1443,6 +1446,15 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 }
             }
         }
+        // A hinted text index's keys are no field's value.
+        let pattern: Document = match hint {
+            Some(hint) if return_key && !text => {
+                resolve_index_key(storage, &ctx.db_name, &coll, hint).unwrap_or_default()
+            }
+            _ => Document::new(),
+        };
+        let text_key =
+            text_index_of(storage, &ctx.db_name, &coll, &pattern)?.map(|spec| (spec, pattern));
         let sort_key_fields = match projection {
             Some(spec) if return_key => sort_key_meta_fields(spec),
             _ => Vec::new(),
@@ -1467,8 +1479,13 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .map_err(|e| CommandError::new(1, "InternalError", e.to_string()))?,
             };
             if return_key {
-                let mut o = Document::new();
-                for f in &key_fields {
+                let mut o = match &text_key {
+                    Some((spec, pattern)) => {
+                        crate::explain::order::first_text_key(spec, pattern, &d)
+                    }
+                    None => Document::new(),
+                };
+                for f in key_fields.iter().filter(|_| text_key.is_none()) {
                     if let Some(v) = d.get(f) {
                         o.insert(f.clone(), v.clone());
                     }
@@ -2525,6 +2542,77 @@ fn apply_min_max(
         }
     }
     Ok(out)
+}
+
+/// The text index of `coll` with this key pattern.
+fn text_index_of(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    key_spec: &Document,
+) -> Result<Option<secantus_core::fts::TextSpec>, CommandError> {
+    if !secantus_core::fts::is_text_key(key_spec) {
+        return Ok(None);
+    }
+    Ok(storage
+        .list_indexes(db, coll)
+        .map_err(command_error)?
+        .iter()
+        .find(|ix| ix.get_document("key") == Ok(key_spec))
+        .and_then(|ix| secantus_core::fts::TextSpec::parse(key_spec, ix)))
+}
+
+/// [`apply_min_max`] over a text index's keys, which are its terms and
+/// scores and no field's value: the documents with a key inside the bounds,
+/// by the first of them.
+fn apply_text_min_max(
+    docs: Vec<Vec<u8>>,
+    min: Option<&Document>,
+    max: Option<&Document>,
+    key_spec: &Document,
+    spec: &secantus_core::fts::TextSpec,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    use std::cmp::Ordering;
+    let mut found: Vec<(Document, Vec<u8>)> = Vec::with_capacity(docs.len());
+    for bytes in docs {
+        let d = secantus_core::bsondoc::from_bytes(bytes.as_slice())
+            .map_err(|e| CommandError::new(1, "InternalError", e.to_string()))?;
+        let mut first: Option<Vec<Bson>> = None;
+        for key in spec.keys(&d).unwrap_or_default() {
+            let named = |key: &[Bson]| -> Document {
+                key_spec.keys().cloned().zip(key.iter().cloned()).collect()
+            };
+            let inside = match min {
+                Some(m) => tuple_cmp(&key, m, key_spec)? != Ordering::Less,
+                None => true,
+            } && match max {
+                Some(m) => tuple_cmp(&key, m, key_spec)? == Ordering::Less,
+                None => true,
+            };
+            let sooner = match &first {
+                Some(held) => tuple_cmp(&key, &named(held), key_spec)? == Ordering::Less,
+                None => true,
+            };
+            if inside && sooner {
+                first = Some(key);
+            }
+        }
+        if let Some(key) = first {
+            found.push((key_spec.keys().cloned().zip(key).collect(), bytes));
+        }
+    }
+    let mut failed = None;
+    found.sort_by(|(a, _), (b, _)| {
+        let a: Vec<Bson> = a.values().cloned().collect();
+        tuple_cmp(&a, b, key_spec).unwrap_or_else(|e| {
+            failed.get_or_insert(e);
+            Ordering::Equal
+        })
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(found.into_iter().map(|(_, bytes)| bytes).collect()),
+    }
 }
 
 /// What mongod refuses about `min` / `max` before it reads: no hint, a

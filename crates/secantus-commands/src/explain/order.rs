@@ -2346,6 +2346,28 @@ fn the_scan(node: &Node) -> Option<&super::node::IxScan> {
     }
 }
 
+/// The first of a document's keys in a text index of `pattern`.
+pub(crate) fn first_text_key(
+    spec: &secantus_core::fts::TextSpec,
+    pattern: &Document,
+    doc: &Document,
+) -> Document {
+    let keys = spec.keys(doc).unwrap_or_default();
+    let ordered = |key: &Vec<Bson>| -> Vec<Vec<u8>> {
+        key.iter()
+            .zip(pattern.values())
+            .map(|(value, by)| {
+                let down = crate::util::as_i64(by).is_some_and(|by| by < 0);
+                exec::directed(value, down, None)
+            })
+            .collect()
+    };
+    keys.into_iter()
+        .min_by_key(ordered)
+        .map(|key| pattern.keys().cloned().zip(key).collect())
+        .unwrap_or_default()
+}
+
 /// mongod's `{$meta: "indexKey"}` for each of `docs`, the documents the
 /// plan for `ask` returns: the key its index scan met the document at, its
 /// fields in the key pattern's order (measured 8.2.11: `{z: 1, a: -1}`
@@ -2361,6 +2383,13 @@ pub(crate) fn index_keys(
 ) -> Option<Vec<Document>> {
     let plan = untried_plan(storage, ask)?;
     let ix = the_scan(&plan)?;
+    if let Some(spec) = &ix.index.whole_text {
+        return Some(
+            docs.iter()
+                .map(|d| first_text_key(spec, &ix.index.key, d))
+                .collect(),
+        );
+    }
     if !ix.index.plain {
         return None;
     }
@@ -3188,6 +3217,7 @@ fn counted_tried(
             geo: None,
             wildcard: None,
             text: None,
+            whole_text: None,
             clustered: None,
         })];
     }

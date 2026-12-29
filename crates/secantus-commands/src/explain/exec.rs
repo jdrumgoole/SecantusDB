@@ -309,6 +309,17 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             }
             continue;
         }
+        if let Some(spec) = &index.whole_text {
+            for key in spec.keys(doc).unwrap_or_default() {
+                let key = key
+                    .iter()
+                    .zip(&fields)
+                    .map(|(value, (_, dir))| directed(value, reversed(*dir), None))
+                    .collect();
+                out.push((key, row));
+            }
+            continue;
+        }
         // A wildcard index's entries (an entry of it for one path reads them all): `$_path`, then the value
         // under it, one key for each leaf the document holds, crossed with
         // the keys of the fields of a compound index beside it.
@@ -2101,6 +2112,11 @@ pub(crate) fn sort_stats(
     keeps_metadata: bool,
     env: &Env,
 ) {
+    // A sort by the text score sorts by a number the document's size does
+    // not hold.
+    let (scored, by_score) = crate::text::sort_by_score(pattern);
+    let clause = by_score.then(|| super::node::scored_by(input)).flatten();
+    let pattern = if clause.is_some() { &scored } else { pattern };
     if !crate::explain::order::plain_sort(pattern) {
         return;
     }
@@ -2185,13 +2201,20 @@ pub(crate) fn sort_stats(
         // row's place standing for its RecordId, as `key_members`' do.
         let docs = rows
             .iter()
-            .map(|&r| (env.docs[r].clone(), record_id_of(env, r)))
+            .map(|&r| {
+                let mut doc = env.docs[r].clone();
+                if let Some(score) = clause.as_ref().and_then(|c| c.score(&doc)) {
+                    doc.insert(crate::text::SCORE, score);
+                }
+                (doc, record_id_of(env, r))
+            })
             .collect();
         let (ran, report) = secantus_core::memlimit::captured(|| {
             let _disk = secantus_core::memlimit::allow_disk_use(true);
             secantus_core::sorter::sort_rid_objs(
                 docs,
                 pattern,
+                clause.is_some().then_some(crate::text::SCORE),
                 secantus_core::memlimit::budgets().sort,
                 top.filter(|&k| k > 0),
             )

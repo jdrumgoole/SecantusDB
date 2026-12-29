@@ -335,19 +335,40 @@ impl<'a> Stage<'a> {
                 }
                 other => other,
             },
-            Node::Projection { name, spec, .. }
+            Node::Projection { name, spec, input }
                 if self.evaluates && *name == "PROJECTION_DEFAULT" && env.known.is_none() =>
             {
                 match self.inputs[0].work(env) {
                     Work::Advanced(row) => {
                         let none = secantus_core::vars::Vars::new();
                         let vars = env.vars.unwrap_or(&none);
-                        let projected = secantus_core::projection::apply_projection_with(
-                            &env.docs[row],
-                            spec,
-                            env.query,
-                            vars,
-                        );
+                        let scores = spec
+                            .values()
+                            .any(crate::text::reads_score)
+                            .then(|| super::node::scored_by(input))
+                            .flatten();
+                        let projected = match scores {
+                            Some(clause) => {
+                                let mut doc = env.docs[row].clone();
+                                if let Some(score) = clause.score(&doc) {
+                                    doc.insert(crate::text::SCORE, score);
+                                }
+                                let mut read = bson::Bson::Document(spec.clone());
+                                crate::text::replace_score(&mut read);
+                                secantus_core::projection::apply_projection_with(
+                                    &doc,
+                                    read.as_document().unwrap_or(spec),
+                                    env.query,
+                                    vars,
+                                )
+                            }
+                            None => secantus_core::projection::apply_projection_with(
+                                &env.docs[row],
+                                spec,
+                                env.query,
+                                vars,
+                            ),
+                        };
                         match projected.as_ref().map_err(|e| e.as_mongo()) {
                             Err(Some((code, msg))) => {
                                 self.error = Some((code, msg.to_string()));

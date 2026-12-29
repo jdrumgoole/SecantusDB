@@ -122,8 +122,50 @@ pub(crate) fn bind(
         "key": spec.get_document("key").cloned().unwrap_or_default(),
         "options": spec.clone(),
         "scored": scored,
+        "eq": written_as_eq(filter),
     };
     Ok(bind_with(filter, &index))
+}
+
+/// The fields whose first equality is written `{field: {$eq: value}}`, which
+/// `explain` prints under `$eq` (measured 8.2.11, 2026-12-29).
+fn written_as_eq(filter: &Document) -> Vec<Bson> {
+    fn walk(filter: &Document, first: &mut Vec<(String, bool)>) {
+        for (key, value) in filter {
+            match value {
+                Bson::Array(entries) if key == "$and" => entries
+                    .iter()
+                    .filter_map(Bson::as_document)
+                    .for_each(|d| walk(d, first)),
+                _ if key.starts_with('$') || first.iter().any(|(k, _)| k == key) => {}
+                Bson::Document(d) if d.contains_key("$eq") => first.push((key.clone(), true)),
+                Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$')) => {}
+                _ => first.push((key.clone(), false)),
+            }
+        }
+    }
+    let mut first = Vec::new();
+    walk(filter, &mut first);
+    first
+        .into_iter()
+        .filter_map(|(field, by_eq)| by_eq.then_some(Bson::String(field)))
+        .collect()
+}
+
+/// The values of the fields ahead of the text's as `explain` prints them.
+pub(crate) fn shown_prefix(argument: &Document, prefix: &[(String, Bson)]) -> Document {
+    let by_eq = bound_index(argument)
+        .and_then(|index| index.get_array("eq").ok())
+        .cloned()
+        .unwrap_or_default();
+    prefix
+        .iter()
+        .map(|(field, value)| {
+            let by_eq = by_eq.iter().any(|f| f.as_str() == Some(field));
+            let name = if by_eq { "$eq" } else { field.as_str() };
+            (name.to_string(), value.clone())
+        })
+        .collect()
 }
 
 fn bind_with(filter: &Document, index: &Document) -> Document {

@@ -3894,46 +3894,131 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
     if key.is_empty() {
         return Some(cannot("Index keys cannot be empty."));
     }
+    let coded = |code: i32, why: &str| {
+        CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            format!("Error in specification {text} :: caused by :: {why}"),
+        )
+    };
+    // What kind of index it is comes first: a wildcard one when a wildcard
+    // field's value is no string, else the LAST string the pattern holds.
+    // Then each field in turn (868 patterns, measured 8.2.11, 2026-12-29).
+    let is_wildcard = |f: &str| f == "$**" || f.ends_with(".$**");
+    let wildcards: Vec<&String> = key.keys().filter(|f| is_wildcard(f)).collect();
+    let plugin = if wildcards.iter().any(|f| key[f.as_str()].as_str().is_none()) {
+        if wildcards.len() > 1 {
+            return Some(coded(
+                7246201,
+                "Index Key can contain only one wildcard index field",
+            ));
+        }
+        let base = wildcards[0].trim_end_matches("$**").trim_end_matches('.');
+        let under = |a: &str, b: &str| {
+            a.strip_prefix(b)
+                .is_some_and(|rest| rest.is_empty() || (!b.is_empty() && rest.starts_with('.')))
+        };
+        let overlapping = key
+            .keys()
+            .filter(|f| !is_wildcard(f))
+            .find(|f| under(f, base) || (!f.is_empty() && under(base, f)));
+        if let Some(field) = overlapping {
+            return Some(coded(
+                7246204,
+                &format!(
+                    "A wildcard index field should not overlap with and index key fields if \
+                     wildcard projection is empty, however '{field}' is overlapping with the \
+                     wildcard index field."
+                ),
+            ));
+        }
+        Some("wildcard")
+    } else {
+        key.values().filter_map(Bson::as_str).last()
+    };
+    // Known but unsupported kinds keep the storage layer's own refusal.
+    match plugin {
+        Some("geoHaystack") => {
+            return Some(cannot(
+                "GeoHaystack indexes cannot be created in version 5.0 and above",
+            ))
+        }
+        Some("wildcard") if wildcards.is_empty() => {
+            return Some(coded(
+                7246202,
+                "No wildcard index field is specified for the wildcard index",
+            ))
+        }
+        Some(p) if !p.is_empty() && p != "wildcard" && !KNOWN_INDEX_PLUGINS.contains(&p) => {
+            return Some(cannot(&format!("Unknown index plugin '{p}'")));
+        }
+        _ => {}
+    }
     for (field, value) in key {
+        match value {
+            Bson::String(p) if Some(p.as_str()) != plugin => {
+                return Some(cannot(
+                    "Can't use more than one index plugin for a single index.",
+                ))
+            }
+            Bson::String(p) if p == "wildcard" => {
+                return Some(cannot(
+                    "The key pattern value for an 'wildcard' index must be a non-zero number, \
+                     not a string.",
+                ))
+            }
+            Bson::String(_) => {}
+            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_) => {
+                let n = match value {
+                    Bson::Decimal128(d) => d.to_string().parse::<f64>().unwrap_or(1.0),
+                    other => other
+                        .as_f64()
+                        .or(as_i64(other).map(|n| n as f64))
+                        .unwrap_or(1.0),
+                };
+                if n == 0.0 || n.is_nan() {
+                    let what = if n == 0.0 { "0" } else { "NaN" };
+                    return Some(cannot(&format!(
+                        "Values in the index key pattern cannot be {what}."
+                    )));
+                }
+            }
+            other => {
+                return Some(cannot(&format!(
+                    "Values in v:2 index key pattern cannot be of type {}. Only numbers > 0, \
+                     numbers < 0, and strings are allowed.",
+                    secantus_core::query::bson_type_name(other)
+                )))
+            }
+        }
         if field.is_empty() {
             return Some(cannot("Index keys cannot be an empty field."));
-        }
-        if field.starts_with('$')
-            && (field != "$**" || secantus_core::hashed::is_hashed_spec(value))
-        {
-            return Some(cannot(
-                "Index key contains an illegal field name: field name starts with '$'.",
-            ));
         }
         if field == secantus_core::fts::TERM_FIELD && value.as_str() != Some("text") {
             return Some(cannot("Index key contains an illegal field name: '_fts'"));
         }
-        match value {
-            Bson::Boolean(_) => {
-                return Some(cannot(
-                    "Values in v:2 index key pattern cannot be of type bool. Only numbers > 0, \
-                     numbers < 0, and strings are allowed.",
-                ))
+        let parts: Vec<&str> = field.split('.').collect();
+        for (i, part) in parts.iter().enumerate() {
+            if part.is_empty() {
+                return Some(cannot("Index keys cannot contain an empty field."));
             }
-            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_)
-                if value.as_f64().or(as_i64(value).map(|n| n as f64)) == Some(0.0) =>
+            // A DBRef's fields may be indexed.
+            let every = *part == "$**"
+                && i + 1 == parts.len()
+                && (plugin == Some("wildcard") || (i == 0 && plugin == Some("text")));
+            if part.starts_with('$')
+                && !every
+                && !(i > 0 && matches!(*part, "$ref" | "$id" | "$db"))
             {
-                return Some(cannot("Values in the index key pattern cannot be 0."))
+                return Some(cannot(
+                    "Index key contains an illegal field name: field name starts with '$'.",
+                ));
             }
-            _ => {}
         }
     }
-    // A wildcard field is a plugin of its own.
-    let mut plugins: Vec<&str> = key.values().filter_map(Bson::as_str).collect();
-    if key
-        .iter()
-        .any(|(f, v)| (f == "$**" || f.ends_with(".$**")) && v.as_str().is_none())
-    {
-        plugins.push("wildcard");
-    }
-    if plugins.iter().any(|p| *p != plugins[0]) {
+    if plugin == Some("") {
         return Some(cannot(
-            "Can't use more than one index plugin for a single index.",
+            "Values in the index key pattern cannot be empty strings",
         ));
     }
     if key.len() > 32 {
@@ -3942,22 +4027,6 @@ fn key_problem(spec: &Document) -> Option<CommandError> {
             "Location13103",
             "too many compound keys",
         ));
-    }
-    // A string key value names an index PLUGIN. mongod knows a handful; any
-    // other name is refused as unknown (measured 8.2.11, 2026-10-01). Known
-    // but unsupported types keep the storage layer's own refusal.
-    if let Some(plugin) = key.values().find_map(|v| match v {
-        Bson::String(p) if !KNOWN_INDEX_PLUGINS.contains(&p.as_str()) => Some(p.clone()),
-        _ => None,
-    }) {
-        let why = match plugin.as_str() {
-            "" => "Values in the index key pattern cannot be empty strings".to_string(),
-            "geoHaystack" => {
-                "GeoHaystack indexes cannot be created in version 5.0 and above".to_string()
-            }
-            other => format!("Unknown index plugin '{other}'"),
-        };
-        return Some(cannot(&why));
     }
     None
 }
@@ -4598,7 +4667,10 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
     }
     // A compound index on every field (`$**`, not `a.$**`) says which in
     // `wildcardProjection` (measured 8.2.11, 2026-12-10, RM-1111).
-    if key.len() > 1 && key.contains_key("$**") && !spec.contains_key("wildcardProjection") {
+    if key.len() > 1
+        && key.get("$**").is_some_and(|v| v.as_str().is_none())
+        && !spec.contains_key("wildcardProjection")
+    {
         return Some(cannot(
             "Compound wildcard indexes on all fields must also specify 'wildcardProjection' option",
         ));
@@ -6492,7 +6564,11 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let sound = found.is_none_or(|ix| count(ix, "missing") == 0 && count(ix, "extra") == 0);
         keys_per_index.insert(name, int_bson(keys));
         // mongod shows no spec when it read only the catalog.
-        let spec = if metadata { Document::new() } else { spec };
+        let spec = if metadata {
+            Document::new()
+        } else {
+            listed_build_spec(&spec)
+        };
         index_details.insert(name, doc! { "valid": sound, "spec": spec });
         n_indexes += 1;
     }

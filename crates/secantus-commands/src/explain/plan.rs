@@ -1398,6 +1398,9 @@ fn serves_sort(
     sort: &Document,
     collation: Option<&Collation>,
 ) -> Option<bool> {
+    if index.is_text() {
+        return None;
+    }
     let fields = index.fields();
     let pinned = |pos: usize| matches!(bounds[pos].as_slice(), [one] if one.is_point());
     let mismatched = collation_differs(index, collation);
@@ -1598,6 +1601,7 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: Option<&str>) -> Arc<IndexInfo> 
     }
     Arc::new(IndexInfo {
         text: None,
+        whole_text: None,
         clustered: None,
         name: index.name.clone(),
         key,
@@ -3145,6 +3149,28 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
     if let Some(Ok(found)) = text_access(&parts, q) {
         return found;
     }
+    // A text index hinted for a query without a `$text` is read whole, its
+    // keys neither bounded nor in any order asked for (measured 8.2.11,
+    // 2026-12-29).
+    if let Hint::Index(name) = &q.hint {
+        if let Some(ix) = catalog
+            .iter()
+            .find(|ix| ix.whole_text.is_some() && ix.name == *name)
+        {
+            return Access {
+                scan: Node::IxScan(IxScan {
+                    no_bounds: q.min_max,
+                    whole: !q.min_max,
+                    ..IxScan::full(ix.clone())
+                }),
+                fetch_filter: whole(),
+                indexed: true,
+                index: Some(ix.clone()),
+                sorted: false,
+                subplan: false,
+            };
+        }
+    }
     let mut only_or = false;
     // A filter that is only an `$or` is planned branch by branch.
     if let [only] = parts.as_slice() {
@@ -3444,6 +3470,7 @@ fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static 
                         term,
                         prefix: found.prefix.clone(),
                     })),
+                    whole_text: None,
                     clustered: None,
                 }),
                 bounds: Vec::new(),
@@ -3469,7 +3496,7 @@ fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static 
         scan: Node::TextMatch {
             search: Arc::new(super::node::TextSearch {
                 index: found.name,
-                prefix: found.prefix.into_iter().collect(),
+                prefix: crate::text::shown_prefix(&found.argument, &found.prefix),
                 argument: found.argument,
             }),
             input: Box::new(input),

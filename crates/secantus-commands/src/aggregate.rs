@@ -890,6 +890,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 c,
                 &format!("{}.{asked}", ctx.db_name),
                 &pipeline,
+                hint,
                 &vars,
                 collation.as_ref(),
             )? {
@@ -5427,7 +5428,7 @@ fn apply_lookup(
     // A sub-pipeline that searches for text reads what its search finds,
     // for every outer document the same.
     let searched = match sub_pipeline {
-        Some(sub) if docs.is_empty() => None,
+        Some(_) if docs.is_empty() => None,
         Some(sub) => crate::text_pipeline::read_nested(
             storage,
             db,

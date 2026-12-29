@@ -198,11 +198,18 @@ pub(crate) fn read(
     coll: &str,
     ns: &str,
     pipeline: &[Bson],
+    hint: Option<&Bson>,
     vars: &Vars,
     collation: Option<&Collation>,
 ) -> Result<Option<TextRead>, CommandError> {
-    if !leads(pipeline) {
+    let Some(("$match", Bson::Document(asked))) = pipeline.first().and_then(stage) else {
         return Ok(None);
+    };
+    if !crate::text::holds(asked) {
+        return Ok(None);
+    }
+    if let Some((code, message)) = crate::text::read_problem(asked, hint, None, false) {
+        return Err(err(code, message));
     }
     let front = crate::explain::pipeline_canonical(coll, pipeline);
     if let Some(problem) = sort_field_problem(&front) {
@@ -290,7 +297,7 @@ pub(crate) fn read_nested(
             ),
         ));
     }
-    read(storage, db, &base, ns, &whole, vars, collation)
+    read(storage, db, &base, ns, &whole, None, vars, collation)
 }
 
 #[cfg(test)]

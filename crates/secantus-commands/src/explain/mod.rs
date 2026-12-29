@@ -1096,6 +1096,7 @@ fn catalog(
             });
         catalog.push(Arc::new(IndexInfo {
             text: None,
+            whole_text: secantus_core::fts::TextSpec::parse(key, spec).map(Arc::new),
             clustered,
             wildcard,
             unique: name == "_id_" || spec.get_bool("unique").unwrap_or(false),
@@ -6134,7 +6135,6 @@ fn aggregate(
     let outcome = naming_the_namespace(problem, || {
         validate(crate::aggregate::aggregate, &checked, ctx)
     });
-    let storage = ctx.storage()?;
     match outcome {
         // The dry run's namespace is not there, which is all a `$collStats`
         // stage is saying when it cannot read its count or its sizes.

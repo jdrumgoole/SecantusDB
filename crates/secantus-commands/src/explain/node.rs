@@ -33,6 +33,9 @@ pub(crate) struct IndexInfo {
     pub wildcard: Option<Arc<Wildcard>>,
     /// The entry is one term's keys in a text index, which a `$text` scans.
     pub text: Option<Arc<TextKeys>>,
+    /// A text index as the catalog holds it, which a query without a `$text`
+    /// reads only when hinted, and then whole.
+    pub whole_text: Option<Arc<secantus_core::fts::TextSpec>>,
     /// The entry stands for the collection's clustered key (the table is
     /// keyed by `_id`, so no index of its own): the name the collection
     /// was created with, which a hint names. mongod's planner reads it as
@@ -101,6 +104,23 @@ impl TextSearch {
     }
 }
 
+/// `node`'s documents with the score of the search below it, which a stage
+/// above reads as [`crate::text::SCORE`]. `None`: no search is below it.
+pub(crate) fn scored_by(node: &Node) -> Option<std::rc::Rc<secantus_core::fts::Clause>> {
+    match node {
+        Node::TextMatch { search, .. } => secantus_core::fts::Clause::read(&search.argument),
+        Node::Fetch { input, .. }
+        | Node::Sort { input, .. }
+        | Node::Projection { input, .. }
+        | Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::SortKeyGenerator(input)
+        | Node::Subplan(input) => scored_by(input),
+        Node::Or(inputs) => inputs.iter().find_map(scored_by),
+        _ => None,
+    }
+}
+
 /// What the planner knows of a wildcard index, which it plans one path at
 /// a time: mongod expands the index into an entry per queried path, keyed
 /// `{$_path: 1, <path>: 1}` (`expandWildcardIndexEntry`).
@@ -134,9 +154,13 @@ impl IndexInfo {
         self.key.values().any(|v| v.as_str() == Some("2d"))
     }
 
+    pub fn is_text(&self) -> bool {
+        self.text.is_some() || self.whole_text.is_some()
+    }
+
     pub fn is_multikey(&self) -> bool {
         // A text index is from its first day (measured 8.2.11).
-        self.text.is_some() || self.multikey_paths.iter().any(|p| !p.is_empty())
+        self.is_text() || self.multikey_paths.iter().any(|p| !p.is_empty())
     }
 
     pub fn fields(&self) -> Vec<(&str, i64)> {
@@ -171,7 +195,9 @@ impl IndexInfo {
     pub fn holds_value(&self, field: &str) -> bool {
         self.position(field).is_some_and(|i| {
             // A hashed field's key is its hash, not its value.
-            !self.is_hashed(i) && self.multikey_paths.get(i).is_none_or(|p| p.is_empty())
+            !self.is_hashed(i)
+                && !self.is_text()
+                && self.multikey_paths.get(i).is_none_or(|p| p.is_empty())
         })
     }
 
@@ -186,7 +212,7 @@ impl IndexInfo {
         out.insert("isMultiKey", self.is_multikey());
         // The `_id` index cannot be multikey, and mongod prints no paths for
         // it, nor for an index with a hashed field (it tracks none).
-        if self.name != "_id_" && !self.has_hashed() && !self.is_two_d() && self.text.is_none() {
+        if self.name != "_id_" && !self.has_hashed() && !self.is_two_d() && !self.is_text() {
             let mut paths = Document::new();
             for (field, parts) in self.key.keys().zip(&self.multikey_paths) {
                 paths.insert(

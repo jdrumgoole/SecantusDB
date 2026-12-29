@@ -1377,6 +1377,7 @@ fn sort_members(
             secantus_core::sorter::sort_rid_objs(
                 decoded.into_iter().zip(rids).collect(),
                 pattern,
+                None,
                 budgets.sort,
                 top,
             )
