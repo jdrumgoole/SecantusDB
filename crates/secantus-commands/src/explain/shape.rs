@@ -542,7 +542,9 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                 }
             }
             ("$sort" | WINDOW_SORT, Bson::Document(s)) if !paged && shape.projection.is_none() => {
-                shape.sort = Some(s.clone());
+                // A key by metadata has the name mongod makes up for it, in
+                // the plan cache's key too (measured 8.2.11, 2026-12-29).
+                shape.sort = Some(super::plan::sort_pattern(s));
             }
             ("$skip", n) if shape.projection.is_none() => {
                 let Some(n) = as_i64(n) else { break };

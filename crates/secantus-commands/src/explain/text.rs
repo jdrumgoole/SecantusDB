@@ -424,6 +424,7 @@ pub(super) fn selection(
     upsert: bool,
 ) -> Result<Selection, StorageError> {
     let started_ms = super::stream::clock_ms();
+    let fields = ask.asked.projection.filter(|p| !multi && !p.is_empty());
     let sorted = ask.sort.is_some_and(|s| !s.is_empty());
     let ask = Ask {
         sort: ask.sort.filter(|_| sorted),
@@ -454,14 +455,22 @@ pub(super) fn selection(
         run: ran.and_then(|ran| {
             let read = super::stream::Report::of_run(ran.stats?);
             let input = Box::new(ran.plan);
+            let write = if delete {
+                Node::Delete {
+                    batched: multi,
+                    input,
+                }
+            } else {
+                Node::Update(input)
+            };
             Some(super::stream::WriteRun {
-                plan: if delete {
-                    Node::Delete {
-                        batched: multi,
-                        input,
-                    }
-                } else {
-                    Node::Update(input)
+                plan: match fields {
+                    Some(fields) => Node::Projection {
+                        name: "PROJECTION_DEFAULT",
+                        spec: fields.clone(),
+                        input: Box::new(write),
+                    },
+                    None => write,
                 },
                 read: Some(read),
                 examined: 0,

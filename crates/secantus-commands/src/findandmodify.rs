@@ -563,8 +563,19 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         // filter, so the same bytes match that too.
         let mut matched_row = Vec::new();
         let candidates = if let Some(sel) = selection {
-            crate::opdebug::note_examined(sel.keys_examined, sel.docs_examined, Some(sel.summary));
+            crate::opdebug::note_examined(
+                sel.keys_examined,
+                sel.docs_examined,
+                Some(sel.summary.clone()),
+            );
             crate::opdebug::note_write_run(sel.run);
+            // No text index gives a sort's order.
+            if sort.is_some_and(|s| !s.is_empty())
+                && crate::text::holds(&query)
+                && sel.summary != "EOF"
+            {
+                secantus_core::memlimit::note_sort_stage();
+            }
             matched_row = sel.matched.into_iter().take(1).collect();
             sel.first.into_iter().collect()
         } else {

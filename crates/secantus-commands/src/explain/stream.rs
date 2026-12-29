@@ -4536,6 +4536,38 @@ impl WriteRun {
     /// EOF in its last work unless it hands a document back (measured
     /// 8.2.11).
     pub(crate) fn exec_stats(&self, wrote: &Wrote) -> Option<Document> {
+        // A findAndModify's projection of what its write returns, which does
+        // the write's works (measured 8.2.11, 2026-12-29).
+        if let Node::Projection { name, input, .. } = &self.plan {
+            let write = WriteRun {
+                plan: input.as_ref().clone(),
+                ..self.clone()
+            }
+            .exec_stats(wrote)?;
+            let mut out = doc! { "isCached": false, "stage": *name };
+            let mut under = Document::new();
+            for (key, value) in write {
+                match key.as_str() {
+                    "isCached" => continue,
+                    "nReturned"
+                    | "executionTimeMillisEstimate"
+                    | "works"
+                    | "advanced"
+                    | "needTime"
+                    | "needYield"
+                    | "saveState"
+                    | "restoreState"
+                    | "isEOF" => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    _ => {}
+                }
+                under.insert(key, value);
+            }
+            out.insert("transformBy", Document::new());
+            out.insert("inputStage", under);
+            return Some(out);
+        }
         let millis = coarse_ms() - self.started_ms;
         let (writes, extra, input) = match &self.plan {
             Node::ExpressWrite { index, delete, .. } => {
