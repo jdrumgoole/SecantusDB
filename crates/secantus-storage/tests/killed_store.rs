@@ -57,6 +57,7 @@ fn open(home: &Path, mode: Mode) -> Result<Storage, StorageError> {
         &StorageOptions {
             durable: Some(true),
             data_nonlogged: Some(mode.data_nonlogged),
+            oplog_nonlogged: Some(false),
             replica_set: mode.member,
             checkpoint_seconds: Some(1),
             ..StorageOptions::default()
@@ -453,6 +454,7 @@ fn a_store_whose_log_ends_within_a_table_made_or_dropped_opens() {
             &StorageOptions {
                 durable: Some(true),
                 data_nonlogged: Some(mode.data_nonlogged),
+                oplog_nonlogged: Some(false),
                 replica_set: mode.member,
                 // None but the ones asked for.
                 checkpoint_seconds: Some(3600),
