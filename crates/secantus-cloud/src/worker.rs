@@ -34,6 +34,8 @@ pub enum Request<'a> {
         listen: &'a Path,
         cache_mb: u32,
         memory_mb: u32,
+        /// The most one local file of its may hold.
+        disk_mb: u32,
         /// Where the volume ends, if this host knows.
         #[serde(skip_serializing_if = "Option::is_none")]
         head: Option<u64>,
@@ -72,6 +74,8 @@ pub enum WorkerError {
     Refused { error: String, fenced: bool },
     /// It answered something the contract does not have, or nothing in time.
     Broken(String),
+    /// It took more of the host than it may.
+    Greedy(String),
 }
 
 impl fmt::Display for WorkerError {
@@ -87,6 +91,7 @@ impl fmt::Display for WorkerError {
                 error,
                 fenced: true,
             } => write!(f, "another host owns the volume: {error}"),
+            WorkerError::Greedy(m) => write!(f, "the worker was stopped: {m}"),
             WorkerError::Broken(m) => write!(f, "the worker broke the control protocol: {m}"),
         }
     }
@@ -213,6 +218,11 @@ impl Worker {
 
     pub fn pid(&self) -> Option<u32> {
         self.process.id()
+    }
+
+    /// Its own directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir.0
     }
 
     /// Ask one thing and wait for the answer to it.

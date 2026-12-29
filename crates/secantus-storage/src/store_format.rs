@@ -29,7 +29,7 @@ use crate::{Result, StorageError};
 /// The layout version this build writes and reads. Every change to the
 /// on-disk layout moves it on (each phase of the storage-model plan does),
 /// and a store at any other version is refused.
-pub const STORE_FORMAT_VERSION: u32 = 15;
+pub const STORE_FORMAT_VERSION: u32 = 16;
 
 /// The file holding [`STORE_FORMAT_VERSION`] in a SecantusDB-written store.
 pub const FORMAT_FILE: &str = "secantus.format";
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn the_previous_layouts_are_refused_and_this_one_is_format_15() {
+    fn the_previous_layouts_are_refused_and_this_one_is_format_16() {
         // Format 14 keyed no document that holds nothing under the wildcard
         // field of a compound wildcard index, where mongod keys one whose
         // other fields are there (RM-1115); format 15 does, so a read
@@ -649,15 +649,20 @@ mod tests {
         // bytes and the clean-close marker in this server's own table.
         // Format 6 held a document in its table as `[id_key length][id_key]
         // [BSON]`; format 7 stores the document alone, as mongod does.
-        assert_eq!(STORE_FORMAT_VERSION, 15);
-        for old in ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
+        // Format 15 kept a PostgreSQL timestamp key as its milliseconds alone;
+        // format 16 has its microseconds in the key, and writes the bounds of
+        // a `tstzrange` with their `+00`.
+        assert_eq!(STORE_FORMAT_VERSION, 16);
+        for old in [
+            "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
             fs::write(dir.path().join(STORAGE_BSON), mongod_storage_bson()).unwrap();
             fs::write(dir.path().join(FORMAT_FILE), format!("{old}\n")).unwrap();
             let err = prepare(dir.path()).unwrap_err().to_string();
             assert!(err.contains(&format!("store format {old}")), "{err}");
-            assert!(err.contains("format 15 only"), "{err}");
+            assert!(err.contains("format 16 only"), "{err}");
         }
     }
 }

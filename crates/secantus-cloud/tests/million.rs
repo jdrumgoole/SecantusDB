@@ -40,7 +40,7 @@ async fn a_million_records() {
                 })
                 .collect();
             some.extend(records.iter().take(100).map(|r| r.id.clone()));
-            catalogue.put_all(records).await.unwrap();
+            catalogue.learn(records).await.unwrap();
         }
     }
     let empty = resident_mb();

@@ -2,6 +2,7 @@
 //! told what to do over a socket by the gateway that started it
 //! (`tasks/plan-agent-cloud.md`, "Contract between the gateway and a worker").
 
+mod allocator;
 mod control;
 #[cfg(target_os = "linux")]
 mod copy;
@@ -23,13 +24,14 @@ use secantus_volume::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+pub use allocator::Allocator;
 use control::Control;
 pub use files::VolumeFiles;
 
 /// The control socket, as the gateway hands it down.
 const CONTROL_FD: i32 = 3;
 
-/// The part of the cache a volume keeps on this machine's disk.
+/// The most of a volume that is kept on this machine's disk.
 const DISK_CACHE: u64 = 1 << 30;
 
 /// What a server is started with.
@@ -64,6 +66,9 @@ enum Request {
         cache_mb: u32,
         /// The most this process may use, which the gateway sees to.
         memory_mb: u32,
+        /// The most one of its files on this machine may hold. The gateway
+        /// sees to what they hold together.
+        disk_mb: u32,
         /// The volume's last segment, if the gateway knows it.
         #[serde(default)]
         head: Option<u64>,
@@ -173,17 +178,22 @@ pub fn run(
                 listen,
                 cache_mb,
                 memory_mb,
+                disk_mb,
                 head,
                 ..
             }) => {
                 let started = Instant::now();
                 let options = Options {
                     cache_dir,
-                    cache_bytes: DISK_CACHE,
+                    cache_bytes: DISK_CACHE.min(u64::from(disk_mb) << 19),
                     head,
                 };
-                let memory = (cache_mb, memory_mb);
-                match open(&address, &volume, &options, listen, memory, &start) {
+                let most = Most {
+                    cache_mb,
+                    memory_mb,
+                    disk_mb,
+                };
+                match open(&address, &volume, &options, listen, &most, &start) {
                     Ok(a) => {
                         awake = Some(a);
                         json!({"ok": true, "ms": started.elapsed().as_secs_f64() * 1000.0})
@@ -222,6 +232,10 @@ pub fn run(
             }
             Ok(Request::Sleep) => {
                 done = true;
+                // Closing takes some memory too, so what a large statement
+                // left goes back first.
+                #[cfg(target_os = "linux")]
+                let _ = secantus_core::process_memory::exhausted();
                 match awake.take().map(Awake::sleep) {
                     None => json!({"ok": true}),
                     Some(Ok(head)) => json!({"ok": true, "head": head}),
@@ -296,12 +310,37 @@ fn end_with_the_gateway() -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// What an awake database may use of its host.
+struct Most {
+    cache_mb: u32,
+    memory_mb: u32,
+    disk_mb: u32,
+}
+
+/// A write past `bytes` of a file fails from here on, which is an error of the
+/// statement that made it; unasked, the kernel ends the process as well.
+fn limit_files(bytes: u64) -> std::io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: bytes,
+    };
+    // SAFETY: both only tell the kernel what to do with this process.
+    unsafe {
+        if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+            || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// How much of its memory, in MB, is not for operations to take: what one
 /// takes between two looks, and what ending it takes.
 #[cfg(target_os = "linux")]
 const MEMORY_LEFT: u32 = 96;
 
-/// What the allocator keeps for later goes back to the host.
+/// What the allocators keep for later goes back to the host.
 #[cfg(target_os = "linux")]
 fn give_memory_back() {
     extern "C" {
@@ -309,8 +348,13 @@ fn give_memory_back() {
         fn mi_collect(force: bool);
     }
     use mimalloc as _;
-    // SAFETY: it may be called on any thread at any time.
-    unsafe { mi_collect(true) }
+    // SAFETY: either may be called on any thread at any time.
+    unsafe {
+        mi_collect(true);
+        // WiredTiger's.
+        #[cfg(target_env = "gnu")]
+        libc::malloc_trim(0);
+    }
 }
 
 /// Set to 1, a worker serves without giving up what it does not need.
@@ -321,7 +365,7 @@ fn open(
     name: &str,
     options: &Options,
     listen: PathBuf,
-    (cache_mb, memory_mb): (u32, u32),
+    most: &Most,
     start: impl Fn(Start) -> Result<Box<dyn Server>, String>,
 ) -> Result<Awake, Value> {
     let own = listen.parent().unwrap_or(Path::new("."));
@@ -336,10 +380,12 @@ fn open(
     // One operation is told first, while the rest can still go on.
     #[cfg(target_os = "linux")]
     secantus_core::process_memory::watch(
-        u64::from(memory_mb.saturating_sub(MEMORY_LEFT)) << 20,
+        u64::from(most.memory_mb.saturating_sub(MEMORY_LEFT)) << 20,
         give_memory_back,
     )
     .map_err(|e| refusal(format!("its own memory: {e}"), false))?;
+    limit_files(u64::from(most.disk_mb) << 20)
+        .map_err(|e| refusal(format!("the size of its files: {e}"), false))?;
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
     if address.starts_with("unix://") {
         end_with_the_gateway().map_err(|e| refusal(format!("a thread: {e}"), false))?;
@@ -353,9 +399,9 @@ fn open(
         home,
         files: Files(Arc::new(VolumeFiles::new(volume.clone()))),
         listener,
-        cache_size: format!("{cache_mb}M"),
+        cache_size: format!("{}M", most.cache_mb),
         // Of what this process may use, less what it uses without one.
-        transaction_memory: u64::from(memory_mb.saturating_sub(192)) << 20,
+        transaction_memory: u64::from(most.memory_mb.saturating_sub(192)) << 20,
     })
     .map_err(|e| refusal(e, false))?;
     volume.set_lazy(false);

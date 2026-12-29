@@ -118,6 +118,12 @@ class Gateway:
         raise AssertionError(f"{database['id']} has no process")
 
 
+def with_port(database: dict, gateway: Gateway) -> str:
+    """Its connection string, on the port this run of the gateway has."""
+    before, _, after = database["connection_string"].rpartition(":")
+    return f"{before}:{gateway.ports[database['engine']]}/{after.partition('/')[2]}"
+
+
 def wait_for(what, within: float = 20, why: str = "") -> None:
     deadline = time.monotonic() + within
     while not what():

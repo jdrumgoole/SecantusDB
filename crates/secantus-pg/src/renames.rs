@@ -51,10 +51,16 @@ impl PgHandler {
     fn relation_name_free(&self, to: &str) -> PgWireResult<()> {
         let taken = self.lookup(to).is_some()
             || self.views()?.iter().any(|(n, _)| n == to)
-            || self.index_relations().iter().any(|ix| ix.name == to)
+            || self.index_relations().iter().any(|ix| ix.is_named(to))
             || self.sequence_doc(to)?.is_some();
         if taken {
-            return Err(error("42P07", format!("relation \"{to}\" already exists")));
+            return Err(error(
+                "42P07",
+                format!(
+                    "relation \"{}\" already exists",
+                    secantus_pgplan::schemas::relname_of(to)
+                ),
+            ));
         }
         Ok(())
     }
@@ -209,6 +215,15 @@ impl PgHandler {
                 if let Some(f) = filter {
                     options.insert("partialFilterExpression", rename_field_in_bson(f, from, to));
                 }
+                if let Some(Bson::Array(tail)) = options.get_mut(secantus_storage::KEY_TAIL_OPT) {
+                    let (old, new) = (
+                        secantus_pgcatalog::companion_field(from),
+                        secantus_pgcatalog::companion_field(to),
+                    );
+                    for f in tail.iter_mut().filter(|f| f.as_str() == Some(&old)) {
+                        *f = Bson::String(new.clone());
+                    }
+                }
                 let mut key_spec = Document::new();
                 for (k, v) in key {
                     key_spec.insert(if k == from { to.to_string() } else { k }, v);
@@ -269,7 +284,7 @@ impl PgHandler {
                 format!("relation \"{index}\" does not exist"),
             ));
         };
-        self.relation_name_free(to)?;
+        self.relation_name_free(&secantus_pgplan::schemas::relation_key(&ix.schema(), to))?;
         let mut def = TableDef::clone(&ix.table);
         let table = def.name.clone();
         if ix.primary {
@@ -578,7 +593,53 @@ impl PgHandler {
                 self.rewrite_catalog(&def.name.clone(), &def)?;
             }
         }
+        self.rewrite_stored_sql(&|sql| {
+            secantus_pgplan::stored_names::relation_moved(sql, name, to)
+        })?;
         done("ALTER SEQUENCE")
+    }
+
+    /// Every stored expression that names a renamed or moved object by its
+    /// text -- a column's default or generation expression, a CHECK, a
+    /// view's query -- after `moved` rewrote it. PostgreSQL's node trees
+    /// name it by oid, which a rename keeps.
+    pub(crate) fn rewrite_stored_sql(
+        &self,
+        moved: &dyn Fn(&str) -> Option<String>,
+    ) -> PgWireResult<()> {
+        for mut def in self.all_table_defs()? {
+            let mut changed = false;
+            for c in &mut def.columns {
+                for key in ["default_expr", "default_sql", "generated"] {
+                    if let Some(new) = c.extra.get_str(key).ok().and_then(moved) {
+                        c.extra.insert(key, new);
+                        changed = true;
+                    }
+                }
+            }
+            for check in &mut def.check_constraints {
+                if let Some(new) = moved(&check.expression) {
+                    check.expression = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.rewrite_catalog(&def.name.clone(), &def)?;
+            }
+        }
+        for coll in [Self::VIEW_COLLECTION, Self::MATVIEW_COLLECTION] {
+            for d in self.type_catalog_docs(coll)?.iter() {
+                let Some(new) = d.get_str("definition").ok().and_then(moved) else {
+                    continue;
+                };
+                let id = d.get_str("_id").unwrap_or_default().to_string();
+                let mut doc = Document::clone(d);
+                doc.insert("definition", new);
+                self.delete_type_doc(coll, &id)?;
+                self.insert_type_doc(coll, &id, doc)?;
+            }
+        }
+        Ok(())
     }
 
     /// `ALTER TRIGGER t ON tab RENAME TO u`.

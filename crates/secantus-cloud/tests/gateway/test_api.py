@@ -1,8 +1,12 @@
 """The HTTP control API."""
 
 import re
+import shutil
 
+import psycopg
+import pymongo
 import pytest
+from conftest import with_port
 
 
 def test_every_path_wants_the_token(gateway):
@@ -79,3 +83,30 @@ def test_what_a_branch_can_be_of(gateway):
     assert branch.body["id"] != made["id"]
     assert gateway.stats()["databases"] == 2
 
+
+
+@pytest.mark.parametrize("engine", ["mongodb", "postgresql"])
+def test_a_new_password_takes_the_place_of_the_old(gateway, engine):
+    def ask(database):
+        if engine == "mongodb":
+            with gateway.mongo(database) as client:
+                client.t.c.count_documents({})
+        else:
+            with gateway.pg(database) as client:
+                client.execute("select 1")
+
+    old = gateway.create(engine)
+    ask(old)
+    answer = gateway.ask("POST", f"/v1/databases/{old['id']}/password")
+    assert answer.status == 200
+    new = answer.body
+    assert new["id"] == old["id"] and new["password"] != old["password"]
+    ask(new)
+    with pytest.raises((pymongo.errors.OperationFailure, psycopg.OperationalError)) as refused:
+        ask(old)
+    assert "uthentication failed" in str(refused.value)
+    # The store has it too, for the server that takes this one's place.
+    gateway.stop()
+    shutil.rmtree(gateway.home / "data")
+    gateway.start()
+    ask({**new, "connection_string": with_port(new, gateway)})

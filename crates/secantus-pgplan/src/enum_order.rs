@@ -22,6 +22,7 @@
 //! order KEY (`__net_sortkey`, whose string order is PostgreSQL's
 //! `network_cmp`) in place of the position; equality and `IN` go through it
 //! too, so an unnormalised literal (`'10.0.0.1'` for `10.0.0.1/32`) matches.
+//! A `timetz` takes the same key, whose order is then `timetz_cmp`'s.
 
 use super::*;
 
@@ -454,7 +455,7 @@ fn derived_def(
                         || scalar && crate::collation::is_citext(&t)
                         // A network type: its comparisons go by
                         // `__net_sortkey`, not by the text (RP-610).
-                        || scalar && matches!(t.as_str(), "inet" | "cidr")
+                        || scalar && matches!(t.as_str(), "inet" | "cidr" | "timetz")
                         // An enum: a row casting to one types the column,
                         // as `select_common_type` resolves the other rows'
                         // unknown literals to it, so it sorts and compares
@@ -531,7 +532,7 @@ fn plain_type(t: &str) -> bool {
     if base.starts_with("any") || matches!(base, "void" | "record" | "trigger" | "internal") {
         return true;
     }
-    !matches!(base, "inet" | "cidr")
+    !matches!(base, "inet" | "cidr" | "timetz")
         && base != "oidvector"
         && !crate::collation::is_citext(base)
         && !crate::range::is_range_type(base)
@@ -731,9 +732,10 @@ impl Rewriter<'_> {
     }
 
     /// The network type `node` statically has: an `inet` / `cidr` column in
-    /// scope, or a cast to one.
+    /// scope, or a cast to one. A `timetz` too, which `timetz_cmp` orders by
+    /// its instant and then its zone, neither of which its text leads with.
     fn net_of(&self, node: &pg_query::protobuf::Node) -> Option<String> {
-        let net = |t: &str| matches!(t, "inet" | "cidr").then(|| t.to_string());
+        let net = |t: &str| matches!(t, "inet" | "cidr" | "timetz").then(|| t.to_string());
         match node.node.as_ref() {
             Some(N::ColumnRef(c)) => {
                 let parts: Vec<&str> = c
@@ -2098,7 +2100,8 @@ impl Rewriter<'_> {
                 let (l, r) = (e.lexpr.as_deref(), e.rexpr.as_deref());
                 let net_side = l
                     .and_then(|n| self.net_of(n))
-                    .or_else(|| r.and_then(|n| self.net_of(n)));
+                    .or_else(|| r.and_then(|n| self.net_of(n)))
+                    .filter(|ty| ty != "timetz");
                 if let (Some(ty), Some(r)) = (net_side, r) {
                     let op = op.clone().unwrap_or_default();
                     let untyped = |n: &pg_query::protobuf::Node| {

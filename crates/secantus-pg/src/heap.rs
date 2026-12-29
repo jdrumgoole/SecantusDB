@@ -1237,6 +1237,7 @@ impl PgHandler {
                 self.ssi_version(&heap_table, *ctid, true, Some(new));
             }
             for (i, ctid) in idx.into_iter().zip(ctids) {
+                self.check_cancel()?;
                 // An xid is 32 bits (the low half of the xid8).
                 stamp(&mut rows[i].1, (xid & 0xFFFF_FFFF) as i64, cid, ctid);
             }

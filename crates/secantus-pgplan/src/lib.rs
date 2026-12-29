@@ -73,6 +73,7 @@ pub mod joincost;
 mod like_match;
 pub mod misc_alter;
 mod multi_assign;
+mod mutability;
 pub mod opclasses;
 pub mod optimizer;
 mod record_fields;
@@ -171,6 +172,7 @@ mod query_reads;
 mod schema_functions;
 mod search_cycle;
 pub mod server_encoding;
+pub mod stored_names;
 mod strict_fold;
 mod system_views;
 pub mod timezones;
@@ -649,6 +651,7 @@ pub enum Statement {
     DropSequence {
         names: Vec<String>,
         if_exists: bool,
+        cascade: bool,
     },
     /// `ALTER SEQUENCE`, which applies only the options it names.
     /// `ALTER SEQUENCE s OWNER TO r`.
@@ -3264,20 +3267,26 @@ pub struct Series {
 }
 
 impl Series {
-    pub fn values(&self) -> Vec<i64> {
-        let mut out = Vec::new();
-        if self.step == 0 {
-            return out;
+    pub fn values(&self) -> impl Iterator<Item = i64> {
+        let (stop, step) = (self.stop, self.step);
+        std::iter::successors(Some(self.start), move |v| v.checked_add(step))
+            .take_while(move |v| (step > 0 && *v <= stop) || (step < 0 && *v >= stop))
+    }
+
+    /// How many values it has.
+    fn len(&self) -> u64 {
+        if self.step == 0 || (self.step > 0) != (self.start <= self.stop) {
+            return u64::from(self.step != 0 && self.start == self.stop);
         }
-        let mut v = self.start;
-        while (self.step > 0 && v <= self.stop) || (self.step < 0 && v >= self.stop) {
-            out.push(v);
-            match v.checked_add(self.step) {
-                Some(next) => v = next,
-                None => break,
-            }
-        }
-        out
+        self.start.abs_diff(self.stop) / self.step.unsigned_abs() + 1
+    }
+
+    /// Refuse to make a row of each value when there is no memory for them.
+    /// The planner copies a source it has made as it goes, so for three.
+    fn memory_for_rows(&self) -> Result<()> {
+        const ROW: u64 = std::mem::size_of::<Vec<Bson>>() as u64 + 128;
+        let bytes = self.len().saturating_mul(3 * ROW);
+        cancel::memory_for(usize::try_from(bytes).unwrap_or(usize::MAX))
     }
 }
 
@@ -4280,6 +4289,7 @@ pub struct TriggerDef {
     pub update_columns: Vec<String>,
     /// `ROW` / `STATEMENT`.
     pub level: String,
+    /// As written: `f` or `schema.f`.
     pub function: String,
     /// `EXECUTE FUNCTION f('a', 'b')`: the literal arguments, as `TG_ARGV`.
     pub args: Vec<String>,
@@ -5831,10 +5841,10 @@ fn range_accessor_value(
         }
         let text = render_value_text(&value);
         let out = if multi {
-            let members = range::multirange_from_text(&text, &type_name)?;
+            let members = range::multirange_of_value(&text, &type_name)?;
             range::multirange_accessor(&name, &members, &element)?
         } else {
-            range::accessor(&name, &range::from_text(&text, &type_name)?, &element)?
+            range::accessor(&name, &range::of_value(&text, &type_name)?, &element)?
         };
         Ok((out, result_type))
     })())
@@ -7661,6 +7671,7 @@ fn plan_node(
     refuse_qualified_builtins(&node)?;
     refuse_named_args_to_unnamed_builtins(&node)?;
     refuse_invisible_extension_functions(&node)?;
+    let _storing = stored_names::Storing::start(stored_names::pin(&mut node)?);
     if let Some(st) = fdw::plan(&node, lookup, params)? {
         return Ok(st);
     }
@@ -9413,14 +9424,7 @@ fn plan_create_trigger(t: &pg_query::protobuf::CreateTrigStmt) -> Result<Stateme
         .as_ref()
         .map(relation_name)
         .ok_or_else(|| Error::Parse("CREATE TRIGGER without a table".into()))?;
-    let function = t
-        .funcname
-        .iter()
-        .filter_map(|n| match n.node.as_ref()? {
-            N::String(s) => Some(s.sval.clone()),
-            _ => None,
-        })
-        .next_back()
+    let function = trigger_function_name(&t.funcname)
         .ok_or_else(|| Error::Parse("CREATE TRIGGER without a function".into()))?;
     let strings = |nodes: &[pg_query::protobuf::Node]| -> Vec<String> {
         nodes
@@ -9464,6 +9468,19 @@ fn plan_create_trigger(t: &pg_query::protobuf::CreateTrigStmt) -> Result<Stateme
         transition_new,
         transition_old,
     }))
+}
+
+/// The function a `CREATE [EVENT] TRIGGER` names, as it is written: `f` or
+/// `schema.f`.
+fn trigger_function_name(names: &[pg_query::protobuf::Node]) -> Option<String> {
+    let parts: Vec<&str> = names
+        .iter()
+        .filter_map(|n| match n.node.as_ref()? {
+            N::String(s) => Some(s.sval.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("."))
 }
 
 /// `CALL name(args)`.
@@ -11354,6 +11371,12 @@ fn plan_alter_action(
                         if let Some(raw) = k.raw_expr.as_deref() {
                             optype::table_expression(raw, &schemas::split_key(table).1, def)
                                 .inspect_err(|_| set_error_unpositioned())?;
+                            if mutability::contains_mutable(raw, def) {
+                                return Err(Error::Sqlstate(
+                                    "42P17",
+                                    "generation expression is not immutable".into(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -12152,6 +12175,52 @@ fn split_added_column_constraints(
     (main, extra)
 }
 
+/// Make `column` the identity column its `GENERATED ... AS IDENTITY` says.
+fn identity_column(
+    column: &mut Column,
+    k: &pg_query::protobuf::Constraint,
+    table: &str,
+) -> Result<()> {
+    column.identity = Some(
+        if k.generated_when == "a" {
+            "always"
+        } else {
+            "by_default"
+        }
+        .to_string(),
+    );
+    // An identity column is NOT NULL by definition.
+    column.nullable = false;
+    // `AS IDENTITY (START 5 INCREMENT 2)`: the sequence's options, carried to
+    // where the sequence is made (`IDENTITY_OPTIONS`, removed before the
+    // table is stored).
+    let mut o = plan_sequence_options(&k.options)?;
+    column.sequence = Some(
+        o.sequence_name
+            .take()
+            .unwrap_or_else(|| format!("{table}_{}_seq", column.name)),
+    );
+    if o != SequenceOptions::default() {
+        let mut d = Document::new();
+        for (key, v) in [
+            ("start", o.start),
+            ("increment", o.increment),
+            ("min_value", o.min_value),
+            ("max_value", o.max_value),
+            ("cache", o.cache),
+        ] {
+            if let Some(v) = v {
+                d.insert(key, v);
+            }
+        }
+        if let Some(c) = o.cycle {
+            d.insert("cycle", c);
+        }
+        column.extra.insert(IDENTITY_OPTIONS, d);
+    }
+    Ok(())
+}
+
 fn plan_added_column(
     cd: &pg_query::protobuf::ColumnDef,
     params: &[Bson],
@@ -12262,7 +12331,26 @@ fn plan_added_column(
                     "ALTER TABLE ADD COLUMN ... CHECK".into(),
                 ))
             }
-            _ => {}
+            Ok(CT::ConstrIdentity) => identity_column(&mut column, k, table)?,
+            Ok(CT::ConstrGenerated) => {
+                let Some(raw) = k.raw_expr.as_deref() else {
+                    continue;
+                };
+                generated_system_column(raw, table)?;
+                column.extra.insert("generated", deparse_expr(raw)?);
+            }
+            // The attributes of a constraint taken off before this.
+            Ok(
+                CT::ConstrAttrDeferrable
+                | CT::ConstrAttrNotDeferrable
+                | CT::ConstrAttrDeferred
+                | CT::ConstrAttrImmediate,
+            ) => {}
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "ALTER TABLE ADD COLUMN with constraint {other:?}"
+                )))
+            }
         }
     }
     // ADD COLUMN evaluates the default it keeps when it is not volatile
@@ -12897,7 +12985,9 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
         }
         AlterTableAction::AddColumn { column, .. } => {
             if def.column(&column.name).is_none() {
-                def.push_column(column.clone());
+                let mut column = column.clone();
+                column.extra.remove(IDENTITY_OPTIONS);
+                def.push_column(column);
             }
         }
         AlterTableAction::DropColumn { name, .. } => {
@@ -13055,6 +13145,9 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
             // in TABLE-column order for several. The executor moves every
             // stored row's values to match.
             let composite = columns.len() > 1;
+            if composite {
+                def.extra.insert("pk_column_order", columns.clone());
+            }
             for c in def.columns.iter_mut().filter(|c| columns.contains(&c.name)) {
                 // An unsized `bpchar` takes the written-key layout, as a
                 // CREATE TABLE key does: the row keeps the value under the
@@ -13761,6 +13854,29 @@ fn index_operator_class(
     }
 }
 
+/// An index key as `ComputeIndexAttrs` reads it: a COLLATE around all of a
+/// parenthesised key is the key's own collation, and what is then a column
+/// is a column key, as if it had been written bare.
+fn plain_index_key(e: &pg_query::protobuf::IndexElem) -> pg_query::protobuf::IndexElem {
+    let mut key = e.clone();
+    while let Some(N::CollateClause(c)) = key.expr.as_deref().and_then(|x| x.node.as_ref()) {
+        let c = c.clone();
+        if key.collation.is_empty() {
+            key.collation = c.collname;
+        }
+        key.expr = c.arg;
+    }
+    if let Some(N::ColumnRef(c)) = key.expr.as_deref().and_then(|x| x.node.as_ref()) {
+        if let [one] = c.fields.as_slice() {
+            if let Some(N::String(name)) = one.node.as_ref() {
+                key.name = name.sval.clone();
+                key.expr = None;
+            }
+        }
+    }
+    key
+}
+
 fn plan_create_index(
     i: &pg_query::protobuf::IndexStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -13863,6 +13979,7 @@ fn plan_create_index(
         let Some(N::IndexElem(e)) = p.node.as_ref() else {
             return Err(Error::Unsupported("this index key".into()));
         };
+        let e = &plain_index_key(e);
         let desc = SortByDir::try_from(e.ordering) == Ok(SortByDir::SortbyDesc);
         for (given, what) in [
             (
@@ -13886,11 +14003,28 @@ fn plan_create_index(
             _ => "",
         };
         let suffix = format!("{}{nulls}", if desc { " DESC" } else { "" });
+        let key_collation = e
+            .collation
+            .iter()
+            .rev()
+            .find_map(|n| match n.node.as_ref() {
+                Some(N::String(s)) => Some(s.sval.clone()),
+                _ => None,
+            });
+        let opclass = opclass_names(e);
+        let explicit = (!opclass.is_empty()).then_some(opclass.as_slice());
         if let Some(expr) = e.expr.as_deref() {
             // The expression must plan over the table -- a bad column is
             // 42703 now, not at the first write.
             let sql = deparse_expr(expr)?;
             let planned = plan_check_expression(&sql, &def)?;
+            // `ComputeIndexAttrs`.
+            if mutability::contains_mutable(expr, &def) {
+                return Err(Error::Sqlstate(
+                    "42P17",
+                    "functions in index expression must be marked IMMUTABLE".into(),
+                ));
+            }
             // An unknown function only shows when the expression RUNS; run it
             // once over a sample row so `nope(a)` is 42883 here, as it is on
             // PostgreSQL, rather than at the first write.
@@ -13964,31 +14098,33 @@ fn plan_create_index(
                     None => format!("(({sql}))"),
                 }
             };
-            let opclass = opclass_names(e);
-            let explicit = (!opclass.is_empty()).then_some(opclass.as_slice());
             let of_vector = matches!(method.as_str(), "hnsw" | "ivfflat");
-            let (opclass_sql, oid) = if of_vector || explicit.is_some() {
-                let ty = match &planned {
-                    ColumnExpr::Row { result_type, .. }
-                    | ColumnExpr::Call { result_type, .. }
-                    | ColumnExpr::Const { result_type, .. } => result_type.clone(),
-                    _ => static_type(expr, &Bson::Null),
-                };
-                match index_operator_class(&method, &ty, explicit) {
-                    Ok(sql) => (
-                        sql,
-                        explicit
-                            .and_then(|p| misc_alter::explicit_opclass(&method, p, &ty))
-                            .map_or(0, |c| c.oid),
-                    ),
-                    Err(e) if of_vector => return Err(e),
-                    Err(_) => (String::new(), 0),
+            let ty = ruleutils::expr_type(expr, &def)
+                .or_else(|| of_vector.then(|| static_type(expr, &Bson::Null)));
+            let collate_sql = match &key_collation {
+                Some(name) if name != "default" => {
+                    if let Some(ty) = ty.as_deref().filter(|t| !collation::collatable(t)) {
+                        return Err(Error::DatatypeMismatch(format!(
+                            "collations are not supported by type {}",
+                            display_type(ty)
+                        )));
+                    }
+                    collation::resolve(name)?;
+                    format!(" COLLATE {}", scalar::quote_identifier(name))
                 }
-            } else {
-                (String::new(), 0)
+                _ => String::new(),
             };
-            key_sql.push(format!("{shown}{opclass_sql}{suffix}"));
-            opclasses.push(oid);
+            let class = explicit.and_then(|p| {
+                misc_alter::explicit_opclass(&method, p, ty.as_deref().unwrap_or("text"))
+            });
+            let opclass_sql = match (explicit, ty.as_deref()) {
+                (_, Some(ty)) if of_vector || explicit.is_some() => {
+                    index_operator_class(&method, ty, explicit)?
+                }
+                _ => String::new(),
+            };
+            key_sql.push(format!("{shown}{collate_sql}{opclass_sql}{suffix}"));
+            opclasses.push(class.map_or(0, |c| c.oid));
             if of_vector {
                 key_typmod = vector::cast_typmod(expr);
             }
@@ -14006,14 +14142,6 @@ fn plan_create_index(
         if e.name.is_empty() {
             return Err(Error::Unsupported("this index key".into()));
         }
-        let key_collation = e
-            .collation
-            .iter()
-            .rev()
-            .find_map(|n| match n.node.as_ref() {
-                Some(N::String(s)) => Some(s.sval.clone()),
-                _ => None,
-            });
         let Some(column) = def.column(&e.name) else {
             return Err(Error::UndefinedColumn(e.name.clone()));
         };
@@ -14029,8 +14157,6 @@ fn plan_create_index(
             }
             collation::resolve(name)?;
         }
-        let opclass = opclass_names(e);
-        let explicit = (!opclass.is_empty()).then_some(opclass.as_slice());
         let opclass_sql = index_operator_class(&method, &column.pg_type, explicit)?;
         // The class `pg_index.indclass` names: the explicit one, or 0 for
         // the type's default.
@@ -14112,6 +14238,13 @@ fn plan_create_index(
         Some(w) => {
             // `transformIndexStmt` coerces the predicate to boolean (RP-813).
             optype::boolean_clause(w, &schemas::split_key(&table).1, &def, "WHERE")?;
+            // `CheckPredicate`.
+            if mutability::contains_mutable(w, &def) {
+                return Err(Error::Sqlstate(
+                    "42P17",
+                    "functions in index predicate must be marked IMMUTABLE".into(),
+                ));
+            }
             let sql = render_index_predicate(w, &def)
                 .or_else(|| deparse_expr(w).ok().map(|s| format!("({s})")))
                 .unwrap_or_default();
@@ -14246,9 +14379,9 @@ pub(crate) fn object_comment(oid: i64, subid: i32) -> Result<Option<String>> {
 }
 
 thread_local! {
-    /// `(index oid, pg_get_indexdef text)`, published with the catalog and
-    /// derived at the first lookup when deferred (RP-2124).
-    static INDEX_DEFS: deferred::Slot<Vec<(i64, String)>> = deferred::Slot::default();
+    /// `(index oid, pg_get_indexdef text, its pretty form)`, published with
+    /// the catalog and derived at the first lookup when deferred (RP-2124).
+    static INDEX_DEFS: deferred::Slot<Vec<(i64, String, String)>> = deferred::Slot::default();
 }
 
 /// `(statistics object oid, pg_get_statisticsobjdef text, its column and
@@ -14264,12 +14397,6 @@ thread_local! {
 /// Install what `pg_get_statisticsobjdef` and its siblings answer from.
 pub fn set_statistics_defs(defs: Vec<StatisticsDef>) {
     STATISTICS_DEFS.with(|d| *d.borrow_mut() = defs);
-}
-
-thread_local! {
-    /// `(trigger oid, pg_get_triggerdef text)`, published with the catalog.
-    static TRIGGER_DEFS: std::cell::RefCell<Vec<(i64, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -14411,19 +14538,14 @@ pub fn set_partition_parents(pairs: Vec<(i64, i64)>) {
     PARTITION_PARENTS.with(|p| *p.borrow_mut() = pairs);
 }
 
-/// Install the trigger definitions `pg_get_triggerdef` answers from.
-pub fn set_trigger_defs(defs: Vec<(i64, String)>) {
-    TRIGGER_DEFS.with(|d| *d.borrow_mut() = defs);
-}
-
 /// Install the index definitions `pg_get_indexdef` answers from.
-pub fn set_index_defs(defs: Vec<(i64, String)>) {
+pub fn set_index_defs(defs: Vec<(i64, String, String)>) {
     INDEX_DEFS.with(|d| d.set(defs));
 }
 
 /// The index definitions `build` lists, at the first lookup (see
 /// [`deferred`]).
-pub fn defer_index_defs(build: impl FnOnce() -> Vec<(i64, String)> + 'static) {
+pub fn defer_index_defs(build: impl FnOnce() -> Vec<(i64, String, String)> + 'static) {
     INDEX_DEFS.with(|d| d.defer(build));
 }
 
@@ -16704,46 +16826,7 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
                         // `"a"` for ALWAYS and `"d"` for BY DEFAULT; stored
                         // under the PYTHON server's spelling, because the two
                         // share this catalog.
-                        Ok(CT::ConstrIdentity) => {
-                            column.identity = Some(
-                                if k.generated_when == "a" {
-                                    "always"
-                                } else {
-                                    "by_default"
-                                }
-                                .to_string(),
-                            );
-                            // An identity column is NOT NULL by definition.
-                            column.nullable = false;
-                            // `AS IDENTITY (START 5 INCREMENT 2)`: the
-                            // sequence's options, carried to where CREATE
-                            // TABLE makes it (`IDENTITY_OPTIONS`, removed
-                            // there before the table is stored).
-                            let mut o = plan_sequence_options(&k.options)?;
-                            column.sequence = Some(
-                                o.sequence_name
-                                    .take()
-                                    .unwrap_or_else(|| format!("{table}_{}_seq", cd.colname)),
-                            );
-                            if o != SequenceOptions::default() {
-                                let mut d = Document::new();
-                                for (key, v) in [
-                                    ("start", o.start),
-                                    ("increment", o.increment),
-                                    ("min_value", o.min_value),
-                                    ("max_value", o.max_value),
-                                    ("cache", o.cache),
-                                ] {
-                                    if let Some(v) = v {
-                                        d.insert(key, v);
-                                    }
-                                }
-                                if let Some(c) = o.cycle {
-                                    d.insert("cycle", c);
-                                }
-                                column.extra.insert(IDENTITY_OPTIONS, d);
-                            }
-                        }
+                        Ok(CT::ConstrIdentity) => identity_column(&mut column, k, &table)?,
                         _ => {
                             return Err(Error::Unsupported(format!(
                                 "constraint kind {} on column \"{}\"",
@@ -16974,14 +17057,6 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
     if relation.relpersistence == "u" {
         def.extra.insert("unlogged", true);
     }
-    // A self-referencing FOREIGN KEY reads this table's own PK, which is only
-    // settled now; a FK to another table is checked against the catalog by
-    // the server, which has it.
-    for fk in &mut fks {
-        if fk.ref_table == table {
-            resolve_fk_target(fk, &def)?;
-        }
-    }
     // Two columns of the same name: PostgreSQL's 42701, which this accepted
     // silently -- producing a table whose second column was unreachable,
     // since every lookup resolves a name to the FIRST match.
@@ -17088,6 +17163,26 @@ fn plan_create(c: &pg_query::protobuf::CreateStmt, analyse_defaults: bool) -> Re
         }
     }
     def.unique_constraints = uniques;
+    // A self-referencing FOREIGN KEY reads this table's own keys, which are
+    // only settled now; a FK to another table is checked against the catalog
+    // by the server, which has it.
+    let mut fks = std::mem::take(&mut def.foreign_keys);
+    for fk in fks.iter_mut().filter(|fk| fk.ref_table == table) {
+        resolve_fk_target(fk, &def)?;
+    }
+    def.foreign_keys = fks;
+    for column in &def.columns {
+        let expression = column.extra.get_str("generated").ok();
+        if expression
+            .and_then(ruleutils::one_expr)
+            .is_some_and(|e| mutability::contains_mutable(&e, &def))
+        {
+            return Err(Error::Sqlstate(
+                "42P17",
+                "generation expression is not immutable".into(),
+            ));
+        }
+    }
     Ok(Statement::CreateTable(def, c.if_not_exists))
 }
 
@@ -17339,7 +17434,8 @@ pub fn resolve_fk_target(fk: &mut ForeignKey, target: &TableDef) -> Result<()> {
             ));
         }
         if pk.is_empty() {
-            return Err(Error::InvalidForeignKey(format!(
+            // undefined_object (`transformFkeyGetPrimaryKey`)
+            return Err(Error::UndefinedObject(format!(
                 "there is no primary key for referenced table \"{}\"",
                 target.name
             )));
@@ -21284,7 +21380,6 @@ fn integer_series_rows(
     };
     let rows = series
         .values()
-        .into_iter()
         .map(|v| {
             vec![if wide {
                 Bson::Int64(v)
@@ -21807,7 +21902,7 @@ fn srf_rows(
             if let Some(member) = range::multirange_member(&arg_type) {
                 let values = match &value {
                     Bson::Null => Vec::new(),
-                    v => range::multirange_from_text(&value_text(v), &arg_type)?
+                    v => range::multirange_of_value(&value_text(v), &arg_type)?
                         .iter()
                         .map(|r| Bson::String(range::render(r)))
                         .collect(),
@@ -22102,6 +22197,13 @@ fn srf_rows(
                 Some(Bson::Null) => return Ok(Some(one(Vec::new(), "int4"))),
                 Some(other) => value_text(other) == "true",
             };
+            let types: Vec<String> = call
+                .args
+                .iter()
+                .zip(&a)
+                .map(|(n, v)| static_type(n, v))
+                .collect();
+            let a = vector_array_args(name, a, &types)?;
             let lower = arrays::lower_bounds(&a[0]);
             let dims = arrays::dim_lengths(&arrays::strip(&a[0]));
             let dim = match &a[1] {
@@ -24539,6 +24641,8 @@ fn plan_table_targets(
                     def.column(&col).is_none_or(|c| {
                         c.pg_type != "bpchar"
                             && c.pg_type != "tid"
+                            // `lower` and `upper` of a range are its bounds.
+                            && !is_range_family(&c.pg_type)
                             && !(printing_function(f) && typeout::needs_type(&c.pg_type))
                             // An array built-in over a vector column takes it
                             // as an array subscripted from 0, which only the
@@ -34656,9 +34760,9 @@ fn plan_select_rest(
             let fits = |v: i64| i32::try_from(v).is_ok();
             let wide = !fits(series.start) || !fits(series.stop);
             let ty = if wide { "int8" } else { "int4" };
+            series.memory_for_rows()?;
             let rows: Vec<Vec<Bson>> = series
                 .values()
-                .into_iter()
                 .map(|v| {
                     vec![if wide {
                         Bson::Int64(v)
@@ -35510,6 +35614,14 @@ fn plan_aggregate_direct(
         let def = src.def.clone();
         return finish_aggregate(s, String::new(), None, Some(Box::new(src)), def, params);
     }
+    // Any other function in FROM returns one value: `count(*) from now()`.
+    if let Some(N::RangeFunction(rf)) = s.from_clause[0].node.as_ref() {
+        let mut outer = s.clone();
+        outer.from_clause = vec![pg_query::protobuf::Node {
+            node: Some(rowsfrom::value_as_subselect(rf)?),
+        }];
+        return plan_select(&outer, lookup, params);
+    }
     let table = match s.from_clause[0].node.as_ref() {
         Some(N::RangeVar(r)) => relation_name(r),
         Some(other) => return Err(Error::Unsupported(disc(other))),
@@ -35666,6 +35778,32 @@ fn join_where_preds(
         }
         _ => Err(Error::Unsupported("this subquery WHERE".into())),
     }
+}
+
+/// Does the two-table join path compare values of `ty` as PostgreSQL does?
+/// It compares them as they are stored, numbers by value: right for these
+/// types, and not for one whose equal values are stored differently (an
+/// `interval`, a `jsonb`) or whose constants need its input function first
+/// (`'10:00'` against a `time`).
+fn narrow_join_compares(ty: &str) -> bool {
+    matches!(
+        ty,
+        "int2"
+            | "int4"
+            | "int8"
+            | "oid"
+            | "bool"
+            | "float4"
+            | "float8"
+            | "numeric"
+            | "text"
+            | "varchar"
+            | "name"
+            | "char"
+            | "date"
+            | "xid"
+            | "cid"
+    ) || regobj::is_kind(ty)
 }
 
 fn plan_join_select(
@@ -36109,6 +36247,47 @@ fn plan_join_select(
         }
         _ => return Err(Error::Unsupported("this subquery ORDER BY".into())),
     };
+    // What the ON, the WHERE and the ORDER BY name must be a column of the
+    // side they name (a name that is neither side's is PostgreSQL's 42P01,
+    // which the general planner gives), and of a type this path compares as
+    // PostgreSQL does.
+    let type_of = |alias: &str, col: &str| -> Option<String> {
+        let def = if alias == left.1 {
+            ldef.as_ref()
+        } else if alias == right.1 {
+            rdef.as_ref()
+        } else {
+            None
+        };
+        def.and_then(|d| d.column(col)).map(|c| c.pg_type.clone())
+    };
+    let compared = on
+        .iter()
+        .flat_map(|(l, r)| [l, r])
+        .map(|(alias, col)| (alias, col))
+        .chain(filter.iter().map(|p| (&p.alias, &p.col)))
+        .chain(order.iter().map(|(alias, col, _)| (alias, col)));
+    for (alias, col) in compared {
+        if !type_of(alias, col).is_some_and(|t| narrow_join_compares(&t)) {
+            return Err(Error::Unsupported(
+                "this JOIN comparison on this path".into(),
+            ));
+        }
+    }
+    // A timestamp's microseconds are kept beside its stored date, which
+    // alone is what this path's rows carry.
+    let instant = |def: &Option<TableDef>, col: &str| {
+        def.as_ref()
+            .and_then(|d| d.column(col))
+            .is_some_and(|c| matches!(c.pg_type.as_str(), "timestamp" | "timestamptz"))
+    };
+    if columns.iter().any(|(_, alias, col)| {
+        (*alias != right.1 && instant(&ldef, col)) || (*alias != left.1 && instant(&rdef, col))
+    }) {
+        return Err(Error::Unsupported(
+            "a timestamp of a JOIN on this path".into(),
+        ));
+    }
     // An ORDER BY under a LIMIT over an inner or LEFT join of two stored
     // user tables: PostgreSQL plans the join for the rows the LIMIT takes,
     // and runs a path already in the ORDER BY's order (a merge join on its
@@ -36270,14 +36449,19 @@ pub fn set_op_output_def(
     let Ok(right) = sub_plan_def(&set.right, lookup) else {
         return Ok(left);
     };
-    let untyped = |stmt: &Statement, i: usize| match stmt {
-        Statement::SelectConstant(sc) => sc.untyped.get(i).copied().unwrap_or(false),
-        _ => false,
+    // A bare NULL or string literal in the select list, over a table or not.
+    let untyped_side = |stmt: &Statement, targets: &UntypedTargets, i: usize| {
+        let at = |list: &[bool]| list.get(i).copied().unwrap_or(false);
+        at(&targets.nulls)
+            || at(&targets.strings)
+            || matches!(stmt, Statement::SelectConstant(sc) if at(&sc.untyped))
     };
     for (i, (l, r)) in left.columns.iter_mut().zip(&right.columns).enumerate() {
-        let common = if untyped(&set.left, i) {
+        let left_untyped = untyped_side(&set.left, &set.left_untyped, i);
+        let right_untyped = untyped_side(&set.right, &set.right_untyped, i);
+        let common = if left_untyped {
             r.pg_type.clone()
-        } else if untyped(&set.right, i) {
+        } else if right_untyped {
             l.pg_type.clone()
         } else {
             set_op_common_type(&l.pg_type, &r.pg_type)
@@ -36304,8 +36488,8 @@ pub fn set_op_output_def(
         l.typmod = expr_typmod::common_typmod(
             &common_of,
             &[
-                side(untyped(&set.left, i), l, ld.as_deref()),
-                side(untyped(&set.right, i), r, rd.as_deref()),
+                side(left_untyped, l, ld.as_deref()),
+                side(right_untyped, r, rd.as_deref()),
             ],
         );
         l.pg_type = common;
@@ -37735,7 +37919,6 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
                 Some(
                     "pg_get_constraintdef"
                         | "pg_get_indexdef"
-                        | "pg_get_triggerdef"
                         | "pg_get_partkeydef"
                         | "pg_get_partition_constraintdef"
                         | "pg_get_statisticsobjdef"
@@ -39062,56 +39245,144 @@ pub(crate) fn inferred_type(v: &Bson) -> &'static str {
 /// value could report. Lives in one place so the FROM-less target list and the
 /// general expression evaluator cannot disagree — `pg_typeof(1)` and
 /// `pg_typeof(1)::text` reach it by different routes.
+/// The parenthesised, comma-separated list that opens at `open` in an index
+/// definition: its items, and where it ends.
+fn index_def_list(text: &str, open: usize) -> (Vec<String>, usize) {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut item = String::new();
+    for (i, ch) in text[open + 1..].char_indices() {
+        match ch {
+            '"' | '\'' => {
+                quoted = !quoted;
+                item.push(ch);
+            }
+            '(' if !quoted => {
+                depth += 1;
+                item.push(ch);
+            }
+            ')' if !quoted && depth == 0 => {
+                out.push(item.trim().to_string());
+                return (out, open + 1 + i + 1);
+            }
+            ')' if !quoted => {
+                depth -= 1;
+                item.push(ch);
+            }
+            ',' if !quoted && depth == 0 => {
+                out.push(item.trim().to_string());
+                item.clear();
+            }
+            _ => item.push(ch),
+        }
+    }
+    (out, text.len())
+}
+
+/// Where an index definition's key list opens.
+fn index_def_open(def: &str) -> Option<usize> {
+    let using = def.find(" USING ")?;
+    def[using..].find('(').map(|p| using + p)
+}
+
 /// The key (and INCLUDE) items of an index definition as
 /// `pg_get_indexdef` prints it: the top-level, comma-separated items of the
 /// parenthesised list after `USING <method>` -- an expression key keeps its
 /// own parentheses, and a WHERE clause after the list is not a key.
 pub fn index_def_keys(def: &str) -> Vec<String> {
-    // One parenthesised list starting at `open`: its items and where it ends.
-    fn list(text: &str, open: usize) -> (Vec<String>, usize) {
-        let mut out = Vec::new();
-        let mut depth = 0usize;
-        let mut quoted = false;
-        let mut item = String::new();
-        for (i, ch) in text[open + 1..].char_indices() {
-            match ch {
-                '"' | '\'' => {
-                    quoted = !quoted;
-                    item.push(ch);
-                }
-                '(' if !quoted => {
-                    depth += 1;
-                    item.push(ch);
-                }
-                ')' if !quoted && depth == 0 => {
-                    out.push(item.trim().to_string());
-                    return (out, open + 1 + i + 1);
-                }
-                ')' if !quoted => {
-                    depth -= 1;
-                    item.push(ch);
-                }
-                ',' if !quoted && depth == 0 => {
-                    out.push(item.trim().to_string());
-                    item.clear();
-                }
-                _ => item.push(ch),
-            }
-        }
-        (out, text.len())
-    }
-    let Some(start) = def
-        .find(" USING ")
-        .and_then(|u| def[u..].find('(').map(|p| u + p))
-    else {
+    let Some(open) = index_def_open(def) else {
         return Vec::new();
     };
-    let (mut keys, end) = list(def, start);
+    let (mut keys, end) = index_def_list(def, open);
     if let Some(rest) = def[end..].strip_prefix(" INCLUDE (") {
         let open = def.len() - rest.len() - 1;
-        keys.extend(list(def, open).0);
+        keys.extend(index_def_list(def, open).0);
     }
     keys
+}
+
+/// One key of [`index_def_keys`], in its parts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IndexKeyText<'a> {
+    /// The column, or the expression with its parentheses.
+    pub key: &'a str,
+    pub collation: Option<String>,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// `lower(a) COLLATE "C" text_pattern_ops DESC NULLS LAST` in its parts.
+pub fn index_key_text(text: &str) -> IndexKeyText<'_> {
+    // The key itself ends with a quoted name, with its last parenthesis, or
+    // at the first space.
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut end = text.len();
+    for (i, ch) in text.char_indices() {
+        match (quote, ch) {
+            (Some(q), _) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ' ') if depth == 0 => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (key, rest) = text.split_at(end);
+    let descending = rest.contains(" DESC");
+    IndexKeyText {
+        key,
+        collation: rest.strip_prefix(" COLLATE ").map(|r| {
+            match r.strip_prefix('"').and_then(|q| q.split_once('"')) {
+                Some((name, _)) => name.to_string(),
+                None => r.split(' ').next().unwrap_or_default().to_string(),
+            }
+        }),
+        descending,
+        nulls_first: rest.ends_with(" NULLS FIRST")
+            || (descending && !rest.ends_with(" NULLS LAST")),
+    }
+}
+
+/// An index's definition over `table` as `pg_get_indexdef(index, 0, true)`
+/// prints it: its expressions pretty, and the table's schema left out where
+/// the path finds the table without it.
+pub fn index_def_pretty(def: &str, table: &TableDef) -> String {
+    let Some(open) = index_def_open(def) else {
+        return def.to_string();
+    };
+    let (keys, end) = index_def_list(def, open);
+    let keys: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            let parts = index_key_text(k);
+            match ruleutils::index_key_pretty(parts.key, table) {
+                Some(pretty) => format!("{pretty}{}", &k[parts.key.len()..]),
+                None => k.clone(),
+            }
+        })
+        .collect();
+    let (schema, name) = schemas::split_key(&table.name);
+    let mut head = def[..open].to_string();
+    if schemas::resolve_unqualified(&name) == table.name {
+        let schema = scalar::quote_identifier(&schema);
+        head = head.replacen(&format!(" ON {schema}."), " ON ", 1);
+    }
+    let mut tail = def[end..].to_string();
+    if let Some((before, pred)) = tail.split_once(" WHERE ") {
+        if let Some(pretty) = ruleutils::expr_def_pretty(pred, table) {
+            tail = format!("{before} WHERE {pretty}");
+        }
+    }
+    format!("{head}({}){tail}", keys.join(", "))
 }
 
 fn pg_typeof(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Result<Bson> {
@@ -39979,7 +40250,6 @@ fn plan_const_target(
                 || regobj::to_reg_kind(&name).is_some()
                 || name == "pg_get_constraintdef"
                 || name == "pg_get_indexdef"
-                || name == "pg_get_triggerdef"
                 || name == "pg_get_partkeydef"
                 || name == "pg_get_partition_constraintdef"
                 || name.starts_with("pg_get_statisticsobjdef")
@@ -41196,16 +41466,27 @@ fn is_end_of_day_time(t: &str) -> bool {
 /// companion.** A stale companion is worse than truncation -- it silently
 /// reports a time that was never stored. `carry_subms` below makes the clearing
 /// explicit so no write path can forget it.
-pub const SUBMS_PREFIX: &str = "__us_";
+pub use secantus_pgcatalog::{companion_field, is_companion_field, SUBMS_PREFIX};
 
-pub fn companion_field(field: &str) -> String {
-    format!("{SUBMS_PREFIX}{field}")
+/// The filter a stored timestamp with no microseconds past its millisecond
+/// matches at its companion: absent, or 0 in a key, whose members every row
+/// has (`TableDef::canonical_key_order`).
+fn no_remainder(field: &str) -> Bson {
+    if field.starts_with("_id.") {
+        Bson::Int32(0)
+    } else {
+        Bson::Document(doc! { "$exists": false })
+    }
 }
 
-/// Whether `name` is a hidden remainder field, so `SELECT *` and reflection
-/// can skip it.
-pub fn is_companion_field(name: &str) -> bool {
-    name.starts_with(SUBMS_PREFIX)
+/// The filter fields that find `field` equal to `value`, a timestamp
+/// ([`field_value`]'s form): its date, and its microseconds. `None` for any
+/// other value.
+pub fn timestamp_equal(field: &str, value: &Bson) -> Option<Document> {
+    match value {
+        Bson::DateTime(_) | Bson::Document(_) => finite_timestamp_filter(field, "$eq", value),
+        _ => None,
+    }
 }
 
 /// The key of the one-field document a `regtype` VALUE is carried as.
@@ -41847,6 +42128,16 @@ fn parse_composite_text(input: &str) -> Result<Vec<Option<String>>> {
 /// record (`row(1,'x')` / a bound tuple). A field count that disagrees with the
 /// composite's declaration is the 22P02 PostgreSQL reports.
 fn composite_value(value: Bson, target: &str, fields: &[(String, String)]) -> Result<Bson> {
+    // A record's field that has the attribute's type already is not cast: a
+    // timestamptz is the instant it is, where a cast would read it as a wall
+    // clock of the session's zone.
+    let held = record_field_types(&value).unwrap_or_default();
+    let of_type = |i: usize, ty: &str| {
+        matches!(
+            ty,
+            "timestamptz" | "tstzrange" | "tstzmultirange" | "timestamptz[]"
+        ) && held.get(i).is_some_and(|t| t == ty)
+    };
     let (raw, literal): (Vec<Bson>, Option<String>) = match value {
         Bson::String(text) => (
             parse_composite_text(&text)?
@@ -41944,6 +42235,8 @@ fn composite_value(value: Bson, target: &str, fields: &[(String, String)]) -> Re
             let v = cast_value_inner(v, ty)?;
             // Innermost first, as a domain over a domain checks its base's.
             domains::check_chain(&domains_of, &v)?;
+            v
+        } else if of_type(i, ty) {
             v
         } else {
             cast_value(v, ty)?
@@ -42146,6 +42439,15 @@ pub(crate) fn user_relation_named(key: &str) -> bool {
         Some(find) => find(key, None).is_some(),
         None => crate::deferred::read(&PLAN_USER_RELATIONS, |t| t.iter().any(|(n, _, _)| n == key)),
     }
+}
+
+/// The key of the user relation whose oid is `oid`.
+pub(crate) fn user_relation_key(oid: i64) -> Option<String> {
+    crate::deferred::read(&PLAN_USER_RELATIONS, |t| {
+        t.iter()
+            .find(|(_, o, _)| *o == oid)
+            .map(|(n, _, _)| n.clone())
+    })
 }
 
 /// Relations: `(name, oid, temp)`.
@@ -45994,7 +46296,7 @@ pub fn timestamp_text_to_pg_micros(text: &str) -> Option<i64> {
         .checked_sub(EPOCH_2000_US)
 }
 
-/// A stored `tstzrange` bound (naive UTC text) as PostgreSQL prints it: the
+/// A stored `tstzrange` bound (UTC text) as PostgreSQL prints it: the
 /// wall clock in the session zone with that zone's offset. The infinities
 /// pass through unchanged.
 pub fn utc_text_in_zone(text: &str, tz: &TimeZoneSetting) -> Option<String> {
@@ -46005,7 +46307,9 @@ pub fn utc_text_in_zone(text: &str, tz: &TimeZoneSetting) -> Option<String> {
     if t.to_ascii_lowercase().ends_with(" bc") {
         return None;
     }
-    Some(render_timestamptz(parse_timestamp(t).ok()?, tz))
+    let (body, offset) = split_trailing_offset(t);
+    let utc = parse_timestamp(&body).ok()? - i64::from(offset.unwrap_or(0)) * 1_000_000;
+    Some(render_timestamptz(utc, tz))
 }
 
 /// PostgreSQL's `time` binary form: microseconds since midnight.
@@ -51748,6 +52052,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
         return Ok(Statement::DropSequence {
             names,
             if_exists: d.missing_ok,
+            cascade: DropBehavior::try_from(d.behavior) == Ok(DropBehavior::DropCascade),
         });
     }
     // `DROP INDEX` / `DROP VIEW`: each object is a List of name parts.
@@ -52527,13 +52832,19 @@ fn plan_write_returning(
 /// `carry_subms` writes the companion into a scratch document; a remainder
 /// becomes another `$set`, its absence an explicit `$unset`, so an update to
 /// a whole-millisecond timestamp clears any remainder the row carried.
-fn set_stored_value(set: &mut Document, unset: &mut Vec<String>, field: String, value: Bson) {
+pub fn set_stored_value(set: &mut Document, unset: &mut Vec<String>, field: String, value: Bson) {
     let mut scratch = Document::new();
     let stored = carry_subms(&mut scratch, &field, value);
     let companion = companion_field(&field);
     match scratch.get(&companion) {
         Some(rem) => {
             set.insert(companion, rem.clone());
+        }
+        // A key's members are every row's.
+        None if field.starts_with("_id.") => {
+            if matches!(stored, Bson::DateTime(_)) {
+                set.insert(companion, 0_i32);
+            }
         }
         None => unset.push(companion),
     }
@@ -52611,6 +52922,11 @@ fn assign_value(value: Bson, source: &str, target: &str) -> Result<Bson> {
             if let Some(v) = timestamptz_as_local(&value, target)? {
                 return Ok(v);
             }
+        }
+        // Into the string types by `timestamptz_out`: the value alone would
+        // print as a `timestamp`, without its zone.
+        if matches!(target, "text" | "varchar" | "bpchar" | "name") {
+            return cast_value(Bson::String(typeout::cast_text(&value, source)), target);
         }
     }
     if source == "timestamptz[]" && target == "timestamptz[]" && matches!(value, Bson::Array(_)) {
@@ -54873,7 +55189,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                             }
                             _ => t.clone(),
                         };
-                        Bson::String(text)
+                        Bson::String(stored_names::shown(&text))
                     })
             }));
         }
@@ -55035,35 +55351,6 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                     .map_or(Bson::Null, |(_, t)| Bson::String(t.clone()))
             }));
         }
-        // `pg_get_triggerdef(trigger [, pretty])`: the CREATE TRIGGER, its
-        // table schema-qualified unless `pretty`.
-        if func_name(f).as_deref() == Some("pg_get_triggerdef")
-            && !f.args.is_empty()
-            && !correlated::user_function_named("pg_get_triggerdef")
-        {
-            let oid = match const_value(&f.args[0], params)? {
-                Bson::Int32(i) => i64::from(i),
-                Bson::Int64(i) => i,
-                Bson::Null => return Ok(Bson::Null),
-                _ => -1,
-            };
-            let pretty = matches!(
-                f.args.get(1).map(|a| const_value(a, params)).transpose()?,
-                Some(Bson::Boolean(true))
-            );
-            return Ok(TRIGGER_DEFS.with(|d| {
-                d.borrow()
-                    .iter()
-                    .find(|(o, _)| *o == oid)
-                    .map_or(Bson::Null, |(_, t)| {
-                        Bson::String(if pretty {
-                            t.replacen(" ON public.", " ON ", 1)
-                        } else {
-                            t.clone()
-                        })
-                    })
-            }));
-        }
         // `pg_get_indexdef(index [, column, pretty])`: the CREATE INDEX, its
         // table schema-qualified unless `pretty`; with a column number, that
         // key column alone (without its ordering), or '' past the last.
@@ -55088,29 +55375,22 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 Some(Bson::Boolean(true))
             );
             let Some(def) = deferred::read(&INDEX_DEFS, |d| {
-                d.iter().find(|(o, _)| *o == oid).map(|(_, t)| t.clone())
+                d.iter()
+                    .find(|(o, ..)| *o == oid)
+                    .map(|(_, plain, shown)| if pretty { shown } else { plain }.clone())
             }) else {
                 return Ok(Bson::Null);
             };
+            let def = stored_names::shown(&def);
             if column > 0 {
                 let key = index_def_keys(&def)
                     .into_iter()
                     .nth(usize::try_from(column - 1).unwrap_or(usize::MAX))
-                    .map(|k| {
-                        k.trim_end_matches(" NULLS FIRST")
-                            .trim_end_matches(" NULLS LAST")
-                            .trim_end_matches(" DESC")
-                            .trim_end_matches(" ASC")
-                            .to_string()
-                    })
+                    .map(|k| index_key_text(&k).key.to_string())
                     .unwrap_or_default();
                 return Ok(Bson::String(key));
             }
-            return Ok(Bson::String(if pretty {
-                def.replacen(" ON public.", " ON ", 1)
-            } else {
-                def
-            }));
+            return Ok(Bson::String(def));
         }
         // `__alias_check(name, expr, args...)` (`builtin_alias`): the call's
         // argument types, now known, must be ones a `name` overload takes.
@@ -57230,14 +57510,26 @@ fn is_timestamp_field(def: &TableDef, field: &str) -> bool {
     matches!(field_type(def, field), Some("timestamp" | "timestamptz"))
 }
 
+/// Is a comparison of a column of type `ty` one its stored form cannot
+/// answer? An `interval`'s fields differ where it is equal (`1 day`, `24
+/// hours`), a `timetz` is ordered by its instant, a range by its bounds
+/// (whose text differs where the bound does not: `[1,2]`, `[1.0,2.0]`).
+fn compared_per_row(ty: &str) -> bool {
+    matches!(ty, "interval" | "timetz") || range::is_range_type(ty) || range::is_multirange_type(ty)
+}
+
 /// A string literal compared with a column is PostgreSQL's UNKNOWN-typed
 /// constant, and resolves to the COLUMN's type: `n > '5'` compares integers
 /// and `t > '2026-03-01'` instants. Left a string, the filter compared across
 /// BSON types and matched NOTHING -- a silent empty answer for every quoted
 /// number, boolean, timestamp or interval in a WHERE (measured 2026-09-29:
-/// 15 of 23 shapes). The types listed are the ones stored as something other
-/// than their text; a text-stored type (date, time, uuid) compares correctly
-/// as a string already and is left alone.
+/// 15 of 23 shapes). A type stored as its text (time, uuid, macaddr) is stored
+/// as its OUTPUT text, so its literal is read and printed as the type does
+/// first: `t = '10:00'` and `u = 'A0EE...'` matched no row. A type whose
+/// equal values print differently, or whose order is not its text's
+/// (interval, timetz, the ranges), is evaluated per row.
+///
+/// [`compared_per_row`] names those types.
 fn coerce_to_column(def: &TableDef, field: &str, value: Bson) -> Result<Bson> {
     // PostgreSQL resolves `float8 = numeric` (either way round) as `float8 =
     // float8`, casting the numeric side. A numeric constant against a
@@ -57282,16 +57574,30 @@ fn coerce_to_column(def: &TableDef, field: &str, value: Bson) -> Result<Bson> {
         };
         return Ok(trim_bpchar_deep(value));
     }
+    // `interval '1 day' = interval '24 hours'`, and a `timetz` is compared by
+    // its instant first.
+    if let Some(ty) = field_type(def, field).filter(|t| compared_per_row(t)) {
+        if value != Bson::Null {
+            return Err(Error::Unsupported(format!("a {ty} comparison")));
+        }
+    }
+    // `time < interval`: the TIME is what PostgreSQL casts.
+    if field_type(def, field) == Some("time") && matches!(value, Bson::Document(_)) {
+        return Err(Error::Unsupported("a time against an interval".into()));
+    }
     let Bson::String(_) = &value else {
         return Ok(value);
     };
     match field_type(def, field) {
+        Some(ty @ ("time" | "uuid" | "macaddr" | "macaddr8" | "tsvector" | "tsquery")) => {
+            cast_value(value, ty)
+        }
         // A jsonb compares by VALUE (`{"x":1}` = `{"x":1.0}`), which the
         // stored text cannot -- evaluated per row instead.
         Some("jsonb") => Err(Error::Unsupported("a jsonb comparison".into())),
         Some(
             ty @ ("int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "bool" | "timestamp"
-            | "timestamptz" | "interval" | "oid" | "money" | "bytea"),
+            | "timestamptz" | "oid" | "money" | "bytea"),
         ) => cast_value(value, ty),
         // A date is stored as its text, but the literal is read AS a date
         // first: `d < '2020-01-01 10:00'` compares with `2020-01-01`.
@@ -57336,6 +57642,47 @@ fn timestamp_filter(field: &str, op: &str, value: &Bson) -> Option<Document> {
     Some(doc! { "$or": [finite, { field: beyond }] })
 }
 
+/// The most values a list over a timestamp column is lowered to an arm each
+/// for; a longer one is grouped ([`timestamp_in_filter`]).
+const TIMESTAMP_ARMS: usize = 32;
+
+/// `field IN (values)` over a timestamp column (`NOT IN` when `negated`), the
+/// values grouped by their microsecond remainder: at most a thousand arms,
+/// however long the list (a subquery's rows), each one lookup of the
+/// millisecond. `None` when a value is not one a timestamp column holds.
+fn timestamp_in_filter(field: &str, values: &[Bson], negated: bool) -> Option<Document> {
+    let comp = companion_field(field);
+    let mut groups: std::collections::BTreeMap<i32, Vec<Bson>> = std::collections::BTreeMap::new();
+    for v in values {
+        let (stored, rem) = match v {
+            Bson::DateTime(_) | Bson::String(_) => (v.clone(), 0),
+            Bson::Document(d) => (
+                d.get(COMPOSITE_DATE)?.clone(),
+                d.get(COMPOSITE_US)?.as_i32()?,
+            ),
+            _ => return None,
+        };
+        groups.entry(rem).or_default().push(stored);
+    }
+    let arms: Vec<Document> = groups
+        .into_iter()
+        .map(|(rem, stored)| {
+            let rem = if rem == 0 {
+                no_remainder(field)
+            } else {
+                Bson::Int32(rem)
+            };
+            doc! { &comp: rem, field: { "$in": stored } }
+        })
+        .collect();
+    let list = if negated {
+        doc! { "$nor": arms }
+    } else {
+        doc! { "$or": arms }
+    };
+    Some(doc! { "$and": [list, { field: { "$ne": Bson::Null } }] })
+}
+
 /// A comparison with `infinity` / `-infinity` itself, by PostgreSQL's order.
 fn infinite_timestamp_filter(field: &str, op: &str, value: &str) -> Option<Document> {
     let infinity = match value.trim().to_ascii_lowercase().as_str() {
@@ -57373,11 +57720,11 @@ fn finite_timestamp_filter(field: &str, op: &str, value: &Bson) -> Option<Docume
     let comp = companion_field(field);
     // The remainder of a stored row is its companion, or 0 when absent.
     let rem_eq = if us == 0 {
-        doc! { &comp: { "$exists": false } }
+        doc! { &comp: no_remainder(field) }
     } else {
         doc! { &comp: us }
     };
-    let rem_gt = if us == 0 {
+    let rem_gt = if us == 0 && !field.starts_with("_id.") {
         doc! { &comp: { "$exists": true } }
     } else {
         doc! { &comp: { "$gt": us } }
@@ -57385,7 +57732,11 @@ fn finite_timestamp_filter(field: &str, op: &str, value: &Bson) -> Option<Docume
     let rem_lt = if us == 0 {
         None
     } else {
-        Some(doc! { "$or": [ { &comp: { "$exists": false } }, { &comp: { "$lt": us } } ] })
+        Some(if field.starts_with("_id.") {
+            doc! { &comp: { "$lt": us } }
+        } else {
+            doc! { "$or": [ { &comp: { "$exists": false } }, { &comp: { "$lt": us } } ] }
+        })
     };
     let at = |rem: Document| -> Document {
         let mut d = doc! { field: date.clone() };
@@ -57474,12 +57825,13 @@ pub fn storage_comparison(filter: &Document) -> Option<(String, &'static str, Bs
                         }
                     }
                 }
-                (k, _) if k.starts_with('$') || k.contains('.') => {}
                 (k, v) if is_companion_field(k) => match v {
                     Bson::Int32(n) => rems.push(*n),
                     Bson::Document(ops) => rems.extend(ops.values().filter_map(Bson::as_i32)),
                     _ => {}
                 },
+                (k, _) if k.starts_with('$') => {}
+                (k, _) if k.strip_prefix("_id.").unwrap_or(k).contains('.') => {}
                 (k, Bson::Document(ops)) if ops.keys().all(|o| o.starts_with('$')) => {
                     for c in ops.values() {
                         if !matches!(c, Bson::Null | Bson::Document(_) | Bson::Array(_)) {
@@ -58422,6 +58774,9 @@ fn lower_scalar_array(
         .map(|el| match el {
             Bson::Null => Ok(el),
             el @ (Bson::Decimal128(_) | Bson::Double(_)) => coerce_to_column(def, &field, el),
+            el if compared_per_row(elem_type) || is_timestamp_field(def, &field) => {
+                coerce_to_column(def, &field, el)
+            }
             el => Ok(el),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -58452,7 +58807,15 @@ fn lower_scalar_array(
         if nonnull.is_empty() {
             return Ok(match_nothing());
         }
-        let numeric = nonnull.iter().any(|v| needs_numeric_filter(def, &field, v));
+        // A timestamp is compared with its microseconds, which are beside
+        // the field: a `$in` on the field alone finds the millisecond.
+        let numeric = is_timestamp_field(def, &field)
+            || nonnull.iter().any(|v| needs_numeric_filter(def, &field, v));
+        if op == "=" && is_timestamp_field(def, &field) && nonnull.len() > TIMESTAMP_ARMS {
+            if let Some(d) = timestamp_in_filter(&field, &nonnull, false) {
+                return Ok(d);
+            }
+        }
         if op == "="
             && numeric
             && !is_timestamp_field(def, &field)
@@ -58487,7 +58850,13 @@ fn lower_scalar_array(
     if nonnull.is_empty() {
         return Ok(Document::new());
     }
-    let numeric = nonnull.iter().any(|v| needs_numeric_filter(def, &field, v));
+    let numeric = is_timestamp_field(def, &field)
+        || nonnull.iter().any(|v| needs_numeric_filter(def, &field, v));
+    if op == "<>" && is_timestamp_field(def, &field) && nonnull.len() > TIMESTAMP_ARMS {
+        if let Some(d) = timestamp_in_filter(&field, &nonnull, true) {
+            return Ok(d);
+        }
+    }
     if op == "<>"
         && numeric
         && !is_timestamp_field(def, &field)
@@ -58698,6 +59067,11 @@ fn lower_in(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
     // per-value arms the numeric case already builds.
     let numeric = is_timestamp_field(def, &field)
         || values.iter().any(|v| needs_numeric_filter(def, &field, v));
+    if is_timestamp_field(def, &field) && !(negated && saw_null) && values.len() > TIMESTAMP_ARMS {
+        if let Some(d) = timestamp_in_filter(&field, &values, negated) {
+            return Ok(d);
+        }
+    }
     // A list over a numeric column, every value a numeric operand: one
     // `$in` per storage form rather than an arm per value.
     if numeric

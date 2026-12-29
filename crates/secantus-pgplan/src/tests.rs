@@ -3059,6 +3059,7 @@ fn generate_series_counts_by_its_step() {
             int8: false,
         }
         .values()
+        .collect::<Vec<i64>>()
     };
     assert_eq!(vals(1, 5, 1), vec![1, 2, 3, 4, 5]);
     assert_eq!(vals(1, 10, 3), vec![1, 4, 7, 10]);
@@ -3161,7 +3162,7 @@ fn a_set_returning_function_in_the_select_list_makes_rows() {
     match plan_ok("SELECT generate_series(1,3)") {
         Statement::Select(sel) => {
             let series = sel.series.expect("a series");
-            assert_eq!(series.values(), vec![1, 2, 3]);
+            assert_eq!(series.values().collect::<Vec<_>>(), [1, 2, 3]);
             assert_eq!(series.column, "generate_series");
             assert_eq!(
                 sel.columns,
@@ -3238,16 +3239,20 @@ fn a_series_reads_its_bounds_from_parameters() {
         }
     };
     assert_eq!(
-        series(&[Bson::String("4".into())]).values(),
+        series(&[Bson::String("4".into())])
+            .values()
+            .collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
     // Whitespace around a bound is accepted, as PostgreSQL's integer parser is.
     assert_eq!(
-        series(&[Bson::String(" 3 ".into())]).values(),
+        series(&[Bson::String(" 3 ".into())])
+            .values()
+            .collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
     // A NULL bound: zero rows, not an error.
-    assert!(series(&[Bson::Null]).values().is_empty());
+    assert_eq!(series(&[Bson::Null]).values().count(), 0);
 
     let err = plan_with_params(
         "SELECT * FROM generate_series(1, $1)",
@@ -4388,10 +4393,10 @@ fn left_join_reduced_by_a_strict_where_on_its_nullable_side() {
 }
 
 /// The narrow join path reads each WHERE constant as its column's type, as
-/// a one-table filter does: an untyped `'1'` against an `int4` column is
-/// the integer, `'{ab}'` against a `text[]` the array, and a `char(n)`
-/// constant loses the blanks its cast added. Compared as written, each
-/// matched nothing (RP-723, RP-724).
+/// a one-table filter does: an untyped `'1'` against an `int4` column is the
+/// integer. A type it does not compare as PostgreSQL does (`char(n)`, an
+/// array) goes to the general join, whose filters resolve the operator
+/// (RP-723, RP-724; the rows are in `pg_corpora/join_constants.sql`).
 #[test]
 fn a_narrow_join_reads_its_where_constants_as_the_columns_type() {
     let two = |name: &str| -> Option<TableDef> {
@@ -4406,29 +4411,25 @@ fn a_narrow_join_reads_its_where_constants_as_the_columns_type() {
             )
         })
     };
-    let value_of = |sql: &str| match plan(sql, &two) {
+    let narrow = |sql: &str| match plan(sql, &two) {
         Ok(Statement::Select(s)) => s
             .join
-            .and_then(|j| j.filter.first().map(|p| p.value.clone())),
+            .map(|j| j.filter.iter().map(|p| p.value.clone()).collect::<Vec<_>>()),
         other => panic!("{sql}: {other:?}"),
     };
     assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where e.a = '1'"),
-        Some(Bson::Int32(1))
+        narrow("select e.a from e join k on e.a = k.a where e.a = '1'"),
+        Some(vec![Bson::Int32(1)])
     );
-    assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where k.c = 'ab '::char(3)"),
-        Some(Bson::String("ab".into()))
-    );
-    assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where e.t = '{ab}'"),
-        Some(Bson::Array(vec![Bson::String("ab".into())]))
-    );
-    // A text constant is compared as text, blanks and all.
-    assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where k.c = 'ab '::text"),
-        Some(Bson::String("ab ".into()))
-    );
+    for predicate in ["k.c = 'ab '::char(3)", "e.t = '{ab}'"] {
+        assert_eq!(
+            narrow(&format!(
+                "select e.a from e join k on e.a = k.a where {predicate}"
+            )),
+            None,
+            "{predicate}"
+        );
+    }
 }
 
 /// A join qual over two aliases of the same column name: each reference
@@ -9473,4 +9474,33 @@ fn a_volatile_call_is_an_expression_read_each_row() {
         scan_expr_quals("select * from t where n + random() < 2"),
         None
     );
+}
+
+/// A series says how many rows it has before one is made.
+#[test]
+fn a_series_length_is_its_number_of_values() {
+    for (start, stop, step) in [
+        (1, 3, 1),
+        (1, 3, 2),
+        (1, 4, 2),
+        (3, 1, 1),
+        (3, 1, -1),
+        (3, 1, -2),
+        (1, 3, -1),
+        (5, 5, 1),
+        (5, 5, -1),
+        (5, 5, 0),
+        (i64::MAX - 1, i64::MAX, 1),
+        (i64::MIN, i64::MIN + 5, 3),
+    ] {
+        let series = Series {
+            int8: false,
+            column: String::new(),
+            start,
+            stop,
+            step,
+        };
+        let values: Vec<i64> = series.values().collect();
+        assert_eq!(series.len(), values.len() as u64, "{start} {stop} {step}");
+    }
 }

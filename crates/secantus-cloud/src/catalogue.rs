@@ -5,9 +5,11 @@
 //! object store beside the database's volume ([`crate::volumes`]), so that
 //! another host can serve the database when this one is lost.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
@@ -15,6 +17,7 @@ use redb::{
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Verifier;
+use crate::locked;
 
 /// Which server a database runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -121,6 +124,8 @@ const LAST_WAKE: TableDefinition<&str, u64> = TableDefinition::new("last_wake");
 /// may say less than the volume holds: another run's are not believed.
 const HEADS: TableDefinition<&str, (u64, u64)> = TableDefinition::new("heads");
 const SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
+/// The setting that is there once every record of the store is here.
+const COMPLETE: &str = "complete";
 
 /// Pages `redb` may keep in memory. The file system caches the rest.
 const CACHE_BYTES: usize = 32 << 20;
@@ -158,6 +163,11 @@ pub struct Catalogue {
     db: Arc<Database>,
     /// This run of the gateway.
     run: u64,
+    /// Whether it holds every record the store does.
+    complete: Arc<AtomicBool>,
+    /// What was removed before it did, so that a copy read from the store
+    /// earlier does not come back.
+    removed: Arc<Mutex<HashSet<String>>>,
 }
 
 fn decode(id: &str, bytes: &[u8]) -> Result2<Record> {
@@ -178,12 +188,31 @@ impl Catalogue {
         tx.open_table(BRANCHES)?;
         tx.open_table(LAST_WAKE)?;
         tx.open_table(HEADS)?;
-        tx.open_table(SETTINGS)?;
+        let complete = tx.open_table(SETTINGS)?.get(COMPLETE)?.is_some();
         tx.commit()?;
         Ok(Catalogue {
             db: Arc::new(db),
             run: rand::random(),
+            complete: Arc::new(complete.into()),
+            removed: Arc::default(),
         })
+    }
+
+    /// Whether this holds every record the store does. A new file does not
+    /// until [`crate::volumes::Volumes::recover`] has read them all.
+    pub fn is_complete(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
+    }
+
+    pub async fn set_complete(&self) -> Result2<()> {
+        self.write(|tx| {
+            tx.open_table(SETTINGS)?.insert(COMPLETE, &[][..])?;
+            Ok(())
+        })
+        .await?;
+        self.complete.store(true, Ordering::Release);
+        locked(&self.removed).clear();
+        Ok(())
     }
 
     /// Run a write and commit it to the disk.
@@ -254,13 +283,23 @@ impl Catalogue {
         .await
     }
 
-    /// Store many new records under one commit.
-    pub async fn put_all(&self, records: Vec<Record>) -> Result2<()> {
+    /// Add records read from the store, under one commit. What is here
+    /// already is newer, and what was removed since stays so; once every
+    /// record is here, there is nothing to learn.
+    pub async fn learn(&self, records: Vec<Record>) -> Result2<()> {
+        let (complete, removed) = (self.complete.clone(), self.removed.clone());
         self.write(move |tx| {
+            if complete.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let mut databases = tx.open_table(DATABASES)?;
             let mut branches = tx.open_table(BRANCHES)?;
             for record in &records {
-                databases.insert(record.id.as_str(), encode(record).as_slice())?;
+                let id = record.id.as_str();
+                if locked(&removed).contains(id) || databases.get(id)?.is_some() {
+                    continue;
+                }
+                databases.insert(id, encode(record).as_slice())?;
                 if let Some(parent) = &record.parent {
                     branches.insert((parent.database.as_str(), record.id.as_str()), ())?;
                 }
@@ -272,8 +311,12 @@ impl Catalogue {
 
     pub async fn remove(&self, record: &Record) -> Result2<()> {
         let record = record.clone();
+        let removed = (!self.is_complete()).then(|| self.removed.clone());
         self.write(move |tx| {
             let id = record.id.as_str();
+            if let Some(removed) = removed {
+                locked(&removed).insert(id.to_owned());
+            }
             tx.open_table(DATABASES)?.remove(id)?;
             tx.open_table(LAST_WAKE)?.remove(id)?;
             tx.open_table(HEADS)?.remove(id)?;
@@ -299,12 +342,21 @@ impl Catalogue {
         Ok(records)
     }
 
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> Result2<u64> {
         Ok(self.db.begin_read()?.open_table(DATABASES)?.len()?)
     }
 
-    pub fn is_empty(&self) -> Result2<bool> {
-        Ok(self.len()? == 0)
+    /// Which of these ids have no record here.
+    pub fn unknown(&self, ids: Vec<DbId>) -> Result2<Vec<DbId>> {
+        let table = self.db.begin_read()?.open_table(DATABASES)?;
+        let mut out = Vec::new();
+        for id in ids {
+            if table.get(id.as_str())?.is_none() {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     /// One of the branches made from this database, if it has any.
@@ -430,6 +482,38 @@ pub(crate) mod tests {
         }
         assert_eq!(seen, ids);
         assert_eq!(c.get(&DbId::random()).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn what_is_learnt_from_the_store_never_replaces_or_brings_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.redb");
+        let (gone, changed, other) = (record(None), record(None), record(None));
+        {
+            let c = Catalogue::open(&path).unwrap();
+            assert!(!c.is_complete());
+            let newer = Record {
+                name: Some("newer".into()),
+                ..changed.clone()
+            };
+            c.put(&newer).await.unwrap();
+            c.put(&gone).await.unwrap();
+            c.remove(&gone).await.unwrap();
+            c.learn(vec![gone.clone(), changed.clone(), other.clone()])
+                .await
+                .unwrap();
+            assert_eq!(c.get(&gone.id).unwrap(), None);
+            assert_eq!(c.get(&changed.id).unwrap(), Some(newer));
+            assert_eq!(c.get(&other.id).unwrap(), Some(other.clone()));
+            let ids = vec![gone.id.clone(), other.id.clone()];
+            assert_eq!(c.unknown(ids).unwrap(), std::slice::from_ref(&gone.id));
+            c.set_complete().await.unwrap();
+        }
+        let c = Catalogue::open(&path).unwrap();
+        assert!(c.is_complete());
+        c.remove(&other).await.unwrap();
+        c.learn(vec![other.clone()]).await.unwrap();
+        assert_eq!(c.get(&other.id).unwrap(), None);
     }
 
     #[tokio::test]

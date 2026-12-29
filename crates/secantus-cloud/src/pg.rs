@@ -516,12 +516,14 @@ async fn login(
     client: &mut Client,
     startup: &Startup,
 ) -> Result<(crate::catalogue::DbId, String, Vec<u8>), Refusal> {
-    let found = shared.look_up(
-        Engine::Postgresql,
-        client.server_name(),
-        &startup.user,
-        startup.option.as_deref(),
-    );
+    let found = shared
+        .look_up(
+            Engine::Postgresql,
+            client.server_name(),
+            &startup.user,
+            startup.option.as_deref(),
+        )
+        .await;
     let failed = || {
         let mut fatal = Fatal::new(
             "28P01",

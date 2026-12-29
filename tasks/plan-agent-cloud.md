@@ -59,6 +59,7 @@ per line:
 
     -> {"op":"open","database":"<id>","store":"unix:///.../s.sock",
         "volume":"<id>","cache_dir":"/...","listen":"/.../w.sock","cache_mb":256,"memory_mb":1024,
+        "disk_mb":4096,
         "head":n}                       head: where the volume ends, if known
     <- {"ok":true,"ms":12.3}            the socket is listening
     -> {"op":"status"}
@@ -113,8 +114,13 @@ a control group of its own (`crates/secantus-cloud/src/limits.rs`): at most
 `--worker-memory-mb`, one database's share of the processor however many
 threads it runs, and at most `--worker-processors` if that is given. The gateway needs
 control groups given to it (root, or `Delegate=yes`); without them memory alone
-is bounded. `--max-connections` bounds how many connections are logged in to one
-database. Not done yet: a user per worker, and a limit on what it writes.
+is bounded. Past its memory limit the kernel ends a worker and every connection
+to it, so a worker looks at its own size as it runs
+(`crates/secantus-core/src/process_memory.rs`) and refuses the statement that
+would pass it, 96 MB before. One local file of its may hold `disk_mb` at most,
+and the gateway stops one whose files hold more between them. `--max-connections` bounds how many connections are logged in to one
+database. A worker started by root gives up every capability first. Not done
+yet: a user of its own for each.
 
 **An awake database that nobody uses should cost its memory and nothing else.**
 Its background threads sleep until their next run instead of looking at a flag
@@ -125,7 +131,12 @@ sample is off in the cloud's workers.
 
 The store holds the authoritative copy of every database's record, so a gateway
 that starts with an empty catalogue learns them all from it: that is how a lost
-host is replaced. Two at once cannot lose or mix writes, because a volume's
+host is replaced. It serves at once: a database it does not know yet it looks
+up in the store when somebody asks for it, while it reads the others behind
+that (a million in two minutes on a busy 4-core machine). Until it knows them
+all, `/v1/stats` says `"complete": false`, a list may be short, and a delete is
+answered 503, because a branch not known yet could need what it deletes. A
+gateway that is stopped before it is done goes on when it starts again. Two at once cannot lose or mix writes, because a volume's
 segments are created and never replaced, so the second writer is fenced. The
 gateway that is replaced sees it within 5 seconds and stops; until then it may
 answer reads of what was asleep there from before the move.

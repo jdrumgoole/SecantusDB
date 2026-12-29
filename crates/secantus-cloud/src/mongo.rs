@@ -563,7 +563,7 @@ impl Connection {
                     self.buf.extend_from_slice(&rest);
                     return self.relay(message.len(), msg.flags).await;
                 }
-                let reply = self.command(&name, &request);
+                let reply = self.command(&name, &request).await;
                 if is_hello(&name) && reply.get_f64("ok") == Ok(1.0) {
                     return self
                         .answer_hello(request_id, msg.flags, &request, reply)
@@ -578,7 +578,7 @@ impl Connection {
                 let request = decode(query.query).map_err(|e| invalid(e.to_string()))?;
                 let name = request.keys().next().cloned().unwrap_or_default();
                 let reply = if is_hello(&name) {
-                    self.command(&name, &request)
+                    self.command(&name, &request).await
                 } else {
                     // mongod 8.2.11's words (measured 2026-12-28).
                     CommandError::new(
@@ -614,11 +614,11 @@ impl Connection {
     }
 
     /// The reply to a command that is answered here.
-    fn command(&mut self, name: &str, request: &Document) -> Document {
+    async fn command(&mut self, name: &str, request: &Document) -> Document {
         let db = request.get_str("$db").unwrap_or("admin");
         let reply = match name {
-            "hello" | "isMaster" | "ismaster" => self.hello(request),
-            "saslStart" => self.sasl_start(request, db),
+            "hello" | "isMaster" | "ismaster" => self.hello(request).await,
+            "saslStart" => self.sasl_start(request, db).await,
             "saslContinue" => self.sasl_continue(request),
             _ => match &self.login {
                 None => {
@@ -675,7 +675,7 @@ impl Connection {
         ctx
     }
 
-    fn hello(&mut self, request: &Document) -> Result<Document, CommandError> {
+    async fn hello(&mut self, request: &Document) -> Result<Document, CommandError> {
         let mut asked = request.clone();
         // Not offered: a compressed request would have to be decompressed
         // here to see where it goes. mongod answers as much when started with
@@ -700,7 +700,7 @@ impl Connection {
             // again with `saslStart`, as with mongod.
             if start.contains_key("saslStart") {
                 let db = start.get_str("db").unwrap_or("admin").to_owned();
-                if let Ok(mut begun) = self.sasl_start(start, &db) {
+                if let Ok(mut begun) = self.sasl_start(start, &db).await {
                     begun.remove("ok");
                     reply.insert("speculativeAuthenticate", begun);
                 }
@@ -746,7 +746,7 @@ impl Connection {
                         return Ok(false);
                     }
                 }
-                if let Ok(fresh) = self.hello(&doc! {"hello": 1}) {
+                if let Ok(fresh) = self.hello(&doc! {"hello": 1}).await {
                     for key in ["lastWrite", "localTime"] {
                         if let (Some(old), Some(new)) = (reply.get_mut(key), fresh.get(key)) {
                             *old = new.clone();
@@ -778,7 +778,11 @@ impl Connection {
     /// Begin a login: `saslStart`, or `hello`'s `speculativeAuthenticate`.
     /// The answers are mongod 8.2.11's (measured 2026-12-28), but that a user
     /// who does not exist fails at the second step, with everybody else.
-    fn sasl_start(&mut self, request: &Document, source: &str) -> Result<Document, CommandError> {
+    async fn sasl_start(
+        &mut self,
+        request: &Document,
+        source: &str,
+    ) -> Result<Document, CommandError> {
         self.conversation = None;
         self.conversed = true;
         let missing = |field: &str| {
@@ -802,7 +806,8 @@ impl Connection {
         let name = secantus_auth::peek_username(&sent.bytes).ok_or_else(authentication_failed)?;
         let found = self
             .shared
-            .look_up(Engine::Mongodb, self.client.server_name(), &name, None);
+            .look_up(Engine::Mongodb, self.client.server_name(), &name, None)
+            .await;
         let (first, mut scram) =
             secantus_auth::begin_scram(1, source, &sent.bytes, Some(found.credentials))
                 .map_err(|_| authentication_failed())?;
