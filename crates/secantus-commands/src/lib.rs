@@ -121,6 +121,7 @@ pub mod stepdown;
 pub mod storage;
 mod text;
 mod text_index;
+mod text_pipeline;
 mod timeseries;
 mod tomcrypt_md5;
 mod ts_bucket_ns;

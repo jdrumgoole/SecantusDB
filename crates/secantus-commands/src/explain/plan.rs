@@ -6284,7 +6284,22 @@ fn keeps_metadata(q: &Query, projection: Option<&Document>) -> bool {
     }
     // `returnKey` keeps each member's index key, which the `simple` sort
     // would discard (measured 8.2.11, RM-566: `RETURN_KEY <- SORT default`).
-    q.return_key || q.show_record_id || projection.is_some_and(|p| p.values().any(reads_metadata))
+    q.return_key
+        || q.show_record_id
+        || projection.is_some_and(|p| p.values().any(reads_metadata))
+        || sort_of(q).is_some_and(|s| s.values().any(reads_metadata))
+}
+
+/// A sort's pattern as mongod's `SORT` prints it: a `$meta` in it under a
+/// made-up name (`SortPattern::serialize`; measured 8.2.11, 2026-12-28).
+fn sort_pattern(sort: &Document) -> Document {
+    sort.iter()
+        .enumerate()
+        .map(|(at, (field, by))| match by {
+            Bson::Document(_) => (format!("$computed{at}"), by.clone()),
+            _ => (field.clone(), by.clone()),
+        })
+        .collect()
 }
 
 fn runs_below_sort(projection: &Document, sort: &Document) -> bool {
@@ -6403,7 +6418,7 @@ fn wrap(a: Access, q: &Query) -> Node {
     let absorbed = (q.limit > 0 || q.spent).then_some(q.limit + q.skip);
     let keeps_metadata = keeps_metadata(q, q_projection);
     let sort_node = |input: Node, on_keys: bool| Node::Sort {
-        pattern: blocking.cloned().unwrap_or_default(),
+        pattern: blocking.map(sort_pattern).unwrap_or_default(),
         limit: absorbed,
         on_keys,
         keeps_metadata,

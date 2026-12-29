@@ -884,6 +884,18 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // Through a view, the entry of the collection beneath it.
                 let entries = crate::list_catalog::entries(storage, &ctx.db_name, Some(c))?;
                 (ns, entries, pipeline[1..].to_vec())
+            } else if let Some(found) = crate::text_pipeline::read(
+                storage,
+                &ctx.db_name,
+                c,
+                &format!("{}.{asked}", ctx.db_name),
+                &pipeline,
+                &vars,
+                collation.as_ref(),
+            )? {
+                read_pipeline = vec![Bson::Document(doc! { "$match": found.filter })];
+                read_pipeline.extend(found.rest.iter().cloned());
+                (ns, found.docs, found.rest)
             } else {
                 // A `$natural` hint's direction, which a `$geoNear` refuses
                 // with its own words and its own checks first (RM-918).
@@ -4858,6 +4870,13 @@ thread_local! {
     static COMMAND_NS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The namespace of the `aggregate` command running on this thread.
+fn command_namespace(db: &str) -> String {
+    COMMAND_NS
+        .with(|ns| ns.borrow().clone())
+        .unwrap_or_else(|| db.to_string())
+}
+
 /// While alive, a sub-pipeline of `kind` is running.
 struct InSubPipeline;
 
@@ -5405,9 +5424,39 @@ fn apply_lookup(
             },
         )?;
     }
+    // A sub-pipeline that searches for text reads what its search finds,
+    // for every outer document the same.
+    let searched = match sub_pipeline {
+        Some(sub) if docs.is_empty() => None,
+        Some(sub) => crate::text_pipeline::read_nested(
+            storage,
+            db,
+            from,
+            &command_namespace(db),
+            sub,
+            vars,
+            collation,
+        )?,
+        None => None,
+    };
+    if searched.is_some() && local_field.is_some() && foreign_field.is_some() {
+        return Err(CommandError::new(
+            17313,
+            "Location17313",
+            format!(
+                "Executor error during aggregate command on namespace: {} :: caused by :: $match \
+                 with $text is only allowed as the first pipeline stage",
+                command_namespace(db)
+            ),
+        ));
+    }
+    let searched_rest = searched.as_ref().map(|found| found.rest.clone());
+    let sub_pipeline = searched_rest.as_ref().or(sub_pipeline);
     // Materialise the foreign collection once (the whole join's candidate pool).
-    let foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
+    let foreign: Vec<Document> = match searched {
+        Some(found) => found.docs,
+        None => collection_documents(storage, db, from, &Document::new(), collation)?,
+    };
 
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
@@ -5748,9 +5797,26 @@ fn apply_union_with(
         &sys,
         collation,
     );
-    let mut foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
-    if let Some(sub) = sub_pipeline {
+    let searched = match sub_pipeline {
+        Some(sub) => crate::text_pipeline::read_nested(
+            storage,
+            db,
+            from,
+            &command_namespace(db),
+            sub,
+            &sys,
+            collation,
+        )?,
+        None => None,
+    };
+    let (mut foreign, searched_rest) = match searched {
+        Some(found) => (found.docs, Some(found.rest)),
+        None => (
+            collection_documents(storage, db, from, &Document::new(), collation)?,
+            None,
+        ),
+    };
+    if let Some(sub) = searched_rest.as_ref().or(sub_pipeline) {
         let _sub = InSubPipeline::enter(SubPipeline::UnionWith);
         // A `$sort` in the sub-pipeline sets the sort key its own
         // `{$meta: "sortKey"}` and `$_internalSetWindowFields` ranks read, as
@@ -6198,6 +6264,31 @@ pub(crate) fn collection_documents(
             &Vars::new(),
             collation,
             false,
+        );
+    }
+    if let Some(found) = crate::text_pipeline::read_nested(
+        storage,
+        db,
+        coll,
+        &format!("{db}.{coll}"),
+        &[],
+        &Vars::new(),
+        collation,
+    )? {
+        let mut stages = found.rest;
+        if !filter.is_empty() {
+            stages.push(Bson::Document(doc! { "$match": filter.clone() }));
+        }
+        return run_segmented(
+            found.docs,
+            &stages,
+            db,
+            Some(coll),
+            &Vars::new(),
+            storage,
+            collation,
+            &Document::new(),
+            None,
         );
     }
     if !crate::views::is_view(storage, db, coll) {

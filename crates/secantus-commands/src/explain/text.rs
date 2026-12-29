@@ -206,6 +206,9 @@ pub(super) fn ordered(storage: &dyn Storage, ask: &Ask) -> Result<Option<Rows>, 
         return Ok(Some(Vec::new()));
     }
     let node = planned(storage, ask, &canonical)?;
+    if !storage.collection_exists(ask.db, ask.coll)? {
+        return Ok(Some(Vec::new()));
+    }
     let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
     let found = match crate::text::access(&plan::clauses(&canonical), &implied) {
         Some(Ok(access)) => {

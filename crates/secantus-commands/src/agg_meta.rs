@@ -525,7 +525,7 @@ fn replace_with(v: &mut Bson, kind: &str, with: &Bson) {
 }
 
 /// An inclusion `$project` (one that names a field to keep or compute).
-fn is_inclusion(spec: &Document) -> bool {
+pub(crate) fn is_inclusion(spec: &Document) -> bool {
     spec.iter().any(|(k, v)| {
         k != "_id"
             && !matches!(v, Bson::Int32(0) | Bson::Int64(0) | Bson::Boolean(false))

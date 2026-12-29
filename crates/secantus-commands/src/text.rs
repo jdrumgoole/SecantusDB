@@ -6,7 +6,7 @@
 //! `explain::text`, along the access [`access`] makes of it.
 
 use bson::{doc, Bson, Document};
-use secantus_core::fallback::Fallback;
+
 use secantus_core::fts::{Clause, Language, INDEX_FIELD, SCORE_FIELD, TERM_FIELD};
 
 use crate::storage::{Storage, StorageError};
@@ -29,12 +29,43 @@ pub(crate) fn holds(filter: &Document) -> bool {
     crate::aggregate::filter_has_text(filter)
 }
 
+thread_local! {
+    /// The name of a collection that is not there and is taken to have a
+    /// text index (`explain`'s check of a command over no documents).
+    static DRY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// While this lives, `coll` is taken to have a text index.
+pub(crate) struct DryIndex(Option<&'static str>);
+
+pub(crate) fn dry_index(coll: Option<&'static str>) -> DryIndex {
+    DryIndex(DRY.with(|d| d.replace(coll)))
+}
+
+impl Drop for DryIndex {
+    fn drop(&mut self) {
+        DRY.with(|d| d.set(self.0));
+    }
+}
+
+/// Whether `coll` is taken to have a text index.
+pub(crate) fn is_dry(coll: &str) -> bool {
+    DRY.with(|d| d.get()) == Some(coll)
+}
+
 /// The collection's text indexes, as `listIndexes` has them.
 pub(crate) fn indexes(
     storage: &dyn Storage,
     db: &str,
     coll: &str,
 ) -> Result<Vec<Document>, StorageError> {
+    if is_dry(coll) {
+        return Ok(vec![doc! {
+            "name": "text",
+            "key": { TERM_FIELD: "text", SCORE_FIELD: 1 },
+            "weights": { "$**": 1 },
+        }]);
+    }
     Ok(storage
         .list_indexes(db, coll)?
         .into_iter()
@@ -146,6 +177,19 @@ pub(crate) fn unbound(value: &mut Bson) {
         }
         Bson::Array(items) => items.iter_mut().for_each(unbound),
         _ => {}
+    }
+}
+
+/// A filter as it is shown, with no index in its `$text`.
+pub(crate) fn shown(filter: &Document) -> Document {
+    if !holds(filter) {
+        return filter.clone();
+    }
+    let mut shown = Bson::Document(filter.clone());
+    unbound(&mut shown);
+    match shown {
+        Bson::Document(d) => d,
+        _ => Document::new(),
     }
 }
 
@@ -383,14 +427,6 @@ pub(crate) fn attach_score(filter: &Document, doc: &mut Document) {
     if let Some(score) = score(filter, doc) {
         doc.insert(SCORE, score);
     }
-}
-
-/// mongod's refusal of a read of the text score where there is none.
-pub(crate) fn no_score() -> Fallback {
-    Fallback::mongo(
-        40218,
-        "query requires text score metadata, but it is not available",
-    )
 }
 
 #[cfg(test)]

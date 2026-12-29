@@ -1018,7 +1018,7 @@ pub(crate) fn text_query_problem(
     {
         return Some((2, "$text is not allowed in this context".to_string()));
     }
-    if !storage.collection_exists(db, coll).unwrap_or(false) {
+    if !crate::text::is_dry(coll) && !storage.collection_exists(db, coll).unwrap_or(false) {
         return Some((
             27,
             format!("text index required for $text query (no such collection '{db}.{coll}')"),
