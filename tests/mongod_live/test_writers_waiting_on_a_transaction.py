@@ -35,9 +35,17 @@ _TICKETS = 5
 _LIFETIME = "transactionLifetimeLimitSeconds"
 
 #: A wait that ended because something let it through, not because the
-#: transaction expired: far over what either server takes (0.01 s), far
+#: transaction expired: far over what this server takes (0.07 s at most), far
 #: under the 60 s lifetime.
 _SOON = 20.0
+
+#: The same for mongod where a transaction's statement queues for a ticket
+#: among writers that keep trying again. That wait has a long tail: half are
+#: over in 0.15 s, the longest of 118 took 4 s on an idle Mac, and one went
+#: past 20 s on a CI runner. A test that allows it raises the lifetime to
+#: `_LONG_LIFETIME`, so that expiry cannot be what ended the wait.
+_MONGOD_SOON = 300.0
+_LONG_LIFETIME = 3600
 
 
 @pytest.fixture(scope="module")
@@ -65,8 +73,8 @@ def _transaction() -> dict:
     }
 
 
-def _until(what: Callable[[], bool], message: str) -> None:
-    deadline = time.monotonic() + _SOON
+def _until(what: Callable[[], bool], message: str, limit: float = _SOON) -> None:
+    deadline = time.monotonic() + limit
     while not what():
         assert time.monotonic() < deadline, message
         time.sleep(0.02)
@@ -99,6 +107,8 @@ def test_waiting_writers_leave_the_transaction_a_ticket(few_tickets: dict, write
     got = {}
     for name, client in few_tickets.items():
         out = []
+        limit = _SOON if name == "rust" else _MONGOD_SOON
+        client.admin.command("setParameter", 1, **{_LIFETIME: _LONG_LIFETIME})
         for end in ("commit", "abort"):
             coll = _seed(client)
             failed: list[str] = []
@@ -117,13 +127,14 @@ def test_waiting_writers_leave_the_transaction_a_ticket(few_tickets: dict, write
                 _until(
                     lambda c=client: _waiting(c) >= _TICKETS + 1,
                     "the writers never met the transaction",
+                    limit,
                 )
                 began = time.monotonic()
                 coll.update_one({"_id": 1}, {"$inc": {"h": 1}}, session=session)
                 getattr(session, f"{end}_transaction")()
-                soon = time.monotonic() - began < _SOON
+                soon = time.monotonic() - began < limit
                 for t in writers:
-                    t.join(_SOON)
+                    t.join(limit)
             out.append(
                 {
                     "soon": soon and not any(t.is_alive() for t in writers),
@@ -131,6 +142,7 @@ def test_waiting_writers_leave_the_transaction_a_ticket(few_tickets: dict, write
                     "left": sorted(coll.find(), key=lambda d: d["_id"]),
                 }
             )
+        client.admin.command("setParameter", 1, **{_LIFETIME: 60})
         got[name] = out
     same(got["rust"], got["mongod"])
     assert all(o["soon"] for o in got["mongod"])
