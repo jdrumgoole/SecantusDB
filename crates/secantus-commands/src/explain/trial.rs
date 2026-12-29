@@ -21,7 +21,8 @@
 
 use super::bounds::Interval;
 use super::exec::{
-    between_ends, entries, fixed_extra, merge_head, Entry, Env, Head, Scan, Step, Work,
+    between_ends, entries, fixed_extra, holds_documents, merge_head, Entry, Env, Head, Scan, Step,
+    Work, HELD,
 };
 use super::node::{num, IxScan, Node, Stats, WorkCounts};
 use bson::Document;
@@ -40,6 +41,8 @@ struct Stage<'a> {
     inputs: Vec<Stage<'a>>,
     scan: Option<Scan>,
     pos: usize,
+    /// An `OR`'s or a SORT_MERGE's rows that came with their document.
+    held: BTreeSet<usize>,
     seen: BTreeSet<usize>,
     /// A DISTINCT_SCAN: the values it has handed over.
     prefixes: BTreeSet<Vec<Vec<u8>>>,
@@ -135,6 +138,7 @@ impl<'a> Stage<'a> {
             scan,
             pos: 0,
             seen: BTreeSet::new(),
+            held: BTreeSet::new(),
             prefixes: BTreeSet::new(),
             pending: Vec::new(),
             buffer: None,
@@ -198,6 +202,20 @@ impl<'a> Stage<'a> {
             Node::IxScan(ix) => Some((ix, self.scan.as_ref()?.found_at(row)?)),
             Node::Projection { .. } | Node::Or(_) => self.inputs.iter().find_map(|i| i.found(row)),
             _ => None,
+        }
+    }
+
+    /// Whether `row` came up from here as a document, not as the key an
+    /// index scan found (an `OR` keeps the first copy of a repeat).
+    fn holds(&self, row: usize) -> bool {
+        match self.node {
+            Node::Or(_) | Node::SortMerge { .. } => self.held.contains(&row),
+            Node::IxScan(_) => false,
+            _ => {
+                self.inputs.is_empty()
+                    || holds_documents(self.node)
+                    || self.inputs.iter().any(|i| i.holds(row))
+            }
         }
     }
 
@@ -327,6 +345,9 @@ impl<'a> Stage<'a> {
             Node::Fetch { filter, .. } => match self.inputs[0].work(env) {
                 Work::Advanced(row) => {
                     self.docs += 1;
+                    if self.inputs[0].holds(row) {
+                        bump(&mut self.extra, HELD);
+                    }
                     if env.matches(row, filter) {
                         Work::Advanced(row)
                     } else {
@@ -488,6 +509,9 @@ impl<'a> Stage<'a> {
                     Work::Advanced(row) => {
                         bump(&mut self.extra, "dupsTested");
                         if self.seen.insert(row) {
+                            if self.inputs[self.pos].holds(row) {
+                                self.held.insert(row);
+                            }
                             Work::Advanced(row)
                         } else {
                             bump(&mut self.extra, "dupsDropped");
@@ -569,6 +593,9 @@ impl<'a> Stage<'a> {
                                 bump(&mut self.extra, "dupsTested");
                             }
                             if self.seen.insert(row) {
+                                if self.inputs[child].holds(row) {
+                                    self.held.insert(row);
+                                }
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
                             } else if *dedup {

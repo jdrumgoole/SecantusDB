@@ -1344,7 +1344,7 @@ pub(crate) fn through_cache(
         batch_size: false,
         keys_only: false,
         no_fields: false,
-        projected: false,
+        projected: projects(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -1507,6 +1507,12 @@ pub(crate) fn stream_tried(
     )
 }
 
+/// Whether the query has a projection, for the planner alone: the documents
+/// are read whole.
+fn projects(ask: &Ask) -> bool {
+    ask.asked.projection.is_some_and(|p| !p.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn planned_stream(
     storage: &dyn Storage,
@@ -1551,7 +1557,7 @@ fn planned_stream(
         batch_size,
         keys_only: false,
         no_fields: false,
-        projected: false,
+        projected: projects(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -1978,7 +1984,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         batch_size: false,
         keys_only: false,
         no_fields: false,
-        projected: false,
+        projected: projects(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -2318,7 +2324,7 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         batch_size: false,
         keys_only: false,
         no_fields: false,
-        projected: false,
+        projected: projects(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,

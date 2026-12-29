@@ -649,6 +649,18 @@ pub(crate) enum Step {
     End,
 }
 
+/// A FETCH's rows its input handed it as documents already read (mongod's
+/// `alreadyHasObj`): they count as examined again.
+pub(crate) const HELD: &str = "alreadyHasObj";
+
+/// Whether a stage hands on documents it read itself.
+pub(crate) fn holds_documents(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Fetch { .. } | Node::TextMatch { .. } | Node::TextOr(_)
+    )
+}
+
 /// What one unit of work of a stage produced, as mongod's `PlanStage::work`
 /// reports it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1226,6 +1238,8 @@ pub(crate) fn clustered_reads(
 
 /// A stage being run: its own state and its inputs.
 struct Run<'a> {
+    /// An `OR`'s or a SORT_MERGE's rows that came with their document.
+    held: BTreeSet<usize>,
     node: &'a Node,
     inputs: Vec<Run<'a>>,
     scan: Option<Scan>,
@@ -1371,6 +1385,7 @@ impl<'a> Run<'a> {
             pos: 0,
             done: false,
             seen: BTreeSet::new(),
+            held: BTreeSet::new(),
             prefixes: BTreeSet::new(),
             buffer: None,
             queue: None,
@@ -1406,6 +1421,20 @@ impl<'a> Run<'a> {
             Node::IxScan(ix) => Some((ix, self.scan.as_ref()?.found_at(row)?)),
             Node::Projection { .. } | Node::Or(_) => self.inputs.iter().find_map(|i| i.found(row)),
             _ => None,
+        }
+    }
+
+    /// Whether `row` came up from here as a document, not as the key an
+    /// index scan found (an `OR` keeps the first copy of a repeat).
+    fn holds(&self, row: usize) -> bool {
+        match self.node {
+            Node::Or(_) | Node::SortMerge { .. } => self.held.contains(&row),
+            Node::IxScan(_) => false,
+            _ => {
+                self.inputs.is_empty()
+                    || holds_documents(self.node)
+                    || self.inputs.iter().any(|i| i.holds(row))
+            }
         }
     }
 
@@ -1513,6 +1542,9 @@ impl<'a> Run<'a> {
             Node::Fetch { filter, .. } => loop {
                 let row = self.inputs[0].pull(env)?;
                 self.docs += 1;
+                if self.inputs[0].holds(row) {
+                    super::trial::bump(&mut self.extra, HELD);
+                }
                 if env.matches(row, filter) {
                     return Some(row);
                 }
@@ -1531,6 +1563,9 @@ impl<'a> Run<'a> {
                                 super::trial::bump(&mut self.extra, "dupsTested");
                             }
                             if self.seen.insert(row) {
+                                if self.inputs[child].holds(row) {
+                                    self.held.insert(row);
+                                }
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
                             } else if *dedup {
@@ -1599,6 +1634,9 @@ impl<'a> Run<'a> {
                         Some(row) => {
                             super::trial::bump(&mut self.extra, "dupsTested");
                             if self.seen.insert(row) {
+                                if self.inputs[self.pos].holds(row) {
+                                    self.held.insert(row);
+                                }
                                 return Some(row);
                             }
                             super::trial::bump(&mut self.extra, "dupsDropped");

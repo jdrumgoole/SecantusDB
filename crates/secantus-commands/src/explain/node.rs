@@ -721,7 +721,11 @@ impl Node {
                     out.insert("docsExamined", num(s.docs));
                 }
                 if work.is_some() {
-                    out.insert("alreadyHasObj", 0_i32);
+                    let held = stats.and_then(|s| s.extra.get(super::exec::HELD));
+                    out.insert(
+                        super::exec::HELD,
+                        held.cloned().unwrap_or(bson::Bson::Int32(0)),
+                    );
                 }
                 input_of(&mut out, input);
             }

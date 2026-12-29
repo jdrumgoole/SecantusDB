@@ -6581,7 +6581,7 @@ fn wrap(a: Access, q: &Query) -> Node {
             // A fetched branch carries every field (mongod 8.2.11's
             // `hasField`): an OR of it and index scans that hold the sort's
             // fields sorts below the FETCH (RM-575).
-            Node::Fetch { .. } => true,
+            Node::Fetch { .. } | Node::TextMatch { .. } => true,
             Node::Or(inputs) => inputs.iter().all(|i| keys_hold(i, s, in_key)),
             _ => false,
         }

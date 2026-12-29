@@ -93,6 +93,8 @@ struct Tally {
     need_yield: i64,
     keys: i64,
     docs: i64,
+    /// A FETCH's documents its input had already read (`alreadyHasObj`).
+    held: i64,
     seeks: i64,
     dups_tested: i64,
     dups_dropped: i64,
@@ -1747,13 +1749,14 @@ impl Stage {
                             t.docs += 1;
                         }
                         m.doc = Some(blob);
-                    } else if *counted && matches!(input.as_ref(), Stage::Or { .. }) {
+                    } else if *counted {
                         // A FETCH above an OR whose branches fetched their
                         // documents examines each again: mongod 8.2.11
                         // counts 400 for `{$or: [...], z: null}` whose
                         // branches read 200 (RM-972).
                         cx.docs += 1;
                         t.docs += 1;
+                        t.held += 1;
                     }
                     if let (Some(f), Some(blob)) = (filter.as_ref(), m.doc.as_ref()) {
                         if !cx.matches(blob, f)? {
@@ -4366,8 +4369,12 @@ fn report(node: &Node, stage: &Stage, y: Yields) -> Option<Report> {
         (Node::IxScan(_) | Node::CountScan(_), Stage::Ix(scan)) => {
             Some(leaf(&scan.t, y, Document::new()))
         }
-        (Node::Fetch { input: n, .. }, Stage::Fetch { input, t, .. })
-        | (Node::Skip(_, n), Stage::Skip { input, t, .. }) => {
+        (Node::Fetch { input: n, .. }, Stage::Fetch { input, t, .. }) => {
+            let c = report(n, input, y)?;
+            let held = doc! { super::exec::HELD: num(t.held) };
+            Some(above(stage, t, vec![c], held, y))
+        }
+        (Node::Skip(_, n), Stage::Skip { input, t, .. }) => {
             let c = report(n, input, y)?;
             Some(above(stage, t, vec![c], Document::new(), y))
         }
