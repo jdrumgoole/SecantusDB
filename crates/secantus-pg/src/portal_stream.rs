@@ -352,7 +352,11 @@ impl PgHandler {
         let builtin = def
             .columns
             .iter()
-            .all(|c| secantus_pgplan::pgtypes::oid_of_name(&c.pg_type).is_some());
+            .all(|c| {
+                secantus_pgplan::pgtypes::oid_of_name(&c.pg_type).is_some()
+                    // A vector is read and ordered by its value alone.
+                    || secantus_pgplan::vector::is_vector_type(&c.pg_type)
+            });
         if !builtin || def.column("is_called").is_some() || def.temp {
             return None;
         }
@@ -822,7 +826,7 @@ impl PgHandler {
                 }
                 if let Err(e) = sorted {
                     if !stopped.get() {
-                        let _sent = tx.blocking_send(Err(PgHandler::user_error("XX000", e)));
+                        let _sent = tx.blocking_send(Err(crate::external_sort::error(e)));
                     }
                 }
                 return;

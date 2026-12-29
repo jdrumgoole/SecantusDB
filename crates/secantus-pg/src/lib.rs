@@ -3606,6 +3606,28 @@ fn field_ident_type<'a>(def: &'a TableDef, field: &str) -> &'a str {
         .map_or("", |c| c.pg_type.as_str())
 }
 
+/// The order PostgreSQL's sort leaves these groups in when a key is a
+/// vector (`vector::compare_keys`); `None` when no key is one.
+fn vector_group_order(keys: &[Vec<Option<Bson>>]) -> PgWireResult<Option<Vec<usize>>> {
+    use secantus_pgplan::vector;
+    if !keys.iter().flatten().flatten().any(vector::is_vector) {
+        return Ok(None);
+    }
+    let order = tuplesort::sort((0..keys.len()).collect(), None, &mut |a: &usize, b| {
+        vector::compare_keys(&keys[*a], &keys[*b])
+    });
+    match vector::take_sort_error() {
+        Some(e) => Err(PgHandler::err(&e)),
+        None => Ok(Some(order)),
+    }
+}
+
+/// `items` in the order `order` lists their positions.
+fn in_order<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order.iter().filter_map(|&i| slots[i].take()).collect()
+}
+
 /// Group slim rows (keys and inputs in flat fields) in memory, in
 /// first-seen order, as the materialised path groups.
 #[allow(clippy::type_complexity)]
@@ -3643,6 +3665,10 @@ fn group_slim_rows(
             }
         };
         buckets[at].push(pos);
+    }
+    if let Some(order) = vector_group_order(&keys)? {
+        keys = in_order(keys, &order);
+        buckets = in_order(buckets, &order);
     }
     keys.into_iter()
         .zip(buckets)
@@ -9550,6 +9576,13 @@ impl PgHandler {
             }
         }
 
+        if agg.grouping_sets.is_none() {
+            if let Some(order) = vector_group_order(&keys)? {
+                keys = in_order(keys, &order);
+                buckets = in_order(buckets, &order);
+            }
+        }
+
         // (group key, computed aggregates) per group. Kept POSITIONAL:
         // `SELECT count(*), count(n)` yields two columns both named
         // `count`, so a name-keyed row silently drops one.
@@ -9741,6 +9774,14 @@ impl PgHandler {
         (rows, trailing_rows): (usize, bool),
         shape: &GroupingShape,
     ) -> Option<Vec<usize>> {
+        // A type with no hash operator class: the groups are sorted already
+        // (`vector_group_order`).
+        if key_cols
+            .iter()
+            .any(|(_, ty)| secantus_pgplan::vector::is_vector_type(ty))
+        {
+            return None;
+        }
         let stored = filter;
         let planned = self.planner_filter(table, filter);
         let filter: &Document = &planned;
@@ -48087,6 +48128,10 @@ impl PgHandler {
                     kept_keys.push(values);
                 }
             }
+            if let Some(order) = vector_group_order(&kept_keys)? {
+                kept = in_order(kept, &order);
+                kept_keys = in_order(kept_keys, &order);
+            }
             // PostgreSQL plans a DISTINCT as a HashAggregate over the select
             // list and returns its rows in that table's order (RP-028): here
             // for bare columns of one table read whole.
@@ -48201,6 +48246,24 @@ impl PgHandler {
                     .collect();
                 if seen.insert(ident) {
                     kept.push(d);
+                }
+            }
+            // With no ORDER BY the Unique's Sort is by the keys alone.
+            if sel.order.is_empty() {
+                let by_keys: Vec<OrderKey> = keys
+                    .iter()
+                    .map(|k| OrderKey {
+                        field: k.clone(),
+                        ascending: true,
+                        nulls: secantus_pgplan::Nulls::Last,
+                        jsonb: field_ident_type(&def, k) == "jsonb",
+                        bpchar: false,
+                        expr: None,
+                    })
+                    .collect();
+                kept.sort_by(|a, b| compare_rows(a, b, &by_keys));
+                if let Some(e) = secantus_pgplan::vector::take_sort_error() {
+                    return Err(Self::err(&e));
                 }
             }
             docs = kept;
@@ -49343,7 +49406,9 @@ impl PgHandler {
             row.iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    if jsonb_cols.get(i).copied().unwrap_or(false) {
+                    if let Some(d) = v.as_ref().and_then(secantus_pgplan::vector::data) {
+                        Some(secantus_pgplan::vector::identity(d))
+                    } else if jsonb_cols.get(i).copied().unwrap_or(false) {
                         jsonb_ident(v)
                     } else if is_bpchar(i) {
                         set_op_ident(&unpadded(i, v.as_ref()))
@@ -49358,6 +49423,11 @@ impl PgHandler {
             secantus_pgplan::SetOpKind::Union => {
                 out.extend(left);
                 out.extend(right);
+                if !set.all {
+                    if let Some(order) = vector_group_order(&out)? {
+                        out = in_order(out, &order);
+                    }
+                }
             }
             secantus_pgplan::SetOpKind::Intersect | secantus_pgplan::SetOpKind::Except => {
                 // A SetOp returns one row per group, as often as the group
@@ -49407,6 +49477,9 @@ impl PgHandler {
                         Ordering::Equal
                     };
                     let rows = tuplesort::sort(tagged, None, &mut cmp);
+                    if let Some(e) = secantus_pgplan::vector::take_sort_error() {
+                        return Err(Self::err(&e));
+                    }
                     let mut i = 0;
                     while i < rows.len() {
                         let k = ident(&rows[i].1);

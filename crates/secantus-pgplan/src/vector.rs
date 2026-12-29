@@ -738,6 +738,20 @@ pub fn order(a: &Bson, b: &Bson) -> Option<Ordering> {
     Some(compare_elements(a, b))
 }
 
+/// The btree order of two rows' grouping keys, NULLs last. Vectors have no
+/// hash operator class, so PostgreSQL groups them by sorting; two of
+/// different dimensions leave the sort's error ([`take_sort_error`]).
+pub fn compare_keys(a: &[Option<Bson>], b: &[Option<Bson>]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .map(|pair| match pair {
+            (Some(x), Some(y)) => compare_values(x, y).unwrap_or(Ordering::Equal),
+            (x, y) => x.is_none().cmp(&y.is_none()),
+        })
+        .find(|o| *o != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+}
+
 /// The value two vectors share exactly when `vector_cmp` calls them equal:
 /// the vector, a negative zero as zero.
 pub fn identity(data: &[u8]) -> Bson {
@@ -885,16 +899,24 @@ impl ColumnDistance {
     }
 }
 
-/// A literal's or a parameter's value, through its casts.
+/// The value of an expression that is the same for every row: one that
+/// reads no column (a parameter past the statement's own) and calls nothing
+/// volatile. An error is left to the row that raises it.
 fn fixed_value(node: &pg_query::protobuf::Node, params: &[Bson]) -> Option<Bson> {
-    let mut inner = node;
-    while let Some(N::TypeCast(tc)) = inner.node.as_ref() {
-        inner = tc.arg.as_deref()?;
-    }
-    match inner.node.as_ref()? {
-        N::AConst(_) => {}
-        N::ParamRef(p) if (1..=params.len()).contains(&(p.number as usize)) => {}
-        _ => return None,
+    let varies = expr_any(node, &|n| match n.node.as_ref() {
+        Some(N::ParamRef(p)) => p.number as usize > params.len(),
+        Some(
+            N::AConst(_)
+            | N::TypeCast(_)
+            | N::FuncCall(_)
+            | N::AExpr(_)
+            | N::AArrayExpr(_)
+            | N::NamedArgExpr(_),
+        ) => false,
+        _ => true,
+    });
+    if varies || correlated::has_volatile_call(node) {
+        return None;
     }
     const_value(node, params).ok()
 }

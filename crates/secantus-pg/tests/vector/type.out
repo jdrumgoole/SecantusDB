@@ -383,7 +383,7 @@ create view vv as select id, v <-> '[1,1,1]'::vector as d from t2;
 select * from vv order by d limit 2;
   2 | 1.4142135623730951
   3 | 2.23606797749979
-select pg_get_viewdef('vv');
+select replace(pg_get_viewdef('vv'), 't2.', '');
    SELECT id,
     (v <-> '[1,1,1]'::vector) AS d
    FROM t2;
@@ -509,6 +509,156 @@ select amopstrategy, amoppurpose, amopopr::regoperator from pg_amop where amople
   3 | s | =(vector,vector)
   4 | s | >=(vector,vector)
   5 | s | >(vector,vector)
+-- Grouped: sorted, for want of a hash operator class.
+create temp table g(k int, v vector);
+insert into g select i%3, ('['||(i*7)%5||','||i%4||']')::vector from generate_series(1,60) i;
+select distinct v from g;
+  [0,0]
+  [0,1]
+  [0,2]
+  [0,3]
+  [1,0]
+  [1,1]
+  [1,2]
+  [1,3]
+  [2,0]
+  [2,1]
+  [2,2]
+  [2,3]
+  [3,0]
+  [3,1]
+  [3,2]
+  [3,3]
+  [4,0]
+  [4,1]
+  [4,2]
+  [4,3]
+select v, count(*) from g group by v;
+  [0,0] | 3
+  [0,1] | 3
+  [0,2] | 3
+  [0,3] | 3
+  [1,0] | 3
+  [1,1] | 3
+  [1,2] | 3
+  [1,3] | 3
+  [2,0] | 3
+  [2,1] | 3
+  [2,2] | 3
+  [2,3] | 3
+  [3,0] | 3
+  [3,1] | 3
+  [3,2] | 3
+  [3,3] | 3
+  [4,0] | 3
+  [4,1] | 3
+  [4,2] | 3
+  [4,3] | 3
+select k, v, count(*) from g group by k, v;
+  0 | [0,0] | 1
+  0 | [0,1] | 1
+  0 | [0,2] | 1
+  0 | [0,3] | 1
+  0 | [1,0] | 1
+  0 | [1,1] | 1
+  0 | [1,2] | 1
+  0 | [1,3] | 1
+  0 | [2,0] | 1
+  0 | [2,1] | 1
+  0 | [2,2] | 1
+  0 | [2,3] | 1
+  0 | [3,0] | 1
+  0 | [3,1] | 1
+  0 | [3,2] | 1
+  0 | [3,3] | 1
+  0 | [4,0] | 1
+  0 | [4,1] | 1
+  0 | [4,2] | 1
+  0 | [4,3] | 1
+  1 | [0,0] | 1
+  1 | [0,1] | 1
+  1 | [0,2] | 1
+  1 | [0,3] | 1
+  1 | [1,0] | 1
+  1 | [1,1] | 1
+  1 | [1,2] | 1
+  1 | [1,3] | 1
+  1 | [2,0] | 1
+  1 | [2,1] | 1
+  1 | [2,2] | 1
+  1 | [2,3] | 1
+  1 | [3,0] | 1
+  1 | [3,1] | 1
+  1 | [3,2] | 1
+  1 | [3,3] | 1
+  1 | [4,0] | 1
+  1 | [4,1] | 1
+  1 | [4,2] | 1
+  1 | [4,3] | 1
+  2 | [0,0] | 1
+  2 | [0,1] | 1
+  2 | [0,2] | 1
+  2 | [0,3] | 1
+  2 | [1,0] | 1
+  2 | [1,1] | 1
+  2 | [1,2] | 1
+  2 | [1,3] | 1
+  2 | [2,0] | 1
+  2 | [2,1] | 1
+  2 | [2,2] | 1
+  2 | [2,3] | 1
+  2 | [3,0] | 1
+  2 | [3,1] | 1
+  2 | [3,2] | 1
+  2 | [3,3] | 1
+  2 | [4,0] | 1
+  2 | [4,1] | 1
+  2 | [4,2] | 1
+  2 | [4,3] | 1
+select v, k, count(*) from g group by 2, 1 limit 5;
+  [0,0] | 0 | 1
+  [0,1] | 0 | 1
+  [0,2] | 0 | 1
+  [0,3] | 0 | 1
+  [1,0] | 0 | 1
+select distinct on (v) v from g;
+  [0,0]
+  [0,1]
+  [0,2]
+  [0,3]
+  [1,0]
+  [1,1]
+  [1,2]
+  [1,3]
+  [2,0]
+  [2,1]
+  [2,2]
+  [2,3]
+  [3,0]
+  [3,1]
+  [3,2]
+  [3,3]
+  [4,0]
+  [4,1]
+  [4,2]
+  [4,3]
+select distinct k, v from g limit 6;
+  0 | [0,0]
+  0 | [0,1]
+  0 | [0,2]
+  0 | [0,3]
+  0 | [1,0]
+  0 | [1,1]
+insert into g values (1,'[1]');
+select k, v, count(*) from g group by k, v;
+  22000: different vector dimensions 2 and 1
+select v from g union select '[1,2]'::vector;
+  22000: different vector dimensions 1 and 2
+select count(distinct v) from g;
+  22000: different vector dimensions 2 and 1
+select distinct v from g limit 1;
+  22000: different vector dimensions 2 and 1
+drop table g;
 -- In functions.
 create or replace function pf2(q vector(3)) returns text language plpgsql as $$ begin return pg_typeof(q); end $$;
 select pf2('[3,4,0]');

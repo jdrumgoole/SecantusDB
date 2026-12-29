@@ -1231,12 +1231,17 @@ impl<'a> HashTable<'a> {
         interrupts: Interrupts<'_>,
     ) -> PgWireResult<(Groups, Vec<crate::grace_join::Spool>)> {
         let agg = self.agg;
+        let order = crate::vector_group_order(&self.keys)?;
         let groups = self
             .keys
             .into_iter()
             .zip(self.states)
             .map(|(key, states)| Ok((key, state_values(agg, states, interrupts)?)))
             .collect::<PgWireResult<Vec<_>>>()?;
+        let groups = match order {
+            Some(order) => crate::in_order(groups, &order),
+            None => groups,
+        };
         let spilled = self
             .spill
             .unwrap_or_default()

@@ -148,7 +148,7 @@ create function pf(q vector(3)) returns float8 language plpgsql as $$ declare r 
 select pf('[3,4,0]');
 create view vv as select id, v <-> '[1,1,1]'::vector as d from t2;
 select * from vv order by d limit 2;
-select pg_get_viewdef('vv');
+select replace(pg_get_viewdef('vv'), 't2.', '');
 create table t3 as select id, v, v <-> '[1,1,1]' d from t2 where id < 4;
 create domain dv as vector(2) check (vector_dims(value) = 2);
 select '[1,2]'::dv, '[1,2]'::dv <-> '[1,3]';
@@ -170,6 +170,21 @@ select oprname, oprleft::regtype, oprright::regtype, oprresult::regtype, oprcode
 select p.oid::regprocedure, prorettype::regtype from pg_proc p join pg_depend d on d.objid=p.oid join pg_extension e on e.oid=d.refobjid where extname='vector' order by p.proname, 1::text;
 select castsource::regtype, casttarget::regtype, castcontext, castmethod from pg_cast where castsource='vector'::regtype or casttarget='vector'::regtype order by 1,2;
 select amopstrategy, amoppurpose, amopopr::regoperator from pg_amop where amoplefttype='vector'::regtype order by 1,2,3::text;
+-- Grouped: sorted, for want of a hash operator class.
+create temp table g(k int, v vector);
+insert into g select i%3, ('['||(i*7)%5||','||i%4||']')::vector from generate_series(1,60) i;
+select distinct v from g;
+select v, count(*) from g group by v;
+select k, v, count(*) from g group by k, v;
+select v, k, count(*) from g group by 2, 1 limit 5;
+select distinct on (v) v from g;
+select distinct k, v from g limit 6;
+insert into g values (1,'[1]');
+select k, v, count(*) from g group by k, v;
+select v from g union select '[1,2]'::vector;
+select count(distinct v) from g;
+select distinct v from g limit 1;
+drop table g;
 -- In functions.
 create or replace function pf2(q vector(3)) returns text language plpgsql as $$ begin return pg_typeof(q); end $$;
 select pf2('[3,4,0]');
