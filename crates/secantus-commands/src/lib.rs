@@ -119,6 +119,7 @@ mod stats_admin;
 pub mod status;
 pub mod stepdown;
 pub mod storage;
+mod text;
 mod text_index;
 mod timeseries;
 mod tomcrypt_md5;

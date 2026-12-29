@@ -55,9 +55,40 @@ pub(crate) struct Env<'a> {
     /// that fails with it (`plan::Trial::fails`). `None`: a filter that
     /// fails is taken for one that does not match.
     pub failed: Option<&'a RefCell<Option<Fallback>>>,
+    /// Each document's RecordId, which the order a TEXT_OR hands its
+    /// documents over in is made of. `None`: they are numbered from 1, as in
+    /// a collection nothing was deleted from.
+    pub rids: Option<&'a [i64]>,
 }
 
 impl Env<'_> {
+    /// `rows`, in the order a TEXT_OR met them, as it hands them over: mongod
+    /// walks the hash map it adds the scores up in. A clustered collection's
+    /// RecordIds are no numbers, and stay as they were met.
+    pub(crate) fn text_or_order(&self, rows: Vec<usize>) -> Vec<usize> {
+        if self.clustered {
+            return rows;
+        }
+        let ids: Vec<i64> = rows
+            .iter()
+            .map(|&row| self.rids.map_or(row as i64 + 1, |ids| ids[row]))
+            .collect();
+        secantus_core::absl_hash::record_id_map_order(&ids)
+            .into_iter()
+            .map(|at| rows[at])
+            .collect()
+    }
+
+    /// Whether a document a `$text`'s terms were found in is a match.
+    pub(crate) fn text_matches(&self, row: usize, argument: &Document) -> bool {
+        secantus_core::fts::Clause::read(argument).is_some_and(|clause| {
+            clause
+                .query
+                .matches(&self.docs[row], &clause.spec)
+                .unwrap_or(false)
+        })
+    }
+
     pub(crate) fn matches(&self, row: usize, filter: &Option<Document>) -> bool {
         if let (Some(known), Some(_)) = (self.known, filter) {
             return known[row];
@@ -268,6 +299,14 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
     let reversed = |dir: i64| (dir < 0) != backward;
     for (row, doc) in env.docs.iter().enumerate() {
         if partial.is_some() && !env.matches(row, &partial) {
+            continue;
+        }
+        // One term's keys in a text index: the document's score for it (one
+        // key at most, its fields past the text's holding no arrays).
+        if let Some(text) = &index.text {
+            if let Some(score) = text.score_of(doc) {
+                out.push((vec![directed(&Bson::Double(score), backward, None)], row));
+            }
             continue;
         }
         // A wildcard index's entries (an entry of it for one path reads them all): `$_path`, then the value
@@ -1228,6 +1267,7 @@ impl<'a> Run<'a> {
         let inputs: Vec<&Node> = match node {
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Projection { input, .. }
             | Node::Delete { input, .. } => vec![input],
             Node::Skip(_, input) | Node::Limit(_, input) => vec![input],
@@ -1236,9 +1276,10 @@ impl<'a> Run<'a> {
             | Node::Subplan(input)
             | Node::Count(input)
             | Node::Update(input) => vec![input],
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                inputs.iter().collect()
-            }
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
             _ => vec![],
         };
         let scan = match node {
@@ -1478,6 +1519,32 @@ impl<'a> Run<'a> {
                     }
                 }
                 Some(target)
+            }
+            Node::TextMatch { search, .. } => {
+                while let Some(row) = self.inputs[0].pull(env) {
+                    if env.text_matches(row, &search.argument) {
+                        return Some(row);
+                    }
+                    super::trial::bump(&mut self.extra, "docsRejected");
+                }
+                None
+            }
+            Node::TextOr(_) => {
+                if self.buffer.is_none() {
+                    let mut met = Vec::new();
+                    for input in &mut self.inputs {
+                        while let Some(row) = input.pull(env) {
+                            if self.seen.insert(row) {
+                                met.push(row);
+                            }
+                        }
+                    }
+                    self.docs = met.len() as i64;
+                    self.buffer = Some(env.text_or_order(met));
+                }
+                let row = self.buffer.as_ref().and_then(|b| b.get(self.pos).copied());
+                self.pos += 1;
+                row
             }
             Node::Or(_) => {
                 while self.pos < self.inputs.len() {
@@ -2191,7 +2258,12 @@ pub(crate) fn sort_extra(extra: &mut Document, report: &secantus_core::memlimit:
 /// The counters a stage reports whatever it read.
 pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
     match node {
-        Node::Sort { .. } => {
+        Node::TextMatch { .. } => {
+            if !extra.contains_key("docsRejected") {
+                extra.insert("docsRejected", 0_i32);
+            }
+        }
+        Node::Sort { .. } | Node::TextOr(_) => {
             if !extra.contains_key("usedDisk") {
                 extra.insert("usedDisk", false);
                 extra.insert("spills", 0_i32);
@@ -2412,6 +2484,7 @@ mod clustered_tests {
 
     fn env(docs: &[Document]) -> Env<'_> {
         Env {
+            rids: None,
             failed: None,
             docs,
             collation: None,

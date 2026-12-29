@@ -887,6 +887,9 @@ pub(crate) fn text_arg_problem(arg: &Bson) -> Option<(i32, String)> {
     let Bson::Document(arg) = arg else {
         return Some((2, "$text expects an object".into()));
     };
+    if crate::text::is_bound(arg) {
+        return None;
+    }
     let wrong = |field: &str, expected: &str, v: &Bson| {
         Some((
             14,

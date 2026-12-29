@@ -4637,6 +4637,30 @@ fn sparse_index_usable(key_spec: &Document, filter: &Document) -> bool {
         .any(|field| !predicate_may_match_missing(filter.get(field)))
 }
 
+/// A search of a text index ([`Storage::text_rows`]).
+pub struct TextAsk<'a> {
+    /// The index's name.
+    pub index: &'a str,
+    /// The values of the key fields ahead of the text's.
+    pub prefix: &'a [Bson],
+    /// The terms looked up, in the order they are.
+    pub terms: &'a [String],
+    /// What a document found must match besides.
+    pub filter: &'a Document,
+    pub vars: &'a Vars,
+    pub collation: Option<&'a Collation>,
+    /// Stop at this many documents; a score is then the first term's alone.
+    pub max: Option<usize>,
+}
+
+/// A document a text search found, and its score.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRow {
+    pub rid: RecordId,
+    pub score: f64,
+    pub blob: Vec<u8>,
+}
+
 /// True if any field of `key_spec` is array-valued in `doc` — either an array
 /// leaf or a dotted path descending through an array. That's the signal that
 /// marks an index multikey. Mirrors `storage._doc_makes_multikey`.
@@ -23278,6 +23302,99 @@ impl Storage {
             more = if backward { cur.prev()? } else { cur.next()? };
         }
         Ok(out)
+    }
+
+    /// The documents a search of text index `ask.index` finds, on one
+    /// snapshot: each term's entries in turn, highest score first (and
+    /// newest record first among equals), a document where it is first met.
+    /// `None` when a block's rows lie over the store, or there is no such
+    /// index.
+    pub fn text_rows(&self, db: &str, coll: &str, ask: &TextAsk) -> Result<Option<Vec<TextRow>>> {
+        if overlay_for(db, coll).is_some() {
+            return Ok(None);
+        }
+        let in_sets = secantus_core::query::InSets::prepare(ask.filter);
+        let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
+        let session = self.op_session()?;
+        // A transaction's session reads on its own snapshot already.
+        let own = matches!(session, OpSession::Pooled(..));
+        if own {
+            session.begin_transaction(None)?;
+        }
+        let out = self.text_rows_in(&session, db, coll, ask);
+        if own {
+            let ended = session.rollback_transaction(None);
+            let out = out?;
+            ended?;
+            return Ok(out);
+        }
+        out
+    }
+
+    fn text_rows_in(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        ask: &TextAsk,
+    ) -> Result<Option<Vec<TextRow>>> {
+        if index_ident(session, db, coll, ask.index)?.is_none() {
+            return Ok(None);
+        }
+        let cur = open_index_cursor(session, db, coll, ask.index, None)?;
+        let shape = self.index_shape(session, db, coll, ask.index)?;
+        let docs = match open_doc_cursor(session, db, coll, None) {
+            Ok(c) => c,
+            Err(e) if e.is_missing_table() => return Ok(Some(Vec::new())),
+            Err(e) => return Err(e.into()),
+        };
+        let mut rows: Vec<TextRow> = Vec::new();
+        // Where each document met is in `rows`; `None` for one left out.
+        let mut met: HashMap<RecordId, Option<usize>> = HashMap::new();
+        for term in ask.terms {
+            let mut at: Vec<Bson> = ask.prefix.to_vec();
+            at.push(secantus_core::fts::key_term(term));
+            let mut more = Self::seek_le(&cur, &shape.seek(&at, true)?)?;
+            let first = shape.seek(&at, false)?;
+            while more {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                let key = cur.get_key_u()?;
+                if key < first {
+                    break;
+                }
+                let (values, rid) = shape.decode(&key, &cur.get_value_u()?)?;
+                let score = values
+                    .get(at.len())
+                    .and_then(Bson::as_f64)
+                    .ok_or_else(|| StorageError::Internal("a text entry has no score".into()))?;
+                more = cur.prev()?;
+                if let Some(seen) = met.get(&rid) {
+                    if let Some(row) = seen {
+                        rows[*row].score += score;
+                    }
+                    continue;
+                }
+                docs.reset()?;
+                docs.set_key_ssq(db, coll, &rid);
+                docs.search()?;
+                let blob = docs.get_value_u()?.as_slice().to_vec();
+                let raw = bson::RawDocument::from_bytes(&blob)
+                    .map_err(|_| StorageError::QueryUnsupported)?;
+                let keep =
+                    secantus_core::query::matches_raw(raw, ask.filter, ask.vars, ask.collation)
+                        .map_err(query_fault)?;
+                met.insert(rid.clone(), keep.then_some(rows.len()));
+                if keep {
+                    rows.push(TextRow { rid, score, blob });
+                    if ask.max.is_some_and(|max| rows.len() >= max) {
+                        return Ok(Some(rows));
+                    }
+                }
+            }
+        }
+        Ok(Some(rows))
     }
 
     /// Up to `max` entries of index `name` (`_id_` too) as its table holds

@@ -272,6 +272,7 @@ fn scans_collection(plan: &Node) -> bool {
         Node::CollScan { range, .. } => range.is_none(),
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
@@ -281,9 +282,10 @@ fn scans_collection(plan: &Node) -> bool {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => scans_collection(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(scans_collection)
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(scans_collection),
         Node::IxScan(_)
         | Node::GeoNear { .. }
         | Node::Eof(_)
@@ -1092,6 +1094,7 @@ fn catalog(
                 None => None,
             });
         catalog.push(Arc::new(IndexInfo {
+            text: None,
             clustered,
             wildcard,
             unique: name == "_id_" || spec.get_bool("unique").unwrap_or(false),
@@ -3863,6 +3866,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             _ => (true, false, false, false),
         };
         let env = exec::Env {
+            rids: None,
             failed: None,
             vars: None,
             docs: all,

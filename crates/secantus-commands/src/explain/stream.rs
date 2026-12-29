@@ -4675,7 +4675,7 @@ fn holds_operator(filter: &Document, names: &[&str]) -> bool {
 /// that the `$expr` is run only on documents the other clauses match. mongod
 /// runs it in the plan's order, and answers where no document the plan
 /// reads fails it (measured 8.2.11, 2026-12-01, RM-936).
-pub(super) fn expr_last(filter: &Document) -> std::borrow::Cow<'_, Document> {
+pub(crate) fn expr_last(filter: &Document) -> std::borrow::Cow<'_, Document> {
     fn ordered(filter: &Document) -> Document {
         let mut clauses: Vec<(String, Bson)> = filter
             .iter()

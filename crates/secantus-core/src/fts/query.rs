@@ -44,19 +44,24 @@ impl TextQuery {
         }
     }
 
+    /// Whether every document one of whose terms the index found is a match,
+    /// with nothing to look for in it.
+    pub fn found_is_match(&self) -> bool {
+        self.keep == Sensitivity::default()
+            && self.negated_terms.is_empty()
+            && self.phrases.is_empty()
+            && self.negated_phrases.is_empty()
+    }
+
     /// Whether a document one of whose terms the index found is a match: a
     /// search that keeps case or diacritics looks for its terms again, none
     /// of the words to leave out may stand in it, every phrase must and no
     /// negated one may.
     pub fn matches(&self, doc: &Document, spec: &TextSpec) -> Result<bool, KeyProblem> {
-        let looks_again = self.keep != Sensitivity::default();
-        if !looks_again
-            && self.negated_terms.is_empty()
-            && self.phrases.is_empty()
-            && self.negated_phrases.is_empty()
-        {
+        if self.found_is_match() {
             return Ok(true);
         }
+        let looks_again = self.keep != Sensitivity::default();
         let strings = spec.strings(doc)?;
         let any_term = |wanted: &BTreeSet<String>| {
             strings.iter().any(|(text, language)| {

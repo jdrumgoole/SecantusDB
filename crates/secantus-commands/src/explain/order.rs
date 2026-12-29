@@ -180,7 +180,9 @@ fn has_or(node: &Node) -> bool {
     match access(node) {
         Node::Or(_) => true,
         Node::AndSorted(_) => false,
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => has_or(input),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            has_or(input)
+        }
         Node::SortMerge { inputs, .. } => inputs.iter().any(has_or),
         _ => false,
     }
@@ -196,10 +198,13 @@ fn reads_wildcard_leaves(node: &Node) -> bool {
             .wildcard
             .as_ref()
             .is_some_and(|w| w.value_at.is_some()),
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => reads_wildcard_leaves(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(reads_wildcard_leaves)
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            reads_wildcard_leaves(input)
         }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(reads_wildcard_leaves),
         _ => false,
     }
 }
@@ -212,10 +217,13 @@ fn key_fields(node: &Node, out: &mut BTreeSet<String>) {
                 out.insert(field.split('.').next().unwrap_or(field).to_string());
             }
         }
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => key_fields(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().for_each(|n| key_fields(n, out))
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            key_fields(input, out)
         }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().for_each(|n| key_fields(n, out)),
         _ => {}
     }
 }
@@ -304,7 +312,7 @@ fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
             }
             rows
         }
-        Node::Sort { input, .. } => reached(input, env, count),
+        Node::Sort { input, .. } | Node::TextMatch { input, .. } => reached(input, env, count),
         Node::Or(inputs) => union(inputs),
         and @ Node::AndSorted(_) => exec::rows(and, env),
         merge @ Node::SortMerge { .. } => exec::rows(merge, env),
@@ -318,7 +326,9 @@ fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
 fn has_merge(node: &Node) -> bool {
     match access(node) {
         Node::SortMerge { .. } => true,
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => has_merge(input),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            has_merge(input)
+        }
         Node::Or(inputs) => inputs.iter().any(has_merge),
         _ => false,
     }
@@ -329,10 +339,11 @@ fn filtered(node: &Node) -> bool {
     match access(node) {
         Node::IxScan(ix) => ix.filter.is_some(),
         Node::Fetch { filter, input } => filter.is_some() || filtered(input),
-        Node::Sort { input, .. } => filtered(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(filtered)
-        }
+        Node::Sort { input, .. } | Node::TextMatch { input, .. } => filtered(input),
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(filtered),
         Node::CollScan { filter, .. } => filter.is_some(),
         _ => false,
     }
@@ -405,6 +416,7 @@ fn env_for<'a>(
     coll: &str,
 ) -> Env<'a> {
     Env {
+        rids: None,
         failed: None,
         vars: Some(vars),
         docs,
@@ -440,6 +452,7 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        rids: None,
         failed: None,
         vars: Some(ask.vars),
         docs: &docs,
@@ -709,15 +722,17 @@ fn trial_leaves<'n>(node: &'n Node, out: &mut Vec<&'n Node>) -> bool {
         }
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Projection { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::ReturnKey(input)
         | Node::SortKeyGenerator(input)
         | Node::Subplan(input) => trial_leaves(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().all(|n| trial_leaves(n, out))
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().all(|n| trial_leaves(n, out)),
         _ => false,
     }
 }
@@ -1660,7 +1675,8 @@ pub(crate) fn subplanned(node: &Node) -> bool {
         | Node::Skip(_, input)
         | Node::ReturnKey(input)
         | Node::SortKeyGenerator(input)
-        | Node::Sort { input, .. } => subplanned(input),
+        | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. } => subplanned(input),
         _ => false,
     }
 }
@@ -2030,6 +2046,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            rids: None,
             failed: None,
             vars: Some(ask.vars),
             docs: &docs,
@@ -2300,7 +2317,9 @@ pub(crate) fn plan_indexes(storage: &dyn Storage, ask: &Ask) -> Vec<String> {
 fn the_scan(node: &Node) -> Option<&super::node::IxScan> {
     match access(node) {
         Node::IxScan(ix) => Some(ix),
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => the_scan(input),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            the_scan(input)
+        }
         _ => None,
     }
 }
@@ -2369,10 +2388,13 @@ fn index_names(node: &Node, out: &mut Vec<String>) {
     match access(node) {
         Node::IxScan(ix) => out.push(ix.index.name.clone()),
         Node::Express { index, .. } => out.push(index.name.clone()),
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => index_names(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().for_each(|n| index_names(n, out))
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            index_names(input, out)
         }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().for_each(|n| index_names(n, out)),
         _ => {}
     }
 }
@@ -2600,6 +2622,7 @@ fn collection_scans(node: &Node) -> i64 {
         Node::CollScan { .. } => 1,
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
@@ -2609,9 +2632,10 @@ fn collection_scans(node: &Node) -> i64 {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => collection_scans(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().map(collection_scans).sum()
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().map(collection_scans).sum(),
         _ => 0,
     }
 }
@@ -2636,6 +2660,7 @@ fn used_indexes(node: &Node, out: &mut Vec<String>) {
         Node::IdHack(_) => out.push("_id_".to_string()),
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
@@ -2645,9 +2670,10 @@ fn used_indexes(node: &Node, out: &mut Vec<String>) {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => used_indexes(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().for_each(|n| used_indexes(n, out))
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().for_each(|n| used_indexes(n, out)),
         _ => {}
     }
 }
@@ -3139,6 +3165,7 @@ fn counted_tried(
             plain: true,
             geo: None,
             wildcard: None,
+            text: None,
             clustered: None,
         })];
     }

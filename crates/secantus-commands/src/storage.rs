@@ -73,6 +73,29 @@ pub struct Pulled {
     pub stopped: bool,
 }
 
+/// A search of a text index ([`Storage::text_rows`]).
+pub struct TextAsk<'a> {
+    /// The index's name.
+    pub index: &'a str,
+    /// The values of the key fields ahead of the text's.
+    pub prefix: &'a [Bson],
+    /// The terms looked up, in the order they are.
+    pub terms: &'a [String],
+    /// What a document found must match besides.
+    pub filter: &'a Document,
+    pub vars: &'a Vars,
+    pub collation: Option<&'a Collation>,
+    /// Stop at this many documents; a score is then the first term's alone.
+    pub max: Option<usize>,
+}
+
+/// A document a text search found.
+pub struct TextRow {
+    pub rid: RecordId,
+    pub score: f64,
+    pub blob: Vec<u8>,
+}
+
 /// The documents a query matches, for a caller that orders them itself
 /// (`Storage::matching_rows`).
 #[derive(Debug, Default)]
@@ -979,6 +1002,18 @@ pub trait Storage: Send + Sync {
         _collation: Option<&Collation>,
         _let_vars: &Vars,
     ) -> Result<Option<MatchedRows>, StorageError> {
+        Ok(None)
+    }
+
+    /// The documents a search of a text index finds, on one snapshot: each
+    /// term's entries in turn, highest score first, a document where it is
+    /// first met. `None` when the store cannot read this way.
+    fn text_rows(
+        &self,
+        _db: &str,
+        _coll: &str,
+        _ask: &TextAsk,
+    ) -> Result<Option<Vec<TextRow>>, StorageError> {
         Ok(None)
     }
 

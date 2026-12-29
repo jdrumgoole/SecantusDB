@@ -29,8 +29,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 /// Each index's entries, by name and direction.
 /// By index name and direction, and whether its keys hold the slot of a
-/// compound wildcard entry that names no path.
-type Entries = HashMap<(String, bool, bool), Vec<Entry>>;
+/// compound wildcard entry that names no path; for a text index, the term.
+type Entries = HashMap<(String, bool, bool, Option<String>), Vec<Entry>>;
 
 /// A stage being stepped one work at a time.
 struct Stage<'a> {
@@ -51,6 +51,8 @@ struct Stage<'a> {
     /// An AND_SORTED's target: the child that named it, and the RecordId.
     target: Option<(usize, usize)>,
     count: i64,
+    /// A TEXT_OR has done the work that begins it.
+    begun: bool,
     /// The stage has reported that it is done.
     ended: bool,
     returned: i64,
@@ -82,15 +84,17 @@ impl<'a> Stage<'a> {
             | Node::Eof(_) => vec![],
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Projection { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::ReturnKey(input)
             | Node::SortKeyGenerator(input)
             | Node::Subplan(input) => vec![input],
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                inputs.iter().collect()
-            }
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
             _ => return None,
         };
         let scan = match node {
@@ -103,6 +107,7 @@ impl<'a> Stage<'a> {
                             .wildcard
                             .as_ref()
                             .is_some_and(|w| w.value_at.is_some()),
+                        ix.index.text.as_ref().map(|t| t.term.clone()),
                     ))
                     .or_insert_with(|| entries(&ix.index, ix.backward, env));
                 Some(Scan::over(ix, all))
@@ -135,6 +140,7 @@ impl<'a> Stage<'a> {
             heads: Heap::new(),
             target: None,
             count: 0,
+            begun: false,
             ended: false,
             returned: 0,
             docs: 0,
@@ -221,12 +227,20 @@ impl<'a> Stage<'a> {
     fn is_eof(&self) -> bool {
         match self.node {
             Node::Fetch { .. }
+            | Node::TextMatch { .. }
             | Node::Projection { .. }
             | Node::Skip(..)
             | Node::ReturnKey(_)
             | Node::SortKeyGenerator(_)
             | Node::Subplan(_) => self.ended || self.inputs[0].is_eof(),
             Node::Limit(n, _) => self.ended || self.count >= *n || self.inputs[0].is_eof(),
+            Node::TextOr(_) => {
+                self.ended
+                    || self
+                        .buffer
+                        .as_ref()
+                        .is_some_and(|ready| self.count as usize >= ready.len())
+            }
             Node::IdHack(_) => self.ended || self.pos > 0,
             Node::Eof(_) => true,
             Node::Or(_) => self.ended || self.pos >= self.inputs.len(),
@@ -409,6 +423,42 @@ impl<'a> Stage<'a> {
                 let next = self.buffer.as_ref().and_then(|b| b.get(self.pos).copied());
                 self.pos += 1;
                 next.map_or(Work::Eof, Work::Advanced)
+            }
+            Node::TextMatch { search, .. } => match self.inputs[0].work(env) {
+                Work::Advanced(row) if !env.text_matches(row, &search.argument) => {
+                    bump(&mut self.extra, "docsRejected");
+                    Work::NeedTime
+                }
+                other => other,
+            },
+            // `TextOrStage`: a work to begin, one for each work of each scan
+            // in turn, then one per document (measured 8.2.11, 2026-12-29).
+            Node::TextOr(_) => {
+                if let Some(ready) = &self.buffer {
+                    let next = ready.get(self.count as usize).copied();
+                    self.count += 1;
+                    return next.map_or(Work::Eof, Work::Advanced);
+                }
+                if !std::mem::replace(&mut self.begun, true) {
+                    return Work::NeedTime;
+                }
+                match self.inputs.get_mut(self.pos).map(|i| i.work(env)) {
+                    Some(Work::Advanced(row)) => {
+                        if self.seen.insert(row) {
+                            self.docs += 1;
+                            self.pending.push(row);
+                        }
+                    }
+                    Some(Work::NeedTime) => {}
+                    Some(Work::Eof) | None => {
+                        self.pos += 1;
+                        if self.pos >= self.inputs.len() {
+                            let met = std::mem::take(&mut self.pending);
+                            self.buffer = Some(env.text_or_order(met));
+                        }
+                    }
+                }
+                Work::NeedTime
             }
             Node::Or(_) => {
                 if self.pos >= self.inputs.len() {
@@ -598,15 +648,17 @@ fn holds(node: &Node, pick: &dyn Fn(&Node) -> bool) -> bool {
     match node {
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Projection { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::ReturnKey(input)
         | Node::SortKeyGenerator(input)
         | Node::Subplan(input) => holds(input, pick),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(|n| holds(n, pick))
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(|n| holds(n, pick)),
         _ => false,
     }
 }
@@ -801,6 +853,7 @@ fn kind_and_children(node: &Node) -> (String, Vec<&Node>) {
     let children: Vec<&Node> = match node {
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Projection { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
@@ -810,9 +863,10 @@ fn kind_and_children(node: &Node) -> (String, Vec<&Node>) {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => vec![input],
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().collect()
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
         _ => vec![],
     };
     (kind, children)

@@ -1068,6 +1068,40 @@ impl CmdStorage for StorageAdapter {
             .map_err(map_err)
     }
 
+    fn text_rows(
+        &self,
+        db: &str,
+        coll: &str,
+        ask: &secantus_commands::storage::TextAsk,
+    ) -> Result<Option<Vec<secantus_commands::storage::TextRow>>, StorageError> {
+        let found = self
+            .inner
+            .text_rows(
+                db,
+                coll,
+                &secantus_storage::TextAsk {
+                    index: ask.index,
+                    prefix: ask.prefix,
+                    terms: ask.terms,
+                    filter: ask.filter,
+                    vars: ask.vars,
+                    collation: ask.collation,
+                    max: ask.max,
+                },
+            )
+            .map_err(map_err)?;
+        let mut view = self.sql_view(db, coll);
+        Ok(found.map(|rows| {
+            rows.into_iter()
+                .map(|r| secantus_commands::storage::TextRow {
+                    rid: r.rid,
+                    score: r.score,
+                    blob: view(r.blob),
+                })
+                .collect()
+        }))
+    }
+
     fn validate_wt_config(&self, method: &str, config: &str) -> Result<(), (i32, String)> {
         self.inner.validate_wt_config(method, config)
     }
