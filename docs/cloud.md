@@ -77,7 +77,8 @@ connection. Concurrent commits share a wait.
 ## Neighbours
 
 Each awake database is a process that can reach its own data and nothing else:
-no other file, no network, no program. It never sees the store's keys. What one
+no other file, no network, no program, and none of root's powers if the server
+runs as root. It never sees the store's keys. What one
 may take of the host is bounded:
 
 | option | default |

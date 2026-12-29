@@ -119,7 +119,8 @@ to it, so a worker looks at its own size as it runs
 (`crates/secantus-core/src/process_memory.rs`) and refuses the statement that
 would pass it, 96 MB before. One local file of its may hold `disk_mb` at most,
 and the gateway stops one whose files hold more between them. `--max-connections` bounds how many connections are logged in to one
-database. Not done yet: a user per worker.
+database. A worker started by root gives up every capability first. Not done
+yet: a user of its own for each.
 
 **An awake database that nobody uses should cost its memory and nothing else.**
 Its background threads sleep until their next run instead of looking at a flag

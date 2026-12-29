@@ -39,6 +39,8 @@ fn attempts(mine: PathBuf) {
     let parent = std::os::unix::process::parent_id();
     assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "secret");
     TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // SAFETY: only asks.
+    let root = unsafe { libc::geteuid() } == 0;
     sandbox::enter(&[&mine], false).unwrap();
     let tried = std::thread::spawn(move || {
         // Its own still works, from a thread started after.
@@ -61,6 +63,22 @@ fn attempts(mine: PathBuf) {
         assert!(TcpListener::bind("127.0.0.1:0").is_err());
         assert!(UdpSocket::bind("127.0.0.1:0").is_err());
         assert!(Command::new("/bin/true").status().is_err());
+        // No power of the superuser's is left, whoever this is run as.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let held: Vec<_> = (status.lines())
+            .filter(|l| l.starts_with("Cap"))
+            .filter(|l| root || !l.starts_with("CapBnd"))
+            .filter(|l| !l.ends_with("0000000000000000"))
+            .collect();
+        assert!(held.is_empty(), "{held:?}");
+        assert!(status.contains("NoNewPrivs:\t1"));
+        // SAFETY: neither changes anything of this process's when refused.
+        unsafe {
+            if root {
+                assert_eq!(libc::setresuid(1, 1, 1), -1);
+            }
+            assert_eq!(libc::unshare(libc::CLONE_NEWNS), -1);
+        }
         // SAFETY: signal 0 only asks whether the signal could be sent.
         unsafe {
             assert_eq!(libc::kill(parent as i32, 0), -1);

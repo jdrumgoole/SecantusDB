@@ -2,8 +2,9 @@
 //!
 //! A tenant's statements run here, so this process is treated as one its
 //! tenant may come to control. Before the store is opened it gives up, for
-//! good: every file but its own directory and cache, every network, starting
-//! any process, and the kernel interfaces a server has no use for.
+//! good: the superuser's powers if it was started with them, every file but its
+//! own directory and cache, every network, starting any process, and the kernel
+//! interfaces a server has no use for.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -72,6 +73,7 @@ const REFUSED: &[libc::c_long] = &[
 /// given up by the thread that asks and those it starts, and by no other.
 pub fn enter(own: &[&Path], network: bool) -> Result<(), String> {
     alone()?;
+    powers().map_err(|e| format!("capabilities: {e}"))?;
     files(own).map_err(|e| format!("landlock: {e}"))?;
     calls(network).map_err(|e| format!("seccomp: {e}"))
 }
@@ -96,6 +98,52 @@ pub(crate) fn alone() -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     Err(format!("it has other threads: {}", names.join(", ")))
+}
+
+/// Give up every capability, and any way to be given one again. The gateway
+/// may run as root, for the control groups; a tenant's process is then root by
+/// name and may do what any user may.
+fn powers() -> std::io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    /// `_LINUX_CAPABILITY_VERSION_3`, whose sets are two words each.
+    const VERSION: u32 = 0x2008_0522;
+    let checked = |r: libc::c_long| match r {
+        -1 => Err(std::io::Error::last_os_error()),
+        r => Ok(r),
+    };
+    // SAFETY: plain calls on this thread, the only one. `capset` reads a
+    // header and two times three words (effective, permitted, inheritable).
+    unsafe {
+        for capability in 0..64 {
+            // Until the first number this kernel does not know.
+            match libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) {
+                0 => {}
+                1 => {
+                    let dropped = libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0);
+                    let e = std::io::Error::last_os_error();
+                    // An ordinary user's process may not, and has none.
+                    if dropped < 0 && e.raw_os_error() != Some(libc::EPERM) {
+                        return Err(e);
+                    }
+                }
+                _ => break,
+            }
+        }
+        let (header, none) = (
+            Header {
+                version: VERSION,
+                pid: 0,
+            },
+            [0u32; 6],
+        );
+        checked(libc::syscall(libc::SYS_capset, &header, none.as_ptr()))?;
+        checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+    }
+    Ok(())
 }
 
 fn files(own: &[&Path]) -> Result<(), Box<dyn std::error::Error>> {
