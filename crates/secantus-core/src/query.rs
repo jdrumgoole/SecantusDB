@@ -1489,7 +1489,10 @@ pub fn elem_match_projection_refusal(cond: &Document) -> Option<(i32, String)> {
     // `$where` is refused before its place is.
     let refused = match cond.keys().next().map(String::as_str) {
         Some("$where") => inner_filter_parses(cond, None),
-        _ => condition_parses(&Bson::Document(bson::doc! { "$elemMatch": cond.clone() }), ""),
+        _ => condition_parses(
+            &Bson::Document(bson::doc! { "$elemMatch": cond.clone() }),
+            "",
+        ),
     };
     refused
         .err()

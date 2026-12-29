@@ -37,9 +37,8 @@ PostgreSQL. Only the connection string changes.
    component (see [the table](mongodb-reference.md#how-an-unsupported-feature-answers));
    the PostgreSQL server answers with SQLSTATE `0A000`. Do not write code
    that assumes a refused feature was accepted.
-3. **Not supported on the MongoDB server:** text indexes and `$text`;
-   server-side JavaScript (`$where`, `$function`, `$accumulator`, JS
-   `mapReduce`); Atlas Search and vector search; LDAP, Kerberos, AWS and OIDC
+3. **Not supported on the MongoDB server:** server-side JavaScript
+   (`$where`, `$function`, `$accumulator`, JS `mapReduce`); Atlas Search and vector search; LDAP, Kerberos, AWS and OIDC
    authentication.
 4. **PostgreSQL extensions available:** `plpgsql`, `hstore`, `citext`,
    `pgcrypto`, `pg_trgm`, `btree_gin`, `btree_gist`, `postgis`. Any other

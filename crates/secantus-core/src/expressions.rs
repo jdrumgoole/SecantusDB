@@ -1677,6 +1677,14 @@ fn op_meta_field(arg: &Bson) -> Result<Field, Fallback> {
     };
     match arg {
         Bson::String(s) => match s.as_str() {
+            // A `find`'s filter reads none, the score of its own `$text`
+            // included (measured 8.2.11, 2026-12-29); a pipeline whose
+            // `$match` asks for one was refused as it parsed.
+            "textScore" | "geoNearDistance" | "geoNearPoint" | "score" | "scoreDetails"
+                if in_query_filter() =>
+            {
+                Ok(Field::Missing)
+            }
             "textScore" => unavailable("text score"),
             "geoNearDistance" => unavailable("$geoNear distance"),
             "geoNearPoint" => unavailable("$geoNear point"),

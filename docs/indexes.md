@@ -19,7 +19,7 @@ planner does with it, and how to verify it.
 | `2d`, `2dsphere` | yes; see [Geospatial](geospatial.md) |
 | Hidden | yes |
 | Collation | yes |
-| Text | no: error 67, `text indexes (field "<f>") are not supported by the Rust storage engine yet` |
+| Text (`textIndexVersion` 3) | yes; see [Text indexes](#text-indexes) |
 
 ## Creating indexes
 
@@ -273,9 +273,35 @@ The rules are `mongod`'s:
 `numericOrdering` works in sorts and in indexes: with
 `{"locale": "en", "numericOrdering": True}`, `"a9"` sorts before `"a10"`.
 
+## Text indexes
+
+A collection has one text index at most, over any of its string fields:
+
+```python
+coll.create_index(
+    [("title", "text"), ("body", "text")],
+    weights={"title": 10},
+    default_language="english",
+)
+hits = coll.find(
+    {"$text": {"$search": 'coffee "flat white" -decaf'}},
+    {"score": {"$meta": "textScore"}},
+).sort([("score", {"$meta": "textScore"})])
+```
+
+The words are split, lower-cased, stripped of diacritics, freed of stop words
+and stemmed as `mongod` 8.2 does it, for the fifteen languages it has and for
+`none`, so the terms, the documents found and their scores are `mongod`'s.
+`weights`, `default_language`, `language_override`, a wildcard
+(`{"$**": "text"}`), and fields before and after the text ones are supported;
+`$search` takes words, `"phrases"` and `-negations`, with `$language`,
+`$caseSensitive` and `$diacriticSensitive`. The index is stored as `mongod`
+stores it, so either server opens a store the other wrote.
+
 ## Not supported
 
-- **Text indexes.** `createIndexes` with a `"text"` field is error 67, and
-  `$text` is error 27 (`text index required for $text query`).
+- **Text indexes of version 1 or 2.** `createIndexes` with
+  `textIndexVersion: 1` or `2` is error 67. Version 3, the default, is the one
+  `mongod` has made since 3.2.
 - **Atlas Search and Vector Search indexes.** The search-index commands
   answer as a `mongod` without Atlas does.

@@ -122,6 +122,9 @@ pub const META_KEYWORDS: &[&str] = &[
     // Set by a `$text`, a `$score` or a fusion (measured 8.2.11, 2026-12-29).
     "score",
     "scoreDetails",
+    // Set on a time-series collection's buckets.
+    "timeseriesBucketMinTime",
+    "timeseriesBucketMaxTime",
 ];
 
 /// The argument of a FIND `$slice`: `{$slice: n}` or `{$slice: [skip,

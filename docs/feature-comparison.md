@@ -70,7 +70,7 @@ geospatial operator in the [reference](mongodb-reference.md#query-operators).
 | Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
 | `$where` (JavaScript) | ✅ | ❌ error 6108304 |
-| `$text` | ✅ | ❌ error 27 |
+| `$text` | ✅ | ✅ |
 | `$jsonSchema` | ✅ | ✅ |
 | An unknown operator | error 2 | error 2 |
 
@@ -119,7 +119,7 @@ Supported operators and variables are listed in the
 | Feature | MongoDB | `secantusd-mdb` |
 | --- | --- | --- |
 | `$function` (JavaScript) | ✅ | ❌ error 31325, `Unknown expression $function` |
-| `$meta: "textScore"` | ✅ with a text index | ❌ no text indexes |
+| `$meta: "textScore"` | ✅ with a text index | ✅ with a text index |
 | An unknown operator in `$project` | error 31325 | error 31325 |
 | An unknown operator in a query `$expr` | error 168 | error 168 |
 
@@ -210,8 +210,7 @@ speaks no SQL. See [SQL / PostgreSQL interface](sql.md).
 Anything that depends on a cluster is out of scope: replica sets of more than
 one member, elections, sharding, a cross-node oplog. Not implemented:
 server-side JavaScript (`$where`, `$function`, `$accumulator`, `mapReduce`
-with JavaScript functions), text indexes and `$text`, Atlas Search and Vector
-Search, and LDAP / Kerberos / AWS / OIDC authentication. See
+with JavaScript functions), Atlas Search and Vector Search, and LDAP / Kerberos / AWS / OIDC authentication. See
 [Compatibility](compatibility.md) for the error each one gets and
 [the validation reports](validation-summary.md) for the machine-checked
 conformance numbers.

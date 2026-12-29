@@ -493,24 +493,17 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             message,
         ));
     }
-    // A read of the text score with no `$text` query to set it is refused
-    // when mongod parses the pipeline, before a document is read and when
-    // explained too (40218; measured 8.2.11, RM-1072).
-    if let Some(pushed) = reads_text_score_without_text(&pipeline) {
-        // A `$sort` behind nothing but `$match` goes to the query system,
-        // which refuses it under its own prefix.
-        let prefix = if pushed {
-            "Failed to determine whether query system can provide a DISTINCT_SCAN \
-             grouping :: caused by :: "
-        } else {
-            ""
-        };
+    // A read of metadata no stage sets is refused when mongod has parsed the
+    // pipeline, before a document is read and when explained too (40218;
+    // measured 8.2.11, RM-1072).
+    if let Some((code, message)) = crate::agg_meta::unavailable_read(&pipeline) {
         return Err(CommandError::new(
-            40218,
-            crate::util::error_code_name(40218),
-            format!("{prefix}query requires text score metadata, but it is not available"),
+            code,
+            crate::util::error_code_name(code),
+            message,
         ));
     }
+    crate::agg_meta::settle_missing(&mut pipeline);
     // The command's `let`, which mongod substitutes before it folds.
     let fold_vars = crate::util::command_let_vars(doc.get("let"), ctx);
     for stage in pipeline.iter().filter_map(Bson::as_document) {
@@ -3307,7 +3300,7 @@ pub(crate) fn validate_parse_in(
     bound: Option<&[String]>,
 ) -> Result<(), CommandError> {
     use secantus_core::expr_parse::{self, ProjectionKind};
-    for stage in pipeline {
+    for (at, stage) in pipeline.iter().enumerate() {
         let Some(d) = stage.as_document().filter(|d| d.len() == 1) else {
             continue;
         };
@@ -3383,7 +3376,8 @@ pub(crate) fn validate_parse_in(
                 // `$sort` the stage runs behind reads them first (RM-332).
                 let presorted = name == "$_internalSetWindowFields";
                 let outcome = window_fields_parse(s).and_then(|()| {
-                    let whole = Bson::Document(s.clone());
+                    let mut whole = Bson::Document(s.clone());
+                    crate::agg_meta::sort_by_any_field(&mut whole);
                     match secantus_core::set_window_fields_spec_refusal(&whole, presorted) {
                         Some(f) => Err(f),
                         None => Ok(()),
@@ -3395,6 +3389,26 @@ pub(crate) fn validate_parse_in(
         };
         if let Err(f) = outcome {
             return Err(parse_error(wrapped.then_some(name.as_str()), &f));
+        }
+        let problem = match (name.as_str(), spec) {
+            ("$match", Bson::Document(filter)) => crate::agg_meta::filter_problem(filter),
+            ("$setWindowFields", Bson::Document(s)) => (s.get_document("sortBy").ok())
+                .and_then(argtypes::sort_spec_problem)
+                .filter(|(code, _)| *code == 31138),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            // A `$sort` in front of it was parsed first.
+            let earlier = pipeline[..at]
+                .iter()
+                .filter_map(|s| s.as_document()?.get_document("$sort").ok())
+                .find_map(argtypes::sort_spec_problem);
+            let (code, message) = earlier.unwrap_or(problem);
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                message,
+            ));
         }
     }
     Ok(())
@@ -9280,57 +9294,6 @@ fn pipeline_fold_error(pipeline: &Bson, vars: &Vars) -> Option<(i32, String)> {
         };
         in_filter.or_else(|| stage_fold_error(s, vars))
     })
-}
-
-/// Whether a pipeline reads `{$meta: "textScore"}` (in an expression or a
-/// `$sort`) with no `$text` `$match` to make it available. A
-/// `$lookup`'s or `$unionWith`'s pipeline has its own metadata, so it is
-/// not searched; a `$literal` is not a read. `Some(true)` when the first
-/// read is a `$sort` behind nothing but `$match` stages, which mongod hands
-/// to the query system (measured 8.2.11, RM-1072).
-fn reads_text_score_without_text(pipeline: &[Bson]) -> Option<bool> {
-    fn reads(v: &Bson) -> bool {
-        match v {
-            Bson::Document(d) => {
-                if d.len() == 1 {
-                    if let Some(Bson::String(k)) = d.get("$meta") {
-                        return k == "textScore";
-                    }
-                    if d.contains_key("$literal") || d.contains_key("$const") {
-                        return false;
-                    }
-                }
-                d.values().any(reads)
-            }
-            Bson::Array(items) => items.iter().any(reads),
-            _ => false,
-        }
-    }
-    // A `$text` anywhere is answered where `$text` is checked (a misplaced
-    // one is its own error).
-    let has_text = pipeline
-        .iter()
-        .filter_map(Bson::as_document)
-        .filter_map(|s| s.get_document("$match").ok())
-        .any(filter_has_text);
-    if has_text {
-        return None;
-    }
-    let mut only_matches = true;
-    for stage in pipeline.iter().filter_map(Bson::as_document) {
-        for (name, spec) in stage {
-            match name.as_str() {
-                "$lookup" | "$unionWith" | "$match" => {}
-                "$sort" if reads(spec) => return Some(only_matches),
-                _ if reads(spec) => return Some(false),
-                _ => {}
-            }
-            if name != "$match" {
-                only_matches = false;
-            }
-        }
-    }
-    None
 }
 
 /// Whether a filter holds `$text`, at the top or inside `$and` / `$or` /

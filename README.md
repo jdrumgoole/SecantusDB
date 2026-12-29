@@ -163,8 +163,7 @@ auth on with `--auth`, provision users with
 
 What's **not supported:** replica sets of more than one member and
 sharding (out of scope by design), auth mechanisms beyond SCRAM /
-MONGODB-X509 (no LDAP / Kerberos / AWS / OIDC), text indexes and `$text`,
-Atlas Search, and server-side JavaScript (`$where` / `$function` /
+MONGODB-X509 (no LDAP / Kerberos / AWS / OIDC), Atlas Search, and server-side JavaScript (`$where` / `$function` /
 `$accumulator` / JS `mapReduce`). Each is refused with the error `mongod`
 gives; none is silently ignored. The complete list of supported commands,
 operators and stages is the

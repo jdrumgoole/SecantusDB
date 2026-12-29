@@ -1359,8 +1359,8 @@ pub fn sort_documents_placed(
 enum MetaKey {
     /// `{$meta: "randVal"}`: a fresh random double for each document.
     RandVal,
-    /// `{$meta: "searchScore"}`: no value without `$search`, so every
-    /// document ties on it.
+    /// `{$meta: "searchScore"}` or `"vectorSearchScore"`: no value without
+    /// `$search` or `$vectorSearch`, so every document ties on it.
     SearchScore,
 }
 
@@ -1385,7 +1385,9 @@ fn meta_sort_fields(spec: &Bson) -> R<(Vec<(String, bool)>, Vec<(usize, MetaKey)
     let meta = |v: &Bson| match v {
         Bson::Document(m) if m.len() == 1 => match m.get("$meta") {
             Some(Bson::String(k)) if k == "randVal" => Some(MetaKey::RandVal),
-            Some(Bson::String(k)) if k == "searchScore" => Some(MetaKey::SearchScore),
+            Some(Bson::String(k)) if k == "searchScore" || k == "vectorSearchScore" => {
+                Some(MetaKey::SearchScore)
+            }
             _ => None,
         },
         _ => None,

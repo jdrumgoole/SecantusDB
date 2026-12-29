@@ -43,8 +43,6 @@ other members, no elections and no sharding.
 | Server-side JavaScript: `$where` | Error 6108304, `no globalScriptEngine in $where parsing` |
 | `$function` | Error 31325, `Unknown expression $function` |
 | `$accumulator`, `mapReduce` with JavaScript functions | Error 31264, `Cannot run server-side javascript without the javascript engine enabled` |
-| Text indexes | Error 67 on `createIndexes`: `text indexes (field "<f>") are not supported by the Rust storage engine yet` |
-| `$text` | Error 27, `text index required for $text query` |
 | `$search`, `$searchMeta`, `$vectorSearch`, search indexes | Error 31082, as on a self-managed `mongod` without Atlas |
 | LDAP, Kerberos (GSSAPI), `MONGODB-AWS`, `MONGODB-OIDC`, keyfile cluster authentication | Not offered. SCRAM-SHA-256, SCRAM-SHA-1 and `MONGODB-X509` are; see [Authentication](authentication.md). |
 | Queryable Encryption (`encryptedFields`) | `create` refuses the field (40415) |

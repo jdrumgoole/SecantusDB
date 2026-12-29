@@ -909,6 +909,15 @@ fn sub_pipelines(mut stage: Bson, outer: Option<&str>, mode: Mode) -> Result<Bso
     Ok(stage)
 }
 
+/// Whether a stage of this name, as written or as [`prepare`] makes it, sets
+/// the score.
+pub(crate) fn sets_score(name: &str) -> bool {
+    matches!(
+        name,
+        "$score" | "$rankFusion" | "$scoreFusion" | "$_secantusScore" | "$_secantusFuse"
+    )
+}
+
 /// The stages that end the score metadata: they make documents of their
 /// own (measured 8.2.11: `$lookup`, `$unwind`, `$replaceRoot` and the
 /// projections keep it; `$group` reads it and drops it).
@@ -994,14 +1003,7 @@ fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
         .iter()
         .any(|s| matches!(stage_name(s), "$_secantusScore" | "$_secantusFuse"));
     if !any_set {
-        for s in stages.iter() {
-            if mentions(s, "score") {
-                return Err(unavailable("score"));
-            }
-            if mentions(s, "scoreDetails") {
-                return Err(unavailable("scoreDetails"));
-            }
-        }
+        // Refused once the pipeline has parsed (`agg_meta::unavailable_read`).
         return Ok(());
     }
     let mut out: Vec<Bson> = Vec::with_capacity(stages.len() + 2);

@@ -142,11 +142,10 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
         if own_reads && reads_score(&spec) {
             // A filter reads the metadata its own query supplies (measured
             // 8.2.11).
-            if name == "$match" {
-                return Err(err(
-                    40218,
-                    "query requires text score metadata, but it is not available",
-                ));
+            if let ("$match", Bson::Document(filter)) = (name.as_str(), &spec) {
+                if let Some((code, message)) = crate::agg_meta::filter_problem(filter) {
+                    return Err(err(code, message));
+                }
             }
             if united {
                 return Err(unavailable(ns));
@@ -154,6 +153,11 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
         }
         match (name.as_str(), &mut spec) {
             ("$sort", Bson::Document(by)) => *by = crate::text::sort_by_score(by).0,
+            ("$setWindowFields", Bson::Document(window)) => {
+                if let Some(Bson::Document(by)) = window.get_mut("sortBy") {
+                    *by = crate::text::sort_by_score(by).0;
+                }
+            }
             ("$facet", Bson::Document(facets)) => {
                 for (_, facet) in facets.iter_mut() {
                     if let Bson::Array(stages) = facet {
@@ -335,8 +339,16 @@ pub(crate) fn read_nested(
 ) -> Result<Option<TextRead>, CommandError> {
     let (base, whole) = crate::aggregate::resolve_view(storage, db, coll, stages.to_vec())?;
     if !leads(&whole) {
-        let reads = |s: &Bson| crate::agg_meta::mentions(s, "textScore");
-        if whole.iter().any(|s| reads(s) || faceted(s)) {
+        if let Some((code, message)) = crate::agg_meta::unavailable_read(&whole) {
+            return Err(err(
+                code,
+                format!(
+                    "Executor error during aggregate command on namespace: {ns} :: caused by :: \
+                     {message}"
+                ),
+            ));
+        }
+        if whole.iter().any(faceted) {
             return Err(unavailable(ns));
         }
         return Ok(None);

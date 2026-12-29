@@ -1167,7 +1167,15 @@ pub(crate) fn sort_spec_problem(sort: &Document) -> Option<(i32, String)> {
                     ))
                 }
                 Some(Bson::String(name))
-                    if matches!(name.as_str(), "textScore" | "randVal" | "searchScore") => {}
+                    if matches!(
+                        name.as_str(),
+                        "textScore"
+                            | "score"
+                            | "randVal"
+                            | "searchScore"
+                            | "vectorSearchScore"
+                            | "geoNearDistance"
+                    ) => {}
                 Some(other) => {
                     return Some((
                         31138,
@@ -1950,7 +1958,11 @@ pub fn expression_problem_in_pipeline(
         // Python server took the same fix.
         let found = found
             .or_else(|| output_shape_problem(name, spec))
-            .or_else(|| expression_shape_problem_in(spec, name));
+            // A `$sort` holds no expression: its `$meta` is its own to check.
+            .or_else(|| match name.as_str() {
+                "$sort" => None,
+                _ => expression_shape_problem_in(spec, name),
+            });
         if let Some((code, msg)) = found {
             return Some((code, msg, wrapper));
         }
@@ -2440,7 +2452,10 @@ pub(crate) fn expression_shape_problem_in(spec: &Bson, stage: &str) -> Option<(i
                         Bson::String(s)
                             if secantus_core::projection::META_KEYWORDS.contains(&s.as_str()) => {}
                         Bson::String(s) => {
-                            return Some((17308, format!("Unsupported $meta field: {s}")))
+                            // A stream processor's metadata, known by name
+                            // (measured 8.2.11, 2026-12-29).
+                            let code = if s == "stream" { 9692105 } else { 17308 };
+                            return Some((code, format!("Unsupported $meta field: {s}")));
                         }
                         _ => {
                             return Some((

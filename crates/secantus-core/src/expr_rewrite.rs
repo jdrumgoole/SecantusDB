@@ -115,13 +115,15 @@ fn has_named_arguments(op: &str) -> bool {
     )
 }
 
-/// Whether `e` reads nothing: no field path, no variable.
+/// Whether `e` reads nothing: no field path, no variable, no metadata.
 fn is_constant(e: &Bson) -> bool {
     match e {
         Bson::String(s) => !s.starts_with('$'),
         Bson::Array(a) => a.iter().all(is_constant),
         Bson::Document(d) => match d.iter().next() {
             Some((k, _)) if d.len() == 1 && k == "$literal" => true,
+            // The document's metadata (measured 8.2.11, 2026-12-29).
+            Some((k, _)) if d.len() == 1 && k == "$meta" => false,
             Some((k, _)) if d.len() == 1 && k.starts_with('$') => d.values().all(is_constant),
             _ => d.values().all(is_constant),
         },
@@ -147,6 +149,8 @@ fn is_constant_in(e: &Bson, vars: &Vars) -> bool {
         Bson::Array(a) => a.iter().all(|e| is_constant_in(e, vars)),
         Bson::Document(d) => match d.iter().next() {
             Some((k, _)) if d.len() == 1 && k == "$literal" => true,
+            // The document's metadata (measured 8.2.11, 2026-12-29).
+            Some((k, _)) if d.len() == 1 && k == "$meta" => false,
             _ => d.values().all(|e| is_constant_in(e, vars)),
         },
         _ => true,
@@ -436,7 +440,9 @@ pub fn constant_vars(vars: &Vars) -> ConstantVarsGuard {
 }
 
 fn optimize(e: &Bson) -> Opt {
-    if matches!(e, Bson::Document(d) if d.len() == 1 && d.contains_key("$rand")) {
+    if matches!(e, Bson::Document(d) if d.len() == 1
+        && (d.contains_key("$rand") || d.contains_key("$meta")))
+    {
         return Opt::Expr(e.clone());
     }
     let folded = CONSTANT_VARS.with(|c| {
@@ -768,6 +774,11 @@ mod tests {
     #[test]
     fn a_random_number_is_never_folded() {
         let rand_lt = bson!({"$expr": {"$lt": [{"$rand": {}}, {"$const": 0.5}]}});
+        // Nor one that reads metadata, which prints as it was written.
+        assert_eq!(
+            parsed(bson!({"$expr": {"$gt": [{"$meta": "textScore"}, 0]}})),
+            bson!({"$expr": {"$gt": [{"$meta": "textScore"}, {"$const": 0}]}})
+        );
         assert_eq!(
             parsed(bson!({"$expr": {"$lt": [{"$rand": {}}, 0.5]}})),
             rand_lt
