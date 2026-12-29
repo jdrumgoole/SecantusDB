@@ -281,6 +281,9 @@ impl PgHandler {
         // Views reading the table follow the rename, and so do its
         // grants.
         self.rename_relation_in_views(table, &to)?;
+        self.rewrite_stored_sql(&|sql| {
+            secantus_pgplan::stored_names::relation_moved(sql, table, &to)
+        })?;
         self.move_grants(table, &to)?;
         // Its partitions and inheritance children follow the new name, and
         // so do the foreign keys of other tables that reference it.
