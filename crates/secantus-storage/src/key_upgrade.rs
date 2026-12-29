@@ -8,12 +8,21 @@
 //! therefore brought to mongod's keys as it opens, before it serves anything
 //! and before the oplog is replayed onto it.
 //!
-//! The entries are corrected **in place**, by difference: the keys each
-//! document has are worked out, entries that are no key are removed and
-//! missing ones added. Running it again on a store it has already corrected,
-//! or one a crash left part-way, changes only what is still wrong. The store
-//! keeps its format number (15) until the corrected entries are
-//! checkpointed, so a crash at any point runs it again; only then is
+//! The entries are corrected **in place**, by difference, and in batches, so
+//! that opening a store takes memory for a batch and not for an index:
+//!
+//! 1. each index is walked, and an entry that is no key of the document it
+//!    names (or names no document) is removed;
+//! 2. the documents are walked, and the keys an index lacks are added;
+//! 3. a unique index is walked once more, and two neighbouring entries with
+//!    one value are reported.
+//!
+//! Each batch reads under a session of its own and writes in transactions of
+//! at most [`CHUNK`], so no cursor or snapshot lives as long as the walk.
+//! Running it again on a store it has already corrected, or one a crash left
+//! part-way, changes only what is still wrong. The store keeps its format
+//! number (15) until the corrected entries are checkpointed, so a crash at any
+//! point runs it again; only then is
 //! [`crate::store_format::STORE_FORMAT_VERSION`] written.
 //!
 //! A unique index of such a store can hold two documents with one of mongod's
@@ -23,14 +32,58 @@
 
 use super::*;
 
-/// How many entries one transaction of the correction writes or removes.
+/// How many entries one transaction of the correction writes or removes, and
+/// how many one batch of an index walk reads.
 const CHUNK: usize = 1000;
 
-/// What one index needed.
+/// How many bytes of documents one batch of a collection walk holds (and never
+/// more than [`CHUNK`] documents).
+const DOC_BYTES: usize = 16 << 20;
+
+/// How many keys, over all cached documents, a walk of an index keeps: the
+/// entries of one document lie all through it.
+const CACHED_KEYS: usize = 500_000;
+
+/// How many duplicate pairs of one unique index are logged one by one.
+const LOGGED_DUPLICATES: u64 = 5;
+
+/// The keys of recently read documents, by RecordId: none for one that is gone
+/// or outside the partial filter.
 #[derive(Default)]
-struct Corrected {
-    added: usize,
-    removed: usize,
+struct KeyCache {
+    of: HashMap<RecordId, HashSet<Vec<u8>>>,
+    held: usize,
+}
+
+/// The next documents of a collection after `after`, up to [`DOC_BYTES`].
+fn doc_batch(
+    session: &Session,
+    db: &str,
+    coll: &str,
+    after: Option<&RecordId>,
+) -> Result<Vec<ScannedDoc>> {
+    let cur = match open_doc_cursor(session, db, coll, None) {
+        Ok(c) => c,
+        Err(e) if e.is_missing_table() => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut more = match after {
+        Some(a) => cur.seek_gt(a)?,
+        None => cur.first()?,
+    };
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    while more && out.len() < CHUNK && bytes < DOC_BYTES {
+        let (d, c, rid) = cur.get_key_ssq()?;
+        if d != db || c != coll {
+            break;
+        }
+        let value = cur.get_value_u()?;
+        bytes += value.len();
+        out.push((rid, value));
+        more = cur.next()?;
+    }
+    Ok(out)
 }
 
 /// Whether the entries a format-15 build wrote for this index can differ from
@@ -42,8 +95,8 @@ fn may_differ(key_spec: &Document, options: &Document) -> bool {
 impl Storage {
     /// Correct every index of the store that [`may_differ`].
     pub(crate) fn upgrade_index_keys(&self) -> Result<()> {
-        // Which collections have such an index, from the registry.
-        let mut found: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        // Which indexes, from the registry: names only.
+        let mut found: Vec<(String, String, String)> = Vec::new();
         {
             let session = self.conn.open_session()?;
             let cur = session.open_cursor(IDX_TABLE, None)?;
@@ -56,167 +109,280 @@ impl Storage {
                     let key = payload.get_document("key").cloned().unwrap_or_default();
                     let options = payload.get_document("options").cloned().unwrap_or_default();
                     if may_differ(&key, &options) {
-                        found.entry((db, coll)).or_default().insert(name);
+                        found.push((db, coll, name));
                     }
                 }
                 more = cur.next()?;
             }
         }
-        for ((db, coll), names) in found {
-            self.upgrade_collection_keys(&db, &coll, &names)
-                .map_err(|e| {
-                    StorageError::Internal(format!(
-                        "the indexes {names:?} of {db}.{coll} were written by an earlier build \
-                         and could not be re-keyed: {e:?}. Nothing else was changed; open the \
-                         store with the build that wrote it to drop or repair the index."
-                    ))
-                })?;
+        for (db, coll, name) in found {
+            self.upgrade_index(&db, &coll, &name).map_err(|e| {
+                StorageError::Internal(format!(
+                    "the index {name} of {db}.{coll} was written by an earlier build and \
+                     could not be re-keyed: {e:?}. Open the store with the build that \
+                     wrote it to drop or repair the index."
+                ))
+            })?;
         }
         Ok(())
     }
 
-    fn upgrade_collection_keys(
+    fn upgrade_index(&self, db: &str, coll: &str, name: &str) -> Result<()> {
+        let desc = {
+            let session = self.conn.open_session()?;
+            self.index_descs(&session, db, coll)?
+                .into_iter()
+                // A wildcard or `2d` index's keys did not change.
+                .find(|d| d.name == name && d.wildcard.is_none() && d.geo_2d.is_none())
+        };
+        let Some(desc) = desc else {
+            return Ok(());
+        };
+        let removed = self.remove_stale_entries(db, coll, &desc)?;
+        let added = self.add_missing_entries(db, coll, &desc)?;
+        if desc.unique && desc.geo_sphere.is_none() {
+            self.report_duplicates(db, coll, &desc)?;
+        }
+        if added + removed > 0 {
+            eprintln!(
+                "secantus-storage: re-keyed index {name} of {db}.{coll}: {added} entries \
+                 added, {removed} removed"
+            );
+        }
+        Ok(())
+    }
+
+    /// The next [`CHUNK`] entry keys of an index after `after`.
+    fn entry_batch(
         &self,
         db: &str,
         coll: &str,
-        names: &BTreeSet<String>,
-    ) -> Result<()> {
+        name: &str,
+        after: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>> {
         let session = self.conn.open_session()?;
-        let descs: Vec<IndexDesc> = self
-            .index_descs(&session, db, coll)?
-            .into_iter()
-            // A wildcard or `2d` index's keys did not change.
-            .filter(|d| names.contains(&d.name) && d.wildcard.is_none() && d.geo_2d.is_none())
-            .collect();
-        if descs.is_empty() {
-            return Ok(());
+        let cur = open_index_cursor(&session, db, coll, name, None)?;
+        let mut more = match after {
+            Some(after) => seek_ge(&cur, after)?,
+            None => cur.next()?,
+        };
+        let mut out = Vec::new();
+        while more && out.len() < CHUNK {
+            let key = cur.get_key_u()?.to_vec();
+            if after != Some(key.as_slice()) {
+                out.push(key);
+            }
+            more = cur.next()?;
         }
+        Ok(out)
+    }
 
-        // Every entry the documents have, and what makes each index multikey.
-        let mut wanted: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = vec![BTreeMap::new(); descs.len()];
-        let mut paths: Vec<Vec<Vec<String>>> = descs
-            .iter()
-            .map(|d| vec![Vec::new(); d.key_spec.len()])
-            .collect();
-        let mut multikey = vec![false; descs.len()];
-        // A unique index's values, to the document that has each.
-        let mut owners: Vec<HashMap<Vec<u8>, RecordId>> = vec![HashMap::new(); descs.len()];
+    /// The document at `rid`, if there is one.
+    fn doc_at(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        rid: &RecordId,
+    ) -> Result<Option<Document>> {
+        let cur = open_doc_cursor(session, db, coll, None)?;
+        cur.set_key_ssq(db, coll, rid);
+        match cur.search() {
+            Ok(()) => Ok(Some(decode_doc(&cur.get_value_u()?)?)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The entries the document `doc` at `rid` has in the index.
+    fn entries_of(
+        &self,
+        doc: &Document,
+        desc: &IndexDesc,
+        rid: &RecordId,
+    ) -> Result<Vec<EntryKey>> {
+        if !self.doc_in_partial(doc, desc)? {
+            return Ok(Vec::new());
+        }
+        let mut entries = self.packed_entry_keys(doc, desc, rid)?;
+        entries.retain(|e| !is_metadata_entry(e));
+        Ok(entries)
+    }
+
+    /// Remove every entry that is not a key of the document it names.
+    fn remove_stale_entries(&self, db: &str, coll: &str, desc: &IndexDesc) -> Result<u64> {
+        let mut cache = KeyCache::default();
+        let mut after: Option<Vec<u8>> = None;
+        let mut removed = 0u64;
+        loop {
+            let batch = self.entry_batch(db, coll, &desc.name, after.as_deref())?;
+            let Some(last) = batch.last() else {
+                return Ok(removed);
+            };
+            after = Some(last.clone());
+            let mut stale: Vec<&[u8]> = Vec::new();
+            let session = self.conn.open_session()?;
+            for key in &batch {
+                let Some(rid) = ixkeys::entry_rid(key, desc.rid_bytes) else {
+                    return Err(StorageError::Internal(format!(
+                        "an entry of index {} holds no RecordId",
+                        desc.name
+                    )));
+                };
+                if !cache.of.contains_key(&rid) {
+                    let keys: HashSet<Vec<u8>> = match self.doc_at(&session, db, coll, &rid)? {
+                        Some(doc) => self
+                            .entries_of(&doc, desc, &rid)?
+                            .into_iter()
+                            .map(|e| e.key)
+                            .collect(),
+                        None => HashSet::new(),
+                    };
+                    if cache.held + keys.len() > CACHED_KEYS {
+                        cache = KeyCache::default();
+                    }
+                    cache.held += keys.len().max(1);
+                    cache.of.insert(rid.clone(), keys);
+                }
+                if !cache.of[&rid].contains(key) {
+                    stale.push(key);
+                }
+            }
+            if stale.is_empty() {
+                continue;
+            }
+            self.upgrade_txn(&session, || {
+                let cur =
+                    open_index_cursor(&session, db, coll, &desc.name, Some("overwrite=false"))?;
+                for key in &stale {
+                    self.drop_index_entry(&session, &cur, db, coll, &desc.name, key)?;
+                }
+                Ok(())
+            })?;
+            removed += stale.len() as u64;
+        }
+    }
+
+    /// Add the keys the documents have and the index lacks, and record what
+    /// makes it multikey.
+    fn add_missing_entries(&self, db: &str, coll: &str, desc: &IndexDesc) -> Result<u64> {
+        let mut paths: Vec<Vec<String>> = vec![Vec::new(); desc.key_spec.len()];
+        let mut multikey = false;
+        let mut missing: Vec<EntryKey> = Vec::new();
+        let mut added = 0u64;
         let mut after: Option<RecordId> = None;
         loop {
-            let batch = self.scan_docs_batch(&session, db, coll, after.clone(), CHUNK)?;
+            let session = self.conn.open_session()?;
+            let batch = doc_batch(&session, db, coll, after.as_ref())?;
             let Some(last) = batch.last() else {
                 break;
             };
             after = Some(last.0.clone());
             for (rid, blob) in &batch {
                 let doc = decode_doc(blob)?;
-                for (i, desc) in descs.iter().enumerate() {
-                    if !self.doc_in_partial(&doc, desc)? {
-                        continue;
-                    }
-                    let (makes, doc_paths) = desc.multikey_paths_of(&doc);
-                    multikey[i] |= makes;
-                    for (have, add) in paths[i].iter_mut().zip(doc_paths) {
-                        for path in add {
-                            if !have.contains(&path) {
-                                have.push(path);
-                            }
-                        }
-                    }
-                    for entry in self.packed_entry_keys(&doc, desc, rid)? {
-                        if !is_metadata_entry(&entry) {
-                            wanted[i].insert(entry.key, entry.type_bits);
-                        }
-                    }
-                    if desc.unique && desc.geo_sphere.is_none() {
-                        let shape = desc.shape();
-                        for (_, values) in desc.key_values(&doc, desc.sparse)? {
-                            let value = shape.exact(&values)?;
-                            if let Some(other) = owners[i].insert(value, rid.clone()) {
-                                if other != *rid {
-                                    eprintln!(
-                                        "secantus-storage: unique index {} of {db}.{coll} holds \
-                                         a duplicate key, which the build that wrote it did not \
-                                         check: documents {other:?} and {rid:?} (_id {:?})",
-                                        desc.name,
-                                        doc.get("_id")
-                                    );
-                                }
-                            }
+                if !self.doc_in_partial(&doc, desc)? {
+                    continue;
+                }
+                let (makes, doc_paths) = desc.multikey_paths_of(&doc);
+                multikey |= makes;
+                for (have, add) in paths.iter_mut().zip(doc_paths) {
+                    for path in add {
+                        if !have.contains(&path) {
+                            have.push(path);
                         }
                     }
                 }
+                {
+                    let cur = open_index_cursor(&session, db, coll, &desc.name, None)?;
+                    for entry in self.entries_of(&doc, desc, rid)? {
+                        cur.reset()?;
+                        cur.set_key_u(&entry.key);
+                        match cur.search() {
+                            Ok(()) => {}
+                            Err(e) if e.is_not_found() => missing.push(entry),
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                while missing.len() >= CHUNK {
+                    let rest = missing.split_off(CHUNK);
+                    added += self.add_entries(&session, db, coll, &desc.name, &missing)?;
+                    missing = rest;
+                }
             }
+            added += self.add_entries(&session, db, coll, &desc.name, &missing)?;
+            missing.clear();
         }
-
-        for (i, desc) in descs.iter().enumerate() {
-            let done = self.correct_entries(&session, db, coll, &desc.name, &wanted[i])?;
-            self.record_upgraded_paths(&session, db, coll, desc, multikey[i], &paths[i])?;
-            if done.added + done.removed > 0 {
-                eprintln!(
-                    "secantus-storage: re-keyed index {} of {db}.{coll}: {} entries added, \
-                     {} removed",
-                    desc.name, done.added, done.removed
-                );
-            }
-        }
-        Ok(())
+        let session = self.conn.open_session()?;
+        self.record_upgraded_paths(&session, db, coll, desc, multikey, &paths)?;
+        Ok(added)
     }
 
-    /// Make index `name`'s entries exactly `wanted` (key to TypeBits).
-    fn correct_entries(
+    /// Write `entries` (at most [`CHUNK`]) in one transaction.
+    fn add_entries(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
         name: &str,
-        wanted: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ) -> Result<Corrected> {
-        let mut stale: Vec<Vec<u8>> = Vec::new();
-        let mut held: HashSet<Vec<u8>> = HashSet::new();
-        {
-            let cur = open_index_cursor(session, db, coll, name, None)?;
-            let mut more = cur.next()?;
-            while more {
-                let key = cur.get_key_u()?.to_vec();
-                if wanted.contains_key(&key) {
-                    held.insert(key);
-                } else {
-                    stale.push(key);
+        entries: &[EntryKey],
+    ) -> Result<u64> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        self.upgrade_txn(session, || {
+            let cur = open_index_cursor(session, db, coll, name, Some("overwrite=false"))?;
+            for entry in entries {
+                self.put_index_entry(session, &cur, db, coll, name, entry)?;
+            }
+            Ok(())
+        })?;
+        Ok(entries.len() as u64)
+    }
+
+    /// Log the pairs of documents that share a value of a unique index: its
+    /// entries of one value are neighbours.
+    fn report_duplicates(&self, db: &str, coll: &str, desc: &IndexDesc) -> Result<u64> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut previous: Option<(Vec<u8>, RecordId)> = None;
+        let mut found = 0u64;
+        loop {
+            let batch = self.entry_batch(db, coll, &desc.name, after.as_deref())?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after = Some(last.clone());
+            for key in &batch {
+                let (Some(value), Some(rid)) = (
+                    ixkeys::entry_prefix(key, desc.rid_bytes),
+                    ixkeys::entry_rid(key, desc.rid_bytes),
+                ) else {
+                    continue;
+                };
+                if let Some((before, other)) = &previous {
+                    if before == value && *other != rid {
+                        found += 1;
+                        if found <= LOGGED_DUPLICATES {
+                            eprintln!(
+                                "secantus-storage: unique index {} of {db}.{coll} holds a \
+                                 duplicate key, which the build that wrote it did not check: \
+                                 documents {other:?} and {rid:?}",
+                                desc.name
+                            );
+                        }
+                    }
                 }
-                more = cur.next()?;
+                previous = Some((value.to_vec(), rid));
             }
         }
-        let missing: Vec<EntryKey> = wanted
-            .iter()
-            .filter(|(key, _)| !held.contains(*key))
-            .map(|(key, type_bits)| EntryKey {
-                key: key.clone(),
-                type_bits: type_bits.clone(),
-            })
-            .collect();
-        for chunk in stale.chunks(CHUNK) {
-            self.upgrade_txn(session, || {
-                let cur = open_index_cursor(session, db, coll, name, Some("overwrite=false"))?;
-                for key in chunk {
-                    self.drop_index_entry(session, &cur, db, coll, name, key)?;
-                }
-                Ok(())
-            })?;
+        if found > 0 {
+            eprintln!(
+                "secantus-storage: unique index {} of {db}.{coll}: {found} duplicate keys in all \
+                 (`validate` reports the index)",
+                desc.name
+            );
         }
-        for chunk in missing.chunks(CHUNK) {
-            self.upgrade_txn(session, || {
-                let cur = open_index_cursor(session, db, coll, name, Some("overwrite=false"))?;
-                for entry in chunk {
-                    self.put_index_entry(session, &cur, db, coll, name, entry)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(Corrected {
-            added: missing.len(),
-            removed: stale.len(),
-        })
+        Ok(found)
     }
 
     /// Record what `multikeyPaths` the documents give the index, as mongod
@@ -354,7 +520,7 @@ mod tests {
         let shape = desc.shape();
         let cur = open_index_cursor(&session, "db", "c", "xy", Some("overwrite=false")).unwrap();
         for (rid, blob) in storage
-            .scan_docs_batch(&session, "db", "c", None, 100)
+            .scan_docs_batch(&session, "db", "c", None, usize::MAX)
             .unwrap()
         {
             let doc = decode_doc(&blob).unwrap();
@@ -366,7 +532,7 @@ mod tests {
                     .drop_index_entry(&session, &cur, "db", "c", "xy", &entry.key)
                     .unwrap();
             }
-            for values in product.iter().take(100) {
+            for values in product.iter().take(60) {
                 let entry = shape.entry(values, &rid).unwrap();
                 storage
                     .put_index_entry(&session, &cur, "db", "c", "xy", &entry)
@@ -487,5 +653,60 @@ mod tests {
                  RecordId(1), second record: RecordId(2)"
             )
         );
+    }
+
+    /// Many batches of documents and of entries: after the correction the
+    /// index is, entry for entry, the one a build makes.
+    #[test]
+    fn several_batches_are_corrected_to_what_a_build_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let spec = doc! {"a.x": 1, "a.y": 1};
+        let documents = 3 * CHUNK as i32 / 10 + 7;
+        {
+            let storage = Storage::open(home).unwrap();
+            storage
+                .create_index("db", "c", "xy", &spec, &doc! {})
+                .unwrap();
+            for id in 0..documents {
+                // Values shared between documents, so that one document's
+                // entries lie all through the index.
+                let pairs: Vec<Bson> = (0..10)
+                    .map(|i| Bson::Document(doc! {"x": i, "y": (id + i) % 13}))
+                    .collect();
+                let d = doc! {"_id": id, "a": pairs};
+                storage
+                    .insert_one("db", "c", &bson::to_vec(&d).unwrap())
+                    .unwrap();
+            }
+            as_format_15(&storage);
+            // An entry of a document that is not there.
+            let session = storage.conn.open_session().unwrap();
+            let desc = storage.index_descs(&session, "db", "c").unwrap();
+            let desc = desc.into_iter().find(|d| d.name == "xy").unwrap();
+            let entry = desc
+                .shape()
+                .entry(&[Bson::Int32(1), Bson::Int32(1)], &RecordId::Long(999_999))
+                .unwrap();
+            let cur =
+                open_index_cursor(&session, "db", "c", "xy", Some("overwrite=false")).unwrap();
+            storage
+                .put_index_entry(&session, &cur, "db", "c", "xy", &entry)
+                .unwrap();
+        }
+        std::fs::write(
+            dir.path().join(FORMAT_FILE),
+            format!("{REKEYED_FORMAT_VERSION}\n"),
+        )
+        .unwrap();
+        let storage = Storage::open(home).unwrap();
+        let corrected = entries(&storage);
+        assert!(corrected.len() > 2 * CHUNK);
+        assert_eq!(keys_per_index(&storage), (true, i64::from(documents) * 10));
+        storage.drop_index("db", "c", "xy").unwrap();
+        storage
+            .create_index("db", "c", "xy", &spec, &doc! {})
+            .unwrap();
+        assert_eq!(entries(&storage), corrected);
     }
 }

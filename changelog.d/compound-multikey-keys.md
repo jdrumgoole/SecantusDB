@@ -25,7 +25,8 @@ documents that mongod accepts.
 
 - **The store format is now 16.** A format-15 store is opened and its affected
   indexes are corrected, once, before it serves anything; this reads every
-  document of the collections concerned. A crash part-way runs it again. After
+  document of the collections concerned, in batches, so the memory it takes
+  does not grow with the collection. A crash part-way runs it again. After
   it, earlier builds (including released `secantusd-pg` binaries) refuse the
   store.
 - A unique index of an older store can hold a duplicate that was never checked
