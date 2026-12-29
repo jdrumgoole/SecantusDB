@@ -48591,18 +48591,6 @@ pub fn catalog_param_types_opt(
                         }
                     }
                 }
-                // `transformLimitClause` coerces both counts to bigint.
-                pg_query::NodeRef::SelectStmt(sel) => {
-                    for i in [sel.limit_count.as_deref(), sel.limit_offset.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(param_index)
-                    {
-                        if let Some(slot @ None) = inferred.get_mut(i) {
-                            *slot = Some("bigint".into());
-                        }
-                    }
-                }
                 pg_query::NodeRef::UpdateStmt(u) => {
                     let table = u.relation.as_ref().map(relation_key).unwrap_or_default();
                     for t in &u.target_list {
