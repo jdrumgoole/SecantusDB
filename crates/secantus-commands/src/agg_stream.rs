@@ -72,6 +72,13 @@ const COUNTED_STAGES: &[&str] = &[
     "$limit",
 ];
 
+fn has_lookup(stages: &[Bson]) -> bool {
+    stages.iter().any(|s| stage_name(s) == "$lookup")
+}
+
+/// What the documents of one run may join before the next takes fewer.
+const JOINED_AT_ONCE: usize = 4 * 1024 * 1024;
+
 /// Whether a stage reads metadata this cursor rewrites into stages of its
 /// own (`agg_meta`), which mongod's pipeline does not have.
 fn metas_or_sort_keys(stages: &[Bson]) -> bool {
@@ -4647,6 +4654,10 @@ struct AggStream {
     start: usize,
     /// An `$unwind` can make several documents of one.
     multiplies: bool,
+    /// How many documents to run through a `$lookup` at once: each can come
+    /// out with a whole collection in it, so it starts at one and grows
+    /// while they come out small. `None`: there is no `$lookup`.
+    joins: Option<usize>,
     /// Read and not yet run through the stages.
     read: VecDeque<Vec<u8>>,
     /// Through the stages and not yet returned.
@@ -4922,6 +4933,7 @@ impl AggStream {
             buffer,
             loaded: false,
             multiplies: stages.iter().any(|s| stage_name(s) == "$unwind"),
+            joins: has_lookup(&stages).then_some(1),
             paid: None,
             unions: (0..stages.len())
                 .filter(|i| stage_name(&stages[*i]) == "$unionWith")
@@ -5042,6 +5054,7 @@ impl AggStream {
             self.cache_building.push(None);
         }
         self.multiplies = self.stages.iter().any(|s| stage_name(s) == "$unwind");
+        self.joins = has_lookup(&self.stages).then_some(1);
         self.absorbs = (0..self.stages.len())
             .map(|i| absorbs_unwind(&self.stages, i))
             .collect();
@@ -6487,7 +6500,19 @@ impl AggStream {
         all: Vec<Document>,
         at: usize,
     ) -> Result<(), CommandError> {
-        let front = self.run_counted(storage, all)?;
+        let mut front = Vec::with_capacity(all.len());
+        let extra = std::mem::take(&mut self.chunk_extra);
+        let mut all = all.into_iter();
+        let mut at_doc = 0;
+        // Those behind a `$lookup` in runs, as a cursor that streams has
+        // them.
+        while all.len() > 0 || at_doc == 0 {
+            let take = self.joins.unwrap_or(usize::MAX).min(all.len());
+            self.chunk_extra = extra.iter().skip(at_doc).take(take).copied().collect();
+            front.extend(self.run_counted(storage, all.by_ref().take(take).collect())?);
+            self.joined(take);
+            at_doc += take.max(1);
+        }
         let mut drained: u64 = front.iter().map(|(_, pull)| pull.ticks).sum();
         drained += self.owed[..at].iter().map(|o| o.ticks).sum::<u64>();
         // The sub-pipelines of the `$lookup`s among them, run for each
@@ -6564,6 +6589,16 @@ impl AggStream {
             }
         }
         Ok(())
+    }
+
+    /// `ran` documents went through the `$lookup`s: how many the next run
+    /// takes, by what they came to.
+    fn joined(&mut self, ran: usize) {
+        if self.joins.is_some() {
+            let each = crate::aggregate::take_joined() / ran.max(1);
+            let most = (JOINED_AT_ONCE / each.max(1)).max(1);
+            self.joins = Some(most.min(ran * 2));
+        }
     }
 
     fn run_stages(
@@ -6647,6 +6682,8 @@ impl StreamCursor for AggStream {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut bytes = 0usize;
         let full = |out: &Vec<Vec<u8>>| want > 0 && out.len() >= want;
+        let _pools = self.joins.map(|_| crate::aggregate::keep_pools());
+        crate::aggregate::take_joined();
         // The pipeline ran out while filling the batch.
         let mut eof = false;
         'batch: loop {
@@ -6771,6 +6808,7 @@ impl StreamCursor for AggStream {
                 (_, true) => 1,
                 _ => (want - out.len()).clamp(1, self.read.len()),
             };
+            let take = take.min(self.joins.unwrap_or(take));
             let chunk: Vec<Vec<u8>> = self.read.drain(..take).collect();
             self.chunk_extra = self
                 .read_extra
@@ -6790,6 +6828,7 @@ impl StreamCursor for AggStream {
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
+            self.joined(take);
         }
         if self.block_rows {
             self.block_tick(out.len() + usize::from(eof))?;

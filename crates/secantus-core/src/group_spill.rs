@@ -628,6 +628,7 @@ impl ClassicReader {
             return Ok(());
         }
         self.left -= 1;
+        crate::deadline::check_memory()?;
         let record = self
             .input
             .record(|at| {
@@ -709,6 +710,7 @@ fn merge_classic(
             let (k, states) = reader.head.take().expect("a head");
             key.get_or_insert(k);
             for (m, s) in merging.iter_mut().zip(states) {
+                crate::deadline::check_memory()?;
                 m.merge(s)?;
             }
             reader.advance(shape, accs.len())?;
@@ -889,6 +891,7 @@ impl Reader {
             .ok()
             .filter(|n| *n >= 5)
             .ok_or_else(|| io_error("read", path, "a record with a bad length"))?;
+        crate::deadline::check_memory_for(size)?;
         let mut bytes = vec![0u8; size];
         bytes[..4].copy_from_slice(&len);
         input
@@ -898,6 +901,8 @@ impl Reader {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> R<()> {
+        // Decoded, a document takes about twice its bytes.
+        crate::deadline::check_memory_for(bytes.len().saturating_mul(2))?;
         let record =
             crate::bsondoc::from_bytes(bytes).map_err(|e| io_error("read", &self.path, e))?;
         let id = record
@@ -992,6 +997,7 @@ fn merge_sbe(mut spills: Spills, fields: &[&str]) -> R<Vec<Document>> {
                 None => (id, accs),
                 Some((kept, mut into)) => {
                     for (acc, other) in into.iter_mut().zip(accs) {
+                        crate::deadline::check_memory()?;
                         merge_acc(acc, other)?;
                     }
                     (kept, into)

@@ -550,7 +550,11 @@ pub fn tripped() -> bool {
 /// Kill the running operation if the process has no memory left for it. A
 /// host would end a mongod whole.
 fn kill_for_memory() -> bool {
-    if !crate::process_memory::exhausted() {
+    kill_unless_room_for(0)
+}
+
+fn kill_unless_room_for(bytes: usize) -> bool {
+    if crate::process_memory::room_for(bytes) {
         return false;
     }
     // One no kill can reach (a background job's) is not ended by this either.
@@ -751,6 +755,17 @@ pub fn check_memory() -> Result<(), MaxTimeMsExpired> {
         return Err(trip());
     }
     Ok(())
+}
+
+/// [`check_memory`] before one value of about `bytes` is made, which no loop
+/// could stop half way.
+pub fn check_memory_for(bytes: usize) -> Result<(), MaxTimeMsExpired> {
+    /// Less than this is not worth a look of its own.
+    const LARGE: usize = 256 << 10;
+    if bytes >= LARGE && kill_unless_room_for(bytes) {
+        return Err(trip());
+    }
+    check_memory()
 }
 
 /// The plan executor's yield point, called from every loop whose length is

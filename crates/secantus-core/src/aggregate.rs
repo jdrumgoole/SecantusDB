@@ -1842,6 +1842,18 @@ const PER_DOCUMENT: &[&str] = &[
     "$match",
 ];
 
+/// Whether a stage reads one document at a time and nothing of the others,
+/// so that it can run on some of them before the rest are made.
+pub fn is_per_document(stage: &Bson) -> bool {
+    stage
+        .as_document()
+        .filter(|d| d.len() == 1)
+        .and_then(|d| d.keys().next())
+        .is_some_and(|k| {
+            PER_DOCUMENT.contains(&k.as_str()) || matches!(k.as_str(), "$unwind" | "$redact")
+        })
+}
+
 /// The count of a `{$limit: n}` stage, for a positive whole `n`.
 fn limit_of(stage: &Bson) -> Option<usize> {
     let n = match stage.as_document()?.get("$limit")? {
@@ -2278,7 +2290,7 @@ pub fn redact_runtime_error(
         let Some(spec) = d.get("$redact") else {
             continue;
         };
-        let input = apply_pipeline(docs.to_vec(), &stages[..i], vars, collation).ok()?;
+        let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
         let rvars = redact_vars(vars);
         for doc in &input {
             if let Ok(Decision::Other(v)) = redact_decide(doc, spec, &rvars) {
@@ -2519,7 +2531,7 @@ fn numeric_guard_error(
         let Some((op, code, arg)) = found else {
             continue;
         };
-        let input = apply_pipeline(docs.to_vec(), &stages[..i], vars, collation).ok()?;
+        let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
         for doc in &input {
             let Ok(v) = expressions::evaluate(doc, &arg, vars) else {
                 continue;
@@ -2606,7 +2618,7 @@ pub fn runtime_error(
     for (i, stage) in stages.iter().enumerate() {
         let Bson::Document(d) = stage else { continue };
         if let Some(spec) = d.get("$densify") {
-            let input = apply_pipeline(docs.to_vec(), &stages[..i], vars, collation).ok()?;
+            let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
             if densify_field_type_fault(spec, &input) {
                 return Some((
                     5733201,
@@ -2616,14 +2628,14 @@ pub fn runtime_error(
             }
         }
         if let Some(spec) = d.get("$bucket") {
-            let input = apply_pipeline(docs.to_vec(), &stages[..i], vars, collation).ok()?;
+            let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
             if bucket_unmatched_fault(spec, &input, vars) {
                 return Some((7158303, NO_BRANCH.to_string(), false));
             }
         }
         for key in ["$project", "$addFields", "$set"] {
             let Some(spec) = d.get(key) else { continue };
-            let input = apply_pipeline(docs.to_vec(), &stages[..i], vars, collation).ok()?;
+            let input = apply_pipeline(copied(docs).ok()?, &stages[..i], vars, collation).ok()?;
             if switch_unmatched_fault(spec, &input, vars) {
                 return Some((40066, NO_BRANCH.to_string(), false));
             }
@@ -2751,7 +2763,7 @@ fn facet_stage(
         let input = if i + 1 == n {
             std::mem::take(&mut docs)
         } else {
-            docs.clone()
+            copied(&docs)?
         };
         // Each facet runs behind the stages ahead of the `$facet`: a
         // `$sort` in it after a `$group` sizes the group as SBE built it,
@@ -3371,6 +3383,14 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
         }
     }
     Ok(out)
+}
+
+/// A copy of a stage's input, for a second run over it, while there is memory
+/// for one.
+pub fn copied(docs: &[Document]) -> Result<Vec<Document>, deadline::MaxTimeMsExpired> {
+    docs.iter()
+        .map(|d| deadline::check_memory().map(|()| d.clone()))
+        .collect()
 }
 
 /// Map each input doc through `f`, passing it **by value** so stages that only
