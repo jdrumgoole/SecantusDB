@@ -2698,13 +2698,13 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 }
             }
         }
+        if let Some(why) = crate::text_index::collation_problem(&spec) {
+            undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
+            return Ok(CommandError::new(67, "CannotCreateIndex", why).into_reply());
+        }
         // A text index is kept in the catalog's own form, with no collation.
         let mut key = key;
         if secantus_core::fts::is_text_key(&key) {
-            if let Some(why) = crate::text_index::collation_problem(&spec) {
-                undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
-                return Ok(CommandError::new(67, "CannotCreateIndex", why).into_reply());
-            }
             if let Ok(kept) = crate::text_index::catalog_spec(&spec) {
                 key = kept.get_document("key").cloned().unwrap_or(key);
                 spec = kept;

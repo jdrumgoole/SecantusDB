@@ -25695,13 +25695,15 @@ impl Storage {
                 // The pipeline was checked before any document was read, so
                 // what fails here failed while running, and mongod reports
                 // it under the executor's wrapper.
-                let out = secantus_core::aggregate::with_whole_input_documents(|| {
-                    secantus_core::aggregate::apply_pipeline(
-                        vec![doc.clone()],
-                        pipeline,
-                        let_vars,
-                        None,
-                    )
+                let out = secantus_core::expressions::with_metadata_missing(|| {
+                    secantus_core::aggregate::with_whole_input_documents(|| {
+                        secantus_core::aggregate::apply_pipeline(
+                            vec![doc.clone()],
+                            pipeline,
+                            let_vars,
+                            None,
+                        )
+                    })
                 })
                 .map_err(|fault| match query_fault(fault) {
                     StorageError::QueryError { code, errmsg, .. } => StorageError::QueryError {

@@ -1652,6 +1652,29 @@ fn in_query_filter() -> bool {
     IN_QUERY_FILTER.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static NO_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body` with every `{$meta: ..}` a read of nothing, as it is in the
+/// pipeline of an update: mongod refuses none there, whatever its query
+/// (measured 8.2.11, 2026-12-29).
+pub fn with_metadata_missing<T>(body: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_METADATA.with(|f| f.set(self.0));
+        }
+    }
+    let _restore = Restore(NO_METADATA.with(|f| f.replace(true)));
+    body()
+}
+
+/// Whether a metadata read that has none to read answers missing.
+fn metadata_reads_missing() -> bool {
+    in_query_filter() || NO_METADATA.with(std::cell::Cell::get)
+}
+
 /// `$meta`: a document's metadata. This engine keeps none with a document,
 /// so a keyword mongod knows evaluates to MISSING -- which is mongod's
 /// answer wherever the metadata is not available (measured 8.2.11:
@@ -1681,7 +1704,7 @@ fn op_meta_field(arg: &Bson) -> Result<Field, Fallback> {
             // included (measured 8.2.11, 2026-12-29); a pipeline whose
             // `$match` asks for one was refused as it parsed.
             "textScore" | "geoNearDistance" | "geoNearPoint" | "score" | "scoreDetails"
-                if in_query_filter() =>
+                if metadata_reads_missing() =>
             {
                 Ok(Field::Missing)
             }
@@ -1695,7 +1718,7 @@ fn op_meta_field(arg: &Bson) -> Result<Field, Fallback> {
             // A query filter never sees a sort key: in a `find` filter's or
             // a `$match`'s `$expr` it is missing (mongod 8.2.11,
             // 2026-10-22; RM-252). Elsewhere the command layer rewrites it.
-            "sortKey" if in_query_filter() => Ok(Field::Missing),
+            "sortKey" if metadata_reads_missing() => Ok(Field::Missing),
             "sortKey" => Err(Fallback::Defer),
             known if crate::projection::META_KEYWORDS.contains(&known) => Ok(Field::Missing),
             _ => Err(Fallback::Defer),

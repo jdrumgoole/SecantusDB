@@ -20,7 +20,9 @@
 //! stage counted during the trial is kept for `allPlansExecution`.
 
 use super::bounds::Interval;
-use super::exec::{entries, fixed_extra, merge_head, Entry, Env, Head, Scan, Step, Work};
+use super::exec::{
+    between_ends, entries, fixed_extra, merge_head, Entry, Env, Head, Scan, Step, Work,
+};
 use super::node::{num, IxScan, Node, Stats, WorkCounts};
 use bson::Document;
 use secantus_core::heap::Heap;
@@ -110,7 +112,7 @@ impl<'a> Stage<'a> {
                         ix.index.text.as_ref().map(|t| t.term.clone()),
                     ))
                     .or_insert_with(|| entries(&ix.index, ix.backward, env));
-                Some(Scan::over(ix, all))
+                Some(Scan::over(ix, &between_ends(ix, all, env)))
             }
             _ => None,
         };
@@ -239,13 +241,6 @@ impl<'a> Stage<'a> {
             | Node::SortKeyGenerator(_)
             | Node::Subplan(_) => self.ended || self.inputs[0].is_eof(),
             Node::Limit(n, _) => self.ended || self.count >= *n || self.inputs[0].is_eof(),
-            Node::TextOr(_) => {
-                self.ended
-                    || self
-                        .buffer
-                        .as_ref()
-                        .is_some_and(|ready| self.count as usize >= ready.len())
-            }
             Node::IdHack(_) => self.ended || self.pos > 0,
             Node::Eof(_) => true,
             Node::Or(_) => self.ended || self.pos >= self.inputs.len(),

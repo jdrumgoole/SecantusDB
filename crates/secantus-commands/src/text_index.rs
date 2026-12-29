@@ -175,10 +175,15 @@ pub(crate) fn catalog_spec(spec: &Document) -> Result<Document, String> {
     Ok(out)
 }
 
-/// mongod's refusal of a text index with a collation, its own or the
-/// collection's. `spec` is the request's, with the collation in full.
+/// mongod's refusal of a text or `2d` index with a collation, its own or the
+/// collection's (measured 8.2.11, 2026-12-29). `spec` is the request's, with
+/// the collation in full.
 pub(crate) fn collation_problem(spec: &Document) -> Option<String> {
     let collation = spec.get_document("collation").ok()?;
+    let kinds = spec.get_document("key").ok()?.values();
+    let kind = kinds
+        .filter_map(Bson::as_str)
+        .find(|kind| matches!(*kind, "text" | "2d"))?;
     let mut shown: Document = spec.clone();
     shown.remove("collation");
     if !shown.contains_key("v") {
@@ -186,7 +191,7 @@ pub(crate) fn collation_problem(spec: &Document) -> Option<String> {
     }
     shown.insert("collation", collation.clone());
     Some(format!(
-        "Error in specification {} :: caused by :: Index type 'text' does not support collation: {}",
+        "Error in specification {} :: caused by :: Index type '{kind}' does not support collation: {}",
         render_stage_value(&Bson::Document(shown)),
         render_stage_value(&Bson::Document(collation.clone())),
     ))

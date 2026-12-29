@@ -154,8 +154,18 @@ fn carry(stages: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
         match (name.as_str(), &mut spec) {
             ("$sort", Bson::Document(by)) => *by = crate::text::sort_by_score(by).0,
             ("$setWindowFields", Bson::Document(window)) => {
-                if let Some(Bson::Document(by)) = window.get_mut("sortBy") {
-                    *by = crate::text::sort_by_score(by).0;
+                for (part, value) in window.iter_mut() {
+                    match value {
+                        Bson::Document(by) if part == "sortBy" => {
+                            *by = crate::text::sort_by_score(by).0;
+                        }
+                        value => {
+                            replace_score(value);
+                            if live {
+                                hide_from_root(value);
+                            }
+                        }
+                    }
                 }
             }
             ("$facet", Bson::Document(facets)) => {
@@ -276,7 +286,7 @@ pub(crate) fn read(
         return Err(problem);
     }
     let hoisted = crate::explain::hoist::hoist_runnable(pipeline);
-    let scored = hoisted[1..].iter().any(reads_score);
+    let scored = crate::explain::text::reads_text_score(&hoisted[1..]);
     let Some(("$match", Bson::Document(written))) = hoisted.first().and_then(stage) else {
         return Ok(None);
     };
@@ -315,14 +325,29 @@ pub(crate) fn read(
         },
     )
     .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", ns))?;
+    // A `{$meta: "recordId"}` mongod answers.
+    let mut rest = hoisted[1..].to_vec();
+    let metas = crate::agg_meta::rewrite(&hoisted, &mut rest);
+    let record_ids = if metas.record_id {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        storage
+            .record_ids_of(db, coll, &refs)
+            .map_err(command_error)?
+    } else {
+        None
+    };
     let mut docs = crate::util::decode_docs(rows)?;
+    crate::agg_meta::attach(&mut docs, record_ids.as_deref(), None);
     let rest = if scored {
         for d in &mut docs {
             crate::text::attach_score(&filter, d, vars, collation);
         }
-        carry(&hoisted[1..], ns)?
+        carry(&rest, ns)?
+    } else if rest.iter().any(reads_score) {
+        // The reads that are left find none.
+        carry(&rest, ns)?
     } else {
-        hoisted[1..].to_vec()
+        rest
     };
     let sort = sort.map(|by| crate::text::sort_by_score(by).0);
     Ok(Some(TextRead {

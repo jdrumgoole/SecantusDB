@@ -246,7 +246,46 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
             deps.read(spec.keys().cloned().collect());
             Step::On
         }
-        ("$limit" | "$skip" | "$unionWith" | "$out" | "$merge", _) => Step::On,
+        ("$limit" | "$skip" | "$sample" | "$unionWith" | "$out" | "$merge", _) => Step::On,
+        // A recursive join reads what it starts with; its other fields are
+        // the other collection's (measured 8.2.11, 2026-12-29).
+        ("$graphLookup", Bson::Document(spec)) => {
+            let (Some(start), Ok(joined)) = (spec.get("startWith"), spec.get_str("as")) else {
+                return Step::Unknown;
+            };
+            if deps.expr(start).is_none() {
+                return Step::Whole;
+            }
+            deps.written.push(joined.to_string());
+            Step::On
+        }
+        // A window reads its partition, its order and its functions'
+        // arguments, and writes its outputs (measured 8.2.11, 2026-12-29).
+        ("$setWindowFields", Bson::Document(spec)) => {
+            let outputs = spec.get_document("output").cloned().unwrap_or_default();
+            let functions: Vec<(&String, &Bson)> = outputs
+                .values()
+                .filter_map(Bson::as_document)
+                .flatten()
+                .filter(|(name, _)| *name != "window")
+                .collect();
+            let ordered = |arg: &Bson| arg.as_document().is_some_and(|d| d.contains_key("sortBy"));
+            if functions.iter().any(|(_, arg)| ordered(arg)) {
+                return Step::Unknown;
+            }
+            if let Ok(by) = spec.get_document("sortBy") {
+                deps.read(by.keys().cloned().collect());
+            }
+            let read = spec
+                .get("partitionBy")
+                .map_or(Some(()), |by| deps.expr(by))
+                .and_then(|()| functions.iter().try_for_each(|(_, arg)| deps.expr(arg)));
+            if read.is_none() {
+                return Step::Whole;
+            }
+            deps.written.extend(outputs.keys().cloned());
+            Step::On
+        }
         ("$addFields" | "$set", Bson::Document(fields)) => {
             for (_, v) in fields {
                 if deps.expr(v).is_none() {
@@ -367,6 +406,24 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
 /// `$unionWith`'s pipeline reads other documents; a `$sort` in front
 /// that produces the key does not stop the need.
 pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
+    needs(rest, &reads_key)
+}
+
+/// Whether `rest` reads metadata the query sets, which stays with a whole
+/// document only: mongod then adds no projection to the query (measured
+/// 8.2.11, 2026-12-29).
+pub(crate) fn reads_metadata(rest: &[Bson]) -> bool {
+    needs(rest, &reads_meta)
+}
+
+/// Whether `rest` reads the score of the query's `$text`.
+pub(crate) fn reads_text_score(rest: &[Bson]) -> bool {
+    needs(rest, &crate::text::reads_score)
+}
+
+/// Whether a stage of `rest` reads what `reads` looks for, ahead of one that
+/// hands on none of it. What a `$redact` reads is not asked for.
+fn needs(rest: &[Bson], reads: &dyn Fn(&Bson) -> bool) -> bool {
     for stage in rest {
         let Some((name, arg)) = stage.as_document().and_then(|d| d.iter().next()) else {
             return false;
@@ -376,11 +433,12 @@ pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
             "$facet" => {
                 return arg.as_document().is_some_and(|facets| {
                     facets.values().any(|sub| match sub {
-                        Bson::Array(stages) => reads_sort_key(stages),
+                        Bson::Array(stages) => needs(stages, reads),
                         _ => false,
                     })
                 });
             }
+            "$redact" => return false,
             "$rankFusion" => return true,
             // A `$rankFusion` a `$facet`'s pipeline holds is listed here
             // as the stages it expands into, its rank window among them.
@@ -393,17 +451,32 @@ pub(crate) fn reads_sort_key(rest: &[Bson]) -> bool {
             }
             _ => {}
         }
-        if reads_key(arg) {
+        if reads(arg) {
             return true;
         }
         if matches!(
             name.as_str(),
-            "$group" | "$bucket" | "$bucketAuto" | "$sortByCount" | "$count" | "$redact"
+            "$group" | "$bucket" | "$bucketAuto" | "$sortByCount" | "$count"
         ) {
             return false;
         }
     }
     false
+}
+
+/// Whether an expression reads any metadata.
+fn reads_meta(v: &Bson) -> bool {
+    match v {
+        Bson::Document(d) if d.len() == 1 && matches!(d.get("$meta"), Some(Bson::String(_))) => {
+            true
+        }
+        Bson::Document(d) => {
+            !(d.len() == 1 && (d.contains_key("$literal") || d.contains_key("$const")))
+                && d.values().any(reads_meta)
+        }
+        Bson::Array(items) => items.iter().any(reads_meta),
+        _ => false,
+    }
 }
 
 /// Whether an argument reads a sort key: `{$meta: "sortKey"}`, or a

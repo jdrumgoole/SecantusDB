@@ -248,6 +248,47 @@ pub fn residual_key(clause: &Document) -> (String, i32) {
     (if negated { String::new() } else { path }, rank)
 }
 
+/// [`residual_key`]'s order, and between two clauses it leaves equal that of
+/// what they hold, one by one, the one that holds fewer first (`{a: {$not:
+/// ..}}` before `{b: {$not: ..}}`; measured 8.2.11, 2026-12-29). Values are
+/// not compared: a stable sort keeps the canonical order of the rest.
+pub fn residual_cmp(a: &Document, b: &Document) -> std::cmp::Ordering {
+    residual_key(a).cmp(&residual_key(b)).then_with(|| {
+        let (a, b) = (held(a), held(b));
+        a.iter()
+            .zip(&b)
+            .map(|(a, b)| residual_cmp(a, b))
+            .find(|o| o.is_ne())
+            .unwrap_or(a.len().cmp(&b.len()))
+    })
+}
+
+/// The clauses a logical clause holds.
+fn held(clause: &Document) -> Vec<Document> {
+    match clause.iter().next() {
+        Some((key, Bson::Array(all))) if matches!(key.as_str(), "$and" | "$or" | "$nor") => {
+            all.iter().filter_map(Bson::as_document).cloned().collect()
+        }
+        Some((path, Bson::Document(pred))) => match pred.get("$not") {
+            Some(Bson::Document(ops)) => {
+                let mut all: Vec<Document> = ops
+                    .iter()
+                    .map(|(op, v)| one(path, wrap(op, v.clone())))
+                    .collect();
+                match all.len() {
+                    1 => vec![all.remove(0)],
+                    _ => vec![one(
+                        "$and",
+                        Bson::Array(all.into_iter().map(Bson::from).collect()),
+                    )],
+                }
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 /// `path` equal to `value`, where a regex given as a value (bare, in an
 /// `$in` of one, or in an `$all`) is a pattern match, `{$regex: ...}`. A
 /// regex given to `$eq` itself stays an equality to that regex, which is how

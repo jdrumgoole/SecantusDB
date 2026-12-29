@@ -18,6 +18,7 @@ use secantus_core::fallback::Fallback;
 use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
 use secantus_core::geoorder::FieldBounds;
 use secantus_core::heap::Heap;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -725,32 +726,41 @@ pub(crate) struct Scan {
     found: Option<HashMap<usize, usize>>,
 }
 
+/// Those of an index's entries `all` that `ix` scans when the command gave
+/// `min` or `max`: from `min` to before `max`.
+pub(super) fn between_ends<'a>(ix: &IxScan, all: &'a [Entry], env: &Env) -> Cow<'a, [Entry]> {
+    let (first, past) = env.ends;
+    if !ix.no_bounds || ix.index.text.is_some() || (first.is_none() && past.is_none()) {
+        return Cow::Borrowed(all);
+    }
+    let end = |given: Option<&Document>| {
+        given.map(|given| -> Vec<Vec<u8>> {
+            let collation = ix.index.collation.as_ref();
+            given
+                .values()
+                .zip(ix.index.fields())
+                .map(|(v, (_, dir))| directed(v, (dir < 0) != ix.backward, collation))
+                .collect()
+        })
+    };
+    let (first, past) = (end(first), end(past));
+    let ahead = |key: &Vec<Vec<u8>>, of: &Vec<Vec<u8>>| match ix.backward {
+        true => key > of,
+        false => key < of,
+    };
+    all.iter()
+        .filter(|(key, _)| {
+            first.as_ref().is_none_or(|first| !ahead(key, first))
+                && past.as_ref().is_none_or(|past| ahead(key, past))
+        })
+        .cloned()
+        .collect()
+}
+
 impl Scan {
     pub(crate) fn new(ix: &IxScan, env: &Env) -> Scan {
-        let mut all = entries(&ix.index, ix.backward, env);
-        if ix.no_bounds && !ix.whole && ix.index.text.is_none() {
-            let (first, past) = env.ends;
-            let end = |given: Option<&Document>| {
-                given.map(|given| -> Vec<Vec<u8>> {
-                    let collation = ix.index.collation.as_ref();
-                    given
-                        .values()
-                        .zip(ix.index.fields())
-                        .map(|(v, (_, dir))| directed(v, (dir < 0) != ix.backward, collation))
-                        .collect()
-                })
-            };
-            let (first, past) = (end(first), end(past));
-            all.retain(|(key, _)| {
-                let ahead = |of: &Vec<Vec<u8>>| match ix.backward {
-                    true => key > of,
-                    false => key < of,
-                };
-                first.as_ref().is_none_or(|first| !ahead(first))
-                    && past.as_ref().is_none_or(ahead)
-            });
-        }
-        Scan::over(ix, &all)
+        let all = entries(&ix.index, ix.backward, env);
+        Scan::over(ix, &between_ends(ix, &all, env))
     }
 
     /// A scan of `ix` over the index's entries, `all` (unordered), which

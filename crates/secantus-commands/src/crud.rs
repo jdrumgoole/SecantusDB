@@ -995,7 +995,8 @@ pub(crate) fn count_text_problem(
 }
 
 /// [`text_query_problem`], and what a write does not take beside a `$text`
-/// (measured 8.2.11, 2026-12-29).
+/// (measured 8.2.11, 2026-12-29). An upsert makes the collection it does not
+/// find ahead of parsing its query, so a `$text` finds one with no text index.
 pub(crate) fn text_write_problem(
     storage: &dyn crate::Storage,
     db: &str,
@@ -1003,11 +1004,18 @@ pub(crate) fn text_write_problem(
     filter: &Document,
     hint: Option<&Bson>,
     sort: Option<&Document>,
+    upsert: bool,
 ) -> Option<(i32, String)> {
     if let Some(problem) = sort.and_then(|s| crate::text::sort_problem(s, filter)) {
         return Some(problem);
     }
     text_query_problem(storage, db, coll, filter)
+        .map(
+            |(code, message)| match message.split_once(" (no such collection") {
+                Some((made, _)) if upsert && code == 27 => (code, made.to_string()),
+                _ => (code, message),
+            },
+        )
         .or_else(|| crate::text::read_problem(filter, hint, sort, false))
 }
 
@@ -1591,6 +1599,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     q,
                     argtypes::given_hint(spec),
                     None,
+                    false,
                 );
             }
         }
@@ -2022,8 +2031,12 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let hinted = argtypes::given_hint(doc).is_some_and(|h| !matches!(h, Bson::Null));
     if let Some((code, msg)) =
-        count_text_problem(storage, &ctx.db_name, &coll, &filter, hinted, false)?
-            .or_else(|| crate::text::read_problem(&filter, argtypes::given_hint(doc), None, false))
+        count_text_problem(storage, &ctx.db_name, &coll, &filter, hinted, false)?.or_else(|| {
+            let hint = argtypes::given_hint(doc);
+            exists
+                .then(|| crate::text::read_problem(&filter, hint, None, false))
+                .flatten()
+        })
     {
         return Err(CommandError::new(
             code,
@@ -2728,6 +2741,7 @@ pub(crate) fn update_in(
             &q_spec,
             argtypes::given_hint(spec),
             sort_given,
+            spec.get_bool("upsert").unwrap_or(false),
         ) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32, "code": code, "errmsg": errmsg,

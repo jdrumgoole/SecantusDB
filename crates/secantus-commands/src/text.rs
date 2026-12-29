@@ -111,6 +111,13 @@ pub(crate) fn bind(
         return Ok(filter.clone());
     }
     let found = indexes(storage, db, coll)?;
+    // A `$text` the rest of the query makes no difference of (`{$or: [{$text:
+    // ..}, {n: 1}], n: 1}`) is not run.
+    if !found.is_empty() {
+        if let Some(rest) = crate::explain::text::without_search(filter) {
+            return Ok(rest);
+        }
+    }
     let Some(spec) = found
         .iter()
         .find(|s| !s.get_bool("hidden").unwrap_or(false))

@@ -345,6 +345,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         doc.get_document("sort")
             .ok()
             .filter(|s| fields.is_some() || !crate::text::sort_unread(s, &query)),
+        upsert,
     ) {
         return Ok(
             CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),

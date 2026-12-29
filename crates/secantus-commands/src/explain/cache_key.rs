@@ -992,6 +992,8 @@ impl Indexability<'_> {
             Expr::Leaf { path, .. } | Expr::ElemObject(path, _) | Expr::ElemValue(path, _) => {
                 Some(path.as_str())
             }
+            // A `$text`'s path is the key field that holds the terms.
+            Expr::Bare("te_fts") => Some("_fts"),
             _ => None,
         };
         let path = match own.filter(|p| !p.is_empty()) {

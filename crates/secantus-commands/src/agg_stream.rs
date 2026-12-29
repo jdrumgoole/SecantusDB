@@ -652,7 +652,7 @@ fn pipeline_lookup<'a>(
     // the query layer takes with the `$match` before it (RM-1101).
     let mut pipeline: Vec<Bson> = view.clone();
     // One that searches for text is read whole.
-    if crate::text_pipeline::leads(if view.is_empty() { &user } else { &view }) {
+    if crate::text_pipeline::leads(if view.is_empty() { user } else { &view }) {
         return None;
     }
     if joins.is_some() {

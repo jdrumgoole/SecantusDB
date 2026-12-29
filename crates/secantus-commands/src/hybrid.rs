@@ -1027,6 +1027,20 @@ fn rewrite_metadata(stages: &mut Vec<Bson>) -> Result<(), CommandError> {
                 return Err(unavailable("scoreDetails"));
             }
         }
+        // No sort is by the details: left as given, it is refused with the
+        // other checks of the stages (31138, measured 8.2.11, 2026-12-29).
+        let spec = stage.as_document().and_then(|d| d.values().next());
+        let by = match name.as_str() {
+            "$sort" => spec,
+            "$setWindowFields" => spec
+                .and_then(Bson::as_document)
+                .and_then(|d| d.get("sortBy")),
+            _ => None,
+        };
+        if by.is_some_and(|by| mentions(by, "scoreDetails")) {
+            out.push(stage);
+            continue;
+        }
         if mentions(&stage, "score") && !live {
             return Err(unavailable("score"));
         }

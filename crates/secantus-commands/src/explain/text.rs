@@ -201,6 +201,15 @@ fn reachable(
     Ok(())
 }
 
+pub(crate) use super::deps::reads_text_score;
+
+/// What is left of `filter` when its `$text` decides nothing.
+pub(crate) fn without_search(filter: &Document) -> Option<Document> {
+    let parsed = parsed::parsed_query(filter);
+    let decides = crate::text::holds(&parsed) || parsed.contains_key("$alwaysFalse");
+    (!decides).then(|| super::node::without_twins(&parsed))
+}
+
 /// What a plan with a `$text` read.
 struct Ran {
     rows: Rows,

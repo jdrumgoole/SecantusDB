@@ -1714,17 +1714,21 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
         .map(|(i, c)| (i, c.clone()))
         .collect();
     if !u.covered.is_empty() || !u.on_key.is_empty() || !u.tagged.is_empty() {
-        // `sortUsingTags`: a predicate tagged with the index (one that set
-        // bounds but the bounds do not decide, an inexact `$exists`) sorts
-        // ahead of the untagged ones, which follow by path (RM-439).
-        rest.sort_by_key(|(i, c)| (!u.tagged.contains(i), secantus_core::residual_key(c)));
-        // ... and recursively: the children of a logical node it rechecks
-        // sort by the same key, all untagged (RM-658, 8.2.11: the `$or` of
+        // The children of a logical node it rechecks come first, by the
+        // same key, all untagged (RM-658, 8.2.11: the `$or` of
         // `{x.a: 1}`, `{x: {$type: [4]}}`, `{x: {$not: ...}}` rechecks the
         // `$not` first, then `x`, then `x.a`).
         for (_, c) in &mut rest {
             sort_by_tags(c);
         }
+        // `sortUsingTags`: a predicate tagged with the index (one that set
+        // bounds but the bounds do not decide, an inexact `$exists`) sorts
+        // ahead of the untagged ones, which follow by path (RM-439).
+        rest.sort_by(|(i, a), (j, b)| {
+            (!u.tagged.contains(i))
+                .cmp(&!u.tagged.contains(j))
+                .then_with(|| secantus_core::residual_cmp(a, b))
+        });
     }
     assemble(rest.into_iter().map(|(_, c)| c).collect())
 }
@@ -1734,8 +1738,8 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
 /// clause (measured 8.2.11, 2026-12-01: `{$or: [{a: 1}, {b: 2}], c: {$gt:
 /// 1}, e: {$lt: 9}}` rechecks `c` first, where the canonical order has `e`).
 fn sort_untagged(rest: &mut [Document]) {
-    rest.sort_by_key(secantus_core::residual_key);
     rest.iter_mut().for_each(sort_by_tags);
+    rest.sort_by(secantus_core::residual_cmp);
 }
 
 /// `sortUsingTags` below the top: every `$and` / `$or` / `$nor` a residual
@@ -1748,9 +1752,9 @@ fn sort_by_tags(clause: &mut Document) {
                     sort_by_tags(d);
                 }
             }
-            children.sort_by_key(|c| match c {
-                Bson::Document(d) => secantus_core::residual_key(d),
-                _ => (String::new(), 0),
+            children.sort_by(|a, b| match (a, b) {
+                (Bson::Document(a), Bson::Document(b)) => secantus_core::residual_cmp(a, b),
+                _ => std::cmp::Ordering::Equal,
             });
         }
     }
@@ -2798,7 +2802,8 @@ fn or_access_as(
     own.sort_by(|(a, _), (b, _)| tag_cmp(a, b));
     let mut scans: Vec<(usize, (Node, Option<Document>))> = shared
         .into_iter()
-        .map(|(at, list)| {
+        .map(|(at, mut list)| {
+            list.sort_by(|(_, _, a), (_, _, b)| secantus_core::residual_cmp(a, b));
             let inexact: Vec<Bson> = list
                 .iter()
                 .filter(|(_, exact, _)| !exact)

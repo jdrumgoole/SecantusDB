@@ -559,7 +559,7 @@ fn child(stats: Option<&Stats>, i: usize) -> Option<&Stats> {
 /// `$expr` are taken out of every `$and` under it, below an `$or` too but
 /// not below a `$nor`, and an `$and` one leaves with one clause stays an
 /// `$and` (measured 8.2.11, 2026-12-29).
-fn without_twins(filter: &Document) -> Document {
+pub(crate) fn without_twins(filter: &Document) -> Document {
     let mut out = filter.clone();
     for (key, value) in out.iter_mut() {
         if let ("$and" | "$or", Bson::Array(children)) = (key.as_str(), value) {

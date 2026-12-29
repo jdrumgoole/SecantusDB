@@ -3045,9 +3045,13 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     if unbound(&r.shape.filter) {
         let s = &r.shape;
         let scored = s.reads_text_score()
-            || r.pipeline
-                .iter()
-                .any(|d| d.values().any(crate::text::reads_score));
+            || deps::reads_text_score(
+                &r.pipeline
+                    .iter()
+                    .cloned()
+                    .map(Bson::Document)
+                    .collect::<Vec<_>>(),
+            );
         let filter = crate::text::bind(ctx.storage()?, &ctx.db_name, &s.coll, &s.filter, scored)
             .map_err(command_error)?;
         if !unbound(&filter) {
@@ -3981,7 +3985,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         let name = match &r.geo_near {
             Some(parsed) => {
                 if let Ok(qp) = cursor.get_document_mut("queryPlanner") {
-                    qp.insert("parsedQuery", crate::text::shown(&parsed));
+                    qp.insert("parsedQuery", crate::text::shown(parsed));
                 }
                 "$geoNearCursor"
             }
