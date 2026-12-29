@@ -73,7 +73,9 @@ fn receive(from: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
 struct Scope {
     store: Arc<dyn ObjectStore>,
     volume: String,
-    /// The ancestors read so far, each up to a segment.
+    /// The ancestors known so far, each up to a segment: from every `meta`
+    /// that has passed, and all of them once one was asked for that had not
+    /// ([`Self::ancestry`]).
     ancestors: Mutex<Vec<(String, u64)>>,
 }
 
@@ -104,15 +106,7 @@ impl Scope {
         if volume == self.volume {
             return Ok(());
         }
-        let upto = self
-            .ancestors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(name, _)| name == volume)
-            .map(|(_, upto)| *upto)
-            .max()
-            .ok_or_else(refused)?;
+        let upto = self.ancestor(volume)?.ok_or_else(refused)?;
         let number = |hex: &str| u64::from_str_radix(hex, 16).map_err(|_| refused());
         let fine = match rest.split_once('/') {
             None => rest == "meta",
@@ -127,23 +121,56 @@ impl Scope {
         }
     }
 
+    /// Up to which segment `volume` is an ancestor, or `None` if it is not.
+    fn ancestor(&self, volume: &str) -> Result<Option<u64>> {
+        let known = || {
+            let ancestors = self
+                .ancestors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut all = ancestors.iter().filter(|(name, _)| name == volume);
+            let first = all.next()?.1;
+            Some(all.map(|(_, upto)| *upto).fold(first, u64::max))
+        };
+        if let Some(upto) = known() {
+            return Ok(Some(upto));
+        }
+        self.ancestry()?;
+        Ok(known())
+    }
+
+    /// Read every ancestor's name. The process need not have asked for any
+    /// `meta`: a volume with an index of its own is read from that, which
+    /// names segments and indexes of the ancestors.
+    fn ancestry(&self) -> Result<()> {
+        let mut volume = self.volume.clone();
+        let mut seen = Vec::new();
+        while !seen.contains(&volume) {
+            let key = format!("{volume}/meta");
+            let Some(meta) = self.store.get(&key)? else {
+                break;
+            };
+            self.learn(&key, &meta);
+            seen.push(volume);
+            let Some((parent, _)) = parent(&meta) else {
+                break;
+            };
+            volume = parent;
+        }
+        Ok(())
+    }
+
     /// A volume's `meta` names the next ancestor.
     fn learn(&self, key: &str, meta: &[u8]) {
         if !key.ends_with("/meta") {
             return;
         }
-        let text = String::from_utf8_lossy(meta);
-        let field = |name: &str| {
-            text.lines()
-                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
-        };
-        if let (Some(parent), Some(Ok(at))) = (field("parent"), field("at").map(str::parse)) {
+        if let Some(entry) = parent(meta) {
             // Seen through a branch, a volume goes no further than the branch.
             let mut ancestors = self
                 .ancestors
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let entry = (parent.to_string(), at);
             if !ancestors.contains(&entry) {
                 ancestors.push(entry);
             }
@@ -189,13 +216,7 @@ impl Scope {
                 let after = r.str()?;
                 let inside = match key.split_once('/') {
                     Some((volume, "seg/" | "idx/")) => {
-                        volume == self.volume
-                            || self
-                                .ancestors
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .iter()
-                                .any(|(name, _)| name == volume)
+                        volume == self.volume || self.ancestor(volume)?.is_some()
                     }
                     _ => false,
                 };
@@ -226,6 +247,16 @@ impl Scope {
         }
         Ok(())
     }
+}
+
+/// The parent a volume's `meta` names, and the segment it was branched at.
+fn parent(meta: &[u8]) -> Option<(String, u64)> {
+    let text = String::from_utf8_lossy(meta);
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+    };
+    Some((field("parent")?.to_string(), field("at")?.parse().ok()?))
 }
 
 /// A key this crate could have made: no part that a file system reads as

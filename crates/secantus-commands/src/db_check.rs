@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, Document, Timestamp};
+use bson::{doc, spec::BinarySubtype, Binary, Bson, Document, Timestamp};
 use md5::{Digest, Md5};
 use secantus_core::keystring::{Builder, Ordering, Version};
 
@@ -636,7 +636,7 @@ pub fn db_check(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     runs.health_log.log(
                         &storage,
                         doc! {
-                            "_id": ObjectId::new(),
+                            "_id": secantus_core::oid::new(),
                             "timestamp": bson::DateTime::now(),
                             "severity": "error",
                             "msg": "too many dbcheck runs in queue",
@@ -968,7 +968,7 @@ impl Run {
     /// A run that could not finish says so in the health log, and on
     /// stderr when even that cannot be written.
     fn failed(&self, runs: &DbCheckRuns, e: &CommandError) {
-        let mut record = doc! {"_id": ObjectId::new()};
+        let mut record = doc! {"_id": secantus_core::oid::new()};
         if let Work::Collection(_, target, _) = &self.work {
             record.insert("namespace", target.ns.clone());
             record.insert("collectionUUID", target.uuid());
@@ -1110,7 +1110,7 @@ impl Checker<'_> {
         self.runs.health_log.log(
             &self.run.storage,
             doc! {
-                "_id": ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "namespace": self.target.ns.clone(),
                 "collectionUUID": self.target.uuid(),
                 "timestamp": bson::DateTime::now(),
@@ -1234,7 +1234,7 @@ impl Checker<'_> {
         self.runs.health_log.log(
             &self.run.storage,
             doc! {
-                "_id": ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "namespace": ns.clone(),
                 "collectionUUID": self.target.uuid(),
                 "timestamp": bson::DateTime::now(),
@@ -1654,7 +1654,7 @@ fn healthlog(
     operation: &str,
     collection: Option<(&Target, &Options)>,
 ) -> Result<(), CommandError> {
-    let mut record = doc! {"_id": ObjectId::new()};
+    let mut record = doc! {"_id": secantus_core::oid::new()};
     if let Some((target, _)) = collection {
         record.insert("namespace", target.ns.clone());
         record.insert("collectionUUID", target.uuid());

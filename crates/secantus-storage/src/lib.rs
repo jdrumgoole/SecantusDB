@@ -35,7 +35,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
 use bson::spec::BinarySubtype;
 use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
@@ -243,13 +242,20 @@ pub struct StorageOptions {
     /// is read alone, and a write to it drops its header.
     pub sql_rows: bool,
     /// Refuse a multi-document transaction's statement once the transaction
-    /// holds more dirty content than ~15% of the cache, ahead of WiredTiger
-    /// (`TransactionTooLargeForCache`; `Storage::txn_dirty_limit`). `None`
+    /// holds more dirty content than most of what the cache can, ahead of WiredTiger
+    /// (`TransactionTooLargeForCache`; `Storage::txn_dirty_share`). `None`
     /// keeps it, as the PostgreSQL server's store does. The MongoDB server
     /// turns it off (Joe, 2026-12-09): mongod has no such check, and a
     /// transaction there ends when WiredTiger rolls back the oldest
     /// transaction under a stuck cache, which it now does here too.
     pub txn_dirty_budget: Option<bool>,
+    /// The memory one transaction may take, in bytes, its writes in the cache
+    /// included: the cache grows for one that does not fit it
+    /// ([`CacheRoom`]), and one that would take more than this is refused, as
+    /// [`Self::txn_dirty_budget`] refuses it. Only a value above the cache's
+    /// size has an effect. `None`: the cache stays as it is, and its size is
+    /// the only bound.
+    pub transaction_memory: Option<u64>,
     /// Keep WiredTiger's files here rather than in the home directory
     /// ([`secantus_wt::fs`]). The home then holds only copies of the small
     /// files the layout keeps beside them, and temporary files: a store
@@ -415,7 +421,10 @@ pub struct UserTransactionHandle {
     /// emitted oplog entries (which carry the full documents). Engine-side
     /// dirty is roughly twice this; `with_user_transaction` enforces the
     /// cache-derived budget against it after every statement.
-    dirty_bytes: u64,
+    written: Written,
+    /// Its part of the cache, where the cache grows ([`CacheRoom`]). Declared
+    /// after `session`, so that its writes are gone before the cache is.
+    cache_part: Option<CachePart>,
     /// When the transaction was opened, in Unix microseconds: SQL's
     /// transaction start (`now()`).
     opened_at: i64,
@@ -616,7 +625,7 @@ impl UserTransactionHandle {
         // Any evidence counts: the sticky flag a snapshot refresh sets, or
         // what this transaction's statements have already emitted.
         self.snapshot_fixed
-            || self.dirty_bytes > 0
+            || self.written.bytes > 0
             || !self.minted_ranges.is_empty()
             || !self.pending_async.is_empty()
             || self.lock_only
@@ -2241,6 +2250,160 @@ fn oplog_entry_size(e: &OplogEntry) -> u64 {
     }
 }
 
+/// The share of the cache WiredTiger lets one transaction's uncommitted writes
+/// take before it rolls one back: the smaller of its two eviction triggers for
+/// what cannot be evicted, `eviction_dirty_trigger` (20% unless `config` says)
+/// and `eviction_updates_trigger` (half the dirty one unless it says).
+fn dirty_trigger(config: &str) -> f64 {
+    let percent = |key: &str| -> Option<f64> {
+        let rest = &config[config.rfind(key)? + key.len()..];
+        rest.split([',', ')']).next()?.trim().parse().ok()
+    };
+    let dirty = percent("eviction_dirty_trigger=").unwrap_or(20.0);
+    dirty.min(percent("eviction_updates_trigger=").unwrap_or(dirty / 2.0)) / 100.0
+}
+
+/// What a transaction has written, as its log entries.
+#[derive(Clone, Copy, Default)]
+struct Written {
+    bytes: u64,
+    entries: u64,
+}
+
+impl std::ops::Add for Written {
+    type Output = Written;
+
+    fn add(self, other: Written) -> Written {
+        Written {
+            bytes: self.bytes + other.bytes,
+            entries: self.entries + other.entries,
+        }
+    }
+}
+
+impl Written {
+    /// What the engine keeps of it in its cache until the commit: each row, its
+    /// index entries and its header, for a table with a primary key.
+    fn in_cache(self) -> u64 {
+        self.bytes + self.bytes / 4 + 500 * self.entries
+    }
+
+    /// What the process holds for it, that included: its log entries, the
+    /// engine's list of its writes and the record of them it will log. Measured
+    /// 2026-12-28 on the PostgreSQL server, `COPY` of 200,000 rows of no text,
+    /// 60,000 of 3,000 bytes and 3,000 of 100,000: 2,650, 14,900 and 435,000
+    /// bytes a row.
+    fn in_memory(self) -> u64 {
+        4 * self.bytes + 2000 * self.entries
+    }
+}
+
+/// Cache for transactions larger than the store's own
+/// (`StorageOptions::transaction_memory`): PostgreSQL has no limit on what one
+/// transaction writes, and WiredTiger keeps all of it in its cache until the
+/// commit. The cache grows as the open transactions do, and is what it was
+/// again once they have ended.
+struct CacheRoom {
+    conn: std::sync::Weak<Connection>,
+    base: u64,
+    most: u64,
+    /// The share of the cache that may be writes that cannot be evicted.
+    share: f64,
+    /// [`Written::in_cache`] and [`Written::in_memory`] of the open
+    /// transactions together.
+    in_cache: AtomicU64,
+    in_memory: AtomicU64,
+    /// The cache's size now. `resizing` is held to change it.
+    size: AtomicU64,
+    resizing: Mutex<()>,
+}
+
+/// One open transaction's part in a [`CacheRoom`].
+struct CachePart {
+    room: Arc<CacheRoom>,
+    written: Written,
+}
+
+impl CacheRoom {
+    fn new(conn: &Arc<Connection>, base: u64, most: u64, share: f64) -> Self {
+        CacheRoom {
+            conn: Arc::downgrade(conn),
+            base,
+            most,
+            share,
+            in_cache: AtomicU64::new(0),
+            in_memory: AtomicU64::new(0),
+            size: AtomicU64::new(base),
+            resizing: Mutex::new(()),
+        }
+    }
+
+    /// The size the open transactions need: with a quarter to spare, so that
+    /// one of many statements does not reconfigure at each.
+    fn needed(&self) -> u64 {
+        let need = (self.in_cache.load(Ordering::SeqCst) as f64 / self.share) as u64;
+        if need <= self.base {
+            self.base
+        } else {
+            need.saturating_add(need / 4).min(self.most)
+        }
+    }
+
+    /// Give the cache the size that is needed: a larger one when `grow`, else
+    /// its own, once that is enough.
+    fn resize(&self, grow: bool) -> Result<()> {
+        let _one = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
+        let (now, size) = (self.size.load(Ordering::SeqCst), self.needed());
+        if (grow && size > now) || (!grow && size == self.base && now != size) {
+            if let Some(conn) = self.conn.upgrade() {
+                conn.reconfigure(&format!("cache_size={size}"))?;
+            }
+            self.size.store(size, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+impl CachePart {
+    /// The transaction has now written `written`. An error: it, with the
+    /// others that are open, would take more memory than there may be.
+    fn update(&mut self, written: Written) -> Result<()> {
+        let (was, room) = (self.written, &self.room);
+        self.written = written;
+        // Wrapping: a transaction that is run again has written less than it had.
+        let turn = |total: &AtomicU64, now: u64, was: u64| {
+            let by = now.wrapping_sub(was);
+            total.fetch_add(by, Ordering::SeqCst).wrapping_add(by)
+        };
+        let in_memory = turn(&room.in_memory, written.in_memory(), was.in_memory());
+        let in_cache = turn(&room.in_cache, written.in_cache(), was.in_cache());
+        if in_memory > room.most {
+            return Err(StorageError::TransactionTooLargeForCache);
+        }
+        if in_cache as f64 > room.share * room.size.load(Ordering::SeqCst) as f64 {
+            room.resize(true)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CachePart {
+    fn drop(&mut self) {
+        let room = &self.room;
+        room.in_memory
+            .fetch_sub(self.written.in_memory(), Ordering::SeqCst);
+        room.in_cache
+            .fetch_sub(self.written.in_cache(), Ordering::SeqCst);
+        if room.size.load(Ordering::SeqCst) != room.base {
+            // Too large a cache is no fault in the data: it stays so until the
+            // next transaction ends.
+            if let Err(e) = room.resize(false) {
+                eprintln!("secantus-storage: giving back cache failed: {e}");
+            }
+        }
+    }
+}
+
 /// Extract `cache_size=` from a WiredTiger connection config string, in bytes
 /// (K/M/G/T suffixes; the engine default 4G when absent/unparseable). Fuel
 /// for the transaction dirty budget.
@@ -3781,7 +3944,7 @@ pub enum StorageError {
         exec: bool,
     },
     /// A multi-document transaction's buffered write volume exceeded the
-    /// cache-derived dirty budget (see `Storage::txn_dirty_limit`). Raised
+    /// cache-derived dirty budget (see `Storage::txn_dirty_share`). Raised
     /// BEFORE the transaction can pin enough unevictable dirty content to
     /// livelock WiredTiger; the command layer maps it to mongod's
     /// `TransactionTooLargeForCache` (388, no transient label).
@@ -6668,16 +6831,17 @@ pub struct Storage {
     /// relation-name lookup [`Self::index_owners`] answers from, kept
     /// current from the index catalog's change log (RP-928).
     index_names: Mutex<Option<IndexNameIndex>>,
-    /// Dirty budget for one multi-document transaction: ~15% of the cache
-    /// (0.75 x WT's ~20% dirty-eviction trigger, the shape of mongod's
-    /// `TransactionTooLargeForCache` threshold). A transaction's dirty
+    /// Dirty budget for one multi-document transaction, as a share of the
+    /// cache: 0.75 x the engine's trigger ([`dirty_trigger`]), the shape of
+    /// mongod's `TransactionTooLargeForCache` threshold. A transaction's dirty
     /// content is unevictable, so letting one fill the dirty trigger
     /// livelocks the engine — the same stall class the chunked inserts
     /// closed for plain batches, which chunking cannot close here. `None`
     /// when the store was opened without it (`StorageOptions::txn_dirty_budget`).
-    txn_dirty_limit: Option<u64>,
+    txn_dirty_share: Option<f64>,
     /// The WiredTiger cache size the connection was opened with, in bytes.
     cache_bytes: u64,
+    cache_room: Option<Arc<CacheRoom>>,
     /// The WiredTiger URI of `local.oplog.rs`'s table (`table:collection-<UUID>`).
     oplog_uri: String,
     /// This member's host and port as the replica set names it
@@ -6938,7 +7102,7 @@ thread_local! {
     /// statement — harvested onto the handle by `with_user_transaction` (the
     /// same pattern as `PENDING_MINTED`) to enforce the transaction dirty
     /// budget.
-    static PENDING_DIRTY_BYTES: Cell<u64> = const { Cell::new(0) };
+    static PENDING_WRITTEN: Cell<Written> = const { Cell::new(Written { bytes: 0, entries: 0 }) };
     /// Document rows written by the current user-transaction statement,
     /// harvested onto the handle by `with_user_transaction` (the same pattern
     /// as `PENDING_MINTED`): the transaction's row write set, which a server
@@ -9695,6 +9859,14 @@ impl Storage {
             }
         }
         let conn = Arc::new(open_engine(home, config, &opts.files)?);
+        let base = parse_cache_bytes(config);
+        let cache_room = opts
+            .transaction_memory
+            .filter(|most| *most > base)
+            .map(|most| {
+                let share = dirty_trigger(config) * 0.75;
+                Arc::new(CacheRoom::new(&conn, base, most, share))
+            });
         let wt_open = wt_started.elapsed();
         let wt_messages = conn.take_messages();
         // mongod reads the checkpoint's stable timestamp back right after
@@ -9949,11 +10121,12 @@ impl Storage {
             list_cache: std::sync::RwLock::new(HashMap::new()),
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
-            txn_dirty_limit: opts
+            txn_dirty_share: opts
                 .txn_dirty_budget
                 .unwrap_or(true)
-                .then(|| (parse_cache_bytes(config) as f64 * 0.20 * 0.75) as u64),
+                .then(|| dirty_trigger(config) * 0.75),
             cache_bytes: parse_cache_bytes(config),
+            cache_room,
             oplog_uri,
             member_host: Mutex::new("127.0.0.1:27017".to_string()),
             retry_chains: Mutex::new(HashMap::new()),
@@ -10969,12 +11142,15 @@ impl Storage {
         bson::RawDocument::from_bytes(o2).map_err(|e| StorageError::Bson(e.to_string()))?;
         // The bytes `RawDocumentBuf::append` writes for these five fields,
         // written at once into a buffer of the final size: appending field
-        // by field converted and copied each value again (RP-014).
+        // by field converted and copied each value again (RP-014). There is
+        // room for what an entry logged as it is gets at its end
+        // (`append_ts_t_v_wall`, 48 bytes).
         let mut b = Vec::with_capacity(
-            4 + 2 * 8
+            48 + 4
+                + 2 * 9
                 + op.len()
                 + ns.len()
-                + ui.map_or(0, |u| 10 + u.len())
+                + ui.map_or(0, |u| 9 + u.len())
                 + 3
                 + o.len()
                 + 4
@@ -11163,7 +11339,16 @@ impl Storage {
         if !ACTIVE_TXN_SESSION.with(|c| c.get()).is_null() {
             let entry_sz: u64 = entries.iter().map(oplog_entry_size).sum();
             let preimage_sz: u64 = pre_images.iter().flatten().map(|p| p.len() as u64).sum();
-            PENDING_DIRTY_BYTES.with(|c| c.set(c.get() + entry_sz + preimage_sz));
+            PENDING_WRITTEN.with(|c| {
+                c.set(
+                    c.get()
+                        + Written {
+                            bytes: entry_sz + preimage_sz,
+                            entries: entries.len() as u64,
+                        },
+                )
+            });
+            self.make_room()?;
         }
         // A store that logs a user transaction at its commit holds its entries
         // (`with_user_transaction` sets `IN_ASYNC_STMT` across its
@@ -11244,8 +11429,36 @@ impl Storage {
         // insert as it is, with its `ts`, `t`, `v` and `wall`; anything else
         // through the builder, which makes one entry of each batch and each
         // transaction, at the first of the timestamps they were minted.
-        let mut finals: Vec<(i64, Vec<u8>)> = Vec::with_capacity(entries.len());
-        if entries
+        //
+        // A transaction's are written part by part as they are made: it can be
+        // of any size, and was once held here three times over.
+        let mut last = 0i64;
+        let (mut written, mut written_bytes) = (0i64, 0i64);
+        let mut put = |seq: i64, blob: &[u8]| -> Result<()> {
+            cur.reset()?;
+            cur.set_key_q(seq);
+            cur.set_value_u(blob);
+            cur.insert()?;
+            last = seq;
+            written += 1;
+            written_bytes += blob.len() as i64;
+            Ok(())
+        };
+        let mut finals: Vec<(i64, Vec<u8>)> = Vec::new();
+        if let Some((lsid, txn)) = (!prepare).then(|| one_transaction(&entries)).flatten() {
+            let ops = entries
+                .into_iter()
+                .map(transaction_op)
+                .collect::<Result<Vec<_>>>()?;
+            let entry = TransactionEntry {
+                lsid: &lsid,
+                txn,
+                first_ts: ts[0],
+                wall_millis,
+                term,
+            };
+            entry.write(ops, &mut put)?;
+        } else if entries
             .iter()
             .all(|e| matches!(e, OplogEntry::Raw(b) if raw_is_plain_insert(b)))
         {
@@ -11304,15 +11517,8 @@ impl Storage {
                 }
             }
         }
-        let mut last = 0i64;
-        let written = finals.len() as i64;
-        let written_bytes: i64 = finals.iter().map(|(_, b)| b.len() as i64).sum();
         for (seq, blob) in &finals {
-            cur.reset()?;
-            cur.set_key_q(*seq);
-            cur.set_value_u(blob);
-            cur.insert()?;
-            last = *seq;
+            put(*seq, blob)?;
         }
         keep_entry_buffer(finals);
         // In the write's own transaction, as mongod records a pre-image.
@@ -12442,7 +12648,7 @@ impl Storage {
                 None => None,
             };
             let mut doc = first.unwrap_or_else(|| {
-                bson::doc! {"_id": bson::oid::ObjectId::new(), "candidateIndex": 0_i64}
+                bson::doc! {"_id": secantus_core::oid::new(), "candidateIndex": 0_i64}
             });
             let mut out = Document::new();
             if let Some(id) = doc.remove("_id") {
@@ -12512,7 +12718,7 @@ impl Storage {
         self.put_local_singleton(
             "replset.minvalid",
             bson::doc! {
-                "_id": bson::oid::ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "t": -1_i64,
                 "ts": Bson::Timestamp(bson::Timestamp { time: 0, increment: 0 }),
             },
@@ -12531,7 +12737,7 @@ impl Storage {
         self.put_local_singleton(
             "replset.election",
             bson::doc! {
-                "_id": bson::oid::ObjectId::new(),
+                "_id": secantus_core::oid::new(),
                 "term": 1_i64,
                 "candidateIndex": 0_i64,
             },
@@ -14564,7 +14770,8 @@ impl Storage {
             oplog_session: None,
             oplog: Arc::clone(&self.oplog),
             oplog_cv: Arc::clone(&self.oplog_cv),
-            dirty_bytes: 0,
+            written: Written::default(),
+            cache_part: None,
             held,
             epoch: None,
             lock_only: false,
@@ -14618,7 +14825,7 @@ impl Storage {
         struct Restore {
             session: *const Session,
             minted: Vec<(i64, i64)>,
-            dirty: u64,
+            written: Written,
             in_sync: bool,
             oplog: Vec<(OplogEntry, Option<Vec<u8>>)>,
             slots: Vec<Instant>,
@@ -14637,7 +14844,7 @@ impl Storage {
                     *p = std::mem::take(&mut self.minted);
                     p.extend(inner);
                 });
-                PENDING_DIRTY_BYTES.with(|c| c.set(c.get() + self.dirty));
+                PENDING_WRITTEN.with(|c| c.set(c.get() + self.written));
                 PENDING_OPLOG.with(|p| {
                     let mut p = p.borrow_mut();
                     let inner = std::mem::take(&mut *p);
@@ -14655,7 +14862,7 @@ impl Storage {
         let _restore = Restore {
             session: ACTIVE_TXN_SESSION.with(|c| c.replace(std::ptr::null())),
             minted: PENDING_MINTED.with(|p| std::mem::take(&mut *p.borrow_mut())),
-            dirty: PENDING_DIRTY_BYTES.with(|c| c.replace(0)),
+            written: PENDING_WRITTEN.with(|c| c.take()),
             in_sync: IN_SYNC_STMT.with(|f| f.replace(false)),
             oplog: PENDING_OPLOG.with(|p| std::mem::take(&mut *p.borrow_mut())),
             slots: PENDING_SLOTS.with(|s| std::mem::take(&mut *s.borrow_mut())),
@@ -14680,7 +14887,7 @@ impl Storage {
         // A write that emitted an oplog entry is known without asking; asking
         // anyway would have WiredTiger log an error for every statement.
         if handle.snapshot_fixed
-            || handle.dirty_bytes > 0
+            || handle.written.bytes > 0
             || !handle.minted_ranges.is_empty()
             || !handle.pending_async.is_empty()
         {
@@ -14924,10 +15131,11 @@ impl Storage {
         impl Drop for DirtyHarvest {
             fn drop(&mut self) {
                 // SAFETY: as `Harvest`.
-                unsafe { &mut *self.0 }.dirty_bytes += PENDING_DIRTY_BYTES.with(|c| c.replace(0));
+                let handle = unsafe { &mut *self.0 };
+                handle.written = handle.written + PENDING_WRITTEN.with(|c| c.take());
             }
         }
-        PENDING_DIRTY_BYTES.with(|c| c.set(0));
+        PENDING_WRITTEN.with(|c| c.take());
         let dirty_scope = DirtyHarvest(hp);
         let out = f();
         drop(dirty_scope);
@@ -14944,8 +15152,7 @@ impl Storage {
         let handle = unsafe { &mut *hp };
         // Transaction dirty budget — mongod's `TransactionTooLargeForCache`
         // guard: a transaction's dirty content is unevictable, so letting it
-        // approach WT's dirty trigger livelocks the engine. Engine-side dirty
-        // is ~2x the emitted-entry bytes (doc rows + oplog rows). Checked
+        // approach WT's dirty trigger livelocks the engine. Checked
         // after the statement; its writes roll back with the transaction when
         // the command layer aborts it (any failed in-txn statement does).
         //
@@ -14961,9 +15168,13 @@ impl Storage {
         // catalog checks read beside the transaction, on a session it never
         // rolls back, and waited in eviction for the transaction's lifetime
         // (`with_user_transaction_checks`).
+        let most = self
+            .cache_room
+            .as_ref()
+            .map_or(self.cache_bytes, |r| r.most);
         if self
-            .txn_dirty_limit
-            .is_some_and(|limit| 2 * handle.dirty_bytes > limit)
+            .txn_dirty_share
+            .is_some_and(|share| Self::cache_needed(handle.written, share) > most)
         {
             return Err(match handle.session.as_ref() {
                 Some(session) => cache_pressure_error_for(session),
@@ -14973,12 +15184,53 @@ impl Storage {
         Ok(out)
     }
 
+    /// The cache size WiredTiger has now: more than it was opened with while a
+    /// large transaction needs it (`StorageOptions::transaction_memory`).
+    pub fn cache_size_now(&self) -> Result<u64> {
+        let session = self.conn.open_session()?;
+        Ok(session.statistic(
+            "statistics:",
+            secantus_wt::stat::WT_STAT_CONN_CACHE_BYTES_MAX,
+        )? as u64)
+    }
+
+    /// The cache a transaction needs, when only `share` of it may be writes
+    /// that cannot be evicted.
+    fn cache_needed(written: Written, share: f64) -> u64 {
+        (written.in_cache() as f64 / share) as u64
+    }
+
+    /// Count what the transaction on this thread has written, and grow the
+    /// cache for it if the store may ([`CacheRoom`]). It is refused here,
+    /// within the statement, before the process has no memory left.
+    fn make_room(&self) -> Result<()> {
+        let Some(room) = &self.cache_room else {
+            return Ok(());
+        };
+        let Some(hp) = Self::active_handle() else {
+            return Ok(());
+        };
+        // SAFETY: see `active_handle`; nothing else holds the handle while
+        // one of its statement's writes is emitted.
+        let handle = unsafe { &mut *hp };
+        let written = handle.written + PENDING_WRITTEN.with(|c| c.get());
+        handle
+            .cache_part
+            .get_or_insert_with(|| CachePart {
+                room: room.clone(),
+                written: Written::default(),
+            })
+            .update(written)
+    }
+
     /// Commit the transaction's WT session, then **close** it (releasing the WT
     /// resource). Idempotent: a handle whose session is already closed is a
     /// no-op. A commit failure still closes the session (its `Drop` rolls back
     /// the uncommitted transaction).
     pub fn commit_user_transaction(&self, handle: &mut UserTransactionHandle) -> Result<()> {
         LAST_COMMIT_TS.with(|t| t.set(None));
+        // Given back once the transaction has ended, whichever way.
+        let _grown = handle.cache_part.take();
         if handle.doomed {
             self.rollback_user_transaction(handle)?;
             return Err(StorageError::WriteConflict);
@@ -15189,6 +15441,7 @@ impl Storage {
         handle: &mut UserTransactionHandle,
         release_shared: bool,
     ) -> Result<()> {
+        let _grown = handle.cache_part.take();
         let _planner = PlannerScope::ending(handle);
         let _registry = RegistryEnd(std::mem::take(&mut handle.wrote_registry));
         handle.deferred_creates.clear();
@@ -15518,6 +15771,7 @@ impl Storage {
             }
         }
         fresh.owes_sync = handle.owes_sync;
+        fresh.cache_part = handle.cache_part.take();
         *handle = fresh;
         Ok(true)
     }
@@ -15603,7 +15857,7 @@ impl Storage {
         // handle through the same pointer, and only when its scope ends.
         let handle = unsafe { &mut *hp };
         harvest_minted(handle);
-        handle.dirty_bytes += PENDING_DIRTY_BYTES.with(|c| c.replace(0));
+        handle.written = handle.written + PENDING_WRITTEN.with(|c| c.take());
         handle.lock_only |= LOCKED_ONLY.with(|l| l.replace(false));
         let rows = LOCKED_ROWS.with(|l| std::mem::take(&mut *l.borrow_mut()));
         harvest_locked(handle, rows);
@@ -30493,6 +30747,176 @@ fn fast_insert_view(
     Some(finals)
 }
 
+/// The session and transaction number `entries` are all of, when they are one
+/// transaction's writes ([`txn_of`]).
+fn one_transaction(entries: &[OplogEntry]) -> Option<(Vec<u8>, i64)> {
+    let mut all = entries.iter().map(oplog_entry_group);
+    let Some(Some(EntryGroup::Txn(lsid, txn))) = all.next() else {
+        return None;
+    };
+    let same =
+        |g: Option<EntryGroup>| matches!(g, Some(EntryGroup::Txn(l, t)) if l == lsid && t == txn);
+    all.all(same).then_some((lsid, txn))
+}
+
+/// One write of a transaction as its `applyOps` holds it
+/// ([`transaction_view`]), encoded. A document write is cut out of the bytes it
+/// has; the rest goes through the builder.
+fn transaction_op(entry: OplogEntry) -> Result<Vec<u8>> {
+    let entry = match entry {
+        OplogEntry::Raw(buf) => match raw_transaction_op(&buf) {
+            Some(op) => return Ok(op),
+            None => decode_doc(buf.as_bytes())?,
+        },
+        OplogEntry::Doc(d) => d,
+    };
+    let entry = oplog_view_shape(&entry).unwrap_or(entry);
+    let mut op = Document::new();
+    for k in ["op", "ns", "ui", "o", "o2"] {
+        if let Some(v) = entry.get(k) {
+            op.insert(k, v.clone());
+        }
+    }
+    encode_doc(&op)
+}
+
+fn raw_transaction_op(buf: &bson::RawDocumentBuf) -> Option<Vec<u8>> {
+    let elems = raw_elems(buf.as_bytes())?;
+    let find = |key: &str| elems.iter().find(|e| e.key == key);
+    let kind = find("op")?;
+    let kind = match (kind.whole[0], kind.value.get(4..)?) {
+        (0x02, b"i\0") => b'i',
+        (0x02, b"u\0") => b'u',
+        (0x02, b"d\0") => b'd',
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(buf.as_bytes().len());
+    out.extend_from_slice(&[0; 4]);
+    for key in ["op", "ns", "ui", "o", "o2"] {
+        let Some(e) = find(key) else { continue };
+        match (kind, key) {
+            (b'd', "o2") => {}
+            // `oplog_view_shape`: an update's `md` is its `diff`.
+            (b'u', "o") => match buf.get_document("o").ok()?.get_document("md") {
+                Ok(md) => {
+                    let at = open_nested(&mut out, 0x03, b"o");
+                    out.extend_from_slice(b"\x10$v\0\x02\0\0\0\x03diff\0");
+                    out.extend_from_slice(md.as_bytes());
+                    close_nested(&mut out, at);
+                }
+                Err(_) => out.extend_from_slice(e.whole),
+            },
+            _ => out.extend_from_slice(e.whole),
+        }
+    }
+    out.push(0);
+    let len = out.len() as i32;
+    out[..4].copy_from_slice(&len.to_le_bytes());
+    Some(out)
+}
+
+/// What every entry of a committed transaction carries.
+struct TransactionEntry<'a> {
+    lsid: &'a [u8],
+    txn: i64,
+    first_ts: bson::Timestamp,
+    wall_millis: i64,
+    term: i64,
+}
+
+impl TransactionEntry<'_> {
+    /// Give `put` the transaction's one `applyOps` entry, or -- when its
+    /// operations do not fit one -- mongod's chain of them
+    /// ([`split_partial_txn`]). Each operation is let go once it is in one.
+    fn write(
+        &self,
+        mut ops: Vec<Vec<u8>>,
+        put: &mut impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let digits = |n: usize| n.checked_ilog10().unwrap_or(0) as usize + 1;
+        let ops_size: usize = ops.iter().map(|op| op.len() + 2).sum();
+        let whole = self.start(0).0.len()
+            + self.end(self.first_ts, None).len()
+            + 2
+            + ops_size
+            + (0..ops.len()).map(digits).sum::<usize>();
+        let overhead = whole.saturating_sub(ops_size) + 256;
+        let single = whole <= APPLY_OPS_ENTRY_LIMIT;
+        let (count, mut next, mut k) = (ops.len(), 0, 0);
+        let mut prev = None;
+        while next < count {
+            let first = next;
+            let mut size = overhead;
+            while next < count {
+                let n = ops[next].len() + 2;
+                if !single && size + n > APPLY_OPS_ENTRY_LIMIT && next > first {
+                    break;
+                }
+                size += n;
+                next += 1;
+            }
+            let ts = u64_ts(ts_u64(self.first_ts) + k);
+            let (mut out, o_at, ops_at) = self.start(size);
+            for (i, op) in ops[first..next].iter_mut().enumerate() {
+                out.push(0x03);
+                out.extend_from_slice(i.to_string().as_bytes());
+                out.push(0);
+                out.extend_from_slice(&std::mem::take(op));
+            }
+            close_nested(&mut out, ops_at);
+            if next < count {
+                out.extend_from_slice(b"\x08partialTxn\0\x01");
+            } else if !single {
+                out.extend_from_slice(b"\x10count\0");
+                out.extend_from_slice(&(count as i32).to_le_bytes());
+            }
+            close_nested(&mut out, o_at);
+            out.extend_from_slice(&self.end(ts, prev));
+            let len = out.len() as i32;
+            out[..4].copy_from_slice(&len.to_le_bytes());
+            put(ts_u64(ts) as i64, &out)?;
+            prev = Some(ts);
+            k += 1;
+        }
+        Ok(())
+    }
+
+    /// An entry up to its operations, and where `o` and `applyOps` are open.
+    fn start(&self, room: usize) -> (Vec<u8>, usize, usize) {
+        let mut out = Vec::with_capacity(room + 256);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(b"\x03lsid\0");
+        out.extend_from_slice(self.lsid);
+        put_i64(&mut out, b"txnNumber", self.txn);
+        put_str(&mut out, b"op", "c");
+        put_str(&mut out, b"ns", "admin.$cmd");
+        let o_at = open_nested(&mut out, 0x03, b"o");
+        let ops_at = open_nested(&mut out, 0x04, b"applyOps");
+        (out, o_at, ops_at)
+    }
+
+    /// The rest of an entry, after `o`. `prev`: the entry before in its chain.
+    fn end(&self, ts: bson::Timestamp, prev: Option<bson::Timestamp>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        put_ts(&mut out, b"ts", ts);
+        put_i64(&mut out, b"t", self.term);
+        put_i64(&mut out, b"v", 2);
+        out.push(0x09);
+        out.extend_from_slice(b"wall\0");
+        out.extend_from_slice(&self.wall_millis.to_le_bytes());
+        let at = open_nested(&mut out, 0x03, b"prevOpTime");
+        let none = bson::Timestamp {
+            time: 0,
+            increment: 0,
+        };
+        put_ts(&mut out, b"ts", prev.unwrap_or(none));
+        put_i64(&mut out, b"t", prev.map_or(-1, |_| self.term));
+        close_nested(&mut out, at);
+        out.push(0);
+        out
+    }
+}
+
 /// The group of stored entries the oplog view shows as one `applyOps`
 /// entry ([`oplog_view_entries`]): a transaction's writes, by session and
 /// transaction number, or the inserts or deletes of one batch.
@@ -31561,8 +31985,8 @@ fn namespace_in_use(db: &str, coll: &str) -> StorageError {
 /// `getrandom` + a per-process counter) supply the entropy; the version / variant
 /// nibbles are set cosmetically (the `ui` field is opaque to drivers).
 fn new_uuid_bytes() -> [u8; 16] {
-    let a = ObjectId::new();
-    let b = ObjectId::new();
+    let a = secantus_core::oid::new();
+    let b = secantus_core::oid::new();
     let mut out = [0u8; 16];
     out[..12].copy_from_slice(&a.bytes());
     out[12..16].copy_from_slice(&b.bytes()[..4]);
@@ -34417,6 +34841,85 @@ mod oplog_entry_bytes_tests {
         buf.append("o", bson::RawBsonRef::Document(o).to_raw_bson());
         buf.append("o2", bson::RawBsonRef::Document(o2).to_raw_bson());
         buf.into_bytes()
+    }
+
+    /// A transaction's entries written from the bytes of its writes are the
+    /// ones the builder makes ([`oplog_view_entries`], [`split_partial_txn`]),
+    /// in one entry and in a chain.
+    #[test]
+    fn a_transactions_entries_are_the_builders() {
+        let ts = bson::Timestamp {
+            time: 1_700_000_000,
+            increment: 7,
+        };
+        let uuid = Bson::Binary(bson::Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: vec![9; 16],
+        });
+        let lsid = bson::doc! {"id": uuid.clone(), "uid": uuid.clone()};
+        let member = |d: Document| {
+            let mut d = d;
+            d.insert("lsid", lsid.clone());
+            d.insert("txnNumber", 3_i64);
+            d
+        };
+        let small = |n: i32, size: usize| {
+            vec![
+                member(
+                    bson::doc! {"op": "c", "ns": "db.$cmd", "ui": uuid.clone(), "o": {"create": "c"}},
+                ),
+                member(bson::doc! {"op": "i", "ns": "db.c", "ui": uuid.clone(),
+                "o": {"_id": n, "x": "x".repeat(size)}, "o2": {"_id": n}}),
+                member(bson::doc! {"op": "u", "ns": "db.c", "ui": uuid.clone(),
+                "o": {"$v": 2, "md": {"u": {"x": 1.5}}}, "o2": {"_id": n}}),
+                member(
+                    bson::doc! {"op": "u", "ns": "db.c", "o": {"_id": n, "x": 2}, "o2": {"_id": n}},
+                ),
+                member(
+                    bson::doc! {"op": "d", "ns": "db.c", "ui": uuid.clone(), "o": {"_id": n}, "o2": {"_id": n}},
+                ),
+            ]
+        };
+        let many: Vec<Document> = (0..12).flat_map(|n| small(n, 4 << 20)).collect();
+        for (docs, chain) in [(small(1, 10), 1), (many, 4)] {
+            let mut stamped = docs.clone();
+            for d in &mut stamped {
+                d.insert("ts", ts);
+                d.insert("wall", bson::DateTime::from_millis(-5));
+            }
+            let built: Vec<Vec<u8>> = oplog_view_entries(stamped, &mut HashMap::new(), 4)
+                .into_iter()
+                .flat_map(|d| split_partial_txn(d, 4).unwrap())
+                .map(|d| encode_doc(&d).unwrap())
+                .collect();
+            assert_eq!(built.len(), chain);
+            for raw in [false, true] {
+                let entries: Vec<OplogEntry> = docs
+                    .iter()
+                    .map(|d| match raw {
+                        true => OplogEntry::Raw(bson::RawDocumentBuf::from_document(d).unwrap()),
+                        false => OplogEntry::Doc(d.clone()),
+                    })
+                    .collect();
+                let (lsid, txn) = one_transaction(&entries).unwrap();
+                let ops = entries.into_iter().map(|e| transaction_op(e).unwrap());
+                let mut made = Vec::new();
+                TransactionEntry {
+                    lsid: &lsid,
+                    txn,
+                    first_ts: ts,
+                    wall_millis: -5,
+                    term: 4,
+                }
+                .write(ops.collect(), &mut |seq, b| {
+                    assert_eq!(seq, ts_u64(ts) as i64 + made.len() as i64);
+                    made.push(b.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+                assert!(made == built, "raw: {raw}, chain: {chain}");
+            }
+        }
     }
 
     #[test]

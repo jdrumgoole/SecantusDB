@@ -133,6 +133,8 @@ fn named(what: &str, at: impl std::fmt::Display, e: impl std::fmt::Display) -> i
 impl Gateway {
     pub async fn start(config: Config) -> io::Result<Gateway> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        #[cfg(target_os = "linux")]
+        crate::process::adopt_orphans()?;
         for dir in [&config.data_dir, &config.runtime_dir, &config.cache_dir] {
             std::fs::DirBuilder::new()
                 .recursive(true)

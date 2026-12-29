@@ -1,6 +1,5 @@
-//! A confined worker can use its own directory and nothing else. The attempts
-//! are made by this test run again as a child, since there is no way back.
-#![cfg(target_os = "linux")]
+//! See `main.rs`. The attempts are made by this program run again as a child,
+//! since there is no way back.
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -12,8 +11,7 @@ use secantus_cloud_worker::sandbox;
 
 const CHILD: &str = "SECANTUS_TEST_CONFINED_IN";
 
-#[test]
-fn nothing_but_its_own_directory_is_left() {
+pub fn nothing_but_its_own_directory_is_left() {
     if let Some(dir) = std::env::var_os(CHILD) {
         attempts(PathBuf::from(dir));
         return;
@@ -25,9 +23,6 @@ fn nothing_but_its_own_directory_is_left() {
     std::os::unix::fs::symlink(root.path().join("theirs"), mine.join("link")).unwrap();
     let port = TcpListener::bind("127.0.0.1:0").unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "nothing_but_its_own_directory_is_left"])
-        // On its one thread, which is what `enter` asks for.
-        .args(["--nocapture", "--test-threads=1"])
         .env(CHILD, &mine)
         .env("PORT", port.local_addr().unwrap().port().to_string())
         .output()
@@ -35,6 +30,7 @@ fn nothing_but_its_own_directory_is_left() {
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("confined and tried everything"), "{text}");
+    println!("test nothing_but_its_own_directory_is_left ... ok");
 }
 
 fn attempts(mine: PathBuf) {
@@ -70,6 +66,10 @@ fn attempts(mine: PathBuf) {
             assert_eq!(libc::kill(parent as i32, 0), -1);
             assert_eq!(libc::kill(std::process::id() as i32, 0), 0);
             assert_eq!(libc::ptrace(libc::PTRACE_ATTACH, parent, 0, 0), -1);
+            match libc::fork() {
+                0 => libc::_exit(0),
+                made => assert_eq!(made, -1),
+            }
         }
     });
     tried.join().unwrap();

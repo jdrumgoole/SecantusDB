@@ -21,13 +21,14 @@ impl Server for Pg {
 
 fn main() -> ExitCode {
     let prepare = || secantus_pg::prepare().map_err(|e| e.to_string());
-    run(prepare, |start: Start| {
+    run(prepare, secantus_pg::just_forked, |start: Start| {
         secantus_pg::PgServer::builder()
             .storage_path(start.home)
             .files(start.files)
             .unix_listener(start.listener)
             .preallocate_log(false)
             .cache_size(start.cache_size)
+            .transaction_memory(start.transaction_memory)
             .trust_unknown_users(true)
             .start()
             .map(|s| Box::new(Pg { _server: s }) as Box<dyn Server>)

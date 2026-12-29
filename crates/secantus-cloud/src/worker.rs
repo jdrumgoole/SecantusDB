@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -11,12 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
 use crate::limits::{Entry, Limits, Member};
+use crate::process::Process;
 use crate::volumes::Volumes;
 
 /// The worker's end of the control socket.
@@ -32,12 +33,17 @@ pub enum Request<'a> {
         cache_dir: &'a Path,
         listen: &'a Path,
         cache_mb: u32,
+        memory_mb: u32,
         /// Where the volume ends, if this host knows.
         #[serde(skip_serializing_if = "Option::is_none")]
         head: Option<u64>,
     },
     Status,
     Sleep,
+    /// Descriptors go with it: see [`Worker::copy`].
+    Copy {
+        dir: &'a Path,
+    },
 }
 
 /// Every reply's fields together: an op sends its own.
@@ -53,6 +59,7 @@ pub struct Reply {
     pub cursors: u64,
     pub transactions: u64,
     pub head: Option<u64>,
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,28 +94,17 @@ impl fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {}
 
+/// Dropping a worker closes its control socket, on which it closes its store
+/// and exits; it is reaped.
 pub struct Worker {
-    child: Child,
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    process: Process,
+    control: Control,
     /// Its own directory, which nobody else can read: its socket is there.
-    dir: PathBuf,
+    dir: Directory,
     /// Its volume, once it has one: all of the store it can reach.
     volume: Option<secantus_volume::Serving>,
     /// Its share of the host, kept until it has gone.
     _member: Member,
-}
-
-/// Dropping a worker closes its control socket, on which it closes its store
-/// and exits; tokio reaps it.
-impl Drop for Worker {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            if e.kind() != io::ErrorKind::NotFound {
-                log::error!("cannot remove {}: {e}", self.dir.display());
-            }
-        }
-    }
 }
 
 impl Worker {
@@ -118,39 +114,58 @@ impl Worker {
         limits: &Arc<Limits>,
     ) -> Result<Worker, WorkerError> {
         let failed = |e: io::Error| WorkerError::Spawn(format!("{}: {e}", program.display()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(failed)?;
-        let made = limits.admit().and_then(|(entry, member)| {
-            let (child, control) = Self::spawn_in(program, &dir, entry)?;
-            Ok((child, control, member))
-        });
-        match made {
-            Ok((child, control, member)) => {
-                let (reader, writer) = control.into_split();
-                Ok(Worker {
-                    child,
-                    reader: BufReader::new(reader),
-                    writer,
-                    dir,
-                    volume: None,
-                    _member: member,
-                })
-            }
-            Err(e) => {
-                // The error that matters is `e`; an empty directory is not.
-                let _ = std::fs::remove_dir(&dir);
-                Err(failed(e))
-            }
-        }
+        let dir = Directory::make(dir).map_err(failed)?;
+        let (entry, member) = limits.admit().map_err(failed)?;
+        let (process, control) = Self::spawn_in(program, &dir.0, entry).map_err(failed)?;
+        Ok(Worker {
+            process: Process::Started(process),
+            control,
+            volume: None,
+            dir,
+            _member: member,
+        })
     }
 
-    fn spawn_in(program: &Path, dir: &Path, entry: Entry) -> io::Result<(Child, UnixStream)> {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
-        ours.set_nonblocking(true)?;
-        let ours = UnixStream::from_std(ours)?;
-        let theirs = OwnedFd::from(theirs);
+    /// Make another worker of the same engine out of this one, which has no
+    /// database. The new one runs in `dir`, under limits of its own.
+    #[cfg(target_os = "linux")]
+    pub async fn copy(
+        &mut self,
+        dir: PathBuf,
+        limits: &Arc<Limits>,
+        within: Duration,
+    ) -> Result<Worker, WorkerError> {
+        let failed = |e: io::Error| WorkerError::Spawn(e.to_string());
+        let dir = Directory::make(dir).map_err(failed)?;
+        let (entry, member) = limits.admit().map_err(failed)?;
+        let (mut control, theirs) = Control::pair().map_err(failed)?;
+        let mut given = vec![theirs.as_raw_fd()];
+        given.extend(entry.groups().iter().map(AsRawFd::as_raw_fd));
+        self.control
+            .call(&Request::Copy { dir: &dir.0 }, &given, within)
+            .await?;
+        // So that its end closes when the new worker does.
+        drop(theirs);
+        // Asked now, before anyone's statements run in it. What made it has
+        // answered, so it is this process's child, and stays at least a
+        // zombie until it is waited for.
+        let pid = control
+            .call(&Request::Status, &[], within)
+            .await?
+            .pid
+            .ok_or_else(|| WorkerError::Broken("a worker that does not say its pid".into()))?;
+        let process = crate::process::Copied::new(pid).map_err(failed)?;
+        Ok(Worker {
+            process: Process::Copied(process),
+            control,
+            volume: None,
+            dir,
+            _member: member,
+        })
+    }
+
+    fn spawn_in(program: &Path, dir: &Path, entry: Entry) -> io::Result<(Child, Control)> {
+        let (ours, theirs) = Control::pair()?;
         let fd = theirs.as_raw_fd();
         let mut command = Command::new(program);
         command
@@ -183,19 +198,19 @@ impl Worker {
 
     /// Where its database will listen.
     pub fn socket(&self) -> PathBuf {
-        self.dir.join("w.sock")
+        self.dir.0.join("w.sock")
     }
 
     /// Let it reach `volume`, and nothing else of the store. Returns the
     /// address of that.
     pub fn serve(&mut self, volumes: &Volumes, volume: &str) -> io::Result<String> {
-        let path = self.dir.join("s.sock");
+        let path = self.dir.0.join("s.sock");
         self.volume = Some(volumes.serve(volume, &path)?);
         Ok(format!("unix://{}", path.display()))
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.process.id()
     }
 
     /// Ask one thing and wait for the answer to it.
@@ -204,7 +219,91 @@ impl Worker {
         request: &Request<'_>,
         within: Duration,
     ) -> Result<Reply, WorkerError> {
-        let reply = tokio::time::timeout(within, self.exchange(request))
+        self.control.call(request, &[], within).await
+    }
+
+    /// Wait until the worker does something unasked: exits, or speaks out of
+    /// turn. Safe to abandon.
+    pub async fn unasked(&mut self) -> WorkerError {
+        match self.control.reader.fill_buf().await {
+            Ok([]) | Err(_) => WorkerError::Died,
+            Ok(bytes) => WorkerError::Broken(format!(
+                "unasked: {:?}",
+                String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+            )),
+        }
+    }
+
+    /// Its exit status, if it has exited.
+    pub fn exited(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.process.try_wait()
+    }
+
+    /// Wait for it to exit by itself, then stop waiting and kill it.
+    pub async fn wait_or_kill(mut self, within: Duration) -> io::Result<ExitStatus> {
+        match tokio::time::timeout(within, self.process.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                log::error!(
+                    "worker {:?} did not exit within {within:?}; killing it",
+                    self.pid()
+                );
+                self.process.kill().await
+            }
+        }
+    }
+
+    pub async fn kill(mut self) -> io::Result<ExitStatus> {
+        self.process.kill().await
+    }
+}
+
+/// A worker's own directory, removed after it.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn make(dir: PathBuf) -> io::Result<Directory> {
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Directory(dir))
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::error!("cannot remove {}: {e}", self.0.display());
+            }
+        }
+    }
+}
+
+/// The gateway's end of a control socket.
+struct Control {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl Control {
+    /// This end, and the worker's.
+    fn pair() -> io::Result<(Control, OwnedFd)> {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+        ours.set_nonblocking(true)?;
+        let (reader, writer) = UnixStream::from_std(ours)?.into_split();
+        let ours = Control {
+            reader: BufReader::new(reader),
+            writer,
+        };
+        Ok((ours, OwnedFd::from(theirs)))
+    }
+
+    async fn call(
+        &mut self,
+        request: &Request<'_>,
+        given: &[RawFd],
+        within: Duration,
+    ) -> Result<Reply, WorkerError> {
+        let reply = tokio::time::timeout(within, self.exchange(request, given))
             .await
             .map_err(|_| {
                 WorkerError::Broken(format!("no answer to {request:?} in {within:?}"))
@@ -219,12 +318,25 @@ impl Worker {
         }
     }
 
-    async fn exchange(&mut self, request: &Request<'_>) -> Result<Reply, WorkerError> {
+    async fn exchange(
+        &mut self,
+        request: &Request<'_>,
+        given: &[RawFd],
+    ) -> Result<Reply, WorkerError> {
         let mut line = serde_json::to_string(request)
             .map_err(|e| WorkerError::Broken(format!("a request that is not JSON: {e}")))?;
         line.push('\n');
+        let mut rest = line.as_bytes();
+        if !given.is_empty() {
+            let socket = self.writer.as_ref();
+            let sent = socket
+                .async_io(Interest::WRITABLE, || send(socket, rest, given))
+                .await
+                .map_err(|e| WorkerError::Spawn(format!("asking for a copy: {e}")))?;
+            rest = &rest[sent..];
+        }
         self.writer
-            .write_all(line.as_bytes())
+            .write_all(rest)
             .await
             .map_err(|_| WorkerError::Died)?;
         line.clear();
@@ -238,41 +350,34 @@ impl Worker {
             Err(_) => Err(WorkerError::Died),
         }
     }
+}
 
-    /// Wait until the worker does something unasked: exits, or speaks out of
-    /// turn. Safe to abandon.
-    pub async fn unasked(&mut self) -> WorkerError {
-        match self.reader.fill_buf().await {
-            Ok([]) | Err(_) => WorkerError::Died,
-            Ok(bytes) => WorkerError::Broken(format!(
-                "unasked: {:?}",
-                String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
-            )),
+/// Send `line`, or the start of it, and `given` with it.
+fn send(socket: &UnixStream, line: &[u8], given: &[RawFd]) -> io::Result<usize> {
+    let size = std::mem::size_of_val(given);
+    let mut iov = libc::iovec {
+        iov_base: line.as_ptr().cast_mut().cast(),
+        iov_len: line.len(),
+    };
+    // SAFETY: `message` points at buffers that outlive the call, with their
+    // sizes; the one for the descriptors is aligned for a header and has
+    // room for one and them, as `CMSG_SPACE` says.
+    unsafe {
+        let space = libc::CMSG_SPACE(size as u32) as usize;
+        let mut beside = vec![0u64; space.div_ceil(8)];
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = beside.as_mut_ptr().cast();
+        message.msg_controllen = space as _;
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(size as u32) as _;
+        std::ptr::copy_nonoverlapping(given.as_ptr().cast::<u8>(), libc::CMSG_DATA(header), size);
+        match libc::sendmsg(socket.as_raw_fd(), &message, libc::MSG_NOSIGNAL) {
+            n if n >= 0 => Ok(n as usize),
+            _ => Err(io::Error::last_os_error()),
         }
-    }
-
-    /// Its exit status, if it has exited.
-    pub fn exited(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
-    }
-
-    /// Wait for it to exit by itself, then stop waiting and kill it.
-    pub async fn wait_or_kill(mut self, within: Duration) -> io::Result<ExitStatus> {
-        match tokio::time::timeout(within, self.child.wait()).await {
-            Ok(status) => status,
-            Err(_) => {
-                log::error!(
-                    "worker {:?} did not exit within {within:?}; killing it",
-                    self.pid()
-                );
-                self.child.kill().await?;
-                self.child.wait().await
-            }
-        }
-    }
-
-    pub async fn kill(mut self) -> io::Result<ExitStatus> {
-        self.child.kill().await?;
-        self.child.wait().await
     }
 }

@@ -174,7 +174,7 @@ mod xids;
 
 pub use embedded::{Error, PgBuilder, PgServer, DEFAULT_CACHE_SIZE, DEFAULT_DATABASE};
 pub use live::Reloader;
-pub use prepare::prepare;
+pub use prepare::{just_forked, prepare};
 pub use server::{
     bind, bind_tls, bind_with, open_storage, open_storage_with, open_storage_with_cache,
     sync_on_commit, RunningPgServer, ServerOptions, StoreOptions,

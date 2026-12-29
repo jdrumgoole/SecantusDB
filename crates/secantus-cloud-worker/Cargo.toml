@@ -43,3 +43,8 @@ seccompiler = "0.5"
 [dev-dependencies]
 bson = "2"
 tempfile = "3"
+
+[[test]]
+name = "confined"
+path = "tests/confined/main.rs"
+harness = false

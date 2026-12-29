@@ -42,7 +42,7 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub use prepare::prepare;
+pub use prepare::{just_forked, prepare};
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 pub use secantus_server::TlsOptions;
 use secantus_server::{bind, RunningServer, ServerConfig};

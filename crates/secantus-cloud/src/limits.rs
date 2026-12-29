@@ -275,6 +275,13 @@ impl Limits {
 }
 
 impl Entry {
+    /// The files a worker copied from another enters its groups by: writing
+    /// `0` to each. The rest of its limits are those of what it was copied
+    /// from.
+    pub fn groups(&self) -> &[File] {
+        &self.procs
+    }
+
     /// Put the calling process, which has just been forked, under its limits.
     pub fn enter(&self) -> io::Result<()> {
         // SAFETY: system calls on descriptors and memory that outlive them;

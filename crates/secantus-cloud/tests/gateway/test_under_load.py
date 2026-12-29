@@ -103,5 +103,9 @@ def test_clients_that_vanish_leave_nothing_behind(start):
             for connection in list(server.pool.conns):
                 connection.conn.sock.close()
         client.close()
+    # `close` does not wait for the driver's own monitors to hang up.
+    began = time.monotonic()
+    while left := gateway.stats()["connections"]["mongodb"]:
+        assert time.monotonic() - began < 5, left
+        time.sleep(0.05)
     gateway.wait_until(database, "asleep")
-    assert gateway.stats()["connections"]["mongodb"] == 0

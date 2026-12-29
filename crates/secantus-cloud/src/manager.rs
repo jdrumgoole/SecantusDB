@@ -635,6 +635,7 @@ impl Manager {
                     cache_dir: &cache_dir,
                     listen: &socket,
                     cache_mb: self.config.cache_mb,
+                    memory_mb: self.config.worker_memory_mb,
                     head,
                 },
                 self.config.open_timeout,
@@ -828,7 +829,7 @@ impl Manager {
             });
         }
         for pool in &self.pools {
-            for worker in pool.drain() {
+            for worker in pool.drain().await {
                 closing.spawn(async move {
                     // It has opened nothing.
                     if let Err(e) = worker.kill().await {

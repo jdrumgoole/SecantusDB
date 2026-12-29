@@ -245,8 +245,8 @@ pub mod sub_level {
 /// dry-run compaction would rewrite (`getIdentCompactRewrittenExpectedSize`).
 pub mod stat {
     pub use crate::sys::{
-        WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF, WT_STAT_DSRC_BTREE_COMPACT_BYTES_REWRITTEN_EXPECTED,
-        WT_STAT_SESSION_TXN_BYTES_DIRTY,
+        WT_STAT_CONN_CACHE_BYTES_DIRTY_LEAF, WT_STAT_CONN_CACHE_BYTES_MAX,
+        WT_STAT_DSRC_BTREE_COMPACT_BYTES_REWRITTEN_EXPECTED, WT_STAT_SESSION_TXN_BYTES_DIRTY,
     };
 }
 
@@ -612,6 +612,13 @@ impl Connection {
 }
 
 impl Connection {
+    /// `WT_CONNECTION::reconfigure`, e.g. `"cache_size=1073741824"`.
+    pub fn reconfigure(&self, config: &str) -> Result<()> {
+        let f = unsafe { (*self.ptr).reconfigure }.unwrap();
+        let cfg_c = CString::new(config).map_err(nul_err)?;
+        check(unsafe { f(self.ptr, cfg_c.as_ptr()) })
+    }
+
     /// `WT_CONNECTION::set_timestamp`, e.g. `"oldest_timestamp=1a2b"` (hex).
     pub fn set_timestamp(&self, config: &str) -> Result<()> {
         let f = unsafe { (*self.ptr).set_timestamp }.unwrap();

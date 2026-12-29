@@ -67,11 +67,15 @@ def test_bad_requests(gateway, method, path, body, status):
     assert answer.body["error"]
 
 
-def test_a_branch_needs_the_volume_layer(gateway):
+def test_what_a_branch_can_be_of(gateway):
     made = gateway.create("mongodb")
     path = f"/v1/databases/{made['id']}/branches"
-    for at in (None, 3, "2026-12-01T00:00:00Z"):
-        assert gateway.ask("POST", path, {"at": at}).status == 501
-    for at in (-1, 1.5, "yesterday", "2999-01-01T00:00:00Z", [1]):
-        assert gateway.ask("POST", path, {"at": at}).status == 400, at
+    for at in (-1, 1.5, "yesterday", "2999-01-01T00:00:00Z", [1], 3, "2020-12-01T00:00:00Z"):
+        answer = gateway.ask("POST", path, {"at": at})
+        assert 400 <= answer.status < 500, (at, answer)
     assert gateway.stats()["databases"] == 1
+    branch = gateway.ask("POST", path, {})
+    assert branch.status == 201
+    assert branch.body["id"] != made["id"]
+    assert gateway.stats()["databases"] == 2
+

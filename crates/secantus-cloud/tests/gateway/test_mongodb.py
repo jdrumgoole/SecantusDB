@@ -1,6 +1,7 @@
 """pymongo through the gateway to a real `secantusd-mdb`."""
 
 import os
+import shutil
 import signal
 import socket
 import statistics
@@ -456,20 +457,27 @@ def test_a_deleted_database_is_gone_for_those_connected_too(gateway):
     assert gateway.ask("GET", f"/v1/databases/{database['id']}").status == 404
 
 
-def test_a_database_that_does_not_open_says_so_and_keeps_the_reason(tmp_path, start):
+def test_a_database_that_does_not_open_says_so_and_keeps_the_reason(start):
     gateway = start("--idle-seconds", "3600")
     database = gateway.create("mongodb")
+    with gateway.mongo(database) as client:
+        client.t.c.insert_one({})
     gateway.stop()
-    gateway.env = {"STANDIN_OPEN_FAILS": database["id"]}
+    segments = list((gateway.home / "store").glob(f"{database['id']}/seg/*"))
+    assert segments
+    for segment in segments:
+        segment.write_bytes(b"not a segment")
+    shutil.rmtree(gateway.home / "data" / "cache")
     gateway.start()
     database["connection_string"] = with_port(database, gateway)
     with gateway.mongo(database) as client:
         with pytest.raises(OperationFailure) as error:
             client.t.c.find_one()
         assert "could not be opened" in str(error.value)
-        assert "secret" not in str(error.value)
+        assert str(gateway.home) not in str(error.value)
+        assert "seg/" not in str(error.value)
     about = gateway.ask("GET", f"/v1/databases/{database['id']}").body
-    assert "/secret/place is broken" in about["last_error"]["error"]
+    assert f"{database['id']}/seg/" in about["last_error"]["error"]
     assert about["state"] == "asleep"
 
 

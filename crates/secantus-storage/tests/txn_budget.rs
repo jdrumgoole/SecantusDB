@@ -31,8 +31,8 @@ fn transaction_dirty_budget_guard() {
     let cfg = secantus_storage::wt_config("128M", 1000, false, "10MB");
     let st = Storage::open_with_config(home.to_str().unwrap(), &cfg).unwrap();
     let filler = "x".repeat(1024 * 1024);
-    // 128M cache -> budget = 128M * 0.15 = ~19.2M; trips when 2x emitted
-    // bytes exceed it, i.e. past ~10 one-MB documents.
+    // 128M cache -> budget = 128M * 0.75 * 10% (WiredTiger's updates trigger)
+    // = ~10M; a document takes 1.25 times its size, so it trips at the eighth.
     let mut txn = st.begin_user_transaction().unwrap();
     let mut tripped = false;
     for i in 0..32i64 {
@@ -263,6 +263,68 @@ fn without_the_budget_the_checks_meet_the_rollback() {
     );
     let _ = done.send(());
     st.rollback_user_transaction(&mut txn).unwrap();
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// With `transaction_memory`, the cache grows for a transaction that does not fit it
+/// and is given back when it ends, committed or not; past `transaction_memory` it is
+/// refused as before.
+#[test]
+fn the_cache_grows_for_a_large_transaction_and_is_given_back() {
+    let home = temp_home();
+    let config = secantus_storage::wt_config("64M", 1000, false, "10MB").replace(
+        "statistics=(fast)",
+        "statistics=(fast),eviction_dirty_trigger=50,eviction_updates_trigger=50",
+    );
+    let st = Storage::open_with_options(
+        home.to_str().unwrap(),
+        &StorageOptions {
+            wt_config: Some(config),
+            transaction_memory: Some(512 << 20),
+            ..StorageOptions::default()
+        },
+    )
+    .unwrap();
+    let filler = "x".repeat(1024 * 1024);
+    st.create_collection("app", "c").unwrap();
+    let size = || st.cache_size_now().unwrap();
+    let write = |txn: &mut _, from: i64, n: i64| {
+        (from..from + n).try_for_each(|i| {
+            let doc = enc(&doc! {"_id": i, "pad": filler.clone()});
+            st.with_user_transaction(txn, || st.insert("app", "c", vec![doc], true))?
+                .map(|_| ())
+        })
+    };
+    assert_eq!(size(), 64 << 20);
+    // 64 MB takes 19 such documents.
+    let mut one = st.begin_user_transaction().unwrap();
+    let mut two = st.begin_user_transaction().unwrap();
+    write(&mut one, 0, 60).unwrap();
+    write(&mut two, 100, 30).unwrap();
+    let grown = size();
+    assert!(grown > 190 << 20 && grown <= 512 << 20, "{grown}");
+    st.commit_user_transaction(&mut one).unwrap();
+    assert_eq!(size(), grown, "the other still needs it");
+    st.rollback_user_transaction(&mut two).unwrap();
+    assert_eq!(size(), 64 << 20);
+    for (id, found) in [(0, true), (59, true), (100, false)] {
+        let row = st.find_by_id("app", "c", &Bson::Int64(id)).unwrap();
+        assert_eq!(row.is_some(), found, "{id}");
+    }
+    // One dropped, neither committed nor rolled back.
+    let mut left = st.begin_user_transaction().unwrap();
+    write(&mut left, 200, 30).unwrap();
+    assert!(size() > 64 << 20);
+    drop(left);
+    assert_eq!(size(), 64 << 20);
+    let mut large = st.begin_user_transaction().unwrap();
+    assert!(matches!(
+        write(&mut large, 300, 140),
+        Err(StorageError::TransactionTooLargeForCache)
+    ));
+    st.rollback_user_transaction(&mut large).unwrap();
+    assert_eq!(size(), 64 << 20);
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
 }
