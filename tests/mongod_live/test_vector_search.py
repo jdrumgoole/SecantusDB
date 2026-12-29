@@ -264,6 +264,51 @@ def test_metadata_travels(searched: Any, beside_mongot: Any, stages: Any, kind: 
             same(*(_batch(client, pipeline) for client in (searched, beside_mongot)))
 
 
+_WHOLE = [{"$group": {"_id": "$_id", "d": {"$first": "$$ROOT"}}}, {"$sort": {"_id": 1}}]
+_BACK = {"$replaceRoot": {"newRoot": "$d"}}
+_ONLY_ID = {"$replaceRoot": {"newRoot": {"_id": "$_id", "i": "$_id"}}}
+
+
+def _facet(*stages: Any, **facets: Any) -> list[Any]:
+    return [{"$facet": {"d": list(stages), **facets}}, {"$unwind": "$d"}, _BACK]
+
+
+# Ways a whole document goes into a field of another and is made the root again.
+ROUND_TRIPS: list[list[Any]] = [
+    [*_WHOLE, _BACK],
+    [{"$project": {"a": 1}}, *_WHOLE, _BACK],
+    [{"$addFields": {"e": "$$ROOT"}}, {"$project": {"a": 1}}, *_WHOLE, _BACK],
+    [{"$addFields": {"e": "$$ROOT"}}, _ONLY_ID, *_WHOLE, _BACK],
+    [*_WHOLE, *_WHOLE, _BACK, _BACK],
+    _facet({"$match": {}}),
+    _facet({"$project": {"a": 1}}),
+    _facet(_ONLY_ID),
+    _facet({"$limit": 2}, x=[{"$match": {}}]),
+    _facet({"$sort": {"a": 1}}),
+    _facet(*_WHOLE),
+    [*_facet(*_WHOLE), _BACK],
+    [*_facet({"$addFields": {"e": "$$ROOT"}}, {"$project": {"e": 1}}), {"$replaceWith": "$e"}],
+]
+FOUND: list[list[Any]] = [
+    [SEARCH],
+    [{"$sort": {"a": 1}}],
+    [SEARCH, _window({"a": 1})],
+    [SEARCH, {"$score": {"score": "$a"}}],
+    [{"$match": {"a": 0}}, _union(SEARCH)],
+]
+
+
+@pytest.mark.parametrize("kind", ["vectorSearchScore", "score", "sortKey"])
+@pytest.mark.parametrize("trip", ROUND_TRIPS, ids=repr)
+def test_metadata_comes_back(searched: Any, beside_mongot: Any, trip: Any, kind: str) -> None:
+    """A document made the root again has its metadata again, and is listed
+    with no trace of it (the last stage shows the document whole)."""
+    for head in FOUND:
+        for last in ("$project", "$addFields"):
+            pipeline = [*head, *trip, {last: {"m": {"$meta": kind}}}]
+            same(*(_batch(client, pipeline) for client in (searched, beside_mongot)))
+
+
 def _fusion(stage: str, pipelines: dict[str, Any], **options: Any) -> dict[str, Any]:
     given: dict[str, Any] = {"pipelines": pipelines}
     if stage == "$scoreFusion":

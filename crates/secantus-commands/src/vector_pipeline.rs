@@ -773,6 +773,8 @@ fn hold(stages: &mut Vec<Bson>, found: bool) -> bool {
                 return carried.get("stage").map_or(Some(false), puts)
             }
             ("$unionWith", _) => return Some(false),
+            // What its pipelines end with, whole; `marked` looks into them.
+            ("$facet", _) => return Some(true),
             ("$replaceRoot", Bson::Document(spec)) => spec.get("newRoot"),
             (_, spec) => Some(spec),
         };
@@ -820,21 +822,34 @@ fn hold(stages: &mut Vec<Bson>, found: bool) -> bool {
     }) else {
         return false;
     };
-    // `stages` with their documents marked where they are first put into a
-    // field. `None`: one is used in a way that would show the metadata.
+    // `stages` with their documents marked wherever they are put into a field:
+    // a stage in between may have made new ones. `None`: one is used in a way
+    // that would show the metadata.
     fn marked(stages: &[Bson]) -> Option<Vec<Bson>> {
+        let mark = || Bson::Document(doc! { "$set": { HELD: true } });
         let mut out = Vec::with_capacity(stages.len() + 1);
-        let mut put = false;
         for s in stages {
-            if puts(s)? && !put {
-                out.push(Bson::Document(doc! { "$set": { HELD: true } }));
-                put = true;
+            if puts(s)? {
+                out.push(mark());
             }
             let mut s = s.clone();
-            let union = s.as_document_mut().and_then(|d| d.get_mut("$unionWith"));
-            let union = union.and_then(Bson::as_document_mut);
-            if let Some(sub) = union.and_then(|u| u.get_array_mut("pipeline").ok()) {
-                *sub = marked(sub)?;
+            if let Some((name, spec)) = s.as_document_mut().and_then(|d| d.iter_mut().next()) {
+                match (name.as_str(), spec) {
+                    ("$unionWith", Bson::Document(union)) => {
+                        if let Ok(sub) = union.get_array_mut("pipeline") {
+                            *sub = marked(sub)?;
+                        }
+                    }
+                    ("$facet", Bson::Document(facets)) => {
+                        for (_, facet) in facets.iter_mut() {
+                            if let Bson::Array(sub) = facet {
+                                *sub = marked(sub)?;
+                                sub.push(mark());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             out.push(s);
         }
@@ -1041,7 +1056,7 @@ fn carry_from<'a>(
         };
         let off: Vec<&str> = [SCORE, GIVEN]
             .into_iter()
-            .filter(|f| !handed_on(&out).any(|handed| handed == *f))
+            .filter(|f| !hands_on(&out, f))
             .collect();
         if !off.is_empty() {
             out.insert(at, Bson::Document(doc! { "$unset": off }));
@@ -1065,6 +1080,20 @@ pub(crate) fn handed_on(stages: &[Bson]) -> impl Iterator<Item = &str> {
     .map(String::as_str)
 }
 
+/// Whether `stages` set the hidden `field` for a `$unionWith` to hand on: at
+/// their end, or ahead of the stages behind the `$unionWith` that were moved
+/// into them (`explain::hoist`), which pass it on.
+fn hands_on(stages: &[Bson], field: &str) -> bool {
+    let moved = |name: &str| name != "$unionWith" && SWAPS_WITH_UNION.contains(&name);
+    (0..=stages.len())
+        .rev()
+        .take_while(|end| {
+            let behind = stages.get(*end).and_then(stage);
+            behind.is_none_or(|(name, _)| moved(name) || name == RELEASE)
+        })
+        .any(|end| handed_on(&stages[..end]).any(|handed| handed == field))
+}
+
 /// The stages behind a search, over the documents it found: each has its
 /// score as the sort key, which a `$sort` behind it leaves (measured 8.2.11,
 /// 2026-12-29).
@@ -1073,8 +1102,16 @@ fn behind(rest: &[Bson], ns: &str) -> Result<Vec<Bson>, CommandError> {
     let held = hold(&mut rest, true);
     let mut stages = carry(&rest, ns, true, held)?;
     let holds = |s: &Bson| *s == Bson::Document(doc! { "$set": { HELD: true } });
-    if stages.iter().any(holds) || crate::agg_meta::needs_sort_metadata(&stages) {
+    if crate::agg_meta::needs_sort_metadata(&stages) {
         stages.insert(0, search_key());
+    } else if stages.iter().any(holds) {
+        // No stage reads it, so none takes it off a document made the root
+        // again: that is done here.
+        stages.insert(0, search_key());
+        let writes = matches!(stages.last().and_then(stage), Some(("$out" | "$merge", _)));
+        let at = stages.len() - usize::from(writes);
+        let off = vec![crate::agg_meta::SORT_KEY];
+        stages.insert(at, Bson::Document(doc! { "$unset": off }));
     }
     Ok(stages)
 }

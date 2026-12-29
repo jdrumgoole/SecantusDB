@@ -1074,8 +1074,11 @@ fn rewrite_reads(stages: &mut Vec<Bson>, mut query_sort: Option<Document>, reach
                 let inside = !loose && all_swap[i + 1..=i + 1 + read].iter().all(|swaps| *swaps);
                 let keyed = union_sets_key(&stage);
                 if !sort_live && (keyed || !inside) {
-                    // The documents ahead of it read as they do with no key.
-                    if !loose {
+                    // The documents ahead of it read as they do with no key:
+                    // none where the read is of one made the root again.
+                    let mut until = all[i + 1..=i + read].iter().map(self::name);
+                    let ended = until.any(|name| DROPS_SORT_KEY.contains(&name));
+                    if !loose && !ended {
                         let none = bson::doc! { SORT_KEY: { "$literal": [] } };
                         out.push(Bson::Document(bson::doc! { "$set": none }));
                     }

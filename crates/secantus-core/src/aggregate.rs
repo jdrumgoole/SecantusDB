@@ -3738,7 +3738,12 @@ fn released(mut d: Document) -> Document {
             _ => {}
         }
     }
-    d.remove(HELD);
+    if d.remove(HELD).is_some() {
+        // One made the root again came with the score a stage set, which the
+        // stage that made new documents was taken to have ended.
+        d.remove(crate::hybrid::SCORE);
+        d.remove(crate::hybrid::SCORE_DETAILS);
+    }
     // A document mostly holds none, and is left as it is encoded.
     if d.values().any(holds) {
         d.iter_mut().for_each(|(_, v)| release(v));
