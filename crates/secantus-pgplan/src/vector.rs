@@ -584,11 +584,14 @@ fn from_array(v: &Bson, element: &str, typmod: i32) -> Result<Bson> {
             Bson::Int32(n) => Ok(*n as f32),
             Bson::Int64(n) => Ok(*n as f32),
             Bson::Double(d) => Ok(*d as f32),
-            // `numeric_float4`, which refuses what a `real` cannot hold.
-            n if element == "numeric" || is_numeric(n) => match cast_value(n.clone(), "float4")? {
-                Bson::Double(d) => Ok(d as f32),
-                _ => Err(data_exception("unsupported array type".into())),
-            },
+            // `numeric_float4`, which refuses what a `real` cannot hold. A
+            // `real` beside an array may still be its text.
+            n if matches!(element, "numeric" | "float4") || is_numeric(n) => {
+                match cast_value(n.clone(), "float4")? {
+                    Bson::Double(d) => Ok(d as f32),
+                    _ => Err(data_exception("unsupported array type".into())),
+                }
+            }
             _ => Err(data_exception("unsupported array type".into())),
         })
         .collect::<Result<Vec<f32>>>()?;
@@ -886,6 +889,18 @@ pub struct NearestOrder {
 }
 
 impl NearestOrder {
+    /// The distance over `column` as EXPLAIN prints it.
+    pub fn over(&self, column: &str) -> String {
+        let op = match self.distance {
+            Distance::L2 => "<->",
+            Distance::NegativeInnerProduct => "<#>",
+            Distance::Cosine => "<=>",
+        };
+        let query = self.query.as_deref().map_or("NULL".into(), |q| format!("'{}'", text(q)));
+        let column = crate::scalar::quote_identifier(column);
+        format!("({column} {op} {query}::vector)")
+    }
+
     pub fn of(expr: &ColumnExpr) -> Option<NearestOrder> {
         let ColumnExpr::Row {
             expr,

@@ -47899,6 +47899,10 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         max_rows: usize,
     ) -> PgWireResult<(Vec<Document>, TableDef)> {
+        // A join in the order of a distance reads one table by its vector
+        // index.
+        let near = self.nearest_join(sel)?;
+        let sel = near.as_ref().unwrap_or(sel);
         let _hint = am_ssi::hint_select(sel);
         // `FOR UPDATE` over the stored table: the rows returned are locked.
         let mut row_lock: Option<secantus_pgplan::RowLock> = None;
@@ -56363,9 +56367,18 @@ impl PgHandler {
                 } else {
                     &tree
                 };
-                let nearest = match inner.as_ref() {
-                    Statement::Select(sel) if sort_node.name == "Sort" => self.nearest_scan(sel),
+                let sorted = match inner.as_ref() {
+                    Statement::Select(sel) if sort_node.name == "Sort" => Some(sel),
                     _ => None,
+                };
+                let nearest = sorted.and_then(|sel| self.nearest_scan(sel));
+                if let Some(leaf) = sorted.and_then(|sel| self.nearest_leaf(sel)) {
+                    vector_index::draw_leaf(&mut tree, &leaf);
+                }
+                let sort_node = if sort_limited {
+                    &tree.children[0]
+                } else {
+                    &tree
                 };
                 if let (Some(scan), Statement::Select(sel)) = (&nearest, inner.as_ref()) {
                     // The vector index's scan in the Sort's place, in the

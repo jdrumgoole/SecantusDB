@@ -1,7 +1,7 @@
 //! `CREATE EXTENSION vector`: pgvector's type, operators and exact search.
 //!
-//! `vector/type.sql` holds one statement a line and `vector/type.out` what
-//! PostgreSQL 16 with pgvector 0.6.0 answers each, rows, SQLSTATE, message,
+//! `vector/type.sql` and `vector/hnsw.sql` hold one statement a line and the
+//! `.out` beside each what PostgreSQL 16 with pgvector 0.6.0 answers each, rows, SQLSTATE, message,
 //! detail, hint and position. To record it again, name that server:
 //! `VECTOR_REFERENCE="host=127.0.0.1 port=5416 user=postgres dbname=empty"
 //! cargo test --test vector`.
@@ -12,9 +12,6 @@ use tokio::runtime::Runtime;
 use tokio_postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutStream};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
-
-const SQL: &str = include_str!("vector/type.sql");
-const OUT: &str = include_str!("vector/type.out");
 
 async fn connect(dsn: &str) -> Client {
     let (client, connection) = tokio_postgres::connect(dsn, NoTls).await.expect("connect");
@@ -64,34 +61,51 @@ async fn transcript(client: &Client, sql: &str) -> String {
 
 #[test]
 fn it_answers_as_pgvector_does() {
+    compare(
+        "type",
+        include_str!("vector/type.sql"),
+        include_str!("vector/type.out"),
+    );
+}
+
+#[test]
+fn an_hnsw_index_answers_as_pgvectors_does() {
+    compare(
+        "hnsw",
+        include_str!("vector/hnsw.sql"),
+        include_str!("vector/hnsw.out"),
+    );
+}
+
+fn compare(name: &str, sql: &str, out: &str) {
     let rt = Runtime::new().expect("runtime");
     if let Ok(reference) = std::env::var("VECTOR_REFERENCE") {
-        let got = rt.block_on(async { transcript(&connect(&reference).await, SQL).await });
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vector/type.out");
-        std::fs::write(path, got).expect("write the recording");
+        let got = rt.block_on(async { transcript(&connect(&reference).await, sql).await });
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vector");
+        std::fs::write(format!("{dir}/{name}.out"), got).expect("write the recording");
         return;
     }
     let server = PgServer::builder().start().expect("start");
-    let got = rt.block_on(async { transcript(&connect(&server.dsn()).await, SQL).await });
+    let got = rt.block_on(async { transcript(&connect(&server.dsn()).await, sql).await });
     // The first statement that differs, with its answers.
     let blocks = |text: &str| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut all: Vec<String> = Vec::new();
         for l in text.lines() {
-            match (l.starts_with("  "), out.last_mut()) {
+            match (l.starts_with("  "), all.last_mut()) {
                 (true, Some(last)) => last.push_str(&format!("\n{l}")),
-                _ => out.push(l.to_string()),
+                _ => all.push(l.to_string()),
             }
         }
-        out
+        all
     };
     let differing: Vec<String> = blocks(&got)
         .iter()
-        .zip(blocks(OUT))
+        .zip(blocks(out))
         .filter(|(got, want)| **got != *want)
         .map(|(got, want)| format!("{got}\n-- where pgvector answers\n{want}"))
         .collect();
     assert!(differing.is_empty(), "{}", differing.join("\n\n"));
-    assert_eq!(got, OUT);
+    assert_eq!(got, out);
 }
 
 /// `vector` as the wire carries it in the binary format: int16 dimensions,
