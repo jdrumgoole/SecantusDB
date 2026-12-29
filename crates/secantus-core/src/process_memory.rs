@@ -1,0 +1,130 @@
+//! What this process may take of its host, for a server that is given a limit
+//! and is stopped past it: a running operation is told in time to end.
+
+use std::cell::Cell;
+use std::fs::File;
+use std::sync::OnceLock;
+
+struct Watch {
+    /// `/proc/self/statm`, open: a confined process cannot open it again.
+    statm: File,
+    /// The resident size, in pages, past which there is none left.
+    limit: u64,
+    /// Return what is free inside the process to the host.
+    give_back: fn(),
+}
+
+static WATCH: OnceLock<Watch> = OnceLock::new();
+
+/// What the kernel counts memory in.
+const PAGE: usize = 4096;
+
+/// How many calls of [`exhausted_often`] on one thread share one look.
+const EVERY: u32 = 16;
+
+/// Hold this process to `limit` bytes of memory of its own from here on. What
+/// it holds now is not counted: it is shared with the process it was copied
+/// from.
+#[cfg(target_os = "linux")]
+pub fn watch(limit: u64, give_back: fn()) -> std::io::Result<()> {
+    let statm = File::open("/proc/self/statm")?;
+    let now = resident(&statm)?;
+    // Said once in a process's life; a second limit would be the same one.
+    let _ = WATCH.set(Watch {
+        statm,
+        limit: now + limit / PAGE as u64,
+        give_back,
+    });
+    Ok(())
+}
+
+/// Its second number.
+#[cfg(target_os = "linux")]
+fn resident(statm: &File) -> std::io::Result<u64> {
+    let mut text = [0; 128];
+    let n = std::os::unix::fs::FileExt::read_at(statm, &mut text, 0)?;
+    std::str::from_utf8(&text[..n])
+        .ok()
+        .and_then(|t| t.split_ascii_whitespace().nth(1)?.parse().ok())
+        .ok_or_else(|| std::io::Error::other("/proc/self/statm says no size"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident(_: &File) -> std::io::Result<u64> {
+    Ok(0)
+}
+
+impl Watch {
+    fn fits(&self, pages: u64) -> bool {
+        // Unread, it bounds nothing, and the host's own limit still does.
+        resident(&self.statm).map_or(true, |now| now + pages <= self.limit)
+    }
+}
+
+thread_local! {
+    static CALLS: Cell<u32> = const { Cell::new(0) };
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`exhausted`], for a cancellation point that each row passes.
+pub fn exhausted_often() -> bool {
+    WATCH.get().is_some()
+        && CALLS.with(|c| {
+            c.set(c.get().wrapping_add(1));
+            c.get().is_multiple_of(EVERY)
+        })
+        && exhausted()
+}
+
+/// Whether the operation running on this thread must end because the process
+/// has no memory left to give it. A look costs about a microsecond.
+pub fn exhausted() -> bool {
+    !room_for(0)
+}
+
+/// Whether the operation running on this thread may take `bytes` more, asked
+/// before it makes one value of a size that matters. If not, it must end.
+pub fn room_for(bytes: usize) -> bool {
+    let Some(watch) = WATCH.get() else {
+        return true;
+    };
+    let pages = (bytes / PAGE) as u64;
+    if watch.fits(pages) {
+        return true;
+    }
+    // What an operation before this one freed may not have gone back yet.
+    (watch.give_back)();
+    let fits = watch.fits(pages);
+    if !fits {
+        REFUSED.with(|r| r.set(true));
+    }
+    fits
+}
+
+/// Whether memory was refused on this thread since this was last asked: an
+/// answer some caller turned into a value is still a refusal, and what was
+/// computed from it must not be sent.
+pub fn take_refused() -> bool {
+    REFUSED.with(|r| r.replace(false))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_operation_is_told_when_the_limit_is_passed_and_not_after() {
+        // No other test of this crate makes a watch, and none holds this much.
+        let limit = 512 << 20;
+        assert!(!exhausted(), "nobody watches");
+        watch(limit, || {}).unwrap();
+        assert!(!exhausted());
+        assert!(!room_for(limit as usize + PAGE) && take_refused() && !take_refused());
+        let taken = vec![1_u8; limit as usize + (64 << 20)];
+        assert!(exhausted());
+        assert!((0..EVERY).any(|_| exhausted_often()));
+        assert_eq!(taken[taken.len() - 1], 1);
+        drop(taken);
+        assert!(!exhausted());
+    }
+}

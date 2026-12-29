@@ -22130,7 +22130,7 @@ fn series_rows(
                 break;
             }
             // A long series is cancellable, as PostgreSQL's is row by row.
-            if rows.len() % 65_536 == 65_535 {
+            if rows.len() % 1_024 == 1_023 {
                 cancel::check()?;
             }
             rows.push(vec![numeric::numeric_bson(&cur)]);
@@ -22165,7 +22165,7 @@ fn series_rows(
         return Err(zero_step());
     }
     while (span > 0 && cur <= stop) || (span < 0 && cur >= stop) {
-        if rows.len() % 65_536 == 65_535 {
+        if rows.len() % 1_024 == 1_023 {
             cancel::check()?;
         }
         rows.push(vec![timestamptz_value_from_micros(cur)]);
@@ -53377,6 +53377,7 @@ fn const_value(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<Bson>
     // list of 200,000 items is that many evaluations); never at execution
     // (`cancel::with_walk_checks`).
     cancel::walk_point()?;
+    cancel::memory()?;
     let depth = CONST_DEPTH.with(|d| {
         let v = d.get();
         d.set(v + 1);

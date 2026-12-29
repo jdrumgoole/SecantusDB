@@ -9247,7 +9247,7 @@ impl PgHandler {
                 for (i, v) in series.values().into_iter().enumerate() {
                     // A cancellation point every so many rows, as PostgreSQL's
                     // executor checks for interrupts row by row (RP-129).
-                    if i % 65_536 == 65_535 {
+                    if i % 1_024 == 1_023 {
                         self.check_cancel()?;
                     }
                     let mut d = Document::new();
@@ -12992,7 +12992,7 @@ impl PgHandler {
                 for i in candidates {
                     // A cancellation point every so many pairs (RP-129).
                     pairs += 1;
-                    if pairs.is_multiple_of(65_536) {
+                    if pairs.is_multiple_of(1_024) {
                         self.check_cancel()?;
                     }
                     let d = combine(Some(l), Some(&rrows[i]));
@@ -13419,7 +13419,7 @@ impl PgHandler {
                 for r in rights {
                     // A cancellation point every so many pairs (RP-129).
                     pairs += 1;
-                    if pairs.is_multiple_of(65_536) {
+                    if pairs.is_multiple_of(1_024) {
                         self.check_cancel()?;
                     }
                     let mut doc = Document::new();
@@ -42587,6 +42587,12 @@ impl PgHandler {
             }
             return Err(Self::query_canceled());
         }
+        // Where PostgreSQL's allocator is refused memory.
+        if secantus_core::process_memory::take_refused()
+            || secantus_core::process_memory::exhausted_often()
+        {
+            return Err(Self::user_error("53200", "out of memory".into()));
+        }
         let expired = self
             .backend
             .deadline
@@ -47775,7 +47781,7 @@ impl PgHandler {
                 for (i, v) in series.values().into_iter().enumerate() {
                     // A cancellation point every so many rows, as PostgreSQL's
                     // executor checks for interrupts row by row (RP-129).
-                    if i % 65_536 == 65_535 {
+                    if i % 1_024 == 1_023 {
                         self.check_cancel()?;
                     }
                     let mut d = Document::new();
@@ -50513,9 +50519,14 @@ impl PgHandler {
                 | Statement::Merge(_)
         );
         let _statement = self.enter_statement(&stmt);
-        let out = xids::writing_catalogs(&self.storage, pid, || {
+        let mut out = xids::writing_catalogs(&self.storage, pid, || {
             self.execute_statement_here(stmt, max_rows)
         });
+        // An evaluation that was refused memory, and whose caller took that
+        // for an answer, is not one.
+        if secantus_core::process_memory::take_refused() && out.is_ok() {
+            out = Err(Self::user_error("53200", "out of memory".into()));
+        }
         // `heap_update` and `heap_delete` take the xid before they wait for
         // the row's holder, which this conflict leads to; a row lock's wait
         // comes before its xid (`heap_lock_tuple`). A unique, exclusion or

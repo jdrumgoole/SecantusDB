@@ -52,6 +52,16 @@ pub fn multi_byte() -> bool {
     })
 }
 
+/// The most bytes a character takes in the server encoding
+/// (`pg_database_encoding_max_length`).
+pub(crate) fn max_length() -> usize {
+    SERVER_ENCODING.with(|e| match e.borrow().as_str() {
+        "UTF8" | "EUC_TW" | "MULE_INTERNAL" => 4,
+        "EUC_JP" | "EUC_CN" | "EUC_KR" | "EUC_JIS_2004" => 3,
+        _ => 1,
+    })
+}
+
 /// `s` as the server encoding's bytes. A character it has no byte for
 /// cannot be here: the client's text was refused on its way in (22P05).
 pub fn bytes(s: &str) -> Cow<'_, [u8]> {
