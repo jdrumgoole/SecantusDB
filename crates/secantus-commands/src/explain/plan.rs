@@ -375,10 +375,11 @@ impl Query<'_> {
     /// index (`stripUnneededAssignments`). It does not beside a projection,
     /// which another index might cover, nor beside a `$text`, which only its
     /// own index answers (measured 8.2.11, 2026-12-29).
-    fn strips(&self) -> bool {
-        !self.projected
+    fn strips(&self, parts: &[Document]) -> bool {
+        parts.len() >= 2
+            && !self.projected
             && self.projection.is_none_or(Document::is_empty)
-            && !crate::text::holds(self.canonical)
+            && !parts.iter().any(crate::text::holds)
     }
 }
 
@@ -1928,7 +1929,7 @@ fn candidate_uses(
     // (mongod r8.2.11, `planner_ixselect.cpp`; measured: `{_id: 3, a: 3}`
     // with `a_1` reports no rejected plans). A query that is one predicate
     // is no AND, and keeps every index it could read.
-    if parts.len() >= 2 && q.strips() {
+    if q.strips(parts) {
         for leaf in leaves.iter().filter(|l| !l.derived) {
             if leaf.pred.len() != 1 || !leaf.pred.contains_key("$eq") {
                 continue;
@@ -2664,11 +2665,16 @@ fn or_access_as(
             });
         let mut access = match (alternatives, tried_alone) {
             (Some(found), _) | (None, Some(found)) => found,
-            (None, None) => index_access(&parts, &plain, &usable).or_else(|| {
-                branch_cluster
-                    .and_then(|c| clustered_scan(&parts, &plain, c, None))
-                    .filter(bounded)
-            })?,
+            (None, None) => match text_or(&parts) {
+                Some(at) => text_or_plans(&parts, at, &alone, &usable, branch_cluster)
+                    .into_iter()
+                    .next()?,
+                None => index_access(&parts, &plain, &usable).or_else(|| {
+                    branch_cluster
+                        .and_then(|c| clustered_scan(&parts, &plain, c, None))
+                        .filter(bounded)
+                })?,
+            },
         };
         // A branch whose winner is a walk of the sort's index that no
         // predicate of the branch is tagged for has no index tags to build
@@ -2875,17 +2881,32 @@ fn or_access_as(
     // leaf of another index comes, and adds a branch that is an `AND` as it
     // meets it, so ahead of the scan it holds (measured 8.2.11, 2026-12-29:
     // `{$or: [{a: 1}, {b: 1, x: 1}, {c: 1}]}` reads `b_1`, `a_1`, `c_1`).
+    // A `$text` that is all of its branch is a leaf too: it ends the scan
+    // held as its index's turn comes.
+    let search_at = searched
+        .as_ref()
+        .and_then(|_| catalog.iter().position(|ix| ix.position("_fts").is_some()));
     let mut inputs: Vec<Node> = searched.into_iter().collect();
     let mut own = own.into_iter().peekable();
-    let mut held: Option<Node> = None;
+    let mut held: Option<(usize, Node)> = None;
+    let release = |held: &mut Option<(usize, Node)>, inputs: &mut Vec<Node>, next: usize| {
+        if let Some(text) = search_at.filter(|text| *text < next) {
+            inputs.extend(held.take_if(|(at, _)| *at < text).map(|(_, node)| node));
+        }
+    };
     for (at, scan) in scans {
-        while let Some((_, node)) = own.next_if(|(tag, _)| tag.tag.is_some_and(|t| t <= (at, 0))) {
+        while let Some((tag, node)) = own.next_if(|(tag, _)| tag.tag.is_some_and(|t| t <= (at, 0)))
+        {
+            release(&mut held, &mut inputs, tag.tag.map_or(at, |t| t.0));
             inputs.push(node);
         }
-        inputs.extend(held.replace(fetched(scan)));
+        inputs.extend(held.replace((at, fetched(scan))).map(|(_, node)| node));
     }
-    inputs.extend(own.map(|(_, node)| node));
-    inputs.extend(held);
+    for (tag, node) in own {
+        release(&mut held, &mut inputs, tag.tag.map_or(usize::MAX, |t| t.0));
+        inputs.push(node);
+    }
+    inputs.extend(held.map(|(_, node)| node));
     // The access planner collapses equivalent scans as it builds the `OR`,
     // before the sort is analysed: branches that read one scan are one scan
     // that may then give the order (measured 8.2.11, 2026-12-10, RM-1108:
@@ -2936,12 +2957,15 @@ fn text_branch(
                 &at.zip(index.as_deref()).into_iter().collect::<Vec<_>>(),
             )
         });
+        // A recheck holds a logical clause with its children sorted.
+        let mut sorted = parts.to_vec();
+        sorted.iter_mut().for_each(sort_by_tags);
         // The clauses beside the `$or` are tested above it.
         let (mut own, left): (Vec<_>, _) = access
             .fetch_filter
             .iter()
             .flat_map(clauses)
-            .partition(|c| parts.contains(c));
+            .partition(|c| parts.contains(c) || sorted.contains(c));
         // What an `$expr` derived is taken out as the filter is built.
         if own.iter().any(|c| c.contains_key("$expr")) {
             own.extend(parts.iter().filter(|c| is_expr_twin(c)).cloned());
@@ -5497,7 +5521,7 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // (as [`candidate_uses`] does for the plans it lists; measured 8.2.11,
     // 2026-12-11: `{_id: 1, x: 1}` over `_id_` and `x_1` counts 5 sorted by
     // `x` or not, the one scan and the planner's check).
-    let usable = if parts.len() >= 2 && q.hint == Hint::None && q.strips() {
+    let usable = if q.hint == Hint::None && q.strips(&parts) {
         let leaves = leaves_of(&parts);
         let unique = leaves
             .iter()
