@@ -2029,9 +2029,10 @@ static CHECKPOINTS_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: bool) -> bool {
     let mut all_written = true;
     let store = std::sync::Arc::as_ptr(storage) as usize;
-    // `(key, database, oid, document)` of every changed heap.
+    // Every changed heap, and whether its document is the whole of it.
+    type Changed = ((usize, String), String, i64, Document, bool);
     let running: Vec<u64> = crate::xids::running().into_iter().map(|(_, x)| x).collect();
-    let changed: Vec<((usize, String), String, i64, Document, bool)> = {
+    let changed: Vec<Changed> = {
         let mut all = heaps().lock().unwrap_or_else(|e| e.into_inner());
         all.iter_mut()
             .filter(|((s, _), h)| *s == store && h.dirty)

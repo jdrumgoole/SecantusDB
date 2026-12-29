@@ -1061,7 +1061,7 @@ mod tests {
         let v = |s: &str| secantus_pgplan::vector::parse(s, -1).unwrap();
         let text = |s: &str| Bson::String(s.into());
         for given in [v("[1,2,3]"), text("[1, 2, 3]")] {
-            let (a, b) = sentinels(&[given.clone()], &[]).expect("ok");
+            let (a, b) = sentinels(std::slice::from_ref(&given), &[]).expect("ok");
             assert_ne!(a, b);
             assert!(fits(&[given], &a) && fits(&b, &a));
         }
