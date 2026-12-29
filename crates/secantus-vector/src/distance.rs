@@ -105,8 +105,7 @@ pub fn element(v: &[u8], i: usize) -> f32 {
 
 /// A vector's elements.
 pub fn elements(v: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
-    v.chunks_exact(ELEMENT)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    v.as_chunks().0.iter().map(|c| f32::from_le_bytes(*c))
 }
 
 /// The bytes of `values`, as every function here reads them.
@@ -153,15 +152,15 @@ mod plain {
             )
         };
         let mut sums = [0f32; LANES];
-        let mut wide_a = a.chunks_exact(LANES * ELEMENT);
-        let mut wide_b = b.chunks_exact(LANES * ELEMENT);
-        for (x, y) in (&mut wide_a).zip(&mut wide_b) {
+        let (wide_a, rest_a) = a.as_chunks::<{ LANES * ELEMENT }>();
+        let (wide_b, rest_b) = b.as_chunks::<{ LANES * ELEMENT }>();
+        for (x, y) in wide_a.iter().zip(wide_b) {
             for (i, s) in sums.iter_mut().enumerate() {
                 *s += term(super::element(x, i), super::element(y, i));
             }
         }
-        let rest: f32 = super::elements(wide_a.remainder())
-            .zip(super::elements(wide_b.remainder()))
+        let rest: f32 = super::elements(rest_a)
+            .zip(super::elements(rest_b))
             .map(|(x, y)| term(x, y))
             .sum();
         sums.iter().sum::<f32>() + rest

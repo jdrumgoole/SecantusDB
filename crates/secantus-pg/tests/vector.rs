@@ -124,8 +124,10 @@ impl<'a> FromSql<'a> for Vector {
         );
         Ok(Vector(
             raw[4..]
-                .chunks_exact(4)
-                .map(|e| f32::from_be_bytes(e.try_into().expect("4 bytes")))
+                .as_chunks()
+                .0
+                .iter()
+                .map(|e| f32::from_be_bytes(*e))
                 .collect(),
         ))
     }
