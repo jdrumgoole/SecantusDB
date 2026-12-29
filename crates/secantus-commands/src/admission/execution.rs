@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bson::{doc, Bson, Document};
+use secantus_core::supervise::supervise;
 
 use super::{ResizePolicy, TicketHolder};
 use crate::CommandError;
@@ -809,12 +810,14 @@ impl ExecutionControl {
 fn spawn_monitor(probing: Weak<ThroughputProbing>, interval: Duration) {
     let spawned = std::thread::Builder::new()
         .name("ThroughputProbingTicketHolderMonitor".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            let Some(probing) = probing.upgrade() else {
-                return;
-            };
-            probing.run(Instant::now());
+        .spawn(move || {
+            supervise("ticket holder monitor", || loop {
+                std::thread::sleep(interval);
+                let Some(probing) = probing.upgrade() else {
+                    return;
+                };
+                probing.run(Instant::now());
+            })
         });
     // Without its thread the pools keep their initial sizes, as mongod's
     // do until its first round.

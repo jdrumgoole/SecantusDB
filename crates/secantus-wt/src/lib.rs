@@ -530,6 +530,11 @@ impl Connection {
         })
     }
 
+    /// The flags last given to [`Self::set_flags`].
+    pub fn flags(&self) -> u32 {
+        self.flags.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Set the caller's own flags on this connection. This crate gives them
     /// no meaning; every session of the connection, those already open
     /// included, reads them with [`Session::flags`].

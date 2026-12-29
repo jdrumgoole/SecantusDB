@@ -338,7 +338,8 @@ fn a_row_the_mongodb_server_updated_before_a_kill_has_no_header() {
         // their headers.
         let st = open_unlogged(Path::new(&home), false);
         st.stable_checkpoint().unwrap();
-        set(&st, 1, doc! {"v": 11});
+        // A value that reads like a header field's name is a value (#3850).
+        set(&st, 1, doc! {"v": 11, "tag": "__sys_x"});
         st.flush_journal().unwrap();
         // SIGKILL: no destructor, no close, no flush.
         self_kill::kill_self();
@@ -363,12 +364,132 @@ fn a_row_the_mongodb_server_updated_before_a_kill_has_no_header() {
         assert!(self_kill::was_killed(&status), "not killed: {status:?}");
         drop(open_unlogged(&home, sql_replays));
         let st = open_unlogged(&home, true);
+        let mut updated = bare(1, 11);
+        updated.insert("tag", "__sys_x");
         assert_eq!(
             rows(&st, "t"),
-            vec![bare(1, 11), row(2, 2, 700, 2)],
+            vec![updated, row(2, 2, 700, 2)],
             "replayed by the SQL server: {sql_replays}"
         );
         drop(st);
         let _ = std::fs::remove_dir_all(&home);
     }
+}
+
+/// A row whose insert a crash recovery replayed has its header beside it, as
+/// the PostgreSQL server wrote it, whichever server's open replayed it: the
+/// MongoDB server reads the record alone, and an update it makes drops the
+/// header. The store's only headers are those replayed.
+#[test]
+fn a_replayed_row_has_its_header_beside_it() {
+    const CHILD: &str = "SECANTUS_HEADERS_REPLAYED_CHILD";
+    if let Ok(home) = std::env::var(CHILD) {
+        let st = open_unlogged(Path::new(&home), true);
+        st.stable_checkpoint().unwrap();
+        st.insert_one("pg", "__sql_catalog__", &enc(&doc! {"_id": "t"}))
+            .unwrap();
+        for id in 1..=3 {
+            st.insert_one("pg", "t", &enc(&row(id, id, 700, id.into())))
+                .unwrap();
+        }
+        set(&st, 3, doc! {"v": 33, "__sys_xmin": 701_i64});
+        st.flush_journal().unwrap();
+        // SIGKILL: no destructor, no close, no flush.
+        self_kill::kill_self();
+    }
+    for sql_replays in [true, false] {
+        let home = temp_home();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_replayed_row_has_its_header_beside_it",
+                "--test-threads=1",
+            ])
+            .env(CHILD, home.to_str().unwrap())
+            .status()
+            .unwrap();
+        assert!(self_kill::was_killed(&status), "not killed: {status:?}");
+        if sql_replays {
+            drop(open_unlogged(&home, true));
+        }
+        let st = open_unlogged(&home, false);
+        assert_eq!(rows(&st, "t"), vec![bare(1, 1), bare(2, 2), bare(3, 33)]);
+        check_sizes(&st);
+        set(&st, 1, doc! {"v": 11});
+        drop(st);
+        let st = open_unlogged(&home, true);
+        assert_eq!(
+            rows(&st, "t"),
+            vec![bare(1, 11), row(2, 2, 700, 2), row(3, 33, 701, 3)],
+            "replayed by the SQL server: {sql_replays}"
+        );
+        check_sizes(&st);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// The same row through every replay of the oplog that rebuilds a store: a
+/// restore reads the whole history, the row's insert included, and a crash
+/// recovery what follows the last checkpoint. The MongoDB server's update
+/// drops the header in each, whatever text it writes, and the PostgreSQL
+/// server's keeps its new one (#3849, #3850).
+#[test]
+fn a_restore_drops_the_header_of_a_row_the_mongodb_server_updated() {
+    let home = temp_home();
+    {
+        let st = open(&home, true);
+        st.insert_one("pg", "__sql_catalog__", &enc(&doc! {"_id": "t"}))
+            .unwrap();
+        for id in 1..=4 {
+            st.insert_one("pg", "t", &enc(&row(id, id, 700, id.into())))
+                .unwrap();
+        }
+        set(
+            &st,
+            3,
+            doc! {"v": 33, "__sys_xmin": 701_i64, "__sys_ctid": 5_i64},
+        );
+    }
+    {
+        let st = open(&home, false);
+        set(&st, 1, doc! {"v": 11});
+        set(&st, 2, doc! {"tag": "__sys_x"});
+        // A client's own fields of these names stay its own.
+        st.insert_one("pg", "mine", &enc(&row(1, 1, 9, 9))).unwrap();
+    }
+    let expected = {
+        let st = open(&home, true);
+        rows(&st, "t")
+    };
+    let mut tagged = bare(2, 2);
+    tagged.insert("tag", "__sys_x");
+    assert_eq!(
+        expected,
+        vec![bare(1, 11), tagged, row(3, 33, 701, 5), row(4, 4, 700, 4)]
+    );
+    let target = temp_home();
+    secantus_storage::replay::restore_to_timestamp(
+        home.to_str().unwrap(),
+        target.to_str().unwrap(),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    {
+        let st = open(&target, true);
+        assert_eq!(rows(&st, "t"), expected);
+    }
+    let st = open(&target, false);
+    assert_eq!(rows(&st, "mine"), vec![row(1, 1, 9, 9)]);
+    assert_eq!(rows(&st, "t")[3], bare(4, 4));
+    // Updated in the restored store, a row loses its header as in any other.
+    set(&st, 4, doc! {"v": 44});
+    drop(st);
+    let st = open(&target, true);
+    assert_eq!(rows(&st, "t")[3], bare(4, 44));
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&target);
 }

@@ -412,7 +412,7 @@ const MAX_LOG_LEVEL: i32 = 5;
 
 /// When a session was last used, and whose it is (the SHA-256 of
 /// `user@db`).
-pub type SessionUse = (bson::DateTime, Vec<u8>);
+pub type SessionUse = bson::DateTime;
 
 /// Server-wide store for the settable parameters' current values.
 ///
@@ -509,11 +509,10 @@ impl ServerParams {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A command came in the session `id`, run by the user whose digest is
-    /// `uid`.
-    pub fn note_session(&self, id: &[u8], uid: Vec<u8>) {
+    /// A command came in the session kept under `key` (`session::session_key`).
+    pub fn note_session(&self, key: &[u8]) {
         if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.insert(id.to_vec(), (bson::DateTime::now(), uid));
+            sessions.insert(key.to_vec(), bson::DateTime::now());
         }
     }
 
@@ -525,7 +524,10 @@ impl ServerParams {
             |sessions| {
                 sessions
                     .iter()
-                    .map(|(id, (used, uid))| (id.clone(), *used, uid.clone()))
+                    .map(|(key, used)| {
+                        let (id, uid) = crate::session::key_parts(key);
+                        (id, *used, uid)
+                    })
                     .collect()
             },
         )
@@ -540,11 +542,11 @@ impl ServerParams {
             .unwrap_or_default()
     }
 
-    /// Forget the sessions `ids` (`endSessions`).
-    pub fn forget_sessions(&self, ids: &[Vec<u8>]) {
+    /// Forget the sessions kept under `keys` (`endSessions`).
+    pub fn forget_sessions(&self, keys: &[Vec<u8>]) {
         if let Ok(mut sessions) = self.sessions.lock() {
-            for id in ids {
-                sessions.remove(id);
+            for key in keys {
+                sessions.remove(key);
             }
         }
     }

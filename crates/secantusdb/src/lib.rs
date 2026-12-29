@@ -43,6 +43,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 pub use secantus_server::TlsOptions;
 use secantus_server::{bind, RunningServer, ServerConfig};
+use secantus_storage::supervise::supervise;
 use secantus_storage::{
     mongod_engine_config, mongod_message_config, wt_config, Storage, StorageOptions,
 };
@@ -161,7 +162,9 @@ impl Server {
         // not mid-write when the connections drain and WiredTiger closes.
         self.stop_sweepers.store(true, Ordering::SeqCst);
         for sweeper in self.sweepers.drain(..) {
-            let _ = sweeper.join();
+            if sweeper.join().is_err() {
+                eprintln!("secantus-mdb: a sweeper thread panicked");
+            }
         }
         running.stop();
         // Dropping the server drops its reference to the store; the store
@@ -400,22 +403,32 @@ impl Builder {
             // Ticked often; the monitor decides whether a pass is due, so
             // `setParameter ttlMonitorSleepSecs` applies to a running server.
             let tick = every.min(Duration::from_millis(500));
-            sweepers.push(spawn_sweeper(tick, stop_sweepers.clone(), move || {
-                if let Err(e) = storage.ttl_monitor_tick(every) {
-                    eprintln!("secantus-mdb: TTL sweep failed: {e}");
-                }
-            }));
+            sweepers.push(spawn_sweeper(
+                "TTL monitor",
+                tick,
+                stop_sweepers.clone(),
+                move || {
+                    if let Err(e) = storage.ttl_monitor_tick(every) {
+                        eprintln!("secantus-mdb: TTL sweep failed: {e}");
+                    }
+                },
+            ));
         }
         if let Some(every) = self.noop_heartbeat {
             let storage = storage.clone();
-            sweepers.push(spawn_sweeper(every, stop_sweepers.clone(), move || {
-                if let Err(e) = storage.emit_noop_heartbeat() {
-                    eprintln!("secantus-mdb: noop heartbeat failed: {e}");
-                }
-                if let Err(e) = storage.prune_oplog(None) {
-                    eprintln!("secantus-mdb: oplog prune failed: {e}");
-                }
-            }));
+            sweepers.push(spawn_sweeper(
+                "noop heartbeat",
+                every,
+                stop_sweepers.clone(),
+                move || {
+                    if let Err(e) = storage.emit_noop_heartbeat() {
+                        eprintln!("secantus-mdb: noop heartbeat failed: {e}");
+                    }
+                    if let Err(e) = storage.prune_oplog(None) {
+                        eprintln!("secantus-mdb: oplog prune failed: {e}");
+                    }
+                },
+            ));
         }
         // Only the server and the sweepers hold the store from here.
         drop(storage);
@@ -433,20 +446,27 @@ impl Builder {
 
 /// Run `task` every `every` until `stop` is set, checking the flag at least
 /// every 200 ms so a server stops promptly.
-fn spawn_sweeper<F>(every: Duration, stop: Arc<AtomicBool>, mut task: F) -> JoinHandle<()>
+fn spawn_sweeper<F>(
+    name: &'static str,
+    every: Duration,
+    stop: Arc<AtomicBool>,
+    mut task: F,
+) -> JoinHandle<()>
 where
     F: FnMut() + Send + 'static,
 {
     let tick = every.min(Duration::from_millis(200));
     thread::spawn(move || {
-        let mut next = Instant::now() + every;
-        while !stop.load(Ordering::SeqCst) {
-            if Instant::now() >= next {
-                task();
-                next = Instant::now() + every;
+        supervise(name, || {
+            let mut next = Instant::now() + every;
+            while !stop.load(Ordering::SeqCst) {
+                if Instant::now() >= next {
+                    task();
+                    next = Instant::now() + every;
+                }
+                thread::sleep(tick);
             }
-            thread::sleep(tick);
-        }
+        })
     })
 }
 

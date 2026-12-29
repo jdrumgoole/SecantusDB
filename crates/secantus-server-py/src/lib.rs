@@ -34,6 +34,7 @@ use pyo3::prelude::*;
 
 use secantus_commands::{CursorRegistry, Storage as CmdStorage};
 use secantus_server::{bind, RunningServer, ServerConfig};
+use secantus_storage::supervise::supervise;
 use secantus_storage::{wt_config, Storage, StorageOptions};
 use secantus_storage_adapter::StorageAdapter;
 
@@ -87,16 +88,7 @@ impl RustServer {
         // threads. One that outlived it still holds the store, and closing
         // WiredTiger under it would free what it is using. Leave the store to
         // close when that thread lets go, and say so, rather than close it.
-        let holders = Arc::strong_count(&storage) - 1;
-        if holders > 0 {
-            return Err(format!(
-                "{holders} connection thread(s) outlived the shutdown drain and still \
-                 hold the store open; it closes when they finish"
-            ));
-        }
-        storage
-            .close()
-            .map_err(|e| format!("closing the store failed: {e:?}"))
+        Storage::close_shared(storage).map_err(|e| format!("closing the store failed: {e:?}"))
     }
 }
 
@@ -304,23 +296,25 @@ impl RustServer {
                 .min(heartbeat.unwrap_or(Duration::MAX))
                 .min(Duration::from_millis(500));
             let mut beat = std::time::Instant::now();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(tick);
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Err(e) = storage.ttl_monitor_tick(ttl_period) {
-                    eprintln!("_secantus_server: TTL sweep failed: {e:?}");
-                }
-                if heartbeat.is_some_and(|every| beat.elapsed() >= every) {
-                    beat = std::time::Instant::now();
-                    if let Err(e) = storage.emit_noop_heartbeat() {
-                        eprintln!("_secantus_server: noop heartbeat failed: {e:?}");
+            std::thread::spawn(move || {
+                supervise("TTL monitor", || loop {
+                    std::thread::sleep(tick);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
                     }
-                    if let Err(e) = storage.prune_oplog(None) {
-                        eprintln!("_secantus_server: oplog prune failed: {e:?}");
+                    if let Err(e) = storage.ttl_monitor_tick(ttl_period) {
+                        eprintln!("_secantus_server: TTL sweep failed: {e:?}");
                     }
-                }
+                    if heartbeat.is_some_and(|every| beat.elapsed() >= every) {
+                        beat = std::time::Instant::now();
+                        if let Err(e) = storage.emit_noop_heartbeat() {
+                            eprintln!("_secantus_server: noop heartbeat failed: {e:?}");
+                        }
+                        if let Err(e) = storage.prune_oplog(None) {
+                            eprintln!("_secantus_server: oplog prune failed: {e:?}");
+                        }
+                    }
+                })
             })
         };
         Ok(RustServer {

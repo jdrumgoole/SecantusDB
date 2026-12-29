@@ -57,6 +57,7 @@ pub mod sortkey;
 mod spill_file;
 pub mod spill_table;
 mod stl;
+pub mod supervise;
 pub(crate) mod timelib;
 pub mod update;
 pub mod vars;

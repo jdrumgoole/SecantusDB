@@ -131,11 +131,13 @@ impl Transaction {
 
 /// How mongod prints a session in a transaction error: the id, then the
 /// base64 SHA-256 of the user, then two fields a replica set leaves empty.
-/// The digest here is the one of no user.
-pub fn session_text(lsid: &[u8]) -> String {
+pub fn session_text(key: &[u8]) -> String {
+    use base64::Engine as _;
+    let (id, uid) = crate::session::key_parts(key);
     format!(
-        "{} - 47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= -  - ",
-        uuid_text(lsid)
+        "{} - {} -  - ",
+        uuid_text(&id),
+        base64::engine::general_purpose::STANDARD.encode(uid)
     )
 }
 
@@ -410,9 +412,6 @@ struct Session {
     active: i64,
     kind: Kind,
     last_use: f64,
-    /// The `uid` of the user that owns the session, once a statement has
-    /// said (`set_owner`); `None` reads as the no-user digest.
-    owner: Option<Vec<u8>>,
 }
 
 struct Inner {
@@ -682,7 +681,6 @@ impl TransactionRegistry {
                     active: txn_number,
                     kind: Kind::Txn(txn.clone()),
                     last_use: now,
-                    owner: None,
                 },
             );
             drop(inner);
@@ -905,7 +903,6 @@ impl TransactionRegistry {
                 active: txn_number,
                 kind: Kind::Retryable(Applied::default()),
                 last_use: now,
-                owner: None,
             },
         );
         // A transaction is locked only once the registry is released.
@@ -963,7 +960,6 @@ impl TransactionRegistry {
                 active: txn_number,
                 kind: Kind::Retryable(applied),
                 last_use: now,
-                owner: None,
             });
     }
 
@@ -1033,30 +1029,21 @@ impl TransactionRegistry {
         }
     }
 
-    /// Record which user owns a session (its `uid`), for the kill commands'
-    /// patterns. A session keeps the owner it was first used by.
-    pub fn set_owner(&self, lsid_bytes: &[u8], uid: Vec<u8>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = inner.sessions.get_mut(lsid_bytes) {
-            session.owner.get_or_insert(uid);
-        }
-    }
-
     /// `killAllSessionsByPattern`: abort the transaction of every session
-    /// `matches(lsid, owner uid)` picks. `default_owner` stands in for a
-    /// session no statement has named an owner for.
-    pub fn abort_matching(&self, default_owner: &[u8], matches: impl Fn(&[u8], &[u8]) -> bool) {
+    /// `matches(id, owner uid)` picks.
+    pub fn abort_matching(&self, matches: impl Fn(&[u8], &[u8]) -> bool) {
         let picked: Vec<Arc<Mutex<Transaction>>> = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
             .iter()
-            .filter_map(|(lsid, s)| match &s.kind {
-                Kind::Txn(c) if matches(lsid, s.owner.as_deref().unwrap_or(default_owner)) => {
-                    Some(c.clone())
+            .filter_map(|(key, s)| match &s.kind {
+                Kind::Txn(c) => {
+                    let (id, uid) = crate::session::key_parts(key);
+                    matches(&id, &uid).then(|| c.clone())
                 }
-                _ => None,
+                Kind::Retryable(_) => None,
             })
             .collect();
         // Each is locked with the registry released, as `open_transactions`.
@@ -1098,7 +1085,7 @@ impl TransactionRegistry {
         host: &str,
         owned_by: Option<Option<Vec<u8>>>,
     ) -> Vec<Document> {
-        type Open = (Vec<u8>, Option<Vec<u8>>, Arc<Mutex<Transaction>>);
+        type Open = ((Vec<u8>, Vec<u8>), Arc<Mutex<Transaction>>);
         let sessions: Vec<Open> = self
             .inner
             .lock()
@@ -1106,18 +1093,17 @@ impl TransactionRegistry {
             .sessions
             .iter()
             .filter_map(|(lsid, s)| match &s.kind {
-                Kind::Txn(c) => Some((lsid.clone(), s.owner.clone(), c.clone())),
+                Kind::Txn(c) => Some((crate::session::key_parts(lsid), c.clone())),
                 Kind::Retryable(_) => None,
             })
             .collect();
         let now = (self.clock)();
         let wall = bson::DateTime::now().timestamp_millis();
         let lifetime = self.lifetime_seconds();
-        let no_user = crate::session::user_digest(&[]);
         let mut rows = Vec::new();
-        for (lsid, owner, txn) in sessions {
+        for ((id, owner), txn) in sessions {
             if let Some(wanted) = &owned_by {
-                if wanted.as_deref() != Some(owner.as_deref().unwrap_or(&no_user)) {
+                if wanted.as_deref() != Some(owner.as_slice()) {
                     continue;
                 }
             }
@@ -1158,10 +1144,7 @@ impl TransactionRegistry {
                     row.insert("clientMetadata", meta.clone());
                 }
             }
-            row.insert(
-                "lsid",
-                crate::ops::lsid_document(&lsid, owner.as_deref().unwrap_or(&no_user)),
-            );
+            row.insert("lsid", crate::ops::lsid_document(&id, &owner));
             let read_concern = t
                 .read_concern
                 .clone()
