@@ -244,7 +244,6 @@ The items where data or access may be wrong. Platform in brackets.
 | RP-1579 | a failed ALTER TABLE leaves its rows rewritten | [macOS] |
 | RM-843 | a write does not yield and re-read as mongod's does | finish `plan-rm843-write-yield.md` from slice 1 [macOS, M1] |
 | RM-318 | `--repair` leaves a resurrected duplicate | [macOS, M1] |
-| RM-004 | `--sync-on-commit` on Linux never hard-reboot tested through `secantusd-mdb` | droplet [Linux] L4 |
 | RM-10042 | the Windows service's answer to PRESHUTDOWN | a Windows VM that can be shut down and powered off on demand [Windows] W3 |
 
 Exit: each item fixed with its regression test, or (the not-reproduced
@@ -422,8 +421,8 @@ lives.
   leak was on Windows, so measure the slope again on WSL2 at 1x, 4x and
   16x the sessions on current `main` before calling it retention.
 - **L4. Durability on Linux under `--sync-on-commit` through
-  `secantusd-mdb`** (RM-004): a droplet that can be hard-reset, as the
-  PostgreSQL server's test did. WSL2 cannot stand in for a power cut.
+  `secantusd-mdb`** (RM-004): done 2026-12-29 on a droplet, nothing lost
+  (`bench/results/hard-reset/`).
 - **L5. The Phase 3 campaign:** droplets for the published numbers, `perf`
   on WSL2 for the budgets.
 - **L6. Release check:** the x86_64 binaries (glibc 2.35), the `manylinux`

@@ -101,7 +101,7 @@ Exit: the table above gives mongod's answers; step 5's test is in CI.
 | #3813 | `main.rs` closes storage while a job thread may still use it. Port the holder check its two siblings have |
 | #2078, #1227, #1786 | a failed journal or checkpoint thread join is dropped; a panicking maintenance thread dies silently. Reproduce through the storage test hook, then fix or close |
 | RM-843 | the last part: the scan's end after a yield, and the single-document write's paged scan (`plan-rm843-write-yield.md`) |
-| RM-004 | hard-reset a droplet under `--sync-on-commit` (D8) |
+| RM-004 | done 2026-12-29: nine hard resets under `--sync-on-commit` lost none of 1,146,956 acknowledged writes (`bench/results/hard-reset/`) |
 | RM-765, RM-099 | `validate`'s `_id_` warning; the WiredTiger open panic. Integrity items: they close on a found cause only (D2a) |
 
 Exit: each has a regression test that fails without the fix, or, for

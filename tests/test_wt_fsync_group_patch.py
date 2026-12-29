@@ -10,7 +10,8 @@ Whether the patched engine keeps its durability promise is NOT something a
 test here can show: a killed process leaves its written bytes in the page
 cache, so only a machine that loses power tells a synced commit from a
 written one. That was measured by hard-rebooting a server under sixteen
-remote writers (`tasks/backlog.md`, the Linux entry).
+remote writers, and for the MongoDB server by `bench/hard_reset/run.py`
+(results in `bench/results/hard-reset/`).
 """
 
 from __future__ import annotations
