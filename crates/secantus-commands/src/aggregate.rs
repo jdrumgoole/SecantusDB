@@ -486,6 +486,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ));
         }
     }
+    if let Some((code, message)) = crate::text_pipeline::nested_problem(&pipeline) {
+        return Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            message,
+        ));
+    }
     // A read of the text score with no `$text` query to set it is refused
     // when mongod parses the pipeline, before a document is read and when
     // explained too (40218; measured 8.2.11, RM-1072).
@@ -3316,10 +3323,27 @@ pub(crate) fn validate_parse_in(
                 (false, s.get("newRoot").map_or(Ok(()), expr_parse::operand))
             }
             ("$match", Bson::Document(filter)) => (false, filter_parse(filter, bound)),
+            // `$text` is refused as the argument is read; the rest of what
+            // does not belong there is the stage's own to refuse.
+            ("$geoNear", Bson::Document(s))
+                if s.get_document("query").is_ok_and(filter_has_text) =>
+            {
+                (
+                    false,
+                    s.get_document("query").map_or(Ok(()), |q| {
+                        secantus_core::query::inner_filter_parses(q, None)
+                    }),
+                )
+            }
             ("$geoNear", Bson::Document(s)) => (
                 false,
                 s.get_document("query")
                     .map_or(Ok(()), |q| filter_parse(q, bound)),
+            ),
+            ("$graphLookup", Bson::Document(s)) => (
+                false,
+                s.get_document("restrictSearchWithMatch")
+                    .map_or(Ok(()), |q| restriction_parse(q, bound)),
             ),
             ("$lookup", Bson::Document(s)) => {
                 if let Some(Bson::Document(vars)) = s.get("let") {
@@ -3392,6 +3416,26 @@ fn filter_parse(filter: &Document, bound: Option<&[String]>) -> Result<(), Fallb
             Some((code, msg)) => Err(Fallback::mongo(code, msg)),
             None => Ok(()),
         }
+    })
+}
+
+/// A `$graphLookup`'s `restrictSearchWithMatch`, parsed with its stage
+/// (measured 8.2.11, 2026-12-29).
+fn restriction_parse(filter: &Document, bound: Option<&[String]>) -> Result<(), Fallback> {
+    let parsed = match crate::near::misplaced_near(filter) {
+        Some((code, message)) => Err(Fallback::mongo(code, message)),
+        None => secantus_core::query::inner_filter_parses(filter, Some(&|_| Ok(())))
+            .and_then(|()| filter_parse(filter, bound)),
+    };
+    parsed.map_err(|fault| match fault.as_mongo() {
+        Some((code, message)) => Fallback::mongo(
+            code,
+            format!(
+                "Failed to parse 'restrictSearchWithMatch' option to $graphLookup :: caused by \
+                 :: {message}"
+            ),
+        ),
+        None => fault,
     })
 }
 
@@ -3728,7 +3772,7 @@ fn lookups_lite_parse(pipeline: &[Bson], db: &str) -> Result<(), CommandError> {
 /// each reads a collection: `$facet`'s read the stage's own input (`None`,
 /// whatever the outer pipeline reads); `$lookup`'s and `$unionWith`'s read
 /// `from` / `coll`, or no collection when they name none.
-fn sub_pipelines(stage: &Bson) -> Vec<(&str, &[Bson], Option<bool>)> {
+pub(crate) fn sub_pipelines(stage: &Bson) -> Vec<(&str, &[Bson], Option<bool>)> {
     let Some((name, spec)) = stage.as_document().and_then(|d| d.iter().next()) else {
         return Vec::new();
     };
@@ -5665,6 +5709,17 @@ fn apply_facet(
     for (i, (name, sub_pipeline)) in facets.into_iter().enumerate() {
         if let Some(problem) = facet_pipeline_problem(sub_pipeline) {
             return Err(problem);
+        }
+        if crate::text_pipeline::leads(sub_pipeline) {
+            let ns = command_namespace(db);
+            return Err(CommandError::new(
+                17309,
+                "Location17309",
+                format!(
+                    "Executor error during aggregate command on namespace: {ns} :: caused by :: \
+                     Should never call getNext on a $match stage with $text clause"
+                ),
+            ));
         }
         // Each sub-pipeline runs over its own copy of the input docs.
         let _ahead = secantus_core::aggregate::facet_ahead(&ahead);

@@ -2696,6 +2696,14 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
             ));
         }
         if let Bson::Document(d) = value {
+            if let Ok(cond) = d.get_document("$elemMatch") {
+                if let Some((code, message)) =
+                    secantus_core::query::elem_match_projection_refusal(cond)
+                {
+                    let name = crate::util::error_code_name(code);
+                    return Some(CommandError::new(code, name, message));
+                }
+            }
             if let Some(op) = d.keys().next().filter(|k| k.starts_with('$')) {
                 let known = matches!(op.as_str(), "$slice" | "$elemMatch" | "$meta")
                     || secantus_core::expressions::KNOWN_EXPR_OPS.contains(&op.as_str());

@@ -98,6 +98,11 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
     // views `from` names, then its own, all of the classic engine's counted
     // ones.
     let (base, view) = resolve_from(storage, db, from)?;
+    // One that searches for text is read whole.
+    let first = view.first().or(user.first());
+    if first.is_some_and(|s| crate::text_pipeline::leads(std::slice::from_ref(s))) {
+        return None;
+    }
     let counted = |s: &Bson| COUNTED_STAGES.contains(&stage_name(s));
     (storage.collection_exists(db, &base).unwrap_or(false) && view.iter().chain(user).all(counted))
         .then_some(from)
@@ -650,6 +655,10 @@ fn pipeline_lookup<'a>(
         pipeline.push(Bson::Document(bson::doc! { "$match": {} }));
     }
     pipeline.extend(user.iter().cloned());
+    // One that searches for text is read whole.
+    if crate::text_pipeline::leads(&pipeline) {
+        return None;
+    }
     // A blocking stage of the classic engine and the stages after it,
     // whose own calls are ticks too (RM-1101).
     let (front, tail) = split_blocking(&pipeline);

@@ -74,12 +74,15 @@ fn catalog_key(key: &Document) -> Result<(Document, Vec<String>), String> {
             return Err("'text' fields in index must all be adjacent".into());
         }
         seen_text = true;
+        // As it was written, `1.0` and all.
+        let mut written = Bson::Int32(1);
         if field == TERM_FIELD {
             match entries.next() {
                 Some((next, score)) if next == SCORE_FIELD => {
                     if secantus_core::order::cmp(score, &Bson::Int32(1)).is_ne() {
                         return Err("expecting _ftsx:1".into());
                     }
+                    written = score.clone();
                 }
                 _ => return Err("expected _ftsx after _fts".into()),
             }
@@ -90,7 +93,7 @@ fn catalog_key(key: &Document) -> Result<(Document, Vec<String>), String> {
             }
         }
         out.insert(TERM_FIELD, "text");
-        out.insert(SCORE_FIELD, 1);
+        out.insert(SCORE_FIELD, written);
     }
     Ok((out, fields))
 }

@@ -42,17 +42,68 @@ pub(crate) fn leads(pipeline: &[Bson]) -> bool {
         if crate::text::holds(f))
 }
 
+/// The `$facet` pipelines of `stage` that begin with a `$text`: to mongod a
+/// read of the score of the documents given to them.
+fn faceted(stage: &Bson) -> bool {
+    crate::aggregate::sub_pipelines(stage)
+        .iter()
+        .any(|(name, sub, _)| *name == "$facet" && leads(sub))
+}
+
+/// What mongod refuses of a `$text` in the pipelines inside `pipeline`'s
+/// stages as it parses them: its argument, a place behind another stage, and
+/// a `$facet` of documents that no `$text` found (measured 8.2.11,
+/// 2026-12-29).
+pub(crate) fn nested_problem(pipeline: &[Bson]) -> Option<(i32, String)> {
+    fn walk(pipeline: &[Bson], found: Option<bool>) -> Option<(i32, String)> {
+        for s in pipeline {
+            for (name, sub, _) in crate::aggregate::sub_pipelines(s) {
+                for inner in sub {
+                    let Some(("$match", Bson::Document(filter))) = stage(inner) else {
+                        continue;
+                    };
+                    let cut = crate::crud::text_cut(filter);
+                    if let Some(problem) =
+                        cut.and_then(|(_, arg)| crate::crud::text_arg_problem(&arg))
+                    {
+                        return Some(problem);
+                    }
+                }
+                // Another collection's documents are searched for when the
+                // stage runs.
+                let below = found.filter(|_| name == "$facet");
+                if let Some(problem) = walk(sub, below) {
+                    return Some(problem);
+                }
+                if sub.iter().skip(1).any(|s| leads(std::slice::from_ref(s))) {
+                    return Some((
+                        17313,
+                        "$match with $text is only allowed as the first pipeline stage".into(),
+                    ));
+                }
+            }
+            if found == Some(false) && faceted(s) {
+                return Some((40218, UNAVAILABLE.into()));
+            }
+        }
+        None
+    }
+    walk(pipeline, Some(leads(pipeline)))
+}
+
 /// mongod's refusal of a read of the text score by a pipeline that reads
 /// another collection with no `$text` of its own.
 fn unavailable(ns: &str) -> CommandError {
     err(
         40218,
         format!(
-            "Executor error during aggregate command on namespace: {ns} :: caused by :: query \
-             requires text score metadata, but it is not available"
+            "Executor error during aggregate command on namespace: {ns} :: caused by :: \
+             {UNAVAILABLE}"
         ),
     )
 }
+
+const UNAVAILABLE: &str = "query requires text score metadata, but it is not available";
 
 /// `$$ROOT` where a stage reads it whole, without the hidden score.
 fn hide_from_root(v: &mut Bson) {
@@ -285,7 +336,7 @@ pub(crate) fn read_nested(
     let (base, whole) = crate::aggregate::resolve_view(storage, db, coll, stages.to_vec())?;
     if !leads(&whole) {
         let reads = |s: &Bson| crate::agg_meta::mentions(s, "textScore");
-        if whole.iter().any(reads) {
+        if whole.iter().any(|s| reads(s) || faceted(s)) {
             return Err(unavailable(ns));
         }
         return Ok(None);
@@ -300,7 +351,17 @@ pub(crate) fn read_nested(
             ),
         ));
     }
-    read(storage, db, &base, ns, &whole, None, vars, collation)
+    read(storage, db, &base, ns, &whole, None, vars, collation).map_err(|e| match e.code {
+        // A query no plan answers is found so as the stage runs.
+        291 => err(
+            291,
+            format!(
+                "Executor error during aggregate command on namespace: {ns} :: caused by :: {}",
+                e.errmsg
+            ),
+        ),
+        _ => e,
+    })
 }
 
 #[cfg(test)]

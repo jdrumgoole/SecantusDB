@@ -1749,6 +1749,46 @@ pub(crate) fn near_stream(
     )))
 }
 
+/// `rows` as a scan of a whole text index meets them: a document by the first
+/// of its keys, and one with none not at all (measured 8.2.11, 2026-12-29).
+fn in_text_index_order(
+    rows: Rows,
+    spec: &secantus_core::fts::TextSpec,
+    key: &Document,
+) -> Result<Rows, StorageError> {
+    let backward: Vec<bool> = key
+        .values()
+        .map(|v| secantus_core::order::cmp(v, &Bson::Int32(0)).is_lt())
+        .collect();
+    let compare = |a: &Vec<Bson>, b: &Vec<Bson>| {
+        (a.iter().zip(b).zip(&backward))
+            .map(|((x, y), back)| {
+                let order = secantus_core::order::cmp(x, y);
+                if *back {
+                    order.reverse()
+                } else {
+                    order
+                }
+            })
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let mut keyed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let doc = secantus_core::bsondoc::from_bytes(&row.1)
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let first = spec
+            .keys(&doc)
+            .ok()
+            .and_then(|keys| keys.into_iter().min_by(compare));
+        if let Some(first) = first {
+            keyed.push((first, row));
+        }
+    }
+    keyed.sort_by(|(a, x), (b, y)| compare(a, b).then_with(|| x.0.cmp(&y.0)));
+    Ok(keyed.into_iter().map(|(_, row)| row).collect())
+}
+
 /// The documents `ask` matches with their RecordIds, in mongod's order.
 /// `None`: the store does not offer the matched set for this collection, or
 /// the sort is one this does not read; the caller reads as it did before.
@@ -1790,8 +1830,13 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         Some(_) => None,
         None => geo::hinted_geo(storage, ask.db, ask.coll, ask.hint)?,
     };
+    let hinted_text = match &near {
+        Some(_) => None,
+        None => geo::hinted_text(storage, ask.db, ask.coll, ask.hint)?,
+    };
     let store_hint = if near_index.is_some()
         || hinted_geo.is_some()
+        || hinted_text.is_some()
         || (near.is_none() && geo::hinted_whole_hashed(storage, ask.db, ask.coll, ask.hint)?)
     {
         None
@@ -1874,6 +1919,10 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         }
         // Not a scan this reads: as the store reads it.
         return Ok(None);
+    }
+    if let Some((spec, key)) = hinted_text {
+        let rows = in_text_index_order(rows, &spec, &key)?;
+        return Ok(Some(sorted_over(storage, rows, ask)?));
     }
     if rows.len() < 2 {
         // mongod builds a lone document's sort key too, and refuses one it

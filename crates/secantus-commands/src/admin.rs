@@ -4893,7 +4893,14 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
         .is_ok_and(|c| c.get_str("locale") != Ok("simple"));
     if is_text && !collated {
         if let Err(why) = crate::text_index::catalog_spec(spec) {
-            return Some(in_spec(67, "CannotCreateIndex", &versioned_text, &why));
+            // The `simple` collation is gone from the spec by now.
+            let mut shown = spec.clone();
+            shown.remove("collation");
+            if !shown.contains_key("v") {
+                shown.insert("v", 2_i32);
+            }
+            let shown = argtypes::render_stage_value(&Bson::Document(shown));
+            return Some(in_spec(67, "CannotCreateIndex", &shown, &why));
         }
     }
     if let Err(e) = argtypes::require_index_spec_ttl(spec, "expireAfterSeconds") {

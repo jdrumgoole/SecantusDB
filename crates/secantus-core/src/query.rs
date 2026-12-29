@@ -1456,6 +1456,46 @@ pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback>
     Ok(())
 }
 
+/// [`filter_parses`] of a filter that is no query of a collection: one a
+/// stage or an update holds, where `$text`, `$where` and, unless `expr` is
+/// given, `$expr` do not belong (measured 8.2.11, 2026-12-29).
+pub fn inner_filter_parses(filter: &Document, expr: Option<ExprCheck>) -> Result<(), Fallback> {
+    for (key, cond) in filter {
+        match key.as_str() {
+            "$and" | "$or" | "$nor" => {
+                for entry in doc_op_array(key, cond)? {
+                    inner_filter_parses(as_doc_entry(key, entry)?, expr)?;
+                }
+            }
+            "$text" | "$where" | "$expr" if key != "$expr" || expr.is_none() => {
+                let code = if key == "$expr" { 224 } else { 2 };
+                return Err(Fallback::mongo(
+                    code,
+                    format!("{key} is not allowed in this context"),
+                ));
+            }
+            _ => filter_parses(
+                &bson::doc! { key.clone(): cond.clone() },
+                expr.unwrap_or(&|_| Ok(())),
+            )?,
+        }
+    }
+    Ok(())
+}
+
+/// mongod's refusal of a `$elemMatch` projection's condition as it parses
+/// it (measured 8.2.11, 2026-12-29).
+pub fn elem_match_projection_refusal(cond: &Document) -> Option<(i32, String)> {
+    // `$where` is refused before its place is.
+    let refused = match cond.keys().next().map(String::as_str) {
+        Some("$where") => inner_filter_parses(cond, None),
+        _ => condition_parses(&Bson::Document(bson::doc! { "$elemMatch": cond.clone() }), ""),
+    };
+    refused
+        .err()
+        .and_then(|fault| fault.as_mongo().map(|(code, msg)| (code, msg.to_string())))
+}
+
 /// [`filter_parses`] over one field's condition.
 fn condition_parses(cond: &Bson, field: &str) -> Result<(), Fallback> {
     let d = match cond {
