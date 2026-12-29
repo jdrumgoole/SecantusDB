@@ -66,28 +66,10 @@ fn unwind(spec: &Bson) -> Checked {
         Bson::Document(s) => s,
         _ => return Ok(()),
     };
-    let index = text(s, "includeArrayIndex");
-    match index {
-        Some("") => {
-            return refuse(
-                28810,
-                "expected a non-empty string for the includeArrayIndex  option to $unwind \
-                 stage, got string",
-            )
-        }
-        Some(p) if p.starts_with('$') => {
-            return refuse(
-                28822,
-                format!(
-                    "includeArrayIndex option to $unwind stage should not be prefixed with a \
-                     '$': {p}"
-                ),
-            )
-        }
-        _ => {}
-    }
+    // An empty index and one that begins with `$` are refused with the
+    // stage's fields, in the order they come (`argtypes::unwind_problem`).
     text(s, "path").map_or(Ok(()), of)?;
-    index.map_or(Ok(()), path)
+    text(s, "includeArrayIndex").map_or(Ok(()), path)
 }
 
 fn count(field: &str) -> Checked {
