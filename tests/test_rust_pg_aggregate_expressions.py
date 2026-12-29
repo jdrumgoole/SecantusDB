@@ -197,6 +197,11 @@ def _answers(conn: Any, type_name: str) -> dict[str, list[Any]]:
 def conn(tmp_path_factory: pytest.TempPathFactory) -> Any:
     with _Server(tmp_path_factory.mktemp("aggregates")) as server, server.connect() as c:
         c.autocommit = True
+        # The same statements are asked of a table made anew with each type. A
+        # statement psycopg has prepared by its fifth run is then refused, here
+        # as by PostgreSQL ("cached plan must not change result type"):
+        # psycopg 3.3.4 keeps what it prepared across the DROP.
+        c.prepare_threshold = None
         _setup(c)
         yield c
 
